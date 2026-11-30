@@ -459,6 +459,7 @@ def _engine_environment():
     would reject most real templates as broken. None when jinja2 is missing."""
     try:
         import jinja2
+        import jinja2.ext
         from jinja2.sandbox import ImmutableSandboxedEnvironment
     except ImportError:  # pragma: no cover -- jinja2 ships with transformers
         return None
@@ -466,8 +467,20 @@ def _engine_environment():
     def _raise_exception(message):
         raise jinja2.exceptions.TemplateError(message)
 
+    class _GenerationTag(jinja2.ext.Extension):
+        """``{% generation %}...{% endgeneration %}`` renders its body.
+        transformers registers the tag (its AssistantTracker marks the
+        assistant span for training masks); templates that mark assistant
+        turns with it (Inkling 2) do not compile without it."""
+        tags = {"generation"}
+
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
     env = ImmutableSandboxedEnvironment(
-        trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"],
+        trim_blocks=True, lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols", _GenerationTag],
     )
     env.globals["raise_exception"] = _raise_exception
     env.globals["strftime_now"] = lambda fmt: ""

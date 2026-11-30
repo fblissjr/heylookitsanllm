@@ -54,6 +54,9 @@ _THINK_JINJA = (
 # The real template: the recipient family is read off its own header literal.
 _MUSE_JINJA = (Path(__file__).parent.parent / "fixtures" / "chat_templates"
                / "muse_glimmer.jinja").read_text()
+# Inkling 2 Mini's vendor template: message frames, no enable_thinking.
+_INKLING_JINJA = (Path(__file__).parent.parent / "fixtures" / "chat_templates"
+                  / "inkling2_mini.jinja").read_text()
 
 _GEMMA_JINJA = (
     "{{ bos_token }}{% if enable_thinking %}<|think|>\n{% endif %}"
@@ -166,9 +169,13 @@ class TestReadTemplateInfoFormat:
              {"has_recipient_channel_structure": True, "has_harmony_structure": False,
               "has_thinking_markers": False, "supports_enable_thinking": False,
               "reads_reasoning_content": True}, set()),
+            ({"chat_template.jinja": _INKLING_JINJA},
+             {"has_message_frame_structure": True, "has_recipient_channel_structure": False,
+              "has_harmony_structure": False, "has_thinking_markers": False,
+              "supports_enable_thinking": False, "reads_reasoning_content": True}, set()),
         ],
         ids=["harmony", "thinking-markers", "gemma-channels", "harmony-is-not-gemma",
-             "recipient-channels"],
+             "recipient-channels", "message-frames"],
     )
     def test_format_flags_are_read_from_the_template(self, tmp_path, files, flags, specials):
         info = _read(tmp_path, files)

@@ -2029,8 +2029,8 @@ thinking-capability signal.
 
 ### Reasoning parsers
 
-`reasoning_parser.py` has five routing parsers (harmony/gemma/recipient
-channels, `<think>` markers, pass-through) that never strip anything themselves;
+`reasoning_parser.py` has six routing parsers (harmony/gemma/recipient
+channels, Inkling's message frames, `<think>` markers, pass-through) that never strip anything themselves;
 declared-specials stripping is one wrapper, `StripSpecials`, composed over the
 selected parser by `select_reasoning_parser`, and only when the model declares
 specials, so a bare parser is the no-strip case. Its rolling holdback is sized
@@ -2041,6 +2041,25 @@ family). Behaviour is pinned by properties, not just examples
 and text carrying no structural tokens survives intact. Both 2026-07-23 parser
 bugs were violations of those two properties. Design record:
 [parser_strip_unification.md](../parser_strip_unification.md).
+
+Inkling 2's tool call is a whole message frame
+(`<|message_model|>NAME<|content_invoke_tool_json|>{...}<|end_message|>`), and
+mlx-vlm's `inkling` extractor finds a call by the frame's open and end tokens.
+On first load (v2.0.285) the strip removed both, because the preserve set kept
+only `<|content_invoke_tool_json|>`, so the call reached the user as
+`get_weather<|content_invoke_tool_json|>{...}` text with `stop_reason:
+end_turn`. A preserve set has to hold every token the parser module's own
+`tool_call_start`/`tool_call_end` name, not only the marker the template
+detection keys on.
+
+The engine-mirroring jinja environment (`chat_template_files._engine_environment`)
+has to parse every tag the engines register. transformers registers
+`{% generation %}`; without it, Inkling 2's template did not compile in the
+mirror, so thinking-depth detection reported no depth control (the
+`reasoning_effort` capability went missing) and prefix stability read
+"unknown", while the model itself rendered fine in mlx-vlm. A template
+that fails only in the mirror fails silently: every reporter treats "does
+not compile" as "no controls".
 
 ### Template ladders
 

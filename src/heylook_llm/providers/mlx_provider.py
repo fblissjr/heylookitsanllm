@@ -271,6 +271,8 @@ def _thinking_resume_opener(template_info) -> str | None:
         return "<|channel>thought\n"
     if getattr(template_info, "has_recipient_channel_structure", False):
         return " to=self<|message|>"
+    if getattr(template_info, "has_message_frame_structure", False):
+        return "<|message_model|><|content_thinking|>"
     if getattr(template_info, "has_thinking_markers", False):
         return "<think>\n"
     return None

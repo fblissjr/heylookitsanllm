@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.286] - 2026-11-30
+
+Inkling 2 Mini (`inkling2_loop`) served on MLX from the official checkpoint. mlx-vlm already loaded and generated it; heylook did not understand its output framing, so reasoning ran into the reply and tool calls arrived as text.
+- **Message-frame reasoning parser (`src/heylook_llm/reasoning_parser.py`, `src/heylook_llm/providers/common/template_info.py`)**: `MessageFrameParser`, selected by `ModelTemplateInfo.has_message_frame_structure` (the template renders `<|content_thinking|>` and `<|end_message|>`). A `thinking` message routes to thinking, `text` to the reply, and a tool-call message passes through whole for the extractor. The family joins `reply_follows_channel_hop`, so a thinking budget and `response_format` are refused on it as on harmony and Muse. A mid-thought resume reopens `<|message_model|><|content_thinking|>` (`mlx_provider._thinking_resume_opener`).
+- **Tool calls (`src/heylook_llm/tool_calling.py`)**: the `inkling` preserve set now keeps `<|message_model|>` and `<|end_message|>` as well as `<|content_invoke_tool_json|>`. mlx-vlm's inkling extractor starts and ends a call on those tokens, and the strip had been removing them.
+- **Template mirror (`src/heylook_llm/chat_template_files.py`)**: the engine-mirroring jinja environment parses `{% generation %}...{% endgeneration %}` (transformers registers it). Inkling's template did not compile there, so its `reasoning_effort` control and prefix stability went unreported.
+- **Tests**: the Inkling vendor template as a fixture (`tests/fixtures/chat_templates/inkling2_mini.jinja`); a message-frame corpus in `TestParserInvariants` plus factory, abort and resume rows; a template-flag row; a thinking-controls row read by hand from the template; one test of the tool path from parser through strip to mlx-vlm's extractor.
+- **Verification**: `tests/unit/` + `tests/contract/` `1896 passed, 2 subtests passed`. Live on an isolated dev server (mlx-vlm overlay `6c548776`, NVFP4 checkpoint, bundled DSpark drafter in force): text, vision, `reasoning_effort` none and xhigh, a tool call and its tool-result turn, and a stream all split reasoning from the reply. NOT run: `tests/smoke/` (no arm covers Inkling), `tests/eval/`, `scripts/vlm_parity_probe.py`, `scripts/chain_probe.py`, `scripts/perf_ab.py`, e2e.
+
 ## [2.0.285] - 2026-11-24
 
 Live MLX/GGUF tool-calling hardening (Gemma 4 + diffusion guard + eval task), SSE streaming & selective checkboxes in `#/presets` Assist/Import, and a second wave of 37 frontend/doc bug fixes from `docs/project/frontend_open_bugs.md`:

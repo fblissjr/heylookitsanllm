@@ -412,6 +412,57 @@ class TestGemma4AndDiffusionGuards:
         assert "<|tool_call>" not in content_without
         assert "<turn|>" not in content_without
 
+    def test_inkling_tool_call_survives_the_frame_parser_to_the_extractor(self):
+        """Inkling's tool call is a whole message frame. The frame parser hands
+        it on as content, the strip keeps its frame when the request has tools,
+        and mlx-vlm's inkling extractor (start/end = the frame tokens) parses
+        it, through the same filter the provider builds."""
+        from types import SimpleNamespace
+        from mlx_vlm.tools.extractor import process_tool_calls
+        from mlx_vlm.tools.registry import load_tool_module
+        from heylook_llm.reasoning_parser import parse_reasoning, parser_factory_for
+        from heylook_llm.tool_calling import ToolCallStreamFilter
+
+        frame = ("<|message_model|>", "<|end_message|>", "<|content_thinking|>",
+                 "<|content_text|>", "<|content_invoke_tool_json|>")
+        info = SimpleNamespace(
+            chat_template="...<|content_thinking|>...<|content_invoke_tool_json|>...<|end_message|>",
+            has_message_frame_structure=True, has_gemma_channel_structure=False,
+            has_harmony_structure=False, has_recipient_channel_structure=False,
+            has_thinking_markers=False, prefills_thinking=False,
+            special_tokens=frozenset(frame + ("<|content_model_end_sampling|>",)),
+        )
+
+        class FakeProv:
+            def template_info(self):
+                return info
+
+            def effective_thinking(self, req):
+                return False
+
+        tools = [{"type": "function", "function": {
+            "name": "get_weather", "parameters": {"type": "object", "properties": {
+                "city": {"type": "string"}}}}}]
+        raw = ("<|message_model|><|content_thinking|>Need the tool.<|end_message|>"
+               "<|message_model|>get_weather<|content_invoke_tool_json|>"
+               '{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>')
+        req = ChatRequest(model="inkling", messages=[ChatMessage(role="user", content="hi")],
+                          tools=tools)
+        content, thinking = parse_reasoning(raw, parser_factory_for(FakeProv(), req)())
+        assert thinking == "Need the tool."
+
+        module = load_tool_module("inkling")
+        filt = ToolCallStreamFilter(
+            module.tool_call_start, module.tool_call_end,
+            lambda span: (lambda r: (r.calls, r.remaining_text))(
+                process_tool_calls(span, module, tools)))
+        prose, calls = filt.feed(content)
+        tail, more = filt.flush()
+        calls += more
+        assert (prose + tail).strip() == ""
+        assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == [
+            ("get_weather", {"city": "Paris"})]
+
     def test_diffusion_checkpoint_does_not_advertise_tools(self, tmp_path):
         from heylook_llm.capabilities import template_supports_tools
 

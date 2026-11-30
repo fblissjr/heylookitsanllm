@@ -479,6 +479,123 @@ class RecipientChannelParser:
         return ("content", text)
 
 
+# Message frames (Inkling 2): every output segment is its own message,
+# ``<|message_model|>[recipient]<|content_KIND|>body<|end_message|>``. The
+# ``thinking`` kind is reasoning, ``text`` is the reply, and
+# ``invoke_tool_json`` is a tool call addressed to the function it names. The
+# generation prompt opens nothing, so a fresh stream starts outside a message.
+_FRAME_OPEN = "<|message_model|>"
+_FRAME_END = "<|end_message|>"
+_FRAME_THINKING = "thinking"
+_FRAME_TOOL = "invoke_tool_json"
+_FRAME_CONTROL_PATTERN = re.compile(
+    re.escape(_FRAME_OPEN) + "|" + re.escape(_FRAME_END) + r"|<\|content_([a-z_]+)\|>"
+)
+# The kinds the template renders, for the partial-token strip at an abort.
+_FRAME_CONTROL_TOKENS = (_FRAME_OPEN, _FRAME_END, "<|content_thinking|>",
+                         "<|content_text|>", f"<|content_{_FRAME_TOOL}|>")
+# Holdback for the ``<|content_KIND|>`` family, whose kinds are open-ended.
+_FRAME_MAX_TOKEN_LEN = 40
+
+
+class MessageFrameParser:
+    """Message-frame parser (Inkling 2).
+
+    ``outside`` is between messages (and the head of a fresh stream): text
+    there is content. ``header`` follows ``<|message_model|>`` and runs to the
+    ``<|content_KIND|>`` that names the body. ``body`` routes by kind until
+    ``<|end_message|>``.
+
+    A tool-call message is passed through VERBATIM as content, frame and all:
+    the tool extractor downstream (mlx-vlm's ``inkling`` module, whose
+    ``tool_call_start``/``tool_call_end`` are this frame's open and end
+    tokens) needs the whole message to find and parse it, and
+    ``tool_calling._TOOL_PRESERVE_TOKENS`` keeps the frame tokens through the
+    declared-specials strip when a request carries tools.
+    """
+
+    def __init__(self, initial_thinking: bool = False):
+        # ``initial_thinking``: the provider re-opened a thinking message
+        # (``_thinking_resume_opener``) and appended a partial trace.
+        self._initial_thinking = initial_thinking
+        self.reset()
+
+    def process_chunk(
+        self, text: str, token_id: int | None = None
+    ) -> list[ParserDelta]:
+        if not text:
+            return []
+        self._buffer += text
+        return self._drain(final=False)
+
+    def flush(self) -> list[ParserDelta]:
+        return self._drain(final=True)
+
+    def reset(self) -> None:
+        self._buffer = ""
+        self._header_buf = ""
+        if self._initial_thinking:
+            self._state, self._kind = "body", _FRAME_THINKING
+        else:
+            self._state, self._kind = "outside", None
+
+    def _drain(self, final: bool) -> list[ParserDelta]:
+        if final:
+            self._buffer = _strip_partial_token(self._buffer, _FRAME_CONTROL_TOKENS)
+        out: list[ParserDelta] = []
+        progress = True
+        while progress:
+            progress = False
+            m = _FRAME_CONTROL_PATTERN.search(self._buffer)
+            safe_len = (m.start() if m else _safe_prefix_len(
+                self._buffer, _FRAME_MAX_TOKEN_LEN, final))
+            head = self._buffer[:safe_len]
+
+            if self._state == "header":
+                self._header_buf += head
+            elif head:
+                out.append(self._route_text(head))
+            if m is None:
+                if safe_len > 0:
+                    self._buffer = self._buffer[safe_len:]
+                    progress = True
+                continue
+
+            self._buffer = self._buffer[m.end():]
+            progress = True
+            token, kind = m.group(), m.group(1)
+            if kind is not None:
+                # a body opens, with or without a header before it
+                if kind == _FRAME_TOOL:
+                    out.append(("content", _FRAME_OPEN + self._header_buf + token))
+                self._state, self._kind, self._header_buf = "body", kind, ""
+                continue
+            if self._state == "header" and self._header_buf:
+                # a header the model never finished is not structure: keep it
+                out.append(("content", self._header_buf))
+            elif self._state == "body" and self._kind == _FRAME_TOOL:
+                out.append(("content", _FRAME_END))
+            self._header_buf = ""
+            if token == _FRAME_OPEN:
+                self._state, self._kind = "header", None
+            else:  # <|end_message|>
+                self._state, self._kind = "outside", None
+
+        # Same lesson as gemma's spurious channel-open: header text left at the
+        # end of the turn is the model's output, not structure. It goes to
+        # content rather than being dropped.
+        if final and self._state == "header" and self._header_buf:
+            out.append(("content", self._header_buf))
+            self._header_buf = ""
+
+        return [d for d in out if d[1]]
+
+    def _route_text(self, text: str) -> ParserDelta:
+        if self._kind == _FRAME_THINKING:
+            return ("thinking", text)
+        return ("content", text)
+
+
 # Gemma-4 canonical channel format: `<|channel>NAME\n BODY <channel|>` emitted
 # inline in the model turn. Single-token delimiters (no <|message|>); the
 # `thought` channel is reasoning, text outside channels is content.
@@ -765,6 +882,8 @@ def select_reasoning_parser(
     elif getattr(template_info, "has_recipient_channel_structure", False):
         parser = RecipientChannelParser(
             initial_thinking=initial, continuing=continuing and not initial)
+    elif getattr(template_info, "has_message_frame_structure", False):
+        parser = MessageFrameParser(initial_thinking=initial)
     elif getattr(template_info, "has_thinking_markers", False):
         from heylook_llm.thinking_parser import HybridThinkingParser
         parser = HybridThinkingParser(initial_thinking=initial)

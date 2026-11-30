@@ -26,6 +26,7 @@ import pytest
 from heylook_llm.reasoning_parser import (
     GemmaChannelParser,
     HarmonyChannelParser,
+    MessageFrameParser,
     PassThroughParser,
     RecipientChannelParser,
     StripSpecials,
@@ -83,7 +84,20 @@ _RECIPIENT_REPRODUCER = (
 _GEMMA_EXPECTED_CONTENT = "The sky appears blue because of Rayleigh scattering."
 
 
-def _template(*, harmony=False, gemma=False, thinking=False, recipient=False, specials=()):
+# Inkling 2, as the model streamed it on 2026-11-30 (scratch raw_gen run): a
+# thinking message, then the reply message. The generation prompt opens
+# nothing; the end-of-turn token is a stop, so it never reaches the parser.
+_FRAME_REPRODUCER = (
+    "<|message_model|><|content_thinking|>2+2=4. One word: Four.<|end_message|>"
+    "<|message_model|><|content_text|>Four<|end_message|>"
+)
+# The same run's tool call: the frame reaches content whole, for the extractor.
+_FRAME_TOOL_CALL = ('<|message_model|>get_weather<|content_invoke_tool_json|>'
+                    '{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>')
+
+
+def _template(*, harmony=False, gemma=False, thinking=False, recipient=False, frame=False,
+              specials=()):
     """ModelTemplateInfo stand-in for factory-driven tests."""
     from heylook_llm.providers.common.template_info import ModelTemplateInfo
 
@@ -95,6 +109,7 @@ def _template(*, harmony=False, gemma=False, thinking=False, recipient=False, sp
         has_gemma_channel_structure=gemma,
         has_thinking_markers=thinking,
         has_recipient_channel_structure=recipient,
+        has_message_frame_structure=frame,
     )
 
 
@@ -199,8 +214,11 @@ class TestAbortMidControlToken:
              ("", "plan text\n")),
             (GemmaChannelParser, ["Answer text<|chann"], ("Answer text", "")),
             (RecipientChannelParser, [" to=self<|message|>plan text<|eo"], ("", "plan text")),
+            (MessageFrameParser, ["<|message_model|><|content_thinking|>plan text<|end_mess"],
+             ("", "plan text")),
         ],
-        ids=["harmony-end", "harmony-preamble", "gemma-close", "gemma-open", "recipient-eom"],
+        ids=["harmony-end", "harmony-preamble", "gemma-close", "gemma-open", "recipient-eom",
+             "frame-end"],
     )
     def test_abort_mid_control_token_drops_partial(self, parser_cls, chunks, expected):
         assert _collect(parser_cls(), chunks) == expected
@@ -263,6 +281,7 @@ class TestReasoningParserFactory:
     _THINK = "<think>plan</think>answer"
     _PASSED_THROUGH = (_THINK, _THINK, "")
     _RECIPIENT = (_RECIPIENT_REPRODUCER, "The answer.", "plan it")
+    _FRAME = (_FRAME_REPRODUCER, "Four", "2+2=4. One word: Four.")
 
     @pytest.mark.parametrize(
         "info, stream",
@@ -273,12 +292,14 @@ class TestReasoningParserFactory:
             (_template(harmony=True, thinking=True), _HARMONY),
             (_template(thinking=True), (_THINK, "answer", "plan")),
             (_template(recipient=True), _RECIPIENT),
+            (_template(frame=True), _FRAME),
             (_template(), _PASSED_THROUGH),
             (None, _PASSED_THROUGH),
         ],
         ids=[
             "gemma-channels", "harmony", "harmony-over-gemma", "harmony-over-thinking",
-            "think-markers", "recipient-channels", "nothing-matches", "no-template-info",
+            "think-markers", "recipient-channels", "message-frames", "nothing-matches",
+            "no-template-info",
         ],
     )
     def test_template_flags_pick_the_split(self, info, stream):
@@ -570,6 +591,22 @@ class TestParserInvariants:
             _Pinned((" to=self<|message|>t<|eom|><|start|>assistant to=web.search<|message|>call",),
                     "call", "t"),
         ],
+        "frame": [
+            _FRAME_REPRODUCER,
+            "<|message_model|><|content_text|>padding text<|reserved_200000|> tail<|end_message|>",
+            "<|message_model|><|content_thinking|>half a plan and then <|message_mo",
+            # a header the model never finished is its text, not structure
+            "<|message_model|>no content marker follows this",
+            _Pinned(tuple(_FRAME_REPRODUCER), "Four", "2+2=4. One word: Four."),
+            # the model skipped reasoning, or wrote a body with no frame open
+            _Pinned(("<|message_mod", "el|><|content_te", "xt|>Just the answer."),
+                    "Just the answer."),
+            _Pinned(("<|content_text|>No frame open.",), "No frame open."),
+            # a tool call is content, frame and all (the strip set here
+            # declares none of the frame tokens)
+            _Pinned(("<|message_model|><|content_thinking|>t<|end_message|>" + _FRAME_TOOL_CALL,),
+                    _FRAME_TOOL_CALL, "t"),
+        ],
         "think": [
             "<think>plan</think>answer",
             "<think>plan <|endoftext|> more</think>done [INST] x",
@@ -635,7 +672,7 @@ class TestParserInvariants:
         specials = ["<|reserved_200000|>", "<|endoftext|>", "[INST]", "<turn|>"]
         flags = {
             "harmony": dict(harmony=True), "gemma": dict(gemma=True),
-            "recipient": dict(recipient=True),
+            "recipient": dict(recipient=True), "frame": dict(frame=True),
             "think": dict(thinking=True), "plain": {},
         }[kind]
         return select_reasoning_parser(_template(specials=specials, **flags))
@@ -730,6 +767,12 @@ class TestChannelParsersResumeInsideThinking:
         ]) == ("Done.", " keep going")
         continued = select_reasoning_parser(_template(recipient=True), continuing=True)
         assert _collect(continued, [" and the rest.<|eot|>"]) == (" and the rest.", "")
+
+    def test_frame_resume_starts_inside_the_thinking_message(self):
+        resumed = select_reasoning_parser(_template(frame=True), resumes_thinking=True)
+        assert _collect(resumed, [
+            " keep going<|end_message|><|message_model|><|content_text|>Done.<|end_message|>"
+        ]) == ("Done.", " keep going")
 
     def test_factory_arms_the_channel_parsers(self):
         class Gemma:

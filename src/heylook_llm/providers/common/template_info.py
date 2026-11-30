@@ -128,6 +128,10 @@ class ModelTemplateInfo:
     # Recipient channels (Muse): every assistant message is addressed,
     # ``to=self`` for reasoning and ``to=user`` for the reply.
     has_recipient_channel_structure: bool = False
+    # Message frames (Inkling 2): every output segment is a message,
+    # ``<|message_model|><|content_thinking|>...<|end_message|>`` for
+    # reasoning and ``<|content_text|>`` for the reply.
+    has_message_frame_structure: bool = False
     supports_enable_thinking: bool = False
     # Template PRE-FILLS an unclosed <think> into the generation prompt when
     # thinking is enabled (Qwen3.5 style) -- the model output then starts
@@ -158,6 +162,9 @@ _GEMMA_CHANNEL_CLOSE_PATTERN = re.compile(r"<channel\|>")
 # Recipient channels (Muse): the reasoning message's header. mlx-vlm declares
 # the same string as this model's thinking_start_token.
 _RECIPIENT_SELF_PATTERN = re.compile(r"to=self<\|message\|>")
+# Message frames (Inkling 2): the thinking body kind and the frame's end.
+_FRAME_THINKING_PATTERN = re.compile(r"<\|content_thinking\|>")
+_FRAME_END_PATTERN = re.compile(r"<\|end_message\|>")
 # Cross-model thinking toggle: transformers passes extra apply_chat_template
 # kwargs through as template variables, so a template that references
 # `enable_thinking` (Qwen3 renders <think> blocks, Gemma-4 renders thought
@@ -196,12 +203,14 @@ def _cached_template_info(model_dir: str, source: Optional[str],
 def reply_follows_channel_hop(info) -> bool:
     """Whether the reply starts after a multi-token hop out of the reasoning
     channel: harmony's ``<|end|><|start|>assistant<|channel|>final<|message|>``
-    and the recipient family's ``<|eom|><|start|>assistant to=user<|message|>``.
+    the recipient family's ``<|eom|><|start|>assistant to=user<|message|>``,
+    and Inkling's message frames ``<|end_message|><|message_model|><|content_text|>``.
     The engine can neither force that hop shut (no thinking budget) nor find
     the reply's first token to constrain it (no response_format), and such a
     stream never starts inside a prefilled block."""
     return bool(getattr(info, "has_harmony_structure", False)
-                or getattr(info, "has_recipient_channel_structure", False))
+                or getattr(info, "has_recipient_channel_structure", False)
+                or getattr(info, "has_message_frame_structure", False))
 
 
 def thinking_budget_markers(info: Optional["ModelTemplateInfo"]) -> Optional[tuple[str, str]]:
@@ -312,6 +321,10 @@ def read_template_info(
         and _GEMMA_CHANNEL_CLOSE_PATTERN.search(template)
     )
     has_recipient_channel = bool(_RECIPIENT_SELF_PATTERN.search(template))
+    has_message_frame = bool(
+        _FRAME_THINKING_PATTERN.search(template)
+        and _FRAME_END_PATTERN.search(template)
+    )
     supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(template))
     prefills_thinking = bool(
         has_thinking and _PREFILL_THINK_PATTERN.search(template)
@@ -336,6 +349,7 @@ def read_template_info(
         has_thinking_markers=has_thinking,
         has_gemma_channel_structure=has_gemma_channel,
         has_recipient_channel_structure=has_recipient_channel,
+        has_message_frame_structure=has_message_frame,
         supports_enable_thinking=supports_enable_thinking,
         prefills_thinking=prefills_thinking,
         reads_reasoning_content=reads_reasoning_content,

@@ -69,7 +69,10 @@ _TOOL_PRESERVE_TOKENS: dict[str, frozenset[str]] = {
         "<|tool_call_begin|>", "<|tool_call_argument_begin|>", "<|tool_call_end|>",
     }),
     "mistral": frozenset({"[TOOL_CALLS]"}),
-    "inkling": frozenset({"<|content_invoke_tool_json|>"}),
+    # The whole message frame: mlx-vlm's inkling module starts a call at
+    # <|message_model|> and ends it at <|end_message|>, and
+    # reasoning_parser.MessageFrameParser hands a tool message on verbatim.
+    "inkling": frozenset({"<|message_model|>", "<|content_invoke_tool_json|>", "<|end_message|>"}),
     "json_tools": frozenset({"<tool_call>", "</tool_call>"}),
     "qwen3_coder": frozenset({"<tool_call>", "</tool_call>"}),
     "minimax_m2": frozenset({"<minimax:tool_call>", "</minimax:tool_call>"}),

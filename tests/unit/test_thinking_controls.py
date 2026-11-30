@@ -33,6 +33,13 @@ EXPECTED = {
                                    ["medium", "none", "low", "xhigh"], "medium", "ignored"),
     "qwen3_8_unsloth_override": ("enable_thinking", "reasoning_effort",
                                  ["auto", "none", "xhigh", "high", "low"], "auto", "raises"),
+    # Read by hand 2026-11-30: effort_map's keys, with max and xhigh both 0.99
+    # (one value), the 0.9 default (high), and raise_exception on an unknown
+    # word. No switch: every level still opens a thinking message. Wraps its
+    # assistant turns in {% generation %}, which the render environment must
+    # parse or nothing is detected.
+    "inkling2_mini": (None, "reasoning_effort",
+                      ["none", "minimal", "low", "medium", "high", "xhigh"], "high", "raises"),
 }
 
 
