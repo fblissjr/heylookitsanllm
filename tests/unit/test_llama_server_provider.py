@@ -643,14 +643,14 @@ class TestPayload:
         request field still beats it."""
         from heylook_llm.config import (EFFECT_PER_REQUEST, GGUFModelConfig,
                                         MLXModelConfig)
-        from heylook_llm.samplers import EFFECTIVE_SAMPLER_KEYS
+        from heylook_llm.samplers import EFFECTIVE_SAMPLER_KEYS, MLX_ONLY_SAMPLER_KEYS
 
         def per_request(cls):
             return {name for name, f in cls.model_fields.items()
                     if name in EFFECTIVE_SAMPLER_KEYS
                     and (f.json_schema_extra or {}).get("effect") == EFFECT_PER_REQUEST}
 
-        assert per_request(MLXModelConfig) <= per_request(GGUFModelConfig)
+        assert (per_request(MLXModelConfig) - MLX_ONLY_SAMPLER_KEYS) <= per_request(GGUFModelConfig)
         cfg = GGUFModelConfig(model_path="/fake/model.gguf", temperature=0.3,
                               top_p=0.8, top_k=12, min_p=0.05,
                               repetition_penalty=1.1).model_dump()
@@ -659,6 +659,17 @@ class TestPayload:
         assert (payload["temperature"], payload["top_p"], payload["top_k"],
                 payload["min_p"], payload["repeat_penalty"]) == (0.3, 0.8, 12, 0.05, 1.1)
         assert p._build_payload(req(temperature=0.9))["temperature"] == 0.9
+
+    def test_loop_contrast_refused_on_gguf(self):
+        """GGUF (llama-server) cannot run MLX loop contrast: non-zero raises 400, 0 passes."""
+        from heylook_llm.providers.base import InvalidGenerationRequest
+
+        p = make_provider()
+        with pytest.raises(InvalidGenerationRequest, match="loop_contrast"):
+            p._build_payload(req(loop_contrast=0.5))
+        # Explicit 0 (off) is accepted without error.
+        payload = p._build_payload(req(loop_contrast=0.0))
+        assert "loop_contrast" not in payload
 
 
 

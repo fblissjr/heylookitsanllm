@@ -143,6 +143,13 @@ class MessageCreateRequest(BaseModel):
     repetition_penalty: Optional[float] = Field(default=None, ge=0.1, le=2.0)
     repetition_context_size: Optional[int] = Field(default=None, ge=1)
     presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    loop_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description="Loop Contrastive Decoding strength (0 = off) for looped-transformer MLX "
+                    "models carrying the `loop_contrast` capability. Contrasts the final loop "
+                    "pass against the prior pass; disables speculative drafting while active. "
+                    "A non-zero value on an unsupported model returns 400.",
+    )
     seed: Optional[int] = None
     stream: bool = False
     # No stream_options (removed 2026-09-25): include_usage was copied onto

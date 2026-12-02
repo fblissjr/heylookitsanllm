@@ -1,0 +1,373 @@
+"""Loop Contrastive Decoding (LoopCD) for looped-transformer MLX models.
+
+Owned MLX runtime specialization (VISION.md principle 6, sibling to
+``gemma4_runtime.py``): contrasts the final loop pass against the prior pass
+(pass R vs pass R-1, e.g. pass 3 vs pass 2 on Inkling-2-Mini) after the
+sparse-MoE coda layers so voice, formatting, and reasoning sharpen without
+re-training or mutating upstream ``mlx_vlm`` classes.
+
+Shared-KV design (APC-compatible, zero extra prefill compute):
+  The reference pass (R-1) runs through the coda layers against the live
+  pass-R coda caches inside a ``SpeculativeCacheTransaction`` that aborts
+  immediately after materializing ``href``. That leaves the main KV and
+  ``ShortConv`` caches bit-identical to native pass R, so cross-request
+  prefix caching (``PrefixCacheStore`` / APC) stays intact even when
+  ``loop_contrast`` is toggled on or off mid-conversation.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+# Architectures whose internal looped forward layout matches this runtime.
+# Capabilities gate on this set so `/v1/models` never advertises loop_contrast
+# on an architecture whose forward contract we do not yet support.
+SUPPORTED_LOOP_MODEL_TYPES: frozenset[str] = frozenset({
+    "inkling2_loop",
+    "inkling2_loop_text",
+})
+
+# Default contrast formulation behind the single public `loop_contrast` knob.
+# Supported modes:
+#   - "adaptive_alpha": Eq. 4 top-2 margin adaptive LoopCD-Logits + alpha=0.05
+#     plausibility floor (winner in Exp 8 bakeoff: 0 foreign/garble leaks,
+#     zero thinking starvation up to 1.0, strongest voice/DSL adherence).
+#   - "post_coda": fixed post-coda pre-RMSNorm contrast (1 lm_head).
+DEFAULT_LOOP_CONTRAST_MODE: str = "adaptive_alpha"
+DEFAULT_LOOP_CONTRAST_ALPHA: float = 0.05
+
+
+def _config_file_stamp(model_path: str) -> tuple[int | None, int | None]:
+    try:
+        st = (Path(model_path) / "config.json").stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (None, None)
+
+
+@lru_cache(maxsize=64)
+def _checkpoint_supports_loop_contrast_cached(
+    model_path: str, _stamp: tuple[int | None, int | None]
+) -> bool:
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    blocks = [data] + [
+        b for b in (data.get("text_config"), data.get("language_config"))
+        if isinstance(b, dict)
+    ]
+    matched_type = any(
+        str(b.get("model_type") or "") in SUPPORTED_LOOP_MODEL_TYPES
+        for b in blocks
+    )
+    if not matched_type:
+        return False
+
+    for b in blocks:
+        loop_cfg = b.get("loop_config")
+        if not isinstance(loop_cfg, dict):
+            continue
+        num_passes = loop_cfg.get("num_passes")
+        core_start = loop_cfg.get("core_start")
+        core_end = loop_cfg.get("core_end")
+        if (
+            isinstance(num_passes, int)
+            and not isinstance(num_passes, bool)
+            and num_passes > 1
+            and isinstance(core_start, int)
+            and isinstance(core_end, int)
+            and 0 <= core_start < core_end
+        ):
+            return True
+    return False
+
+
+def checkpoint_supports_loop_contrast(model_path: str | Path | None) -> bool:
+    """True when the checkpoint on disk is a supported looped MLX model.
+
+    Pure stdlib (no MLX import) so ``capabilities.py`` and ``mlx_describe.py``
+    can answer for unloaded models and in Metal-free test environments.
+    """
+    if not model_path:
+        return False
+    resolved = str(Path(str(model_path)).expanduser())
+    return _checkpoint_supports_loop_contrast_cached(
+        resolved, _config_file_stamp(resolved)
+    )
+
+
+def model_supports_loop_contrast(model: Any) -> bool:
+    """True when the loaded MLX model exposes the looped forward surface we need.
+
+    Acts as the runtime surface guard (VISION.md principle 6): if an upstream
+    ``mlx_vlm`` refactor renames ``loop``, ``layer_indices``, ``message_queries``,
+    ``final_input``, ``norm``, or ``_logits_from_norm``, this returns False
+    rather than crashing mid-decode or silently misbehaving.
+    """
+    if model is None:
+        return False
+    lm = getattr(model, "language_model", model)
+    text_model = getattr(lm, "model", None)
+    if text_model is None:
+        return False
+    loop = getattr(text_model, "loop", None)
+    if loop is None:
+        return False
+    num_passes = getattr(loop, "num_passes", None)
+    core_start = getattr(loop, "core_start", None)
+    core_end = getattr(loop, "core_end", None)
+    if not (
+        isinstance(num_passes, int)
+        and not isinstance(num_passes, bool)
+        and num_passes > 1
+        and isinstance(core_start, int)
+        and isinstance(core_end, int)
+        and 0 <= core_start < core_end
+    ):
+        return False
+
+    cfg = getattr(lm, "config", None)
+    num_layers = getattr(cfg, "num_hidden_layers", None)
+    if not isinstance(num_layers, int) or core_end > num_layers:
+        return False
+
+    required_text = ("embed", "layers", "layer_indices", "message_queries", "final_input", "norm")
+    if any(getattr(text_model, attr, None) is None for attr in required_text):
+        return False
+    if not callable(getattr(lm, "_logits_from_norm", None)):
+        return False
+    return True
+
+
+def _run_coda_pre_norm(lm: Any, x_in: Any, blocks_in: list[Any], coda_caches: Any) -> Any:
+    """Run coda layers ``[core_end .. num_hidden_layers)`` + ``final_input``, before RMSNorm."""
+    text_model = lm.model
+    loop = text_model.loop
+    num_layers = lm.config.num_hidden_layers
+    x = x_in
+    blocks = list(blocks_in)
+    for offset, index in enumerate(range(loop.core_end, num_layers)):
+        c = coda_caches[offset] if coda_caches is not None else None
+        x = text_model.layers[index](x, blocks, c, None, speculative_verify=False)
+    return text_model.final_input(blocks, x)[..., 0, :]
+
+
+def forward_loop_contrast(
+    lm: Any,
+    inputs: Any = None,
+    *,
+    inputs_embeds: Any = None,
+    cache: Any = None,
+    strength: float,
+    mode: str = DEFAULT_LOOP_CONTRAST_MODE,
+    alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+    ref_pass_offset: int = 1,
+    skip_logits: bool = False,
+    return_hidden: bool = False,
+    return_shared_kv: bool = False,
+    capture_layer_ids: Any = None,
+    speculative_verify: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Single looped-transformer forward with pass R vs pass R-1 contrast."""
+    ref_tensor = inputs_embeds if inputs_embeds is not None else inputs
+    batch_size = int(ref_tensor.shape[0]) if hasattr(ref_tensor, "shape") and len(ref_tensor.shape) > 0 else 1
+    logits_to_keep = kwargs.get("logits_to_keep")
+    # BatchGenerator's PromptBatch.step passes `n_to_process` on intermediate
+    # prefill chunks whose logits are discarded (it never passes skip_logits).
+    # Also fall through on multi-row batches or multi-position logit requests.
+    if (
+        skip_logits
+        or kwargs.get("n_to_process") is not None
+        or (isinstance(logits_to_keep, int) and logits_to_keep > 1)
+        or batch_size > 1
+        or strength <= 0.0
+        or speculative_verify
+        or capture_layer_ids is not None
+        or not model_supports_loop_contrast(lm)
+    ):
+        return lm(
+            inputs=inputs,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            return_hidden=return_hidden,
+            return_shared_kv=return_shared_kv,
+            skip_logits=skip_logits,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=speculative_verify,
+            **kwargs,
+        )
+
+    import mlx.core as mx
+    from mlx_vlm.models.base import LanguageModelOutput
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    text_model = lm.model
+    loop = text_model.loop
+    layer_indices = text_model.layer_indices
+    num_passes = loop.num_passes
+    ref_pass = max(1, num_passes - ref_pass_offset)
+    core_len = loop.core_end - loop.core_start
+    epilogue_visit = loop.core_start + num_passes * core_len
+
+    x = text_model.embed(inputs) if inputs_embeds is None else inputs_embeds
+    seq_len = int(x.shape[1])
+    blocks: list[Any] = []
+    bank = None
+    prelude = None
+    prelude_blocks: list[Any] = []
+    ref_state: tuple[Any, list[Any]] | None = None
+    href = None
+    current_pass = 0
+
+    if cache and len(cache) != len(layer_indices):
+        raise ValueError(
+            "Looped model requires a separate cache for every layer visit"
+        )
+
+    for visit, index in enumerate(layer_indices):
+        if index == loop.core_start:
+            if visit == index:
+                prelude, prelude_blocks = x, blocks.copy()
+                current_pass = 1
+            else:
+                if current_pass == ref_pass:
+                    ref_state = (x, blocks.copy())
+                states = mx.stack([*blocks[len(prelude_blocks) + 1 :], x], axis=-2)
+                bank = mx.fast.rms_norm(states.astype(mx.float32), None, 1e-6)
+                x, blocks = prelude, prelude_blocks.copy()
+                current_pass += 1
+
+        if visit == epilogue_visit and ref_state is not None:
+            ref_x, ref_blocks = ref_state
+            if cache:
+                coda_caches = cache[epilogue_visit:]
+                # Evaluate href INSIDE the transaction before abort() rolls back
+                # the coda caches, so buffers stay valid across cache implementations.
+                with start_speculative_cache(coda_caches, seq_len):
+                    href = _run_coda_pre_norm(lm, ref_x, ref_blocks, coda_caches)
+                    mx.eval(href)
+            else:
+                href = _run_coda_pre_norm(lm, ref_x, ref_blocks, None)
+
+        messages = None
+        if bank is not None and index < loop.core_end:
+            query = text_model.message_queries[index - loop.core_start]
+            scores = (query @ bank.swapaxes(-1, -2)) * x.shape[-1] ** -0.5
+            messages = mx.softmax(scores, axis=-1) @ bank
+
+        x = text_model.layers[index](
+            x,
+            blocks,
+            cache[visit] if cache else None,
+            messages,
+            speculative_verify=False,
+        )
+
+    h3 = text_model.final_input(blocks, x)[..., 0, :]
+    h3_last = h3[:, -1:, :].astype(mx.float32)
+
+    if href is None:
+        normed = text_model.norm(h3_last).astype(x.dtype)
+        logits = lm._logits_from_norm(normed)
+    elif mode == "post_coda":
+        hr_last = href[:, -1:, :].astype(mx.float32)
+        h_ext = h3_last + float(strength) * (h3_last - hr_last)
+        normed = text_model.norm(h_ext).astype(x.dtype)
+        logits = lm._logits_from_norm(normed)
+    elif mode == "adaptive_alpha":
+        hr_last = href[:, -1:, :].astype(mx.float32)
+        z3 = lm._logits_from_norm(text_model.norm(h3_last).astype(x.dtype)).astype(mx.float32)
+        zr = lm._logits_from_norm(text_model.norm(hr_last).astype(x.dtype)).astype(mx.float32)
+        probs = mx.softmax(z3, axis=-1)
+        top2 = mx.topk(probs, k=2, axis=-1)
+        margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
+        w_eff = float(strength) * (1.0 - margin)
+        z_cd = z3 + w_eff * (z3 - zr)
+        max_p = mx.max(probs, axis=-1, keepdims=True)
+        mask = probs >= (float(alpha) * max_p)
+        logits = mx.where(mask, z_cd, mx.array(-1e9, dtype=mx.float32))
+    else:
+        raise ValueError(f"Unsupported loop contrast mode: {mode!r}")
+
+    return LanguageModelOutput(
+        logits=logits,
+        hidden_states=[h3] if return_hidden else None,
+        shared_kv_states={} if return_shared_kv else None,
+    )
+
+
+class _LoopContrastProxy:
+    """Non-mutating per-request proxy wrapping a loaded ``language_model``.
+
+    Forwards every attribute lookup (``make_cache``, ``config``, ``model``,
+    ``chunked_prefill_policy``, etc.) to the underlying model while routing
+    ``__call__`` through :func:`forward_loop_contrast`.
+    """
+
+    def __init__(
+        self,
+        lm: Any,
+        *,
+        strength: float,
+        mode: str = DEFAULT_LOOP_CONTRAST_MODE,
+        alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+    ):
+        self._lm = lm
+        self._strength = float(strength)
+        self._mode = mode
+        self._alpha = float(alpha)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm, name)
+
+    def __call__(
+        self,
+        inputs: Any = None,
+        inputs_embeds: Any = None,
+        cache: Any = None,
+        return_hidden: bool = False,
+        return_shared_kv: bool = False,
+        skip_logits: bool = False,
+        capture_layer_ids: Any = None,
+        speculative_verify: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        return forward_loop_contrast(
+            self._lm,
+            inputs=inputs,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            strength=self._strength,
+            mode=self._mode,
+            alpha=self._alpha,
+            skip_logits=skip_logits,
+            return_hidden=return_hidden,
+            return_shared_kv=return_shared_kv,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=speculative_verify,
+            **kwargs,
+        )
+
+
+def wrap_language_model(
+    lm: Any,
+    *,
+    strength: float | None,
+    mode: str = DEFAULT_LOOP_CONTRAST_MODE,
+    alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+) -> Any:
+    """Return a non-mutating LoopCD proxy when ``strength > 0``, else ``lm`` unchanged."""
+    if strength is None or float(strength) <= 0.0:
+        return lm
+    return _LoopContrastProxy(lm, strength=float(strength), mode=mode, alpha=alpha)

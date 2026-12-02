@@ -586,6 +586,7 @@ class UnifiedTextStrategy:
             draft=getattr(self.owner, "_draft", None),
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
+            loop_contrast=effective_request.get('loop_contrast'),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -895,6 +896,7 @@ class VLMVisionStrategy:
             draft=getattr(self.owner, "_draft", None),
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
+            loop_contrast=effective_request.get('loop_contrast'),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -1833,6 +1835,23 @@ class MLXProvider(BaseProvider):
                             raise InvalidGenerationRequest(
                                 f"Model '{self.model_id}' chat template does not support tool calling."
                             )
+
+                    loop_contrast = effective_request.get("loop_contrast")
+                    if loop_contrast is not None and float(loop_contrast) > 0.0:
+                        from .common.loop_cd import model_supports_loop_contrast
+
+                        if self.is_diffusion or not model_supports_loop_contrast(self.model):
+                            if request.loop_contrast is not None and float(request.loop_contrast) > 0.0:
+                                raise InvalidGenerationRequest(
+                                    f"Model '{self.model_id}' does not support loop_contrast decoding "
+                                    "(requires a looped-transformer MLX model)."
+                                )
+                            logging.warning(
+                                "stored loop_contrast=%s ignored on non-looped model '%s'",
+                                loop_contrast,
+                                self.model_id,
+                            )
+                            effective_request.pop("loop_contrast", None)
 
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.

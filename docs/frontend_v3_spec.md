@@ -184,7 +184,9 @@ backend):**
   a generic "bind control to settings key" helper instead of v2's per-control `createEl` chains +
   per-param null-branching + full-panel-rebuild-on-reset.
 - Params: temperature, max_tokens, top_p, top_k (core); min_p, repetition_penalty, repetition_context_size,
-  presence_penalty, seed (advanced); enable_thinking (advanced checkbox, shown only if model caps include
+  presence_penalty, loop_contrast (advanced number, v2.0.288, shown only if model caps include `loop_contrast`,
+  blank = off: contrasts final vs prior loop pass on looped MLX models and disables speculative drafting while
+  active), seed (advanced); enable_thinking (advanced checkbox, shown only if model caps include
   `thinking`; unchecking sets `null` not `false`); reasoning_effort (advanced SELECT, v1.71.1, shown only if
   model caps include `reasoning_effort` — a capability distinct from `thinking`, because the two come apart:
   Qwen3.5's template reads enable_thinking and never reasoning_effort, gpt-oss/harmony the exact reverse.
@@ -355,7 +357,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   meant accepted/drafted on gguf and accepted/emitted on MLX).
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
-  repetition_context_size?, presence_penalty?, seed?, thinking?,
+  repetition_context_size?, presence_penalty?, loop_contrast?, seed?, thinking?,
   reasoning_effort?, stream?}`. `system` is TOP-LEVEL (no system role in the array); `thinking`
   is the Messages spelling of `enable_thinking` (same tri-state — v3 derives
   the rename in `messagesParams()`, settings.js, never a second bag). It also

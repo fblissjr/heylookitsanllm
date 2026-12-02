@@ -1880,6 +1880,14 @@ class LlamaServerProvider(BaseProvider):
             thinking_capable=self.thinking_capable,
             thinking=self.thinking_controls)
 
+        loop_contrast = merged.get("loop_contrast")
+        if loop_contrast is not None and float(loop_contrast) > 0.0:
+            raise InvalidGenerationRequest(
+                f"Model '{self.model_id}' is served by gguf (llama-server), which "
+                "does not support loop_contrast decoding. Omit loop_contrast or "
+                "set it to 0."
+            )
+
         payload = {
             "model": self.model_id,
             "messages": [self._wire_message(m) for m in request.messages],

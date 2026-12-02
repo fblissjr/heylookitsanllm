@@ -107,6 +107,14 @@ class ChatRequest(BaseModel):
 
     # Additional sampler parameters
     presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0, description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).")
+    loop_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description="Loop Contrastive Decoding strength (0 = off) for looped-transformer MLX "
+                    "models (requires the `loop_contrast` capability). Contrasts the final loop "
+                    "pass against the prior pass to sharpen voice and reasoning; disables "
+                    "speculative drafting while active. Refused with 400 on models that do not "
+                    "support it.",
+    )
 
     # Structured output: the JSON schema the REPLY must match (the Messages
     # wire's `response_format`, normalized). None = free text; {} = any JSON
@@ -449,6 +457,16 @@ class MLXModelConfig(BaseModel):
             "turns and their end-of-turn tokens -- a prompt-cache hit only the "
             "uncached suffix, an image request only the reply. gguf differs by "
             "engine design: llama.cpp also counts the tail of the prompt."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    loop_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description=(
+            "Per-model default Loop Contrastive Decoding strength (0 or unset = off) "
+            "for looped-transformer MLX models (e.g. Inkling-2-Mini). Contrasts the "
+            "final loop pass against the prior pass to sharpen voice and reasoning; "
+            "disables speculative drafting while active. Ignored with a warning on "
+            "non-looped models; a request field overrides this (send 0 to disable "
+            "and keep speculative drafting active)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     # In-flight + queued requests admitted before 503 backpressure. Consumed
     # by the generation gate (process-wide; the first provider created wins).

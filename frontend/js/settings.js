@@ -41,6 +41,9 @@ export const PARAM_META = {
   repetition_context_size: { label: 'Repetition context', type: 'number', min: 1, max: 8192, step: 1, section: 'advanced',
                              note: 'Tokens the penalties look back over (on gguf, the prompt\'s tail too).' },
   presence_penalty:        { label: 'Presence penalty', type: 'number', min: 0, max: 2, step: 0.01, section: 'advanced' },
+  loop_contrast:           { label: 'Loop contrast', type: 'number', min: 0, max: 1.5, step: 0.05, section: 'advanced',
+                             requiresCap: 'loop_contrast', blank: 'off',
+                             note: 'Adaptive contrast between final and prior loop passes (try 0.75–1.0) to sharpen voice and reasoning; disables speculative drafting while active.' },
   seed:                    { label: 'Seed', type: 'number', min: 0, max: Number.MAX_SAFE_INTEGER, step: 1, section: 'advanced' },
 };
 

@@ -290,6 +290,11 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         ):
             capabilities.append("tools")
 
+        if getattr(config, "model_path", None):
+            from heylook_llm.providers.common.loop_cd import checkpoint_supports_loop_contrast
+            if checkpoint_supports_loop_contrast(str(config.model_path)):
+                capabilities.append("loop_contrast")
+
     # GGUF via llama-server subprocess. Thinking and depth come from the
     # IN-FORCE template (plan W2), which is not always the embedded one
     # `supports_thinking` was read from at discovery: an override or a

@@ -500,6 +500,7 @@ def drafting_blocker(
     draft_kind: Optional[str] = None,
     prompt_tokens: int = 0,
     draft_max_context: Optional[int] = None,
+    loop_contrast: Optional[float] = None,
 ) -> Optional[str]:
     """Why this request cannot draft, or None when it can.
 
@@ -511,9 +512,12 @@ def drafting_blocker(
     ``repetition_penalty``) draft when ``draft_kind == "mtp"`` and execute
     per verification position inside ``PATCH_MTP_B1_WALK``. A thinking
     budget drafts directly (``mlx-vlm#2641``), non-greedy MTP sampling uses
-    lossless rejection sampling or sequential per-position draws, and
+    lossless rejection sampling or sequential per-position draws,
     ``draft_max_context`` skips drafting once the rendered prompt exceeds
-    that token count."""
+    that token count, and ``loop_contrast > 0`` disables drafting because
+    the target distribution shifts away from the pass-R drafter."""
+    if loop_contrast is not None and float(loop_contrast) > 0.0:
+        return f"loop_contrast decoding is active (loop_contrast={float(loop_contrast):g})"
     if processors:
         if not (
             draft_kind == "mtp"
@@ -555,6 +559,7 @@ def generate(
     draft=None,
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
+    loop_contrast: Optional[float] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
 
@@ -604,6 +609,7 @@ def generate(
             draft_kind=draft[1],
             prompt_tokens=n,
             draft_max_context=draft_max_context,
+            loop_contrast=loop_contrast,
         )
         if blocker is None:
             drafting = True
@@ -640,6 +646,7 @@ def generate(
             draft=draft,
             draft_block_size=draft_block_size,
             draft_max_context=draft_max_context,
+            loop_contrast=loop_contrast,
         )
         return
 
@@ -665,7 +672,9 @@ def generate(
         raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
         sampler._heylook_mtp_penalties = (raw_procs, mtp_gen_tokens)
         bg_kwargs["greedy_sampling"] = False
-    bg = BatchGenerator(model.language_model, processor, **bg_kwargs)
+    from . import loop_cd as _loop_cd
+    bg_lm = _loop_cd.wrap_language_model(model.language_model, strength=loop_contrast)
+    bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
     detok = None
     salt, boundaries = None, []
     try:

@@ -58,7 +58,14 @@ globalThis.document = {
   createTextNode: (text) => new FakeNode('#text', String(text)),
 };
 
-const { buildSettingsPanel, resetSettings } = await import('../../frontend/js/settings.js');
+const {
+  buildSettingsPanel,
+  messagesParams,
+  reconcileSettings,
+  resetSettings,
+  samplerParams,
+  setSetting,
+} = await import('../../frontend/js/settings.js');
 
 function optionPairs(panel) {
   const sel = panel.find((n) => n.id === 'set-enable_thinking');
@@ -146,4 +153,33 @@ test('switch + depth model still respects enable_thinking default false and true
   ]);
   const onSub = onPanel.find((n) => n.className.includes('settings-row--sub'));
   assert.equal(onSub.hidden, false);
+});
+
+test('loop_contrast is capability-gated, flows onto /v1/messages, and reconciles off non-looped models', () => {
+  resetSettings();
+  const plainPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking'],
+    modelDefaults: {},
+  });
+  assert.equal(plainPanel.find((n) => n.id === 'set-loop_contrast'), null);
+
+  const loopedPanel = buildSettingsPanel({
+    caps: ['chat', 'reasoning_effort', 'loop_contrast'],
+    modelDefaults: {},
+  });
+  const input = loopedPanel.find((n) => n.id === 'set-loop_contrast');
+  assert.ok(input, 'expected #set-loop_contrast on looped model');
+  assert.equal(input.placeholder, 'off');
+
+  setSetting('loop_contrast', 0.85);
+  const loopedModel = { caps: ['chat', 'loop_contrast'], thinking: null };
+  const plainModel = { caps: ['chat'], thinking: null };
+  assert.equal(samplerParams(loopedModel).loop_contrast, 0.85);
+  assert.equal(messagesParams(loopedModel).loop_contrast, 0.85);
+  assert.equal(samplerParams(plainModel).loop_contrast, undefined);
+
+  const dropped = reconcileSettings(plainModel);
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].key, 'loop_contrast');
+  assert.equal(samplerParams(loopedModel).loop_contrast, undefined);
 });

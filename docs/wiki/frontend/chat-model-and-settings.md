@@ -613,7 +613,7 @@ Trigger: `startStream` ([chat-generation.md](chat-generation.md)).
 Steps, this area's part:
 1. `overrides = { model: s.modelSelect.value, ...samplerParams(currentModel(ctx)) }`, built before the flush.
 2. `Promise.allSettled([s.paramsBinder.flush(), s.promptSection.flush()])`, then launch while the stream is still current.
-3. Server side (`_build_chat_request`): the system prompt is the stored `conv.system_prompt`; params are `{ ...conv.params, ...overrides }` filtered to `REQUEST_SAMPLER_FIELDS`, with `enable_thinking`, `reasoning_effort` and `thinking_budget_tokens` dropped when the model lacks `thinking`, `reasoning_effort` or `thinking_budget`, and a depth the template does not offer dropped by `check_depth`. `overrides.model` picks the model; the generate route does not write it to the conversation's `model_id` (only `commitModelSwitch`'s PUT and the create do).
+3. Server side (`_build_chat_request`): the system prompt is the stored `conv.system_prompt`; params are `{ ...conv.params, ...overrides }` filtered to `REQUEST_SAMPLER_FIELDS`, with `enable_thinking`, `reasoning_effort`, `thinking_budget_tokens` and `loop_contrast` dropped when the model lacks `thinking`, `reasoning_effort`, `thinking_budget` or `loop_contrast`, and a depth the template does not offer dropped by `check_depth`. `overrides.model` picks the model; the generate route does not write it to the conversation's `model_id` (only `commitModelSwitch`'s PUT and the create do).
 
 ### Composer prompt preview
 

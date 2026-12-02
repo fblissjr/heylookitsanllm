@@ -213,6 +213,7 @@ async function main() {
     const chatModels = (await api('GET', '/v1/models')).data.filter((m) => !m.engine?.embedding && m.id !== MODEL);
     const otherModel = chatModels[0]?.id ?? null;
     const blindModel = chatModels.find((m) => !(m.capabilities ?? []).includes('vision'))?.id ?? null;
+    const loopModel = chatModels.find((m) => (m.capabilities ?? []).includes('loop_contrast'))?.id ?? null;
     const convA = await api('POST', '/v1/conversations', { title: 'A check', model_id: MODEL, params: PARAMS });
     await api('POST', `/v1/conversations/${convA.id}/messages`, { role: 'user', content: 'first in A' });
 
@@ -612,6 +613,47 @@ async function main() {
       await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
       assert(await page.js(() => document.querySelector('.chat__prompt-preview').hidden === false),
         'the Escape that closed the drawer also closed the prompt preview');
+    });
+
+    await suite.check('settings: loop_contrast shows only on looped models and reconciles off on switch', async () => {
+      await selectConv(page, convB);
+      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open');
+      const hiddenOnPlain = await page.js(() => document.getElementById('set-loop_contrast') === null);
+      assert(hiddenOnPlain, `loop_contrast control appeared on non-looped model ${MODEL}`);
+      await page.press('Escape');
+      await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
+
+      if (!loopModel) skip('no loop_contrast-capable model is configured on this server');
+      await chooseModel(page, loopModel);
+      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open on looped model');
+      const inputState = await page.js(() => {
+        const el = document.getElementById('set-loop_contrast');
+        return el ? { placeholder: el.placeholder, min: el.min, max: el.max } : null;
+      });
+      assert(inputState !== null, `loop_contrast control missing on looped model ${loopModel}`);
+      await page.js(() => {
+        const el = document.getElementById('set-loop_contrast');
+        el.value = '0.85';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.press('Escape');
+      await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
+      // Wait for debounced params PUT to persist.
+      await sleep(600);
+      const saved = await api('GET', `/v1/conversations/${convB.id}`);
+      assert(saved.params?.loop_contrast === 0.85,
+        `expected saved loop_contrast=0.85, got ${JSON.stringify(saved.params)}`);
+
+      // Switching back to non-looped MODEL must reconcile and drop loop_contrast.
+      await chooseModel(page, MODEL);
+      await page.waitFor(() => /Loop contrast/.test(document.querySelector('.chat__status').textContent),
+        'the droppedNote naming Loop contrast');
+      await sleep(600);
+      const reconciled = await api('GET', `/v1/conversations/${convB.id}`);
+      assert(!('loop_contrast' in (reconciled.params ?? {})),
+        `loop_contrast survived switch to non-looped model: ${JSON.stringify(reconciled.params)}`);
     });
 
     await suite.check('the prompt preview closes when the conversation changes', async () => {

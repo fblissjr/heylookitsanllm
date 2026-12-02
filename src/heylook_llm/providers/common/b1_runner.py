@@ -458,8 +458,10 @@ def generate_b1(
     draft=None,
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
+    loop_contrast: Optional[float] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
+    from . import loop_cd as _loop_cd
     from . import vlm_engine as _ve
     from .generation_core import generated_only
 
@@ -473,6 +475,7 @@ def generate_b1(
         )
 
     lm = model.language_model
+    decode_lm = _loop_cd.wrap_language_model(lm, strength=loop_contrast)
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
         mx.reset_peak_memory()
@@ -494,6 +497,7 @@ def generate_b1(
             draft_kind=draft[1],
             prompt_tokens=n,
             draft_max_context=draft_max_context,
+            loop_contrast=loop_contrast,
         )
         if blocker is None:
             drafting = True
@@ -823,7 +827,7 @@ def generate_b1(
                     final_kw, full_len=tail_len, start=tail_len - 1, stop=tail_len
                 )
                 last_ids = final_ids[:, -1:]
-                prefill_out = lm(
+                prefill_out = decode_lm(
                     last_ids,
                     cache=prompt_cache,
                     inputs_embeds=final_embeds[:, -1:],
@@ -836,7 +840,7 @@ def generate_b1(
                     if out_hidden:
                         draft_prefiller.feed_chunk(last_ids, out_hidden[-1])
             else:
-                prefill_out = lm(
+                prefill_out = decode_lm(
                     final_ids,
                     cache=prompt_cache,
                     inputs_embeds=final_embeds,
@@ -989,7 +993,7 @@ def generate_b1(
                             captured=pregen_fallbacks,
                         )
                     step_in = mx.array([[next_input_tok]], dtype=input_ids.dtype)
-                    out = lm(step_in, cache=prompt_cache, **fwd_kw)
+                    out = decode_lm(step_in, cache=prompt_cache, **fwd_kw)
                     cache_tokens.append(next_input_tok)
 
                     if pending_forced is not None:
