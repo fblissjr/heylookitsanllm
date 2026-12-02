@@ -667,9 +667,13 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
   // became identical, and the resolver went with them.
   //
   // enable_thinking still answers from `modelDefaults` -- the tri-state labels
-  // the MODEL's own default, which does not move when the user picks.
+  // the MODEL's own default, which does not move when the user picks. A depth-
+  // only model (no `thinking` switch capability, e.g. Inkling 2 Mini) always
+  // reports `thinking_default: false`, so reading it there would mislabel the
+  // select "Default (off)" and hide the template's real default level.
   const lookup = (key) => {
-    if (key === 'enable_thinking' || !samplerDefaults) return modelDefaults[key] ?? null;
+    if (key === 'enable_thinking') return caps.includes('thinking') ? (modelDefaults[key] ?? null) : null;
+    if (!samplerDefaults) return modelDefaults[key] ?? null;
     return samplerDefaults[key] ?? null;
   };
   const describe = (key) => defaultText(lookup(key));

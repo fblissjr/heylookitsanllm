@@ -67,3 +67,94 @@ def test_knobs_off_build_no_processors():
     assert processors == []
     _, processors = build({**GLOBAL_SAMPLER_FLOOR, "repetition_penalty": 1.1})
     assert len(processors) == 1
+
+
+class TestTemperatureBeforeTruncation:
+    """Temperature scales logits before top_p / min_p / top_k truncation."""
+
+    def test_high_temperature_opens_top_p_nucleus_on_peaked_logits(self):
+        """At T=1.0 token 0 holds >0.95 mass, so truncating before temperature
+        would collapse T=2.0 to argmax. Scaling first keeps the tail alive."""
+        from heylook_llm.providers.common.samplers import build
+
+        logits = mx.array([[4.5, 0.5, 0.0, -0.5]], dtype=mx.float32)
+        lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+        s_t1, _ = build({"temperature": 1.0, "top_p": 0.95, "min_p": 0.0, "top_k": 0})
+        p_t1, _ = s_t1._heylook_spec_probs(lp, already_logprobs=True)
+        assert p_t1[0, 0].item() == pytest.approx(1.0)
+        assert p_t1[0, 1].item() == pytest.approx(0.0)
+
+        s_t2, _ = build({"temperature": 2.0, "top_p": 0.95, "min_p": 0.0, "top_k": 0, "seed": 7})
+        p_t2, _ = s_t2._heylook_spec_probs(lp, already_logprobs=True)
+        probs = p_t2[0].tolist()
+        assert sum(probs) == pytest.approx(1.0, abs=1e-5)
+        assert probs[0] < 0.80
+        assert probs[1] > 0.05
+
+        draws = [int(s_t2(lp).item()) for _ in range(80)]
+        assert any(tok != 0 for tok in draws)
+
+    def test_low_temperature_sharpens_before_top_p_truncation(self):
+        """Low temperature shrinks the nucleus rather than keeping T=1.0 tail tokens."""
+        from heylook_llm.providers.common.samplers import build
+
+        logits = mx.array([[2.0, 1.5, 1.0, 0.0]], dtype=mx.float32)
+        lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+        s_low, _ = build({"temperature": 0.3, "top_p": 0.95, "min_p": 0.0, "top_k": 0})
+        p_low, _ = s_low._heylook_spec_probs(lp, already_logprobs=True)
+        probs = p_low[0].tolist()
+        assert probs[0] > 0.75
+        assert probs[1] > 0.10
+        assert probs[3] == pytest.approx(0.0)
+
+    def test_temperature_scales_before_min_p(self):
+        """Raising temperature rescues tokens that fall below min_p at T=1.0."""
+        from heylook_llm.providers.common.samplers import build
+
+        logits = mx.array([[4.0, 0.0, -1.0]], dtype=mx.float32)
+
+        s_t1, _ = build({"temperature": 1.0, "top_p": 1.0, "min_p": 0.05, "top_k": 0})
+        p_t1, _ = s_t1._heylook_spec_probs(logits, already_logprobs=False)
+        assert p_t1[0, 1].item() == pytest.approx(0.0)
+
+        s_t2, _ = build({"temperature": 2.0, "top_p": 1.0, "min_p": 0.05, "top_k": 0})
+        p_t2, _ = s_t2._heylook_spec_probs(logits, already_logprobs=False)
+        assert p_t2[0, 1].item() > 0.05
+
+    @pytest.mark.parametrize("top_p", [0.95, 1.0], ids=["with-top-p", "untruncated"])
+    def test_raw_logits_and_logprobs_are_shift_invariant_for_coupled_drafting(self, top_p):
+        """DSpark passes raw logits while target verification passes logprobs;
+        both must yield identical probabilities and identical seeded draws, even
+        when raw logits exceed float32 exp() overflow."""
+        from heylook_llm.providers.common.samplers import build
+
+        raw = mx.array([[122.0, 121.0, 120.0, 118.5]], dtype=mx.float32)
+        lp = raw - mx.logsumexp(raw, axis=-1, keepdims=True)
+
+        sampler, _ = build({"temperature": 1.5, "top_p": top_p, "min_p": 0.0, "top_k": 0})
+        p_raw, _ = sampler._heylook_spec_probs(raw, already_logprobs=False)
+        p_lp, _ = sampler._heylook_spec_probs(lp, already_logprobs=True)
+        assert p_raw[0].tolist() == pytest.approx(p_lp[0].tolist(), abs=1e-5)
+
+        mx.random.seed(42)
+        draws_raw = [int(sampler(raw).item()) for _ in range(32)]
+        mx.random.seed(42)
+        draws_lp = [int(sampler(lp).item()) for _ in range(32)]
+        assert draws_raw == draws_lp
+
+    def test_greedy_and_open_sampling_edges(self):
+        """Greedy keeps _heylook_greedy without _heylook_spec_probs; top_k >= vocab
+        is a no-op; open sampling (top_p=1, min_p=0, top_k=0) keeps all tokens."""
+        from heylook_llm.providers.common.samplers import build
+
+        logits = mx.array([[1.0, 3.0, 2.0, 0.5]], dtype=mx.float32)
+        greedy, _ = build({"temperature": 0.0, "top_p": 0.95, "min_p": 0.1, "top_k": 1})
+        assert greedy._heylook_greedy is True
+        assert not hasattr(greedy, "_heylook_spec_probs")
+        assert int(greedy(logits).item()) == 1
+
+        open_s, _ = build({"temperature": 1.0, "top_p": 1.0, "min_p": 0.0, "top_k": 50})
+        p_open, _ = open_s._heylook_spec_probs(logits, already_logprobs=False)
+        assert all(v > 0.0 for v in p_open[0].tolist())

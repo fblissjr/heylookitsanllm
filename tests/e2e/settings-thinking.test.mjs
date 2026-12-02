@@ -1,0 +1,149 @@
+// Unit tests for frontend/js/settings.js thinking control labeling (especially
+// depth-only models without an `enable_thinking` switch, like Inkling 2 Mini).
+// Run with:
+//   node --test tests/e2e/settings-thinking.test.mjs
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+class FakeNode {
+  constructor(tag = '#text', text = '') {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.listeners = {};
+    this._classes = new Set();
+    this.classList = {
+      toggle: (cls, force) => {
+        if (force === undefined) {
+          if (this._classes.has(cls)) this._classes.delete(cls);
+          else this._classes.add(cls);
+        } else if (force) this._classes.add(cls);
+        else this._classes.delete(cls);
+      },
+      contains: (cls) => this._classes.has(cls),
+    };
+    this.id = '';
+    this.value = '';
+    this.hidden = false;
+    this.title = '';
+    this.textContent = text;
+    this.placeholder = '';
+    this.className = '';
+    this.type = '';
+    this.open = false;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  append(...nodes) { this.children.push(...nodes); }
+  find(pred) {
+    if (pred(this)) return this;
+    for (const child of this.children) {
+      const hit = child.find?.(pred);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  findAll(pred, out = []) {
+    if (pred(this)) out.push(this);
+    for (const child of this.children) child.findAll?.(pred, out);
+    return out;
+  }
+}
+
+globalThis.Node = FakeNode;
+globalThis.document = {
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (text) => new FakeNode('#text', String(text)),
+};
+
+const { buildSettingsPanel, resetSettings } = await import('../../frontend/js/settings.js');
+
+function optionPairs(panel) {
+  const sel = panel.find((n) => n.id === 'set-enable_thinking');
+  assert.ok(sel, 'expected #set-enable_thinking select');
+  return sel.findAll((n) => n.tagName === 'OPTION').map((o) => [
+    o.value,
+    o.children.map((c) => c.textContent).join(''),
+  ]);
+}
+
+test('depth-only closed-enum model (Inkling 2 Mini) labels template default, not off', () => {
+  resetSettings();
+  const panel = buildSettingsPanel({
+    caps: ['chat', 'vision', 'reasoning_effort', 'tools', 'thinking_budget'],
+    // Server always sends thinking_default=false when `thinking` cap is absent.
+    modelDefaults: { enable_thinking: false },
+    samplerDefaults: { temperature: 1.0, top_p: 1.0, enable_thinking: false },
+    samplerSources: { temperature: 'model', top_p: 'model' },
+    thinking: {
+      origin: 'chat_template.jinja',
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+        default: 'high',
+        unknown: 'raises',
+        off: [],
+        changes_prefix: true,
+      },
+    },
+  });
+
+  assert.deepEqual(optionPairs(panel), [
+    ['', 'Default (high)'],
+    ['level:none', 'none'],
+    ['level:minimal', 'minimal'],
+    ['level:low', 'low'],
+    ['level:medium', 'medium'],
+    ['level:high', 'high (default)'],
+    ['level:xhigh', 'xhigh'],
+  ]);
+
+  const budgetInput = panel.find((n) => n.id === 'set-thinking_budget_tokens');
+  assert.ok(budgetInput, 'expected thinking budget sub-row');
+  const budgetRow = panel.find((n) => n.className.includes('settings-row--sub'));
+  assert.equal(budgetRow.hidden, false, 'sub-row must stay visible when model defaults to high');
+});
+
+test('switch + depth model still respects enable_thinking default false and true', () => {
+  const depth = {
+    variable: 'reasoning_effort',
+    values: ['low', 'medium', 'high'],
+    default: 'medium',
+    unknown: 'raises',
+    off: [],
+  };
+
+  resetSettings();
+  const offPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
+    modelDefaults: { enable_thinking: false },
+    thinking: { origin: 'chat_template.jinja', depth },
+  });
+  assert.deepEqual(optionPairs(offPanel), [
+    ['', 'Default (off)'],
+    ['off', 'Off'],
+    ['level:low', 'low'],
+    ['level:medium', 'medium'],
+    ['level:high', 'high'],
+  ]);
+  const offSub = offPanel.find((n) => n.className.includes('settings-row--sub'));
+  assert.equal(offSub.hidden, true);
+
+  resetSettings();
+  const onPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
+    modelDefaults: { enable_thinking: true },
+    thinking: { origin: 'chat_template.jinja', depth },
+  });
+  assert.deepEqual(optionPairs(onPanel), [
+    ['', 'Default (medium)'],
+    ['off', 'Off'],
+    ['level:low', 'low'],
+    ['level:medium', 'medium (default)'],
+    ['level:high', 'high'],
+  ]);
+  const onSub = onPanel.find((n) => n.className.includes('settings-row--sub'));
+  assert.equal(onSub.hidden, false);
+});

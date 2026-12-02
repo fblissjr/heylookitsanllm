@@ -2169,7 +2169,8 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
   exact `x_draft == x_target` rejection throws away valid high-probability drafts
   even when draft distribution `q` agrees closely with target distribution `p`.
   `samplers.build` therefore exposes `_heylook_greedy` and `_heylook_spec_probs`
-  (`top_p` -> `min_p` -> `top_k` -> temperature softmax), `_HeylookGemma4DraftModel.draft_block`
+  (temperature -> `top_p` -> `min_p` -> `top_k` -> softmax, shared with
+  `sampler` via `_scale_and_truncate`), `_HeylookGemma4DraftModel.draft_block`
   always clears stale `_heylook_pending_draft` on entry before attaching fresh
   `(draft_tokens, q_probs)`, and `PATCH_MTP_B1_WALK` consumes and clears
   `_heylook_pending_draft` on entry to run fused Leviathan rejection sampling
@@ -2192,6 +2193,20 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
   force implicit Metal copy kernels before `.reshape(B, T, H, D)`, adding overhead
   rather than saving memory traffic. Keep separate Q/K/V projections unless the
   kernel writes disjoint contiguous head slices directly.
+- **MLX sampling applies temperature before `top_p` / `min_p` / `top_k` (`v2.0.287`).**
+  `mlx_vlm.sample_utils.make_sampler` runs `apply_top_p` and `apply_min_p` at
+  unscaled `T=1.0` before `categorical_sampling` divides by `temp`. On peaked
+  logits where the top token already holds `>= top_p` mass (such as Inkling 2
+  Mini under `GLOBAL_SAMPLER_FLOOR`'s `top_p = 0.95`), `apply_top_p` masked
+  every alternative to `-inf` and turned any higher `temperature` into a no-op;
+  it also left raw-logit drafter callers (`dspark.py`) vulnerable to float32
+  `exp()` overflow inside `apply_top_p`. `providers/common/samplers.build`
+  therefore runs `_scale_and_truncate` (`float32` scaling by `1 / temp`, then
+  `logsumexp` normalization before `apply_top_p`, then `apply_min_p` and
+  `apply_top_k`) for both `sampler` and `_heylook_spec_probs`, matching
+  `mlx_vlm.sample_utils.top_p_sampling`, HuggingFace transformers, and vLLM
+  while preserving coupled Gumbel-max RNG sync across raw-logit drafters and
+  logprob target verification.
 - **Cross-family `bind_mtp_drafter` and `_seed_token` capture.** Non-Gemma MTP
   drafters (`qwen3_5_mtp`, `glm_moe_dsa_mtp`, `ernie5_5_mtp`, `inkling_mtp`) do
   not use `_HeylookGemma4DraftModel`. `mlx_vlm_patches.bind_mtp_drafter` wraps

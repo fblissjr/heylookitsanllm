@@ -2,10 +2,18 @@
 """
 Why this file exists:
 This module centralizes the creation of sampler and logits processor functions
-for every MLX model, from mlx-vlm's ``sample_utils`` (the engine's own; for
-every knob heylook sends it samples identically to mlx-lm's, checked with seeded
-runs when mlx-lm was dropped in plan W10 stage 3). It acts as a single source
-of truth for sampling logic.
+for every MLX model, using mlx-vlm's ``sample_utils`` primitives. It acts as a
+single source of truth for sampling logic across single-token decode, DFlash /
+DSpark coupled sampling, and MTP Leviathan rejection sampling.
+
+For ``temperature > 0``, temperature scaling runs BEFORE ``top_p`` / ``min_p``
+/ ``top_k`` truncation (matching ``mlx_vlm.sample_utils.top_p_sampling``,
+HuggingFace transformers, and vLLM). ``mlx_vlm.sample_utils.make_sampler``
+applies ``top_p`` and ``min_p`` at unscaled T=1.0 before dividing by
+temperature, which collapses peaked distributions to argmax when ``top_p < 1``
+regardless of how high ``temperature`` is set. Normalizing before ``top_p``
+also keeps raw-logit callers (such as DSpark/DFlash drafters) shift-invariant
+with logprob callers (target verification and AR decode).
 
 A key absent from ``params`` falls back to the shared sampler floor
 (``heylook_llm.samplers.GLOBAL_SAMPLER_FLOOR``), never to a copy of some
@@ -95,14 +103,8 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     min_p = float(params.get("min_p", GLOBAL_SAMPLER_FLOOR["min_p"]) or 0.0)
     top_k = int(params.get("top_k", GLOBAL_SAMPLER_FLOOR["top_k"]) or 0)
 
-    base_sampler = make_sampler(
-        temp=temp,
-        top_p=top_p,
-        min_p=min_p,
-        top_k=top_k,
-    )
-    if temp == 0.0:
-        sampler = base_sampler
+    if temp <= 0.0:
+        sampler = make_sampler(temp=0.0)
         sampler._heylook_greedy = True
         sampler._heylook_mtp_penalties = None
     else:
@@ -115,20 +117,29 @@ def build(params: dict) -> tuple[callable, list[callable]]:
 
         eff_temp = clamp_temperature(temp)
         inv_temp = 1.0 / eff_temp
+        use_top_p = 0.0 < top_p < 1.0
+        use_min_p = min_p != 0.0
+        use_top_k = top_k > 0
+
+        def _scale_and_truncate(x: mx.array) -> mx.array:
+            scaled = x.astype(mx.float32)
+            if inv_temp != 1.0:
+                scaled = scaled * inv_temp
+            if use_top_p:
+                # Temperature-scaled logprobs before nucleus truncation: high
+                # temp opens the nucleus on peaked logits, and raw logits from
+                # drafters cannot overflow exp() inside apply_top_p.
+                scaled = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+                scaled = apply_top_p(scaled, top_p)
+            if use_min_p:
+                scaled = apply_min_p(scaled, min_p, 1)
+            if use_top_k and top_k < scaled.shape[-1]:
+                scaled = apply_top_k(scaled, top_k)
+            return scaled
 
         def _spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
-            lp = (
-                logits_or_lp
-                if already_logprobs
-                else (logits_or_lp - mx.logsumexp(logits_or_lp, axis=-1, keepdims=True))
-            )
-            if 0.0 < top_p < 1.0:
-                lp = apply_top_p(lp, top_p)
-            if min_p != 0.0:
-                lp = apply_min_p(lp, min_p, 1)
-            if top_k > 0:
-                lp = apply_top_k(lp, top_k)
-            scaled = lp.astype(mx.float32) * inv_temp
+            del already_logprobs
+            scaled = _scale_and_truncate(logits_or_lp)
             return mx.softmax(scaled, axis=-1), scaled
 
         def sampler(x: mx.array) -> mx.array:
@@ -142,7 +153,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                     tok = tok[:, None]
                 captured.append(q_p)
                 return tok
-            return base_sampler(x)
+            return mx.random.categorical(_scale_and_truncate(x))
 
         sampler._heylook_greedy = False
         sampler._heylook_pending_draft = None
