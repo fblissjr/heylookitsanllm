@@ -274,8 +274,10 @@ class TestLoopContrastWiringAndGuards:
                     [0.5, 0.5, -0.5, 0.5],
                     [-2.0, -2.0, -2.0, -2.0],
                 ], dtype=mx.float32)
+                self.head_calls: list[tuple[int, ...]] = []
 
             def _logits_from_norm(self, h):
+                self.head_calls.append(tuple(h.shape))
                 return h @ self._w.T
 
             def __call__(self, inputs=None, **kwargs):
@@ -288,12 +290,16 @@ class TestLoopContrastWiringAndGuards:
         out_adapt = forward_loop_contrast(lm, inp, cache=caches, strength=1.0, mode="adaptive_alpha")
         mx.eval(out_adapt.logits)
         assert out_adapt.logits.shape == (1, 1, 6)
+        # adaptive_alpha batches [h3_last, hr_last] into ONE lm_head call (T=2).
+        assert lm.head_calls == [(1, 2, 4)]
         # Coda caches (visits 8, 9) must have advanced by EXACTLY 1 (P2 rollback worked!).
         assert [c.offset for c in caches] == [1] * 10
         # Token 5 has tiny probability under P3 -> masked by alpha=0.05 floor!
         assert float(out_adapt.logits[0, 0, 5].item()) <= -1e8
 
+        lm.head_calls.clear()
         out_pc = forward_loop_contrast(lm, inp, cache=caches, strength=0.5, mode="post_coda")
         mx.eval(out_pc.logits)
         assert out_pc.logits.shape == (1, 1, 6)
+        assert lm.head_calls == [(1, 1, 4)]
         assert [c.offset for c in caches] == [2] * 10

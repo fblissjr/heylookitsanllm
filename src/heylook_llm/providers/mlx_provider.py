@@ -1243,13 +1243,15 @@ class MLXProvider(BaseProvider):
                      else f"{kind} drafter {draft_path.name}")
             if kind == "mtp":
                 skipped_note = (
-                    "structured output, logit bias or prompts past draft_max_context "
-                    "run without it (penalties and thinking budgets draft)"
+                    "structured output, logit bias, loop_contrast > 0 or prompts "
+                    "past draft_max_context run without it (penalties and thinking "
+                    "budgets draft)"
                 )
             else:
                 skipped_note = (
-                    "a request with a penalty, logit bias, structured output or a "
-                    "prompt past draft_max_context runs without it"
+                    "a request with a penalty, logit bias, structured output, "
+                    "loop_contrast > 0 or a prompt past draft_max_context runs "
+                    "without it"
                 )
             return Fact(value=True, provenance="observed", source=f"{where} loaded; {skipped_note}")
         return Fact(value=False, provenance="observed",

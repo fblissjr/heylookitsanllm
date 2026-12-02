@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.289] - 2026-12-02
+
+Batched single-`lm_head` optimization and observability/doc polish for `loop_contrast`:
+- **Batched `lm_head` in `adaptive_alpha` (`src/heylook_llm/providers/common/loop_cd.py`)**: concatenated `[h3_last, hr_last]` along the sequence axis (`T = 2`, staying inside Inkling's cached FP32 `_logits_from_norm` fast path `B * T <= 15`) so pass `R` and pass `R - 1` logits compute in one unembedding pass instead of streaming the ~2 GB FP32 matrix twice per decode step.
+- **Engine report & docs (`src/heylook_llm/providers/mlx_provider.py`, `docs/architecture/sharp_edges.md`)**: updated `MLXProvider._spec_in_force()` to list `loop_contrast > 0` among the speculative-drafting skip conditions, and recorded the LoopCD invariants (post-coda on SparseMoE, `mx.eval(href)` inside `start_speculative_cache`, `BatchGenerator` `n_to_process` bypass, and batched `T=2` `lm_head`) in `docs/architecture/sharp_edges.md`.
+- **Verification**: `tests/unit/test_loop_cd.py` (asserting single `(1, 2, H)` `_logits_from_norm` call) + `tests/unit/test_mlx_provider.py` + `tests/contract/test_engine_contract.py` `53 passed`; live `Inkling-2-Mini` 3-path smoke verified `b1_runner` text (`loop_contrast=1.0`), `VLMVisionStrategy` (1 image + `loop_contrast=1.0`), and `BatchGenerator` (`HEYLOOK_B1_RUNNER=0`, exact greedy parity with `b1_runner` + APC prefix hit). NOT run: full suite (unchanged outside these files), `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.288] - 2026-12-02
 
 Loop Contrastive Decoding (`loop_contrast`) end-to-end across MLX runtime, `/v1/messages`, `/v1/conversations/{id}/generate`, model config, and frontend v3 (for looped-transformer MLX checkpoints such as Inkling 2 Mini):

@@ -287,8 +287,14 @@ def forward_loop_contrast(
         logits = lm._logits_from_norm(normed)
     elif mode == "adaptive_alpha":
         hr_last = href[:, -1:, :].astype(mx.float32)
-        z3 = lm._logits_from_norm(text_model.norm(h3_last).astype(x.dtype)).astype(mx.float32)
-        zr = lm._logits_from_norm(text_model.norm(hr_last).astype(x.dtype)).astype(mx.float32)
+        # Batch pass-R and pass-(R-1) hidden states into ONE lm_head call (T=2
+        # stays inside Inkling's fast cached-FP32 projection path B*T <= 15),
+        # streaming the ~2 GB unembedding matrix once per decode token instead
+        # of twice.
+        h_both = mx.concatenate([h3_last, hr_last], axis=1)
+        z_both = lm._logits_from_norm(text_model.norm(h_both).astype(x.dtype)).astype(mx.float32)
+        z3 = z_both[:, :1, :]
+        zr = z_both[:, 1:, :]
         probs = mx.softmax(z3, axis=-1)
         top2 = mx.topk(probs, k=2, axis=-1)
         margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
