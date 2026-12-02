@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.290] - 2026-12-02
+
+Small `loop_contrast` UI ceiling and API doc sync:
+- **Frontend drawer bound (`frontend/js/settings.js`)**: raised `PARAM_META.loop_contrast.max` from `1.5` to `2` to match Pydantic (`le=2.0`) and `#/models` (under Eq. 4 adaptive margin gating, `1.5–2.0` yields effective contrast `~0.6–0.8`).
+- **API guide (`docs/api_integration.md`)**: listed `loop_contrast` in the `/v1/messages` Knobs and Extensions sections alongside sibling sampler fields.
+- **Verification**: `node --test tests/e2e/*.test.mjs` `23/23`; `node --check frontend/js/settings.js` clean; `tests/contract/test_sampler_roundtrip.py` `6 passed`.
+
 ## [2.0.289] - 2026-12-02
 
 Batched single-`lm_head` optimization and observability/doc polish for `loop_contrast`:
