@@ -31,7 +31,7 @@
 
 import { createPage } from '../page.js';
 import { api } from '../api.js';
-import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard } from '../utils.js';
+import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../utils.js';
 import { PARAM_META } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 import {
@@ -50,6 +50,8 @@ export default createPage({
   async setup(ctx) {
     const s = ctx.state;
     s.presets = [];
+    s.snapshotsByPreset = new Map(); // preset id -> PresetSnapshotInfo[]
+    s.loadedMlxModels = [];          // loaded MLX AdminModelResponse rows
     s.cards = new Map();      // preset id -> its card element
     s.openEditors = new Set(); // ids with an editor or rename box open
     s.dirtyEditors = new Map(); // preset id -> () => boolean
@@ -206,7 +208,19 @@ async function fetchPresets(ctx) {
 async function load(ctx) {
   const s = ctx.state;
   try {
-    s.presets = await fetchPresets(ctx);
+    const [presets, snapRes, adminRes] = await Promise.all([
+      fetchPresets(ctx),
+      api.listPresetSnapshots({ signal: ctx.signal }).catch(() => ({ snapshots: [] })),
+      api.adminListModels({ signal: ctx.signal }).catch(() => ({ models: [] })),
+    ]);
+    s.presets = presets;
+    s.snapshotsByPreset = new Map();
+    for (const snap of (snapRes?.snapshots ?? [])) {
+      const list = s.snapshotsByPreset.get(snap.preset_id) ?? [];
+      list.push(snap);
+      s.snapshotsByPreset.set(snap.preset_id, list);
+    }
+    s.loadedMlxModels = (adminRes?.models ?? []).filter((m) => m.loaded && m.provider === 'mlx');
   } catch (err) {
     if (ctx.alive) status(ctx, `Could not load presets: ${err.message}`, true);
     return;
@@ -323,7 +337,7 @@ function buildCard(ctx, preset) {
     createEl('div', { class: 'preset-card__title' }, [nameEl, tag]),
     actions,
   ]);
-  const body = createEl('div', { class: 'preset-card__body' }, buildReadout(preset));
+  const body = createEl('div', { class: 'preset-card__body' }, buildReadout(ctx, preset));
 
   const card = createEl('article', {
     class: 'preset-card', dataset: { id: preset.id, name: preset.name },
@@ -347,8 +361,8 @@ function buildCard(ctx, preset) {
   return card;
 }
 
-function buildReadout(preset) {
-  return [
+function buildReadout(ctx, preset) {
+  const nodes = [
     createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(preset.params)]),
     carriesPrompt(preset)
       ? createEl('div', { class: 'preset-card__prompt' }, [preset.system_prompt])
@@ -356,6 +370,69 @@ function buildReadout(preset) {
         'Carries no system prompt. Applying it changes the settings and leaves the prompt as it is.',
       ]),
   ];
+  if (carriesPrompt(preset)) {
+    const s = ctx.state;
+    const snaps = s.snapshotsByPreset?.get(preset.id) ?? [];
+    const targetModel = s.loadedMlxModels?.[0] ?? null;
+    const summaryText = snaps.length
+      ? snaps.map((sn) => `${sn.model_id}: ${sn.tokens} tok (${formatBytes(sn.file_bytes)})`).join(' · ')
+      : 'Prefix cache: off';
+
+    const cacheBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm',
+      disabled: !targetModel,
+    }, [targetModel ? `Cache prefix (${targetModel.id})` : 'Cache prefix (load an MLX model)']);
+
+    const clearBtn = snaps.length
+      ? createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Clear cache'])
+      : null;
+
+    cacheBtn.addEventListener('click', async () => {
+      if (!targetModel) return;
+      cacheBtn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
+      status(ctx, `Caching prefix for "${preset.name}" on ${targetModel.id}…`);
+      try {
+        const res = await api.savePresetSnapshot(preset.id, { model_id: targetModel.id });
+        if (!ctx.alive) return;
+        status(ctx, `Cached "${preset.name}" (${res.tokens} tok, ${formatBytes(res.file_bytes)}) for ${res.model_id}.`);
+        await load(ctx);
+      } catch (err) {
+        if (ctx.alive) {
+          status(ctx, `Prefix cache failed: ${err.message}`, true);
+          cacheBtn.disabled = false;
+          if (clearBtn) clearBtn.disabled = false;
+        }
+      }
+    });
+
+    if (clearBtn) {
+      clearBtn.addEventListener('click', async () => {
+        clearBtn.disabled = true;
+        cacheBtn.disabled = true;
+        try {
+          await api.deletePresetSnapshot(preset.id);
+          if (!ctx.alive) return;
+          status(ctx, `Cleared cached prefix for "${preset.name}".`);
+          await load(ctx);
+        } catch (err) {
+          if (ctx.alive) {
+            status(ctx, `Could not clear prefix cache: ${err.message}`, true);
+            clearBtn.disabled = false;
+            cacheBtn.disabled = !targetModel;
+          }
+        }
+      });
+    }
+
+    nodes.push(createEl('div', { class: 'cfg-actions' }, [
+      createEl('span', { class: 'muted small' }, [summaryText]),
+      cacheBtn,
+      clearBtn,
+    ]));
+  }
+  return nodes;
 }
 
 // ---------------------------------------------------------------------------

@@ -326,7 +326,15 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
     // Override box: carry the prompt when the preset has one, otherwise
     // leave whatever the document (or the model's own default) uses.
     const incoming = presetPrompt(preset);
-    if (incoming) setPrompt(incoming);
+    if (incoming) {
+      setPrompt(incoming);
+      const activeModelId = model()?.id;
+      if (activeModelId) {
+        // Best-effort: if a managed disk prefix snapshot exists for this
+        // (preset, model) pair, warm it into RAM silently (404/409 ignored).
+        api.loadPresetSnapshot(preset.id, { model_id: activeModelId }).catch(() => {});
+      }
+    }
     // A draft (no document yet) is stamped too: the page carries it into
     // the document the first send creates.
     setStamp?.(preset.id);

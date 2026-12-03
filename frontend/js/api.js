@@ -132,7 +132,11 @@ const ROUTES = {
   listPresets:       ['GET', () => '/v1/presets'],
   createPreset:      ['POST', () => '/v1/presets', true],
   updatePreset:      ['PUT', (id) => `/v1/presets/${id}`, true],
-  deletePreset:      ['DELETE', (id) => `/v1/presets/${id}`],
+  deletePreset:          ['DELETE', (id) => `/v1/presets/${id}`],
+  listPresetSnapshots:   ['GET', () => '/v1/presets/snapshots'],
+  savePresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`, true],
+  loadPresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot/load`, true],
+  deletePresetSnapshot:  ['DELETE', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`],
 
 
   // notebooks

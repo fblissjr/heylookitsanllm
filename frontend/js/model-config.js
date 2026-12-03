@@ -742,7 +742,7 @@ function buildFitMeter({ model, overrides, onGate }) {
 // Off (unset): prefix cache starts empty on load. On (prefix_snapshot_path set):
 // preloads the saved KV/recurrent state into the prefix cache on load so the
 // first turn matching that prefix skips prefill.
-function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
+export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
   if (model.provider !== 'mlx') return null;
   const pinnedRaw = model.config?.prefix_snapshot_path || null;
   const pinnedName = pinnedRaw ? String(pinnedRaw).split(/[\\/]/).pop() : null;

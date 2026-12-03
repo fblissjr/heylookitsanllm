@@ -2177,6 +2177,153 @@ class MLXProvider(BaseProvider):
             template_sha256=tpl_sha,
         )
 
+    def warm_and_export_prefix_snapshot(
+        self,
+        out_path: Path | str,
+        *,
+        system_prompt: str,
+        reasoning_effort: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
+        preset_id: Optional[str] = None,
+        prompt_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Prefill ONLY a system-prompt prefix and export it as ``heylook_prefix_snapshot_v1``.
+
+        Uses longest-common-token-prefix over two distinct probe user messages so
+        the captured boundary matches EVERY real chat template (including templates
+        that require a user message or fold system text into the first user turn).
+        """
+        if self.model is None or self._apc is None:
+            raise KeyError("prefix snapshot warm: model or APC store not initialized")
+        if self.is_diffusion:
+            raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
+        import hashlib
+        from .common import b1_runner, prefix_cache
+
+        tok = self.get_tokenizer()
+        if tok is None:
+            raise ValueError("Tokenizer unavailable for prefix snapshot warmup")
+
+        eff_depth = reasoning_effort if reasoning_effort is not None else self.config.get("reasoning_effort")
+        eff_think = enable_thinking if enable_thinking is not None else self.config.get("enable_thinking")
+        tinfo = getattr(self, "_template_info", None)
+        depth_var = (tinfo.depth_variable if tinfo is not None else None) or "reasoning_effort"
+
+        def _render_ids(probe_user: str) -> list[int]:
+            msgs = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": probe_user},
+            ]
+            rendered = _apply_chat_template(
+                tok,
+                msgs,
+                enable_thinking=eff_think,
+                depth=eff_depth,
+                depth_var=depth_var,
+                add_generation_prompt=False,
+            )
+            return [int(t) for t in tok.encode(rendered, add_special_tokens=False)]
+
+        ids_a = _render_ids("__HEYLOOK_PREFIX_PROBE_ALPHA__")
+        ids_b = _render_ids("__HEYLOOK_PREFIX_PROBE_BETA__")
+        n_common = 0
+        limit = min(len(ids_a), len(ids_b))
+        while n_common < limit and ids_a[n_common] == ids_b[n_common]:
+            n_common += 1
+        prefix_ids = ids_a[:n_common]
+        if len(prefix_ids) < 16:
+            raise ValueError(
+                f"System prompt shared prefix is too short ({len(prefix_ids)} tokens; need at least 16)"
+            )
+
+        lm = self.model.language_model
+        tpl_body = (tinfo.chat_template or "") if tinfo is not None else ""
+        tpl_sha = hashlib.sha256(tpl_body.encode("utf-8")).hexdigest() if tpl_body else None
+        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        step_size = int(self.config.get("prefill_step_size") or 512)
+
+        b1_blocker = b1_runner.b1_runner_blocker(
+            model=self.model, apc_manager=self._apc, draft=self._draft
+        )
+        backend = "cow_prefix" if b1_blocker is None else "apc_exact"
+        extra_meta: Dict[str, Any] = {"snapshot_backend": backend}
+        if preset_id is not None:
+            extra_meta["preset_id"] = preset_id
+        if prompt_sha256 is not None:
+            extra_meta["prompt_sha256"] = prompt_sha256
+
+        self._gen_gate.acquire()
+        try:
+            caches = lm.make_cache()
+            pos = 0
+            while pos < len(prefix_ids):
+                chunk = prefix_ids[pos : pos + step_size]
+                inp = mx.array([chunk], dtype=mx.int32)
+                lm(inputs=inp, cache=caches)
+                mx.eval([c.state for c in caches if hasattr(c, "state")])
+                pos += len(chunk)
+
+            if b1_blocker is None:
+                store = b1_runner.get_or_create_b1_cache(self._apc)
+                if store is None:
+                    raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
+                if not store.store(prefix_ids, caches):
+                    raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
+                exported = store.export_snapshot(
+                    out_path,
+                    token_ids=prefix_ids,
+                    model_id=self.model_id,
+                    model_type=model_type,
+                    template_sha256=tpl_sha,
+                    extra_manifest=extra_meta,
+                )
+                exported["backend"] = "cow_prefix"
+                return exported
+
+            if not self._apc.store_exact_cache(prefix_ids, caches):
+                raise ValueError("Prefix snapshot was rejected by APC exact cache")
+            return prefix_cache.export_apc_exact_snapshot(
+                self._apc,
+                out_path,
+                token_ids=prefix_ids,
+                model_id=self.model_id,
+                model_type=model_type,
+                template_sha256=tpl_sha,
+                extra_manifest=extra_meta,
+            )
+        finally:
+            self._gen_gate.release()
+
+    def import_prefix_snapshot(self, snap_path: Path | str) -> Dict[str, Any]:
+        """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
+        if self.model is None or self._apc is None:
+            raise KeyError("prefix snapshot import: model or APC store not initialized")
+        import hashlib
+        from .common import b1_runner, prefix_cache
+
+        tinfo = getattr(self, "_template_info", None)
+        tpl_body = (tinfo.chat_template or "") if tinfo is not None else ""
+        tpl_sha = hashlib.sha256(tpl_body.encode("utf-8")).hexdigest() if tpl_body else None
+        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        b1_blocker = b1_runner.b1_runner_blocker(
+            model=self.model, apc_manager=self._apc, draft=self._draft
+        )
+        if b1_blocker is None:
+            store = b1_runner.get_or_create_b1_cache(self._apc)
+            if store is None:
+                raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+            return store.import_snapshot(
+                snap_path,
+                expected_model_type=model_type,
+                expected_template_sha256=tpl_sha,
+            )
+        return prefix_cache.import_apc_exact_snapshot(
+            self._apc,
+            snap_path,
+            expected_model_type=model_type,
+            expected_template_sha256=tpl_sha,
+        )
+
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty APC store and an
         empty vision feature cache. (Until 2026-09-24 the vision features

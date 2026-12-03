@@ -643,8 +643,13 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
 - `GET /` → `{presets:[{id,name,system_prompt,params,created_at,updated_at}], total}` ordered by name.
 - `POST /` (201) `{name, system_prompt?, params?:{}}` → preset. Names unique → 409; blank name → 400.
 - `PUT /{id}` `{name?,system_prompt?,params?}` (only set fields patched; `system_prompt:null` clears;
-  empty→400; rename collision→409) → updated preset.
-- `DELETE /{id}` → `{status:"deleted",id}`.
+  empty→400; rename collision→409; changing `system_prompt` auto-deletes any cached prefix snapshot for `{id}`) → updated preset.
+- `DELETE /{id}` → `{status:"deleted",id}` (also deletes any cached prefix snapshots for `{id}`).
+- **Preset prefix snapshots (MLX, v2.0.296):**
+  - `GET /snapshots` → `{snapshots:[{preset_id,model_id,filename,tokens,layers,file_bytes,prompt_sha256,backend}]}` (reads safetensors headers only).
+  - `POST /{id}/snapshot` body `{model_id}` → prefills only `{id}`'s `system_prompt` on the currently loaded MLX `model_id` (400 if no prompt or non-MLX; 409 if not loaded) and saves a managed `heylook_prefix_snapshot_v1` file under `data/prefix_snapshots/`.
+  - `POST /{id}/snapshot/load` body `{model_id}` → rehydrates an existing managed snapshot for `({id}, model_id)` into the loaded MLX model's prefix cache (404 if none; 409 if unloaded or stale). Called best-effort when applying a prompt-carrying preset in Chat/Notebook.
+  - `DELETE /{id}/snapshot` (optional `?model_id=`) → `{status:"deleted",preset_id,removed}`.
 - **`applied_preset_id` (schema v6, added v1.39.16)** — on conversations AND
   notebooks, the preset a document is running. Written on EXPLICIT actions
   only: Apply and Save stamp it, Del clears it for the active document, and

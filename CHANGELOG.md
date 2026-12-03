@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.296] - 2026-12-03
+
+In-Chat prefix snapshot drawer shortcut and managed Preset prefix snapshots (`GET/POST/DELETE /v1/presets/.../snapshot` + `#/presets` UI + auto-rehydrate on Apply):
+- **Managed preset snapshot store & provider prefill helper (`src/heylook_llm/preset_snapshots.py`, `providers/common/prefix_cache.py`, `providers/mlx_provider.py`, `preset_api.py`)**:
+  - Added `preset_snapshots.py` storing `heylook_prefix_snapshot_v1` files under `data/prefix_snapshots/` (overridable via `HEYLOOK_PRESET_SNAPSHOT_DIR`) with stdlib-only header-only metadata inspection (zero tensor loading on list).
+  - Added `MLXProvider.warm_and_export_prefix_snapshot` (extracting the exact shared system-prompt token prefix via longest-common-prefix over two probe renders, running prefill-only under `_gen_gate`, and exporting through `PrefixCacheStore` or `APCManager`) and `MLXProvider.import_prefix_snapshot`.
+  - Added `GET /v1/presets/snapshots`, `POST /v1/presets/{id}/snapshot`, `POST /v1/presets/{id}/snapshot/load`, and `DELETE /v1/presets/{id}/snapshot`, plus automatic snapshot cleanup whenever `PUT /v1/presets/{id}` changes `system_prompt` or `DELETE /v1/presets/{id}` removes a preset.
+- **Frontend (`frontend/js/api.js`, `model-config.js`, `preset-bar.js`, `pages/chat.js`, `pages/presets.js`)**:
+  - Exported `buildPrefixSnapshotPanel` from `model-config.js` and wired it into the Chat settings drawer (`extras`) for MLX models so text and multi-image chats can save/disable a prefix snapshot without leaving Chat.
+  - Added **Cache prefix** / **Clear cache** controls and cached-size badges on `#/presets` cards carrying a system prompt, and wired `preset-bar.js` `apply()` to best-effort rehydrate a cached preset snapshot into the loaded MLX model when applying a preset.
+- **Docs & tests**: updated `docs/frontend_v3_spec.md` §4 and added `tests/unit/test_preset_snapshots.py`.
+- **Verification**: `tests/unit/test_preset_snapshots.py` (`2 passed` both sandboxed Metal-free and with Metal) + `test_prefix_cache_snapshot.py` + `test_startup_banner.py` + `test_field_keyword_defaults.py` + `tests/contract/test_openapi_conformance.py` + `test_engine_contract.py` (`11 passed`); `node --test tests/e2e/*.test.mjs` `24/24`; `node tests/e2e/run.mjs` `30/30 (1 skipped)` (Chrome 158); `scripts/syntax_check.py` `105/105`. NOT run: full suite, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.295] - 2026-12-03
 
 Admin API & `#/models` UI controls for MLX persistent prefix snapshots, Stage 3B Cartridges plan, and Metal-free `test_loop_cd.py` collection fix:

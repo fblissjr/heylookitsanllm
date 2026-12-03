@@ -1387,6 +1387,7 @@ class PrefixCacheStore:
         model_id: Optional[str] = None,
         model_type: Optional[str] = None,
         template_sha256: Optional[str] = None,
+        extra_manifest: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Serialize a cached prefix entry to a self-contained ``.safetensors`` file.
 
@@ -1474,6 +1475,10 @@ class PrefixCacheStore:
                 "layers": layers_meta,
                 "drafter_layers": drafter_meta,
             }
+            if extra_manifest:
+                for mk, mv in extra_manifest.items():
+                    if mk not in manifest:
+                        manifest[mk] = mv
 
         out_path = Path(str(path)).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1657,6 +1662,7 @@ def export_apc_exact_snapshot(
     model_id: Optional[str] = None,
     model_type: Optional[str] = None,
     template_sha256: Optional[str] = None,
+    extra_manifest: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Export an ``mlx_vlm`` ``APCManager`` exact-cache checkpoint as ``heylook_prefix_snapshot_v1``.
 
@@ -1731,6 +1737,7 @@ def export_apc_exact_snapshot(
         model_id=model_id,
         model_type=model_type,
         template_sha256=template_sha256,
+        extra_manifest=extra_manifest,
     )
     result["backend"] = "apc_exact"
     return result
