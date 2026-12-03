@@ -467,7 +467,30 @@ class MLXModelConfig(BaseModel):
             "disables speculative drafting while active. Ignored with a warning on "
             "non-looped models; a request field overrides this (send 0 to disable "
             "and keep speculative drafting active)."),
-        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    weight_patch_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional path to a `heylook_weight_patch_v1` `.safetensors` low-rank "
+            "or dense floating-point weight-delta sidecar applied at load time. "
+            "Relative paths in model.heylook.toml resolve against the model folder. "
+            "Quantized parameters are never modified; changing this requires reload."),
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
+    weight_patch_scale: Optional[float] = Field(
+        default=None, ge=0.0, le=4.0,
+        description=(
+            "Multiplier applied to `weight_patch_path` deltas at load time "
+            "(unset = 1.0, 0 = validate without mutating weights). Inert without "
+            "`weight_patch_path`; changing this requires reload."),
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
+    prefix_snapshot_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional path to a `heylook_prefix_snapshot_v1` `.safetensors` KV/recurrent "
+            "prefix snapshot preloaded into the B=1 CoW PrefixCacheStore at model load. "
+            "Relative paths in model.heylook.toml resolve against the model folder; "
+            "changing this requires reload."),
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
     # In-flight + queued requests admitted before 503 backpressure. Consumed
     # by the generation gate (process-wide; the first provider created wins).
     # Process-wide once the gate exists (first provider created wins), so it

@@ -490,6 +490,26 @@ export function thinkingChoice(thinking, values = cache) {
   return '';
 }
 
+export function defaultDepthIsOff(thinking, samplerDefaults) {
+  const depth = thinking?.depth ?? null;
+  if (!depth) return false;
+  const raw = samplerDefaults?.reasoning_effort ?? depth.default ?? null;
+  if (raw === null) return false;
+  const canon = depth.aliases?.[raw] ?? raw;
+  return (depth.off ?? []).includes(canon);
+}
+
+export function defaultOnDepthLevel(thinking) {
+  const depth = thinking?.depth ?? null;
+  if (!depth) return null;
+  const off = new Set(depth.off ?? []);
+  const levels = (depth.values ?? []).filter((v) => !off.has(v));
+  const raw = depth.default ?? null;
+  const canon = raw === null ? null : (depth.aliases?.[raw] ?? raw);
+  if (canon && levels.includes(canon)) return canon;
+  return levels[0] ?? null;
+}
+
 // The options, top to bottom: Default (what the model does untouched, named),
 // Off, then the template's levels in its own order with its default marked.
 // "On" is offered only when there is no default LEVEL to pick: where the
@@ -509,6 +529,7 @@ function bindThinkingControl(lookup, thinking, caps) {
   const canonDefault = rawDefault === null ? null : (depth?.aliases?.[rawDefault] ?? rawDefault);
   const defaultIsOff = canonDefault !== null && off.has(canonDefault);
   const defaultLevel = canonDefault && levels.includes(canonDefault) ? canonDefault : null;
+  const fallbackOnLevel = defaultOnDepthLevel(depth ? thinking : null);
   const known = lookup('enable_thinking');
   const described = (known === false || defaultIsOff) ? 'off' : (defaultLevel ?? (known === true ? 'on' : null));
   const option = (value, label) => createEl('option', { value }, [label]);
@@ -524,7 +545,7 @@ function bindThinkingControl(lookup, thinking, caps) {
     const v = sel.value;
     if (v === '') setSettings({ enable_thinking: null, reasoning_effort: null });
     else if (v === 'off') setSettings({ enable_thinking: false });
-    else if (v === 'on') setSettings({ enable_thinking: true, reasoning_effort: null });
+    else if (v === 'on') setSettings({ enable_thinking: true, reasoning_effort: defaultIsOff ? fallbackOnLevel : null });
     else setSettings({ ...(sw ? { enable_thinking: true } : {}), reasoning_effort: v.slice('level:'.length) });
   });
   return sel;

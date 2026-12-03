@@ -60,11 +60,14 @@ globalThis.document = {
 
 const {
   buildSettingsPanel,
+  defaultDepthIsOff,
+  defaultOnDepthLevel,
   messagesParams,
   reconcileSettings,
   resetSettings,
   samplerParams,
   setSetting,
+  snapshotSettings,
 } = await import('../../frontend/js/settings.js');
 
 function optionPairs(panel) {
@@ -246,4 +249,26 @@ test('model.heylook.toml reasoning_effort overrides template default in Thinking
   ]);
   const offSub = offDepthPanel.find((n) => n.className.includes('settings-row--sub'));
   assert.equal(offSub.hidden, true);
+
+  // Picking "On" when model.heylook.toml sets reasoning_effort to a depth.off value
+  // must send an explicit non-off level so the server does not fall back to "none".
+  const offThinking = {
+    origin: 'chat_template.jinja',
+    depth: {
+      variable: 'reasoning_effort',
+      values: ['none', 'low', 'high'],
+      default: 'high',
+      unknown: 'raises',
+      off: ['none'],
+    },
+  };
+  assert.equal(defaultDepthIsOff(offThinking, { reasoning_effort: 'none' }), true);
+  assert.equal(defaultDepthIsOff(offThinking, { reasoning_effort: 'low' }), false);
+  assert.equal(defaultOnDepthLevel(offThinking), 'high');
+
+  const offSel = offDepthPanel.find((n) => n.find?.((c) => c.id === 'set-enable_thinking'))
+    .find((c) => c.id === 'set-enable_thinking');
+  offSel.value = 'on';
+  for (const fn of offSel.listeners.change || []) fn();
+  assert.deepEqual(snapshotSettings(), { enable_thinking: true, reasoning_effort: 'high' });
 });

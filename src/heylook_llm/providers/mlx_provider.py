@@ -1091,6 +1091,8 @@ class MLXProvider(BaseProvider):
         # (drafter_skipped says why).
         self._draft = None
         self.drafter_skipped = None
+        self._weight_patch_report = None
+        self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
         self._context_used = None  # the last request's context; None until one ran
         # Served with vision? Declared modalities + whether mlx-vlm registers
@@ -1192,6 +1194,28 @@ class MLXProvider(BaseProvider):
                     else f"mlx-vlm BatchGenerator fallback: {b1_blocker}"
                 ),
             )
+        wp = getattr(self, "_weight_patch_report", None)
+        if wp is not None:
+            decoding["weight_patch"] = Fact(
+                value=f"{wp.filename} (x{wp.scale:g})",
+                provenance="observed",
+                source=(
+                    f"applied {wp.applied_tensors} floating-point weight delta(s) "
+                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
+                    if wp.applied_tensors > 0
+                    else f"validated {wp.filename} with scale=0 (weights unchanged)"
+                ),
+            )
+        ps = getattr(self, "_prefix_snapshot_report", None)
+        if ps is not None:
+            decoding["prefix_snapshot"] = Fact(
+                value=f"{ps['filename']} ({ps['tokens']} tok)",
+                provenance="observed",
+                source=(
+                    f"preloaded {ps['tokens']}-token prefix snapshot into B=1 CoW PrefixCacheStore "
+                    f"({ps['layers']} layers, drafter={'yes' if ps.get('has_drafter') else 'no'})"
+                ),
+            )
 
         cache = {}
         if self._apc is not None:
@@ -1270,6 +1294,16 @@ class MLXProvider(BaseProvider):
             # Every MLX model, text-only included, loads and runs on mlx-vlm's
             # engine (plan W10, outcome A2).
             self.model, self.processor = self._load_vlm_with_fallback(model_path)
+            self._weight_patch_report = None
+            patch_path = self.config.get("weight_patch_path")
+            if patch_path:
+                from .common.weight_patch import apply_weight_patch
+                patch_scale = self.config.get("weight_patch_scale")
+                self._weight_patch_report = apply_weight_patch(
+                    self.model,
+                    patch_path,
+                    scale=1.0 if patch_scale is None else float(patch_scale),
+                )
             bind_position_gather(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
@@ -1400,6 +1434,34 @@ class MLXProvider(BaseProvider):
 
                     install_rank0_apc_sync(self._apc, group=pipe_grp)
                 self._draft = self._load_drafter()
+                self._prefix_snapshot_report = None
+                snap_path = self.config.get("prefix_snapshot_path")
+                if snap_path and self._apc is not None:
+                    from .common import b1_runner
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is not None:
+                        _tpl_body = (
+                            self._template_info.chat_template or ""
+                            if getattr(self, "_template_info", None) is not None
+                            else ""
+                        )
+                        _tpl_sha = (
+                            hashlib.sha256(_tpl_body.encode("utf-8")).hexdigest()
+                            if _tpl_body
+                            else None
+                        )
+                        _mt = read_model_type(model_path)
+                        self._prefix_snapshot_report = store.import_snapshot(
+                            snap_path,
+                            expected_model_type=_mt,
+                            expected_template_sha256=_tpl_sha,
+                        )
+                        logging.info(
+                            "prefix_snapshot: loaded %s (%d tokens, stored=%s)",
+                            self._prefix_snapshot_report["filename"],
+                            self._prefix_snapshot_report["tokens"],
+                            self._prefix_snapshot_report["stored"],
+                        )
 
             logging.info(f"Successfully loaded {'VLM' if self.is_vlm else 'LLM'} model")
 
@@ -2157,6 +2219,8 @@ class MLXProvider(BaseProvider):
         self._strategies.clear()
         self._apc = None
         self._draft = None
+        self._weight_patch_report = None
+        self._prefix_snapshot_report = None
 
         if drain and getattr(self, "_pipeline_group", None) is not None:
             try:

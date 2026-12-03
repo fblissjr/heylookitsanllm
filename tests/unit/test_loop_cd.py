@@ -380,3 +380,16 @@ class TestLoopContrastWiringAndGuards:
             assert abs(float(out_ex.logits[0, 0, 4].item()) - 1.8) < 1e-5
             assert float(out_ex.logits[0, 0, 0].item()) > 2.2
             assert float(out_ex.logits[0, 0, 5].item()) <= -1e8
+
+        # Explicit empty exempt_token_ids=() disables exemption even if lm has eos_token_id
+        lm.config.eos_token_id = 4
+        proxy_none = wrap_language_model(lm, strength=1.0, exempt_token_ids=())
+        assert proxy_none._exempt_token_ids == frozenset()
+
+        # Mismatched prebuilt _exempt_mask rebuilds for actual z3 vocab size
+        stale_mask = mx.zeros((1, 1, 99), dtype=mx.bool_)
+        out_rebuilt = forward_loop_contrast(
+            lm, inp, strength=1.0, mode="adaptive_alpha", exempt_token_ids={4}, _exempt_mask=stale_mask
+        )
+        mx.eval(out_rebuilt.logits)
+        assert abs(float(out_rebuilt.logits[0, 0, 4].item()) - 1.8) < 1e-5

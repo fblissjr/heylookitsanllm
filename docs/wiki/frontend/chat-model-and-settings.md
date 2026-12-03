@@ -329,12 +329,13 @@ Guards: the button is hidden unless `currentCaps` includes `PARAM_META.enable_th
 
 Steps (`refreshThinkBtn`):
 1. `hidden` from the cap.
-2. `on = effectiveThinking(ctx)`: false when `thinkingChoice(currentThinking, { enable_thinking, reasoning_effort })` is `off` (an explicit false, or a stored level in `depth.off`); true when `enable_thinking` is true; otherwise the `/v1/models` row's `thinking_default === true`.
+2. `on = effectiveThinking(ctx)`: false when `thinkingChoice(currentThinking, { enable_thinking, reasoning_effort })` is `off` (an explicit false, or a stored level in `depth.off`); true when an explicit choice is active; otherwise `currentThinkingDefault === true` AND `!defaultDepthIsOff(currentThinking, row.sampler_defaults)` (so a `model.heylook.toml` `reasoning_effort` in `depth.off` stays off here just as in the drawer).
 3. `aria-pressed` from `on`; title `Thinking: on|off (model default)` when `enable_thinking` is unset, else `Thinking: on|off`.
 
 Steps (press):
 1. Effective on: `setSetting('enable_thinking', false)`.
-2. Effective off because of an off level, with `enable_thinking` not false: `setSettings({ enable_thinking: true, reasoning_effort: null })`.
+2. Effective off because the model's default depth is in `depth.off`: `setSettings({ enable_thinking: true, reasoning_effort: defaultOnDepthLevel(currentThinking) })` so the server overrides the off default instead of falling back to it.
+3. Effective off because of a stored off level, with `enable_thinking` not false: `setSettings({ enable_thinking: true, reasoning_effort: null })`.
 3. Otherwise `setSetting('enable_thinking', true)`; any stored level is kept.
 4. The setting change fires the listeners: the button repaints, both chips repaint, and the params binder schedules the PUT.
 

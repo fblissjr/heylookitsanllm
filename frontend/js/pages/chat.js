@@ -31,7 +31,7 @@ import { streamGenerate, stopGenerate, endReasoningGenerate } from '../streaming
 import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
 import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX } from '../image-prep.js';
-import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
+import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
 import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
@@ -454,9 +454,13 @@ function buildSkeleton(ctx) {
   // level, or the button would claim on while the template stays off; any
   // other stored level is kept, so on returns to it.
   s.thinkBtn.addEventListener('click', () => {
+    const thinking = currentThinking(ctx);
+    const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
     if (effectiveThinking(ctx)) {
       setSetting('enable_thinking', false);
-    } else if (thinkingChoice(currentThinking(ctx)) === 'off' && getSetting('enable_thinking') !== false) {
+    } else if (defaultDepthIsOff(thinking, rowDefaults)) {
+      setSettings({ enable_thinking: true, reasoning_effort: defaultOnDepthLevel(thinking) });
+    } else if (thinkingChoice(thinking) === 'off' && getSetting('enable_thinking') !== false) {
       setSettings({ enable_thinking: true, reasoning_effort: null });
     } else {
       setSetting('enable_thinking', true);
@@ -1081,11 +1085,15 @@ function currentProvider(ctx) {
 function effectiveThinking(ctx) {
   // A stored level that renders as thinking-off (`depth.off`) is off, the
   // same answer the drawer's control shows.
-  if (thinkingChoice(currentThinking(ctx), { enable_thinking: getSetting('enable_thinking'),
-    reasoning_effort: getSetting('reasoning_effort') }) === 'off') return false;
-  const explicit = getSetting('enable_thinking');
-  if (explicit === true) return true;
-  return currentThinkingDefault(ctx) === true;
+  const thinking = currentThinking(ctx);
+  const choice = thinkingChoice(thinking, {
+    enable_thinking: getSetting('enable_thinking'),
+    reasoning_effort: getSetting('reasoning_effort'),
+  });
+  if (choice === 'off') return false;
+  if (choice !== '') return true;
+  if (currentThinkingDefault(ctx) !== true) return false;
+  return !defaultDepthIsOff(thinking, currentModelRow(ctx)?.sampler_defaults);
 }
 
 // ---------------------------------------------------------------------------

@@ -12,11 +12,15 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 import threading
 from typing import Any, Callable, Optional, Sequence
 import weakref
 
 import mlx.core as mx
+
+PREFIX_SNAPSHOT_FORMAT = "heylook_prefix_snapshot_v1"
 
 
 def _cache_classes():
@@ -1293,3 +1297,271 @@ class PrefixCacheStore:
                 entry.nbytes = _compute_entries_bytes([entry])
             self._recompute_total_bytes_locked()
             return len(kv_groups) + len(rotating_pending)
+
+    def export_snapshot(
+        self,
+        path: str | Path,
+        *,
+        token_ids: Optional[Sequence[int]] = None,
+        extra_hash: int = 0,
+        model_id: Optional[str] = None,
+        model_type: Optional[str] = None,
+        template_sha256: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Serialize a cached prefix entry to a self-contained ``.safetensors`` file.
+
+        If ``token_ids`` is provided, exports the exact matching entry; otherwise
+        exports the most recently used entry in the store.
+        """
+        with self._lock:
+            if token_ids is not None:
+                key = (int(extra_hash), tuple(int(t) for t in token_ids))
+                entry = self._entries.get(key)
+                if entry is None:
+                    raise KeyError(
+                        f"prefix snapshot export: no entry for extra_hash={extra_hash} "
+                        f"and {len(key[1])} tokens"
+                    )
+            else:
+                if not self._entries:
+                    raise KeyError("prefix snapshot export: cache store is empty")
+                entry = next(reversed(self._entries.values()))
+
+            tensors: dict[str, mx.array] = {}
+
+            def _pack_layer(snap: _LayerSnapshot, prefix: str) -> dict[str, Any]:
+                node: dict[str, Any] = {
+                    "kind": snap.kind,
+                    "offset": int(snap.offset),
+                    "idx": int(snap.idx),
+                    "max_size": int(snap.max_size),
+                    "keep": int(snap.keep),
+                    "min_offset": int(snap.min_offset),
+                }
+                if snap.kind in ("kv", "rotating"):
+                    if snap.keys is not None and snap.values is not None:
+                        k_name = f"{prefix}.k"
+                        v_name = f"{prefix}.v"
+                        tensors[k_name] = mx.contiguous(snap.keys)
+                        tensors[v_name] = mx.contiguous(snap.values)
+                        node["keys"] = k_name
+                        node["values"] = v_name
+                    else:
+                        node["keys"] = None
+                        node["values"] = None
+                elif snap.kind == "arrays":
+                    slot_names: list[Optional[str]] = []
+                    for j, arr in enumerate(snap.arrays or ()):
+                        if arr is None:
+                            slot_names.append(None)
+                        else:
+                            a_name = f"{prefix}.a.{j}"
+                            tensors[a_name] = mx.contiguous(arr)
+                            slot_names.append(a_name)
+                    node["arrays"] = slot_names
+                elif snap.kind == "cache_list":
+                    node["children"] = [
+                        _pack_layer(ch, f"{prefix}.c.{m}")
+                        for m, ch in enumerate(snap.children or ())
+                    ]
+                else:
+                    raise ValueError(f"Unsupported layer snapshot kind: {snap.kind!r}")
+                return node
+
+            layers_meta = [_pack_layer(s, f"l.{i}") for i, s in enumerate(entry.layers)]
+            drafter_meta = (
+                [_pack_layer(s, f"d.{i}") for i, s in enumerate(entry.drafter_layers)]
+                if entry.drafter_layers is not None
+                else None
+            )
+            has_rope_deltas = entry.rope_deltas is not None
+            if has_rope_deltas and entry.rope_deltas is not None:
+                tensors["rope_deltas"] = mx.contiguous(entry.rope_deltas)
+            has_drafter_hidden = entry.drafter_last_hidden is not None
+            if has_drafter_hidden and entry.drafter_last_hidden is not None:
+                tensors["drafter_last_hidden"] = mx.contiguous(entry.drafter_last_hidden)
+
+            manifest: dict[str, Any] = {
+                "extra_hash": int(entry.extra_hash),
+                "token_ids": [int(t) for t in entry.token_ids],
+                "min_match_len": int(entry.min_match_len),
+                "drafter_token_len": int(entry.drafter_token_len),
+                "has_rope_deltas": has_rope_deltas,
+                "has_drafter_last_hidden": has_drafter_hidden,
+                "model_id": model_id,
+                "model_type": model_type,
+                "template_sha256": template_sha256,
+                "layers": layers_meta,
+                "drafter_layers": drafter_meta,
+            }
+
+        out_path = Path(str(path)).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if tensors:
+            mx.eval(*tensors.values())
+        mx.save_safetensors(
+            str(out_path),
+            tensors,
+            metadata={
+                "format": PREFIX_SNAPSHOT_FORMAT,
+                "manifest": json.dumps(manifest, separators=(",", ":")),
+            },
+        )
+        return {
+            "filename": out_path.name,
+            "tokens": len(manifest["token_ids"]),
+            "layers": len(layers_meta),
+            "has_drafter": drafter_meta is not None,
+            "file_bytes": int(out_path.stat().st_size),
+            "model_id": model_id,
+            "model_type": model_type,
+        }
+
+    def import_snapshot(
+        self,
+        path: str | Path,
+        *,
+        expected_model_type: Optional[str] = None,
+        expected_template_sha256: Optional[str] = None,
+        expected_layer_count: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Load and insert a ``heylook_prefix_snapshot_v1`` ``.safetensors`` snapshot."""
+        in_path = Path(str(path)).expanduser()
+        if not in_path.is_file():
+            raise FileNotFoundError(f"prefix snapshot not found: {in_path}")
+
+        loaded = mx.load(str(in_path), return_metadata=True)
+        if not isinstance(loaded, tuple) or len(loaded) != 2:
+            raise ValueError(f"prefix snapshot: expected safetensors with metadata at {in_path.name}")
+        tensors, metadata = loaded
+        meta = dict(metadata or {})
+        fmt = meta.get("format")
+        if fmt != PREFIX_SNAPSHOT_FORMAT:
+            raise ValueError(
+                f"prefix snapshot: unsupported format {fmt!r} in {in_path.name} "
+                f"(expected {PREFIX_SNAPSHOT_FORMAT!r})"
+            )
+        raw_manifest = meta.get("manifest")
+        if not raw_manifest:
+            raise ValueError(f"prefix snapshot: missing manifest metadata in {in_path.name}")
+        manifest = json.loads(raw_manifest)
+
+        snap_mt = manifest.get("model_type")
+        if expected_model_type and snap_mt and snap_mt != expected_model_type:
+            raise ValueError(
+                f"prefix snapshot: model_type mismatch ({snap_mt!r} != {expected_model_type!r})"
+            )
+        snap_tpl = manifest.get("template_sha256")
+        if expected_template_sha256 and snap_tpl and snap_tpl != expected_template_sha256:
+            raise ValueError(
+                f"prefix snapshot: template_sha256 mismatch ({snap_tpl[:12]} != {expected_template_sha256[:12]})"
+            )
+        layers_meta = manifest.get("layers")
+        if not isinstance(layers_meta, list) or not layers_meta:
+            raise ValueError(f"prefix snapshot: invalid or empty layers list in {in_path.name}")
+        if expected_layer_count is not None and len(layers_meta) != int(expected_layer_count):
+            raise ValueError(
+                f"prefix snapshot: layer count mismatch ({len(layers_meta)} != {expected_layer_count})"
+            )
+
+        def _unpack_layer(node: dict[str, Any]) -> _LayerSnapshot:
+            kind = str(node["kind"])
+            if kind in ("kv", "rotating"):
+                k_name = node.get("keys")
+                v_name = node.get("values")
+                k_arr = tensors[k_name] if k_name is not None else None
+                v_arr = tensors[v_name] if v_name is not None else None
+                backing_len = int(k_arr.shape[-2]) if k_arr is not None and k_arr.ndim >= 2 else 0
+                return _LayerSnapshot(
+                    kind=kind,
+                    keys=k_arr,
+                    values=v_arr,
+                    offset=int(node.get("offset", 0)),
+                    idx=int(node.get("idx", 0)),
+                    max_size=int(node.get("max_size", 0)),
+                    keep=int(node.get("keep", 0)),
+                    min_offset=int(node.get("min_offset", 0)),
+                    needs_compact=False,
+                    backing_token=object() if k_arr is not None else None,
+                    backing_len=backing_len,
+                )
+            if kind == "arrays":
+                slot_names = node.get("arrays") or []
+                arrs = [tensors[n] if n is not None else None for n in slot_names]
+                return _LayerSnapshot(
+                    kind="arrays",
+                    min_offset=int(node.get("min_offset", 0)),
+                    needs_compact=False,
+                    arrays=arrs,
+                )
+            if kind == "cache_list":
+                children = tuple(_unpack_layer(ch) for ch in (node.get("children") or []))
+                return _LayerSnapshot(
+                    kind="cache_list",
+                    min_offset=max((ch.min_offset for ch in children), default=0),
+                    needs_compact=False,
+                    children=children,
+                )
+            raise ValueError(f"prefix snapshot: unsupported layer kind {kind!r}")
+
+        layers = [_unpack_layer(n) for n in layers_meta]
+        drafter_meta = manifest.get("drafter_layers")
+        drafter_layers = (
+            [_unpack_layer(n) for n in drafter_meta]
+            if isinstance(drafter_meta, list)
+            else None
+        )
+        rope_deltas = tensors["rope_deltas"] if manifest.get("has_rope_deltas") else None
+        drafter_last_hidden = (
+            tensors["drafter_last_hidden"]
+            if drafter_layers is not None and manifest.get("has_drafter_last_hidden")
+            else None
+        )
+        detach_for_cache(layers, drafter_layers, rope_deltas, drafter_last_hidden)
+
+        extra_hash = int(manifest.get("extra_hash", 0))
+        token_ids = tuple(int(t) for t in manifest["token_ids"])
+        key = (extra_hash, token_ids)
+        entry = _CacheEntry(
+            extra_hash=extra_hash,
+            token_ids=token_ids,
+            layers=layers,
+            min_match_len=int(manifest.get("min_match_len", max((s.min_offset for s in layers), default=0))),
+            nbytes=0,
+            rope_deltas=rope_deltas,
+            needs_compact=False,
+            drafter_layers=drafter_layers,
+            drafter_token_len=int(manifest.get("drafter_token_len", 0)),
+            drafter_last_hidden=drafter_last_hidden,
+        )
+        entry.nbytes = _compute_entries_bytes([entry])
+        if self.memory_max_bytes > 0 and entry.nbytes > self.memory_max_bytes:
+            return {
+                "filename": in_path.name,
+                "tokens": len(token_ids),
+                "layers": len(layers),
+                "has_drafter": drafter_layers is not None,
+                "nbytes": entry.nbytes,
+                "stored": False,
+            }
+
+        with self._lock:
+            self._evict_key_locked(key)
+            projected = _compute_entries_bytes([*self._entries.values(), entry])
+            needed_bytes = max(0, projected - self._total_bytes)
+            self._make_room_locked(needed_bytes, candidate_entry=entry)
+            if len(self._entries) >= self.max_entries:
+                oldest_key, _ = next(iter(self._entries.items()))
+                self._evict_key_locked(oldest_key)
+            self._entries[key] = entry
+            self._recompute_total_bytes_locked()
+            self.stored += 1
+
+        return {
+            "filename": in_path.name,
+            "tokens": len(token_ids),
+            "layers": len(layers),
+            "has_drafter": drafter_layers is not None,
+            "nbytes": entry.nbytes,
+            "stored": True,
+        }

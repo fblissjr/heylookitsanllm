@@ -365,9 +365,13 @@ def forward_loop_contrast(
         w_eff = float(strength) * (1.0 - margin)
         z_cd = z3 + w_eff * (z3 - zr)
         exempt_mask = _exempt_mask
-        if exempt_mask is None and exempt_token_ids:
-            exempt_mask = _build_exempt_mask(mx, int(z3.shape[-1]), exempt_token_ids)
-        if exempt_mask is not None and int(exempt_mask.shape[-1]) == int(z3.shape[-1]):
+        vocab_dim = int(z3.shape[-1])
+        if (
+            (exempt_mask is None or int(exempt_mask.shape[-1]) != vocab_dim)
+            and exempt_token_ids
+        ):
+            exempt_mask = _build_exempt_mask(mx, vocab_dim, exempt_token_ids)
+        if exempt_mask is not None and int(exempt_mask.shape[-1]) == vocab_dim:
             z_cd = mx.where(exempt_mask, z3, z_cd)
         max_p = mx.max(probs, axis=-1, keepdims=True)
         mask = probs >= (float(alpha) * max_p)
@@ -405,7 +409,7 @@ class _LoopContrastProxy:
         self._alpha = float(alpha)
         self._exempt_token_ids: frozenset[int] = (
             frozenset(int(t) for t in exempt_token_ids)
-            if exempt_token_ids
+            if exempt_token_ids is not None
             else collect_control_token_ids(lm=lm)
         )
         self._exempt_mask_cache: tuple[int, Any] | None = None

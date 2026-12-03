@@ -20,9 +20,11 @@ from typing import Any, Optional
 import tomli_w  # type: ignore[import-untyped]
 
 from heylook_llm.config import (
+    EFFECT_PER_REQUEST,
     PROVIDER_CONFIG_CLASSES,
     AppConfig,
     ModelConfig,
+    fields_by_effect,
     reload_required_fields,
 )
 from heylook_llm.toml_comments import merge_comments
@@ -61,18 +63,16 @@ def reload_required_for(provider: Optional[str]) -> frozenset:
     cls = PROVIDER_CONFIG_CLASSES.get(provider or "")
     return reload_required_fields(cls) if cls is not None else RELOAD_REQUIRED_FIELDS
 
-RUNTIME_CHANGEABLE_FIELDS = frozenset(
-    {
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
-        "max_tokens",
-        "repetition_penalty",
-        "presence_penalty",
-        "enable_thinking",
-        "repetition_context_size",
-    }
+# Derived from per-request fields across provider configs, keeping disjoint
+# from RELOAD_REQUIRED_FIELDS when a field differs by provider.
+RUNTIME_CHANGEABLE_FIELDS: frozenset = (
+    frozenset().union(
+        *(
+            fields_by_effect(cls).get(EFFECT_PER_REQUEST, frozenset())
+            for cls in PROVIDER_CONFIG_CLASSES.values()
+        )
+    )
+    - RELOAD_REQUIRED_FIELDS
 )
 
 # Valid model ID pattern: alphanumeric, hyphens, underscores, dots, slashes

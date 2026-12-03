@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.293] - 2026-12-03
+
+MLX load-time floating-point weight-delta sidecars, persistent B=1 `PrefixCacheStore` snapshots, and Thinking control edge-case fixes:
+- **MLX weight-delta sidecars (`src/heylook_llm/providers/common/weight_patch.py`, `config.py`, `providers/mlx_provider.py`)**: added `weight_patch_path` and `weight_patch_scale` (`EFFECT_REQUIRES_RELOAD`, `ui="advanced"`, schema-driven on `#/models` with relative path resolution in `model.heylook.toml`) to apply compact `heylook_weight_patch_v1` `.safetensors` low-rank (`__delta_a`/`__delta_b`) or dense (`__delta`) floating-point deltas at load time. Fails closed on format or `base_model_type` mismatch, shape mismatch, or quantized targets, and reports the loaded patch basename and scale in `engine.decoding.weight_patch`.
+- **Persistent `PrefixCacheStore` snapshots (`src/heylook_llm/providers/common/prefix_cache.py`, `config.py`, `providers/mlx_provider.py`)**: added `PrefixCacheStore.export_snapshot` / `import_snapshot` (`heylook_prefix_snapshot_v1`, single `.safetensors` carrying `KVCache`, `RotatingKVCache`, `ArraysCache`, nested `CacheList`, `rope_deltas`, and drafter state with `model_type`, `template_sha256`, and layer-count validation) and `MLXModelConfig.prefix_snapshot_path` (`EFFECT_REQUIRES_RELOAD`, `ui="advanced"`) to preload a snapshot at model load and report it in `engine.decoding.prefix_snapshot`.
+- **Frontend & config polish (`frontend/js/settings.js`, `frontend/js/pages/chat.js`, `src/heylook_llm/config.py`, `model_service.py`, `providers/common/loop_cd.py`)**:
+  - Fixed switch+depth Thinking control and Chat composer Thinking button when `model.heylook.toml` configures `reasoning_effort` to a `depth.off` value (via shared `defaultDepthIsOff` / `defaultOnDepthLevel` helpers so `"On"` and composer toggles send an explicit non-off level instead of falling back to the model file's off default).
+  - Moved `MLXModelConfig.loop_contrast` into `#/models`'s Advanced section (`ui="advanced"`), derived `model_service.RUNTIME_CHANGEABLE_FIELDS` from `config.py` `EFFECT_PER_REQUEST`, and hardened `loop_cd.py` for explicit empty `exempt_token_ids=()` and vocab-size mask rebuilds.
+- **Docs & tests**: updated `docs/wiki/providers_architecture.md` and `docs/wiki/frontend/chat-model-and-settings.md`; added `tests/unit/test_weight_patch.py`, `tests/unit/test_prefix_cache_snapshot.py`, and assertions in `tests/unit/test_loop_cd.py` and `tests/e2e/settings-thinking.test.mjs`.
+- **Verification**: `tests/unit/` + `tests/contract/` `1918 passed, 2 subtests passed, 1 failed` (only the pre-existing `test_qwen3_5_runtime.py::test_bind_qwen3_5_vision_parity_single_and_multi_image` failure from the uncommitted `uv.lock` bump to `mlx-vlm 0.8.1`, untouched); `node --test tests/e2e/*.test.mjs` `24/24`; `node --check frontend/js/settings.js frontend/js/pages/chat.js`; `scripts/syntax_check.py` `104/104`; `scripts/vendor_frontend.py --check` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.292] - 2026-12-03
 
 Exempt tokenizer special control tokens from `loop_contrast` logit adjustment and sync the `MLXProvider._spec_in_force` test assertion:
