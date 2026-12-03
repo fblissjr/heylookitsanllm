@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.291] - 2026-12-02
+
+Chat/Notebook Thinking dropdown honors per-model `reasoning_effort` defaults from `model.heylook.toml`:
+- **Thinking default & source badge (`frontend/js/settings.js`)**: `bindThinkingControl` now resolves the effective default level from `lookup('reasoning_effort') ?? depth.default` (canonicalized through `depth.aliases`, honoring `depth.off` in both the label and `thinkingOff()`), and folded rows resolve their source badge across all folded keys (`keys.map(sourceOf).find(Boolean)`). Previously, setting `reasoning_effort = "low"` in `model.heylook.toml` (e.g. on Inkling 2 Mini) ran `low` on the backend while the Thinking dropdown still showed `Default (high)` / `high (default)` with no `"model file default"` source badge.
+- **Docs & tests**: updated `docs/wiki/frontend/chat-model-and-settings.md` and added coverage in `tests/e2e/settings-thinking.test.mjs` (both model-config depth override and `depth.off` default hiding the thinking-budget sub-row).
+- **Verification**: `node --test tests/e2e/*.test.mjs` `24/24`; `node --check frontend/js/settings.js` clean.
+
 ## [2.0.290] - 2026-12-02
 
 Small `loop_contrast` UI ceiling and API doc sync:

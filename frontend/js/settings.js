@@ -505,9 +505,12 @@ function bindThinkingControl(lookup, thinking, caps) {
   if (!sw && depth?.unknown === 'verbatim') return bindDepthControl('reasoning_effort', lookup, thinking);
   const off = new Set(depth?.off ?? []);
   const levels = (depth?.values ?? []).filter((v) => !off.has(v));
-  const defaultLevel = depth?.default && levels.includes(depth.default) ? depth.default : null;
+  const rawDefault = lookup('reasoning_effort') ?? depth?.default ?? null;
+  const canonDefault = rawDefault === null ? null : (depth?.aliases?.[rawDefault] ?? rawDefault);
+  const defaultIsOff = canonDefault !== null && off.has(canonDefault);
+  const defaultLevel = canonDefault && levels.includes(canonDefault) ? canonDefault : null;
   const known = lookup('enable_thinking');
-  const described = known === false ? 'off' : (defaultLevel ?? (known === true ? 'on' : null));
+  const described = (known === false || defaultIsOff) ? 'off' : (defaultLevel ?? (known === true ? 'on' : null));
   const option = (value, label) => createEl('option', { value }, [label]);
   const sel = createEl('select', { id: 'set-enable_thinking', class: 'input' }, [
     option('', `Default${described ? ` (${described})` : ''}`),
@@ -731,7 +734,9 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
       row.classList.toggle('settings-row--overridden', overridden);
       reset.classList.toggle('settings-row__reset--on', overridden);
       // Where the grey value comes from, only while it is the one in use.
-      const source = overridden ? null : sourceOf(key);
+      // Check every key folded into this row so a model-config `reasoning_effort`
+      // surfaces "model file default" on the combined Thinking row.
+      const source = overridden ? null : (keys.map(sourceOf).find(Boolean) ?? null);
       sourceEl.hidden = !source;
       if (sourceEl.textContent !== (source ?? '')) sourceEl.textContent = source ?? '';
       const text = noteText();
@@ -761,10 +766,16 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
   }
 
   // Whether the next reply will not think: an explicit Off (or a level that
-  // renders as off), or no pick on a model whose own default is off.
+  // renders as off), or no pick on a model whose own default is off (via
+  // enable_thinking=false or a configured/template depth in depth.off).
   function thinkingOff() {
     const choice = thinkingChoice(thinking);
-    return choice === 'off' || (choice === '' && lookup('enable_thinking') === false);
+    if (choice === 'off') return true;
+    if (choice !== '') return false;
+    if (lookup('enable_thinking') === false) return true;
+    const raw = lookup('reasoning_effort') ?? thinking?.depth?.default ?? null;
+    const canon = raw === null ? null : (thinking?.depth?.aliases?.[raw] ?? raw);
+    return canon !== null && (thinking?.depth?.off ?? []).includes(canon);
   }
 
   // Collapsed by default now that Thinking sits above it (the 2026-09-04

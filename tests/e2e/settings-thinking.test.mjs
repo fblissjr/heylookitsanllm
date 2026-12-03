@@ -183,3 +183,67 @@ test('loop_contrast is capability-gated, flows onto /v1/messages, and reconciles
   assert.equal(dropped[0].key, 'loop_contrast');
   assert.equal(samplerParams(loopedModel).loop_contrast, undefined);
 });
+
+test('model.heylook.toml reasoning_effort overrides template default in Thinking dropdown and source badge', () => {
+  resetSettings();
+  const panel = buildSettingsPanel({
+    caps: ['chat', 'vision', 'reasoning_effort', 'tools', 'loop_contrast'],
+    modelDefaults: { enable_thinking: false },
+    samplerDefaults: { temperature: 1.0, reasoning_effort: 'low', loop_contrast: 1.0, enable_thinking: false },
+    samplerSources: { temperature: 'model', reasoning_effort: 'model', loop_contrast: 'model' },
+    thinking: {
+      origin: 'chat_template.jinja',
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+        default: 'high',
+        unknown: 'raises',
+        off: [],
+        changes_prefix: true,
+      },
+    },
+  });
+
+  assert.deepEqual(optionPairs(panel), [
+    ['', 'Default (low)'],
+    ['level:none', 'none'],
+    ['level:minimal', 'minimal'],
+    ['level:low', 'low (default)'],
+    ['level:medium', 'medium'],
+    ['level:high', 'high'],
+    ['level:xhigh', 'xhigh'],
+  ]);
+
+  const thinkingRow = panel.find((n) => n.find?.((c) => c.id === 'set-enable_thinking'));
+  const notes = thinkingRow.findAll((n) => n.className.includes('settings-row__note') && !n.hidden);
+  assert.ok(notes.some((n) => n.textContent === 'model file default'),
+    `expected "model file default" source badge, got ${JSON.stringify(notes.map((n) => n.textContent))}`);
+
+  // Also verify a model-config reasoning_effort matching depth.off labels Default (off) and hides budget sub-row.
+  resetSettings();
+  const offDepthPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
+    modelDefaults: { enable_thinking: true },
+    samplerDefaults: { reasoning_effort: 'none', enable_thinking: true },
+    samplerSources: { reasoning_effort: 'model' },
+    thinking: {
+      origin: 'chat_template.jinja',
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['none', 'low', 'high'],
+        default: 'high',
+        unknown: 'raises',
+        off: ['none'],
+      },
+    },
+  });
+  assert.deepEqual(optionPairs(offDepthPanel), [
+    ['', 'Default (off)'],
+    ['off', 'Off'],
+    ['on', 'On'],
+    ['level:low', 'low'],
+    ['level:high', 'high'],
+  ]);
+  const offSub = offDepthPanel.find((n) => n.className.includes('settings-row--sub'));
+  assert.equal(offSub.hidden, true);
+});
