@@ -19,7 +19,6 @@ from heylook_llm.providers.common.loop_cd import (
     model_supports_loop_contrast,
     wrap_language_model,
 )
-from heylook_llm.providers.common.vlm_engine import drafting_blocker
 from heylook_llm.schema.converters import to_chat_request
 from heylook_llm.schema.messages import MessageCreateRequest
 
@@ -129,6 +128,9 @@ class TestLoopContrastDetection:
 @pytest.mark.unit
 class TestLoopContrastWiringAndGuards:
     def test_drafting_blocker_disables_spec_decode_when_positive(self):
+        pytest.importorskip("mlx.core")
+        from heylook_llm.providers.common.vlm_engine import drafting_blocker
+
         assert drafting_blocker([], draft_kind="mtp", loop_contrast=None) is None
         assert drafting_blocker([], draft_kind="mtp", loop_contrast=0.0) is None
         reason = drafting_blocker([], draft_kind="mtp", loop_contrast=0.5)
@@ -193,6 +195,7 @@ class TestLoopContrastWiringAndGuards:
         assert req_without.loop_contrast is None
 
     def test_mlx_provider_refuses_loop_contrast_on_non_looped_model(self):
+        pytest.importorskip("mlx.core")
         from heylook_llm.providers.mlx_provider import MLXProvider
 
         provider = MLXProvider("plain-mlx", {"model_path": "/fake/plain"}, verbose=False)

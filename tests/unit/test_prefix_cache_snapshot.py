@@ -165,3 +165,110 @@ def test_apc_exact_snapshot_with_attention_sink_roundtrip(tmp_path):
     assert s_restored.state[0].shape[2] == 8
     assert float(mx.max(mx.abs(warm_cache[0].caches[1][0] - arr0[0])).item()) == 0.0
     assert float(mx.max(mx.abs(warm_cache[1].caches[1][2] - arr1[2])).item()) == 0.0
+
+
+def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from heylook_llm.admin_api import admin_router
+    from heylook_llm.config import GGUFModelConfig, MLXModelConfig, ModelConfig
+
+    model_dir = tmp_path / "inkling-m"
+    model_dir.mkdir()
+    gguf_file = tmp_path / "m.gguf"
+    gguf_file.write_bytes(b"GGUF")
+
+    mlx_cfg = ModelConfig(
+        id="inkling-m",
+        provider="mlx",
+        config=MLXModelConfig(model_path=str(model_dir)),
+    )
+    gguf_cfg = ModelConfig(
+        id="gguf-m",
+        provider="gguf",
+        config=GGUFModelConfig(model_path=str(gguf_file)),
+    )
+
+    class _FakeProvider:
+        def __init__(self, *, empty=False):
+            self.is_diffusion = False
+            self.empty = empty
+
+        def export_prefix_snapshot(self, out_path):
+            if self.empty:
+                raise KeyError("empty")
+            out_path.write_bytes(b"SNAP")
+            return {
+                "filename": out_path.name,
+                "tokens": 128,
+                "layers": 48,
+                "has_drafter": False,
+                "file_bytes": 4,
+                "backend": "apc_exact",
+            }
+
+    loaded_map = {}
+
+    class _FakeRouter:
+        config_path = str(tmp_path / "heylook.toml")
+        app_config = SimpleNamespace(models=[mlx_cfg, gguf_cfg])
+        derived_configs = {}
+        stored_in = {}
+        last_scan_failed = []
+        loaded_configs = {}
+
+        def get_loaded_models(self):
+            return loaded_map
+
+        def reload_config(self):
+            pass
+
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.state.router_instance = _FakeRouter()
+    monkeypatch.delenv("HEYLOOK_READONLY_MODEL_CONFIG", raising=False)
+    monkeypatch.delenv("HEYLOOK_ADMIN_TOKEN", raising=False)
+
+    client = TestClient(app)
+
+    # 404 unknown model
+    assert client.post("/v1/admin/models/missing/prefix-snapshot").status_code == 404
+    # 400 non-MLX model
+    assert client.post("/v1/admin/models/gguf-m/prefix-snapshot").status_code == 400
+    # 409 unloaded model
+    assert client.post("/v1/admin/models/inkling-m/prefix-snapshot").status_code == 409
+
+    # 400 unsafe filename
+    loaded_map["inkling-m"] = _FakeProvider(empty=False)
+    assert client.post(
+        "/v1/admin/models/inkling-m/prefix-snapshot",
+        json={"filename": "../escape.safetensors", "pin": False},
+    ).status_code == 400
+    assert client.post(
+        "/v1/admin/models/inkling-m/prefix-snapshot",
+        json={"filename": "not_st.bin", "pin": False},
+    ).status_code == 400
+
+    # 409 empty prefix cache
+    loaded_map["inkling-m"] = _FakeProvider(empty=True)
+    assert client.post(
+        "/v1/admin/models/inkling-m/prefix-snapshot",
+        json={"filename": "prefix_snapshot.safetensors", "pin": False},
+    ).status_code == 409
+
+    # 200 success (pin=False writes file inside model_dir without touching config)
+    loaded_map["inkling-m"] = _FakeProvider(empty=False)
+    resp = client.post(
+        "/v1/admin/models/inkling-m/prefix-snapshot",
+        json={"filename": "prefix_snapshot.safetensors", "pin": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["filename"] == "prefix_snapshot.safetensors"
+    assert body["tokens"] == 128
+    assert body["layers"] == 48
+    assert body["backend"] == "apc_exact"
+    assert body["pinned"] is False
+    assert (model_dir / "prefix_snapshot.safetensors").read_bytes() == b"SNAP"

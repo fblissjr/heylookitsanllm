@@ -19,7 +19,7 @@
 // state lives in model.config; unsaved edits live in the caller's `draft`
 // object so the panel survives the models page's list re-renders.
 
-import { createEl, armedConfirm, debounce } from './utils.js';
+import { createEl, armedConfirm, debounce, formatBytes } from './utils.js';
 import { api } from './api.js';
 
 const LIVE_EFFECTS = new Set(['per_request', 'applies_live', 'descriptive']);
@@ -738,6 +738,84 @@ function buildFitMeter({ model, overrides, onGate }) {
   return { el, refresh, refreshObserved, scheduleRefresh, dispose };
 }
 
+// Persistent MLX prefix snapshot control (heylook_prefix_snapshot_v1).
+// Off (unset): prefix cache starts empty on load. On (prefix_snapshot_path set):
+// preloads the saved KV/recurrent state into the prefix cache on load so the
+// first turn matching that prefix skips prefill.
+function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
+  if (model.provider !== 'mlx') return null;
+  const pinnedRaw = model.config?.prefix_snapshot_path || null;
+  const pinnedName = pinnedRaw ? String(pinnedRaw).split(/[\\/]/).pop() : null;
+  let busy = false;
+
+  const statusEl = createEl('div', { class: 'muted small' }, [
+    pinnedName
+      ? `On (${pinnedName}) — preloads this cached prefix when the model loads.`
+      : 'Off — prefix cache starts empty on load. Run a prompt, then save it here to preload across restarts.',
+  ]);
+  const saveSnapBtn = createEl('button', {
+    class: 'btn btn--sm',
+    type: 'button',
+    disabled: !model.loaded,
+  }, [pinnedName ? 'Update snapshot from cache' : 'Save current prefix']);
+  const offBtn = pinnedName
+    ? createEl('button', { class: 'btn btn--sm', type: 'button' }, ['Turn off'])
+    : null;
+  const hintEl = !model.loaded
+    ? createEl('span', { class: 'muted small' }, ['Load this model and run a prompt first.'])
+    : null;
+
+  const setBusy = (next) => {
+    busy = next;
+    saveSnapBtn.disabled = next || !model.loaded;
+    if (offBtn) offBtn.disabled = next;
+  };
+
+  saveSnapBtn.addEventListener('click', async () => {
+    if (busy || !model.loaded) return;
+    setBusy(true);
+    try {
+      const res = await api.adminSavePrefixSnapshot(model.id, {
+        filename: pinnedName || 'prefix_snapshot.safetensors',
+        pin: true,
+      });
+      const note = `Saved ${res.filename} (${res.tokens} tok, ${formatBytes(res.file_bytes)})`
+        + (res.pinned ? ' — will preload on next load.' : '.');
+      if (res.model) onSaved(res.model, note);
+      else statusEl.textContent = note;
+    } catch (err) {
+      onError(`Prefix snapshot failed: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  if (offBtn) {
+    offBtn.addEventListener('click', async () => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await api.adminUpdateModel(model.id, {
+          config: { prefix_snapshot_path: null },
+        });
+        onSaved(res.model, 'Prefix snapshot turned off — cache will start empty on next load.');
+      } catch (err) {
+        onError(`Could not turn off prefix snapshot: ${err.message}`);
+      } finally {
+        setBusy(false);
+      }
+    });
+  }
+
+  return createEl('details', { class: 'cfg-section', open: Boolean(pinnedName) }, [
+    createEl('summary', { class: 'cfg-section__title' }, [
+      pinnedName ? `Prefix snapshot · on (${pinnedName})` : 'Prefix snapshot · off',
+    ]),
+    statusEl,
+    createEl('div', { class: 'cfg-actions' }, [saveSnapBtn, offBtn, hintEl]),
+  ]);
+}
+
 // createModelConfigEditor({ model, fields, draft, initialNote, onError,
 //                            onSaved, onReload, onReset, onFitGate, onDraftChange })
 //
@@ -955,9 +1033,11 @@ export function createModelConfigEditor({ model, fields: allFields, draft, initi
     children.push(createEl('div', { class: 'muted small' },
       [`No editable options for provider "${model.provider}".`]));
   }
-  // Appended after the emptiness check on purpose: it is not an "editable
-  // option" in the schema sense, and counting it would suppress the
+  const prefixSnapEl = buildPrefixSnapshotPanel({ model, onSaved, onError });
+  // Appended after the emptiness check on purpose: neither is an "editable
+  // option" in the schema sense, and counting them would suppress the
   // no-options message for every provider that has none.
+  if (prefixSnapEl) children.push(prefixSnapEl);
   children.push(chatTemplate.el);
 
   children.push(createEl('div', { class: 'cfg-actions' }, [saveBtn, resetBtn, reloadBtn, noteEl]));

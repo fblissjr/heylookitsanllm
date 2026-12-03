@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.295] - 2026-12-03
+
+Admin API & `#/models` UI controls for MLX persistent prefix snapshots, Stage 3B Cartridges plan, and Metal-free `test_loop_cd.py` collection fix:
+- **Prefix snapshot export endpoint & provider method (`src/heylook_llm/admin_api.py`, `config.py`, `providers/mlx_provider.py`)**: added `MLXProvider.export_prefix_snapshot(out_path)` and `POST /v1/admin/models/{id}/prefix-snapshot` (`PrefixSnapshotExportRequest` / `PrefixSnapshotExportResponse`, honoring `refuse_if_readonly`, rejecting unsafe filenames/non-MLX with `400` and unloaded models/empty caches with `409`). Optionally pins `prefix_snapshot_path` in `model.heylook.toml` (`pin=True`) and returns the refreshed `AdminModelResponse`.
+- **Frontend `#/models` Prefix snapshot section (`frontend/js/api.js`, `frontend/js/model-config.js`)**: added `api.adminSavePrefixSnapshot` and `buildPrefixSnapshotPanel` for MLX models showing live On/Off state, **Save current prefix** / **Update snapshot from cache** (enabled when loaded), and **Turn off** (clears `prefix_snapshot_path` via PATCH).
+- **Tests & docs (`tests/unit/test_loop_cd.py`, `tests/unit/test_prefix_cache_snapshot.py`, `docs/frontend_v3_spec.md`, `docs/project/TODO.md`)**: moved `vlm_engine.drafting_blocker` and `MLXProvider` imports inside `pytest.importorskip("mlx.core")`-guarded test bodies so `test_loop_cd.py` collects cleanly without Metal; added endpoint guard & export coverage; documented `POST /v1/admin/models/{id}/prefix-snapshot` in `docs/frontend_v3_spec.md` §4 and Stage 3B Cartridges distillation in `docs/project/TODO.md` (`Track 2.6`).
+- **Verification**: `tests/unit/test_prefix_cache_snapshot.py` + `test_loop_cd.py` + `test_field_keyword_defaults.py` + `test_startup_banner.py` + `tests/contract/test_openapi_conformance.py` + `test_engine_contract.py` `20 passed`; sandboxed Metal-free `test_loop_cd.py` collection `7 passed`; `node --test tests/e2e/*.test.mjs` `24/24`; `node tests/e2e/run.mjs` `31/31` (Chrome 158); `scripts/syntax_check.py` `104/104`. NOT run: full suite, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.294] - 2026-12-03
 
 Extend MLX persistent prefix snapshots (`heylook_prefix_snapshot_v1`) to `AttentionSinkKVCache` and `BatchGenerator` (`APCManager` exact-cache checkpoints):

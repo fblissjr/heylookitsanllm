@@ -2074,6 +2074,31 @@ class ChatTemplateUpdateRequest(BaseModel):
         description="The jinja body. Validated before anything touches disk.")
 
 
+class PrefixSnapshotExportRequest(BaseModel):
+    """Export the active cached prefix from a loaded MLX model to disk."""
+    filename: str = Field(
+        default="prefix_snapshot.safetensors",
+        description="Basename for the exported `.safetensors` file written inside the model folder.",
+    )
+    pin: bool = Field(
+        default=True,
+        description="Also set `prefix_snapshot_path` in the model's `model.heylook.toml` so it preloads on next load.",
+    )
+
+
+class PrefixSnapshotExportResponse(BaseModel):
+    """Result of exporting a live MLX prefix cache entry to a `.safetensors` file."""
+    filename: str
+    tokens: int
+    layers: int
+    has_drafter: bool = Field(default=False)
+    file_bytes: int
+    backend: str
+    pinned: bool = Field(default=False)
+    model: Optional[AdminModelResponse] = Field(default=None)
+    warning: Optional[str] = Field(default=None)
+
+
 class FitRequest(BaseModel):
     """Evaluate whether a model (with candidate config edits) fits memory.
 

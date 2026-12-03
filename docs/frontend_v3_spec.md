@@ -988,6 +988,19 @@ LOAD, so a successful write still needs a reload; that is what `stale` says.
 Harnesses: this writes a real file into the model directory, so an E2E check must point
 the model at a temp dir or intercept the PUT.
 
+**Prefix snapshots (MLX, v2.0.295).** `POST /v1/admin/models/{id}/prefix-snapshot` body
+`{filename?: "prefix_snapshot.safetensors", pin?: true}` →
+`{filename, tokens, layers, has_drafter, file_bytes, backend, pinned, model?, warning?}`.
+Exports the most recently cached prefix entry from a currently LOADED MLX model
+(`PrefixCacheStore` on `b1_runner` or `APCManager` exact cache on `BatchGenerator`) to a
+`heylook_prefix_snapshot_v1` `.safetensors` file inside the model directory. Refuses
+non-MLX models and unsafe/non-`.safetensors` filenames (**400**), unloaded models or an
+empty prefix cache (**409**, never loads a model), and readonly instances (**409** via
+`refuse_if_readonly`). When `pin: true` (default), writes `prefix_snapshot_path` to the
+model's `model.heylook.toml` and returns the refreshed `AdminModelResponse` in `model` so
+the `#/models` panel updates in place. Turning a snapshot off is a normal
+`PATCH /v1/admin/models/{id}` with `{config: {prefix_snapshot_path: null}}`.
+
 `ChatRequest.reasoning_effort` is thinking DEPTH (v2.0.95, plan W2): a bounded word in the
 MODEL's own template spelling. The server renders the in-force template to find its
 controls and reports them as `engine.thinking` on every model row:

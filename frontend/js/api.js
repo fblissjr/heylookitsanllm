@@ -191,6 +191,10 @@ const ROUTES = {
   adminChatTemplate:    ['GET', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
   adminSetChatTemplate: ['PUT', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`, true],
   adminDelChatTemplate: ['DELETE', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
+  // Export the active cached prefix from a loaded MLX model to a .safetensors
+  // file beside the weights (and optionally pin prefix_snapshot_path in
+  // model.heylook.toml so it preloads on next load).
+  adminSavePrefixSnapshot: ['POST', (id) => `/v1/admin/models/${encodeURIComponent(id)}/prefix-snapshot`, true],
   // What an image of each size costs a RESIDENT model, and the size its
   // engine resizes it to where the engine says (plan W4). 409 when the model
   // is not loaded: planning never loads one.

@@ -2132,6 +2132,51 @@ class MLXProvider(BaseProvider):
             logging.warning(f"Failed to get MLX metrics: {e}")
             return ModelMetrics(requests_active=self.active_generations)
 
+    def export_prefix_snapshot(self, out_path: Path | str) -> Dict[str, Any]:
+        """Export the most recently cached prefix entry to a `.safetensors` file.
+
+        Routes to B=1 CoW `PrefixCacheStore` when `b1_runner` is active, else
+        `mlx_vlm`'s `APCManager` exact cache (`BatchGenerator`).
+        """
+        if self.model is None or self._apc is None:
+            raise KeyError("prefix snapshot export: model or APC store not initialized")
+        import hashlib
+        from .common import b1_runner, prefix_cache
+
+        tpl_body = (
+            self._template_info.chat_template or ""
+            if getattr(self, "_template_info", None) is not None
+            else ""
+        )
+        tpl_sha = (
+            hashlib.sha256(tpl_body.encode("utf-8")).hexdigest()
+            if tpl_body
+            else None
+        )
+        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        b1_blocker = b1_runner.b1_runner_blocker(
+            model=self.model, apc_manager=self._apc, draft=self._draft
+        )
+        if b1_blocker is None:
+            store = b1_runner.get_or_create_b1_cache(self._apc)
+            if store is None:
+                raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
+            exported = store.export_snapshot(
+                out_path,
+                model_id=self.model_id,
+                model_type=model_type,
+                template_sha256=tpl_sha,
+            )
+            exported["backend"] = "cow_prefix"
+            return exported
+        return prefix_cache.export_apc_exact_snapshot(
+            self._apc,
+            out_path,
+            model_id=self.model_id,
+            model_type=model_type,
+            template_sha256=tpl_sha,
+        )
+
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty APC store and an
         empty vision feature cache. (Until 2026-09-24 the vision features

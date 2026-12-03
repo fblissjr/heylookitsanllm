@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from heylook_llm import chat_template_files
+from heylook_llm import chat_template_files, model_registry
 from heylook_llm.auth import require_admin_token
 from heylook_llm.capabilities import config_dict, derived_model_facts
 from heylook_llm.config import (
@@ -28,6 +28,8 @@ from heylook_llm.config import (
     AdminValidationResult,
     ChatTemplateResponse,
     ChatTemplateUpdateRequest,
+    PrefixSnapshotExportRequest,
+    PrefixSnapshotExportResponse,
     configurable_fields,
     load_setting_fields,
     FitRequest,
@@ -591,6 +593,116 @@ def delete_chat_template(model_id: str, request: Request):
             detail=f"Model '{model_id}' has no chat template override to remove",
         )
     return _template_view(request, model_id)
+
+
+@admin_router.post(
+    "/{model_id:path}/prefix-snapshot",
+    summary="Export Prefix Snapshot",
+    description=(
+        "Export the most recently cached prefix from a loaded MLX model to a "
+        "`heylook_prefix_snapshot_v1` `.safetensors` file inside the model folder, "
+        "optionally pinning `prefix_snapshot_path` in `model.heylook.toml` so it "
+        "preloads on subsequent model loads. Never loads an idle model (409)."
+    ),
+    response_model=PrefixSnapshotExportResponse,
+)
+def export_prefix_snapshot(
+    model_id: str,
+    request: Request,
+    body: PrefixSnapshotExportRequest = Body(default_factory=PrefixSnapshotExportRequest),
+):
+    from pathlib import Path
+
+    model = _resolve_config(request, model_id)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+    if model.provider != "mlx":
+        raise HTTPException(
+            status_code=400,
+            detail="Prefix snapshots are only supported on MLX models",
+        )
+
+    router = request.app.state.router_instance
+    provider = router.get_loaded_models().get(model_id)
+    if provider is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Model '{model_id}' is not loaded; load it and run a prompt first",
+        )
+    if getattr(provider, "is_diffusion", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Prefix snapshots are not supported on diffusion checkpoints",
+        )
+
+    filename = body.filename.strip()
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or not filename.endswith(".safetensors")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="filename must be a safe basename ending in '.safetensors'",
+        )
+
+    model_registry.refuse_if_readonly("prefix_snapshot")
+
+    cfg = config_dict(model.config)
+    model_dir = Path(str(cfg.get("model_path") or "")).expanduser()
+    if not model_dir.is_dir():
+        raise HTTPException(
+            status_code=400,
+            detail="Model directory does not exist on disk",
+        )
+    out_path = (model_dir / filename).resolve()
+    if out_path.parent != model_dir.resolve():
+        raise HTTPException(status_code=400, detail="Invalid snapshot filename")
+
+    try:
+        exported = provider.export_prefix_snapshot(out_path)
+    except KeyError:
+        raise HTTPException(
+            status_code=409,
+            detail="No cached prefix to export yet — run a prompt on this loaded model first.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    pinned = False
+    updated_model = None
+    warning = None
+    if body.pin:
+        service = _get_service(request)
+        try:
+            updated_cfg, _ = service.update_config(
+                model_id, {"config": {"prefix_snapshot_path": filename}}
+            )
+            warning = _safe_reload_config(request)
+            loaded_ids = _get_loaded_model_ids(request)
+            updated_model = _model_config_to_response(
+                updated_cfg,
+                loaded_ids,
+                router,
+                written_ids=_written_down_ids(request),
+            )
+            pinned = True
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    return PrefixSnapshotExportResponse(
+        filename=exported["filename"],
+        tokens=int(exported["tokens"]),
+        layers=int(exported["layers"]),
+        has_drafter=bool(exported.get("has_drafter", False)),
+        file_bytes=int(exported["file_bytes"]),
+        backend=str(exported.get("backend", "cow_prefix")),
+        pinned=pinned,
+        model=updated_model,
+        warning=warning,
+    )
 
 
 # NOTE: these MUST stay above the bare `/{model_id:path}` routes below.
