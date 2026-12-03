@@ -18,6 +18,7 @@ Shared-KV design (APC-compatible, zero extra prefill compute):
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -149,6 +150,67 @@ def model_supports_loop_contrast(model: Any) -> bool:
     return True
 
 
+def collect_control_token_ids(processor: Any = None, lm: Any = None) -> frozenset[int]:
+    """Derive special/control token IDs that LoopCD must not contrast.
+
+    Contrasting structural control tokens (such as ``<|end_message|>``,
+    ``<|content_text|>``, or EOS) distorts ``ThinkExit`` and turn-ending
+    probabilities when pass R and pass R-1 disagree on stopping.
+    """
+    ids: set[int] = set()
+    tok = getattr(processor, "tokenizer", processor) if processor is not None else None
+    if tok is not None:
+        all_special = getattr(tok, "all_special_ids", None)
+        if isinstance(all_special, (list, tuple, set, frozenset)):
+            for tid in all_special:
+                if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                    ids.add(tid)
+        added = getattr(tok, "added_tokens_decoder", None)
+        if isinstance(added, dict):
+            for tid_key, entry in added.items():
+                is_special = (
+                    getattr(entry, "special", False)
+                    if not isinstance(entry, dict)
+                    else bool(entry.get("special", False))
+                )
+                if not is_special:
+                    continue
+                try:
+                    tid = int(tid_key)
+                except (TypeError, ValueError):
+                    continue
+                if tid >= 0:
+                    ids.add(tid)
+    if lm is not None:
+        cfg = getattr(lm, "config", None)
+        eos = getattr(cfg, "eos_token_id", None) if cfg is not None else None
+        if isinstance(eos, int) and not isinstance(eos, bool) and eos >= 0:
+            ids.add(eos)
+        elif isinstance(eos, (list, tuple, set, frozenset)):
+            for tid in eos:
+                if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                    ids.add(tid)
+    return frozenset(ids)
+
+
+def _build_exempt_mask(mx: Any, vocab: int, exempt_token_ids: Iterable[int] | None) -> Any | None:
+    """Return a 1-D bool mask over ``[0, vocab)`` for control tokens, or None."""
+    if not exempt_token_ids or vocab <= 0:
+        return None
+    valid = sorted({int(t) for t in exempt_token_ids if 0 <= int(t) < vocab})
+    if not valid:
+        return None
+    lo, hi = valid[0], valid[-1]
+    if hi - lo + 1 == len(valid):
+        # Fast contiguous-range path (e.g. Inkling special block 199998..200057).
+        idx = mx.arange(vocab)
+        return (idx >= lo) & (idx <= hi)
+    flags = [False] * vocab
+    for tid in valid:
+        flags[tid] = True
+    return mx.array(flags, dtype=mx.bool_)
+
+
 def _run_coda_pre_norm(lm: Any, x_in: Any, blocks_in: list[Any], coda_caches: Any) -> Any:
     """Run coda layers ``[core_end .. num_hidden_layers)`` + ``final_input``, before RMSNorm."""
     text_model = lm.model
@@ -172,6 +234,8 @@ def forward_loop_contrast(
     mode: str = DEFAULT_LOOP_CONTRAST_MODE,
     alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
     ref_pass_offset: int = 1,
+    exempt_token_ids: Iterable[int] | None = None,
+    _exempt_mask: Any = None,
     skip_logits: bool = False,
     return_hidden: bool = False,
     return_shared_kv: bool = False,
@@ -300,6 +364,11 @@ def forward_loop_contrast(
         margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
         w_eff = float(strength) * (1.0 - margin)
         z_cd = z3 + w_eff * (z3 - zr)
+        exempt_mask = _exempt_mask
+        if exempt_mask is None and exempt_token_ids:
+            exempt_mask = _build_exempt_mask(mx, int(z3.shape[-1]), exempt_token_ids)
+        if exempt_mask is not None and int(exempt_mask.shape[-1]) == int(z3.shape[-1]):
+            z_cd = mx.where(exempt_mask, z3, z_cd)
         max_p = mx.max(probs, axis=-1, keepdims=True)
         mask = probs >= (float(alpha) * max_p)
         logits = mx.where(mask, z_cd, mx.array(-1e9, dtype=mx.float32))
@@ -328,14 +397,33 @@ class _LoopContrastProxy:
         strength: float,
         mode: str = DEFAULT_LOOP_CONTRAST_MODE,
         alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+        exempt_token_ids: Iterable[int] | None = None,
     ):
         self._lm = lm
         self._strength = float(strength)
         self._mode = mode
         self._alpha = float(alpha)
+        self._exempt_token_ids: frozenset[int] = (
+            frozenset(int(t) for t in exempt_token_ids)
+            if exempt_token_ids
+            else collect_control_token_ids(lm=lm)
+        )
+        self._exempt_mask_cache: tuple[int, Any] | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._lm, name)
+
+    def _get_exempt_mask(self, vocab: int) -> Any | None:
+        if not self._exempt_token_ids:
+            return None
+        cached = self._exempt_mask_cache
+        if cached is not None and cached[0] == vocab:
+            return cached[1]
+        import mlx.core as mx
+
+        mask = _build_exempt_mask(mx, vocab, self._exempt_token_ids)
+        self._exempt_mask_cache = (vocab, mask)
+        return mask
 
     def __call__(
         self,
@@ -349,6 +437,13 @@ class _LoopContrastProxy:
         speculative_verify: bool = False,
         **kwargs: Any,
     ) -> Any:
+        cfg = getattr(self._lm, "config", None)
+        vocab = getattr(cfg, "unpadded_vocab_size", None) or getattr(cfg, "vocab_size", None)
+        exempt_mask = (
+            self._get_exempt_mask(int(vocab))
+            if isinstance(vocab, int) and vocab > 0 and self._exempt_token_ids
+            else None
+        )
         return forward_loop_contrast(
             self._lm,
             inputs=inputs,
@@ -357,6 +452,8 @@ class _LoopContrastProxy:
             strength=self._strength,
             mode=self._mode,
             alpha=self._alpha,
+            exempt_token_ids=self._exempt_token_ids,
+            _exempt_mask=exempt_mask,
             skip_logits=skip_logits,
             return_hidden=return_hidden,
             return_shared_kv=return_shared_kv,
@@ -372,8 +469,21 @@ def wrap_language_model(
     strength: float | None,
     mode: str = DEFAULT_LOOP_CONTRAST_MODE,
     alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+    processor: Any = None,
+    exempt_token_ids: Iterable[int] | None = None,
 ) -> Any:
     """Return a non-mutating LoopCD proxy when ``strength > 0``, else ``lm`` unchanged."""
     if strength is None or float(strength) <= 0.0:
         return lm
-    return _LoopContrastProxy(lm, strength=float(strength), mode=mode, alpha=alpha)
+    exempt = (
+        frozenset(int(t) for t in exempt_token_ids)
+        if exempt_token_ids is not None
+        else collect_control_token_ids(processor=processor, lm=lm)
+    )
+    return _LoopContrastProxy(
+        lm,
+        strength=float(strength),
+        mode=mode,
+        alpha=alpha,
+        exempt_token_ids=exempt,
+    )

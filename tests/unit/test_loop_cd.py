@@ -15,6 +15,7 @@ from heylook_llm.providers.base import InvalidGenerationRequest
 from heylook_llm.providers.common.loop_cd import (
     _LoopContrastProxy,
     checkpoint_supports_loop_contrast,
+    collect_control_token_ids,
     model_supports_loop_contrast,
     wrap_language_model,
 )
@@ -303,3 +304,79 @@ class TestLoopContrastWiringAndGuards:
         assert out_pc.logits.shape == (1, 1, 6)
         assert lm.head_calls == [(1, 1, 4)]
         assert [c.offset for c in caches] == [2] * 10
+
+    def test_collect_control_token_ids_and_exempt_preserves_native_logits(self):
+        tok = SimpleNamespace(
+            all_special_ids=[200006, 200010],
+            added_tokens_decoder={
+                "199998": {"content": "<|unused|>", "special": True},
+                "200004": SimpleNamespace(content="<|content_text|>", special=True),
+                "42": {"content": "normal", "special": False},
+            },
+        )
+        proc = SimpleNamespace(tokenizer=tok)
+        lm_stub = SimpleNamespace(config=SimpleNamespace(eos_token_id=200006))
+        ids = collect_control_token_ids(processor=proc, lm=lm_stub)
+        assert ids == frozenset({199998, 200004, 200006, 200010})
+
+        mx = pytest.importorskip("mlx.core")
+        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.providers.common.loop_cd import forward_loop_contrast
+
+        class _DiffLM:
+            """Synthetic looped LM where Pass 2 and Pass 3 disagree on token 4 (control)."""
+
+            def __init__(self):
+                self.config = SimpleNamespace(num_hidden_layers=6, vocab_size=6)
+                loop = SimpleNamespace(core_start=2, core_end=4, num_passes=3)
+
+                class _L:
+                    def __init__(self, bias):
+                        self.bias = bias
+
+                    def __call__(self, x, blocks, cache=None, messages=None, speculative_verify=False):
+                        if cache is not None:
+                            cache.offset += int(x.shape[1])
+                        blocks.append(x)
+                        return x + self.bias
+
+                self.model = SimpleNamespace(
+                    loop=loop,
+                    embed=lambda inp: mx.zeros((1, int(inp.shape[1]), 4), dtype=mx.float32),
+                    layers=[_L(0.0), _L(0.0), _L(0.5), _L(0.5), _L(0.0), _L(0.0)],
+                    layer_indices=(0, 1, 2, 3, 2, 3, 2, 3, 4, 5),
+                    message_queries=mx.zeros((2, 4, 4), dtype=mx.float32),
+                    final_input=lambda blocks, x: x[:, :, None, :],
+                    norm=lambda h: h,
+                )
+
+            def _logits_from_norm(self, h):
+                # h has shape (1, 2, 4): slot 0 = Pass 3, slot 1 = Pass 2.
+                # Make Pass 3 and Pass 2 strongly disagree on plausible tokens 0, 1, 4.
+                z3 = mx.array([[[2.0, 1.5, 0.5, 0.2, 1.8, -10.0]]], dtype=mx.float32)
+                z2 = mx.array([[[0.5, 2.5, 0.5, 0.2, 4.0, -10.0]]], dtype=mx.float32)
+                return mx.concatenate([z3, z2], axis=1)
+
+            def __call__(self, inputs=None, **kwargs):
+                return LanguageModelOutput(logits=mx.zeros((1, 1, 6), dtype=mx.float32))
+
+        lm = _DiffLM()
+        inp = mx.array([[1]], dtype=mx.int32)
+
+        # Without exemption: token 4 (z3=1.8 < z2=4.0) gets suppressed below 1.8!
+        out_raw = forward_loop_contrast(lm, inp, strength=1.0, mode="adaptive_alpha")
+        mx.eval(out_raw.logits)
+        raw_t4 = float(out_raw.logits[0, 0, 4].item())
+        assert raw_t4 < 1.0
+
+        # With token 4 exempted (both single/contiguous and non-contiguous set):
+        # token 4 keeps exact native Pass-3 logit 1.8 while token 0 still gets contrasted (> 2.0),
+        # and implausible token 5 (p << alpha * max_p) stays masked at -1e9.
+        for exempt in ({4}, {2, 4}):
+            out_ex = forward_loop_contrast(
+                lm, inp, strength=1.0, mode="adaptive_alpha", exempt_token_ids=exempt
+            )
+            mx.eval(out_ex.logits)
+            assert abs(float(out_ex.logits[0, 0, 4].item()) - 1.8) < 1e-5
+            assert float(out_ex.logits[0, 0, 0].item()) > 2.2
+            assert float(out_ex.logits[0, 0, 5].item()) <= -1e8

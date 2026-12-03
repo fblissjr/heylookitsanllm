@@ -475,7 +475,9 @@ def generate_b1(
         )
 
     lm = model.language_model
-    decode_lm = _loop_cd.wrap_language_model(lm, strength=loop_contrast)
+    decode_lm = _loop_cd.wrap_language_model(
+        lm, strength=loop_contrast, processor=processor
+    )
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
         mx.reset_peak_memory()

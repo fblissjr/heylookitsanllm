@@ -493,9 +493,9 @@ class TestSpeculativeReport:
         mtp_fact = provider._spec_in_force()
         assert (mtp_fact.value, mtp_fact.provenance) == (True, "observed")
         assert "penalties and thinking budgets draft" in mtp_fact.source
-        assert "structured output, logit bias or prompts past draft_max_context" in mtp_fact.source
+        assert "structured output, logit bias, loop_contrast > 0 or prompts past draft_max_context" in mtp_fact.source
 
         provider._draft = (object(), "dflash")
         dflash_fact = provider._spec_in_force()
         assert (dflash_fact.value, dflash_fact.provenance) == (True, "observed")
-        assert "penalty, logit bias, structured output or a prompt past draft_max_context runs without it" in dflash_fact.source
+        assert "penalty, logit bias, structured output, loop_contrast > 0 or a prompt past draft_max_context runs without it" in dflash_fact.source

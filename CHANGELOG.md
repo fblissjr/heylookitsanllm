@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.292] - 2026-12-03
+
+Exempt tokenizer special control tokens from `loop_contrast` logit adjustment and sync the `MLXProvider._spec_in_force` test assertion:
+- **Control-token exemption (`src/heylook_llm/providers/common/loop_cd.py`, `b1_runner.py`, `vlm_engine.py`)**: added `collect_control_token_ids(processor, lm)` (deriving special token IDs from `all_special_ids`, `added_tokens_decoder`, and `eos_token_id`) and `_build_exempt_mask` so `forward_loop_contrast` preserves native pass-`R` logits on structural/EOS control tokens while still applying the `alpha` plausibility floor. Wired `processor=processor` at both `wrap_language_model` call sites (`b1_runner.py` and `vlm_engine.py`).
+- **Tests & docs (`tests/unit/test_loop_cd.py`, `tests/unit/test_model_registry.py`, `docs/architecture/sharp_edges.md`, `docs/wiki/providers_architecture.md`)**: added `test_collect_control_token_ids_and_exempt_preserves_native_logits`, updated `TestSpeculativeReport.test_mlx_spec_in_force_distinguishes_mtp_from_non_mtp` to match `v2.0.289`'s `loop_contrast > 0` note in `_spec_in_force()`, and documented the control-token invariant in `sharp_edges.md` and `providers_architecture.md`.
+- **Verification**: `tests/unit/` + `tests/contract/` `1913 passed, 2 subtests passed, 1 failed` (only the pre-existing `test_qwen3_5_runtime.py::test_bind_qwen3_5_vision_parity_single_and_multi_image` failure from the uncommitted `uv.lock` bump to `mlx-vlm 0.8.1`, untouched); `tests/unit/test_loop_cd.py` + `test_mlx_provider.py` + `test_model_registry.py` + `test_engine_contract.py` all green; `node --test tests/e2e/*.test.mjs` `24/24`; `scripts/syntax_check.py` `103/103`. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.291] - 2026-12-02
 
 Chat/Notebook Thinking dropdown honors per-model `reasoning_effort` defaults from `model.heylook.toml`:

@@ -673,7 +673,9 @@ def generate(
         sampler._heylook_mtp_penalties = (raw_procs, mtp_gen_tokens)
         bg_kwargs["greedy_sampling"] = False
     from . import loop_cd as _loop_cd
-    bg_lm = _loop_cd.wrap_language_model(model.language_model, strength=loop_contrast)
+    bg_lm = _loop_cd.wrap_language_model(
+        model.language_model, strength=loop_contrast, processor=processor
+    )
     bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
     detok = None
     salt, boundaries = None, []
