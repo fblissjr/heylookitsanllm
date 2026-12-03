@@ -94,3 +94,74 @@ def test_prefix_cache_snapshot_export_import_roundtrip(tmp_path):
     assert hit.drafter_layers is not None and hit.drafter_layers[0].offset == 6
     assert hit.drafter_last_hidden is not None
     assert float(mx.max(mx.abs(hit.drafter_last_hidden - dh)).item()) == 0.0
+
+
+def test_apc_exact_snapshot_with_attention_sink_roundtrip(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_vlm import apc
+    from mlx_vlm.models.cache import ArraysCache, AttentionSinkKVCache, CacheList
+    from heylook_llm.providers.common.prefix_cache import (
+        export_apc_exact_snapshot,
+        import_apc_exact_snapshot,
+    )
+
+    # Mirror Inkling 2 Mini's cache layout: CacheList(AttentionSinkKVCache(None | window), ArraysCache(4))
+    global_sink = AttentionSinkKVCache(max_size=None)
+    global_sink.update_and_fetch(
+        mx.ones((1, 2, 20, 4), dtype=mx.bfloat16) * 1.25,
+        mx.ones((1, 2, 20, 4), dtype=mx.bfloat16) * -0.75,
+    )
+    arr0 = ArraysCache(size=4)
+    arr0[0] = mx.ones((1, 3, 4), dtype=mx.bfloat16) * 2.0
+
+    sliding_sink = AttentionSinkKVCache(max_size=8)
+    sliding_sink.update_and_fetch(
+        mx.arange(20 * 4, dtype=mx.float32).reshape(1, 1, 20, 4).astype(mx.bfloat16),
+        mx.arange(20 * 4, dtype=mx.float32).reshape(1, 1, 20, 4).astype(mx.bfloat16) * 0.5,
+    )
+    arr1 = ArraysCache(size=4)
+    arr1[2] = mx.ones((1, 3, 4), dtype=mx.bfloat16) * -3.0
+
+    tokens = list(range(100, 120))  # 20 tokens (>= exact_cache_min_tokens=16)
+    src_apc = apc.APCManager()
+    assert src_apc.store_exact_cache(
+        tokens,
+        [CacheList(global_sink, arr0), CacheList(sliding_sink, arr1)],
+    ) is True
+
+    snap_path = tmp_path / "inkling_apc_exact.safetensors"
+    exp = export_apc_exact_snapshot(
+        src_apc,
+        snap_path,
+        model_id="Inkling-2-Mini",
+        model_type="inkling2_loop",
+        template_sha256="deadbeef12345678",
+    )
+    assert exp["backend"] == "apc_exact"
+    assert exp["tokens"] == 20
+    assert exp["layers"] == 2
+
+    dst_apc = apc.APCManager()
+    imp = import_apc_exact_snapshot(
+        dst_apc,
+        snap_path,
+        expected_model_type="inkling2_loop",
+        expected_template_sha256="deadbeef12345678",
+        expected_layer_count=2,
+    )
+    assert imp["stored"] is True
+    assert imp["backend"] == "apc_exact"
+    assert imp["tokens"] == 20
+
+    warm_cache, matched = dst_apc.lookup_exact_cache(tokens + [999])
+    assert matched == 20
+    assert warm_cache is not None and len(warm_cache) == 2
+    g_restored = warm_cache[0].caches[0]
+    s_restored = warm_cache[1].caches[0]
+    assert isinstance(g_restored, AttentionSinkKVCache)
+    assert isinstance(s_restored, AttentionSinkKVCache)
+    assert g_restored.max_size is None and g_restored.offset == 20
+    assert s_restored.max_size == 8 and s_restored.offset == 20
+    assert s_restored.state[0].shape[2] == 8
+    assert float(mx.max(mx.abs(warm_cache[0].caches[1][0] - arr0[0])).item()) == 0.0
+    assert float(mx.max(mx.abs(warm_cache[1].caches[1][2] - arr1[2])).item()) == 0.0

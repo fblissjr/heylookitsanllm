@@ -1208,11 +1208,16 @@ class MLXProvider(BaseProvider):
             )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
+            backend_label = (
+                "APC exact cache"
+                if ps.get("backend") == "apc_exact"
+                else "B=1 CoW PrefixCacheStore"
+            )
             decoding["prefix_snapshot"] = Fact(
                 value=f"{ps['filename']} ({ps['tokens']} tok)",
                 provenance="observed",
                 source=(
-                    f"preloaded {ps['tokens']}-token prefix snapshot into B=1 CoW PrefixCacheStore "
+                    f"preloaded {ps['tokens']}-token prefix snapshot into {backend_label} "
                     f"({ps['layers']} layers, drafter={'yes' if ps.get('has_drafter') else 'no'})"
                 ),
             )
@@ -1437,29 +1442,42 @@ class MLXProvider(BaseProvider):
                 self._prefix_snapshot_report = None
                 snap_path = self.config.get("prefix_snapshot_path")
                 if snap_path and self._apc is not None:
-                    from .common import b1_runner
-                    store = b1_runner.get_or_create_b1_cache(self._apc)
-                    if store is not None:
-                        _tpl_body = (
-                            self._template_info.chat_template or ""
-                            if getattr(self, "_template_info", None) is not None
-                            else ""
-                        )
-                        _tpl_sha = (
-                            hashlib.sha256(_tpl_body.encode("utf-8")).hexdigest()
-                            if _tpl_body
-                            else None
-                        )
-                        _mt = read_model_type(model_path)
-                        self._prefix_snapshot_report = store.import_snapshot(
+                    from .common import b1_runner, prefix_cache
+                    _tpl_body = (
+                        self._template_info.chat_template or ""
+                        if getattr(self, "_template_info", None) is not None
+                        else ""
+                    )
+                    _tpl_sha = (
+                        hashlib.sha256(_tpl_body.encode("utf-8")).hexdigest()
+                        if _tpl_body
+                        else None
+                    )
+                    _mt = read_model_type(model_path)
+                    _b1_blocker = b1_runner.b1_runner_blocker(
+                        model=self.model, apc_manager=self._apc, draft=self._draft
+                    )
+                    if _b1_blocker is None:
+                        store = b1_runner.get_or_create_b1_cache(self._apc)
+                        if store is not None:
+                            self._prefix_snapshot_report = store.import_snapshot(
+                                snap_path,
+                                expected_model_type=_mt,
+                                expected_template_sha256=_tpl_sha,
+                            )
+                    else:
+                        self._prefix_snapshot_report = prefix_cache.import_apc_exact_snapshot(
+                            self._apc,
                             snap_path,
                             expected_model_type=_mt,
                             expected_template_sha256=_tpl_sha,
                         )
+                    if self._prefix_snapshot_report is not None:
                         logging.info(
-                            "prefix_snapshot: loaded %s (%d tokens, stored=%s)",
+                            "prefix_snapshot: loaded %s (%d tokens, backend=%s, stored=%s)",
                             self._prefix_snapshot_report["filename"],
                             self._prefix_snapshot_report["tokens"],
+                            self._prefix_snapshot_report.get("backend", "unknown"),
                             self._prefix_snapshot_report["stored"],
                         )
 

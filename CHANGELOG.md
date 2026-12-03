@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.294] - 2026-12-03
+
+Extend MLX persistent prefix snapshots (`heylook_prefix_snapshot_v1`) to `AttentionSinkKVCache` and `BatchGenerator` (`APCManager` exact-cache checkpoints):
+- **Cache snapshot support (`src/heylook_llm/providers/common/prefix_cache.py`, `providers/mlx_provider.py`)**: added `"attention_sink"` (`AttentionSinkKVCache`) snapshot/restore handlers plus `export_apc_exact_snapshot` and `import_apc_exact_snapshot`, sharing the `heylook_prefix_snapshot_v1` `.safetensors` format. `MLXProvider.load_model()` now dispatches `prefix_snapshot_path` into `PrefixCacheStore` when `b1_runner` is active and into `APCManager.store_exact_cache` when `BatchGenerator` is active (such as Inkling 2 Mini with `dflash` drafting), reporting the active backend in `engine.decoding.prefix_snapshot`.
+- **Docs & tests**: updated `docs/wiki/providers_architecture.md` and added `test_apc_exact_snapshot_with_attention_sink_roundtrip` in `tests/unit/test_prefix_cache_snapshot.py`.
+- **Verification**: `tests/unit/test_prefix_cache_snapshot.py` `2 passed`; `tests/unit/test_weight_patch.py` + `tests/unit/test_prefix_cache_and_b1_runner.py` `33 passed`; `scripts/syntax_check.py` `104/104`; live `MLXProvider` Inkling-2-Mini smoke verified 48-layer `AttentionSinkKVCache` + `ArraysCache` export (`537` tokens), reload with `weight_patch_path` + `prefix_snapshot_path` + `dflash` drafter, and immediate APC exact cache hit (`exact_hits: 0 -> 1`). NOT run: full suite (unchanged outside these files), `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.293] - 2026-12-03
 
 MLX load-time floating-point weight-delta sidecars, persistent B=1 `PrefixCacheStore` snapshots, and Thinking control edge-case fixes:
