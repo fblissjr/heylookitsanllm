@@ -65,8 +65,11 @@ def read_safetensors_header_metadata(path: Path) -> Optional[dict[str, str]]:
         return None
 
 
-def inspect_preset_snapshot(path: Path) -> Optional[dict[str, Any]]:
-    """Return lightweight metadata for one managed preset snapshot file, or None."""
+def inspect_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
+    """Return lightweight header metadata for any ``heylook_prefix_snapshot_v1`` file.
+
+    Reads only the safetensors JSON header (zero tensor loading, Metal-free).
+    """
     if not path.is_file():
         return None
     meta = read_safetensors_header_metadata(path)
@@ -79,22 +82,52 @@ def inspect_preset_snapshot(path: Path) -> Optional[dict[str, Any]]:
         manifest = json.loads(raw_manifest)
     except ValueError:
         return None
-    preset_id = manifest.get("preset_id")
-    model_id = manifest.get("model_id")
-    if not isinstance(preset_id, str) or not isinstance(model_id, str):
-        return None
     tokens = manifest.get("token_ids")
     layers = manifest.get("layers")
-    return {
-        "preset_id": preset_id,
-        "model_id": model_id,
+    info: dict[str, Any] = {
+        "preset_id": manifest.get("preset_id"),
+        "model_id": manifest.get("model_id"),
+        "model_type": manifest.get("model_type"),
         "filename": path.name,
         "tokens": len(tokens) if isinstance(tokens, list) else 0,
         "layers": len(layers) if isinstance(layers, list) else 0,
         "file_bytes": int(path.stat().st_size),
         "prompt_sha256": manifest.get("prompt_sha256"),
+        "template_sha256": manifest.get("template_sha256"),
         "backend": manifest.get("snapshot_backend", "cow_prefix"),
+        "cartridge": bool(manifest.get("cartridge", False)),
     }
+    for key in ("source_tokens", "compression_ratio", "init_val_kl", "best_val_kl"):
+        if key in manifest:
+            info[key] = manifest[key]
+    return info
+
+
+def inspect_preset_snapshot(path: Path) -> Optional[dict[str, Any]]:
+    """Return lightweight metadata for one managed preset snapshot file, or None."""
+    info = inspect_snapshot_file(path)
+    if info is None:
+        return None
+    preset_id = info.get("preset_id")
+    model_id = info.get("model_id")
+    if not isinstance(preset_id, str) or not isinstance(model_id, str):
+        return None
+    out: dict[str, Any] = {
+        "preset_id": preset_id,
+        "model_id": model_id,
+        "filename": info["filename"],
+        "tokens": info["tokens"],
+        "layers": info["layers"],
+        "file_bytes": info["file_bytes"],
+        "prompt_sha256": info["prompt_sha256"],
+        "backend": info["backend"],
+    }
+    if info.get("cartridge"):
+        out["cartridge"] = True
+        for key in ("source_tokens", "compression_ratio"):
+            if key in info:
+                out[key] = info[key]
+    return out
 
 
 def list_preset_snapshots(preset_id: Optional[str] = None) -> list[dict[str, Any]]:

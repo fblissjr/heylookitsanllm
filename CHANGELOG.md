@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.298] - 2026-12-04
+
+Model-agnostic MLX Self-Study KV Cartridges compiler (`heylook cartridge build|inspect`), RMS-normalized residual distillation, and Cartridge snapshot header metadata:
+- **Cartridge compiler (`src/heylook_llm/providers/common/cartridge.py`)**:
+  - Added a lazy-MLX 3-stage context distillation pipeline supporting `KVCache`, `RotatingKVCache`, `BufferedRotatingKVCache`, and `ArraysCache` (hybrid Gated DeltaNet) layers: multi-pass self-study Q&A synthesis plus deterministic section-recall pairs (`build_corpus_chunks`, `build_section_recall_examples`, `generate_self_study_examples`), single-prefill sparse top-`K` teacher log-probability extraction (`extract_teacher_logprobs`), and differentiable virtual prefix distillation (`distill_cartridge`) exporting straight to `heylook_prefix_snapshot_v1`.
+  - Parameterizes every trainable KV and recurrent tensor in unit-RMS residual space (`x = x0 + delta_u * rms(x0)`) with a frozen leading sink slot (`k_freeze=1`) and AdamW weight decay anchoring `delta_u` toward the Step-0 manifold, plus template-ladder parity via `read_template_info(model_path, AUTO)` and `install_chat_template`.
+- **CLI & preset snapshot metadata (`src/heylook_llm/cli.py`, `src/heylook_llm/preset_snapshots.py`)**:
+  - Added `heylook cartridge build` (with `--preset <name>` creating/updating the preset and writing directly into `data/prefix_snapshots/` for automatic rehydration on Preset Apply) and Metal-free `heylook cartridge inspect` (reading only the safetensors JSON header).
+  - Added `inspect_snapshot_file()` and surfaced optional `cartridge`, `source_tokens`, and `compression_ratio` metadata in `inspect_preset_snapshot()`.
+- **Docs & tests**: updated `docs/wiki/providers_architecture.md` and `docs/project/TODO.md` (`Track 2.6`); added `tests/unit/test_cartridge.py` (9 Metal-free tests + 1 Metal autograd test).
+- **Verification**: `tests/unit/test_cartridge.py` + `test_preset_snapshots.py` + `test_prefix_cache_snapshot.py` + `tests/contract/` `289 passed` (Metal); sandboxed Metal-free `test_cartridge.py` + `test_preset_snapshots.py` + `test_rule_paths.py` `21 passed, 1 skipped`; `scripts/syntax_check.py` `106/106`; `node --test tests/e2e/*.test.mjs` `24/24`. Live 4-arm `MLXProvider` + MTP benchmarks verified on both `gemma-4-26B-A4B-it-8bit` and `Swift-1.5-Qwen3.8-27B-MLX-8bit` (`internal/research/cartridges_lab/results/cartridge_comparison.json`). NOT run: full `tests/unit/` (pre-existing dirty `uv.lock` from another session), `tests/e2e/run.mjs` (no frontend files touched), `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.297] - 2026-12-04
 
 Live zero-reload `weight_patch_scale` rescaling (`EFFECT_APPLIES_LIVE`) with Chat drawer & `#/models` quick dial:

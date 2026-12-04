@@ -826,7 +826,199 @@ def build_parser() -> argparse.ArgumentParser:
     assist.add_argument("-y", "--yes", action="store_true", help="Apply proposed diffs without interactive prompt")
     assist.add_argument("--diff", action="store_true", help="Show proposed diffs and exit without writing")
 
+    cart_parser = subparsers.add_parser(
+        "cartridge",
+        help="Build or inspect self-study MLX KV Cartridges (heylook_prefix_snapshot_v1)",
+        parents=[conn],
+    )
+    cart_sub = cart_parser.add_subparsers(dest="action", required=True)
+
+    cart_inspect = cart_sub.add_parser(
+        "inspect",
+        help="Inspect a cartridge or prefix snapshot .safetensors header without loading weights",
+        parents=[conn],
+    )
+    cart_inspect.add_argument("path", help="Path to a .safetensors snapshot/cartridge file")
+    cart_inspect.add_argument("--json", action="store_true", dest="as_json", help="Emit raw JSON metadata")
+
+    cart_build = cart_sub.add_parser(
+        "build",
+        help="Distill a document corpus into a compact MLX KV Cartridge (.safetensors)",
+        parents=[conn],
+    )
+    cart_build.add_argument("--model", required=True, help="Local MLX model directory path")
+    cart_build.add_argument(
+        "--corpus",
+        nargs="+",
+        required=True,
+        help="One or more corpus files or directories (.md, .txt, source files)",
+    )
+    cart_build.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output .safetensors path (default: managed preset snapshot path when --preset is set)",
+    )
+    cart_build.add_argument(
+        "--preset",
+        default=None,
+        help="Create or update a heylook preset with the trigger prompt and save to data/prefix_snapshots/",
+    )
+    cart_build.add_argument("--model-id", default=None, help="Override model ID recorded in snapshot metadata")
+    cart_build.add_argument(
+        "--system-prompt-file",
+        default=None,
+        help="Optional file containing the trigger system prompt (default: auto-generated from corpus headings)",
+    )
+    cart_build.add_argument("--qa", default=None, help="Reuse an existing Stage 1 self-study Q&A .jsonl file")
+    cart_build.add_argument("--save-qa", default=None, help="Save generated Stage 1 self-study Q&A .jsonl for reuse across models")
+    cart_build.add_argument("--passes", type=int, default=2, help="Self-study Q&A synthesis passes (default: 2)")
+    cart_build.add_argument("--pairs-per-chunk", type=int, default=6, help="Q&A pairs per chunk per pass (default: 6)")
+    cart_build.add_argument("--epochs", type=int, default=5, help="Distillation epochs (default: 5)")
+    cart_build.add_argument("--lr", type=float, default=0.02, help="Base RMS-normalized AdamW learning rate (default: 0.02)")
+    cart_build.add_argument("--recurrent-lr-scale", type=float, default=0.35, help="Relative LR multiplier for recurrent GDN states (default: 0.35)")
+    cart_build.add_argument("--weight-decay", type=float, default=0.05, help="AdamW weight decay anchoring deltas toward Step-0 manifold (default: 0.05)")
+    cart_build.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (default: 4)")
+    cart_build.add_argument("--freeze-recurrent", action="store_true", help="Freeze recurrent GDN states and distill KV layers only")
+    cart_build.add_argument("--enable-thinking", action="store_true", help="Align trigger prefix with enable_thinking=True")
+
     return parser
+
+
+def _cmd_cartridge_inspect(
+    args: argparse.Namespace,
+    *,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    from heylook_llm.preset_snapshots import inspect_snapshot_file
+
+    path = Path(args.path).expanduser()
+    if not path.is_file():
+        print(f"Error: file not found: {path}", file=err)
+        return 1
+    info = inspect_snapshot_file(path)
+    if info is None:
+        print(f"Error: not a valid heylook_prefix_snapshot_v1 file: {path}", file=err)
+        return 1
+    if getattr(args, "as_json", False):
+        print(json.dumps(info, indent=2), file=out)
+        return 0
+    kind = "Cartridge" if info.get("cartridge") else "Prefix snapshot"
+    size_mb = info["file_bytes"] / 1e6
+    print(f"{kind}: {info['filename']} ({size_mb:.2f} MB)", file=out)
+    print(f"  model:   {info.get('model_id') or '-'} ({info.get('model_type') or '-'})", file=out)
+    print(f"  tokens:  {info['tokens']} across {info['layers']} layers ({info['backend']})", file=out)
+    if info.get("source_tokens"):
+        print(
+            f"  corpus:  {info['source_tokens']} source tokens "
+            f"({info.get('compression_ratio', '?')}x compression)",
+            file=out,
+        )
+    if "init_val_kl" in info and "best_val_kl" in info:
+        print(f"  val_kl:  {info['init_val_kl']} -> {info['best_val_kl']}", file=out)
+    if info.get("preset_id"):
+        print(f"  preset:  {info['preset_id']}", file=out)
+    return 0
+
+
+def _cmd_cartridge_build(
+    args: argparse.Namespace,
+    *,
+    store: PresetStore | None,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    from heylook_llm.preset_snapshots import snapshot_path_for
+    from heylook_llm.providers.common.cartridge import (
+        CartridgeBuildConfig,
+        build_cartridge,
+        build_default_trigger_prompt,
+        load_corpus_documents,
+    )
+
+    model_path = Path(args.model).expanduser().resolve()
+    if not model_path.is_dir():
+        print(f"Error: MLX model directory not found: {model_path}", file=err)
+        return 1
+    model_id = args.model_id or model_path.name
+
+    trigger_prompt: str | None = None
+    if args.system_prompt_file:
+        trigger_prompt = Path(args.system_prompt_file).expanduser().read_text(encoding="utf-8").strip()
+
+    preset_id: str | None = None
+    out_path: Path | None = Path(args.output).expanduser() if args.output else None
+    if args.preset:
+        try:
+            active_store, current_presets = (
+                (store, store.list_presets())
+                if store is not None
+                else _open_store(
+                    server=getattr(args, "server", None),
+                    api_key=getattr(args, "api_key", None),
+                    db_path=getattr(args, "db", None),
+                    err=err,
+                )
+            )
+        except StoreError as exc:
+            print(f"Error: {exc}", file=err)
+            return 1
+        if not trigger_prompt:
+            docs = load_corpus_documents(args.corpus)
+            trigger_prompt = build_default_trigger_prompt(docs)
+        existing = next((p for p in current_presets if p.get("name") == args.preset), None)
+        rec = PresetRecord(
+            name=args.preset,
+            system_prompt=trigger_prompt,
+            params=(existing or {}).get("params") or {},
+        )
+        if existing is not None:
+            saved = active_store.update_preset(existing["id"], rec)
+            preset_id = str(saved.get("id") or existing["id"])
+        else:
+            saved = active_store.create_preset(rec)
+            preset_id = str(saved["id"])
+        if out_path is None:
+            out_path = snapshot_path_for(preset_id, model_id)
+    elif out_path is None:
+        out_path = Path(f"cartridge_{model_id}.safetensors")
+
+    cfg = CartridgeBuildConfig(
+        epochs=args.epochs,
+        lr=args.lr,
+        recurrent_lr_scale=args.recurrent_lr_scale,
+        weight_decay=args.weight_decay,
+        grad_accum=args.grad_accum,
+        freeze_recurrent=bool(args.freeze_recurrent),
+        enable_thinking=bool(args.enable_thinking),
+    )
+    try:
+        res = build_cartridge(
+            model_path=model_path,
+            corpus_paths=args.corpus,
+            out_path=out_path,
+            model_id=model_id,
+            trigger_prompt=trigger_prompt,
+            qa_jsonl_path=args.qa,
+            save_qa_path=args.save_qa,
+            preset_id=preset_id,
+            self_study_pairs_per_chunk=args.pairs_per_chunk,
+            self_study_passes=args.passes,
+            cfg=cfg,
+            log=lambda msg: print(msg, file=out, flush=True),
+        )
+    except Exception as exc:
+        print(f"Error: cartridge build failed: {exc}", file=err)
+        return 1
+
+    print(
+        f"Built cartridge: {res['output_path']} "
+        f"({res['file_bytes'] / 1e6:.2f} MB, {res['tokens']} tok <- {res['source_tokens']} tok, "
+        f"{res['compression_ratio']}x, val_kl {res['init_val_kl']} -> {res['best_val_kl']})",
+        file=out,
+    )
+    return 0
 
 
 def main(
@@ -842,6 +1034,13 @@ def main(
     err_stream = err or sys.stderr
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.group == "cartridge":
+        if args.action == "inspect":
+            return _cmd_cartridge_inspect(args, out=out_stream, err=err_stream)
+        if args.action == "build":
+            return _cmd_cartridge_build(args, store=store, out=out_stream, err=err_stream)
+        return 2
 
     if args.group != "presets":
         parser.print_help(err_stream)
