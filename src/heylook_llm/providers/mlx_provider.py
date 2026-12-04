@@ -1091,6 +1091,7 @@ class MLXProvider(BaseProvider):
         # (drafter_skipped says why).
         self._draft = None
         self.drafter_skipped = None
+        self._weight_patch_handle = None
         self._weight_patch_report = None
         self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
@@ -1299,16 +1300,18 @@ class MLXProvider(BaseProvider):
             # Every MLX model, text-only included, loads and runs on mlx-vlm's
             # engine (plan W10, outcome A2).
             self.model, self.processor = self._load_vlm_with_fallback(model_path)
+            self._weight_patch_handle = None
             self._weight_patch_report = None
             patch_path = self.config.get("weight_patch_path")
             if patch_path:
-                from .common.weight_patch import apply_weight_patch
+                from .common.weight_patch import prepare_weight_patch
                 patch_scale = self.config.get("weight_patch_scale")
-                self._weight_patch_report = apply_weight_patch(
+                self._weight_patch_handle = prepare_weight_patch(
                     self.model,
                     patch_path,
                     scale=1.0 if patch_scale is None else float(patch_scale),
                 )
+                self._weight_patch_report = self._weight_patch_handle.report
             bind_position_gather(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
@@ -2324,6 +2327,27 @@ class MLXProvider(BaseProvider):
             expected_template_sha256=tpl_sha,
         )
 
+    def set_weight_patch_scale(self, scale: Optional[float]) -> Any:
+        """Live-adjust the active weight-patch scale without reloading the model.
+
+        Clears in-memory prefix caches when the effective scale changes so
+        cached KV states from an earlier scale are never mixed with new weights.
+        """
+        handle = getattr(self, "_weight_patch_handle", None)
+        if handle is None:
+            return None
+        target = 1.0 if scale is None else float(scale)
+        if abs(handle.scale - target) < 1e-9:
+            return handle.report
+        self._gen_gate.acquire()
+        try:
+            report = handle.set_scale(target)
+            self._weight_patch_report = report
+            self.clear_cache()
+            return report
+        finally:
+            self._gen_gate.release()
+
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty APC store and an
         empty vision feature cache. (Until 2026-09-24 the vision features
@@ -2429,6 +2453,7 @@ class MLXProvider(BaseProvider):
         self._strategies.clear()
         self._apc = None
         self._draft = None
+        self._weight_patch_handle = None
         self._weight_patch_report = None
         self._prefix_snapshot_report = None
 

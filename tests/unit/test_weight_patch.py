@@ -136,11 +136,55 @@ def test_apply_weight_patch_refuses_bad_format_model_type_or_quantized(tmp_path)
         apply_weight_patch(model, quant_patch)
 
 
-def test_weight_patch_config_fields_require_reload():
-    from heylook_llm.config import EFFECT_REQUIRES_RELOAD, MLXModelConfig, field_effect
+def test_weight_patch_handle_live_rescale_and_stock_restore(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common.weight_patch import (
+        WEIGHT_PATCH_FORMAT,
+        prepare_weight_patch,
+    )
+
+    model = _make_fake_model(mx)
+    orig_w = mx.array(model.language_model.model.layers[0].self_attn.o_proj.weight)
+    A = mx.array([[1.0, 0.0], [0.0, 2.0], [0.0, 0.0], [-1.0, 0.5]], dtype=mx.float32)
+    B = mx.array([[1.0, 2.0, 3.0], [0.5, -0.5, 1.0]], dtype=mx.float32)
+
+    patch_path = tmp_path / "live.safetensors"
+    mx.save_safetensors(
+        str(patch_path),
+        {
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_a": A,
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_b": B,
+        },
+        metadata={"format": WEIGHT_PATCH_FORMAT, "base_model_type": "inkling2_loop"},
+    )
+
+    handle = prepare_weight_patch(model, patch_path, scale=1.0)
+    assert handle.scale == 1.0 and handle.report.applied_tensors == 1
+
+    # Dial down to 0.5 relative to original base weights (never compounding!)
+    rep_half = handle.set_scale(0.5)
+    assert rep_half.scale == 0.5
+    expected_half = (orig_w.astype(mx.float32) + 0.5 * (A @ B)).astype(mx.bfloat16)
+    actual_half = model.language_model.model.layers[0].self_attn.o_proj.weight
+    assert float(mx.max(mx.abs(actual_half.astype(mx.float32) - expected_half.astype(mx.float32))).item()) == 0.0
+
+    # Dial to 0.0 -> restores exact stock weights
+    rep_zero = handle.set_scale(0.0)
+    assert rep_zero.scale == 0.0 and rep_zero.applied_tensors == 0
+    actual_zero = model.language_model.model.layers[0].self_attn.o_proj.weight
+    assert float(mx.max(mx.abs(actual_zero.astype(mx.float32) - orig_w.astype(mx.float32))).item()) == 0.0
+
+
+def test_weight_patch_config_fields_effect_classes():
+    from heylook_llm.config import (
+        EFFECT_APPLIES_LIVE,
+        EFFECT_REQUIRES_RELOAD,
+        MLXModelConfig,
+        field_effect,
+    )
     from heylook_llm.model_service import reload_required_for
 
     assert field_effect(MLXModelConfig.model_fields["weight_patch_path"]) == EFFECT_REQUIRES_RELOAD
-    assert field_effect(MLXModelConfig.model_fields["weight_patch_scale"]) == EFFECT_REQUIRES_RELOAD
+    assert field_effect(MLXModelConfig.model_fields["weight_patch_scale"]) == EFFECT_APPLIES_LIVE
     assert "weight_patch_path" in reload_required_for("mlx")
-    assert "weight_patch_scale" in reload_required_for("mlx")
+    assert "weight_patch_scale" not in reload_required_for("mlx")

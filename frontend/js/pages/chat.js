@@ -32,7 +32,7 @@ import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
 import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX } from '../image-prep.js';
 import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
-import { buildPrefixSnapshotPanel } from '../model-config.js';
+import { buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
@@ -220,16 +220,16 @@ export default createPage({
       extras: () => {
         const adminRow = s.adminRows.get(s.modelSelect.value);
         if (!adminRow || adminRow.provider !== 'mlx') return [];
-        const panel = buildPrefixSnapshotPanel({
-          model: adminRow,
-          onSaved: (updated, note) => {
-            if (updated?.id) s.adminRows.set(updated.id, updated);
-            showStatus(ctx, note);
-            drawer.requestRebuild({ force: true });
-          },
-          onError: (msg) => showStatus(ctx, msg, true),
-        });
-        return panel ? [panel] : [];
+        const onSaved = (updated, note) => {
+          if (updated?.id) s.adminRows.set(updated.id, updated);
+          showStatus(ctx, note);
+          drawer.requestRebuild({ force: true });
+        };
+        const onError = (msg) => showStatus(ctx, msg, true);
+        return [
+          buildWeightPatchPanel({ model: adminRow, onSaved, onError }),
+          buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
+        ].filter(Boolean);
       },
     });
     ctx.onTeardown(unregisterSettings);

@@ -479,10 +479,11 @@ class MLXModelConfig(BaseModel):
     weight_patch_scale: Optional[float] = Field(
         default=None, ge=0.0, le=4.0,
         description=(
-            "Multiplier applied to `weight_patch_path` deltas at load time "
-            "(unset = 1.0, 0 = validate without mutating weights). Inert without "
-            "`weight_patch_path`; changing this requires reload."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
+            "Live multiplier applied to `weight_patch_path` deltas "
+            "(unset = 1.0, 0 = stock weights). Applies immediately on a loaded "
+            "model without reloading weights (clears prefix cache on change); "
+            "inert without `weight_patch_path`."),
+        json_schema_extra={"effect": EFFECT_APPLIES_LIVE, "ui": "advanced"})
     prefix_snapshot_path: Optional[str] = Field(
         default=None,
         description=(

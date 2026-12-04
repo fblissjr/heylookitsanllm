@@ -748,7 +748,7 @@ class ModelRouter:
         than the request racing the PATCH itself.
         """
         from heylook_llm.config import (
-            EFFECT_PER_REQUEST, PROVIDER_CONFIG_CLASSES, fields_by_effect,
+            EFFECT_APPLIES_LIVE, EFFECT_PER_REQUEST, PROVIDER_CONFIG_CLASSES, fields_by_effect,
         )
         with self.cache_lock:
             for model_id, provider in self.providers.items():
@@ -770,8 +770,16 @@ class ModelRouter:
                 if cls is None or not isinstance(cfg_dict, dict):
                     continue
                 fresh = model_config.config.model_dump()
-                for key in fields_by_effect(cls).get(EFFECT_PER_REQUEST, ()):
+                by_effect = fields_by_effect(cls)
+                for key in by_effect.get(EFFECT_PER_REQUEST, ()):
                     cfg_dict[key] = fresh[key]
+                for key in by_effect.get(EFFECT_APPLIES_LIVE, ()):
+                    prev = cfg_dict.get(key)
+                    cfg_dict[key] = fresh[key]
+                    if key == "weight_patch_scale" and prev != fresh[key]:
+                        setter = getattr(provider, "set_weight_patch_scale", None)
+                        if callable(setter):
+                            setter(fresh[key])
 
     def _any_model_config(self, model_id: str):
         """The config entry for ``model_id`` regardless of ``enabled``."""

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.297] - 2026-12-04
+
+Live zero-reload `weight_patch_scale` rescaling (`EFFECT_APPLIES_LIVE`) with Chat drawer & `#/models` quick dial:
+- **Live rescaling (`src/heylook_llm/providers/common/weight_patch.py`, `config.py`, `providers/mlx_provider.py`, `router.py`)**:
+  - Added `WeightPatchHandle` and `prepare_weight_patch` retaining references to the original touched floating-point base tensors + deltas so `handle.set_scale(scale)` rescales in place in milliseconds without reloading the base checkpoint (setting `0` restores bit-exact stock weights).
+  - Reclassified `MLXModelConfig.weight_patch_scale` from `EFFECT_REQUIRES_RELOAD` to `EFFECT_APPLIES_LIVE`; `MLXProvider.set_weight_patch_scale` rescales under `_gen_gate` and clears stale prefix caches, and `ModelRouter._refresh_per_request_defaults` pushes `EFFECT_APPLIES_LIVE` updates into loaded providers on config save/reload.
+- **Frontend (`frontend/js/model-config.js`, `frontend/js/pages/chat.js`)**: exported `buildWeightPatchPanel` (quick `Off (0)`, `0.5`, `1.0` buttons + numeric input `0..4`) and wired it into both `#/models` and the Chat settings drawer whenever an MLX model has `weight_patch_path` configured.
+- **Docs & tests**: updated `docs/wiki/providers_architecture.md`; added live rescale & stock-restore coverage in `tests/unit/test_weight_patch.py`.
+- **Verification**: `tests/unit/test_weight_patch.py` + `tests/contract/test_engine_contract.py` `7 passed`; `tests/unit/test_config_effects_adversarial.py` + `test_field_keyword_defaults.py` `13 passed`; `node --test tests/e2e/*.test.mjs` `24/24`; `node tests/e2e/run.mjs` `31/31` (Chrome 158); `scripts/syntax_check.py` `105/105`. Live `Inkling-2-Mini` stress benchmark verified zero-reload rescaling (`0.8ms` to stock `0.0`, `53.4ms` to `0.5`, `65.4ms` to `1.0` across 68 BF16 tensors). NOT run: full suite, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.296] - 2026-12-03
 
 In-Chat prefix snapshot drawer shortcut and managed Preset prefix snapshots (`GET/POST/DELETE /v1/presets/.../snapshot` + `#/presets` UI + auto-rehydrate on Apply):

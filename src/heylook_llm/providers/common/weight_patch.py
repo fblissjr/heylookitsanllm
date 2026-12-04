@@ -1,9 +1,14 @@
-"""Load-time BF16 / floating-point weight-delta sidecar loader for MLX models.
+"""Load-time and live-scalable BF16 / floating-point weight-delta sidecar loader for MLX models.
 
 Applies a compact ``.safetensors`` sidecar (format ``heylook_weight_patch_v1``)
 carrying either low-rank factor pairs (``<param>.__delta_a`` and
 ``<param>.__delta_b``) or dense deltas (``<param>.__delta``) to named
 floating-point parameters on a loaded MLX model right after weight loading.
+
+Keeping a lightweight reference to the original touched BF16 base tensors and
+low-rank factors inside :class:`WeightPatchHandle` allows live scale adjustments
+(including ``0.0`` to restore bit-exact stock weights) in milliseconds without
+reloading the multi-gigabyte base checkpoint from disk.
 
 Fail-closed invariants:
 - Rejects files missing or disagreeing with ``format == "heylook_weight_patch_v1"``.
@@ -29,7 +34,7 @@ _SUFFIX_DENSE = ".__delta"
 
 @dataclass(frozen=True)
 class WeightPatchReport:
-    """Observed metadata for a load-time MLX weight patch (basename only)."""
+    """Observed metadata for an MLX weight patch (basename only)."""
 
     filename: str
     applied_tensors: int
@@ -38,6 +43,100 @@ class WeightPatchReport:
     scale: float
     base_model_type: str | None = None
     description: str | None = None
+
+
+class WeightPatchHandle:
+    """Live handle retaining original base tensors + deltas for instant rescaling."""
+
+    def __init__(
+        self,
+        *,
+        filename: str,
+        base_model_type: str | None,
+        description: str | None,
+        targets: list[tuple[Any, str, Any, Any, str]],
+        scale: float,
+    ) -> None:
+        self.filename = filename
+        self.base_model_type = base_model_type
+        self.description = description
+        self._targets = targets  # (parent, leaf, base_weight, payload, kind)
+        self.scale: float = float(scale)
+        self.report: WeightPatchReport = self._apply_scale(self.scale)
+
+    def _apply_scale(self, scale_f: float) -> WeightPatchReport:
+        import mlx.core as mx
+
+        if scale_f < 0.0:
+            raise ValueError(f"weight_patch_scale must be >= 0.0, got {scale_f}")
+
+        if scale_f == 0.0:
+            restored: list[Any] = []
+            for parent, leaf, base_w, _payload, _kind in self._targets:
+                if isinstance(parent, dict):
+                    parent[leaf] = base_w
+                else:
+                    setattr(parent, leaf, base_w)
+                restored.append(base_w)
+            if restored:
+                mx.eval(*restored)
+            logging.info(
+                "weight_patch: %s set to scale=0.0 (stock weights restored across %d targets)",
+                self.filename,
+                len(self._targets),
+            )
+            return WeightPatchReport(
+                filename=self.filename,
+                applied_tensors=0,
+                low_rank_tensors=0,
+                dense_tensors=0,
+                scale=0.0,
+                base_model_type=self.base_model_type,
+                description=self.description,
+            )
+
+        updated: list[Any] = []
+        n_lr = 0
+        n_dense = 0
+        for parent, leaf, base_w, payload, kind in self._targets:
+            if kind == "low_rank":
+                A, B = payload
+                delta = A.astype(mx.float32) @ B.astype(mx.float32)
+                n_lr += 1
+            else:
+                delta = payload.astype(mx.float32)
+                n_dense += 1
+            new_w = (base_w.astype(mx.float32) + scale_f * delta).astype(base_w.dtype)
+            if isinstance(parent, dict):
+                parent[leaf] = new_w
+            else:
+                setattr(parent, leaf, new_w)
+            updated.append(new_w)
+
+        mx.eval(*updated)
+        logging.info(
+            "weight_patch: applied %s (scale=%g, %d low-rank, %d dense)",
+            self.filename,
+            scale_f,
+            n_lr,
+            n_dense,
+        )
+        return WeightPatchReport(
+            filename=self.filename,
+            applied_tensors=len(updated),
+            low_rank_tensors=n_lr,
+            dense_tensors=n_dense,
+            scale=scale_f,
+            base_model_type=self.base_model_type,
+            description=self.description,
+        )
+
+    def set_scale(self, scale: float) -> WeightPatchReport:
+        """Re-apply the patch at ``scale`` relative to the original base tensors."""
+        scale_f = float(scale)
+        self.report = self._apply_scale(scale_f)
+        self.scale = scale_f
+        return self.report
 
 
 def _resolve_model_types(model: Any) -> set[str]:
@@ -128,13 +227,13 @@ def _is_quantized_target(parent: Any, leaf: str, param: Any, mx: Any) -> bool:
     return False
 
 
-def apply_weight_patch(
+def prepare_weight_patch(
     model: Any,
     patch_path: str | Path,
     *,
     scale: float = 1.0,
-) -> WeightPatchReport:
-    """Validate and apply a ``heylook_weight_patch_v1`` ``.safetensors`` sidecar."""
+) -> WeightPatchHandle:
+    """Validate, apply, and return a live-scalable :class:`WeightPatchHandle`."""
     import mlx.core as mx
 
     path = Path(str(patch_path)).expanduser()
@@ -167,7 +266,6 @@ def apply_weight_patch(
                 f"but loaded model declares {sorted(loaded_types)}"
             )
 
-    # Group tensor entries into low-rank pairs vs dense deltas before mutating anything.
     low_rank: dict[str, dict[str, Any]] = {}
     dense: dict[str, Any] = {}
     for key, arr in tensors.items():
@@ -192,7 +290,6 @@ def apply_weight_patch(
             f"weight_patch: target(s) define both low-rank and dense deltas: {sorted(overlap)}"
         )
 
-    # Validate every target upfront so a bad patch leaves the model untouched.
     planned: list[tuple[Any, str, Any, Any, str]] = []
     for target in sorted(low_rank):
         pair = low_rank[target]
@@ -234,54 +331,20 @@ def apply_weight_patch(
     if not planned:
         raise ValueError(f"weight_patch: {path.name} contains no weight deltas")
 
-    if scale_f == 0.0:
-        logging.info(
-            "weight_patch: validated %s (%d targets) with scale=0.0; leaving weights unchanged",
-            path.name,
-            len(planned),
-        )
-        return WeightPatchReport(
-            filename=path.name,
-            applied_tensors=0,
-            low_rank_tensors=0,
-            dense_tensors=0,
-            scale=0.0,
-            base_model_type=base_model_type,
-            description=meta.get("description") or None,
-        )
-
-    updated: list[Any] = []
-    n_lr = 0
-    n_dense = 0
-    for parent, leaf, param, payload, kind in planned:
-        if kind == "low_rank":
-            A, B = payload
-            delta = A.astype(mx.float32) @ B.astype(mx.float32)
-            n_lr += 1
-        else:
-            delta = payload.astype(mx.float32)
-            n_dense += 1
-        new_w = (param.astype(mx.float32) + scale_f * delta).astype(param.dtype)
-        if isinstance(parent, dict):
-            parent[leaf] = new_w
-        else:
-            setattr(parent, leaf, new_w)
-        updated.append(new_w)
-
-    mx.eval(*updated)
-    logging.info(
-        "weight_patch: applied %s (scale=%g, %d low-rank, %d dense)",
-        path.name,
-        scale_f,
-        n_lr,
-        n_dense,
-    )
-    return WeightPatchReport(
+    return WeightPatchHandle(
         filename=path.name,
-        applied_tensors=len(updated),
-        low_rank_tensors=n_lr,
-        dense_tensors=n_dense,
-        scale=scale_f,
         base_model_type=base_model_type,
         description=meta.get("description") or None,
+        targets=planned,
+        scale=scale_f,
     )
+
+
+def apply_weight_patch(
+    model: Any,
+    patch_path: str | Path,
+    *,
+    scale: float = 1.0,
+) -> WeightPatchReport:
+    """Validate and apply a ``heylook_weight_patch_v1`` ``.safetensors`` sidecar."""
+    return prepare_weight_patch(model, patch_path, scale=scale).report
