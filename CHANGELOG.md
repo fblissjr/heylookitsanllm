@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.299] - 2026-12-04
+
+Surface Cartridge snapshot metadata (`cartridge`, `source_tokens`, `compression_ratio`) in `GET /v1/presets/snapshots` and `#/presets`:
+- **Preset snapshot API & frontend (`src/heylook_llm/preset_api.py`, `frontend/js/pages/presets.js`, `docs/frontend_v3_spec.md`)**:
+  - Added optional `cartridge`, `source_tokens`, and `compression_ratio` fields to `PresetSnapshotInfo` so `GET /v1/presets/snapshots` preserves Cartridge header metadata written by `heylook cartridge build --preset`.
+  - Updated `#/presets` card summary labels to format Cartridge entries distinctly as `Cartridge · <model>: <tokens> tok (<ratio>x, <size>)` alongside regular cached prefix snapshots.
+- **Tests**: extended `tests/unit/test_preset_snapshots.py` to assert Cartridge metadata round-trips through `GET /v1/presets/snapshots`.
+- **Verification**: `tests/unit/test_preset_snapshots.py` + `tests/unit/test_cartridge.py` + `tests/contract/test_openapi_conformance.py` `14 passed`; `scripts/syntax_check.py` `106/106`; `node --test tests/e2e/*.test.mjs` `24/24`; `node tests/e2e/run.mjs` `31/31` (Chrome 158). NOT run: full suite, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.298] - 2026-12-04
 
 Model-agnostic MLX Self-Study KV Cartridges compiler (`heylook cartridge build|inspect`), RMS-normalized residual distillation, and Cartridge snapshot header metadata:

@@ -150,9 +150,37 @@ def test_preset_snapshot_api_lifecycle_and_auto_cleanup(tmp_path, monkeypatch):
     assert r_save.status_code == 200, r_save.text
     assert r_save.json()["tokens"] == 42
 
-    # List returns it
+    # List returns it (regular snapshot has cartridge=False)
     listed = client.get("/v1/presets/snapshots").json()["snapshots"]
     assert len(listed) == 1 and listed[0]["preset_id"] == p_with["id"]
+    assert listed[0]["cartridge"] is False
+
+    # Cartridge metadata written by `heylook cartridge build --preset` flows through GET /v1/presets/snapshots
+    cart_path = ps.snapshot_path_for(p_with["id"], "gemma-4-26B-A4B-it-8bit")
+    _write_fake_safetensors(
+        cart_path,
+        {
+            "format": ps.PREFIX_SNAPSHOT_FORMAT,
+            "manifest": json.dumps(
+                {
+                    "preset_id": p_with["id"],
+                    "model_id": "gemma-4-26B-A4B-it-8bit",
+                    "token_ids": list(range(396)),
+                    "layers": [{"kind": "kv"}],
+                    "prompt_sha256": ps.prompt_sha256("Detailed system prompt."),
+                    "snapshot_backend": "cow_prefix",
+                    "cartridge": True,
+                    "source_tokens": 25503,
+                    "compression_ratio": 64.4,
+                }
+            ),
+        },
+    )
+    listed2 = client.get("/v1/presets/snapshots").json()["snapshots"]
+    cart_row = next(s for s in listed2 if s["model_id"] == "gemma-4-26B-A4B-it-8bit")
+    assert cart_row["cartridge"] is True
+    assert cart_row["source_tokens"] == 25503
+    assert cart_row["compression_ratio"] == 64.4
 
     # Load into resident model works
     r_load = client.post(
