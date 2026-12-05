@@ -269,3 +269,51 @@ def test_mlx_trainable_caches_and_sparse_kl_autograd():
     assert float(loss.item()) > 0.0
     for name, g in grads.items():
         assert float(mx.max(mx.abs(g)).item()) > 0.0, f"zero grad for {name}"
+
+
+@pytest.mark.skipif(not _metal_available(), reason="Metal device unavailable")
+def test_cartridge_rejects_qsa_kv_subclass_and_non_2_slot_arrays_cache():
+    """Cartridge cache inspection must fail closed on QSAKVCache (KVCache subclass)
+    and multi-slot ArraysCache (e.g. Qwen4's 4-slot PLE layer)."""
+    import mlx.core as mx
+    from mlx_vlm.models.cache import ArraysCache, KVCache
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    qsa = QSAKVCache()
+    qsa.update_and_fetch(
+        mx.ones((1, 2, 4, 8), dtype=mx.bfloat16),
+        mx.ones((1, 2, 4, 8), dtype=mx.bfloat16),
+    )
+    with pytest.raises(TypeError, match="Unsupported cache class at layer 0: QSAKVCache"):
+        cartridge._inspect_cache_structure([qsa], k_freeze=1)
+
+    ple_arr = ArraysCache(4)
+    ple_arr.cache = [
+        mx.ones((1, 3, 8), dtype=mx.bfloat16),
+        mx.ones((1, 2, 4, 4), dtype=mx.float32),
+        mx.ones((1, 9, 16), dtype=mx.bfloat16),
+        mx.ones((1, 2), dtype=mx.int64),
+    ]
+    with pytest.raises(TypeError, match="Unsupported ArraysCache at layer 0"):
+        cartridge._inspect_cache_structure([ple_arr], k_freeze=1)
+
+    empty_arr = ArraysCache(2)
+    empty_arr.cache = [mx.ones((1, 3, 8), dtype=mx.bfloat16), None]
+    with pytest.raises(TypeError, match="Unsupported ArraysCache at layer 0"):
+        cartridge._inspect_cache_structure([empty_arr], k_freeze=1)
+
+    # Plain KVCache + 2-slot ArraysCache continues to work
+    kv = KVCache()
+    kv.update_and_fetch(
+        mx.ones((1, 2, 4, 8), dtype=mx.bfloat16),
+        mx.ones((1, 2, 4, 8), dtype=mx.bfloat16),
+    )
+    ok_arr = ArraysCache(2)
+    ok_arr.cache = [
+        mx.ones((1, 3, 8), dtype=mx.bfloat16),
+        mx.ones((1, 2, 4, 4), dtype=mx.float32),
+    ]
+    params, specs = cartridge._inspect_cache_structure([kv, ok_arr], k_freeze=1)
+    assert len(specs) == 2
+    assert set(params.keys()) == {"l0_k", "l0_v", "l1_conv", "l1_ssm"}
+

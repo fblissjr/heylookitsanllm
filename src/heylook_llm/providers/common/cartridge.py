@@ -663,8 +663,9 @@ def _inspect_cache_structure(
         return max(float(mx.sqrt(mx.mean(a * a)).item()), 1e-2)
 
     for i, c in enumerate(init_cache):
-        if isinstance(c, (KVCache, RotatingKVCache, BufferedRotatingKVCache)):
-            if isinstance(c, (RotatingKVCache, BufferedRotatingKVCache)):
+        t = type(c)
+        if t in (KVCache, RotatingKVCache, BufferedRotatingKVCache):
+            if t in (RotatingKVCache, BufferedRotatingKVCache):
                 k_raw = c._temporal_order(c.keys)
                 v_raw = c._temporal_order(c.values)
                 kind = "rotating"
@@ -700,7 +701,12 @@ def _inspect_cache_structure(
                     "keep": keep,
                 }
             )
-        elif isinstance(c, ArraysCache):
+        elif t is ArraysCache:
+            if len(c.cache) != 2 or c.cache[0] is None or c.cache[1] is None:
+                raise TypeError(
+                    f"Unsupported ArraysCache at layer {i}: expected 2 populated "
+                    f"conv/ssm slots, got {len(c.cache)} slots"
+                )
             conv = c.cache[0]
             ssm = c.cache[1]
             base_conv = conv.astype(mx.float32)

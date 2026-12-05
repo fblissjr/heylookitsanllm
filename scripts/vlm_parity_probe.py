@@ -106,6 +106,76 @@ def _vision_content(variant: int):
             {"type": "text", "text": "Describe this picture in detail: every shape, its colour, its position, and the background. Write at least six sentences."}]
 
 
+def _top1_and_margin(logits) -> tuple[int, float]:
+    import mlx.core as mx
+
+    row = logits[0, -1].reshape(-1)
+    top2 = mx.sort(row)[-2:]
+    return int(mx.argmax(row).item()), float((top2[1] - top2[0]).tolist())
+
+
+def install_margin_recorder(
+    lm,
+    calls: list[tuple[int, float]],
+    active_flag: list[bool],
+    *,
+    record_fn=None,
+) -> None:
+    """Append ``(top-1 token id, top-1/top-2 margin)`` for each ``lm(...)`` call
+    that returns logits while ``active_flag[0]`` is True.
+
+    Python ignores instance-level ``__call__`` attributes on normal calls, so
+    this attaches a dynamic per-instance subclass of ``type(lm)`` instead.
+    The calls are NOT one per emitted token: prefill chunks come first, a
+    stop-ended reply has one more call than tokens, and a path that decodes
+    without ``lm.__call__`` (the batch-generator fallback) records prefill
+    only. ``align_margins`` is what maps them onto tokens.
+    """
+    compute = _top1_and_margin if record_fn is None else record_fn
+    base_cls = type(lm)
+
+    class _RecordingLM(base_cls):
+        def __call__(self, *a, **kw):
+            out = base_cls.__call__(self, *a, **kw)
+            if active_flag[0] and not kw.get("skip_logits", False):
+                logits = out.logits if hasattr(out, "logits") else out
+                if logits is not None and getattr(logits, "ndim", 0) >= 2:
+                    calls.append(compute(logits))
+            return out
+
+    _RecordingLM.__name__ = base_cls.__name__
+    _RecordingLM.__qualname__ = base_cls.__qualname__
+    _RecordingLM.__module__ = base_cls.__module__
+    lm.__class__ = _RecordingLM
+
+
+def align_margins(calls: list[tuple[int, float]], toks: list[int]) -> list[float | None]:
+    """The margin behind each emitted token, None where no recorded call
+    produced it.
+
+    Greedy decoding emits each call's top-1 token, so the calls that produced
+    the reply are the run whose top-1 ids spell out ``toks`` from its first
+    token. Counting back from the end instead is wrong whenever the reply
+    ends on a stop token (the stop's own call is recorded, the stop is not
+    emitted) and whenever decode bypasses ``lm.__call__``: both attach a
+    margin to the wrong token, and the margin feeds the NEAR-TIE verdict.
+    Ties go to the later run, since prefill calls precede generation.
+    """
+    ids = [c[0] for c in calls]
+    best_off, best_run = None, 0
+    for off in range(len(ids)):
+        run = 0
+        while run < len(toks) and off + run < len(ids) and ids[off + run] == toks[run]:
+            run += 1
+        if run and run >= best_run:
+            best_off, best_run = off, run
+    out: list[float | None] = [None] * len(toks)
+    if best_off is not None:
+        for i in range(best_run):
+            out[i] = calls[best_off + i][1]
+    return out
+
+
 def _run(args) -> dict:
     from heylook_llm.mlx_overlay import activate_all_overlays
 
@@ -127,22 +197,15 @@ def _run(args) -> dict:
 
     captured: list[dict] = []
     prompts: list[str] = []
-    heylook_margins: list[float] = []
+    heylook_calls: list[tuple[int, float]] = []
+    recording_active: list[bool] = [False]
     real_prepare = mp.vlm_prepare_inputs
     lm = getattr(provider.model, "language_model", provider.model)
-    real_lm_call = lm.__call__
 
     def recording_prepare(*a, **kw):
         out = real_prepare(*a, **kw)
         captured.append(dict(out))
         prompts.append(kw.get("prompts"))
-        return out
-
-    def recording_lm_call(*a, **kw):
-        out = real_lm_call(*a, **kw)
-        logits = out.logits if hasattr(out, "logits") else out
-        top2 = mx.sort(logits[0, -1].reshape(-1))[-2:]
-        heylook_margins.append(float((top2[1] - top2[0]).tolist()))
         return out
 
     def reference_prompt(content) -> str:
@@ -156,17 +219,21 @@ def _run(args) -> dict:
                                    num_images=1, enable_thinking=False)
 
     mp.vlm_prepare_inputs = recording_prepare
-    lm.__call__ = recording_lm_call
+    install_margin_recorder(lm, heylook_calls, recording_active)
     tokenizer = provider.get_tokenizer()
     stop_ids = set(provider._stop_tokens)
 
     def heylook(content) -> tuple[list[int], list[float]]:
         captured.clear()
         prompts.clear()
-        heylook_margins.clear()
-        toks = [c.token for c in provider.create_chat_completion(
-            _request(args.model, content, args.tokens)) if c.token is not None]
-        return toks, list(heylook_margins)
+        heylook_calls.clear()
+        recording_active[0] = True
+        try:
+            toks = [c.token for c in provider.create_chat_completion(
+                _request(args.model, content, args.tokens)) if c.token is not None]
+        finally:
+            recording_active[0] = False
+        return toks, align_margins(heylook_calls, [int(t) for t in toks])
 
     def upstream() -> tuple[list[int], list]:
         inputs = captured[-1]
@@ -183,7 +250,7 @@ def _run(args) -> dict:
         return toks, lps
 
     def compare(label: str, ours: list[int], theirs: list[int], lps, content=None,
-                our_margins: list[float] | None = None) -> dict:
+                our_margins: list[float | None] | None = None) -> dict:
         n = min(len(ours), len(theirs))
         first = next((i for i in range(n) if ours[i] != theirs[i]), None)
         prompt_ok = None

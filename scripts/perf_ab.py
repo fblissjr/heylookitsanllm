@@ -452,7 +452,10 @@ def _conditions() -> dict:
             "thermal": sh("pmset", "-g", "therm")}
 
 
-def wait_quiet(timeout: float, gpu_max: int = 5) -> dict:
+DEFAULT_GPU_MAX = 5
+
+
+def wait_quiet(timeout: float, gpu_max: int = DEFAULT_GPU_MAX) -> dict:
     """Block until no other inference process runs and the GPU is idle, up
     to `timeout` seconds. Another session's run in the middle of an A/B is
     the likeliest confound on a shared machine; waiting is cheaper than a
@@ -516,6 +519,7 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     record = {"model": args.model, "workloads": args.workloads, "reps": args.reps,
               "rounds": args.rounds, "interval": args.interval,
+              "gpu_max": int(args.gpu_max),
               "conditions": _conditions(), "arms": arms}
     sys.path.insert(0, str(REPO / "src"))
     _, cfg = _resolve_config(args.model, {})
@@ -532,7 +536,7 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
                    "--workloads", args.workloads, "--reps", str(args.reps),
                    "--interval", str(args.interval), "--nonce-base", str(nonce),
                    "--overrides", json.dumps(arm["overrides"]), "--out", str(part)]
-            quiet = wait_quiet(args.quiet_timeout)
+            quiet = wait_quiet(args.quiet_timeout, gpu_max=int(args.gpu_max))
             print(f"round {rnd} arm {name} ({arm['spec']}) waited {quiet['waited_s']}s"
                   f"{'' if quiet['quiet'] else ' -- NOT quiet'}", flush=True)
             proc = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
@@ -625,13 +629,14 @@ def overall(verdicts: list[str]) -> str:
 
 def contamination(record: dict) -> list[str]:
     notes = []
+    gpu_max = int(record.get("gpu_max", DEFAULT_GPU_MAX))
     for name, arm in record["arms"].items():
         for run in arm["runs"]:
             if run.get("foreign_start") or run.get("foreign_end"):
                 notes.append(f"{name} round {run['round']}: other inference processes ran "
                              f"({len(run.get('foreign_start') or [])} at start, "
                              f"{len(run.get('foreign_end') or [])} at end)")
-            if (run.get("idle_gpu_util") or 0) > 5:
+            if (run.get("idle_gpu_util") or 0) > gpu_max:
                 notes.append(f"{name} round {run['round']}: GPU {run['idle_gpu_util']}% busy before load")
     return notes
 
@@ -671,6 +676,12 @@ def report_text(record: dict) -> str:
     dirty = [n for n in names if record["arms"][n]["dirty"]]
     if dirty:
         lines.append(f"  note: arm(s) {', '.join(dirty)} ran an uncommitted src/ tree")
+    gpu_max = int(record.get("gpu_max", DEFAULT_GPU_MAX))
+    if gpu_max != DEFAULT_GPU_MAX:
+        lines.append(
+            f"  note: idle GPU threshold relaxed to --gpu-max {gpu_max}% "
+            f"(default {DEFAULT_GPU_MAX}%)"
+        )
     notes = contamination(record)
     if notes:
         lines.append("  CONTAMINATED -- no verdict:")
@@ -695,6 +706,9 @@ def main() -> None:
     r.add_argument("--interval", type=float, default=0.5)
     r.add_argument("--quiet-timeout", type=float, default=900,
                    help="seconds to wait for other inference to stop before each arm")
+    r.add_argument("--gpu-max", type=int, default=DEFAULT_GPU_MAX,
+                   help="maximum idle GPU utilization percent treated as quiet "
+                        f"(default: {DEFAULT_GPU_MAX}); recorded in the report")
     r.add_argument("--out")
     p = sub.add_parser("report")
     p.add_argument("path")

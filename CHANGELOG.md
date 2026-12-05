@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.301] - 2026-12-05
+
+Three instruments that failed silently on a model they did not expect, made to say so or to work. No serving-path change.
+
+- **Cartridge compiler (`providers/common/cartridge.py`, `_inspect_cache_structure`)**: cache classes are matched by exact type, and an `ArraysCache` must hold exactly the two populated conv/ssm slots the compiler parameterizes. `isinstance` took a `KVCache` subclass down the plain K/V path, so a Qwen4 `QSAKVCache` would have been compiled without its indexer state, and only the first two slots of the n-gram layer's four-slot `ArraysCache` were read. Both now raise `TypeError` naming the layer. Not run against real Qwen4 weights: the guard is exercised on synthetic caches only.
+- **Vision parity probe (`scripts/vlm_parity_probe.py`)**: heylook's own top-1/top-2 margin was never recorded. The hook was assigned to `lm.__call__` on the instance, which Python ignores for calls; `install_margin_recorder` swaps in a per-instance subclass. The recorded calls are not one per emitted token (prefill chunks come first, a stop-ended reply has one more call than tokens, and the `BatchGenerator` fallback decodes without `lm.__call__`), so `align_margins` maps them onto tokens by the top-1 id each call predicted and leaves a margin unknown where no call produced that token. The first version counted back from the end; live, that put every margin on the wrong token for a stop-ended reply and for the fallback path, and the margin feeds the NEAR-TIE verdict.
+- **Benchmark (`scripts/perf_ab.py`)**: `--gpu-max` sets the idle-GPU utilization a run may start under (`DEFAULT_GPU_MAX`), for a machine whose desktop compositing never drops below the default. `wait_quiet` and `contamination` both read it, the record stores it, and the report states it whenever it is not the default. Foreign inference processes contaminate a run at any setting.
+- **Tests**: `tests/unit/test_cartridge.py` (the two rejections and the unchanged plain case); `tests/unit/test_perf_ab_verdict.py` (the threshold in contamination and the report; the recorder firing, and alignment on the three call shapes a live run produces).
+- **Docs**: `docs/wiki/providers_architecture.md` (what the cartridge compiler refuses), `docs/loops.md` (`--gpu-max`), `docs/project/TODO.md`.
+- **Verification**: `tests/unit/` + `tests/contract/` `1946 passed`. Margin alignment checked live on Qwen4 35B-A3B (image and text, runner and `HEYLOOK_B1_RUNNER=0`) and a Qwen 3.5 text model: every known margin comes from a call that predicted that token (local `internal/claude/qwen4/margin_align_check.log`). `vlm_parity_probe.py` on Qwen4 now reports both margins and still diverges at the first token, as `sharp_edges.md` says it must. `--gpu-max` was not exercised in a live benchmark run.
+
 ## [2.0.300] - 2026-12-05
 
 Qwen4 35B-A3B on MLX: the `B=1` runner and CoW prefix cache, the bundled MTP head, the vision fast path, and a fix on the drafted `BatchGenerator` fallback. The model needs an mlx-vlm that registers `qwen4_moe` (the `~/.heylook` overlay built by `scripts/build_mlx.py`; the PyPI pin in `uv.lock` does not yet).
