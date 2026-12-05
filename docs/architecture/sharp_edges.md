@@ -1973,9 +1973,24 @@ found, each silent:
   the top token, and the hop diverges at the same token on the
   `BatchGenerator` fallback too. A restore resumes from state a
   token-by-token decode built, while a fresh run prefills in chunks, so the
-  two are different chunkings before any cache code runs. Whether upstream
-  intends that (its batch-invariant verifier splits wide blocks into ordered
-  pairs "to match sequential decode exactly") or it is a defect is open.
+  two are different chunkings before any cache code runs. The cause was
+  then localized, and it is not a wrong path: it is rounding noise amplified
+  by expert routing. Two prefill chunkings feed each MoE block inputs that
+  agree to rounding, until one position where the router's margin between
+  the last expert picked and the first one left out is a near-tie; the two
+  runs pick different experts there and everything downstream parts. In
+  float32 that first flip is many layers in and the outcomes collapse to a
+  few discrete ones (one chunking equals token-by-token decode exactly, which
+  also shows upstream's separate decode implementation agrees with its
+  prefill path); in bf16, as shipped, the router's probabilities tie exactly
+  at the boundary from the first layer on and most picks differ. So a greedy
+  reply on this model is not unique, each variant is a legitimate output,
+  and no amount of cache correctness makes fresh and restored text agree.
+  A quantized linear's row output depending on how many rows share the call
+  (bf16 only) is one source of the rounding difference, not the cause:
+  forcing singleton arithmetic everywhere does not remove the sensitivity.
+  Not compared: whether the Qwen 3.5 MoE models do the same at a smaller
+  scale.
   What certifies a restore on this class is a comparison with the chunking
   held fixed: store the live cache, take it back, and compare every array
   and every following step's logits against a cache that just kept going.
@@ -1983,8 +1998,9 @@ found, each silent:
   crossing it, after the stored cache kept decoding, on repeated restores
   and after compaction, with a control arm (one token moved between chunks)
   that differs. Records and the probes: the local, unversioned
-  `internal/claude/qwen4/` (`chunking_q4.log`, `restore_exact_q4.log`,
-  `restore_cow_q4.log`). The image case was checked for text equality only.
+  `internal/claude/qwen4/` (`chunking_q4.log`, `localize_q4.log`,
+  `routing_q4.log`, `restore_exact_q4.log`, `restore_cow_q4.log`). The image
+  case was checked for text equality only.
 - **A drafter turned on is a path turned on (v2.0.300).** Accepting the
   Qwen4 MTP head made the `BatchGenerator` fallback draft for a hybrid
   model for the first time on this model, and it failed on every request:
