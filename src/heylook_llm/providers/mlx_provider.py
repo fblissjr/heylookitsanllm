@@ -1538,7 +1538,9 @@ class MLXProvider(BaseProvider):
         try:
             from mlx_vlm.speculative.drafters import (
                 load_drafter, validate_drafter_compatibility)
+            mlx_vlm_patches.install_qwen4_moe_mtp_splitters()
             drafter, kind = load_drafter(str(Path(str(path)).expanduser()))
+            mlx_vlm_patches.bind_qwen4_moe_mtp_target(drafter)
             validate_drafter_compatibility(self.model, drafter, kind)
             bind_gemma4_drafter(drafter)
             if kind == "mtp":

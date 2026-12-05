@@ -15,6 +15,13 @@ maintaining a fork of mlx-vlm:
   GPU instead of 8 host ``.tolist()`` round-trips per call, precomputes rotary
   ``cos``/``sin`` and ``cu_seqlens`` splits once outside the 27-block loop, and
   avoids ``mx.split``/``mx.concatenate`` on single-image inputs.
+
+Qwen4 (``qwen4_exp`` / ``qwen4_moe``) subclasses Qwen 3.5's gated-delta layers
+and the Qwen3-VL vision tower, so it takes the vision fast path and the packed
+kernel from here. Its decoder layout differs (hyper-connection streams, sparse
+attention with an indexer, an n-gram embedding layer), so the verify binding
+and the suffix-embed shortcut are never attempted on it: see
+``_bind_qwen4_shared``.
 """
 
 from functools import lru_cache
@@ -56,11 +63,16 @@ _QWEN_LM_MODULES = (
     ".qwen3_5_text.",
     ".qwen3_5_moe_text.",
 )
+# Qwen4's language model lives in ``qwen4_exp`` for every Qwen4 model_type
+# (``qwen4_moe`` re-exports it). Kept apart from ``_QWEN_LM_MODULES`` on
+# purpose: that tuple also drives ``_bind_qwen3_5_verify``.
+_QWEN4_LM_MODULES = (".qwen4_exp.",)
+_QWEN4_VISION_MODULES = (".qwen4_exp.vision",)
 _QWEN_VISION_MODULES = (
     ".qwen3_5.vision",
     ".qwen3_vl.vision",
     ".qwen3_5_moe.vision",
-)
+) + _QWEN4_VISION_MODULES
 
 _VISION_CLASSES: dict[type, type] = {}
 _PACKED_GDN_WITH_STATES_KERNEL = None
@@ -931,14 +943,35 @@ def bind_qwen3_5_vision(model) -> bool:
     return True
 
 
+def _bind_qwen4_shared(model, lm) -> bool:
+    """Bind the two pieces a Qwen4 model shares with Qwen 3.5, and nothing else.
+
+    The vision tower subclasses Qwen3-VL's, and the gated-delta layers call the
+    same ``gated_delta_update_with_states`` this module replaces, which only
+    runs when a speculative verify asks for state snapshots. The verify
+    binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's decoder
+    layout and stay off.
+    """
+    gdn_ok = install_qwen3_5_packed_gdn_with_states()
+    vision_ok = bind_qwen3_5_vision(model)
+    bound = bool(gdn_ok or vision_ok)
+    if bound:
+        lm._heylook_qwen4_runtime = True
+    return bound
+
+
 def bind_qwen3_5_runtime(model) -> bool:
-    """Bind all Heylook-owned Qwen 3.5 / 3.8 runtime optimizations onto ``model``."""
+    """Bind all Heylook-owned Qwen 3.5 / 3.8 runtime optimizations onto ``model``.
+
+    A Qwen4 model gets the shared subset only (``_bind_qwen4_shared``)."""
     if _is_mock(model):
         return False
     lm = getattr(model, "language_model", None)
     if _is_mock(lm):
         return False
     lm_mod = type(lm).__module__
+    if any(tag in lm_mod for tag in _QWEN4_LM_MODULES):
+        return _bind_qwen4_shared(model, lm)
     if not any(tag in lm_mod for tag in _QWEN_LM_MODULES):
         return False
 

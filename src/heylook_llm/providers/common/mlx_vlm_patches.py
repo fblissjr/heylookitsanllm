@@ -65,6 +65,26 @@ MTP_LEFT_PADDING_PARAMS = ("prompt_cache",)
 MTP_QMV_MAX_T = 8
 _MTP_DRAFTER_CLASSES: dict[type, type] = {}
 
+# mlx-vlm#2899 / #2911: a Qwen4-MoE target (``qwen4_moe``, text
+# ``qwen4_moe_text``) ships the Qwen4-Exp MTP head, and the two config classes
+# parse its text config identically, but upstream registers the splitter and
+# accepts the target only under the ``qwen4_exp`` spellings. So a head split
+# with ``split_mtp --model-type qwen4_exp`` loads and is then refused, and a
+# bundled head is never found. The carry has two additive halves, and both go
+# quiet on their own once upstream lands either PR: the registry entries are
+# written only where absent, and the target check only retries a refusal
+# upstream itself raised. Drafted greedy output was compared against undrafted
+# on the 35B before this was written; whether drafting is FASTER on a model
+# with this few active parameters is a separate question for scripts/perf_ab.py.
+PATCH_QWEN4_MOE_MTP = "mlx-vlm#2899"
+QWEN4_MOE_MTP_ALIASES = {
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp_text",
+}
+QWEN4_MTP_DRAFTER_MODULE = ".qwen4_exp_mtp."
+VALIDATE_TARGET_PARAMS = ("self", "target_model")
+_QWEN4_MOE_TARGET_CLASSES: dict[type, type] = {}
+
 
 def _method_accepts_greedy(cls: type, method_name: str) -> bool:
     fn = getattr(cls, method_name, None)
@@ -345,6 +365,113 @@ def bind_mtp_drafter(drafter) -> bool:
     drafter.__class__ = sub_cls
     drafter._heylook_seed_q = None
     drafter._heylook_mtp_drafter = True
+    return True
+
+
+def install_qwen4_moe_mtp_splitters() -> bool:
+    """Let mlx-vlm find the MTP head bundled in a Qwen4-MoE checkpoint.
+
+    Points each Qwen4-MoE ``model_type`` at the splitter upstream registers for
+    its ``qwen4_exp`` spelling. Additive and idempotent: an entry upstream
+    already has is left alone, so this is a no-op once mlx-vlm#2899 or #2911
+    ships. True when it added an entry on this call.
+    """
+    try:
+        from mlx_vlm.speculative.drafters import mtp_split
+    except Exception:  # noqa: BLE001 - mlx-vlm absent or mocked
+        return False
+    registry = getattr(mtp_split, "MTP_SPLITTERS", None)
+    if not isinstance(registry, dict):
+        return False
+    added = False
+    for moe_type, exp_type in QWEN4_MOE_MTP_ALIASES.items():
+        entry = registry.get(exp_type)
+        if moe_type in registry or not isinstance(entry, str):
+            continue
+        registry[moe_type] = entry
+        added = True
+    return added
+
+
+class _AliasedTargetArgs:
+    """A target's config that answers ``model_type`` with its Qwen4-Exp alias
+    and everything else from the real config."""
+
+    __slots__ = ("_args", "_alias")
+
+    def __init__(self, args, alias: str):
+        self._args = args
+        self._alias = alias
+
+    def __getattr__(self, name):
+        if name == "model_type":
+            return self._alias
+        return getattr(self._args, name)
+
+
+class _AliasedTarget:
+    __slots__ = ("args",)
+
+    def __init__(self, args):
+        self.args = args
+
+
+def bind_qwen4_moe_mtp_target(drafter) -> bool:
+    """Let a Qwen4-Exp MTP drafter accept a Qwen4-MoE target.
+
+    mlx-vlm validates the pairing again inside every generation, so the fix
+    has to live on the drafter: a dynamic per-instance subclass, like
+    ``bind_mtp_drafter``, that survives ``copy.copy``. It calls upstream's
+    check first and acts only when upstream refuses a Qwen4-MoE target, by
+    repeating the same check with that target's ``model_type`` read as its
+    ``qwen4_exp`` alias. Every other condition upstream checks (``hc_count``)
+    still decides, and once upstream accepts the target the retry never runs.
+    """
+    if drafter is None or "unittest.mock" in type(drafter).__module__:
+        return False
+    if QWEN4_MTP_DRAFTER_MODULE not in type(drafter).__module__:
+        return False
+    if getattr(drafter, "_heylook_qwen4_moe_target", False):
+        return True
+
+    base_cls = type(drafter)
+    validate_fn = getattr(base_cls, "validate_target_compatibility", None)
+    try:
+        params = tuple(inspect.signature(validate_fn).parameters) if callable(validate_fn) else ()
+    except (TypeError, ValueError):
+        params = ()
+    if params != VALIDATE_TARGET_PARAMS:
+        logging.warning(
+            "qwen4_moe MTP target carry stood down: unexpected "
+            "validate_target_compatibility signature"
+        )
+        return False
+
+    sub_cls = _QWEN4_MOE_TARGET_CLASSES.get(base_cls)
+    if sub_cls is None:
+
+        def validate_target_compatibility(self, target_model) -> None:
+            try:
+                return validate_fn(self, target_model)
+            except ValueError:
+                target = getattr(target_model, "language_model", target_model)
+                args = getattr(target, "args", None)
+                alias = QWEN4_MOE_MTP_ALIASES.get(getattr(args, "model_type", None))
+                if alias is None:
+                    raise
+            return validate_fn(self, _AliasedTarget(_AliasedTargetArgs(args, alias)))
+
+        sub_cls = type(
+            base_cls.__name__,
+            (base_cls,),
+            {"validate_target_compatibility": validate_target_compatibility},
+        )
+        sub_cls.__qualname__ = base_cls.__qualname__
+        sub_cls.__module__ = base_cls.__module__
+        _QWEN4_MOE_TARGET_CLASSES[base_cls] = sub_cls
+
+    drafter.__class__ = sub_cls
+    drafter._heylook_qwen4_moe_target = True
     return True
 
 

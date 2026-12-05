@@ -127,6 +127,9 @@ def has_bundled_mlx_mtp(path: Path, config_data: Optional[dict] = None) -> bool:
         return False
     try:
         from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+
+        from .mlx_vlm_patches import install_qwen4_moe_mtp_splitters
+        install_qwen4_moe_mtp_splitters()
         splitter = get_mtp_splitter(source_config=config_data)
         if splitter is None:
             return False

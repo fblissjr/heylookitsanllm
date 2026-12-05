@@ -71,7 +71,9 @@ def _is_unpadded_single_row_batch_cache(c) -> bool:
             return cached
         # BatchRotatingKVCache rebinds self.left_padding (-= S) when trimming or
         # rotating, which only makes left_padding more negative while keys stay resident.
-        if cached and c.keys is not None and type(c).__name__ == "BatchRotatingKVCache":
+        # The type is checked first: a hybrid model's ArraysCache carries
+        # left_padding too and has no ``keys`` to ask about.
+        if cached and type(c).__name__ == "BatchRotatingKVCache" and c.keys is not None:
             return True
     ok = int(lp.item()) <= 0
     c._heylook_unpadded_b1 = ok

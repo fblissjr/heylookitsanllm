@@ -1962,6 +1962,37 @@ found, each silent:
   - Because Gemma 4's template emits `<|thought>\n<thought|>` on the current open turn and strips it from closed assistant history, a multi-turn follow-up diverges several tokens before `N` (`min_match_len` past `sliding_window`). Retaining `_ROTATING_SLACK_TOKENS` pre-window tokens in rotating snapshots allows trimmed restores down to `min_match_len` without dropping to an earlier interior boundary. Hybrid recurrent `ArraysCache` layers (`min_match_len = N`) cannot trim backward, and templates such as Qwen3.5 likewise strip their `<think>\n\n</think>\n\n` open-turn suffix from historical assistant turns (`LCP < N - 1`), so `b1_runner._plan_chunk_stops` routes `has_recurrent` requests through `vlm_engine.capture_lengths` for near-end interval checkpoints alongside splitting the final token (`N - 1` + `1`).
   - `b1_runner` looks up `PrefixCacheStore` before calling `get_input_embeddings` so warm text-only prompts without extra kwargs or `get_rope_index` can embed `suffix_ids` alone when `to_dict()` contains only `inputs_embeds` / `per_layer_inputs`, falling back to full `input_ids` on MRoPE or multimodal models. Per-request `mx.clear_cache()` in `mlx_provider.py` stays enabled: idle-GPU measurements showed no warm-TTFT benefit from removing it while large idle MLX buffer pools stayed pinned across turns.
   - Requests fall back automatically to `BatchGenerator` + APC when `HEYLOOK_B1_RUNNER=0`, `kv_bits` quantization is enabled, a non-`mtp` drafter (`dflash` / `ngram`) is attached, the pipeline-parallel sync APC wrapper (`_heylook_apc_sync_wrapped`) is active, or `lm.make_cache()` uses an unsupported cache class. `MLXProvider.describe_observed()` reports `decoding.runner` (`b1_runner` vs `batch_generator` with the blocker reason) and `cache.reuse_mode` (`cow_prefix` / `cow_prefix_recurrent` vs `checkpoints` / `blocks`).
+- **Qwen4: the chain probe's premise does not hold, and the reason is upstream's (v2.0.300).**
+  `chain_probe.py` on the 35B came back with one hop diverging, with the
+  restored run picking a token a fresh forward ranks below its top two by
+  more than the one-quantum margin. That reads as a restore defect, and the
+  QSA snapshot code was new that day. It was not one: the same token
+  sequence fed through `language_model` with mlx-vlm's own `make_cache()`,
+  no heylook runner and no prefix cache, gives final logits that move with
+  the chunking (one chunk, `(N-1)+1`, token by token), far enough to flip
+  the top token, and the hop diverges at the same token on the
+  `BatchGenerator` fallback too. A restore resumes from state a
+  token-by-token decode built, while a fresh run prefills in chunks, so the
+  two are different chunkings before any cache code runs. Whether upstream
+  intends that (its batch-invariant verifier splits wide blocks into ordered
+  pairs "to match sequential decode exactly") or it is a defect is open.
+  What certifies a restore on this class is a comparison with the chunking
+  held fixed: store the live cache, take it back, and compare every array
+  and every following step's logits against a cache that just kept going.
+  Run that way the QSA restore is exact under the indexer budget, past it,
+  crossing it, after the stored cache kept decoding, on repeated restores
+  and after compaction, with a control arm (one token moved between chunks)
+  that differs. Records and the probes: the local, unversioned
+  `internal/claude/qwen4/` (`chunking_q4.log`, `restore_exact_q4.log`,
+  `restore_cow_q4.log`). The image case was checked for text equality only.
+- **A drafter turned on is a path turned on (v2.0.300).** Accepting the
+  Qwen4 MTP head made the `BatchGenerator` fallback draft for a hybrid
+  model for the first time on this model, and it failed on every request:
+  `gemma4_vision._is_unpadded_single_row_batch_cache` asked an `ArraysCache`
+  for `keys` before checking the cache's type. The runner path, which every
+  probe had used, never calls it. Before enabling a drafter for a family,
+  run it once with `HEYLOOK_B1_RUNNER=0`.
+
 The one-hash image salt is also why a turn that adds an image re-prefills;
 any single salt heylook could choose either misses or risks restoring a
 different image behind identical placeholder tokens (owner decision: accepted,

@@ -4,6 +4,16 @@ Cross-session task backlog organized by priority.
 
 *Last reviewed: 2026-10-30 (through v2.0.221; previous triage 2026-09-25 through v2.0.154). Every section was classed done, obsolete, open or mixed with evidence (`internal/claude/todo_triage.md`); the done and obsolete ones moved verbatim to `internal/archive/todo_closed_2026-09-25.md`. Mixed sections stay whole: their checked-off items are history kept beside the open ones.*
 
+## From the 2026-12-05 Qwen4 bring-up (v2.0.300)
+
+- **Is drafting a win on Qwen4 35B-A3B?** Unmeasured. `scripts/perf_ab.py`, drafted against undrafted, on the runner. Two spot runs on mlx-vlm's own loop had the drafted arm slower (local `internal/claude/qwen4/smoke_q4.log`, `verify_trackb.log`; not a measurement). If it loses, the default for this family should be undrafted and the carry stays for whoever opts in.
+- **Upstream: Qwen4's forward is not chunk-invariant.** Decide whether to report it (owner go-ahead needed for anything posted). Evidence and probe: local `internal/claude/qwen4/chunking_q4.py` and its log. Until it is settled, cache reuse can change a greedy reply on this model.
+- **`scripts/vlm_parity_probe.py` diverges at the first token on Qwen4.** Unresolved. First check: does it still diverge when both arms prefill with the same chunking.
+- **An instrument for restores on a chunk-sensitive model.** `chain_probe.py` cannot certify Qwen4. The fixed-chunking comparison lives only in the local `internal/claude/qwen4/restore_exact_q4.py`; whether it becomes a mode of `chain_probe.py` is an owner call (instrument count is a cost). It does not cover an image turn.
+- **Retire `PATCH_QWEN4_MOE_MTP`** when mlx-vlm#2899 or #2911 ships in the overlay: the contract test skips with a message saying so.
+- **The PyPI pin does not load `qwen4_moe`.** The model serves only with the overlay until the pin moves.
+- **`tests/unit/test_qsa_prefix_cache.py` is a new test file** (written by a parallel session); fold it into `test_prefix_cache_snapshot.py` if the count matters.
+
 ## 2026-10-30 Roadmap (Upstream Convergence, Engine Control, & Mobile Workbench)
 
 Five active tracks across upstream kernels, backend engine control, model registry/observability, and the mobile/desktop workbench, ordered by impact:

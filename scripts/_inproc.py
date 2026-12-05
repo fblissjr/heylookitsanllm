@@ -27,6 +27,10 @@ NEAR_TIE_MARGIN = 0.125
 def resolve_config(model_id: str, overrides: dict | None = None) -> tuple[str, dict]:
     """(provider, config) for a served model: heylook.toml merged with
     discovery and VALIDATED through ModelConfig, as the router builds it."""
+    from heylook_llm.mlx_overlay import activate_all_overlays
+
+    activate_all_overlays(log=False)
+
     from heylook_llm.config import ModelConfig
     from heylook_llm.model_registry import discover, merge_discovered
 

@@ -304,7 +304,9 @@ def test_bind_qwen3_5_vision_parity_single_and_multi_image(monkeypatch):
     assert mx.allclose(out1_bd, out1_up, atol=1e-4, rtol=1e-4)
     assert ds1_bd == ds1_up == []
     assert bd_cos_calls == 1
-    assert up_cos_calls >= 2
+    # Upstream is the control that the spy sees cos at all. It compiled its
+    # rotary helper in mlx-vlm 0.8.2 (#2822), so only the trace is countable.
+    assert up_cos_calls >= 1
 
     # Multi-image parity.
     px2 = mx.random.normal((24, patch_dim), dtype=mx.float32)
@@ -340,6 +342,55 @@ def test_bind_qwen3_5_vision_parity_single_and_multi_image(monkeypatch):
     assert mx.allclose(vout_bd, vout_up, atol=1e-4, rtol=1e-4)
     assert len(vds_bd) == len(vds_up) == 1
     assert mx.allclose(vds_bd[0], vds_up[0], atol=1e-4, rtol=1e-4)
+
+    # Qwen4: the tower subclasses Qwen3-VL's and binds through the runtime
+    # entry point, which must stop there. The Qwen 3.5 verify binding and the
+    # suffix-embed shortcut assume a decoder layout Qwen4 does not have.
+    from mlx_vlm.models.qwen4_exp.config import VisionConfig as Qwen4VisionConfig
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel as Qwen4LanguageModel
+    from mlx_vlm.models.qwen4_exp.vision import VisionModel as Qwen4VisionModel
+
+    q4_cfg = Qwen4VisionConfig(
+        depth=2,
+        hidden_size=128,
+        intermediate_size=256,
+        out_hidden_size=128,
+        num_heads=4,
+        patch_size=16,
+        spatial_patch_size=16,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        num_position_embeddings=16,
+        deepstack_visual_indexes=[],
+    )
+    q4_up = Qwen4VisionModel(q4_cfg)
+    q4_bd = Qwen4VisionModel(q4_cfg)
+    _clone_module_weights(q4_up, q4_bd)
+
+    class _Qwen4LanguageModelStandIn:
+        """Carries the real class's module, and the two things the Qwen 3.5
+        suffix-embed shortcut looks for, so a missing gate would set it."""
+
+        model = SimpleNamespace(embed_tokens=object())
+
+        def get_rope_index(self, *args, **kwargs):
+            raise AssertionError("not called at bind time")
+
+    _Qwen4LanguageModelStandIn.__module__ = Qwen4LanguageModel.__module__
+    q4_lm = _Qwen4LanguageModelStandIn()
+    q4_model = SimpleNamespace(vision_tower=q4_bd, language_model=q4_lm)
+
+    assert qwen3_5_runtime.bind_qwen3_5_runtime(q4_model) is True
+    assert getattr(q4_bd, "_heylook_qwen3_5_vision", False) is True
+    assert getattr(q4_lm, "_heylook_qwen4_runtime", False) is True
+    assert type(q4_lm) is _Qwen4LanguageModelStandIn
+    for marker in ("_heylook_qwen3_5_runtime", "_heylook_qwen3_5_suffix_embed"):
+        assert not hasattr(q4_lm, marker), marker
+    q4_out_up, q4_ds_up = q4_up(px2, grid2)
+    q4_out_bd, q4_ds_bd = q4_bd(px2, grid2)
+    mx.eval(q4_out_up, q4_out_bd)
+    assert mx.allclose(q4_out_bd, q4_out_up, atol=1e-4, rtol=1e-4)
+    assert q4_ds_bd == q4_ds_up == []
 
 
 @pytest.mark.unit

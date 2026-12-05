@@ -666,6 +666,68 @@ class TestCarriedPatches:
             f"{mlx_vlm_patches.RESTORE_MERGE}: move the #2356 carry "
             "(mlx_vlm_patches.RESTORE_MERGE) to the call it makes now")
 
+    def test_qwen4_moe_mtp_carry_accepts_only_what_upstream_would(self, monkeypatch):
+        """PATCH_QWEN4_MOE_MTP (mlx-vlm#2899/#2911), both halves, against the
+        real upstream registry and the real upstream target check.
+
+        The registry half only adds an entry upstream lacks. The target half
+        retries a refusal for a Qwen4-MoE target and for nothing else, and
+        every other condition upstream checks still decides."""
+        import copy
+        from types import SimpleNamespace
+
+        from mlx_vlm.speculative.drafters import mtp_split
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
+            Qwen4ExpMTPDraftModel)
+        from heylook_llm.providers.common import mlx_vlm_patches as patches
+
+        upstream = dict(mtp_split.MTP_SPLITTERS)
+        for moe_type, exp_type in patches.QWEN4_MOE_MTP_ALIASES.items():
+            assert exp_type in upstream, (
+                f"mlx-vlm no longer registers {exp_type}: the carry has nothing to alias")
+            upstream.pop(moe_type, None)
+        registry = dict(upstream, qwen4_moe_text="upstream:Landed")
+        monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", registry)
+        assert patches.install_qwen4_moe_mtp_splitters() is True
+        assert registry["qwen4_moe"] == upstream["qwen4_exp"]
+        assert registry["qwen4_moe_text"] == "upstream:Landed"
+        assert patches.install_qwen4_moe_mtp_splitters() is False
+        assert {k: v for k, v in registry.items() if not k.startswith("qwen4_moe")} == upstream
+
+        def target(model_type, hc_count=4):
+            return SimpleNamespace(language_model=SimpleNamespace(
+                args=SimpleNamespace(model_type=model_type, hc_count=hc_count)))
+
+        def refused(drafter, tgt):
+            try:
+                drafter.validate_target_compatibility(tgt)
+            except ValueError:
+                return True
+            return False
+
+        # The check reads only ``self.args.hc_count``, so the head is not built.
+        drafter = Qwen4ExpMTPDraftModel.__new__(Qwen4ExpMTPDraftModel)
+        drafter.args = SimpleNamespace(hc_count=4)
+        assert not refused(drafter, target("qwen4_exp_text"))
+        needed = refused(drafter, target("qwen4_moe_text"))
+
+        assert patches.bind_qwen4_moe_mtp_target(drafter) is True
+        assert patches.bind_qwen4_moe_mtp_target(drafter) is True
+        assert type(drafter).__module__ == Qwen4ExpMTPDraftModel.__module__
+        assert isinstance(drafter, Qwen4ExpMTPDraftModel)
+        for candidate in (drafter, copy.copy(drafter)):
+            for accepted in ("qwen4_exp", "qwen4_exp_text", *patches.QWEN4_MOE_MTP_ALIASES):
+                assert not refused(candidate, target(accepted)), accepted
+            assert refused(candidate, target("qwen4_moe_text", hc_count=2))
+            assert refused(candidate, target("qwen3_5_moe_text"))
+        if not needed:
+            pytest.skip("upstream accepts a Qwen4-MoE target unaided: retire "
+                        "PATCH_QWEN4_MOE_MTP and this test")
+
+        # Not a Qwen4 drafter: left alone.
+        assert patches.bind_qwen4_moe_mtp_target(SimpleNamespace()) is False
+        assert patches.bind_qwen4_moe_mtp_target(None) is False
+
     def test_gdn_packed_kernel_carry_and_retirement(self):
         """Contract & stand-down test for PATCH_GDN_PACKED:
         1. If upstream mlx-vlm already defines _gated_delta_kernel_packed,
@@ -1734,6 +1796,17 @@ class TestOwnedGemma4Runtime:
             assert mtp._batch_cache_left_padding([BatchKVCache([0])]) is None
             pad_b2 = mtp._batch_cache_left_padding([BatchKVCache([2, 0])])
             assert pad_b2 is not None and pad_b2.tolist() == [2, 0]
+
+            # A hybrid model's ArraysCache carries left_padding as well and has
+            # no ``keys``. Asked again after the array was rebound (what a
+            # speculative rollback does), the fast path must still answer.
+            from mlx_vlm.models.cache import ArraysCache
+
+            arrays = ArraysCache(2, left_padding=[0])
+            hybrid = [arrays, BatchKVCache([0])]
+            assert mtp._batch_cache_left_padding(hybrid) is None
+            arrays.left_padding = mx.array(arrays.left_padding.tolist())
+            assert mtp._batch_cache_left_padding(hybrid) is None
         finally:
             mtp._speculative_walk_batch_deferred_greedy = orig_walk
             mtp._batch_cache_left_padding = orig_pad
