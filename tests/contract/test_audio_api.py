@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from heylook_llm.admin_api import admin_router
 from heylook_llm.audio_api import audio_api_router
 from heylook_llm.audio_worker import encode_wav_bytes, float_to_pcm16_bytes
 from heylook_llm.auth import AccessGateMiddleware
@@ -200,6 +201,10 @@ def audio_env(tmp_path):
         get_loaded_models=lambda: dict({"Qwen4-35B-A3B-MLX-8bit": object()}),
         list_available_models=lambda: [m.id for m in app_cfg.models],
         get_provider=_get_provider,
+        get_model_status=lambda mid: {"loaded": mid == "Qwen4-35B-A3B-MLX-8bit"},
+        reload_config=lambda: None,
+        is_loading=lambda mid: False,
+        unload_model=lambda mid: False,
     )
 
     app = FastAPI()
@@ -209,6 +214,7 @@ def audio_env(tmp_path):
     app.include_router(audio_api_router)
     app.include_router(models_router)
     app.include_router(model_ops_router)
+    app.include_router(admin_router)
     app.include_router(monitoring_router)
     app.include_router(requests_router)
     app.state.router_instance = fake_llm_router
@@ -414,6 +420,20 @@ def test_load_route_uses_audio_router_without_touching_llm_lru(audio_env):
     assert res.json()["status"] == "loaded"
     assert res.json()["warmed"] is True
     assert "parakeet-tdt-0.6b-v3" in stub_audio.loaded
+    assert llm_calls == []
+    assert "Qwen4-35B-A3B-MLX-8bit" in fake_llm_router.providers
+
+    # Admin /status reports the loaded audio model accurately
+    st = client.get("/v1/admin/models/parakeet-tdt-0.6b-v3/status")
+    assert st.status_code == 200, st.text
+    assert st.json()["loaded"] is True
+    assert st.json()["memory_source"] == "audio_worker_rss"
+
+    # Admin /reload unloads + reloads via audio_router without touching LLM LRU
+    rl = client.post("/v1/admin/models/parakeet-tdt-0.6b-v3/reload?warm=true")
+    assert rl.status_code == 200, rl.text
+    assert rl.json()["status"] == "loaded"
+    assert rl.json()["warmed"] is True
     assert llm_calls == []
     assert "Qwen4-35B-A3B-MLX-8bit" in fake_llm_router.providers
 

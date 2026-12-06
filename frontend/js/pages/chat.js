@@ -286,7 +286,7 @@ export default createPage({
     ]);
     if (!ctx.alive) return;
 
-    s.models = (models.data ?? []).filter((m) => !m.engine?.embedding);
+    s.models = (models.data ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
     s.conversations = convList.conversations ?? [];
     fillModelSelect(ctx);
     s.committedModelId = s.modelSelect.value || null;

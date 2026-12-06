@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.312] - 2026-12-06
+
+Audio follow-up polish: `CustomVoice` warm fix, admin `/status` + `/reload` audio routing, frontend non-chat picker exclusion, and `0.16s` default PCM streaming cadence.
+
+- **Audio worker & cadence (`src/heylook_llm/audio_worker.py`, `src/heylook_llm/audio_models.py`)**:
+  - Passed the checkpoint's first built-in speaker when warming `Qwen3-TTS-CustomVoice` models (`load_model(..., warm=True)`), fixing `warm_error` on speaker-required TTS checkpoints.
+  - Set `DEFAULT_TTS_STREAMING_INTERVAL_S` to `0.16` (2 codec frames = 160 ms PCM chunks) after live boundary-discontinuity and Parakeet round-trip verification.
+- **Admin & frontend (`src/heylook_llm/admin_api.py`, `frontend/js/pages/chat.js`, `frontend/js/pages/notebook.js`, `frontend/js/preset-assist.js`)**:
+  - Wired `GET /v1/admin/models/{id}/status` and `POST /v1/admin/models/{id}/reload` to check and route through `audio_router` for loaded audio models.
+  - Excluded `engine.audio` models alongside `engine.embedding` in the Chat, Notebook, and Preset Assist generative model selectors.
+- **Tests (`tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`, `tests/e2e/preset-io.test.mjs`)**:
+  - Added tests for `CustomVoice` `warm=True`, admin `/status` + `/reload` on audio models, and `toolCapableModels` audio exclusion.
+
 ## [2.0.311] - 2026-12-06
 
 Native MLX speech-to-text (`/v1/audio/transcriptions`) and streaming containerless PCM16 text-to-speech (`/v1/audio/speech`) in an isolated, non-evicting child worker subprocess behind an optional `[audio]` extra (`mlx-audio`, `soundfile`, `python-multipart`).

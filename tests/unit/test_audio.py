@@ -345,6 +345,33 @@ class TestAudioWorkerFramingAndOutOfBandCancel:
                     proc.kill()
                     proc.wait(timeout=2.0)
 
+    def test_load_model_warm_passes_builtin_speaker_for_custom_voice(self):
+        """CustomVoice checkpoints require a speaker on warm=True."""
+        seen_kwargs = {}
+
+        class _CustomVoiceStub:
+            sample_rate = 24000
+            supported_speakers = ["aiden", "vivian"]
+
+            def generate(self, **kwargs):
+                seen_kwargs.update(kwargs)
+                if not kwargs.get("voice"):
+                    raise ValueError("CustomVoice model requires 'voice'")
+                yield SimpleNamespace(audio=np.zeros((1600,), dtype=np.float32))
+
+        from types import SimpleNamespace
+
+        engine = AudioWorkerEngine()
+        engine._models["cv"] = {
+            "model": _CustomVoiceStub(),
+            "model_path": "/virtual/cv",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+        res = engine.load_model("cv", "/virtual/cv", "tts", warm=True)
+        assert res["warmed"] is True
+        assert seen_kwargs["voice"] == "aiden"
+
 
 class TestPerfCollectorAudioEvents:
     def test_audio_events_reported_separately_from_llm_trends(self):

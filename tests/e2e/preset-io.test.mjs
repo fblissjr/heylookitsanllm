@@ -436,9 +436,11 @@ test('extractZipPresetFiles supports streamed data-descriptor ZIPs (flag 0x0008)
   assert.deepEqual(parsed, [rec]);
 });
 
-test('toolCapableModels filters embeddings and puts tool-capable models first', () => {
+test('toolCapableModels filters embeddings and audio models and puts tool-capable models first', () => {
   const models = toolCapableModels([
     { id: 'embed-1', engine: { embedding: { dimensions: [768] } }, capabilities: ['embeddings'] },
+    { id: 'stt-1', engine: { audio: { kind: 'stt' } }, capabilities: ['stt'] },
+    { id: 'tts-1', engine: { audio: { kind: 'tts' } }, capabilities: ['tts', 'tts_streaming'] },
     { id: 'plain-llm', capabilities: ['chat'] },
     { id: 'tool-llm', capabilities: ['chat', 'tools'] },
   ]);

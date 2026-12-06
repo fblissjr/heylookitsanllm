@@ -24,9 +24,9 @@ TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
 # failing as an unknown speaker name.
 DEFAULT_VOICE_ALIASES = frozenset({"", "default"})
 
-# Default PCM streaming chunk cadence for Qwen3-TTS (12.5 Hz codec frames).
-# Verified live for clean vocoder boundaries; talking-head re-slices to 160 ms.
-DEFAULT_TTS_STREAMING_INTERVAL_S = 0.32
+# Default PCM streaming chunk cadence for Qwen3-TTS (12.5 Hz codec frames:
+# 0.16 s = 2 codec frames = 160 ms chunks; verified live artifact-free).
+DEFAULT_TTS_STREAMING_INTERVAL_S = 0.16
 
 
 def audio_runtime_available() -> bool:

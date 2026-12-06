@@ -58,9 +58,9 @@ export const PRESET_ASSIST_TOOLS = [
   },
 ];
 
-// Filter out embedding models and sort tool-capable models first.
+// Filter out embedding and audio models and sort tool-capable models first.
 export function toolCapableModels(models) {
-  const generative = (models ?? []).filter((m) => !m?.engine?.embedding);
+  const generative = (models ?? []).filter((m) => !m?.engine?.embedding && !m?.engine?.audio);
   return generative
     .map((m) => ({
       ...m,

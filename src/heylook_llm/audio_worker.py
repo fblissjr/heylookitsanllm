@@ -289,12 +289,16 @@ class AudioWorkerEngine:
                         silence = mx.zeros((sr // 2,), dtype=mx.bfloat16)
                         entry["model"].generate(silence)
                     else:
-                        gen = entry["model"].generate(
-                            text="Hi.",
-                            stream=True,
-                            streaming_interval=0.32,
-                            max_tokens=24,
-                        )
+                        warm_kwargs: dict[str, Any] = {
+                            "text": "Hi.",
+                            "stream": True,
+                            "streaming_interval": 0.16,
+                            "max_tokens": 24,
+                        }
+                        speakers = getattr(entry["model"], "supported_speakers", None) or []
+                        if speakers:
+                            warm_kwargs["voice"] = speakers[0]
+                        gen = entry["model"].generate(**warm_kwargs)
                         try:
                             for _ in gen:
                                 break
@@ -676,7 +680,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     ref_text=req.get("ref_text"),
                     response_format=str(req.get("response_format") or "pcm"),
                     stream=bool(req.get("stream", True)),
-                    streaming_interval=float(req.get("streaming_interval", 0.32)),
+                    streaming_interval=float(req.get("streaming_interval", 0.16)),
                 )
                 return
 

@@ -279,7 +279,19 @@ def add_model_config(request: Request, body: dict):
     response_model=ModelStatusResponse,
 )
 async def get_model_status(model_id: str, request: Request):
+    import asyncio
+
     router = request.app.state.router_instance
+    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
+    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
+        metrics = (await asyncio.to_thread(audio_router.collect_metrics_sync) or {}).get(model_id) or {}
+        return ModelStatusResponse(
+            loaded=True,
+            memory_mb=metrics.get("memory_mb"),
+            memory_source=metrics.get("memory_source"),
+            requests_active=int(metrics.get("requests_active", 0)),
+            requests_queued=int(metrics.get("requests_queued", 0)),
+        )
     status = router.get_model_status(model_id)
     return ModelStatusResponse(**status)
 
@@ -426,6 +438,11 @@ async def reload_model(
             detail=f"A load of '{model_id}' is already in flight; "
                    f"reload after it completes.",
         )
+    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
+    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
+        await audio_router.unload_model(model_id)
+        return await load_and_warm(router, model_id, warm)
+
     try:
         # to_thread: the unload drain can wait up to 30s, and running it on
         # the event loop would freeze the very SSE streams it is waiting to
