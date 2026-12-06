@@ -122,6 +122,8 @@ class TestRoutePopulationGate:
             "/v1/models",
             "/v1/messages",
             "/v1/embeddings",
+            "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/conversations",
             "/v1/conversations/{conv_id}/generate",
             "/v1/notebooks",

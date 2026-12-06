@@ -1,0 +1,277 @@
+"""Audio model recognition, voice discovery, and semantic metadata. No MLX imports.
+
+Mirrors ``embedding_models.py``: positive architecture recognition from the
+checkpoint's own files, shared across model discovery (ModelImporter),
+ModelConfig._resolve_kind, capabilities.derived_model_facts, providers/contract,
+and the audio routes so no two surfaces can disagree.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Optional
+
+from .schema.audio import stt_limits, tts_limits
+
+# Supported mlx-audio checkpoint families (positive knowledge only).
+STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
+TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
+
+# Special voice aliases that resolve to the model's default voice rather than
+# failing as an unknown speaker name.
+DEFAULT_VOICE_ALIASES = frozenset({"", "default"})
+
+# Default PCM streaming chunk cadence for Qwen3-TTS (12.5 Hz codec frames).
+# Verified live for clean vocoder boundaries; talking-head re-slices to 160 ms.
+DEFAULT_TTS_STREAMING_INTERVAL_S = 0.32
+
+
+def audio_runtime_available() -> bool:
+    """True when the optional [audio] extra (mlx-audio + soundfile) is importable."""
+    if sys.platform != "darwin":
+        return False
+    return (
+        importlib.util.find_spec("mlx_audio") is not None
+        and importlib.util.find_spec("soundfile") is not None
+    )
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        st = path.stat()
+        return _read_json_cached(str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+
+
+@lru_cache(maxsize=256)
+def _read_json_cached(path: str, mtime_ns: int, size: int) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_parakeet_config(cfg: dict) -> bool:
+    """Recognize Parakeet STT checkpoints with or without ``model_type``.
+
+    NeMo-converted Parakeet config.json files (e.g. parakeet-tdt-0.6b-v3) often
+    omit ``model_type`` and carry ``preprocessor`` + ``encoder`` + ``decoding``
+    (with ``decoding.model_type`` in {tdt, rnnt, ctc}).
+    """
+    if not cfg:
+        return False
+    mtype = str(cfg.get("model_type") or "").lower()
+    if mtype in STT_MODEL_TYPES:
+        return True
+    target = str(cfg.get("target") or "").lower()
+    if "encdecrnnt" in target or "parakeet" in target:
+        return True
+    decoding = cfg.get("decoding")
+    if (
+        isinstance(cfg.get("preprocessor"), dict)
+        and isinstance(cfg.get("encoder"), dict)
+        and isinstance(decoding, dict)
+        and str(decoding.get("model_type") or "").lower() in {"tdt", "rnnt", "ctc"}
+    ):
+        return True
+    return False
+
+
+def _is_qwen3_tts_config(cfg: dict) -> bool:
+    if not cfg:
+        return False
+    mtype = str(cfg.get("model_type") or "").lower()
+    return mtype in TTS_MODEL_TYPES
+
+
+def discover_named_voices(model_dir: Path) -> dict[str, dict[str, Any]]:
+    """Discover server-side named voices stored under ``<model_dir>/voices/``.
+
+    Each ``<name>.wav`` (case-insensitive stem) defines a server-side voice; an
+    optional sibling ``<name>.txt`` supplies its ICL ``ref_text`` transcript.
+    """
+    voices_dir = model_dir / "voices"
+    if not voices_dir.is_dir():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        entries = sorted(voices_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.is_file() or entry.suffix.lower() != ".wav":
+            continue
+        name = entry.stem.strip()
+        if not name:
+            continue
+        txt_path = entry.with_suffix(".txt")
+        ref_text = None
+        if txt_path.is_file():
+            try:
+                content = txt_path.read_text(encoding="utf-8").strip()
+                if content:
+                    ref_text = content
+            except OSError:
+                ref_text = None
+        out[name] = {
+            "ref_audio_path": str(entry),
+            "ref_text": ref_text,
+        }
+    return out
+
+
+def _qwen3_builtin_speakers(cfg: dict) -> list[str]:
+    talker = cfg.get("talker_config")
+    if isinstance(talker, dict) and isinstance(talker.get("spk_id"), dict):
+        return sorted(str(k) for k in talker["spk_id"].keys())
+    return []
+
+
+def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
+    """Return public ``engine.audio`` metadata for an STT or TTS checkpoint, or None.
+
+    Never returns absolute filesystem paths (``/v1/models`` is read by LAN clients).
+    """
+    if provider != "mlx":
+        return None
+    raw_path = config.get("model_path")
+    if not raw_path:
+        return None
+    root = Path(str(raw_path)).expanduser()
+    cfg = _read_json(root / "config.json")
+    if not cfg:
+        return None
+
+    if _is_parakeet_config(cfg):
+        pre = cfg.get("preprocessor") if isinstance(cfg.get("preprocessor"), dict) else {}
+        sample_rate = int(pre.get("sample_rate") or 16000)
+        return {
+            "kind": "stt",
+            "architecture": "parakeet",
+            "sample_rate": sample_rate,
+            "channels": 1,
+            "supported_formats": ["wav"],
+            "supports_streaming_pcm": False,
+            "supports_ref_audio": False,
+            "voices": [],
+            "limits": stt_limits(),
+            "provenance": "model_files_and_architecture_contract",
+        }
+
+    if _is_qwen3_tts_config(cfg):
+        tts_model_type = str(cfg.get("tts_model_type") or "base").lower()
+        sample_rate = int(cfg.get("sample_rate") or 24000)
+        builtin_speakers = _qwen3_builtin_speakers(cfg)
+        file_voices = discover_named_voices(root)
+        # Preserve deterministic voice list: server-side named voices + built-in speakers.
+        seen: set[str] = set()
+        voices: list[str] = []
+        for v in [*file_voices.keys(), *builtin_speakers]:
+            key = v.lower()
+            if key not in seen:
+                seen.add(key)
+                voices.append(v)
+        supports_ref_audio = tts_model_type == "base"
+        return {
+            "kind": "tts",
+            "architecture": "qwen3_tts",
+            "tts_model_type": tts_model_type,
+            "sample_rate": sample_rate,
+            "channels": 1,
+            "supported_formats": ["pcm", "wav"],
+            "supports_streaming_pcm": True,
+            "supports_ref_audio": supports_ref_audio,
+            "voices": voices,
+            "limits": tts_limits(),
+            "provenance": "model_files_and_architecture_contract",
+        }
+
+    return None
+
+
+def audio_capabilities(info: dict[str, Any]) -> list[str]:
+    """Derived ``/v1/models`` capability tags for an audio model (never includes ``chat``)."""
+    kind = info.get("kind")
+    if kind == "stt":
+        return ["stt"]
+    if kind == "tts":
+        caps = ["tts"]
+        if info.get("supports_streaming_pcm"):
+            caps.append("tts_streaming")
+        if info.get("supports_ref_audio"):
+            caps.append("voice_cloning")
+        return caps
+    return []
+
+
+def resolve_tts_voice(
+    model_dir: Path,
+    info: dict[str, Any],
+    requested_voice: Optional[str],
+    *,
+    has_ref_audio: bool,
+) -> dict[str, Any]:
+    """Resolve a requested voice against server-side named voices and built-in speakers.
+
+    Rules:
+    - ``voice in (None, "", "default")`` resolves to the model default:
+      1. If caller supplied explicit ``ref_audio``: leave speaker unset so cloning runs.
+      2. Else if ``<model_dir>/voices/default.wav`` exists: use that server-side reference.
+      3. Else if the checkpoint has built-in speakers (CustomVoice): use the first speaker.
+      4. Else (unconditioned Base): return ``speaker=None, ref_audio_path=None``.
+    - Any explicit non-default voice name must match either a server-side
+      ``<model_dir>/voices/<name>.wav`` or a checkpoint built-in speaker
+      (case-insensitive); otherwise raises ``ValueError`` (mapped to HTTP 422).
+    """
+    file_voices = discover_named_voices(model_dir)
+    file_voices_ci = {k.lower(): (k, v) for k, v in file_voices.items()}
+    cfg = _read_json(model_dir / "config.json")
+    builtin_speakers = _qwen3_builtin_speakers(cfg)
+    builtin_ci = {s.lower(): s for s in builtin_speakers}
+
+    norm = "" if requested_voice is None else requested_voice.strip()
+    if norm.lower() in DEFAULT_VOICE_ALIASES:
+        if has_ref_audio:
+            return {"mode": "ref_audio", "speaker": None, "ref_audio_path": None, "ref_text": None}
+        if "default" in file_voices_ci:
+            _, entry = file_voices_ci["default"]
+            return {
+                "mode": "server_voice",
+                "speaker": None,
+                "ref_audio_path": entry["ref_audio_path"],
+                "ref_text": entry["ref_text"],
+            }
+        if builtin_speakers:
+            return {
+                "mode": "builtin_speaker",
+                "speaker": builtin_speakers[0],
+                "ref_audio_path": None,
+                "ref_text": None,
+            }
+        return {"mode": "unconditioned", "speaker": None, "ref_audio_path": None, "ref_text": None}
+
+    key = norm.lower()
+    if key in file_voices_ci:
+        _, entry = file_voices_ci[key]
+        return {
+            "mode": "server_voice",
+            "speaker": None,
+            "ref_audio_path": entry["ref_audio_path"],
+            "ref_text": entry["ref_text"],
+        }
+    if key in builtin_ci:
+        return {
+            "mode": "builtin_speaker",
+            "speaker": builtin_ci[key],
+            "ref_audio_path": None,
+            "ref_text": None,
+        }
+
+    offered = info.get("voices") or []
+    hint = f"Available voices: {offered}" if offered else "Use voice='default' or supply ref_audio"
+    raise ValueError(f"Unknown voice {requested_voice!r}. {hint}")

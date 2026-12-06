@@ -86,6 +86,19 @@ class SystemMetricsCollector:
                 logger.warning(f"Failed to get metrics from model {model_id}: {e}")
                 model_metrics[model_id] = _empty_model_metrics()
 
+        audio_router = getattr(self.router, "audio_router", None)
+        if audio_router is not None:
+            try:
+                for model_id, info in (audio_router.collect_metrics_sync() or {}).items():
+                    model_metrics[model_id] = ModelMetrics(
+                        memory_mb=info.get("memory_mb"),
+                        memory_source=info.get("memory_source"),
+                        requests_active=int(info.get("requests_active", 0)),
+                        requests_queued=int(info.get("requests_queued", 0)),
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to get metrics from audio worker: {e}")
+
         return model_metrics
 
     def collect(self, force_refresh: bool = False) -> SystemMetricsResponse:

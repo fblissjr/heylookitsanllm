@@ -315,6 +315,26 @@ class ResourceSnapshot:
     requests: int  # requests in this interval
 
 
+@dataclass(slots=True)
+class AudioEvent:
+    """One completed STT or TTS request's timing & memory breakdown.
+
+    Stored in a dedicated ring buffer rather than ``RequestEvent`` so audio
+    requests never drag LLM ``tokens_per_second`` trends toward zero.
+    """
+
+    timestamp: float
+    kind: str  # "stt" | "tts"
+    model: str
+    success: bool
+    latency_ms: float
+    ttfa_ms: float = 0.0
+    audio_duration_s: float = 0.0
+    rtf: float = 0.0
+    memory_mb: float = 0.0
+    was_streaming: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Time-range helpers
 # ---------------------------------------------------------------------------
@@ -348,9 +368,11 @@ class PerfCollector:
         self,
         max_events: int = 10_000,
         max_snapshots: int = 10_080,
+        max_audio_events: int = 10_000,
     ):
         self._events: deque[RequestEvent] = deque(maxlen=max_events)
         self._resource_snapshots: deque[ResourceSnapshot] = deque(maxlen=max_snapshots)
+        self._audio_events: deque[AudioEvent] = deque(maxlen=max_audio_events)
         self._lock = threading.Lock()
 
     # -- Recording ----------------------------------------------------------
@@ -359,6 +381,11 @@ class PerfCollector:
         """Append a completed-request event. O(1)."""
         with self._lock:
             self._events.append(event)
+
+    def record_audio_event(self, event: AudioEvent) -> None:
+        """Append a completed STT/TTS request event. O(1)."""
+        with self._lock:
+            self._audio_events.append(event)
 
     def record_resource_snapshot(self, snapshot: ResourceSnapshot) -> None:
         """Append a periodic resource snapshot. O(1)."""
@@ -379,6 +406,7 @@ class PerfCollector:
         with self._lock:
             events = [e for e in self._events if e.timestamp >= cutoff]
             snapshots = [s for s in self._resource_snapshots if s.timestamp >= cutoff]
+            audio_events = [e for e in self._audio_events if e.timestamp >= cutoff]
 
         return {
             "time_range": time_range,
@@ -387,6 +415,7 @@ class PerfCollector:
             "bottlenecks": self._bottlenecks(events),
             "trends": self._trends(events),
             "cache": self._cache_by_model(events),
+            "audio": self._audio_summary(audio_events),
         }
 
     # -- Private aggregation helpers ----------------------------------------
@@ -558,6 +587,43 @@ class PerfCollector:
             prev_tps = avg_tps
 
         return result
+
+    @staticmethod
+    def _audio_summary(events: list[AudioEvent]) -> dict:
+        """Aggregate STT and TTS timing, RTF, and worker memory."""
+        stt_all = [e for e in events if e.kind == "stt"]
+        tts_all = [e for e in events if e.kind == "tts"]
+
+        def _agg_stt(items: list[AudioEvent]) -> dict:
+            ok = [e for e in items if e.success]
+            n_ok = len(ok)
+            mems = [e.memory_mb for e in ok if e.memory_mb > 0]
+            return {
+                "requests": len(items),
+                "errors": len(items) - n_ok,
+                "avg_latency_ms": round(sum(e.latency_ms for e in ok) / n_ok, 1) if n_ok else None,
+                "avg_rtf": round(sum(e.rtf for e in ok) / n_ok, 4) if n_ok else None,
+                "peak_memory_mb": round(max(mems), 1) if mems else None,
+            }
+
+        def _agg_tts(items: list[AudioEvent]) -> dict:
+            ok = [e for e in items if e.success]
+            n_ok = len(ok)
+            ttfas = [e.ttfa_ms for e in ok if e.ttfa_ms > 0]
+            mems = [e.memory_mb for e in ok if e.memory_mb > 0]
+            return {
+                "requests": len(items),
+                "errors": len(items) - n_ok,
+                "avg_ttfa_ms": round(sum(ttfas) / len(ttfas), 1) if ttfas else None,
+                "avg_latency_ms": round(sum(e.latency_ms for e in ok) / n_ok, 1) if n_ok else None,
+                "avg_rtf": round(sum(e.rtf for e in ok) / n_ok, 4) if n_ok else None,
+                "peak_memory_mb": round(max(mems), 1) if mems else None,
+            }
+
+        return {
+            "stt": _agg_stt(stt_all),
+            "tts": _agg_tts(tts_all),
+        }
 
 
 # ---------------------------------------------------------------------------

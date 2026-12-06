@@ -1,0 +1,111 @@
+"""Strict wire schemas for native STT (/v1/audio/transcriptions) and TTS (/v1/audio/speech)."""
+from __future__ import annotations
+
+from typing import Literal, Optional
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# Request limits enforced by the validators and published via engine.audio.limits.
+# Derived in one place so discovery and validation never drift apart.
+MAX_STT_AUDIO_BYTES = 32 * 1024 * 1024
+MAX_REF_AUDIO_BYTES = 16 * 1024 * 1024
+MAX_TTS_INPUT_CHARS = 8192
+MAX_REF_TEXT_CHARS = 2048
+MAX_VOICE_NAME_CHARS = 128
+
+
+def base64_chars(n_bytes: int) -> int:
+    return (n_bytes + 2) // 3 * 4
+
+
+def stt_limits() -> dict:
+    return {
+        "max_audio_bytes": MAX_STT_AUDIO_BYTES,
+    }
+
+
+def tts_limits() -> dict:
+    return {
+        "max_input_chars": MAX_TTS_INPUT_CHARS,
+        "max_ref_audio_bytes": MAX_REF_AUDIO_BYTES,
+        "max_ref_text_chars": MAX_REF_TEXT_CHARS,
+    }
+
+
+class AudioRefSource(BaseModel):
+    """Reference audio payload for voice cloning.
+
+    Mirrors EmbeddingSource / AudioBlock's media policy: only base64 or
+    HTTP(S) URL sources are accepted. Raw server filesystem paths are never
+    accepted over the wire; server-side named voices use ``voice``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["base64", "url"]
+    media_type: Optional[str] = Field(default=None, max_length=128)
+    data: Optional[str] = Field(
+        default=None,
+        max_length=base64_chars(MAX_REF_AUDIO_BYTES),
+    )
+    url: Optional[str] = Field(default=None, max_length=8192)
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> "AudioRefSource":
+        if self.type == "base64":
+            if not self.data or self.url is not None:
+                raise ValueError("base64 ref_audio requires data and no url")
+            if self.media_type is not None and not self.media_type.startswith("audio/"):
+                raise ValueError("ref_audio media_type must be an audio/* MIME type")
+        else:
+            if not self.url or self.data is not None:
+                raise ValueError("url ref_audio requires url and no data")
+            scheme = urlsplit(self.url).scheme.lower()
+            if scheme not in ("http", "https"):
+                raise ValueError("url ref_audio requires an http or https URL (local paths are forbidden)")
+            if self.media_type is not None and not self.media_type.startswith("audio/"):
+                raise ValueError("ref_audio media_type must be an audio/* MIME type")
+        return self
+
+
+class SpeechRequest(BaseModel):
+    """JSON body for POST /v1/audio/speech (strict extra='forbid')."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1, max_length=256)
+    input: str = Field(min_length=1, max_length=MAX_TTS_INPUT_CHARS)
+    voice: Optional[str] = Field(default=None, max_length=MAX_VOICE_NAME_CHARS)
+    response_format: Literal["pcm", "wav"] = Field(default="pcm")
+    stream: bool = Field(default=True)
+    ref_audio: Optional[AudioRefSource] = Field(default=None)
+    ref_text: Optional[str] = Field(default=None, max_length=MAX_REF_TEXT_CHARS)
+
+    @model_validator(mode="after")
+    def _validate_combinations(self) -> "SpeechRequest":
+        if not self.input.strip():
+            raise ValueError("input must contain non-whitespace text")
+        if self.stream and self.response_format != "pcm":
+            raise ValueError(
+                "streaming speech supports response_format='pcm' only; "
+                "set stream=false for response_format='wav'"
+            )
+        if self.ref_text is not None and self.ref_audio is None:
+            raise ValueError("ref_text requires ref_audio")
+        if self.ref_text is not None and not self.ref_text.strip():
+            raise ValueError("ref_text must not be blank when provided")
+        return self
+
+
+class TranscriptionPerformance(BaseModel):
+    latency_ms: float
+    rtf: float
+    model: str
+
+
+class TranscriptionResponse(BaseModel):
+    text: str
+    language: str
+    duration_s: float
+    performance: TranscriptionPerformance

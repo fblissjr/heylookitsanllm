@@ -94,6 +94,16 @@ class ModelImporter:
                 logging.info(f"Skipping embedding checkpoint (no provider serves it): {rel_path}")
             elif self._is_decision_checkpoint(config_data):
                 logging.info(f"Skipping decision checkpoint (not a chat model): {rel_path}")
+            elif self._is_audio_checkpoint(root_path):
+                logging.info(f"Found MLX audio model in: {rel_path}")
+                model = self._create_mlx_entry(root_path, config_data, is_audio=True)
+                if model:
+                    models.append(model)
+                    logging.info(f"Added MLX audio model: {model['id']}")
+                # Audio checkpoints bundle nested sub-modules (e.g. Qwen3-TTS
+                # speech_tokenizer/ with its own config.json + safetensors) and
+                # voices/ directories; never descend into them as separate models.
+                dirs.clear()
             elif self._is_gguf_model(root_path):
                 logging.info(f"Found GGUF model in: {rel_path}")
                 model = self._create_gguf_entry(root_path)
@@ -252,6 +262,11 @@ class ModelImporter:
             return any(d.is_dir() and d.name.endswith("_Dense") for d in path.iterdir())
         except OSError:
             return False
+
+    def _is_audio_checkpoint(self, path: Path) -> bool:
+        """True for supported mlx-audio STT/TTS checkpoints (e.g. Parakeet, Qwen3-TTS)."""
+        from .audio_models import audio_info
+        return audio_info("mlx", {"model_path": str(path)}) is not None
 
     def _is_decision_checkpoint(self, config_data: Optional[dict]) -> bool:
         """LiquidAI d1 decision checkpoints (D1Model).
@@ -668,7 +683,7 @@ class ModelImporter:
             config_data = self._read_model_config(path)
         return detect_modalities(path, config_data)
 
-    def _create_mlx_entry(self, path: Path, config_data: Optional[dict] = None) -> Optional[dict]:
+    def _create_mlx_entry(self, path: Path, config_data: Optional[dict] = None, *, is_audio: bool = False) -> Optional[dict]:
         """Create a heylook.toml entry for an MLX model."""
         model_id = path.name
         if model_id in self.existing_ids:
@@ -683,7 +698,7 @@ class ModelImporter:
         # storing. Materializing any of these is a copy that rots when the
         # model dir changes in place.
         config: dict[str, Any] = {"model_path": str(path)}
-        draft = self._pick_mlx_drafter(path, config_data)
+        draft = None if is_audio else self._pick_mlx_drafter(path, config_data)
         if draft is not None:
             # Spec decode is on wherever a model has a drafter (owner decision
             # 2026-09-24, same as gguf); unset draft_model_path in the model's

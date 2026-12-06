@@ -1,0 +1,429 @@
+"""Contract tests for /v1/audio/transcriptions, /v1/audio/speech, discovery, and cancellation."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from heylook_llm.audio_api import audio_api_router
+from heylook_llm.audio_worker import encode_wav_bytes, float_to_pcm16_bytes
+from heylook_llm.auth import AccessGateMiddleware
+from heylook_llm.config import AppConfig
+from heylook_llm.host_check import HostCheckMiddleware
+from heylook_llm.model_ops_api import model_ops_router, models_router
+from heylook_llm.monitoring_api import monitoring_router
+from heylook_llm.request_registry import RequestIdEchoMiddleware
+from heylook_llm.requests_api import requests_router
+
+
+def _make_wav(duration_s: float = 0.25, sr: int = 16000) -> bytes:
+    n = int(duration_s * sr)
+    t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float32)
+    return encode_wav_bytes(0.2 * np.sin(2.0 * np.pi * 440.0 * t), sr)
+
+
+class _StubAudioRouter:
+    """In-process stub implementing the AudioRouter async interface for contract tests."""
+
+    def __init__(self):
+        self.loaded: set[str] = set()
+        self.cancelled_ids: list[str] = []
+        self.last_speech_kwargs: dict | None = None
+        self.last_transcribe_kwargs: dict | None = None
+        self.cancel_events: dict[str, threading.Event] = {}
+        self.block_after_first_chunk = False
+        self.first_chunk_emitted = threading.Event()
+        self.release_stream = threading.Event()
+
+    def get_loaded_model_ids(self) -> set[str]:
+        return set(self.loaded)
+
+    def cancel_request_sync(self, request_id: str) -> bool:
+        self.cancelled_ids.append(request_id)
+        ev = self.cancel_events.get(request_id)
+        if ev is not None:
+            ev.set()
+        self.release_stream.set()
+        return True
+
+    def collect_metrics_sync(self) -> dict:
+        return {
+            mid: {
+                "memory_mb": 2400.0,
+                "memory_source": "audio_worker_rss",
+                "requests_active": 0,
+                "requests_queued": 0,
+            }
+            for mid in self.loaded
+        }
+
+    async def load_model(self, *, model_id: str, model_path: str, kind: str, warm: bool = False):
+        self.loaded.add(model_id)
+        return {"status": "loaded", "model_id": model_id, "warmed": warm, "warm_ms": 12 if warm else 0}
+
+    async def unload_model(self, model_id=None):
+        if model_id is None:
+            out = list(self.loaded)
+            self.loaded.clear()
+            return out
+        if model_id in self.loaded:
+            self.loaded.remove(model_id)
+            return [model_id]
+        return []
+
+    async def transcribe(self, **kwargs):
+        self.last_transcribe_kwargs = kwargs
+        self.loaded.add(kwargs["model_id"])
+        return {
+            "text": "hello from parakeet",
+            "language": kwargs.get("language") or "en",
+            "duration_s": 0.25,
+            "performance": {
+                "latency_ms": 42.0,
+                "rtf": 0.168,
+                "model": kwargs["model_id"],
+            },
+            "memory_mb": 1250.0,
+        }
+
+    async def open_speech_stream(self, **kwargs):
+        self.last_speech_kwargs = kwargs
+        self.loaded.add(kwargs["model_id"])
+        req_id = kwargs["request_id"]
+        cancel_ev = threading.Event()
+        self.cancel_events[req_id] = cancel_ev
+        pcm_chunk = float_to_pcm16_bytes(np.zeros((2400,), dtype=np.float32))
+        wav_bytes = encode_wav_bytes(np.zeros((2400,), dtype=np.float32), 24000)
+
+        async def _gen():
+            if kwargs["stream"]:
+                yield ("chunk", pcm_chunk)
+                self.first_chunk_emitted.set()
+                if self.block_after_first_chunk:
+                    await asyncio.to_thread(self.release_stream.wait, 3.0)
+                if cancel_ev.is_set():
+                    return
+                yield ("chunk", pcm_chunk)
+                yield ("done", {
+                    "sample_rate": 24000,
+                    "channels": 1,
+                    "ttfa_ms": 35.0,
+                    "total_ms": 95.0,
+                    "audio_duration_s": 0.2,
+                    "rtf": 0.475,
+                    "chunks": 2,
+                    "cancelled": False,
+                    "memory_mb": 3400.0,
+                })
+            else:
+                payload = wav_bytes if kwargs["response_format"] == "wav" else pcm_chunk
+                yield ("chunk", payload)
+                yield ("done", {
+                    "sample_rate": 24000,
+                    "channels": 1,
+                    "ttfa_ms": 90.0,
+                    "total_ms": 90.0,
+                    "audio_duration_s": 0.1,
+                    "rtf": 0.9,
+                    "chunks": 1,
+                    "cancelled": False,
+                    "memory_mb": 3400.0,
+                })
+
+        return {"sample_rate": 24000, "channels": 1}, _gen()
+
+
+@pytest.fixture
+def audio_env(tmp_path):
+    stt_dir = tmp_path / "parakeet-tdt-0.6b-v3"
+    stt_dir.mkdir()
+    (stt_dir / "config.json").write_text(json.dumps({
+        "preprocessor": {"sample_rate": 16000},
+        "encoder": {"d_model": 1024},
+        "decoding": {"model_type": "tdt"},
+    }))
+
+    tts_base = tmp_path / "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+    tts_base.mkdir()
+    (tts_base / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_tts",
+        "tts_model_type": "base",
+        "sample_rate": 24000,
+        "talker_config": {"spk_id": {}},
+    }))
+
+    tts_cv = tmp_path / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+    tts_cv.mkdir()
+    (tts_cv / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_tts",
+        "tts_model_type": "custom_voice",
+        "sample_rate": 24000,
+        "talker_config": {"spk_id": {"Vivian": [0], "Ryan": [1]}},
+    }))
+
+    llm_dir = tmp_path / "Qwen4-35B-A3B-MLX-8bit"
+    llm_dir.mkdir()
+    (llm_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+
+    app_cfg = AppConfig(
+        models=[
+            {"id": "parakeet-tdt-0.6b-v3", "provider": "mlx", "config": {"model_path": str(stt_dir)}},
+            {"id": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "provider": "mlx", "config": {"model_path": str(tts_base)}},
+            {"id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", "provider": "mlx", "config": {"model_path": str(tts_cv)}},
+            {"id": "Qwen4-35B-A3B-MLX-8bit", "provider": "mlx", "config": {"model_path": str(llm_dir)}},
+        ],
+        allowed_hosts=["testserver"],
+    )
+
+    stub_audio = _StubAudioRouter()
+    llm_get_provider_calls = []
+
+    def _get_provider(mid):
+        llm_get_provider_calls.append(mid)
+        raise AssertionError(f"LLM ModelRouter.get_provider must never be called for audio model {mid}")
+
+    fake_llm_router = SimpleNamespace(
+        app_config=app_cfg,
+        providers=OrderedDict({"Qwen4-35B-A3B-MLX-8bit": object()}),
+        audio_router=stub_audio,
+        get_loaded_models=lambda: dict({"Qwen4-35B-A3B-MLX-8bit": object()}),
+        list_available_models=lambda: [m.id for m in app_cfg.models],
+        get_provider=_get_provider,
+    )
+
+    app = FastAPI()
+    app.add_middleware(AccessGateMiddleware)
+    app.add_middleware(HostCheckMiddleware)
+    app.add_middleware(RequestIdEchoMiddleware)
+    app.include_router(audio_api_router)
+    app.include_router(models_router)
+    app.include_router(model_ops_router)
+    app.include_router(monitoring_router)
+    app.include_router(requests_router)
+    app.state.router_instance = fake_llm_router
+    app.state.audio_router = stub_audio
+
+    with TestClient(app) as client:
+        yield client, stub_audio, fake_llm_router, llm_get_provider_calls
+
+
+def test_discovery_models_and_capabilities(audio_env):
+    client, _, _, _ = audio_env
+
+    # /v1/models exposes STT and TTS with capabilities (never "chat") and engine.audio
+    rows = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    stt = rows["parakeet-tdt-0.6b-v3"]
+    assert stt["capabilities"] == ["stt"]
+    assert "chat" not in stt["capabilities"]
+    assert stt["engine"]["runtime"]["value"] == "mlx-audio"
+    assert stt["engine"]["audio"]["kind"] == "stt"
+    assert stt["engine"]["audio"]["sample_rate"] == 16000
+    assert stt["engine"]["audio"]["supported_formats"] == ["wav"]
+
+    tts = rows["Qwen3-TTS-12Hz-1.7B-Base-bf16"]
+    assert tts["capabilities"] == ["tts", "tts_streaming", "voice_cloning"]
+    assert "chat" not in tts["capabilities"]
+    assert tts["engine"]["audio"]["kind"] == "tts"
+    assert tts["engine"]["audio"]["sample_rate"] == 24000
+    assert tts["engine"]["audio"]["channels"] == 1
+    assert tts["engine"]["audio"]["supports_streaming_pcm"] is True
+    assert tts["engine"]["audio"]["supports_ref_audio"] is True
+    assert "limits" in tts["engine"]["audio"]
+
+    # No absolute paths anywhere in /v1/models
+    for row in rows.values():
+        assert "/var/" not in json.dumps(row) and "/tmp/" not in json.dumps(row)
+
+    # /v1/capabilities includes audio endpoints when runtime is available...
+    with patch("heylook_llm.audio_models.audio_runtime_available", return_value=True):
+        caps_on = client.get("/v1/capabilities").json()
+        assert caps_on["endpoints"]["audio_transcriptions"]["endpoint"] == "/v1/audio/transcriptions"
+        assert caps_on["endpoints"]["audio_speech"]["endpoint"] == "/v1/audio/speech"
+
+    # ...and OMITS them completely when [audio] is not installed
+    with patch("heylook_llm.audio_models.audio_runtime_available", return_value=False):
+        caps_off = client.get("/v1/capabilities").json()
+        assert "audio_transcriptions" not in caps_off["endpoints"]
+        assert "audio_speech" not in caps_off["endpoints"]
+
+
+def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
+    client, stub_audio, fake_llm_router, llm_calls = audio_env
+
+    res = client.post(
+        "/v1/audio/speech",
+        headers={"X-Request-ID": "th-tts-stream-1"},
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "input": "Hello world.",
+            "voice": "default",
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert res.headers["content-type"].startswith("audio/pcm")
+    assert res.headers["x-audio-sample-rate"] == "24000"
+    assert res.headers["x-audio-channels"] == "1"
+    assert res.headers["x-request-id"] == "th-tts-stream-1"
+    assert not res.content.startswith(b"RIFF")
+    assert b"RIFF" not in res.content
+    assert len(res.content) == 2400 * 2 * 2
+    assert llm_calls == []
+    assert "Qwen4-35B-A3B-MLX-8bit" in fake_llm_router.providers
+
+    # CustomVoice also accepts voice="default" -> resolves to first built-in speaker
+    res_cv = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Hello from custom voice.",
+            "voice": "default",
+            "response_format": "wav",
+            "stream": False,
+        },
+    )
+    assert res_cv.status_code == 200, res_cv.text
+    assert res_cv.headers["content-type"].startswith("audio/wav")
+    assert res_cv.content.startswith(b"RIFF")
+    assert stub_audio.last_speech_kwargs["speaker"] == "Ryan"
+
+
+@pytest.mark.parametrize(
+    "payload,expected_status",
+    [
+        # Extra unknown field -> 422
+        ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "temperature": 0.5}, 422),
+        # Local filesystem path string for ref_audio -> 422
+        ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "ref_audio": "/etc/passwd"}, 422),
+        # file:// URL for ref_audio -> 422
+        (
+            {
+                "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                "input": "hi",
+                "ref_audio": {"type": "url", "url": "file:///etc/passwd"},
+            },
+            422,
+        ),
+        # Streaming WAV unsupported -> 422
+        ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "response_format": "wav", "stream": True}, 422),
+        # Unknown voice -> 422
+        ({"model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", "input": "hi", "voice": "ghost"}, 422),
+        # ref_audio on CustomVoice model without voice cloning -> 422
+        (
+            {
+                "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                "input": "hi",
+                "ref_audio": {"type": "base64", "media_type": "audio/wav", "data": "UklGRg=="},
+            },
+            422,
+        ),
+        # Unknown model -> 404
+        ({"model": "does-not-exist", "input": "hi"}, 404),
+        # STT model sent to /speech -> 400
+        ({"model": "parakeet-tdt-0.6b-v3", "input": "hi"}, 400),
+    ],
+)
+def test_speech_strict_validation(audio_env, payload, expected_status):
+    client, _, _, _ = audio_env
+    res = client.post("/v1/audio/speech", json=payload)
+    assert res.status_code == expected_status, res.text
+
+
+def test_transcriptions_wire_contract_and_validation(audio_env):
+    client, _, _, llm_calls = audio_env
+    wav = _make_wav()
+
+    res = client.post(
+        "/v1/audio/transcriptions",
+        headers={"X-Request-ID": "th-stt-1"},
+        files={"file": ("clip.wav", wav, "audio/wav")},
+        data={"model": "parakeet-tdt-0.6b-v3", "language": "en"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.headers["x-request-id"] == "th-stt-1"
+    body = res.json()
+    assert body["text"] == "hello from parakeet"
+    assert body["language"] == "en"
+    assert body["duration_s"] == 0.25
+    assert set(body["performance"]) == {"latency_ms", "rtf", "model"}
+    assert body["performance"]["model"] == "parakeet-tdt-0.6b-v3"
+    assert llm_calls == []
+
+    # Non-WAV bytes rejected with 422
+    bad = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("bad.wav", b"not-a-wav", "audio/wav")},
+        data={"model": "parakeet-tdt-0.6b-v3"},
+    )
+    assert bad.status_code == 422
+
+
+def test_delete_request_cancels_in_flight_tts_stream(audio_env):
+    client, stub_audio, _, _ = audio_env
+    stub_audio.block_after_first_chunk = True
+    received = bytearray()
+
+    def _run_stream():
+        with client.stream(
+            "POST",
+            "/v1/audio/speech",
+            headers={"X-Request-ID": "th-tts-bargein"},
+            json={
+                "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                "input": "Long sentence to interrupt.",
+                "voice": "default",
+                "response_format": "pcm",
+                "stream": True,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            for chunk in resp.iter_bytes():
+                received.extend(chunk)
+
+    t = threading.Thread(target=_run_stream, daemon=True)
+    t.start()
+    assert stub_audio.first_chunk_emitted.wait(timeout=3.0)
+
+    cancel_res = client.delete("/v1/requests/th-tts-bargein")
+    assert cancel_res.status_code == 200, cancel_res.text
+    assert cancel_res.json() == {"cancelled": 1, "request_id": "th-tts-bargein"}
+
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+    assert "th-tts-bargein" in stub_audio.cancelled_ids
+    # Only the first chunk arrived before cancellation halted the stream
+    assert len(received) == 2400 * 2
+
+
+def test_load_route_uses_audio_router_without_touching_llm_lru(audio_env):
+    client, stub_audio, fake_llm_router, llm_calls = audio_env
+    res = client.post("/v1/models/parakeet-tdt-0.6b-v3/load?warm=true")
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "loaded"
+    assert res.json()["warmed"] is True
+    assert "parakeet-tdt-0.6b-v3" in stub_audio.loaded
+    assert llm_calls == []
+    assert "Qwen4-35B-A3B-MLX-8bit" in fake_llm_router.providers
+
+
+def test_audio_routes_inherit_access_gate(audio_env, monkeypatch):
+    client, _, _, _ = audio_env
+    monkeypatch.setenv("HEYLOOK_API_KEY", "secret-audio-key")
+    assert client.post("/v1/audio/speech", json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi"}).status_code == 401
+    assert client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("a.wav", _make_wav(), "audio/wav")},
+        data={"model": "parakeet-tdt-0.6b-v3"},
+    ).status_code == 401

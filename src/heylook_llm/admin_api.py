@@ -61,9 +61,16 @@ def _get_service(request: Request) -> ModelService:
 
 
 def _get_loaded_model_ids(request: Request) -> set[str]:
-    """Get the set of currently loaded model IDs."""
+    """Get the set of currently loaded model IDs (LLM + isolated audio worker)."""
     router = request.app.state.router_instance
-    return set(router.get_loaded_models().keys())
+    loaded = set(router.get_loaded_models().keys())
+    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
+    if audio_router is not None:
+        try:
+            loaded |= set(audio_router.get_loaded_model_ids())
+        except Exception:
+            pass
+    return loaded
 
 
 def _served_configs(request: Request) -> list:
@@ -452,6 +459,13 @@ async def unload_model(model_id: str, request: Request):
     import asyncio
 
     router = request.app.state.router_instance
+    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
+    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
+        unloaded_audio = await audio_router.unload_model(model_id)
+        if unloaded_audio:
+            return {"status": "unloaded", "model_id": model_id}
+        return {"status": "not_loaded", "model_id": model_id}
+
     # Same two mechanisms as /reload (ride-along fixes, same review): the
     # unload drain must not run ON the event loop (it waits on gate waiters
     # whose SSE delivery the loop drives), and a refusal is a 409 the caller

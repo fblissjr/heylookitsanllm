@@ -154,23 +154,39 @@ async def get_capabilities(request: Request):
     except Exception:
         metal_info = {"available": False}
 
+    from heylook_llm.audio_models import audio_runtime_available
+
+    endpoints: dict = {
+        # ONE inference wire (v1.79.66). Images ride it as content blocks;
+        # there is no server-side resize anywhere any more.
+        "messages": {
+            "endpoint": "/v1/messages",
+            "description": "Anthropic Messages-conformant wire: top-level system, "
+                           "typed content blocks with nested `source`, Anthropic "
+                           "stop_reason vocabulary. No server-side resize -- "
+                           "clients downscale before sending.",
+            "supports_base64": True,
+            "server_side_image_resize": False,
+        },
+    }
+    if audio_runtime_available():
+        endpoints["audio_transcriptions"] = {
+            "endpoint": "/v1/audio/transcriptions",
+            "description": "Multipart WAV speech-to-text in an isolated non-evicting MLX worker.",
+            "supported_formats": ["wav"],
+        }
+        endpoints["audio_speech"] = {
+            "endpoint": "/v1/audio/speech",
+            "description": "Streaming containerless PCM16 and WAV text-to-speech in an isolated non-evicting MLX worker.",
+            "supported_formats": ["pcm", "wav"],
+            "supports_streaming_pcm": True,
+        }
+
     capabilities = {
         "server_version": server_version,
         "optimizations": optimizations,
         "metal": metal_info,
-        "endpoints": {
-            # ONE inference wire (v1.79.66). Images ride it as content blocks;
-            # there is no server-side resize anywhere any more.
-            "messages": {
-                "endpoint": "/v1/messages",
-                "description": "Anthropic Messages-conformant wire: top-level system, "
-                               "typed content blocks with nested `source`, Anthropic "
-                               "stop_reason vocabulary. No server-side resize -- "
-                               "clients downscale before sending.",
-                "supports_base64": True,
-                "server_side_image_resize": False,
-            },
-        },
+        "endpoints": endpoints,
         "features": {
             "streaming": True,
             "model_caching": {

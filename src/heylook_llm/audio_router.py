@@ -1,0 +1,462 @@
+"""Supervised non-evicting audio worker router for native MLX STT & streaming TTS.
+
+Owns one dedicated child subprocess (``python -m heylook_llm.audio_worker``)
+over a private ``0700`` Unix Domain Socket. Lives completely outside
+``ModelRouter``'s single-resident-model LLM LRU cache and outside the LLM
+``GenerationGate``, so streaming TTS runs concurrently with streaming
+``/v1/messages`` and never evicts the resident LLM.
+
+Mirrors ``LlamaServerProvider``'s process-group supervision:
+- ``start_new_session=True`` so shutdown/reaping kills the whole child group.
+- ``atexit`` backstop in case lifespan shutdown is bypassed.
+- Explicit ``shutdown()`` called first in ``api.py`` lifespan teardown.
+"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+import json
+import logging
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, AsyncIterator, Optional
+
+from heylook_llm.audio_models import (
+    DEFAULT_TTS_STREAMING_INTERVAL_S,
+    audio_runtime_available,
+)
+from heylook_llm.audio_worker import (
+    FRAME_BYTES,
+    FRAME_DONE,
+    FRAME_ERROR,
+    FRAME_JSON,
+    read_frame_async,
+    recv_frame_sync,
+    send_json_sync,
+    write_frame_async,
+    write_json_async,
+)
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_AUDIO_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_AUDIO_PROCS_LOCK = threading.Lock()
+
+
+def _kill_orphan_audio_workers() -> None:
+    """Reap any audio worker subprocess still registered at interpreter exit."""
+    while True:
+        with _ACTIVE_AUDIO_PROCS_LOCK:
+            if not _ACTIVE_AUDIO_PROCS:
+                return
+            proc = _ACTIVE_AUDIO_PROCS.pop()
+        try:
+            if proc.poll() is not None:
+                continue
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                if proc.poll() is None:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+
+
+atexit.register(_kill_orphan_audio_workers)
+
+
+class AudioWorkerError(RuntimeError):
+    """Structured error returned by the isolated audio worker."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class AudioRouter:
+    """Supervises the isolated MLX audio child worker and routes STT/TTS calls."""
+
+    def __init__(self, *, ready_timeout_s: float = 30.0):
+        self._ready_timeout_s = ready_timeout_s
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._socket_dir: Optional[str] = None
+        self._socket_path: Optional[str] = None
+        self._loaded_models: dict[str, dict[str, Any]] = {}
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def get_loaded_model_ids(self) -> set[str]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._loaded_models.clear()
+                return set()
+            return set(self._loaded_models.keys())
+
+    def _ensure_worker_started(self) -> str:
+        """Start the child audio worker lazily if not running; return UDS path."""
+        if not audio_runtime_available():
+            raise AudioWorkerError(
+                503,
+                "Audio runtime requires the optional [audio] extra "
+                "(mlx-audio>=0.6.9 and soundfile). Install with: uv sync --extra audio",
+            )
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._socket_path:
+                return self._socket_path
+
+            # Clean up any dead worker state before spawning fresh.
+            self._cleanup_socket_dir_locked()
+            self._loaded_models.clear()
+
+            sock_dir = tempfile.mkdtemp(prefix="heylook-audio-")
+            os.chmod(sock_dir, 0o700)
+            sock_path = os.path.join(sock_dir, "worker.sock")
+
+            env = os.environ.copy()
+            env["TOKENIZERS_PARALLELISM"] = "false"
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
+                env=env,
+                start_new_session=True,
+                stdin=subprocess.PIPE,
+            )
+            with _ACTIVE_AUDIO_PROCS_LOCK:
+                _ACTIVE_AUDIO_PROCS.add(proc)
+
+            self._proc = proc
+            self._socket_dir = sock_dir
+            self._socket_path = sock_path
+
+            # Wait for UDS readiness (outside holding anything else, but under
+            # self._lock so concurrent callers share the single spawn).
+            deadline = time.monotonic() + self._ready_timeout_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    rc = proc.returncode
+                    self._cleanup_dead_locked()
+                    raise AudioWorkerError(
+                        503, f"Audio worker exited during startup (returncode={rc})"
+                    )
+                if os.path.exists(sock_path):
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(2.0)
+                            s.connect(sock_path)
+                            send_json_sync(s, FRAME_JSON, {"op": "ping"})
+                            ftype, _ = recv_frame_sync(s)
+                            if ftype == FRAME_DONE:
+                                logger.info(
+                                    "[AUDIO] Supervised audio worker ready (pid=%d, sock=%s)",
+                                    proc.pid, sock_path,
+                                )
+                                return sock_path
+                    except OSError:
+                        pass
+                time.sleep(0.05)
+
+            self._terminate_locked()
+            raise AudioWorkerError(503, "Timed out waiting for audio worker subprocess to start")
+
+    def _cleanup_socket_dir_locked(self) -> None:
+        if self._socket_dir:
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+            self._socket_dir = None
+            self._socket_path = None
+
+    def _cleanup_dead_locked(self) -> None:
+        if self._proc is not None:
+            with _ACTIVE_AUDIO_PROCS_LOCK:
+                _ACTIVE_AUDIO_PROCS.discard(self._proc)
+            self._proc = None
+        self._loaded_models.clear()
+        self._cleanup_socket_dir_locked()
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._loaded_models.clear()
+        if proc is not None:
+            with _ACTIVE_AUDIO_PROCS_LOCK:
+                _ACTIVE_AUDIO_PROCS.discard(proc)
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("[AUDIO] Audio worker ignored SIGTERM; sending SIGKILL")
+                        os.killpg(pgid, signal.SIGKILL)
+                        proc.wait(timeout=2.0)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                logger.debug("[AUDIO] Error stopping audio worker", exc_info=True)
+        self._cleanup_socket_dir_locked()
+
+    def shutdown(self) -> None:
+        """Stop the supervised audio worker cleanly. Never raises."""
+        with self._lock:
+            if self._proc is None:
+                self._cleanup_socket_dir_locked()
+                return
+            logger.info("[AUDIO] Shutting down isolated audio worker subprocess...")
+            self._terminate_locked()
+
+    def cancel_request_sync(self, request_id: str) -> bool:
+        """Send out-of-band cancel on a SEPARATE UDS connection immediately.
+
+        Never waits for an active streaming socket or the worker's MLX lock.
+        Safe to invoke from an ``AbortEvent`` callback on any thread.
+        """
+        if not request_id:
+            return False
+        with self._lock:
+            sock_path = self._socket_path if (self._proc is not None and self._proc.poll() is None) else None
+        if not sock_path or not os.path.exists(sock_path):
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(2.0)
+                s.connect(sock_path)
+                send_json_sync(s, FRAME_JSON, {"op": "cancel", "request_id": request_id})
+                ftype, payload = recv_frame_sync(s)
+                if ftype == FRAME_DONE and payload:
+                    return bool(json.loads(payload.decode("utf-8")).get("cancelled"))
+        except OSError:
+            return False
+        return False
+
+    def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:
+        """Query the live worker for per-model metrics (non-blocking if stopped)."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None or not self._socket_path:
+                self._loaded_models.clear()
+                return {}
+            sock_path = self._socket_path
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                s.connect(sock_path)
+                send_json_sync(s, FRAME_JSON, {"op": "metrics"})
+                ftype, payload = recv_frame_sync(s)
+                if ftype != FRAME_DONE:
+                    return {}
+                data = json.loads(payload.decode("utf-8"))
+        except OSError:
+            return {}
+
+        rss_mb = data.get("rss_mb")
+        models = data.get("models") or {}
+        with self._lock:
+            self._loaded_models = dict(models)
+        return {
+            mid: {
+                "memory_mb": rss_mb,
+                "memory_source": "audio_worker_rss",
+                "requests_active": int(info.get("requests_active", 0)),
+                "requests_queued": 0,
+            }
+            for mid, info in models.items()
+        }
+
+    async def load_model(
+        self, *, model_id: str, model_path: str, kind: str, warm: bool = False
+    ) -> dict[str, Any]:
+        sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            await write_json_async(writer, FRAME_JSON, {
+                "op": "load",
+                "model_id": model_id,
+                "model_path": model_path,
+                "kind": kind,
+                "warm": warm,
+            })
+            ftype, payload = await read_frame_async(reader)
+            data = json.loads(payload.decode("utf-8")) if payload else {}
+            if ftype == FRAME_ERROR:
+                raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Load failed")))
+            with self._lock:
+                self._loaded_models[model_id] = {"kind": kind}
+            return data
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
+        if not self.is_running:
+            return []
+        with self._lock:
+            sock_path = self._socket_path
+        if not sock_path:
+            return []
+        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            await write_json_async(writer, FRAME_JSON, {"op": "unload", "model_id": model_id})
+            ftype, payload = await read_frame_async(reader)
+            data = json.loads(payload.decode("utf-8")) if payload else {}
+            if ftype == FRAME_ERROR:
+                raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Unload failed")))
+            unloaded = list(data.get("unloaded") or [])
+            with self._lock:
+                for mid in unloaded:
+                    self._loaded_models.pop(mid, None)
+            return unloaded
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def transcribe(
+        self,
+        *,
+        request_id: str,
+        model_id: str,
+        model_path: str,
+        wav_bytes: bytes,
+        language: Optional[str] = None,
+    ) -> dict[str, Any]:
+        sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            await write_json_async(writer, FRAME_JSON, {
+                "op": "transcribe",
+                "request_id": request_id,
+                "model_id": model_id,
+                "model_path": model_path,
+                "language": language,
+            })
+            await write_frame_async(writer, FRAME_BYTES, wav_bytes)
+            ftype, payload = await read_frame_async(reader)
+            data = json.loads(payload.decode("utf-8")) if payload else {}
+            if ftype == FRAME_ERROR:
+                raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Transcription failed")))
+            with self._lock:
+                self._loaded_models[model_id] = {"kind": "stt"}
+            return data
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def open_speech_stream(
+        self,
+        *,
+        request_id: str,
+        model_id: str,
+        model_path: str,
+        text: str,
+        speaker: Optional[str],
+        ref_audio_path: Optional[str],
+        ref_audio_bytes: Optional[bytes],
+        ref_audio_suffix: str,
+        ref_text: Optional[str],
+        response_format: str,
+        stream: bool,
+        streaming_interval: float = DEFAULT_TTS_STREAMING_INTERVAL_S,
+    ) -> tuple[dict[str, Any], AsyncIterator[tuple[str, Any]]]:
+        """Connect to the worker, read the initial audio header, and return
+        ``(header_meta, event_stream)`` yielding ``("chunk", bytes)`` and
+        finally ``("done", summary_dict)``.
+        """
+        sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            await write_json_async(writer, FRAME_JSON, {
+                "op": "speech",
+                "request_id": request_id,
+                "model_id": model_id,
+                "model_path": model_path,
+                "text": text,
+                "speaker": speaker,
+                "ref_audio_path": ref_audio_path,
+                "has_inline_ref_audio": ref_audio_bytes is not None,
+                "ref_audio_suffix": ref_audio_suffix,
+                "ref_text": ref_text,
+                "response_format": response_format,
+                "stream": stream,
+                "streaming_interval": streaming_interval,
+            })
+            if ref_audio_bytes is not None:
+                await write_frame_async(writer, FRAME_BYTES, ref_audio_bytes)
+
+            ftype, payload = await read_frame_async(reader)
+            data = json.loads(payload.decode("utf-8")) if payload else {}
+            if ftype == FRAME_ERROR:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Speech failed")))
+            if ftype != FRAME_JSON:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                raise AudioWorkerError(500, "Audio worker did not return speech metadata header")
+            with self._lock:
+                self._loaded_models[model_id] = {"kind": "tts"}
+        except Exception:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise
+
+        async def _events() -> AsyncIterator[tuple[str, Any]]:
+            try:
+                while True:
+                    try:
+                        ftype, payload = await read_frame_async(reader)
+                    except asyncio.IncompleteReadError:
+                        return
+                    if ftype == FRAME_BYTES:
+                        yield ("chunk", payload)
+                    elif ftype == FRAME_DONE:
+                        summary = json.loads(payload.decode("utf-8")) if payload else {}
+                        yield ("done", summary)
+                        return
+                    elif ftype == FRAME_ERROR:
+                        err = json.loads(payload.decode("utf-8")) if payload else {}
+                        raise AudioWorkerError(
+                            int(err.get("status", 500)),
+                            str(err.get("detail", "Speech stream failed")),
+                        )
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        return data, _events()

@@ -104,8 +104,9 @@ class Setting(BaseModel):
 
 class EngineDescription(BaseModel):
     """What one model runs on, with what, and why. Same keys on every engine."""
-    runtime: Fact[str] = Field(description="The engine library: mlx-vlm or llama.cpp.")
+    runtime: Fact[str] = Field(description="The engine library: mlx-vlm, llama.cpp, or mlx-audio.")
     embedding: Optional[Dict[str, Any]] = Field(default=None, description="Embedding operation metadata; null for generation models.")
+    audio: Optional[Dict[str, Any]] = Field(default=None, description="Audio STT/TTS metadata; null for generation and embedding models.")
     context: ContextFacts
     template: TemplateFacts
     settings: Dict[str, Setting] = Field(
@@ -380,6 +381,17 @@ def describe(model_config: Any, router: Any = None) -> EngineDescription:
 
     describer = _describers()[model_config.provider]
     cfg = config_dict(model_config.config)
+    from heylook_llm.audio_models import audio_info
+    audio = audio_info(model_config.provider, cfg)
+    if audio:
+        na = Fact(provenance="not_applicable", source="audio operation")
+        return EngineDescription(
+            runtime=Fact(value="mlx-audio", provenance="derived", source="isolated mlx-audio subprocess worker"),
+            context=ContextFacts(length=na, running=na),
+            template=TemplateFacts(origin=na, path=na, sha256=na, running_sha256=na, caps=na),
+            settings={},
+            audio=audio,
+        )
     from heylook_llm.embedding_models import embedding_info, gguf_embedding_profile
     embedding = embedding_info(model_config.provider, cfg)
     if embedding:

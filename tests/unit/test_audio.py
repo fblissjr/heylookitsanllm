@@ -1,0 +1,382 @@
+"""Unit tests for audio model discovery, strict schemas, UDS IPC, and AudioEvent perf."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from heylook_llm.audio_models import (
+    audio_capabilities,
+    audio_info,
+    resolve_tts_voice,
+)
+from heylook_llm.audio_worker import (
+    FRAME_BYTES,
+    FRAME_DONE,
+    FRAME_JSON,
+    AudioWorkerEngine,
+    _AudioUnixServer,
+    decode_wav_bytes,
+    encode_wav_bytes,
+    float_to_pcm16_bytes,
+    recv_frame_sync,
+    send_json_sync,
+)
+from heylook_llm.model_importer import ModelImporter
+from heylook_llm.perf_collector import AudioEvent, PerfCollector
+from heylook_llm.schema import audio as audio_schema
+
+
+def _make_wav_bytes(duration_s: float = 0.2, sr: int = 16000) -> bytes:
+    n = int(duration_s * sr)
+    t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float32)
+    wave_f32 = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    return encode_wav_bytes(wave_f32, sr)
+
+
+def _write_parakeet_dir(path: Path, *, omit_model_type: bool = True) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "target": "nemo.collections.asr.models.rnnt_bpe_models.EncDecRNNTBPEModel",
+        "preprocessor": {"sample_rate": 16000, "features": 128},
+        "encoder": {"d_model": 1024},
+        "decoding": {"model_type": "tdt", "durations": [0, 1, 2, 3, 4]},
+    }
+    if not omit_model_type:
+        cfg["model_type"] = "parakeet"
+    (path / "config.json").write_text(json.dumps(cfg))
+    (path / "model.safetensors").write_bytes(b"stub")
+    return path
+
+
+def _write_qwen3_tts_dir(
+    path: Path,
+    *,
+    tts_model_type: str = "base",
+    speakers: list[str] | None = None,
+    voices: dict[str, str | None] | None = None,
+) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "qwen3_tts",
+        "tts_model_type": tts_model_type,
+        "sample_rate": 24000,
+        "talker_config": {
+            "spk_id": {s: [i] for i, s in enumerate(speakers or [])},
+        },
+    }
+    (path / "config.json").write_text(json.dumps(cfg))
+    (path / "model.safetensors").write_bytes(b"stub")
+    # Nested speech_tokenizer subdir mimicking real Qwen3-TTS checkpoints:
+    # ModelImporter must NOT discover this as a separate model.
+    st_dir = path / "speech_tokenizer"
+    st_dir.mkdir(exist_ok=True)
+    (st_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_tts_tokenizer"}))
+    (st_dir / "model.safetensors").write_bytes(b"stub")
+
+    if voices:
+        vdir = path / "voices"
+        vdir.mkdir(exist_ok=True)
+        wav = _make_wav_bytes(0.1, 24000)
+        for name, txt in voices.items():
+            (vdir / f"{name}.wav").write_bytes(wav)
+            if txt is not None:
+                (vdir / f"{name}.txt").write_text(txt)
+    return path
+
+
+class TestAudioModelsRecognition:
+    def test_parakeet_detected_even_without_model_type(self, tmp_path):
+        p = _write_parakeet_dir(tmp_path / "parakeet-tdt-0.6b-v3", omit_model_type=True)
+        info = audio_info("mlx", {"model_path": str(p)})
+        assert info is not None
+        assert info["kind"] == "stt"
+        assert info["sample_rate"] == 16000
+        assert info["channels"] == 1
+        assert info["supported_formats"] == ["wav"]
+        assert info["supports_streaming_pcm"] is False
+        assert info["supports_ref_audio"] is False
+        assert info["limits"] == audio_schema.stt_limits()
+        assert audio_capabilities(info) == ["stt"]
+
+    def test_qwen3_tts_base_and_custom_voice_metadata(self, tmp_path):
+        base = _write_qwen3_tts_dir(
+            tmp_path / "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            tts_model_type="base",
+            voices={"default": "Hello there.", "aria": "Warm voice."},
+        )
+        binfo = audio_info("mlx", {"model_path": str(base)})
+        assert binfo is not None
+        assert binfo["kind"] == "tts"
+        assert binfo["sample_rate"] == 24000
+        assert binfo["supports_streaming_pcm"] is True
+        assert binfo["supports_ref_audio"] is True
+        assert binfo["voices"] == ["aria", "default"]
+        assert binfo["limits"] == audio_schema.tts_limits()
+        assert audio_capabilities(binfo) == ["tts", "tts_streaming", "voice_cloning"]
+
+        # Never leak absolute paths in engine.audio
+        assert str(tmp_path) not in json.dumps(binfo)
+
+        cv = _write_qwen3_tts_dir(
+            tmp_path / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            tts_model_type="custom_voice",
+            speakers=["Vivian", "Ryan"],
+        )
+        cinfo = audio_info("mlx", {"model_path": str(cv)})
+        assert cinfo is not None
+        assert cinfo["supports_ref_audio"] is False
+        assert cinfo["voices"] == ["Ryan", "Vivian"]
+        assert audio_capabilities(cinfo) == ["tts", "tts_streaming"]
+
+    def test_resolve_tts_voice_handles_default_named_and_unknown(self, tmp_path):
+        base_with_default = _write_qwen3_tts_dir(
+            tmp_path / "tts-base-seeded",
+            tts_model_type="base",
+            voices={"default": "Seed transcript."},
+        )
+        info = audio_info("mlx", {"model_path": str(base_with_default)})
+        for alias in (None, "", "default", "DEFAULT"):
+            r = resolve_tts_voice(base_with_default, info, alias, has_ref_audio=False)
+            assert r["mode"] == "server_voice"
+            assert r["ref_audio_path"].endswith("voices/default.wav")
+            assert r["ref_text"] == "Seed transcript."
+
+        # Explicit ref_audio overrides voice="default" cleanly
+        r_ref = resolve_tts_voice(base_with_default, info, "default", has_ref_audio=True)
+        assert r_ref["mode"] == "ref_audio"
+        assert r_ref["ref_audio_path"] is None
+
+        # Base without voices/default.wav falls back to unconditioned None
+        base_bare = _write_qwen3_tts_dir(tmp_path / "tts-base-bare", tts_model_type="base")
+        bare_info = audio_info("mlx", {"model_path": str(base_bare)})
+        r_bare = resolve_tts_voice(base_bare, bare_info, "default", has_ref_audio=False)
+        assert r_bare["mode"] == "unconditioned"
+        assert r_bare["speaker"] is None
+
+        # CustomVoice maps voice="default" -> first built-in speaker
+        cv = _write_qwen3_tts_dir(
+            tmp_path / "tts-cv", tts_model_type="custom_voice", speakers=["Vivian", "Ryan"]
+        )
+        cv_info = audio_info("mlx", {"model_path": str(cv)})
+        r_cv = resolve_tts_voice(cv, cv_info, "default", has_ref_audio=False)
+        assert r_cv["mode"] == "builtin_speaker"
+        assert r_cv["speaker"] == "Ryan"
+
+        # Unknown voice raises ValueError
+        with pytest.raises(ValueError, match="Unknown voice"):
+            resolve_tts_voice(cv, cv_info, "nonexistent", has_ref_audio=False)
+
+    def test_model_importer_discovers_audio_and_skips_nested_speech_tokenizer(self, tmp_path):
+        _write_parakeet_dir(tmp_path / "parakeet-tdt-0.6b-v3")
+        _write_qwen3_tts_dir(tmp_path / "Qwen3-TTS-12Hz-1.7B-Base-bf16")
+        entries = ModelImporter().scan_directory(str(tmp_path))
+        ids = sorted(e["id"] for e in entries)
+        assert ids == ["Qwen3-TTS-12Hz-1.7B-Base-bf16", "parakeet-tdt-0.6b-v3"]
+        assert "speech_tokenizer" not in ids
+
+
+class TestAudioSchemas:
+    def test_speech_request_forbids_extra_fields_and_local_paths(self):
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(model="tts", input="hi", temperature=0.5)  # type: ignore[call-arg]
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(model="tts", input="hi", ref_audio="/etc/passwd")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(
+                model="tts",
+                input="hi",
+                ref_audio={"type": "url", "url": "file:///etc/passwd"},  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(model="tts", input="hi", response_format="wav", stream=True)
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(model="tts", input="hi", ref_text="orphan transcript")
+
+    def test_speech_request_accepts_valid_shapes(self):
+        req = audio_schema.SpeechRequest(
+            model="tts",
+            input="Hello world",
+            voice="default",
+            response_format="pcm",
+            stream=True,
+            ref_audio={"type": "base64", "media_type": "audio/wav", "data": "UklGRg=="},
+            ref_text="Reference words",
+        )
+        assert req.ref_audio is not None and req.ref_audio.type == "base64"
+
+
+class TestAudioWorkerFramingAndOutOfBandCancel:
+    def test_pcm16_is_containerless_and_wav_round_trips(self):
+        samples = np.array([0.0, 0.5, -0.5, 1.0, -1.0], dtype=np.float32)
+        pcm = float_to_pcm16_bytes(samples)
+        assert not pcm.startswith(b"RIFF")
+        assert len(pcm) == len(samples) * 2
+
+        wav = encode_wav_bytes(samples, 24000)
+        assert wav.startswith(b"RIFF")
+        assert wav[8:12] == b"WAVE"
+        decoded, sr = decode_wav_bytes(wav)
+        assert sr == 24000
+        assert len(decoded) == len(samples)
+
+    def test_out_of_band_cancel_over_separate_uds_connection_stops_stream(self):
+        """Prove a separate UDS cancel connection aborts an active TTS stream immediately."""
+        chunk_sent = threading.Event()
+        release_second = threading.Event()
+
+        class _FakeTTSModel:
+            sample_rate = 24000
+
+            def generate(self, **kwargs):
+                class _Res:
+                    def __init__(self, arr):
+                        self.audio = arr
+
+                yield _Res(np.zeros((2400,), dtype=np.float32))
+                chunk_sent.set()
+                # Wait briefly so the separate UDS cancel connection can fire mid-stream.
+                release_second.wait(timeout=2.0)
+                yield _Res(np.ones((2400,), dtype=np.float32) * 0.2)
+                yield _Res(np.ones((2400,), dtype=np.float32) * 0.3)
+
+        engine = AudioWorkerEngine()
+        engine._models["fake-tts"] = {
+            "model": _FakeTTSModel(),
+            "model_path": "/virtual/fake-tts",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="heylook-audio-test-") as td:
+            sock_path = os.path.join(td, "w.sock")
+            srv = _AudioUnixServer(sock_path, engine)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                received_chunks = []
+
+                def _stream_client():
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5.0)
+                        s.connect(sock_path)
+                        send_json_sync(s, FRAME_JSON, {
+                            "op": "speech",
+                            "request_id": "th-tts-cancel-1",
+                            "model_id": "fake-tts",
+                            "model_path": "/virtual/fake-tts",
+                            "text": "Hello world",
+                            "response_format": "pcm",
+                            "stream": True,
+                            "streaming_interval": 0.16,
+                        })
+                        ftype, payload = recv_frame_sync(s)
+                        assert ftype == FRAME_JSON
+                        assert json.loads(payload)["sample_rate"] == 24000
+                        while True:
+                            try:
+                                ft, pl = recv_frame_sync(s)
+                            except EOFError:
+                                break
+                            if ft == FRAME_BYTES:
+                                received_chunks.append(pl)
+                            elif ft == FRAME_DONE:
+                                break
+
+                ct = threading.Thread(target=_stream_client, daemon=True)
+                ct.start()
+
+                assert chunk_sent.wait(timeout=3.0), "first chunk never arrived"
+                # Send cancel on a SEPARATE UDS connection while stream is active!
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cs:
+                    cs.settimeout(2.0)
+                    cs.connect(sock_path)
+                    send_json_sync(cs, FRAME_JSON, {"op": "cancel", "request_id": "th-tts-cancel-1"})
+                    ft, pl = recv_frame_sync(cs)
+                    assert ft == FRAME_DONE
+                    assert json.loads(pl)["cancelled"] is True
+
+                release_second.set()
+                ct.join(timeout=3.0)
+                assert not ct.is_alive()
+                # Stream stopped before emitting all 3 chunks!
+                assert len(received_chunks) == 1
+                assert not received_chunks[0].startswith(b"RIFF")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_audio_worker_exits_on_parent_stdin_eof(self):
+        """Even if the parent dies via SIGKILL, closing stdin cleanly terminates the worker."""
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory(prefix="heylook-audio-eof-") as td:
+            sock_path = os.path.join(td, "w.sock")
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not os.path.exists(sock_path):
+                    assert proc.poll() is None
+                    time.sleep(0.05)
+                assert os.path.exists(sock_path), "worker never created socket"
+                # Simulate abrupt parent death: close stdin pipe without sending SIGTERM.
+                assert proc.stdin is not None
+                proc.stdin.close()
+                rc = proc.wait(timeout=5.0)
+                assert rc == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+
+class TestPerfCollectorAudioEvents:
+    def test_audio_events_reported_separately_from_llm_trends(self):
+        c = PerfCollector()
+        now = time.time()
+        c.record_audio_event(AudioEvent(
+            timestamp=now,
+            kind="stt",
+            model="parakeet-tdt-0.6b-v3",
+            success=True,
+            latency_ms=80.0,
+            audio_duration_s=2.0,
+            rtf=0.04,
+            memory_mb=1200.0,
+        ))
+        c.record_audio_event(AudioEvent(
+            timestamp=now,
+            kind="tts",
+            model="Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            success=True,
+            latency_ms=420.0,
+            ttfa_ms=110.0,
+            audio_duration_s=1.5,
+            rtf=0.28,
+            memory_mb=3500.0,
+            was_streaming=True,
+        ))
+        profile = c.build_profile("1h")
+        assert profile["trends"] == []  # LLM trends untouched
+        assert profile["audio"]["stt"]["requests"] == 1
+        assert profile["audio"]["stt"]["avg_latency_ms"] == 80.0
+        assert profile["audio"]["stt"]["avg_rtf"] == 0.04
+        assert profile["audio"]["tts"]["requests"] == 1
+        assert profile["audio"]["tts"]["avg_ttfa_ms"] == 110.0
+        assert profile["audio"]["tts"]["peak_memory_mb"] == 3500.0

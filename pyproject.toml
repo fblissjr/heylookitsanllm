@@ -64,6 +64,15 @@ dependencies = [
     "uvloop>=0.22.1; sys_platform != 'win32'",   # Unix-only; excluded on Windows
 ]
 
+# Optional extras. Base `uv sync` stays unchanged; `uv sync --extra audio`
+# enables native MLX STT + streaming TTS in an isolated child worker.
+[project.optional-dependencies]
+audio = [
+    "mlx-audio>=0.6.9; sys_platform == 'darwin'",
+    "soundfile>=0.13.0",
+    "python-multipart>=0.0.20",
+]
+
 # Dev tooling. Installed by default on `uv sync` (skip with --no-dev); not
 # part of a PyPI install.
 [dependency-groups]

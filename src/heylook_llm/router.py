@@ -530,6 +530,13 @@ class ModelRouter:
             if not model_config:
                 available = [m.id for m in self.app_config.models]
                 raise ModelNotFound(f"Model '{model_id}' not found or disabled. Available: {available}")
+            if model_config.kind in ("stt", "tts"):
+                from heylook_llm.providers.base import InvalidGenerationRequest
+                endpoint = "/v1/audio/transcriptions" if model_config.kind == "stt" else "/v1/audio/speech"
+                raise InvalidGenerationRequest(
+                    f"Model '{model_id}' is an audio ({model_config.kind}) model served by {endpoint}, "
+                    f"not the LLM generation router"
+                )
 
             # Keep keys in sync with config.PROVIDER_CONFIG_CLASSES.
             provider_map = {}

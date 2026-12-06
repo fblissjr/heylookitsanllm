@@ -40,17 +40,24 @@ class AbortEvent:
             break
     """
 
-    __slots__ = ("_event", "_prefill", "_end_reasoning", "_end_reasoning_cb")
+    __slots__ = ("_event", "_prefill", "_end_reasoning", "_end_reasoning_cb", "_abort_cb")
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self._prefill: tuple[int, int] | None = None
         self._end_reasoning = threading.Event()
         self._end_reasoning_cb = None
+        self._abort_cb = None
 
     def set(self) -> None:
         """Signal abort."""
         self._event.set()
+        cb = self._abort_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:
+                logging.warning("abort callback failed: %r", e)
 
     def clear(self) -> None:
         """Reset for a new generation."""
@@ -58,6 +65,16 @@ class AbortEvent:
         self._prefill = None
         self._end_reasoning.clear()
         self._end_reasoning_cb = None
+        self._abort_cb = None
+
+    def set_abort_callback(self, cb) -> None:
+        """Register an out-of-band callback invoked when abort is signalled."""
+        self._abort_cb = cb
+        if self._event.is_set() and cb is not None:
+            try:
+                cb()
+            except Exception as e:
+                logging.warning("abort callback failed: %r", e)
 
     def is_set(self) -> bool:
         """Check if abort has been signaled."""

@@ -1710,8 +1710,8 @@ class ModelConfig(BaseModel):
     tags: List[str] = Field(default_factory=list)
     # Model capabilities for discovery (e.g., ["chat", "thinking", "vision"])
     capabilities: List[str] = Field(default_factory=list)
-    # Explicit or derived model kind ("chat" | "embedding")
-    kind: Optional[Literal["chat", "embedding"]] = None
+    # Explicit or derived model kind ("chat" | "embedding" | "stt" | "tts")
+    kind: Optional[Literal["chat", "embedding", "stt", "tts"]] = Field(default=None)
 
     @model_validator(mode='before')
     @classmethod
@@ -1731,13 +1731,17 @@ class ModelConfig(BaseModel):
         provided = set(self.__pydantic_fields_set__)
         if self.kind is None:
             try:
+                from heylook_llm.audio_models import audio_info
                 from heylook_llm.embedding_models import embedding_info
 
-                self.kind = (
-                    "embedding"
-                    if embedding_info(self.provider, self.config.model_dump()) is not None
-                    else "chat"
-                )
+                dumped = self.config.model_dump()
+                audio = audio_info(self.provider, dumped)
+                if audio is not None:
+                    self.kind = audio["kind"]
+                elif embedding_info(self.provider, dumped) is not None:
+                    self.kind = "embedding"
+                else:
+                    self.kind = "chat"
             except Exception:
                 self.kind = "chat"
         if "kind" not in provided:

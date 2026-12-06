@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.311] - 2026-12-06
+
+Native MLX speech-to-text (`/v1/audio/transcriptions`) and streaming containerless PCM16 text-to-speech (`/v1/audio/speech`) in an isolated, non-evicting child worker subprocess behind an optional `[audio]` extra (`mlx-audio`, `soundfile`, `python-multipart`).
+
+- **Isolated audio worker & non-evicting router (`src/heylook_llm/audio_worker.py`, `src/heylook_llm/audio_router.py`, `src/heylook_llm/providers/abort.py`, `scripts/dev_server.sh`)**:
+  - Supervised child process (`python -m heylook_llm.audio_worker`, `start_new_session=True`, `atexit` reaper, parent-death `stdin` EOF watcher, and first-in-order lifespan teardown in `api.py`) communicating over a private `0700` Unix Domain Socket with length-prefixed binary PCM frames and zero extra core runtime dependencies.
+  - Lives completely outside `ModelRouter`'s single-resident LLM LRU cache and process-wide LLM `GenerationGate`, allowing streaming TTS to overlap concurrently with streaming `/v1/messages` without evicting the resident LLM; `ModelRouter.get_provider()` refuses audio models (`400`), while `POST /v1/models/{id}/load?warm=true`, `GET /v1/system/metrics`, and `/v1/admin/models` reflect the audio pool cleanly.
+  - Added `AbortEvent.set_abort_callback` so `DELETE /v1/requests/{id}` fires an immediate out-of-band `cancel` frame over a separate UDS connection to halt TTS synthesis mid-sentence; streaming `/v1/audio/speech` also checks `request.is_disconnected()` between PCM chunks.
+- **Audio wire contract, strict validation & discovery (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_api.py`, `config.py`, `model_importer.py`, `capabilities.py`, `providers/contract.py`, `monitoring_api.py`, `perf_collector.py`, `pyproject.toml`)**:
+  - Added `[project.optional-dependencies] audio` (`mlx-audio>=0.6.9; sys_platform == 'darwin'`, `soundfile>=0.13.0`, `python-multipart>=0.0.20`), keeping default `uv sync` unchanged.
+  - Added `audio_models.py` recognizing Parakeet STT (including NeMo `config.json` omitting `model_type`) and Qwen3-TTS (`base` and `custom_voice`), discovering server-side `<model_dir>/voices/<name>.wav` (+ `.txt`), pruning nested `speech_tokenizer/` subdirs in `ModelImporter`, and mapping `voice in (None, "", "default")` to the model default while rejecting unknown voice names with `422`.
+  - Enforced strict `extra="forbid"` schemas (`SpeechRequest`, `AudioRefSource`) refusing local filesystem paths for `ref_audio` (`base64` / `http(s)` URL only), emitting headerless int16le mono `audio/pcm` chunks (`X-Audio-Sample-Rate`, `X-Audio-Channels`, `X-Request-ID`), advertising `endpoints.audio_transcriptions` / `endpoints.audio_speech` in `GET /v1/capabilities` only when `[audio]` is installed, exposing `engine.audio` and non-chat capabilities (`stt`, `tts`, `tts_streaming`, `voice_cloning`) in `GET /v1/models`, and recording STT/TTS telemetry in a dedicated `PerfCollector` `AudioEvent` ring buffer (`build_profile()["audio"]`) without skewing LLM TPS trends.
+- **Docs & tests (`tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`, `tests/contract/test_access_gate.py`, `docs/frontend_v3_spec.md`, `docs/wiki/backend_core.md`)**:
+  - Added unit and API contract tests covering strict `422` validation, headerless PCM16 streaming, out-of-band UDS `DELETE /v1/requests/{id}` cancellation, parent-death EOF worker exit, discovery (`capabilities` + `models`), `AccessGateMiddleware` auth coverage, and `PerfCollector` audio summaries.
+  - Verified live on Apple Silicon against resident `Qwen4-35B-A3B-MLX-8bit` with `parakeet-tdt-0.6b-v3`, `Qwen3-TTS-12Hz-1.7B-Base-bf16` (including base64 ICL cloning), and `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16`: concurrent LLM+TTS overlap, header-free PCM streaming, STT round-trip, and live `DELETE /v1/requests/{id}` barge-in cancellation while keeping `Qwen4-35B-A3B-MLX-8bit` resident.
+
 ## [2.0.310] - 2026-12-06
 
 Reusable `perf-dashboard` workspace skill (`.agents/skills/perf-dashboard/SKILL.md`) for live benchmark/profile monitoring and shared human+agent inspection.

@@ -121,6 +121,33 @@ async def load_and_warm(router, model_id: str, warm: bool):
     is busy -- FastAPI passes a returned Response straight through, and
     both callers (`/v1/models/{id}/load`, admin `/reload`) return this
     verbatim, so both inherit the shared backpressure envelope."""
+    # Audio models live in the isolated, non-evicting AudioRouter pool so
+    # pre-loading/warming STT or TTS never evicts the resident LLM or waits
+    # behind the LLM FIFO gate.
+    mc = router.app_config.get_model_config(model_id) if hasattr(router, "app_config") else None
+    if mc is not None:
+        from pathlib import Path
+        from heylook_llm.audio_models import audio_info
+        from heylook_llm.audio_router import AudioRouter, AudioWorkerError
+        from heylook_llm.capabilities import config_dict
+
+        cfg = config_dict(mc.config)
+        ainfo = audio_info(mc.provider, cfg)
+        if ainfo is not None:
+            audio_router = getattr(router, "audio_router", None)
+            if audio_router is None:
+                audio_router = AudioRouter()
+                router.audio_router = audio_router
+            try:
+                return await audio_router.load_model(
+                    model_id=model_id,
+                    model_path=str(Path(str(cfg["model_path"])).expanduser()),
+                    kind=ainfo["kind"],
+                    warm=warm,
+                )
+            except AudioWorkerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
     # The one load(+warm) body -- shared by this route and admin's /reload,
     # so neither the warm contract nor the busy answer can fork between them.
     try:

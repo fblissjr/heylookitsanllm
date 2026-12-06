@@ -474,9 +474,9 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
             # One speller for all three endpoints -- see busy_response.py.
             return model_busy_response(e, provider)
         raise HTTPException(status_code=500, detail=str(e))
-    except ModelNotFound as e:
-        # Model ROUTING failed: unknown/disabled id, or no model named --
-        # the client's pick, so 400 not 500.
+    except (ModelNotFound, InvalidGenerationRequest) as e:
+        # Model ROUTING failed: unknown/disabled id, no model named, or a
+        # non-chat model (e.g. STT/TTS) -- the client's pick, so 400 not 500.
         # Deliberately NOT a bare `except ValueError`: get_provider re-raises
         # load failures too, and those keep their 500 and their traceback.
         logging.warning(f"[MESSAGES] Model not resolved: {e}")

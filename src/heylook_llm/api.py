@@ -70,6 +70,11 @@ async def lifespan(app: FastAPI):
     # The router is now initialized in server.py and passed in app.state.
     # Attach the MemoryManager here so it shares the router's lifetime.
     router: ModelRouter = app.state.router_instance
+    from heylook_llm.audio_router import AudioRouter
+    if getattr(app.state, "audio_router", None) is None:
+        app.state.audio_router = AudioRouter()
+    router.audio_router = app.state.audio_router
+
     from heylook_llm.memory import MemoryManager
     memory_manager = MemoryManager(router=router, app_config=router.app_config)
     app.state.memory_manager = memory_manager
@@ -114,6 +119,13 @@ async def lifespan(app: FastAPI):
     # when we exit becomes a multi-GB orphan (PPID 1). Ordered ahead of the DB
     # close, and guarded, so no later teardown failure can strand it.
     try:
+        audio_router = getattr(app.state, "audio_router", None)
+        if audio_router is not None:
+            audio_router.shutdown()
+    except Exception:
+        logging.error("Error shutting down audio worker at shutdown", exc_info=True)
+
+    try:
         router.unload_all()
     except Exception:
         logging.error("Error unloading models at shutdown", exc_info=True)
@@ -142,6 +154,7 @@ app = FastAPI(
     redoc_url="/redoc",
     openapi_url="/openapi.json",
     openapi_tags=[
+        {"name": "Audio", "description": "Native MLX speech-to-text (/v1/audio/transcriptions) and streaming text-to-speech (/v1/audio/speech) in an isolated non-evicting child worker"},
         {"name": "Embeddings", "description": "Multimodal embeddings through MLX and llama-server"},
         {
             "name": "Models",
@@ -252,6 +265,8 @@ from heylook_llm.messages_api import messages_router
 app.include_router(messages_router)
 from heylook_llm.embeddings_api import embeddings_router
 app.include_router(embeddings_router)
+from heylook_llm.audio_api import audio_api_router
+app.include_router(audio_api_router)
 
 # Model load for inference clients (NOT admin: a generate request already
 # loads and can evict, so the admin token was gating nothing)
