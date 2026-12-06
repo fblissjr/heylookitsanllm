@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.310] - 2026-12-06
+
+Reusable `perf-dashboard` workspace skill (`.agents/skills/perf-dashboard/SKILL.md`) for live benchmark/profile monitoring and shared human+agent inspection.
+
+- **Workspace skill (`.agents/skills/perf-dashboard/SKILL.md`, `.gitignore`)**:
+  - Added the tracked `perf-dashboard` skill documenting `scripts/perf_dashboard.py`, `scripts/mlx_profile.py`, `scripts/perf_ab.py`, the atomic `.live_status.json` heartbeat contract (`scripts/_inproc.py`), lean `/api/*` inspection, and browser inspection workflow (negated in `.gitignore` alongside `steering-anatomy`).
+  - Verification: `tests/unit/test_perf_dashboard.py`, `tests/unit/test_rule_paths.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean.
+
 ## [2.0.309] - 2026-12-06
 
 Layer Contrastive Decoding (`layer_contrast`, DoLa) for non-looped MLX transformers, generalizing Inkling's adaptive-alpha contrast formulation across `capture_layer_ids`-capable `mlx-vlm` architectures.

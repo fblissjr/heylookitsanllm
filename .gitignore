@@ -321,4 +321,5 @@ __marimo__/
 !.agents/skills/
 .agents/skills/*
 !.agents/skills/steering-anatomy/
+!.agents/skills/perf-dashboard/
 ORIGINAL_REQUEST.md
