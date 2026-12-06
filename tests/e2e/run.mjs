@@ -296,6 +296,102 @@ async function main() {
       }
     });
 
+    // Presets page: Export all JSON writes a .zip (one .json per preset) when
+    // multiple presets exist, Import accepts a .zip archive, and multi-preset
+    // JSON bundles are refused.
+    await suite.check('presets: multi-preset JSON exports a ZIP and Import restores from ZIP', async () => {
+      const p1 = await api('POST', '/v1/presets', {
+        name: 'E2E Zip Alpha',
+        system_prompt: 'Alpha prompt.',
+        params: { temperature: 0.3 },
+      });
+      const p2 = await api('POST', '/v1/presets', {
+        name: 'E2E Zip Beta',
+        system_prompt: 'Beta prompt.',
+        params: { temperature: 0.7 },
+      });
+      const cleanupIds = [p1.id, p2.id];
+      try {
+        // Leave #/presets first in case the previous check ended there, so the
+        // page mounts fresh and fetches the newly created presets.
+        await route(page, 'chat');
+        await route(page, 'presets');
+        await page.waitFor(() => {
+          const names = [...document.querySelectorAll('.preset-card__name')].map((el) => el.textContent);
+          return names.includes('E2E Zip Alpha') && names.includes('E2E Zip Beta');
+        }, 'both test preset cards');
+
+        const exported = await page.js(async () => {
+          const input = document.querySelector('.presets__toolbar input[type=file]');
+          const accept = input?.getAttribute('accept') ?? '';
+          let capturedBlob = null;
+          let capturedFilename = null;
+          const origCreate = URL.createObjectURL;
+          const origClick = HTMLAnchorElement.prototype.click;
+          URL.createObjectURL = (blob) => { capturedBlob = blob; return 'blob:e2e-captured'; };
+          HTMLAnchorElement.prototype.click = function clickSpy() { capturedFilename = this.download; };
+          try {
+            const btn = [...document.querySelectorAll('.presets__toolbar button')]
+              .find((b) => b.textContent.trim() === 'Export all JSON');
+            btn.click();
+          } finally {
+            URL.createObjectURL = origCreate;
+            HTMLAnchorElement.prototype.click = origClick;
+          }
+          const bytes = capturedBlob ? [...new Uint8Array(await capturedBlob.arrayBuffer())] : [];
+          return { accept, filename: capturedFilename, bytes };
+        });
+        assert(exported.accept.includes('.zip'), `import input accept missing .zip: ${exported.accept}`);
+        assert(exported.filename === 'heylook-presets-json.zip', `expected ZIP download, got ${exported.filename}`);
+        assert(exported.bytes.length > 22 && exported.bytes[0] === 0x50 && exported.bytes[1] === 0x4b, 'export was not a ZIP archive');
+
+        // Delete one preset and modify the other, then re-import the exported ZIP.
+        await api('DELETE', `/v1/presets/${p2.id}`);
+        await api('PUT', `/v1/presets/${p1.id}`, { system_prompt: 'Edited alpha.' });
+
+        await page.js((zipBytes) => {
+          const input = document.querySelector('.presets__toolbar input[type=file]');
+          const dt = new DataTransfer();
+          dt.items.add(new File([new Uint8Array(zipBytes)], 'heylook-presets-json.zip', { type: 'application/zip' }));
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        }, exported.bytes);
+
+        await page.waitFor(() => Boolean(document.querySelector('.preset-import-dialog[open]')), 'import review dialog for ZIP');
+        const dialogText = await page.js(() => document.querySelector('.preset-import-dialog')?.textContent ?? '');
+        assert(dialogText.includes('E2E Zip Alpha') && dialogText.includes('E2E Zip Beta'),
+          `import dialog missing ZIP entries: ${dialogText}`);
+
+        await clickText(page, '.preset-import-dialog .preset-import__foot button', 'Import and apply');
+        await page.waitFor(() => !document.querySelector('.preset-import-dialog[open]'), 'import dialog to close');
+        await page.waitFor(() => {
+          const names = [...document.querySelectorAll('.preset-card__name')].map((el) => el.textContent);
+          return names.includes('E2E Zip Alpha') && names.includes('E2E Zip Beta');
+        }, 'restored presets after ZIP import');
+
+        // Verify a legacy multi-preset JSON file is refused cleanly.
+        await page.js(() => {
+          const input = document.querySelector('.presets__toolbar input[type=file]');
+          const dt = new DataTransfer();
+          const legacy = JSON.stringify({ presets: [{ name: 'Legacy1' }, { name: 'Legacy2' }] });
+          dt.items.add(new File([legacy], 'legacy.json', { type: 'application/json' }));
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await page.waitFor(() => {
+          const text = document.querySelector('.presets__status')?.textContent ?? '';
+          return text.includes('single preset object');
+        }, 'rejection status for multi-preset JSON');
+      } finally {
+        const list = (await api('GET', '/v1/presets')).presets ?? [];
+        for (const p of list) {
+          if (p.name === 'E2E Zip Alpha' || p.name === 'E2E Zip Beta' || cleanupIds.includes(p.id)) {
+            await api('DELETE', `/v1/presets/${p.id}`).catch(() => {});
+          }
+        }
+      }
+    });
+
     // Live MLX /v1/messages Anthropic tools smoke check on the resident model.
     await suite.check('api: /v1/messages accepts Anthropic tools on a tool-capable MLX model', async () => {
       const models = (await api('GET', '/v1/models')).data ?? [];

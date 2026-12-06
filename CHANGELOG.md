@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.303] - 2026-12-06
+
+One JSON file per preset and safe multi-preset ZIP export/import across the `#/presets` UI and `heylook presets` CLI.
+
+- **Single-preset JSON & safe ZIP I/O (`src/heylook_llm/preset_io.py`, `frontend/js/preset-io.js`)**:
+  - Changed JSON export/import (`serialize_preset_json` / `parse_preset_json` and `serializePresetJson` / `parsePresetJson`) to strictly one preset object per `.json` file; multi-preset JSON bundles (`{"presets": [...]}` or bare arrays) are refused with a message directing callers to `.zip` archives or multiple `.json` files.
+  - Added hardened ZIP builders (`build_zip` / `build_presets_zip` / `write_presets_zip`, JS `buildZip` / `buildPresetsZip`) enforcing flat, Windows-reserved-name-safe, length-capped, case-insensitively unique filenames, valid DOS timestamps, Unix regular-file `0644` permissions (non-executable, non-symlink), atomic temp-file writes in Python, and size/count caps.
+  - Added hardened in-memory ZIP readers (`extract_zip_preset_entries` / `parse_presets_zip`, JS `extractZipPresetFiles` / `parsePresetInputs`) supporting STORE, DEFLATE (streaming bounded `DecompressionStream('deflate-raw')` in JS and chunk-bounded `zipfile` reads in Python), and streamed data descriptors (`0x0008`), rejecting Zip Slip path traversal (`..`, absolute paths, drive prefixes, control chars), Unix symlinks/special files, encrypted entries, unsupported compression methods, CRC-32/size mismatches, prepended polyglot prefixes, local-vs-central filename mismatches, overlapping local entry ranges, duplicate entry paths, decompression bombs (including forged headers), prototype-pollution param keys (`__proto__`/`constructor`/`prototype` in JS), and multi-file batch size/count fan-out, while accepting UTF-8 BOM-prefixed JSON, safe nested folders, and skipping `__MACOSX/`, `._*`, `.DS_Store`, and `Thumbs.db`.
+- **UI & CLI (`frontend/js/pages/presets.js`, `src/heylook_llm/cli.py`)**:
+  - `#/presets` **Export all JSON** and **Export all Markdown** download a single `.json`/`.md` file when one preset exists, or `heylook-presets-json.zip` / `heylook-presets-markdown.zip` when exporting multiple presets (retiring `showDirectoryPicker` folder overwrite). **Import** accepts `.zip` archives alongside `.json` and `.md` files (checked against `Blob.prototype.bytes()` so real browser `File` objects read cleanly via `arrayBuffer()`).
+  - `heylook presets export` writes safe `.zip` archives (`-o <file.zip>`) or per-preset directories (`-o <dir>`) for multiple presets and refuses single-file `.json`/`.md` extensions for multi-preset exports; `heylook presets import` accepts `.zip` archives.
+- **Tests & docs**:
+  - Updated `tests/unit/test_preset_io_cli.py` (29 tests including Python-vs-JS JSON/Markdown/ZIP parity, data-descriptor ZIPs, batch caps, and adversarial ZIP guards), `tests/e2e/preset-io.test.mjs` (12 tests including real `File` objects, prototype-pollution guards, DEFLATE, data-descriptor ZIPs, and adversarial ZIP checks), and added a browser E2E check in `tests/e2e/run.mjs`.
+  - Updated `docs/wiki/frontend/presets-and-perf.md`, `docs/wiki/frontend_core.md`, and `docs/frontend_v3_user_guide.md`.
+- **Verification**: `tests/unit/` + `tests/contract/` `1959 passed, 2 subtests passed`; `node --test tests/e2e/*.test.mjs` `27/27 passed`; `cd tests/e2e && node run.mjs` `32/32 passed` (Chrome 158); `scripts/syntax_check.py` `106/106`; `scripts/check_version_sync.py` clean; `uv run heylook presets export|import --help` clean. Not run: `tests/smoke/`, `tests/eval/`, `scripts/perf_ab.py`, `ios-sim.mjs`.
+
 ## [2.0.302] - 2026-12-05
 
 Qwen4 speculative verify: the hyper-connection's projections stay on MLX's own quantized matmul where that is bit-identical to sequential decode.

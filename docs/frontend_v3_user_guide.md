@@ -231,16 +231,17 @@ One card per preset, showing its settings and its own prompt.
 - **Rename** changes the name only. A name in use is refused.
 - **Duplicate** makes a copy named *X copy*.
 - **Export** on a card exports that preset to a single `.json` or `.md`
-  (YAML frontmatter + prompt body) file. **Export all JSON** writes all presets
-  into one `.json` file; **Export all Markdown** writes one `.md` file per
-  preset (directly into a chosen folder where supported, or as a `.zip` of
-  `.md` files).
-- **Import** opens a file picker accepting a single `.json`/`.md` file, a
-  multi-preset `.json` file, or multiple `.md` files at once. When an imported
-  preset already exists, a review dialog shows the before/after settings and
-  prompt diff before confirming overwrite. Bulk imports list which presets are
-  new and which already exist, with a choice to open the combined diff view
-  first or import and apply immediately (or import new presets only).
+  (YAML frontmatter + prompt body) file (one file per preset). **Export all
+  JSON** and **Export all Markdown** download a single `.json`/`.md` file when
+  only one preset exists, or a `.zip` archive containing one `.json`/`.md` file
+  per preset when exporting multiple presets.
+- **Import** opens a file picker accepting single or multiple `.json`/`.md`
+  files (one preset per file) and `.zip` archives containing multiple `.json`
+  and/or `.md` presets. When an imported preset already exists, a review dialog
+  shows the before/after settings and prompt diff before confirming overwrite.
+  Bulk imports list which presets are new and which already exist, with a choice
+  to open the combined diff view first or import and apply immediately (or
+  import new presets only).
 - **Assist with AI** opens a dialog where you pick a tool-capable model,
   optionally select specific presets, and describe a change in natural language
   (for example, weaving a new paragraph into several system prompts while

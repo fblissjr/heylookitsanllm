@@ -1,5 +1,5 @@
 # src/heylook_llm/preset_io.py
-"""Portable preset import/export (JSON & Markdown) and before/after diffing.
+"""Portable preset import/export (JSON, Markdown, & safe ZIP) and before/after diffing.
 
 Shared by the `heylook` CLI (`heylook_llm.cli`) and mirrored by
 `frontend/js/preset-io.js` so files exported from either surface import cleanly
@@ -7,9 +7,9 @@ on the other.
 
 Formats
 -------
-- Single JSON: ``{"name": "...", "system_prompt": "..." | null, "params": {...}}``
-- Bulk JSON:   ``{"presets": [ <single>, ... ]}`` (also accepts a bare JSON list)
-- Markdown:    One preset per ``.md`` file using YAML-style frontmatter:
+- JSON:     One preset per ``.json`` file:
+            ``{"name": "...", "system_prompt": "..." | null, "params": {...}}``
+- Markdown: One preset per ``.md`` file using YAML-style frontmatter:
 
       ---
       name: Pirate
@@ -21,22 +21,48 @@ Formats
       Talk like a pirate.
 
   Empty/omitted body means ``system_prompt = None`` (settings-only preset).
+- ZIP:      Bulk export/import archive containing one ``.json`` or ``.md`` file
+            per preset, validated against path traversal, symlinks, encryption,
+            unsupported compression methods, and decompression bombs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import difflib
+import io
 import json
+import os
 from pathlib import Path
 import re
+import struct
+import tempfile
 from typing import Any
+import zipfile
+import zlib
 
 from pydantic import TypeAdapter, ValidationError
 
 from heylook_llm.schema.sampler_params import SamplerParams
 
 _SAMPLER_ADAPTER = TypeAdapter(SamplerParams)
+
+# Safe ZIP bounds (mirrored in frontend/js/preset-io.js).
+MAX_ZIP_ARCHIVE_BYTES = 20 * 1024 * 1024
+MAX_ZIP_ENTRIES = 500
+MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_FILENAME_STEM_LEN = 100
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
+_ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_ZIP_ALLOWED_METHODS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 # Characters that require double-quoting a YAML scalar so both our stdlib
 # parser and standard YAML parsers read it back identically.
@@ -46,6 +72,7 @@ _INT_RE = re.compile(r"^-?\d+$")
 _FLOAT_RE = re.compile(r"^-?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)$")
 _SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MULTI_DASH_RE = re.compile(r"-{2,}")
+_MULTI_DOT_RE = re.compile(r"\.{2,}")
 
 
 @dataclass(frozen=True)
@@ -145,32 +172,52 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
 def slugify_preset_name(name: str) -> str:
     """Safe filename stem derived from a preset name."""
     slug = _SLUG_UNSAFE_RE.sub("-", name.strip())
-    slug = _MULTI_DASH_RE.sub("-", slug).strip("-.")
-    return slug or "preset"
+    slug = _MULTI_DASH_RE.sub("-", slug)
+    slug = _MULTI_DOT_RE.sub(".", slug).strip("-.")
+    if len(slug) > MAX_FILENAME_STEM_LEN:
+        slug = slug[:MAX_FILENAME_STEM_LEN].rstrip("-.")
+    if not slug:
+        return "preset"
+    head = slug.split(".", 1)[0].upper()
+    if head in _WINDOWS_RESERVED_NAMES:
+        slug = f"{slug}-preset"
+    return slug
 
 
-def unique_markdown_filenames(presets: list[PresetRecord] | list[dict[str, Any]]) -> list[str]:
-    """Assign collision-free `<slug>.md` filenames for bulk Markdown export."""
+def unique_preset_filenames(
+    presets: list[PresetRecord] | list[dict[str, Any]],
+    *,
+    ext: str = "json",
+) -> list[str]:
+    """Assign collision-free ``<slug>.<ext>`` filenames for bulk export."""
+    clean_ext = ext.lstrip(".").lower()
+    if clean_ext not in ("json", "md"):
+        raise ValueError(f"Unsupported preset export extension: {ext!r}")
     used: set[str] = set()
     names: list[str] = []
     for preset in presets:
         raw_name = preset.name if isinstance(preset, PresetRecord) else str(preset["name"])
         base = slugify_preset_name(raw_name)
-        candidate = f"{base}.md"
+        candidate = f"{base}.{clean_ext}"
         key = candidate.lower()
         if key in used:
             n = 2
-            while f"{base}-{n}.md".lower() in used:
+            while f"{base}-{n}.{clean_ext}".lower() in used:
                 n += 1
-            candidate = f"{base}-{n}.md"
+            candidate = f"{base}-{n}.{clean_ext}"
             key = candidate.lower()
         used.add(key)
         names.append(candidate)
     return names
 
 
+def unique_markdown_filenames(presets: list[PresetRecord] | list[dict[str, Any]]) -> list[str]:
+    """Assign collision-free `<slug>.md` filenames for bulk Markdown export."""
+    return unique_preset_filenames(presets, ext="md")
+
+
 # ---------------------------------------------------------------------------
-# JSON serialization / parsing
+# JSON serialization / parsing (one JSON object per preset)
 # ---------------------------------------------------------------------------
 
 
@@ -179,33 +226,19 @@ def serialize_preset_json(preset: PresetRecord | dict[str, Any]) -> str:
     return json.dumps(rec.to_export_dict(), indent=2, ensure_ascii=False) + "\n"
 
 
-def serialize_presets_json(presets: list[PresetRecord] | list[dict[str, Any]]) -> str:
-    entries = [
-        (p if isinstance(p, PresetRecord) else normalize_preset(p, validate_params=False)).to_export_dict()
-        for p in presets
-    ]
-    return json.dumps({"presets": entries}, indent=2, ensure_ascii=False) + "\n"
-
-
-def parse_presets_json(text: str, *, validate_params: bool = True) -> list[PresetRecord]:
+def parse_preset_json(text: str, *, validate_params: bool = True) -> PresetRecord:
+    cleaned = text.lstrip("\ufeff")
     try:
-        data = json.loads(text)
+        data = json.loads(cleaned)
     except json.JSONDecodeError as exc:
         raise PresetFormatError(f"Invalid JSON: {exc}") from None
 
-    if isinstance(data, list):
-        raw_list = data
-    elif isinstance(data, dict):
-        if "presets" in data and isinstance(data["presets"], list):
-            raw_list = data["presets"]
-        elif "name" in data:
-            raw_list = [data]
-        else:
-            raise PresetFormatError("JSON must be a preset object with 'name', a list, or {'presets': [...]}")
-    else:
-        raise PresetFormatError("JSON root must be an object or array")
-
-    return [normalize_preset(item, validate_params=validate_params) for item in raw_list]
+    if not isinstance(data, dict) or "name" not in data:
+        raise PresetFormatError(
+            "JSON file must contain a single preset object with 'name' "
+            "(use a .zip archive or multiple .json files for bulk import)"
+        )
+    return normalize_preset(data, validate_params=validate_params)
 
 
 # ---------------------------------------------------------------------------
@@ -371,12 +404,341 @@ def parse_preset_markdown(
     )
 
 
+# ---------------------------------------------------------------------------
+# Safe ZIP export / import
+# ---------------------------------------------------------------------------
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _validate_export_zip_filename(name: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise PresetFormatError("ZIP entry filename must be a non-empty string")
+    if _has_control_chars(name):
+        raise PresetFormatError(f"Unsafe control character in ZIP entry filename: {name!r}")
+    if "/" in name or "\\" in name:
+        raise PresetFormatError(f"ZIP export entry must be a flat filename without path separators: {name!r}")
+    if name.startswith(".") or ".." in name:
+        raise PresetFormatError(f"Unsafe ZIP export filename: {name!r}")
+    return name
+
+
+def _zip_date_time(now: datetime | None = None) -> tuple[int, int, int, int, int, int]:
+    dt = now or datetime.now()
+    year = min(max(dt.year, 1980), 2107)
+    return (year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+
+
+def build_zip(
+    files: list[tuple[str, str | bytes]],
+    *,
+    now: datetime | None = None,
+) -> bytes:
+    """Build a safe flat ZIP archive (regular 0644 files, UTF-8 names, DEFLATE)."""
+    if len(files) > MAX_ZIP_ENTRIES:
+        raise PresetFormatError(f"Too many files for ZIP archive ({len(files)} > {MAX_ZIP_ENTRIES})")
+
+    seen_lower: set[str] = set()
+    total_bytes = 0
+    dt_tuple = _zip_date_time(now)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for raw_name, content in files:
+            name = _validate_export_zip_filename(raw_name)
+            key = name.lower()
+            if key in seen_lower:
+                raise PresetFormatError(f"Duplicate filename in ZIP archive: {name!r}")
+            seen_lower.add(key)
+
+            data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+            if len(data) > MAX_ZIP_ENTRY_BYTES:
+                raise PresetFormatError(
+                    f"ZIP entry {name!r} exceeds maximum allowed size ({MAX_ZIP_ENTRY_BYTES} bytes)"
+                )
+            total_bytes += len(data)
+            if total_bytes > MAX_ZIP_TOTAL_BYTES:
+                raise PresetFormatError(
+                    f"ZIP archive exceeds maximum total uncompressed size ({MAX_ZIP_TOTAL_BYTES} bytes)"
+                )
+
+            info = zipfile.ZipInfo(filename=name, date_time=dt_tuple)
+            info.create_system = 3  # Unix
+            info.external_attr = 0o100644 << 16  # Regular file rw-r--r-- (non-executable, non-symlink)
+            info.compress_type = zipfile.ZIP_DEFLATED  # zipfile sets UTF-8 bit 0x800 for non-ASCII names
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+def build_presets_zip(
+    presets: list[PresetRecord] | list[dict[str, Any]],
+    *,
+    fmt: str = "json",
+    now: datetime | None = None,
+) -> bytes:
+    """Build a safe ZIP archive with one .json or .md file per preset."""
+    clean_fmt = "md" if fmt in ("md", "markdown") else "json"
+    filenames = unique_preset_filenames(presets, ext=clean_fmt)
+    serializer = serialize_preset_markdown if clean_fmt == "md" else serialize_preset_json
+    files = [(filename, serializer(preset)) for preset, filename in zip(presets, filenames)]
+    return build_zip(files, now=now)
+
+
+def write_presets_zip(
+    out_path: Path,
+    presets: list[PresetRecord] | list[dict[str, Any]],
+    *,
+    fmt: str = "json",
+    now: datetime | None = None,
+) -> int:
+    """Atomically write a safe preset ZIP archive to disk."""
+    zip_bytes = build_presets_zip(presets, fmt=fmt, now=now)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".heylook-presets-", suffix=".zip.tmp", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(zip_bytes)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return len(presets)
+
+
+def _validate_import_zip_entry_path(raw_name: str) -> str:
+    if not raw_name or _has_control_chars(raw_name):
+        raise PresetFormatError(f"Unsafe ZIP entry path: {raw_name!r}")
+    if raw_name.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(raw_name):
+        raise PresetFormatError(f"ZIP archive contains unsafe absolute path: {raw_name!r}")
+    norm = raw_name.replace("\\", "/")
+    segments = [seg for seg in norm.split("/") if seg]
+    if any(seg == ".." for seg in segments):
+        raise PresetFormatError(f"ZIP archive contains unsafe path traversal entry: {raw_name!r}")
+    return norm
+
+
+def _is_ignored_zip_metadata(norm_path: str) -> bool:
+    segments = [seg for seg in norm_path.split("/") if seg]
+    if not segments:
+        return True
+    if any(seg == "__MACOSX" for seg in segments):
+        return True
+    base = segments[-1]
+    if base.startswith("._") or base.lower() in (".ds_store", "thumbs.db"):
+        return True
+    return False
+
+
+def _is_unsafe_zip_unix_mode(external_attr: int) -> bool:
+    mode = (external_attr >> 16) & 0o170000
+    # 0 means unspecified (e.g. DOS); 0o100000 is regular file; 0o040000 is directory.
+    # Reject symlinks (0o120000), FIFOs, devices, sockets.
+    return mode not in (0, 0o100000, 0o040000)
+
+
+def extract_zip_preset_entries(
+    zip_bytes: bytes,
+    *,
+    archive_name: str = "archive.zip",
+    max_archive_bytes: int = MAX_ZIP_ARCHIVE_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+) -> list[tuple[str, str]]:
+    """Safely read .json/.md/.markdown preset entries from a ZIP archive in memory."""
+    if len(zip_bytes) > max_archive_bytes:
+        raise PresetFormatError(
+            f"{archive_name}: ZIP archive exceeds maximum allowed size ({max_archive_bytes} bytes)"
+        )
+    if not any(zip_bytes.startswith(prefix) for prefix in _ZIP_MAGIC_PREFIXES):
+        raise PresetFormatError(f"{archive_name}: Invalid ZIP archive (missing ZIP header at start of file)")
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise PresetFormatError(f"{archive_name}: Invalid ZIP archive ({exc})") from None
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise PresetFormatError(
+                f"{archive_name}: ZIP archive has too many entries ({len(infos)} > {max_entries})"
+            )
+
+        # Verify non-overlapping local entry byte ranges to reject overlapping-entry ZIP bombs.
+        ranges: list[tuple[int, int, str]] = []
+        for info in infos:
+            off = info.header_offset
+            if off < 0 or off + 30 > len(zip_bytes) or zip_bytes[off:off + 4] != b"PK\x03\x04":
+                raise PresetFormatError(f"{archive_name}: Invalid local file header for {info.filename!r}")
+            local_name_len, local_extra_len = struct.unpack_from("<HH", zip_bytes, off + 26)
+            data_end = off + 30 + local_name_len + local_extra_len + info.compress_size
+            if data_end > len(zip_bytes):
+                raise PresetFormatError(f"{archive_name}: ZIP entry data exceeds archive bounds for {info.filename!r}")
+            ranges.append((off, data_end, info.filename))
+        ranges.sort(key=lambda r: (r[0], r[1]))
+        for prev, cur in zip(ranges, ranges[1:]):
+            if cur[0] < prev[1]:
+                raise PresetFormatError(
+                    f"{archive_name}: ZIP archive contains overlapping entries ({prev[2]!r} and {cur[2]!r})"
+                )
+
+        extracted: list[tuple[str, str]] = []
+        seen_paths: set[str] = set()
+        total_uncompressed = 0
+
+        for info in infos:
+            try:
+                norm_path = _validate_import_zip_entry_path(info.filename)
+            except PresetFormatError as exc:
+                raise PresetFormatError(f"{archive_name}: {exc}") from None
+
+            if _is_unsafe_zip_unix_mode(info.external_attr):
+                raise PresetFormatError(
+                    f"{archive_name}: ZIP archive contains unsupported symlink or special file: {info.filename!r}"
+                )
+
+            unix_type = (info.external_attr >> 16) & 0o170000
+            if info.is_dir() or norm_path.endswith("/") or unix_type == 0o040000:
+                continue
+            if _is_ignored_zip_metadata(norm_path):
+                continue
+
+            path_key = norm_path.lower()
+            if path_key in seen_paths:
+                raise PresetFormatError(f"{archive_name}: Duplicate entry path in ZIP archive: {norm_path!r}")
+            seen_paths.add(path_key)
+
+            suffix = Path(norm_path).suffix.lower()
+            if suffix not in (".json", ".md", ".markdown"):
+                continue
+
+            if info.flag_bits & 0x1:
+                raise PresetFormatError(
+                    f"{archive_name}: Encrypted ZIP entries are not supported ({norm_path})"
+                )
+            if info.compress_type not in _ZIP_ALLOWED_METHODS:
+                raise PresetFormatError(
+                    f"{archive_name}: Unsupported ZIP compression method ({info.compress_type}) for {norm_path}"
+                )
+            if info.file_size > max_entry_bytes:
+                raise PresetFormatError(
+                    f"{archive_name}: ZIP entry {norm_path!r} exceeds maximum allowed size ({max_entry_bytes} bytes)"
+                )
+            if total_uncompressed + info.file_size > max_total_bytes:
+                raise PresetFormatError(
+                    f"{archive_name}: ZIP archive exceeds maximum total uncompressed size ({max_total_bytes} bytes)"
+                )
+
+            chunks: list[bytes] = []
+            entry_bytes = 0
+            try:
+                with zf.open(info, "r") as stream:
+                    while True:
+                        remaining = min(max_entry_bytes - entry_bytes, max_total_bytes - total_uncompressed)
+                        chunk = stream.read(min(_ZIP_READ_CHUNK_BYTES, remaining + 1))
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if entry_bytes > max_entry_bytes:
+                            raise PresetFormatError(
+                                f"{archive_name}: ZIP entry {norm_path!r} exceeds maximum allowed size "
+                                f"({max_entry_bytes} bytes)"
+                            )
+                        if total_uncompressed > max_total_bytes:
+                            raise PresetFormatError(
+                                f"{archive_name}: ZIP archive exceeds maximum total uncompressed size "
+                                f"({max_total_bytes} bytes)"
+                            )
+                        chunks.append(chunk)
+            except PresetFormatError:
+                raise
+            except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+                raise PresetFormatError(f"{archive_name}: Corrupt ZIP entry {norm_path!r} ({exc})") from None
+
+            raw_data = b"".join(chunks)
+            if len(raw_data) != info.file_size:
+                raise PresetFormatError(
+                    f"{archive_name}: Uncompressed size mismatch for ZIP entry {norm_path!r}"
+                )
+            try:
+                text = raw_data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PresetFormatError(
+                    f"{archive_name}: ZIP entry {norm_path!r} is not valid UTF-8 ({exc})"
+                ) from None
+            extracted.append((norm_path, text))
+
+    if not extracted:
+        raise PresetFormatError(f"{archive_name}: No .json or .md preset files found in ZIP archive")
+    return extracted
+
+
+def _parse_single_preset_text(
+    text: str,
+    *,
+    filename: str,
+    validate_params: bool = True,
+) -> PresetRecord:
+    suffix = Path(filename).suffix.lower()
+    stem = Path(filename).stem
+    if suffix == ".json":
+        return parse_preset_json(text, validate_params=validate_params)
+    if suffix in (".md", ".markdown"):
+        return parse_preset_markdown(text, fallback_name=stem, validate_params=validate_params)
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith(("{", "[")):
+        return parse_preset_json(text, validate_params=validate_params)
+    return parse_preset_markdown(text, fallback_name=stem, validate_params=validate_params)
+
+
+def parse_presets_zip(
+    zip_bytes: bytes,
+    *,
+    archive_name: str = "archive.zip",
+    validate_params: bool = True,
+    max_archive_bytes: int = MAX_ZIP_ARCHIVE_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+) -> list[PresetRecord]:
+    """Safely extract and parse all presets from a ZIP archive."""
+    entries = extract_zip_preset_entries(
+        zip_bytes,
+        archive_name=archive_name,
+        max_archive_bytes=max_archive_bytes,
+        max_entries=max_entries,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+    records: list[PresetRecord] = []
+    seen_names: dict[str, str] = {}
+    for entry_path, text in entries:
+        label = f"{archive_name}:{entry_path}"
+        try:
+            rec = _parse_single_preset_text(text, filename=entry_path, validate_params=validate_params)
+        except PresetFormatError as exc:
+            raise PresetFormatError(f"{label}: {exc}") from None
+        if rec.name in seen_names:
+            raise PresetFormatError(
+                f"Duplicate preset name {rec.name!r} in import input ({seen_names[rec.name]} and {label})"
+            )
+        seen_names[rec.name] = label
+        records.append(rec)
+    return records
+
+
 def load_presets_from_paths(
     paths: list[Path],
     *,
     validate_params: bool = True,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+    max_presets: int = MAX_ZIP_ENTRIES,
 ) -> list[PresetRecord]:
-    """Load one or more presets from JSON/Markdown files or directories."""
+    """Load one or more presets from JSON/Markdown/ZIP files or directories."""
     files: list[Path] = []
     for raw_path in paths:
         p = Path(raw_path)
@@ -394,37 +756,87 @@ def load_presets_from_paths(
             files.append(p)
 
     records: list[PresetRecord] = []
-    seen_names: dict[str, Path] = {}
+    seen_names: dict[str, str] = {}
+    batch_bytes = 0
     for f in files:
-        suffix = f.suffix.lower()
-        text = f.read_text(encoding="utf-8")
-        try:
-            if suffix == ".json":
-                batch = parse_presets_json(text, validate_params=validate_params)
-            elif suffix in (".md", ".markdown"):
-                batch = [parse_preset_markdown(text, fallback_name=f.stem, validate_params=validate_params)]
-            else:
-                # Sniff content if extension is non-standard
-                stripped = text.lstrip("\ufeff \t\r\n")
-                if stripped.startswith(("{", "[")):
-                    batch = parse_presets_json(text, validate_params=validate_params)
-                else:
-                    batch = [parse_preset_markdown(text, fallback_name=f.stem, validate_params=validate_params)]
-        except PresetFormatError as exc:
-            raise PresetFormatError(f"{f}: {exc}") from None
+        size = f.stat().st_size
+        with f.open("rb") as fh:
+            head = fh.read(4)
+        is_zip = f.suffix.lower() == ".zip" or any(head.startswith(prefix) for prefix in _ZIP_MAGIC_PREFIXES)
+        size_cap = MAX_ZIP_ARCHIVE_BYTES if is_zip else MAX_ZIP_ENTRY_BYTES
+        if size > size_cap:
+            raise PresetFormatError(f"{f}: File exceeds maximum allowed size ({size_cap} bytes)")
 
-        for rec in batch:
+        raw_bytes = f.read_bytes()
+        if is_zip:
+            remaining_bytes = max(0, max_total_bytes - batch_bytes)
+            zip_entries = extract_zip_preset_entries(
+                raw_bytes,
+                archive_name=f.name,
+                max_total_bytes=remaining_bytes,
+            )
+            batch_bytes += sum(len(text.encode("utf-8")) for _, text in zip_entries)
+            if batch_bytes > max_total_bytes:
+                raise PresetFormatError(
+                    f"Import batch exceeds maximum total size ({max_total_bytes} bytes)"
+                )
+            batch_pairs = [
+                (
+                    f"{f.name}:{entry_path}",
+                    _parse_entry_with_label(
+                        text,
+                        entry_path=entry_path,
+                        label=f"{f}:{entry_path}",
+                        validate_params=validate_params,
+                    ),
+                )
+                for entry_path, text in zip_entries
+            ]
+        else:
+            batch_bytes += len(raw_bytes)
+            if batch_bytes > max_total_bytes:
+                raise PresetFormatError(
+                    f"Import batch exceeds maximum total size ({max_total_bytes} bytes)"
+                )
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PresetFormatError(f"{f}: File is not valid UTF-8 ({exc})") from None
+            try:
+                rec = _parse_single_preset_text(text, filename=f.name, validate_params=validate_params)
+            except PresetFormatError as exc:
+                raise PresetFormatError(f"{f}: {exc}") from None
+            batch_pairs = [(f.name, rec)]
+
+        for source_label, rec in batch_pairs:
+            if len(records) + 1 > max_presets:
+                raise PresetFormatError(
+                    f"Import batch exceeds maximum preset count ({max_presets})"
+                )
             if rec.name in seen_names:
                 raise PresetFormatError(
                     f"Duplicate preset name {rec.name!r} in import input "
-                    f"({seen_names[rec.name].name} and {f.name})"
+                    f"({seen_names[rec.name]} and {source_label})"
                 )
-            seen_names[rec.name] = f
+            seen_names[rec.name] = source_label
             records.append(rec)
 
     if not records:
         raise PresetFormatError("No presets found in input")
     return records
+
+
+def _parse_entry_with_label(
+    text: str,
+    *,
+    entry_path: str,
+    label: str,
+    validate_params: bool,
+) -> PresetRecord:
+    try:
+        return _parse_single_preset_text(text, filename=entry_path, validate_params=validate_params)
+    except PresetFormatError as exc:
+        raise PresetFormatError(f"{label}: {exc}") from None
 
 
 # ---------------------------------------------------------------------------

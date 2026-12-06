@@ -1,6 +1,6 @@
 # Presets page and Perf page
 
-last updated: 2026-11-24
+last updated: 2026-12-06
 
 This page maps two pages end to end: the Presets page (`#/presets`, `frontend/js/pages/presets.js`, with import and export in `frontend/js/preset-io.js`) and the Perf page (`#/perf`, `frontend/js/pages/perf.js`). It starts where the router calls `mount` and stops at the shared primitives each page calls (`createPage`, `armedConfirm`, `request`, the settings drawer), which other pages map. How the drawer applies a preset to a document and saves a document to a preset belongs to [chat-model-and-settings.md](chat-model-and-settings.md). The overview this page goes below is [docs/wiki/frontend_core.md](../frontend_core.md) section 3 (the preset system; its last paragraph is the Presets page) and section 2 (the Perf row); why presets work the way they do is [sharp_edges.md "Presets and the system prompt"](../../architecture/sharp_edges.md#presets-and-the-system-prompt).
 
@@ -9,7 +9,7 @@ This page maps two pages end to end: the Presets page (`#/presets`, `frontend/js
 | File | What it owns here |
 |---|---|
 | `frontend/js/pages/presets.js` | The Presets page: list, cards, the knob editor, rename, duplicate, delete, export, the import review dialog, the Escape hotkey, the resume reload. Holds no module-level state. |
-| `frontend/js/preset-io.js` | Pure functions with no DOM at import time: `normalizePreset`, `slugifyPresetName`, `uniqueMarkdownFilenames`, the JSON and Markdown serializers and parsers, `parsePresetFiles`, `diffPreset`, `unifiedLineDiff`, `planImport`, and `buildZip` (an uncompressed STORE zip). Its header says it mirrors `src/heylook_llm/preset_io.py`; `tests/unit/test_preset_io_cli.py` `test_js_and_python_markdown_and_zip_parity` runs both. |
+| `frontend/js/preset-io.js` | Pure functions with no DOM at import time: `normalizePreset`, `slugifyPresetName`, `uniquePresetFilenames` / `uniqueMarkdownFilenames`, single-preset JSON and Markdown serializers and parsers (`parsePresetJson`, `parsePresetMarkdown`), `parsePresetFiles`, `parsePresetInputs`, `diffPreset`, `unifiedLineDiff`, `planImport`, safe `buildZip` / `buildPresetsZip` (flat regular-file STORE zip), and hardened `extractZipPresetFiles` (STORE + DEFLATE via `DecompressionStream` with Zip Slip, symlink, encryption, CRC-32, and decompression-bomb guards). Mirrors `src/heylook_llm/preset_io.py`; `tests/unit/test_preset_io_cli.py` `test_js_and_python_markdown_json_and_zip_roundtrip_parity` runs both. |
 | `frontend/js/settings.js` | Only `PARAM_META`, which the knob editor and the card summary read (`label`, `type`, `min`, `max`, `step`, `options`). Nothing else from `settings.js` is imported, so the editor never touches the shared sampler cache. |
 | `frontend/js/pages/perf.js` | The Perf page: system metrics, per-model rows, the profile tables, the access gate readout, the observability controls and the log viewer. |
 | `frontend/js/utils.js` | Shared primitives both pages call: `createEl`, `setStatus`, `armedConfirm`, `createUnloadGuard`, `autoGrow`, `formatBytes`, `formatTokens`, `causeWords`. |
@@ -88,15 +88,15 @@ Guards: none before the first paint.
 Steps:
 
 1. `setup` initialises `s.presets = []`, `s.cards`, `s.openEditors`, and `s.setUnloadGuard = createUnloadGuard(ctx)`.
-2. It builds the hidden file input `s.importInput` (`multiple`, `accept` `.json,.md,.markdown,application/json,text/markdown,text/plain`, `aria-label` "Import preset files") and its `change` listener (see [import](#presets-import)).
-3. It builds the toolbar `div.presets__toolbar`: Import (title "Import one or more presets from JSON or Markdown file(s)"), Export all JSON (title "Export all presets into one JSON file") and Export all Markdown (title "Export all presets as individual Markdown files (one per preset)"). Both export buttons start `disabled`.
+2. It builds the hidden file input `s.importInput` (`multiple`, `accept` `.json,.md,.markdown,.zip,application/json,text/markdown,text/plain,application/zip,application/x-zip-compressed`, `aria-label` "Import preset files or ZIP archives") and its `change` listener (see [import](#presets-import)).
+3. It builds the toolbar `div.presets__toolbar`: Assist with AI, Import (title "Import one or more presets from JSON, Markdown, or ZIP file(s)"), Export all JSON (title "Export all presets as individual JSON files (ZIP archive when exporting multiple)") and Export all Markdown (title "Export all presets as individual Markdown files (ZIP archive when exporting multiple)"). Both export buttons start `disabled`.
 4. `buildImportDialog` creates the empty `dialog.preset-import-dialog` with the `closedby="any"` attribute, and, where `HTMLDialogElement.prototype` has no `closedBy`, a click listener that closes it on a click outside its box.
 5. It appends to `ctx.el`: `h1` "Presets", the lede "Edit, rename, duplicate, import, export and delete presets here. A conversation or notebook keeps a copy of the preset it was started from, so nothing done here changes one that is already running.", the toolbar, the status line `div.presets__status[role=status]`, the list `div.presets__list` holding "Loading presets…", and the dialog. This is the first paint.
 6. It adds `closeExportMenus` on `document` `click` and `closeDialogOnHash` on `window` `hashchange`, both removed through `ctx.onTeardown`.
 7. It registers the resume hook ([resume](#presets-resume)) and the Escape hotkey ([Escape](#presets-the-escape-hotkey)).
 8. `await load(ctx)`: `fetchPresets` sends `GET /v1/presets` with `ctx.signal` and returns `res.presets ?? []`.
 9. After the await: if `!ctx.alive`, return. Otherwise clear `s.cards` and `s.openEditors`, call `s.setUnloadGuard(false)`, `updateToolbar` (export buttons enabled when the list is not empty).
-10. Empty list: the list becomes "No presets yet. Open the settings drawer on a chat or a notebook and use Save, or use Import above to load JSON or Markdown preset files." Otherwise the list becomes one `buildCard` per row, in the server's order (`ORDER BY name` in `db.list_presets`).
+10. Empty list: the list becomes "No presets yet. Open the settings drawer on a chat or a notebook and use Save, or use Import above to load JSON, Markdown, or ZIP preset files." Otherwise the list becomes one `buildCard` per row, in the server's order (`ORDER BY name` in `db.list_presets`).
 
 Each card (`buildCard`) is `article.preset-card` with `data-id`, `data-name` and `aria-label` "Preset <name>":
 
@@ -266,14 +266,15 @@ Failure paths: none caught. A serializer that throws (a row that fails `normaliz
 
 Trigger: Export all JSON (disabled while `s.presets` is empty).
 
+Guards: an empty list returns; a single preset goes to `exportSingle(..., 'json')` instead.
+
 Steps:
 
-1. `exportAllJson` returns if `s.presets` is empty.
-2. `serializePresetsJson` writes `{ "presets": [ ... ] }`, each entry through `normalizePreset`, two-space JSON, trailing newline.
-3. `triggerDownload('heylook-presets.json', ...)`.
-4. Status `Exported <n> preset(s) to heylook-presets.json.` (the plural `s` is added when the count is not one).
+1. `buildPresetsZip(presets, 'json')` assigns collision-free safe `<slug>.json` names via `uniquePresetFilenames(presets, 'json')`, serializes each preset as one JSON object (`serializePresetJson`), and packs a safe flat STORE ZIP (regular-file Unix mode `0100644`, valid DOS timestamp, UTF-8 names, CRC-32, flat filename validation).
+2. `triggerDownload('heylook-presets-json.zip', ...)` downloads the archive.
+3. Status `Exported <n> JSON files in heylook-presets-json.zip.`
 
-It exports `s.presets`, the page's copy, with no re-read.
+It exports `s.presets`, the page's copy, with no re-read. Any builder error is caught and shown as `Export failed: <message>`.
 
 ### Presets: export all as Markdown
 
@@ -283,54 +284,27 @@ Guards: an empty list returns; a single preset goes to `exportSingle(..., 'md')`
 
 Steps:
 
-1. `uniqueMarkdownFilenames(presets)` names each file `<slug>.md`, and a name already used (compared case-insensitively) gets `-2`, `-3` and upward.
-2. Each file's text is `serializePresetMarkdown(p)`.
-3. Where `window.showDirectoryPicker` exists: `await showDirectoryPicker({ mode: 'readwrite' })`, then for each file `getFileHandle(name, { create: true })`, `createWritable`, `write`, `close`, each awaited in turn. A file of the same name in the chosen folder is overwritten without a prompt. Then, if `ctx.alive`, status `Exported <n> Markdown files to "<folder name>".` and return.
-4. An `AbortError` (the picker cancelled) returns with nothing shown.
-5. Any other error, or no picker: `buildZip(files)` builds an uncompressed zip (STORE, the UTF-8 name flag, CRC-32, zero time and date) and `triggerDownload('heylook-presets-markdown.zip', ...)` downloads it. Status `Exported <n> Markdown files in heylook-presets-markdown.zip.`
+1. `buildPresetsZip(presets, 'md')` assigns collision-free safe `<slug>.md` names via `uniquePresetFilenames(presets, 'md')`, serializes each preset with `serializePresetMarkdown`, and packs a safe flat STORE ZIP (regular-file Unix mode `0100644`, valid DOS timestamp, UTF-8 names, CRC-32, flat filename validation).
+2. `triggerDownload('heylook-presets-markdown.zip', ...)` downloads the archive.
+3. Status `Exported <n> Markdown files in heylook-presets-markdown.zip.`
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant P as presets.js
-    participant FS as Directory picker / file system
-    participant D as Download
-    U->>P: Export all Markdown
-    P->>P: uniqueMarkdownFilenames, serializePresetMarkdown
-    alt showDirectoryPicker exists
-        P->>FS: showDirectoryPicker({mode: readwrite})
-        alt user cancels
-            FS-->>P: AbortError (stop, no status)
-        else folder chosen
-            loop each file
-                P->>FS: getFileHandle(create), createWritable, write, close
-            end
-            P->>U: status "Exported n Markdown files to ..."
-        else write fails
-            FS-->>P: error (swallowed)
-            P->>D: buildZip, triggerDownload
-        end
-    else no picker
-        P->>D: buildZip, triggerDownload
-    end
-```
-
-Failure paths: a folder write that fails part-way falls through to the zip without saying so; the files already written stay in the folder. The zip branch does not check `ctx.alive`.
-
-Awaits: the picker and each file operation. Only the success status checks `ctx.alive`.
+Failure paths: any builder error is caught and shown as `Export failed: <message>`.
 
 ### Presets: import
 
-Trigger: Import clicks the hidden `s.importInput`; the user picks one or more files.
+Trigger: Import clicks the hidden `s.importInput`; the user picks one or more `.json`, `.md`, `.markdown`, or `.zip` files.
 
-Guards: a parse error in any one file refuses the whole selection; a name used twice across the selection refuses it; nothing is written until a footer button is pressed in the review dialog.
+Guards: a parse or ZIP-safety error in any file or archive entry refuses the whole selection; a name used twice across the selection (including across ZIP entries and loose files) refuses it; nothing is written until a footer button is pressed in the review dialog.
 
 Steps:
 
 1. The `change` listener copies `files`, clears the input's value (so the same file can be picked again) and, when there are files, calls `handleImportFiles(ctx, files)`.
-2. `handleImportFiles` reads every file with `await f.text()` (in parallel) and calls `parsePresetFiles(entries)`.
-3. `parsePresetFiles`, per file, by extension (lowercased): `.json` goes to `parsePresetsJson`; `.md` or `.markdown` to `parsePresetMarkdown(text, fileStem(name))`; anything else is sniffed: text starting with `{` or `[` (after a BOM and leading space) is JSON, the rest Markdown. An error is re-thrown as `<filename>: <message>`.
-4. `parsePresetsJson` accepts a list, `{ "presets": [ ... ] }`, or one object with `name`; each entry goes through `normalizePreset`, which ignores fields other than `name`, `system_prompt` and `params` (so a `GET /v1/presets` response imports as is).
+2. `handleImportFiles` calls `await parsePresetInputs(files)` and checks `ctx.alive`.
+3. `parsePresetInputs` detects `.zip` files by extension or ZIP magic bytes (`PK\x03\x04` / `PK\x05\x06` / `PK\x07\x08`), enforces file-size caps before buffering, and unpacks archives in memory with `extractZipPresetFiles`:
+   - reads the Central Directory authoritatively, supporting STORE (0) and DEFLATE (8, via bounded `DecompressionStream('deflate-raw')`);
+   - rejects archives exceeding size/entry/uncompressed limits (including forged headers), Zip Slip path traversal (`..`, absolute paths, drive letters, control chars), Unix symlinks or special files, encrypted entries, unsupported compression methods, CRC-32 mismatches, and non-UTF-8 content;
+   - skips directories, `__MACOSX/`, `._*`, `.DS_Store`, `Thumbs.db`, and non-preset extensions; refuses an archive containing zero `.json`/`.md`/`.markdown` files.
+4. Each `.json` file (loose or inside a ZIP) goes to `parsePresetJson`, which requires a single preset JSON object with `name` (multi-preset JSON bundles and bare arrays are refused). Each `.md`/`.markdown` file goes to `parsePresetMarkdown(text, fileStem(name))`. An error is re-thrown with `<filename>: <message>` (or `<archive>:<entry>: <message>`).
 5. `parsePresetMarkdown` strips a BOM and normalises line endings. With a leading `---` line it reads up to the next `---`: top-level `name:` (a string scalar) and `params:` (an indented block of `key: scalar`, or inline JSON starting with `{`); blank lines and `#` lines are skipped; other top-level keys are ignored. The body after the block, minus one leading and one trailing empty line, is the prompt. With no leading `---`, the whole text minus trailing newlines is the prompt and the name is the file stem. `parseYamlScalar` reads double-quoted strings as JSON, single-quoted strings, `true`/`false`/`null`/`~`, integers and floats; anything else is a string.
 6. Across files, a name seen twice throws `Duplicate preset name "<name>" in selected files (<file a> and <file b>)`; no records at all throws "No presets found in selected file(s)".
 7. Back in `handleImportFiles`: `GET /v1/presets` (`ctx.signal`) for the current store. After the await: if `!ctx.alive`, return.
@@ -556,9 +530,9 @@ Presets page. Everything below goes to `s.statusEl` through `status` (`setStatus
 | `Deleted "<name>". Anything started from it keeps its own copy.` | `remove` | next status write |
 | "Delete failed: <message>" (error) | `remove` | next status write |
 | `Exported "<name>" as <slug>.json.` / `Exported "<name>" as <slug>.md.` | `exportSingle` | next status write |
-| `Exported <n> preset(s) to heylook-presets.json.` | `exportAllJson` | next status write |
-| `Exported <n> Markdown files to "<folder>".` | `exportAllMarkdown`, folder branch | next status write |
-| `Exported <n> Markdown files in heylook-presets-markdown.zip.` | `exportAllMarkdown`, zip branch | next status write |
+| `Exported <n> JSON files in heylook-presets-json.zip.` | `exportAllJson` (when `> 1` preset) | next status write |
+| `Exported <n> Markdown files in heylook-presets-markdown.zip.` | `exportAllMarkdown` (when `> 1` preset) | next status write |
+| "Export failed: <message>" (error) | `exportAllJson`, `exportAllMarkdown` | next status write |
 | "Import failed: <message>" (error) | `handleImportFiles` | next status write |
 | "Could not check existing presets: <message>" (error) | `handleImportFiles` | next status write |
 | Dialog titles "Import preset", "Preset already exists", `Import <n> presets`; notes and buttons as listed in [import](#presets-import) | `openImportDialog` | the dialog closing, or the next `openImportDialog` |

@@ -35,14 +35,12 @@ import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatB
 import { PARAM_META } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 import {
-  buildZip,
-  parsePresetFiles,
+  buildPresetsZip,
+  parsePresetInputs,
   planImport,
   serializePresetJson,
   serializePresetMarkdown,
-  serializePresetsJson,
   slugifyPresetName,
-  uniqueMarkdownFilenames,
 } from '../preset-io.js';
 import { runPresetAssist, streamAnthropicMessage, toolCapableModels } from '../preset-assist.js';
 
@@ -61,9 +59,9 @@ export default createPage({
     s.importInput = createEl('input', {
       type: 'file',
       multiple: true,
-      accept: '.json,.md,.markdown,application/json,text/markdown,text/plain',
+      accept: '.json,.md,.markdown,.zip,application/json,text/markdown,text/plain,application/zip,application/x-zip-compressed',
       hidden: true,
-      'aria-label': 'Import preset files',
+      'aria-label': 'Import preset files or ZIP archives',
     });
     s.importInput.addEventListener('change', () => {
       const files = [...(s.importInput.files ?? [])];
@@ -81,14 +79,14 @@ export default createPage({
     s.importBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm',
-      title: 'Import one or more presets from JSON or Markdown file(s)',
+      title: 'Import one or more presets from JSON, Markdown, or ZIP file(s)',
     }, ['Import']);
     s.importBtn.addEventListener('click', () => s.importInput.click());
 
     s.exportAllJsonBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm',
-      title: 'Export all presets into one JSON file',
+      title: 'Export all presets as individual JSON files (ZIP archive when exporting multiple)',
       disabled: true,
     }, ['Export all JSON']);
     s.exportAllJsonBtn.addEventListener('click', () => exportAllJson(ctx));
@@ -96,7 +94,7 @@ export default createPage({
     s.exportAllMdBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm',
-      title: 'Export all presets as individual Markdown files (one per preset)',
+      title: 'Export all presets as individual Markdown files (ZIP archive when exporting multiple)',
       disabled: true,
     }, ['Export all Markdown']);
     s.exportAllMdBtn.addEventListener('click', () => exportAllMarkdown(ctx));
@@ -234,7 +232,7 @@ async function load(ctx) {
   if (!s.presets.length) {
     s.listEl.replaceChildren(createEl('div', { class: 'empty-state' }, [
       'No presets yet. Open the settings drawer on a chat or a notebook and use Save, '
-      + 'or use Import above to load JSON or Markdown preset files.',
+      + 'or use Import above to load JSON, Markdown, or ZIP preset files.',
     ]));
     return;
   }
@@ -709,46 +707,33 @@ function exportSingle(ctx, preset, format) {
 function exportAllJson(ctx) {
   const presets = ctx.state.presets;
   if (!presets.length) return;
-  triggerDownload('heylook-presets.json', serializePresetsJson(presets), 'application/json;charset=utf-8');
-  status(ctx, `Exported ${presets.length} preset${presets.length === 1 ? '' : 's'} to heylook-presets.json.`);
+  if (presets.length === 1) {
+    exportSingle(ctx, presets[0], 'json');
+    return;
+  }
+  try {
+    const zipBytes = buildPresetsZip(presets, 'json');
+    triggerDownload('heylook-presets-json.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
+    status(ctx, `Exported ${presets.length} JSON files in heylook-presets-json.zip.`);
+  } catch (err) {
+    status(ctx, `Export failed: ${err.message}`, true);
+  }
 }
 
-async function exportAllMarkdown(ctx) {
+function exportAllMarkdown(ctx) {
   const presets = ctx.state.presets;
   if (!presets.length) return;
   if (presets.length === 1) {
     exportSingle(ctx, presets[0], 'md');
     return;
   }
-  const filenames = uniqueMarkdownFilenames(presets);
-  const files = presets.map((p, i) => ({
-    name: filenames[i],
-    text: serializePresetMarkdown(p),
-  }));
-
-  // Prefer writing individual .md files directly into a chosen folder when supported.
-  if (typeof window.showDirectoryPicker === 'function') {
-    try {
-      const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
-      for (const file of files) {
-        const handle = await dir.getFileHandle(file.name, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(file.text);
-        await writable.close();
-      }
-      if (ctx.alive) {
-        status(ctx, `Exported ${files.length} Markdown files to "${dir.name}".`);
-      }
-      return;
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
-      // Fall through to ZIP archive if folder write failed (e.g. read-only directory).
-    }
+  try {
+    const zipBytes = buildPresetsZip(presets, 'md');
+    triggerDownload('heylook-presets-markdown.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
+    status(ctx, `Exported ${presets.length} Markdown files in heylook-presets-markdown.zip.`);
+  } catch (err) {
+    status(ctx, `Export failed: ${err.message}`, true);
   }
-
-  const zipBytes = buildZip(files);
-  triggerDownload('heylook-presets-markdown.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
-  status(ctx, `Exported ${files.length} Markdown files in heylook-presets-markdown.zip.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,14 +1060,12 @@ function buildDiffBlock(item) {
 async function handleImportFiles(ctx, files) {
   let incoming;
   try {
-    const entries = await Promise.all(
-      files.map(async (f) => ({ name: f.name, text: await f.text() })),
-    );
-    incoming = parsePresetFiles(entries);
+    incoming = await parsePresetInputs(files);
   } catch (err) {
     if (ctx.alive) status(ctx, `Import failed: ${err.message}`, true);
     return;
   }
+  if (!ctx.alive) return;
 
   let fresh;
   try {

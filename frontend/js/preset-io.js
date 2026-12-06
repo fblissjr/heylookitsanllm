@@ -1,11 +1,25 @@
-// Portable preset import/export (JSON & Markdown), before/after diffing,
-// and a tiny zero-dependency STORE ZIP builder for multi-file Markdown export
-// on browsers without showDirectoryPicker.
+// Portable preset import/export (JSON, Markdown, & safe ZIP), before/after
+// diffing, and zero-dependency ZIP builder/reader for bulk preset export/import.
 //
 // Format parity: mirrors src/heylook_llm/preset_io.py so files exported from
 // the UI and from `uv run heylook presets` interchange losslessly.
 // Pure ESM with no DOM globals at import time so Node unit tests import it directly.
 
+// Safe ZIP bounds (mirrored in src/heylook_llm/preset_io.py).
+export const MAX_ZIP_ARCHIVE_BYTES = 20 * 1024 * 1024;
+export const MAX_ZIP_ENTRIES = 500;
+export const MAX_ZIP_ENTRY_BYTES = 2 * 1024 * 1024;
+export const MAX_ZIP_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_FILENAME_STEM_LEN = 100;
+
+const WINDOWS_RESERVED_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+const FORBIDDEN_PARAM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const YAML_SPECIAL_START = new Set([...'?:,-[]{}#&*!|>\'"%@`']);
 const YAML_BOOL_OR_NULL = new Set(['true', 'false', 'null', 'yes', 'no', 'on', 'off', '~']);
 const INT_RE = /^-?\d+$/;
@@ -27,7 +41,17 @@ export function normalizeParams(value) {
   }
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (v !== null && v !== undefined) out[k] = v;
+    if (FORBIDDEN_PARAM_KEYS.has(k)) {
+      throw new Error(`Forbidden param key: ${k}`);
+    }
+    if (v !== null && v !== undefined) {
+      Object.defineProperty(out, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
   return out;
 }
@@ -47,24 +71,37 @@ export function normalizePreset(raw) {
 }
 
 export function slugifyPresetName(name) {
-  const slug = String(name ?? '')
+  let slug = String(name ?? '')
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/-{2,}/g, '-')
+    .replace(/\.{2,}/g, '.')
     .replace(/^[-.]+|[-.]+$/g, '');
-  return slug || 'preset';
+  if (slug.length > MAX_FILENAME_STEM_LEN) {
+    slug = slug.slice(0, MAX_FILENAME_STEM_LEN).replace(/[-.]+$/, '');
+  }
+  if (!slug) return 'preset';
+  const head = slug.split('.', 1)[0].toUpperCase();
+  if (WINDOWS_RESERVED_NAMES.has(head)) {
+    slug = `${slug}-preset`;
+  }
+  return slug;
 }
 
-export function uniqueMarkdownFilenames(presets) {
+export function uniquePresetFilenames(presets, ext = 'json') {
+  const cleanExt = String(ext ?? '').replace(/^\./, '').toLowerCase();
+  if (cleanExt !== 'json' && cleanExt !== 'md') {
+    throw new Error(`Unsupported preset export extension: ${ext}`);
+  }
   const used = new Set();
   return presets.map((p) => {
     const base = slugifyPresetName(p.name);
-    let candidate = `${base}.md`;
+    let candidate = `${base}.${cleanExt}`;
     let key = candidate.toLowerCase();
     if (used.has(key)) {
       let n = 2;
-      while (used.has(`${base}-${n}.md`.toLowerCase())) n += 1;
-      candidate = `${base}-${n}.md`;
+      while (used.has(`${base}-${n}.${cleanExt}`.toLowerCase())) n += 1;
+      candidate = `${base}-${n}.${cleanExt}`;
       key = candidate.toLowerCase();
     }
     used.add(key);
@@ -72,8 +109,12 @@ export function uniqueMarkdownFilenames(presets) {
   });
 }
 
+export function uniqueMarkdownFilenames(presets) {
+  return uniquePresetFilenames(presets, 'md');
+}
+
 // ---------------------------------------------------------------------------
-// JSON serialization / parsing
+// JSON serialization / parsing (one JSON object per preset)
 // ---------------------------------------------------------------------------
 
 export function serializePresetJson(preset) {
@@ -81,29 +122,21 @@ export function serializePresetJson(preset) {
   return `${JSON.stringify(rec, null, 2)}\n`;
 }
 
-export function serializePresetsJson(presets) {
-  const entries = presets.map((p) => normalizePreset(p));
-  return `${JSON.stringify({ presets: entries }, null, 2)}\n`;
-}
-
-export function parsePresetsJson(text) {
+export function parsePresetJson(text) {
+  const cleaned = String(text ?? '').replace(/^\uFEFF/, '');
   let data;
   try {
-    data = JSON.parse(text);
+    data = JSON.parse(cleaned);
   } catch (err) {
     throw new Error(`Invalid JSON: ${err.message}`);
   }
-  let rawList;
-  if (Array.isArray(data)) {
-    rawList = data;
-  } else if (data && typeof data === 'object') {
-    if (Array.isArray(data.presets)) rawList = data.presets;
-    else if ('name' in data) rawList = [data];
-    else throw new Error("JSON must be a preset object with 'name', a list, or {\"presets\": [...]}");
-  } else {
-    throw new Error('JSON root must be an object or array');
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !('name' in data)) {
+    throw new Error(
+      "JSON file must contain a single preset object with 'name' "
+      + '(use a .zip archive or multiple .json files for bulk import)',
+    );
   }
-  return rawList.map((item) => normalizePreset(item));
+  return normalizePreset(data);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +214,7 @@ export function parsePresetMarkdown(text, fallbackName = null) {
   const lines = cleaned.split('\n');
 
   let name = null;
-  const params = {};
+  const params = Object.create(null);
   let bodyText = cleaned;
 
   if (lines.length && lines[0].trim() === '---') {
@@ -219,7 +252,12 @@ export function parsePresetMarkdown(text, fallbackName = null) {
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
               throw new Error("Frontmatter 'params' must be an object");
             }
-            Object.assign(params, parsed);
+            for (const [k, v] of Object.entries(parsed)) {
+              if (FORBIDDEN_PARAM_KEYS.has(k)) {
+                throw new Error(`Forbidden param key: ${k}`);
+              }
+              params[k] = v;
+            }
           } else {
             throw new Error(`Unexpected value for 'params': ${rest}`);
           }
@@ -228,6 +266,9 @@ export function parsePresetMarkdown(text, fallbackName = null) {
         const colon = line.indexOf(':');
         if (colon < 0) throw new Error(`Malformed param line: ${line}`);
         const pKey = line.slice(0, colon).trim();
+        if (FORBIDDEN_PARAM_KEYS.has(pKey)) {
+          throw new Error(`Forbidden param key: ${pKey}`);
+        }
         const pVal = parseYamlScalar(line.slice(colon + 1));
         if (pVal !== null && pVal !== undefined) params[pKey] = pVal;
       } else {
@@ -259,39 +300,40 @@ function fileStem(filename) {
   return base.replace(/\.[^.]+$/, '');
 }
 
+function parseSinglePresetText(text, filename) {
+  const lower = String(filename ?? 'file').toLowerCase();
+  if (lower.endsWith('.json')) {
+    return parsePresetJson(text);
+  }
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return parsePresetMarkdown(text, fileStem(filename));
+  }
+  const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return parsePresetJson(text);
+  }
+  return parsePresetMarkdown(text, fileStem(filename));
+}
+
 export function parsePresetFiles(fileEntries) {
   const records = [];
   const seen = new Map();
   for (const entry of fileEntries) {
     const filename = entry.name || 'file';
-    const lower = filename.toLowerCase();
     const text = entry.text ?? '';
-    let batch;
+    let rec;
     try {
-      if (lower.endsWith('.json')) {
-        batch = parsePresetsJson(text);
-      } else if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
-        batch = [parsePresetMarkdown(text, fileStem(filename))];
-      } else {
-        const trimmed = text.replace(/^\uFEFF/, '').trimStart();
-        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-          batch = parsePresetsJson(text);
-        } else {
-          batch = [parsePresetMarkdown(text, fileStem(filename))];
-        }
-      }
+      rec = parseSinglePresetText(text, filename);
     } catch (err) {
       throw new Error(`${filename}: ${err.message}`);
     }
-    for (const rec of batch) {
-      if (seen.has(rec.name)) {
-        throw new Error(
-          `Duplicate preset name "${rec.name}" in selected files (${seen.get(rec.name)} and ${filename})`,
-        );
-      }
-      seen.set(rec.name, filename);
-      records.push(rec);
+    if (seen.has(rec.name)) {
+      throw new Error(
+        `Duplicate preset name "${rec.name}" in selected files (${seen.get(rec.name)} and ${filename})`,
+      );
     }
+    seen.set(rec.name, filename);
+    records.push(rec);
   }
   if (!records.length) {
     throw new Error('No presets found in selected file(s)');
@@ -442,7 +484,7 @@ export function planImport(incomingList, existingPresets) {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal uncompressed (STORE) ZIP builder for multi-file Markdown export
+// Safe zero-dependency ZIP builder (STORE) & hardened ZIP reader (STORE + DEFLATE)
 // ---------------------------------------------------------------------------
 
 const CRC32_TABLE = (() => {
@@ -465,25 +507,81 @@ function crc32(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function buildZip(files) {
+function hasControlChars(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function validateExportZipFilename(name) {
+  if (typeof name !== 'string' || !name) {
+    throw new Error('ZIP entry filename must be a non-empty string');
+  }
+  if (hasControlChars(name)) {
+    throw new Error(`Unsafe control character in ZIP entry filename: ${name}`);
+  }
+  if (name.includes('/') || name.includes('\\')) {
+    throw new Error(`ZIP export entry must be a flat filename without path separators: ${name}`);
+  }
+  if (name.startsWith('.') || name.includes('..')) {
+    throw new Error(`Unsafe ZIP export filename: ${name}`);
+  }
+  return name;
+}
+
+function toDosDateTime(date = new Date()) {
+  const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const year = Math.min(Math.max(d.getFullYear(), 1980), 2107);
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  return { dosTime: dosTime & 0xffff, dosDate: dosDate & 0xffff };
+}
+
+export function buildZip(files, { now } = {}) {
+  if (files.length > MAX_ZIP_ENTRIES || files.length >= 0xffff) {
+    throw new Error(`Too many files for ZIP archive (${files.length} > ${MAX_ZIP_ENTRIES})`);
+  }
   const encoder = new TextEncoder();
   const localParts = [];
   const centralParts = [];
+  const seenLower = new Set();
+  const { dosTime, dosDate } = toDosDateTime(now);
+  const unixRegularFileAttr = (0o100644 << 16) >>> 0;
   let offset = 0;
+  let totalUncompressed = 0;
 
   for (const file of files) {
-    const nameBytes = encoder.encode(file.name);
-    const dataBytes = typeof file.text === 'string' ? encoder.encode(file.text) : file.bytes;
+    const safeName = validateExportZipFilename(file.name);
+    const key = safeName.toLowerCase();
+    if (seenLower.has(key)) {
+      throw new Error(`Duplicate filename in ZIP archive: ${safeName}`);
+    }
+    seenLower.add(key);
+
+    const nameBytes = encoder.encode(safeName);
+    const dataBytes = typeof file.text === 'string'
+      ? encoder.encode(file.text)
+      : (file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes));
+    if (dataBytes.length > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(`ZIP entry "${safeName}" exceeds maximum allowed size (${MAX_ZIP_ENTRY_BYTES} bytes)`);
+    }
+    totalUncompressed += dataBytes.length;
+    if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP archive exceeds maximum total uncompressed size (${MAX_ZIP_TOTAL_BYTES} bytes)`);
+    }
+
     const crc = crc32(dataBytes);
 
     const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);  // local file header signature
-    lv.setUint16(4, 20, true);          // version needed
+    lv.setUint16(4, 20, true);          // version needed (2.0)
     lv.setUint16(6, 0x0800, true);      // UTF-8 filename flag
     lv.setUint16(8, 0, true);           // method: STORE
-    lv.setUint16(10, 0, true);          // mod time
-    lv.setUint16(12, 0, true);          // mod date
+    lv.setUint16(10, dosTime, true);    // mod time
+    lv.setUint16(12, dosDate, true);    // mod date
     lv.setUint32(14, crc, true);
     lv.setUint32(18, dataBytes.length, true);
     lv.setUint32(22, dataBytes.length, true);
@@ -496,12 +594,12 @@ export function buildZip(files) {
     const central = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(central.buffer);
     cv.setUint32(0, 0x02014b50, true);  // central dir signature
-    cv.setUint16(4, 20, true);          // version made by
+    cv.setUint16(4, (3 << 8) | 20, true); // version made by: Unix + 2.0
     cv.setUint16(6, 20, true);          // version needed
     cv.setUint16(8, 0x0800, true);      // UTF-8 filename flag
     cv.setUint16(10, 0, true);          // method: STORE
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
     cv.setUint32(16, crc, true);
     cv.setUint32(20, dataBytes.length, true);
     cv.setUint32(24, dataBytes.length, true);
@@ -510,12 +608,15 @@ export function buildZip(files) {
     cv.setUint16(32, 0, true);
     cv.setUint16(34, 0, true);
     cv.setUint16(36, 0, true);
-    cv.setUint32(38, 0, true);
+    cv.setUint32(38, unixRegularFileAttr, true); // rw-r--r-- regular file
     cv.setUint32(42, offset, true);
     central.set(nameBytes, 46);
     centralParts.push(central);
 
     offset += local.length;
+    if (offset >= 0xffffffff) {
+      throw new Error('ZIP archive exceeds 32-bit ZIP offset limit');
+    }
   }
 
   const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
@@ -538,4 +639,479 @@ export function buildZip(files) {
     cursor += part.length;
   }
   return out;
+}
+
+export function buildPresetsZip(presets, format = 'json', opts = {}) {
+  const ext = (format === 'md' || format === 'markdown') ? 'md' : 'json';
+  const filenames = uniquePresetFilenames(presets, ext);
+  const serialize = ext === 'md' ? serializePresetMarkdown : serializePresetJson;
+  const files = presets.map((p, i) => ({
+    name: filenames[i],
+    text: serialize(p),
+  }));
+  return buildZip(files, opts);
+}
+
+function isZipMagic(bytes) {
+  if (!bytes || bytes.byteLength < 4) return false;
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return false;
+  return (
+    (bytes[2] === 0x03 && bytes[3] === 0x04)
+    || (bytes[2] === 0x05 && bytes[3] === 0x06)
+    || (bytes[2] === 0x07 && bytes[3] === 0x08)
+  );
+}
+
+function validateImportZipEntryPath(rawName) {
+  if (!rawName || hasControlChars(rawName)) {
+    throw new Error(`Unsafe ZIP entry path: ${rawName}`);
+  }
+  if (rawName.startsWith('/') || rawName.startsWith('\\') || DRIVE_PREFIX_RE.test(rawName)) {
+    throw new Error(`ZIP archive contains unsafe absolute path: ${rawName}`);
+  }
+  const norm = rawName.replace(/\\/g, '/');
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(`ZIP archive contains unsafe path traversal entry: ${rawName}`);
+  }
+  return norm;
+}
+
+function isIgnoredZipMetadata(normPath) {
+  const segments = normPath.split('/').filter(Boolean);
+  if (!segments.length) return true;
+  if (segments.some((seg) => seg === '__MACOSX')) return true;
+  const base = segments[segments.length - 1];
+  const lower = base.toLowerCase();
+  return base.startsWith('._') || lower === '.ds_store' || lower === 'thumbs.db';
+}
+
+function isUnsafeZipUnixMode(externalAttr) {
+  const mode = (externalAttr >>> 16) & 0o170000;
+  return mode !== 0 && mode !== 0o100000 && mode !== 0o040000;
+}
+
+function findEocdOffset(bytes, view) {
+  const minPos = Math.max(0, bytes.byteLength - 22 - 65535);
+  for (let pos = bytes.byteLength - 22; pos >= minPos; pos -= 1) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      const commentLen = view.getUint16(pos + 20, true);
+      if (pos + 22 + commentLen === bytes.byteLength) {
+        return pos;
+      }
+    }
+  }
+  return -1;
+}
+
+async function inflateRawBounded(compressedBytes, maxBytes, archiveName, entryPath) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error(
+      `${archiveName}: Browser does not support DEFLATE ZIP decompression (DecompressionStream)`,
+    );
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  let cancelled = false;
+  const writeDone = (async () => {
+    try {
+      const CHUNK = 16 * 1024;
+      for (let off = 0; off < compressedBytes.byteLength; off += CHUNK) {
+        if (cancelled) break;
+        await writer.write(compressedBytes.subarray(off, Math.min(off + CHUNK, compressedBytes.byteLength)));
+      }
+      if (!cancelled) await writer.close();
+    } catch {
+      // Errors or cancellation are reported by the reader side.
+    }
+  })();
+
+  const chunks = [];
+  let total = 0;
+  let sizeExceeded = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        sizeExceeded = true;
+        cancelled = true;
+        await reader.cancel().catch(() => {});
+        throw new Error(
+          `${archiveName}: ZIP entry "${entryPath}" exceeds maximum allowed uncompressed size`,
+        );
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    cancelled = true;
+    await reader.cancel().catch(() => {});
+    if (sizeExceeded) throw err;
+    throw new Error(`${archiveName}: Corrupt DEFLATE data in ZIP entry "${entryPath}" (${err?.message || err})`);
+  } finally {
+    reader.releaseLock();
+    await writeDone;
+  }
+
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return out;
+}
+
+export async function extractZipPresetFiles(zipInput, { archiveName = 'archive.zip', limits = {} } = {}) {
+  const maxArchiveBytes = limits.maxArchiveBytes ?? MAX_ZIP_ARCHIVE_BYTES;
+  const maxEntries = limits.maxEntries ?? MAX_ZIP_ENTRIES;
+  const maxEntryBytes = limits.maxEntryBytes ?? MAX_ZIP_ENTRY_BYTES;
+  const maxTotalBytes = limits.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
+
+  const bytes = zipInput instanceof Uint8Array ? zipInput : new Uint8Array(zipInput);
+  if (bytes.byteLength > maxArchiveBytes) {
+    throw new Error(`${archiveName}: ZIP archive exceeds maximum allowed size (${maxArchiveBytes} bytes)`);
+  }
+  if (bytes.byteLength < 22) {
+    throw new Error(`${archiveName}: Invalid ZIP archive (file too small)`);
+  }
+  if (!isZipMagic(bytes)) {
+    throw new Error(`${archiveName}: Invalid ZIP archive (missing ZIP header at start of file)`);
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const eocdPos = findEocdOffset(bytes, view);
+  if (eocdPos < 0) {
+    throw new Error(`${archiveName}: Invalid ZIP archive (missing end-of-central-directory record)`);
+  }
+
+  const diskNumber = view.getUint16(eocdPos + 4, true);
+  const cdStartDisk = view.getUint16(eocdPos + 6, true);
+  const entriesOnDisk = view.getUint16(eocdPos + 8, true);
+  const totalEntries = view.getUint16(eocdPos + 10, true);
+  const cdSize = view.getUint32(eocdPos + 12, true);
+  const cdOffset = view.getUint32(eocdPos + 16, true);
+
+  if (diskNumber !== 0 || cdStartDisk !== 0 || entriesOnDisk !== totalEntries) {
+    throw new Error(`${archiveName}: Multi-disk ZIP archives are not supported`);
+  }
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error(`${archiveName}: ZIP64 archives are not supported`);
+  }
+  if (totalEntries > maxEntries) {
+    throw new Error(`${archiveName}: ZIP archive has too many entries (${totalEntries} > ${maxEntries})`);
+  }
+  if (cdOffset + cdSize > eocdPos) {
+    throw new Error(`${archiveName}: Invalid ZIP central directory bounds`);
+  }
+
+  const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+  const latin1 = new TextDecoder('latin1');
+  const cdEnd = cdOffset + cdSize;
+  let cursor = cdOffset;
+  const cdEntries = [];
+  const localRanges = [];
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > cdEnd) {
+      throw new Error(`${archiveName}: Truncated ZIP central directory`);
+    }
+    if (view.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error(`${archiveName}: Invalid ZIP central directory entry signature`);
+    }
+
+    const flags = view.getUint16(cursor + 8, true);
+    const method = view.getUint16(cursor + 10, true);
+    const expectedCrc = view.getUint32(cursor + 16, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const externalAttr = view.getUint32(cursor + 38, true);
+    const localHeaderOffset = view.getUint32(cursor + 42, true);
+
+    const entryEnd = cursor + 46 + nameLen + extraLen + commentLen;
+    if (entryEnd > cdEnd) {
+      throw new Error(`${archiveName}: Truncated ZIP central directory entry`);
+    }
+
+    const nameSlice = bytes.subarray(cursor + 46, cursor + 46 + nameLen);
+    let rawName;
+    if (flags & 0x0800) {
+      try {
+        rawName = utf8Fatal.decode(nameSlice);
+      } catch {
+        throw new Error(`${archiveName}: ZIP entry filename is not valid UTF-8`);
+      }
+    } else {
+      try {
+        rawName = utf8Fatal.decode(nameSlice);
+      } catch {
+        rawName = latin1.decode(nameSlice);
+      }
+    }
+    cursor = entryEnd;
+
+    let normPath;
+    try {
+      normPath = validateImportZipEntryPath(rawName);
+    } catch (err) {
+      throw new Error(`${archiveName}: ${err.message}`);
+    }
+
+    if (isUnsafeZipUnixMode(externalAttr)) {
+      throw new Error(`${archiveName}: ZIP archive contains unsupported symlink or special file: ${rawName}`);
+    }
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      throw new Error(`${archiveName}: ZIP64 entries are not supported (${normPath})`);
+    }
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(`${archiveName}: Invalid local file header offset for ${normPath}`);
+    }
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error(`${archiveName}: Invalid local file header signature for ${normPath}`);
+    }
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > cdOffset) {
+      throw new Error(`${archiveName}: ZIP entry data exceeds archive bounds for ${normPath}`);
+    }
+    if (localNameLen !== nameLen) {
+      throw new Error(`${archiveName}: Local/central filename mismatch for ZIP entry "${normPath}"`);
+    }
+    for (let k = 0; k < nameLen; k += 1) {
+      if (bytes[localHeaderOffset + 30 + k] !== nameSlice[k]) {
+        throw new Error(`${archiveName}: Local/central filename mismatch for ZIP entry "${normPath}"`);
+      }
+    }
+
+    localRanges.push({ start: localHeaderOffset, end: dataEnd, name: normPath });
+    cdEntries.push({
+      flags,
+      method,
+      expectedCrc,
+      compressedSize,
+      uncompressedSize,
+      externalAttr,
+      normPath,
+      dataStart,
+      dataEnd,
+    });
+  }
+
+  localRanges.sort((a, b) => (a.start - b.start) || (a.end - b.end));
+  for (let i = 1; i < localRanges.length; i += 1) {
+    if (localRanges[i].start < localRanges[i - 1].end) {
+      throw new Error(
+        `${archiveName}: ZIP archive contains overlapping entries ("${localRanges[i - 1].name}" and "${localRanges[i].name}")`,
+      );
+    }
+  }
+
+  let totalUncompressed = 0;
+  const seenPaths = new Set();
+  const extracted = [];
+
+  for (const entry of cdEntries) {
+    const {
+      flags,
+      method,
+      expectedCrc,
+      compressedSize,
+      uncompressedSize,
+      externalAttr,
+      normPath,
+      dataStart,
+      dataEnd,
+    } = entry;
+
+    const unixType = (externalAttr >>> 16) & 0o170000;
+    if (normPath.endsWith('/') || unixType === 0o040000) continue;
+    if (isIgnoredZipMetadata(normPath)) continue;
+
+    const pathKey = normPath.toLowerCase();
+    if (seenPaths.has(pathKey)) {
+      throw new Error(`${archiveName}: Duplicate entry path in ZIP archive: "${normPath}"`);
+    }
+    seenPaths.add(pathKey);
+
+    const lowerPath = normPath.toLowerCase();
+    if (!lowerPath.endsWith('.json') && !lowerPath.endsWith('.md') && !lowerPath.endsWith('.markdown')) {
+      continue;
+    }
+
+    if (flags & 0x0001) {
+      throw new Error(`${archiveName}: Encrypted ZIP entries are not supported (${normPath})`);
+    }
+    if (method !== 0 && method !== 8) {
+      throw new Error(`${archiveName}: Unsupported ZIP compression method (${method}) for ${normPath}`);
+    }
+    if (uncompressedSize > maxEntryBytes) {
+      throw new Error(`${archiveName}: ZIP entry "${normPath}" exceeds maximum allowed size (${maxEntryBytes} bytes)`);
+    }
+    if (totalUncompressed + uncompressedSize > maxTotalBytes) {
+      throw new Error(`${archiveName}: ZIP archive exceeds maximum total uncompressed size (${maxTotalBytes} bytes)`);
+    }
+
+    const compressedSlice = bytes.subarray(dataStart, dataEnd);
+    let dataBytes;
+    if (method === 0) {
+      if (compressedSize !== uncompressedSize) {
+        throw new Error(`${archiveName}: Corrupt STORE entry size mismatch for ${normPath}`);
+      }
+      dataBytes = compressedSlice;
+    } else {
+      const remaining = Math.min(maxEntryBytes, maxTotalBytes - totalUncompressed);
+      dataBytes = await inflateRawBounded(compressedSlice, remaining, archiveName, normPath);
+    }
+
+    if (dataBytes.byteLength !== uncompressedSize) {
+      throw new Error(`${archiveName}: Uncompressed size mismatch for ZIP entry "${normPath}"`);
+    }
+    if (crc32(dataBytes) !== expectedCrc) {
+      throw new Error(`${archiveName}: CRC-32 checksum mismatch for ZIP entry "${normPath}"`);
+    }
+
+    totalUncompressed += dataBytes.byteLength;
+    if (totalUncompressed > maxTotalBytes) {
+      throw new Error(`${archiveName}: ZIP archive exceeds maximum total uncompressed size (${maxTotalBytes} bytes)`);
+    }
+
+    let text;
+    try {
+      text = utf8Fatal.decode(dataBytes);
+    } catch {
+      throw new Error(`${archiveName}: ZIP entry "${normPath}" is not valid UTF-8`);
+    }
+    extracted.push({ name: normPath, text });
+  }
+
+  if (!extracted.length) {
+    throw new Error(`${archiveName}: No .json or .md preset files found in ZIP archive`);
+  }
+  return extracted;
+}
+
+export async function parsePresetInputs(inputs, { limits = {} } = {}) {
+  const maxArchiveBytes = limits.maxArchiveBytes ?? MAX_ZIP_ARCHIVE_BYTES;
+  const maxEntryBytes = limits.maxEntryBytes ?? MAX_ZIP_ENTRY_BYTES;
+  const maxTotalBytes = limits.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
+  const maxPresets = limits.maxPresets ?? limits.maxEntries ?? MAX_ZIP_ENTRIES;
+  const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+  const encoder = new TextEncoder();
+  const records = [];
+  const seen = new Map();
+  let batchBytes = 0;
+
+  for (const input of inputs) {
+    const filename = input.name || 'file';
+    const lower = filename.toLowerCase();
+    let isZip = lower.endsWith('.zip');
+    let bytes = null;
+    let text = null;
+
+    if (typeof input.text === 'string') {
+      text = input.text;
+    } else if (
+      input.bytes instanceof Uint8Array
+      || ArrayBuffer.isView(input.bytes)
+      || input.bytes instanceof ArrayBuffer
+    ) {
+      bytes = input.bytes instanceof Uint8Array
+        ? input.bytes
+        : ArrayBuffer.isView(input.bytes)
+          ? new Uint8Array(input.bytes.buffer, input.bytes.byteOffset, input.bytes.byteLength)
+          : new Uint8Array(input.bytes);
+      if (!isZip) isZip = isZipMagic(bytes);
+    } else if (typeof input.arrayBuffer === 'function') {
+      const fileSize = typeof input.size === 'number' ? input.size : null;
+      if (!isZip && typeof input.slice === 'function') {
+        const head = new Uint8Array(await input.slice(0, 4).arrayBuffer());
+        isZip = isZipMagic(head);
+      }
+      const cap = isZip ? maxArchiveBytes : maxEntryBytes;
+      if (fileSize !== null && fileSize > cap) {
+        throw new Error(`${filename}: File exceeds maximum allowed size (${cap} bytes)`);
+      }
+      bytes = new Uint8Array(await input.arrayBuffer());
+      if (!isZip) isZip = isZipMagic(bytes);
+    } else {
+      throw new Error(`${filename}: Unsupported import input`);
+    }
+
+    if (isZip) {
+      if (!bytes) throw new Error(`${filename}: ZIP import requires binary data`);
+      const remainingTotal = Math.max(0, maxTotalBytes - batchBytes);
+      const entries = await extractZipPresetFiles(bytes, {
+        archiveName: filename,
+        limits: { ...limits, maxTotalBytes: remainingTotal },
+      });
+      for (const entry of entries) {
+        batchBytes += encoder.encode(entry.text).byteLength;
+        if (batchBytes > maxTotalBytes) {
+          throw new Error(`Import batch exceeds maximum total size (${maxTotalBytes} bytes)`);
+        }
+        if (records.length + 1 > maxPresets) {
+          throw new Error(`Import batch exceeds maximum preset count (${maxPresets})`);
+        }
+        const label = `${filename}:${entry.name}`;
+        let rec;
+        try {
+          rec = parseSinglePresetText(entry.text, entry.name);
+        } catch (err) {
+          throw new Error(`${label}: ${err.message}`);
+        }
+        if (seen.has(rec.name)) {
+          throw new Error(
+            `Duplicate preset name "${rec.name}" in selected files (${seen.get(rec.name)} and ${label})`,
+          );
+        }
+        seen.set(rec.name, label);
+        records.push(rec);
+      }
+    } else {
+      const byteLen = bytes ? bytes.byteLength : encoder.encode(text).byteLength;
+      if (byteLen > maxEntryBytes) {
+        throw new Error(`${filename}: File exceeds maximum allowed size (${maxEntryBytes} bytes)`);
+      }
+      batchBytes += byteLen;
+      if (batchBytes > maxTotalBytes) {
+        throw new Error(`Import batch exceeds maximum total size (${maxTotalBytes} bytes)`);
+      }
+      if (records.length + 1 > maxPresets) {
+        throw new Error(`Import batch exceeds maximum preset count (${maxPresets})`);
+      }
+      if (text === null) {
+        try {
+          text = utf8Fatal.decode(bytes);
+        } catch {
+          throw new Error(`${filename}: File is not valid UTF-8`);
+        }
+      }
+      let rec;
+      try {
+        rec = parseSinglePresetText(text, filename);
+      } catch (err) {
+        throw new Error(`${filename}: ${err.message}`);
+      }
+      if (seen.has(rec.name)) {
+        throw new Error(
+          `Duplicate preset name "${rec.name}" in selected files (${seen.get(rec.name)} and ${filename})`,
+        );
+      }
+      seen.set(rec.name, filename);
+      records.push(rec);
+    }
+  }
+
+  if (!records.length) {
+    throw new Error('No presets found in selected file(s)');
+  }
+  return records;
 }

@@ -30,9 +30,9 @@ from heylook_llm.preset_io import (
     plan_import,
     serialize_preset_json,
     serialize_preset_markdown,
-    serialize_presets_json,
     slugify_preset_name,
-    unique_markdown_filenames,
+    unique_preset_filenames,
+    write_presets_zip,
 )
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
@@ -194,7 +194,7 @@ def _open_store(
         return local_store, local_store.list_presets()
 
 
-def _resolve_export_format(fmt: str | None, out_path: Path | None, *, bulk: bool) -> str:
+def _resolve_export_format(fmt: str | None, out_path: Path | None) -> str:
     if fmt:
         return "md" if fmt in ("md", "markdown") else "json"
     if out_path is not None:
@@ -203,8 +203,6 @@ def _resolve_export_format(fmt: str | None, out_path: Path | None, *, bulk: bool
             return "md"
         if suffix == ".json":
             return "json"
-        if bulk and (out_path.is_dir() or str(out_path).endswith(os.sep)):
-            return "md"
     return "json"
 
 
@@ -252,11 +250,22 @@ def _cmd_presets_export(
             return 1
         selected = [by_name[n] for n in args.names]
 
-    bulk = bool(args.all or len(selected) > 1)
     out_path = Path(args.output) if args.output else None
-    fmt = _resolve_export_format(args.format, out_path, bulk=bulk)
+    fmt = _resolve_export_format(args.format, out_path)
+    fmt_label = "Markdown" if fmt == "md" else "JSON"
+    ext = "md" if fmt == "md" else "json"
 
-    if not bulk:
+    if out_path is not None and out_path.suffix.lower() == ".zip":
+        try:
+            count = write_presets_zip(out_path, selected, fmt=fmt)
+        except PresetFormatError as exc:
+            print(f"Error: {exc}", file=err)
+            return 1
+        noun = "preset" if count == 1 else "presets"
+        print(f"Exported {count} {fmt_label} {noun} -> {out_path}", file=out)
+        return 0
+
+    if len(selected) == 1:
         preset = selected[0]
         content = serialize_preset_markdown(preset) if fmt == "md" else serialize_preset_json(preset)
         if out_path is None:
@@ -264,7 +273,6 @@ def _cmd_presets_export(
             return 0
         if out_path.is_dir() or str(args.output).endswith(os.sep):
             out_path.mkdir(parents=True, exist_ok=True)
-            ext = "md" if fmt == "md" else "json"
             target = out_path / f"{slugify_preset_name(preset['name'])}.{ext}"
         else:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,34 +281,26 @@ def _cmd_presets_export(
         print(f"Exported {preset['name']!r} -> {target}", file=out)
         return 0
 
-    # Bulk export
-    if fmt == "json":
-        content = serialize_presets_json(selected)
-        if out_path is None:
-            out.write(content)
-            return 0
-        if out_path.is_dir() or str(args.output).endswith(os.sep):
-            out_path.mkdir(parents=True, exist_ok=True)
-            target = out_path / "heylook-presets.json"
-        else:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            target = out_path
-        target.write_text(content, encoding="utf-8")
-        print(f"Exported {len(selected)} presets -> {target}", file=out)
-        return 0
-
-    # Bulk Markdown: one .md file per preset in output directory
+    # Multiple presets without a .zip extension: write one file per preset into a directory
     if out_path is None:
-        print("Error: bulk Markdown export requires -o <directory>.", file=err)
+        print("Error: exporting multiple presets requires -o <file.zip> or -o <directory>.", file=err)
+        return 2
+    if out_path.suffix.lower() in (".json", ".md", ".markdown"):
+        print(
+            "Error: each .json or .md file holds one preset. "
+            "Pass a .zip path (e.g. -o presets.zip) or a directory to export multiple presets.",
+            file=err,
+        )
         return 2
     if out_path.exists() and not out_path.is_dir():
-        print(f"Error: bulk Markdown export target must be a directory: {out_path}", file=err)
+        print(f"Error: export target for multiple presets must be a .zip file or directory: {out_path}", file=err)
         return 2
     out_path.mkdir(parents=True, exist_ok=True)
-    filenames = unique_markdown_filenames(selected)
+    filenames = unique_preset_filenames(selected, ext=ext)
+    serializer = serialize_preset_markdown if fmt == "md" else serialize_preset_json
     for preset, filename in zip(selected, filenames):
-        (out_path / filename).write_text(serialize_preset_markdown(preset), encoding="utf-8")
-    print(f"Exported {len(selected)} Markdown preset files -> {out_path}", file=out)
+        (out_path / filename).write_text(serializer(preset), encoding="utf-8")
+    print(f"Exported {len(selected)} {fmt_label} preset files -> {out_path}", file=out)
     return 0
 
 
@@ -790,12 +790,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     exp = presets_sub.add_parser(
         "export",
-        help="Export one preset (JSON/Markdown) or bulk export (--all) to JSON or a folder of Markdown files",
+        help="Export one preset (.json/.md) or multiple presets to a .zip archive or directory (one file per preset)",
         parents=[conn],
     )
     exp.add_argument("names", nargs="*", help="Preset name(s) to export")
     exp.add_argument("--all", action="store_true", help="Export all presets")
-    exp.add_argument("-o", "--output", default=None, help="Output file path (or directory for bulk Markdown)")
+    exp.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output .json/.md file (single preset), .zip archive, or directory (one file per preset)",
+    )
     exp.add_argument(
         "--format",
         choices=["json", "md", "markdown"],
@@ -805,10 +810,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     imp = presets_sub.add_parser(
         "import",
-        help="Import one or more presets from JSON file(s), Markdown file(s), or a directory",
+        help="Import one or more presets from .json, .md, .zip archive(s), or a directory",
         parents=[conn],
     )
-    imp.add_argument("paths", nargs="+", help="Preset .json/.md file(s) or directory")
+    imp.add_argument("paths", nargs="+", help="Preset .json/.md/.zip file(s) or directory")
     imp.add_argument("-y", "--yes", action="store_true", help="Apply without interactive confirmation")
     imp.add_argument("--new-only", action="store_true", help="Import only new presets; skip existing names")
     imp.add_argument("--diff", action="store_true", help="Show summary and before/after diffs without writing")

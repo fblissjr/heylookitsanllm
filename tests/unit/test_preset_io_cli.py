@@ -6,6 +6,9 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import struct
+import zipfile
+import zlib
 
 import pytest
 
@@ -13,16 +16,21 @@ from heylook_llm import cli, db
 from heylook_llm.preset_io import (
     PresetFormatError,
     PresetRecord,
+    build_presets_zip,
+    build_zip,
+    extract_zip_preset_entries,
     format_combined_diffs,
     format_item_diff,
     load_presets_from_paths,
+    parse_preset_json,
     parse_preset_markdown,
-    parse_presets_json,
+    parse_presets_zip,
     plan_import,
     serialize_preset_json,
     serialize_preset_markdown,
-    serialize_presets_json,
+    slugify_preset_name,
     unique_markdown_filenames,
+    unique_preset_filenames,
 )
 
 
@@ -78,20 +86,22 @@ class TestPresetSerialization:
             params={"temperature": 1.2, "top_k": 40, "enable_thinking": True},
         )
         raw = serialize_preset_json(rec)
-        parsed = parse_presets_json(raw)
-        assert parsed == [rec]
+        parsed = parse_preset_json(raw)
+        assert parsed == rec
+        # UTF-8 BOM-prefixed JSON files also parse cleanly
+        assert parse_preset_json("\ufeff" + raw) == rec
 
-    def test_bulk_json_roundtrip_and_bare_list(self):
+    def test_multi_preset_json_rejected_one_json_per_preset(self):
         recs = [
             PresetRecord(name="Alpha", system_prompt="Be concise.", params={"temperature": 0.2}),
             PresetRecord(name="Beta", system_prompt=None, params={"seed": 7}),
         ]
-        raw = serialize_presets_json(recs)
-        assert "presets" in json.loads(raw)
-        assert parse_presets_json(raw) == recs
-        # Bare JSON list also accepted
+        wrapped = json.dumps({"presets": [r.to_export_dict() for r in recs]})
         bare = json.dumps([r.to_export_dict() for r in recs])
-        assert parse_presets_json(bare) == recs
+        with pytest.raises(PresetFormatError, match="single preset object"):
+            parse_preset_json(wrapped)
+        with pytest.raises(PresetFormatError, match="single preset object"):
+            parse_preset_json(bare)
 
     def test_markdown_roundtrip_normal_and_edge_cases(self):
         cases = [
@@ -128,21 +138,201 @@ class TestPresetSerialization:
     def test_invalid_sampler_param_rejected(self):
         bad = json.dumps({"name": "Bad", "params": {"unknown_knob": 99}})
         with pytest.raises(PresetFormatError, match="Invalid preset params"):
-            parse_presets_json(bad)
+            parse_preset_json(bad)
 
-    def test_unique_markdown_filenames_avoid_collisions(self):
-        names = unique_markdown_filenames([
+    def test_unique_preset_filenames_and_safe_slugs(self):
+        names_md = unique_markdown_filenames([
             PresetRecord(name="Foo/Bar"),
             PresetRecord(name="Foo:Bar"),
             PresetRecord(name="Foo Bar"),
         ])
-        assert names == ["Foo-Bar.md", "Foo-Bar-2.md", "Foo-Bar-3.md"]
+        assert names_md == ["Foo-Bar.md", "Foo-Bar-2.md", "Foo-Bar-3.md"]
+
+        names_json = unique_preset_filenames(
+            [PresetRecord(name="Alpha"), PresetRecord(name="alpha")],
+            ext="json",
+        )
+        assert names_json == ["Alpha.json", "alpha-2.json"]
+
+        assert slugify_preset_name("CON") == "CON-preset"
+        assert slugify_preset_name("nul.txt") == "nul.txt-preset"
+        assert ".." not in slugify_preset_name("a..b/.../c")
+        assert len(slugify_preset_name("x" * 250)) <= 100
 
     def test_duplicate_name_within_import_batch_rejected(self, tmp_path: Path):
         (tmp_path / "a.md").write_text("---\nname: Same\n---\n\nOne\n", encoding="utf-8")
         (tmp_path / "b.md").write_text("---\nname: Same\n---\n\nTwo\n", encoding="utf-8")
         with pytest.raises(PresetFormatError, match="Duplicate preset name"):
             load_presets_from_paths([tmp_path / "a.md", tmp_path / "b.md"])
+
+
+@pytest.mark.unit
+class TestPresetZipSafety:
+    def test_zip_roundtrip_json_and_markdown_and_safe_metadata(self):
+        recs = [
+            PresetRecord(name="Alpha", system_prompt="Be concise.", params={"temperature": 0.2}),
+            PresetRecord(name="Beta", system_prompt=None, params={"seed": 7}),
+        ]
+        for fmt, ext in (("json", ".json"), ("md", ".md")):
+            blob = build_presets_zip(recs, fmt=fmt)
+            with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+                assert zf.testzip() is None
+                assert zf.namelist() == [f"Alpha{ext}", f"Beta{ext}"]
+                for info in zf.infolist():
+                    assert info.create_system == 3
+                    assert (info.external_attr >> 16) == 0o100644
+            assert parse_presets_zip(blob) == recs
+
+    def test_build_zip_rejects_unsafe_filenames(self):
+        for bad_name in ("../escape.json", "sub/a.json", "sub\\a.json", ".hidden.json", "a..b.json", "bad\x00.json"):
+            with pytest.raises(PresetFormatError):
+                build_zip([(bad_name, "{}")])
+        with pytest.raises(PresetFormatError, match="Duplicate filename"):
+            build_zip([("Alpha.json", "{}"), ("alpha.json", "{}")])
+
+    def test_zip_import_handles_nested_folder_and_skips_macos_junk(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("my-presets/", "")
+            zf.writestr("__MACOSX/my-presets/._Alpha.json", b"\x00\x05\x16\x07binary")
+            zf.writestr("my-presets/.DS_Store", b"\x00\x00\x00\x01")
+            zf.writestr("my-presets/README.txt", "ignore me")
+            zf.writestr("my-presets/Alpha.json", serialize_preset_json(PresetRecord(name="Alpha", system_prompt="Hi")))
+            zf.writestr("my-presets/Beta.md", serialize_preset_markdown(PresetRecord(name="Beta", system_prompt="Yo")))
+        parsed = parse_presets_zip(buf.getvalue())
+        assert [p.name for p in parsed] == ["Alpha", "Beta"]
+
+    def test_zip_import_rejects_path_traversal_and_absolute_paths(self):
+        for bad_path in ("../evil.json", "a/../../evil.json", "/etc/passwd.json", "C:/evil.json", "a\x01.json"):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(bad_path, serialize_preset_json(PresetRecord(name="Evil")))
+            with pytest.raises(PresetFormatError, match="unsafe|Unsafe"):
+                parse_presets_zip(buf.getvalue())
+
+    def test_zip_import_rejects_symlinks(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            info = zipfile.ZipInfo("link.json")
+            info.create_system = 3
+            info.external_attr = 0o120777 << 16
+            zf.writestr(info, "/etc/passwd")
+        with pytest.raises(PresetFormatError, match="symlink"):
+            parse_presets_zip(buf.getvalue())
+
+    def test_zip_import_rejects_encrypted_entries(self):
+        blob = bytearray(build_presets_zip([PresetRecord(name="Secret", system_prompt="shh")], fmt="json"))
+        # Set bit 0 (encrypted) in both local header (offset 6) and central directory header
+        blob[6] |= 0x01
+        cd_pos = blob.index(b"PK\x01\x02")
+        blob[cd_pos + 8] |= 0x01
+        with pytest.raises(PresetFormatError, match="Encrypted"):
+            parse_presets_zip(bytes(blob))
+
+    def test_zip_import_rejects_decompression_bomb_even_with_small_archive(self):
+        buf = io.BytesIO()
+        big_prompt = "A" * 200_000
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("big.json", serialize_preset_json(PresetRecord(name="Big", system_prompt=big_prompt)))
+        blob = buf.getvalue()
+        assert len(blob) < 5_000  # highly compressed
+        with pytest.raises(PresetFormatError, match="maximum allowed size"):
+            extract_zip_preset_entries(blob, max_entry_bytes=4096)
+
+        # Also test forged header file_size (header claims 100 bytes, actual stream inflates to 200 KB)
+        forged = bytearray(blob)
+        cd_pos = forged.index(b"PK\x01\x02")
+        struct.pack_into("<I", forged, 22, 100)           # local header uncompressed_size
+        struct.pack_into("<I", forged, cd_pos + 24, 100)  # central dir uncompressed_size
+        with pytest.raises(PresetFormatError, match="maximum allowed size|Corrupt ZIP entry|size mismatch"):
+            extract_zip_preset_entries(bytes(forged), max_entry_bytes=4096)
+
+    def test_zip_import_rejects_too_many_entries_and_empty_preset_zips(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for i in range(5):
+                zf.writestr(f"p{i}.json", serialize_preset_json(PresetRecord(name=f"P{i}")))
+        with pytest.raises(PresetFormatError, match="too many entries"):
+            extract_zip_preset_entries(buf.getvalue(), max_entries=3)
+
+        empty_buf = io.BytesIO()
+        with zipfile.ZipFile(empty_buf, "w") as zf:
+            zf.writestr("notes.txt", "nothing here")
+        with pytest.raises(PresetFormatError, match="No .json or .md preset files"):
+            parse_presets_zip(empty_buf.getvalue())
+
+    def test_zip_import_rejects_multi_preset_json_inside_archive(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("bulk.json", json.dumps({"presets": [{"name": "A"}]}))
+        with pytest.raises(PresetFormatError, match="single preset object"):
+            parse_presets_zip(buf.getvalue())
+
+    def test_zip_import_rejects_polyglot_duplicate_paths_overlap_and_header_mismatch(self):
+        valid = build_presets_zip([PresetRecord(name="Alpha", system_prompt="Hi")], fmt="json")
+
+        # 1. Prepended polyglot bytes before ZIP magic
+        with pytest.raises(PresetFormatError, match="missing ZIP header at start"):
+            parse_presets_zip(b"GIF89a" + valid)
+
+        # 2. Duplicate normalized paths inside one ZIP (case-insensitive)
+        dup_buf = io.BytesIO()
+        with zipfile.ZipFile(dup_buf, "w") as zf:
+            zf.writestr("Alpha.json", serialize_preset_json(PresetRecord(name="Alpha")))
+            zf.writestr("alpha.json", serialize_preset_json(PresetRecord(name="AlphaTwo")))
+        with pytest.raises(PresetFormatError, match="Duplicate entry path"):
+            parse_presets_zip(dup_buf.getvalue())
+
+        # 3. Overlapping local entry ranges (two CD entries pointing at offset 0)
+        cd_pos = valid.index(b"PK\x01\x02")
+        eocd_pos = valid.index(b"PK\x05\x06")
+        cd_entry = valid[cd_pos:eocd_pos]
+        # Second CD entry reuses offset 0 with a distinct filename of the same length
+        cd_entry_2 = bytearray(cd_entry)
+        cd_entry_2[46:46 + 10] = b"Beta1.json"
+        new_cd = cd_entry + bytes(cd_entry_2)
+        eocd = bytearray(valid[eocd_pos:])
+        struct.pack_into("<HH", eocd, 8, 2, 2)
+        struct.pack_into("<II", eocd, 12, len(new_cd), cd_pos)
+        overlap_zip = valid[:cd_pos] + new_cd + bytes(eocd)
+        with pytest.raises(PresetFormatError, match="overlapping entries"):
+            extract_zip_preset_entries(overlap_zip)
+
+        # 4. Local-vs-central filename mismatch
+        mismatched = bytearray(valid)
+        mismatched[30:40] = b"Other.json"
+        with pytest.raises(PresetFormatError, match="Corrupt ZIP entry|differ"):
+            extract_zip_preset_entries(bytes(mismatched))
+
+    def test_zip_import_supports_data_descriptor_entries(self):
+        rec = PresetRecord(name="Streamed", system_prompt="Hello descriptor", params={"temperature": 0.4})
+        plain = serialize_preset_json(rec).encode("utf-8")
+        co = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+        comp = co.compress(plain) + co.flush()
+        crc = zlib.crc32(plain) & 0xFFFFFFFF
+        name = b"Streamed.json"
+        # Local header with flag bit 3 (0x0808): crc/sizes are zeroed, followed by data descriptor
+        local = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50, 20, 0x0808, 8, 0, 0x0021, 0, 0, 0, len(name), 0,
+        ) + name + comp + struct.pack("<IIII", 0x08074B50, crc, len(comp), len(plain))
+        cd = struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50, (3 << 8) | 20, 20, 0x0808, 8, 0, 0x0021, crc, len(comp), len(plain),
+            len(name), 0, 0, 0, 0, 0o100644 << 16, 0,
+        ) + name
+        eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(local), 0)
+        assert parse_presets_zip(local + cd + eocd) == [rec]
+
+    def test_batch_import_enforces_combined_size_and_count_caps(self, tmp_path: Path):
+        z1 = tmp_path / "one.zip"
+        z2 = tmp_path / "two.zip"
+        z1.write_bytes(build_presets_zip([PresetRecord(name="A", system_prompt="x" * 200)], fmt="json"))
+        z2.write_bytes(build_presets_zip([PresetRecord(name="B", system_prompt="y" * 200)], fmt="json"))
+        with pytest.raises(PresetFormatError, match="maximum total"):
+            load_presets_from_paths([z1, z2], max_total_bytes=350)
+        with pytest.raises(PresetFormatError, match="maximum preset count"):
+            load_presets_from_paths([z1, z2], max_presets=1)
 
 
 @pytest.mark.unit
@@ -215,7 +405,7 @@ class TestHeylookCliPresets:
         rc, stdout, stderr, _ = self._run(["presets", "export", "Pirate", "-o", str(json_out)], store)
         assert rc == 0, stderr
         assert "Exported" in stdout
-        assert parse_presets_json(json_out.read_text())[0].name == "Pirate"
+        assert parse_preset_json(json_out.read_text()).name == "Pirate"
 
         rc, stdout, stderr, _ = self._run(["presets", "export", "Pirate", "-o", str(md_out)], store)
         assert rc == 0, stderr
@@ -224,23 +414,46 @@ class TestHeylookCliPresets:
         assert parsed_md.system_prompt == "Talk pirate."
         assert parsed_md.params == {"temperature": 1.1}
 
-    def test_bulk_export_json_and_markdown_dir(self, tmp_path: Path):
+    def test_bulk_export_zip_and_directories_and_rejects_single_file_ext(self, tmp_path: Path):
         store = _MemoryPresetStore([
             {"name": "Alpha", "system_prompt": "A", "params": {"temperature": 0.2}},
             {"name": "Beta", "system_prompt": "B", "params": {"top_p": 0.9}},
         ])
-        json_bundle = tmp_path / "all.json"
-        rc, _, stderr, _ = self._run(["presets", "export", "--all", "-o", str(json_bundle)], store)
+        # Default bulk export to .zip produces one .json per preset
+        json_zip = tmp_path / "all-json.zip"
+        rc, _, stderr, _ = self._run(["presets", "export", "--all", "-o", str(json_zip)], store)
         assert rc == 0, stderr
-        assert len(parse_presets_json(json_bundle.read_text())) == 2
+        with zipfile.ZipFile(json_zip, "r") as zf:
+            assert zf.namelist() == ["Alpha.json", "Beta.json"]
+        assert [p.name for p in load_presets_from_paths([json_zip])] == ["Alpha", "Beta"]
+
+        # Bulk Markdown export to .zip produces one .md per preset
+        md_zip = tmp_path / "all-md.zip"
+        rc, _, stderr, _ = self._run(
+            ["presets", "export", "--all", "--format", "md", "-o", str(md_zip)], store
+        )
+        assert rc == 0, stderr
+        with zipfile.ZipFile(md_zip, "r") as zf:
+            assert zf.namelist() == ["Alpha.md", "Beta.md"]
+        assert [p.name for p in load_presets_from_paths([md_zip])] == ["Alpha", "Beta"]
+
+        # Exporting multiple presets to a single .json file is refused
+        rc, _, stderr, _ = self._run(["presets", "export", "--all", "-o", str(tmp_path / "all.json")], store)
+        assert rc == 2
+        assert "holds one preset" in stderr
+
+        # Bulk directory export works for both JSON and Markdown (one file per preset)
+        json_dir = tmp_path / "json_bundle"
+        rc, _, stderr, _ = self._run(["presets", "export", "--all", "-o", str(json_dir)], store)
+        assert rc == 0, stderr
+        assert sorted(p.name for p in json_dir.glob("*.json")) == ["Alpha.json", "Beta.json"]
 
         md_dir = tmp_path / "md_bundle"
         rc, _, stderr, _ = self._run(
             ["presets", "export", "--all", "--format", "md", "-o", str(md_dir)], store
         )
         assert rc == 0, stderr
-        md_files = sorted(p.name for p in md_dir.glob("*.md"))
-        assert md_files == ["Alpha.md", "Beta.md"]
+        assert sorted(p.name for p in md_dir.glob("*.md")) == ["Alpha.md", "Beta.md"]
 
     def test_single_import_existing_shows_diff_and_respects_cancel_or_confirm(self, tmp_path: Path):
         store = _MemoryPresetStore([
@@ -306,17 +519,19 @@ class TestHeylookCliPresets:
         assert after["Alpha"]["params"] == {"temperature": 0.9}
         assert after["Gamma"]["system_prompt"] == "Brand new"
 
-    def test_bulk_import_direct_apply_without_viewing_diffs(self, tmp_path: Path):
+    def test_bulk_import_zip_direct_apply_without_viewing_diffs(self, tmp_path: Path):
         store = _MemoryPresetStore([
             {"name": "Alpha", "system_prompt": "Old A", "params": {}},
         ])
-        bundle = tmp_path / "bulk.json"
-        bundle.write_text(
-            serialize_presets_json([
-                PresetRecord(name="Alpha", system_prompt="New A", params={"temperature": 0.8}),
-                PresetRecord(name="Beta", system_prompt="New B", params={}),
-            ]),
-            encoding="utf-8",
+        bundle = tmp_path / "bulk.zip"
+        bundle.write_bytes(
+            build_presets_zip(
+                [
+                    PresetRecord(name="Alpha", system_prompt="New A", params={"temperature": 0.8}),
+                    PresetRecord(name="Beta", system_prompt="New B", params={}),
+                ],
+                fmt="json",
+            )
         )
         rc, stdout, stderr, prompts = self._run(["presets", "import", str(bundle)], store, inputs=["a"])
         assert rc == 0, stderr
@@ -327,17 +542,19 @@ class TestHeylookCliPresets:
         assert store.by_name()["Alpha"]["system_prompt"] == "New A"
         assert store.by_name()["Beta"]["system_prompt"] == "New B"
 
-    def test_bulk_import_new_only_choice_preserves_existing(self, tmp_path: Path):
+    def test_bulk_import_zip_new_only_choice_preserves_existing(self, tmp_path: Path):
         store = _MemoryPresetStore([
             {"name": "Alpha", "system_prompt": "Keep old", "params": {}},
         ])
-        bundle = tmp_path / "bulk.json"
-        bundle.write_text(
-            serialize_presets_json([
-                PresetRecord(name="Alpha", system_prompt="Overwrite attempt", params={}),
-                PresetRecord(name="Beta", system_prompt="New B", params={}),
-            ]),
-            encoding="utf-8",
+        bundle = tmp_path / "bulk.zip"
+        bundle.write_bytes(
+            build_presets_zip(
+                [
+                    PresetRecord(name="Alpha", system_prompt="Overwrite attempt", params={}),
+                    PresetRecord(name="Beta", system_prompt="New B", params={}),
+                ],
+                fmt="json",
+            )
         )
         rc, stdout, stderr, _ = self._run(["presets", "import", str(bundle)], store, inputs=["n"])
         assert rc == 0, stderr
@@ -370,42 +587,63 @@ class TestHeylookCliPresets:
             err=err2,
         )
         assert rc2 == 0, err2.getvalue()
-        got = parse_presets_json(export_json.read_text())[0]
+        got = parse_preset_json(export_json.read_text())
         assert got == PresetRecord(name="Helper", system_prompt="Be helpful.", params={"temperature": 0.4})
 
-    def test_js_and_python_markdown_and_zip_parity(self, tmp_path: Path):
+    def test_js_and_python_markdown_json_and_zip_roundtrip_parity(self, tmp_path: Path):
         import shutil
         import subprocess
-        import zipfile
 
         node = shutil.which("node")
         if not node:
             pytest.skip("node not installed")
 
-        preset = PresetRecord(
-            name="Code Reviewer: Strict #1",
-            system_prompt="Line 1\n\n---\n\nLine 2",
-            params={"temperature": 0.3, "top_k": 20, "enable_thinking": True, "reasoning_effort": "medium"},
-        )
-        py_md = serialize_preset_markdown(preset)
-        zip_path = tmp_path / "out.zip"
+        presets = [
+            PresetRecord(
+                name="Code Reviewer: Strict #1",
+                system_prompt="Line 1\n\n---\n\nLine 2",
+                params={"temperature": 0.3, "top_k": 20, "enable_thinking": True, "reasoning_effort": "medium"},
+            ),
+            PresetRecord(
+                name="Settings Only",
+                system_prompt=None,
+                params={"temperature": 0.0, "seed": 42},
+            ),
+        ]
+        py_md = serialize_preset_markdown(presets[0])
+        py_zip_json = tmp_path / "from-py-json.zip"
+        py_zip_md = tmp_path / "from-py-md.zip"
+        py_zip_json.write_bytes(build_presets_zip(presets, fmt="json"))
+        py_zip_md.write_bytes(build_presets_zip(presets, fmt="md"))
+
+        js_zip_json = tmp_path / "from-js-json.zip"
+        js_zip_md = tmp_path / "from-js-md.zip"
+
         script = (
+            "import assert from 'node:assert/strict';"
             "import fs from 'node:fs';"
-            "import { buildZip, parsePresetMarkdown, serializePresetMarkdown } from './frontend/js/preset-io.js';"
+            "import { buildPresetsZip, parsePresetInputs, parsePresetMarkdown, serializePresetMarkdown } from './frontend/js/preset-io.js';"
             f"const pyMd = {json.dumps(py_md)};"
             "const parsed = parsePresetMarkdown(pyMd);"
             "const jsMd = serializePresetMarkdown(parsed);"
-            "if (jsMd !== pyMd) { console.error({ jsMd, pyMd }); process.exit(1); }"
-            f"fs.writeFileSync({json.dumps(str(zip_path))}, buildZip([{{ name: 'review.md', text: jsMd }}]));"
+            "assert.equal(jsMd, pyMd);"
+            f"const fromPyJson = await parsePresetInputs([{{ name: 'from-py-json.zip', bytes: fs.readFileSync({json.dumps(str(py_zip_json))}) }}]);"
+            f"const fromPyMd = await parsePresetInputs([{{ name: 'from-py-md.zip', bytes: fs.readFileSync({json.dumps(str(py_zip_md))}) }}]);"
+            "assert.deepEqual(fromPyJson, fromPyMd);"
+            f"fs.writeFileSync({json.dumps(str(js_zip_json))}, buildPresetsZip(fromPyJson, 'json'));"
+            f"fs.writeFileSync({json.dumps(str(js_zip_md))}, buildPresetsZip(fromPyMd, 'md'));"
         )
         repo_root = Path(__file__).resolve().parents[2]
         proc = subprocess.run([node, "--input-type=module", "-e", script], cwd=repo_root, capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            assert zf.testzip() is None
-            assert zf.namelist() == ["review.md"]
-            assert parse_preset_markdown(zf.read("review.md").decode("utf-8")) == preset
+        for zip_path in (js_zip_json, js_zip_md):
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                assert zf.testzip() is None
+                for info in zf.infolist():
+                    assert info.create_system == 3
+                    assert (info.external_attr >> 16) == 0o100644
+            assert load_presets_from_paths([zip_path]) == presets
 
     def test_http_store_roundtrip_with_api_key(self, monkeypatch):
         import urllib.error
