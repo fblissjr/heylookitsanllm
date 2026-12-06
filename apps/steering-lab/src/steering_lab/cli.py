@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from .anatomy import ANATOMY_DIR, write_demo_anatomy_runs
 from .bank import SpanBank, build_packs_from_bank, create_demo_bank, load_vector_spec
 from .chain_lens import (
     LinearDemoMTPAdapter,
@@ -52,6 +53,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_demo.add_argument("--out", required=True, help="Output directory for demo bank")
     p_demo.add_argument("--dim", type=int, default=64)
     p_demo.add_argument("--seed", type=int, default=42)
+
+    p_demo_anat = sub.add_parser(
+        "demo-anatomy",
+        help="Write synthetic demo_baseline_v1.json and demo_steered_v1.json captures (zero GPU)",
+    )
+    p_demo_anat.add_argument(
+        "--out",
+        default=str(ANATOMY_DIR),
+        help="Output directory for anatomy JSON captures (default: apps/steering-lab/data/anatomy)",
+    )
 
     p_cap = sub.add_parser("capture", help="Capture multi-layer raw spans from a live MLX model")
     p_cap.add_argument("--model", required=True, help="Model ID or local directory")
@@ -115,6 +126,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_serve.add_argument("--port", type=int, default=8111)
     p_serve.add_argument("--bank", help="SpanBank directory to open at startup")
     p_serve.add_argument("--vectors", help="Built vector packs root directory")
+    p_serve.add_argument("--anatomy-dir", help="Directory containing heylook_anatomy_v1 JSON captures")
     p_serve.add_argument("--model", help="Default model ID/path shown in Load control (loaded lazily)")
 
     args = parser.parse_args(argv)
@@ -132,6 +144,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.cmd == "demo-anatomy":
+        written = write_demo_anatomy_runs(Path(args.out))
+        print(json.dumps({"out": str(args.out), "files": [str(p) for p in written]}, indent=2))
         return 0
 
     if args.cmd == "build":
@@ -270,6 +287,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         state = LabState(
             bank_dir=Path(args.bank) if args.bank else None,
             vectors_dir=Path(args.vectors) if args.vectors else None,
+            anatomy_dir=Path(args.anatomy_dir) if args.anatomy_dir else None,
             default_model_path=default_model,
         )
         app = create_app(state, enable_access_gate=True)

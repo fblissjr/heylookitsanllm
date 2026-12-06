@@ -226,6 +226,10 @@ code {
 .pill--muted { color: var(--muted); }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   padding: 6px 12px;
   border-radius: 7px;
   border: 1px solid var(--border);
@@ -233,6 +237,7 @@ code {
   color: var(--text);
   font-size: 0.84rem;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
 }
 

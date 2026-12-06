@@ -317,5 +317,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/steering-anatomy/
 ORIGINAL_REQUEST.md

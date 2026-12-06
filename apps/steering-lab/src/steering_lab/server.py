@@ -19,6 +19,13 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .anatomy import (
+    ANATOMY_DIR,
+    get_anatomy_token,
+    list_anatomy_runs,
+    load_anatomy_run,
+    strip_run_tokens,
+)
 from .bank import (
     SpanBank,
     build_packs_from_bank,
@@ -142,11 +149,13 @@ class LabState:
         runtime: Optional[SteeringLabRuntime] = None,
         bank_dir: Optional[Path] = None,
         vectors_dir: Optional[Path] = None,
+        anatomy_dir: Optional[Path] = None,
         default_model_path: Optional[str] = None,
     ) -> None:
         self.runtime = runtime or SteeringLabRuntime()
         self.bank_dir: Optional[Path] = bank_dir
         self.vectors_dir: Optional[Path] = vectors_dir
+        self.anatomy_dir: Path = Path(anatomy_dir) if anatomy_dir is not None else ANATOMY_DIR
         self.default_model_path = default_model_path
         if bank_dir is not None and Path(bank_dir).is_dir():
             self.load_bank(Path(bank_dir))
@@ -405,6 +414,39 @@ def create_app(state: Optional[LabState] = None, *, enable_access_gate: bool = T
         if idx_file.is_file():
             return FileResponse(str(idx_file))
         return HTMLResponse("<h1>MLX Steering Lab</h1><p>UI directory missing.</p>")
+
+    @app.get("/anatomy", response_class=HTMLResponse)
+    def anatomy_page() -> Any:
+        anat_file = UI_DIR / "anatomy.html"
+        if anat_file.is_file():
+            return FileResponse(str(anat_file))
+        return HTMLResponse("<h1>Anatomy Explorer</h1><p>anatomy.html missing.</p>")
+
+    @app.get("/api/anatomy/runs")
+    def get_anatomy_runs() -> dict[str, Any]:
+        runs = list_anatomy_runs(lab.anatomy_dir)
+        return {"runs": runs, "count": len(runs)}
+
+    @app.get("/api/anatomy/runs/{run_id}")
+    def get_anatomy_run(run_id: str, include_tokens: int = 1) -> dict[str, Any]:
+        try:
+            run = load_anatomy_run(run_id, anatomy_dir=lab.anatomy_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not include_tokens:
+            return strip_run_tokens(run)
+        return run
+
+    @app.get("/api/anatomy/runs/{run_id}/token/{prompt_id}/{idx}")
+    def get_anatomy_run_token(run_id: str, prompt_id: str, idx: int) -> dict[str, Any]:
+        try:
+            return get_anatomy_token(run_id, prompt_id, idx, anatomy_dir=lab.anatomy_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, KeyError, IndexError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:

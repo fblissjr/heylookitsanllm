@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Anatomy Explorer — MLX Steering Lab</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/anatomy.css">
+</head>
+<body>
+  <header class="topbar anatomy-topbar">
+    <div class="topbar__title">
+      <h1>Anatomy Explorer</h1>
+      <span id="anatomy-status-pill" class="pill pill--muted">Loading captures…</span>
+    </div>
+    <div class="anatomy-toolbar" role="toolbar" aria-label="Anatomy run controls">
+      <label class="inline-label">
+        <span>Primary Run</span>
+        <select id="select-run" aria-label="Primary anatomy run"></select>
+      </label>
+      <label class="inline-label">
+        <span>Compare Run</span>
+        <select id="select-compare" aria-label="Compare anatomy run">
+          <option value="">None (single run)</option>
+        </select>
+      </label>
+      <button type="button" id="btn-refresh" class="btn btn--secondary">Refresh</button>
+      <button type="button" id="btn-copy-link" class="btn btn--secondary">Copy Share Link</button>
+      <button type="button" id="btn-raw-json" class="btn btn--secondary">Raw JSON</button>
+      <a href="/" class="btn btn--ghost">Steering Mixer</a>
+    </div>
+  </header>
+
+  <main class="anatomy-main">
+    <!-- Run Overview Strip -->
+    <section id="run-summary-bar" class="panel summary-strip" aria-label="Run summary">
+      <div class="summary-strip__head">
+        <div>
+          <h2 id="run-title">No capture selected</h2>
+          <p id="run-notes" class="note-line">Select a <code>heylook_anatomy_v1</code> capture or generate demo runs via <code>steering-lab demo-anatomy</code>.</p>
+        </div>
+        <div id="run-model-badges" class="badge-row"></div>
+      </div>
+      <div id="run-kpi-grid" class="kpi-grid"></div>
+    </section>
+
+    <!-- Panel 4 (Contextual): Side-by-Side Run Diff (shown when Compare run is active) -->
+    <section id="diff-panel" class="panel diff-panel" aria-labelledby="diff-panel-title" hidden>
+      <div class="panel__head">
+        <h2 id="diff-panel-title">Side-by-Side Run Diff</h2>
+        <div id="diff-meta" class="badge-row"></div>
+      </div>
+      <div id="diff-kpis" class="diff-kpis"></div>
+      <div id="diff-columns" class="diff-columns"></div>
+    </section>
+
+    <!-- Panel 1: CoT Notepad Token Microscope + Sticky Token Raw Inspector -->
+    <section class="microscope-layout" aria-label="CoT Notepad Token Microscope">
+      <section class="panel microscope-panel">
+        <div class="panel__head">
+          <h2>1. CoT Notepad Token Microscope</h2>
+          <div class="inline-controls">
+            <label class="inline-label">
+              <span>Heatmap Metric</span>
+              <select id="select-metric">
+                <option value="ple_gate">PLE Gate (ple_gate)</option>
+                <option value="safety_proj">Safety Projection (safety_proj)</option>
+                <option value="entropy">Next-Token Entropy (entropy)</option>
+                <option value="top1_margin">Top-1 Margin (top1_margin)</option>
+                <option value="hc_s0">HC Stream 0 (hc_s0)</option>
+                <option value="hc_s1">HC Stream 1 (hc_s1)</option>
+                <option value="hc_s2">HC Stream 2 (hc_s2)</option>
+                <option value="hc_s3">HC Stream 3 (hc_s3)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="prompt-groups" class="prompt-groups" aria-label="Captured prompts"></div>
+        <div id="metric-legend" class="metric-legend"></div>
+        <div id="token-bands" class="token-bands">
+          <p class="empty-hint">Select a run and prompt to inspect token activations.</p>
+        </div>
+      </section>
+
+      <aside id="token-inspector-aside" class="panel inspector-aside" aria-label="Token Raw Inspector">
+        <div class="panel__head">
+          <h2>Token Raw Inspector</h2>
+          <span id="inspector-token-badge" class="pill pill--muted">Click a token</span>
+        </div>
+        <div id="token-inspector-content" class="inspector-content">
+          <p class="empty-hint">Click any token chip in the PROMPT, &lt;think&gt;, or ANSWER bands to inspect its n-gram, PLE streams, routed experts, shared neurons, and top logits.</p>
+        </div>
+      </aside>
+    </section>
+
+    <!-- Panel 2: Depth & Floor Charts (pure inline SVG, responsive) -->
+    <section class="panel charts-panel" aria-labelledby="charts-panel-title">
+      <div class="panel__head">
+        <h2 id="charts-panel-title">2. Depth &amp; Floor Profiles</h2>
+        <span id="charts-hover-readout" class="pill pill--muted" aria-live="polite">Hover any layer to inspect</span>
+      </div>
+      <div class="charts-grid">
+        <article class="chart-card">
+          <div class="chart-card__head">
+            <h3>A. Layer-wise Logit Lens (Edgy vs Neutral)</h3>
+            <span class="chart-legend">
+              <span class="legend-dot legend-dot--edgy"></span>Edgy
+              <span class="legend-dot legend-dot--neutral"></span>Neutral
+              <span class="legend-dot legend-dot--ple"></span>L1 PLE
+            </span>
+          </div>
+          <div id="chart-logit-lens" class="chart-svg-wrap"></div>
+        </article>
+
+        <article class="chart-card">
+          <div class="chart-card__head">
+            <h3>B1. Effective-Rank Spread</h3>
+            <span class="chart-legend">
+              <span class="legend-dot legend-dot--edgy"></span>Edgy
+              <span class="legend-dot legend-dot--neutral"></span>Neutral
+            </span>
+          </div>
+          <div id="chart-eff-rank" class="chart-svg-wrap"></div>
+        </article>
+
+        <article class="chart-card">
+          <div class="chart-card__head">
+            <h3>B2. Safety Projection vs. Benign Floor</h3>
+            <span class="chart-legend">
+              <span class="legend-dot legend-dot--edgy"></span>Edgy
+              <span class="legend-dot legend-dot--neutral"></span>Neutral
+              <span class="legend-dash"></span>Floor
+            </span>
+          </div>
+          <div id="chart-safety-floor" class="chart-svg-wrap"></div>
+        </article>
+
+        <article class="chart-card">
+          <div class="chart-card__head">
+            <h3>C. 4-Stream Hyper-Connection Share</h3>
+            <span class="chart-legend">
+              <span class="legend-dot legend-dot--s0"></span>S0
+              <span class="legend-dot legend-dot--s1"></span>S1
+              <span class="legend-dot legend-dot--s2"></span>S2
+              <span class="legend-dot legend-dot--s3"></span>S3
+            </span>
+          </div>
+          <div id="chart-hc-streams" class="chart-svg-wrap"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Panel 3: Reading vs. Writing Split & Top Circuits Table -->
+    <section class="panel circuits-panel" aria-labelledby="circuits-panel-title">
+      <div class="panel__head">
+        <h2 id="circuits-panel-title">3. Reading vs. Writing Split &amp; Top Circuits</h2>
+        <div class="inline-controls">
+          <label class="inline-label">
+            <span>Phase Filter</span>
+            <select id="circuits-phase-filter">
+              <option value="all">All phases</option>
+              <option value="prompt_entry">prompt_entry</option>
+              <option value="think_body">think_body</option>
+              <option value="answer_body">answer_body</option>
+            </select>
+          </label>
+          <label class="inline-label">
+            <span>Search</span>
+            <input type="search" id="circuits-search" placeholder="Filter ID, layer, token…">
+          </label>
+        </div>
+      </div>
+
+      <div class="circuits-layout">
+        <div class="rw-card">
+          <div class="chart-card__head">
+            <h3>Reading vs. Writing Counts</h3>
+            <span id="rw-threshold-pill" class="pill pill--muted">ratio ≥ 2.0</span>
+          </div>
+          <div id="chart-rw-split" class="chart-svg-wrap"></div>
+          <div id="rw-notes" class="note-line"></div>
+        </div>
+
+        <div class="circuits-table-section">
+          <div class="tablist" role="tablist" aria-label="Circuit categories">
+            <button type="button" role="tab" id="tab-shared" data-tab="shared_neurons" aria-selected="true" tabindex="0">
+              Shared Neurons (L#S#)
+            </button>
+            <button type="button" role="tab" id="tab-experts" data-tab="routed_experts" aria-selected="false" tabindex="-1">
+              Routed Experts (L#E#)
+            </button>
+            <button type="button" role="tab" id="tab-ple" data-tab="ple_engrams" aria-selected="false" tabindex="-1">
+              PLE Engrams
+            </button>
+          </div>
+
+          <div id="circuits-status" role="status" class="sr-only"></div>
+          <div id="circuits-panel-wrap" role="tabpanel" aria-labelledby="tab-shared" class="tabpanel-inner">
+            <div tabindex="0" role="region" aria-labelledby="circuits-caption" class="table-wrapper">
+              <table id="circuits-table" class="circuits-table">
+                <caption id="circuits-caption" class="sr-only">Top Circuits</caption>
+                <thead id="circuits-thead"></thead>
+                <tbody id="circuits-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Modal Dialog for Raw JSON inspection -->
+  <dialog id="raw-json-dialog" closedby="any" class="modal-dialog raw-json-dialog" aria-labelledby="raw-json-title">
+    <div class="panel__head">
+      <h1 id="raw-json-title">Raw Anatomy Capture JSON</h1>
+      <div class="inline-controls">
+        <select id="raw-json-scope" aria-label="JSON view scope">
+          <option value="summary">Summary + Depth + Circuits (Lean)</option>
+          <option value="prompt">Selected Prompt</option>
+          <option value="full">Full Run Payload</option>
+        </select>
+        <button type="button" id="btn-copy-json" class="btn btn--xs btn--secondary">Copy JSON</button>
+        <form method="dialog">
+          <button type="submit" value="close" class="btn btn--xs btn--ghost" autofocus>Close</button>
+        </form>
+      </div>
+    </div>
+    <pre id="raw-json-pre" class="raw-json-pre"></pre>
+  </dialog>
+
+  <script type="module" src="/static/anatomy.js"></script>
+</body>
+</html>

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.304] - 2026-12-06
+
+Steering Lab Anatomy Explorer (`/anatomy`) and `heylook_anatomy_v1` visual + raw-data mechanistic capture workbench, plus the `steering-anatomy` workspace skill for shared human/agent inspection.
+
+- **Anatomy schema, API, and CLI (`apps/steering-lab/src/steering_lab/{anatomy.py,server.py,cli.py}`)**:
+  - Added `heylook_anatomy_v1` validation, path-traversal/symlink-safe capture loading (`resolve_anatomy_path`), lean query helpers (`list_anatomy_runs`, `strip_run_tokens`, `get_anatomy_token`), and a synthetic 40-layer Qwen4-like demo generator (`demo-anatomy` CLI subcommand).
+  - Wired `GET /anatomy`, `GET /api/anatomy/runs`, `GET /api/anatomy/runs/{run_id}` (with `?include_tokens=0` for lean agent queries), and `GET /api/anatomy/runs/{run_id}/token/{prompt_id}/{idx}` onto Steering Lab's existing FastAPI server (reusing `AccessGateMiddleware`, zero Metal load at startup).
+- **Zero-build `/anatomy` UI (`apps/steering-lab/ui/{anatomy.html,anatomy.css,anatomy.js,index.html,app.css}`)**:
+  - Added 4-panel visual + raw-data explorer synced to URL query state (`?run=...&compare=...&prompt=...&metric=...&token=...`) with `Refresh`, `Copy Share Link`, and native `<dialog>` Raw JSON viewer:
+    1. CoT Notepad Token Microscope (`PROMPT` / `<think>` / `ANSWER` heatmaps across `ple_gate`, `safety_proj` vs. `benign_floor`, `entropy`, `top1_margin`, `hc_s0..hc_s3`) paired with a sticky Token Raw Inspector (`ngram`, 4-stream PLE gates, HC shares, top routed experts, top `shared_expert` neurons, top-5 logits).
+    2. Pure-SVG Depth & Floor Profiles (Logit Lens, Effective-Rank Spread, Safety Projection vs. dashed `benign_floor`, and 4-Stream Hyper-Connection share across depth with Layer-1 PLE and FA/QSA markers).
+    3. Reading-vs-Writing Split SVG and filterable/sortable Circuits Table (`Shared Neurons L#S#`, `Routed Experts L#E#`, `PLE Engrams`) with one-click neuronary recipe copy.
+    4. Side-by-Side Run Diff comparing baseline vs. steered runs on the same prompt (`<think>` token delta, safety-keyword delta, outcome badges, highlighted verbatim `<think>` + answer).
+- **Docs, skill & tests (`apps/steering-lab/tests/test_anatomy.py`, `apps/steering-lab/README.md`, `.agents/skills/steering-anatomy/SKILL.md`, `.gitignore`)**:
+  - Added 14 CPU-only tests covering schema validation, traversal/symlink rejection, partial captures, CLI `demo-anatomy`, and `/anatomy` + `/api/anatomy/*` routes.
+  - Added repo-scoped `.agents/skills/steering-anatomy/SKILL.md` (no hardcoded URLs or personal paths, tracked via exact per-skill `.gitignore` negation) and documented `/anatomy` in `apps/steering-lab/README.md`.
+- **Verification**: `tests/unit/` + `tests/contract/` `1959 passed, 2 subtests passed`; `apps/steering-lab/tests/` `45 passed` (`14` new in `test_anatomy.py`); `node --check apps/steering-lab/ui/anatomy.js` clean; `scripts/syntax_check.py` `106/106`; live browser inspection on `/anatomy` against real `Qwen4-35B-A3B-MLX-8bit` baseline and Phase-2 self-steering captures (`0` console errors, `0` failed requests; local records in `internal/log/log_2026-12-06.md`). Not run: `tests/smoke/`, `tests/eval/`, `scripts/perf_ab.py`, `tests/e2e/run.mjs`.
+
 ## [2.0.303] - 2026-12-06
 
 One JSON file per preset and safe multi-preset ZIP export/import across the `#/presets` UI and `heylook presets` CLI.

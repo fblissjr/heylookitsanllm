@@ -15,8 +15,9 @@ See [docs/steering_lab_guide.md](../../docs/steering_lab_guide.md) for the full 
 | `src/steering_lab/corpora.py` | Starter contrastive text + vision corpora and capability hold prompts (math/code/JSON) |
 | `src/steering_lab/runtime.py` | White-box MLX steering runtime: dynamic `FA`/`GDN` layer mapping, unrolled verify bypass guard + per-position `</think>` phase masking, `KL` + 4-gram loop telemetry, seed-locked multi-arm sweeps, and teacher-forced span capture |
 | `src/steering_lab/cli.py` | CLI for `capture`, `build`, `inspect-bank`, `xray`, `chain-lens`, `demo-bank`, and `serve` |
-| `src/steering_lab/server.py` | Local FastAPI + SSE lab server (default port `8111`, never collides with `heylook` on `:8000`/`:42193`) |
-| `ui/` | Zero-build vanilla HTML/CSS/JS workbench (multi-slider mixer, geometry/X-ray bench, token heatmap microscope, side-by-side sweep strip) |
+| `src/steering_lab/anatomy.py` | `heylook_anatomy_v1` schema validation, lean query helpers (`list_anatomy_runs`, `strip_run_tokens`, `get_anatomy_token`), and synthetic demo generator for `/anatomy` |
+| `src/steering_lab/server.py` | Local FastAPI + SSE lab server (default port `8111`, never collides with `heylook` on `:8000`/`:42193`), serving both `/` (Mixer) and `/anatomy` (`/api/anatomy/*`) |
+| `ui/` | Zero-build vanilla HTML/CSS/JS workbench (`index.html` multi-slider mixer / X-ray / Chain Lens + `anatomy.html` CoT notepad token microscope, depth & floor SVGs, reading-vs-writing circuits table, and side-by-side run diff) |
 | `tests/` | CPU-only test suite covering all math invariants, bank/X-ray I/O, synthetic hybrid GDN+FA runtime + verify parity, and FastAPI endpoints (zero 28 GB GPU load) |
 
 ## Quickstart (Using Root `heylookitsanllm` Environment)
