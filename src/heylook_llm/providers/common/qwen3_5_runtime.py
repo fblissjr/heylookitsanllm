@@ -21,7 +21,9 @@ and the Qwen3-VL vision tower, so it takes the vision fast path and the packed
 kernel from here. Its decoder layout differs (hyper-connection streams, sparse
 attention with an indexer, an n-gram embedding layer), so the verify binding
 and the suffix-embed shortcut are never attempted on it: see
-``_bind_qwen4_shared``.
+``_bind_qwen4_shared``. Its own verify gets one change, ``bind_qwen4_hc_verify``:
+the hyper-connection's projections stay on MLX's quantized matmul at verify
+widths where a load-time check proves that row-exact.
 """
 
 from functools import lru_cache
@@ -42,6 +44,17 @@ PATCH_GDN_PACKED_STATES = "heylook#qwen3_5-gdn-packed-states"
 _PATCH_VERIFY = "heylook#qwen3_5-verify"
 _PATCH_LOGITS = "heylook#qwen3_5-logits"
 _PATCH_ARGMAX = "heylook#qwen3_5-argmax"
+PATCH_QWEN4_HC_VERIFY = "heylook#qwen4-hc-verify"
+QWEN4_HC_PARAMS = ("self", "module", "hidden_states")
+# The projections of one hyper-connection module; the output mixer has no
+# ``block_inject_weight``.
+QWEN4_HC_PROJECTIONS = (
+    "input_mix_weight_down",
+    "input_mix_weight_up",
+    "block_inject_weight",
+)
+QWEN4_HC_ROWS_ATTR = "_heylook_hc_plain_rows"
+QWEN4_HC_DTYPE_ATTR = "_heylook_hc_plain_dtype"
 
 GDN_WITH_STATES_PARAMS = (
     "q",
@@ -943,18 +956,211 @@ def bind_qwen3_5_vision(model) -> bool:
     return True
 
 
+class _PlainProjections:
+    """Stands in for upstream's verifier as ``self`` inside its own
+    ``_hyper_connection``, so that body runs unchanged with every projection
+    on the layer's own call (MLX's quantized matmul)."""
+
+    @staticmethod
+    def _linear(linear, x):
+        return linear(x)
+
+
+_PLAIN_PROJECTIONS = _PlainProjections()
+
+
+def _qwen4_verifier():
+    """Upstream's Qwen4 forward instance and its class, or ``(None, None)``."""
+    try:
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return None, None
+    verifier = getattr(q4, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
+    return verifier, (type(verifier) if verifier is not None else None)
+
+
+def install_qwen4_hc_plain_verify() -> bool:
+    """Wrap upstream's Qwen4 ``_hyper_connection`` once, process-wide.
+
+    The wrapper changes nothing for a module that ``bind_qwen4_hc_verify`` has
+    not stamped: it is the stamp, set per loaded model after that model's own
+    check, that selects the plain path, and only for a single row of batch, at
+    a verify width the check covered, in the activation dtype it ran in (MLX
+    picks its kernel by dtype too).
+    """
+    verifier, cls = _qwen4_verifier()
+    upstream = getattr(cls, "_hyper_connection", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_HC_VERIFY:
+        return True
+    if (
+        not callable(upstream)
+        or tuple(inspect.signature(upstream).parameters) != QWEN4_HC_PARAMS
+    ):
+        if cls is not None:
+            logging.warning(
+                "%s stood down: qwen4_exp verifier _hyper_connection signature changed",
+                PATCH_QWEN4_HC_VERIFY,
+            )
+        return False
+
+    def _hyper_connection(self, module, hidden_states):
+        rows = getattr(module, QWEN4_HC_ROWS_ATTR, 0)
+        checked = getattr(module, QWEN4_HC_DTYPE_ATTR, None)
+        if (
+            rows
+            and checked is not None
+            and getattr(hidden_states, "ndim", 0) == 3
+            and hidden_states.shape[0] == 1
+            and 1 < hidden_states.shape[1] <= rows
+            and hidden_states.dtype == checked
+        ):
+            return upstream(_PLAIN_PROJECTIONS, module, hidden_states)
+        return upstream(self, module, hidden_states)
+
+    _hyper_connection._heylook_patch = PATCH_QWEN4_HC_VERIFY
+    _hyper_connection._heylook_upstream = upstream
+    cls._hyper_connection = _hyper_connection
+    return True
+
+
+def _qwen4_hc_modules(lm) -> list:
+    inner = getattr(lm, "model", None)
+    modules = []
+    for layer in getattr(inner, "layers", None) or ():
+        for name in ("attn_hyper_connection", "mlp_hyper_connection"):
+            module = getattr(layer, name, None)
+            if module is not None:
+                modules.append(module)
+    mixer = getattr(inner, "hyper_connection_mixer", None)
+    if mixer is not None:
+        modules.append(mixer)
+    return modules
+
+
+def _qwen4_hc_exact_rows(verifier, upstream, modules, max_rows: int = MAX_VERIFY_T):
+    """``(rows, dtype)``: the widest verify, up to ``max_rows``, at which the
+    plain path gives every module the same bits as upstream's single-row path,
+    and the activation dtype that was checked. ``(0, None)`` when none.
+
+    Which Metal kernel MLX's quantized matmul picks depends on the row count,
+    the layer's shape and bit width, and the GPU generation, so "row-exact" is
+    a property of this checkpoint on this MLX build and machine, not of the
+    architecture. It is therefore measured, on every module: each row of a
+    random input through upstream's own single-token path (what sequential
+    decode computes) against the same rows together through the plain path.
+    A kernel that mixes rows differs on random data. The input is in the
+    activation dtype, read off the module's norm weight: a quantized layer's
+    ``scales`` are integers in the fp modes. Anything unexpected, including an
+    upstream body that needs more of ``self`` than ``_linear``, reads as 0 and
+    leaves upstream's dispatch in place.
+    """
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    def outputs(result):
+        return result if isinstance(result, tuple) else (result,)
+
+    dtype = None
+    try:
+        per_width = {rows: [] for rows in range(MIN_VERIFY_T, max_rows + 1)}
+        for index, module in enumerate(modules):
+            projections = [
+                module[name] for name in QWEN4_HC_PROJECTIONS if name in module
+            ]
+            if not projections or not all(
+                isinstance(p, nn.QuantizedLinear) for p in projections
+            ):
+                return 0, None
+            module_dtype = module.hc_norm.weight.dtype
+            # ``Dtype == None`` raises in MLX, so no membership test here.
+            if not mx.issubdtype(module_dtype, mx.floating) or (
+                dtype is not None and dtype != module_dtype
+            ):
+                return 0, None
+            dtype = module_dtype
+            dims = int(module.hc_count) * int(module.hidden_size)
+            # A private key: the global generator belongs to sampling.
+            hidden = mx.random.normal(
+                (1, max_rows, dims), key=mx.random.key(0x51E4 + index)
+            ).astype(dtype)
+            single = [
+                outputs(upstream(verifier, module, hidden[:, i : i + 1]))
+                for i in range(max_rows)
+            ]
+            for rows, checks in per_width.items():
+                together = outputs(upstream(_PLAIN_PROJECTIONS, module, hidden[:, :rows]))
+                for slot, got in enumerate(together):
+                    want = mx.concatenate([single[i][slot] for i in range(rows)], axis=1)
+                    checks.append(mx.array_equal(got, want))
+        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
+        mx.eval(list(verdicts.values()))
+    except Exception as exc:  # noqa: BLE001 - any surprise means "not proven"
+        logging.info("%s not bound: row check raised %r", PATCH_QWEN4_HC_VERIFY, exc)
+        return 0, None
+    exact = 0
+    for rows in sorted(verdicts):
+        if not bool(verdicts[rows].item()):
+            break
+        exact = rows
+    return exact, (dtype if exact else None)
+
+
+def bind_qwen4_hc_verify(lm) -> bool:
+    """Keep a Qwen4 model's hyper-connection projections on MLX's quantized
+    matmul during a multi-position verify, where that is bit-identical to
+    sequential decode.
+
+    Upstream's verifier sends every projection through exact-arithmetic
+    kernels once there is more than one position. For the hyper-connection's
+    three small projections that costs a fixed amount per call, paid on every
+    hyper-connection of every layer, and it is what made a two-position
+    verify cost nearly two decode steps. On the checkpoints checked, MLX's own
+    matmul is already row-exact for these shapes at verify widths, and
+    upstream's dispatch was the one that drifted from sequential decode
+    (``sharp_edges.md``, Qwen4 hyper-connection verify). The stamp is per module and
+    per loaded model, so another Qwen4 checkpoint in the process is judged by
+    its own check.
+    """
+    modules = _qwen4_hc_modules(lm)
+    if not modules or not install_qwen4_hc_plain_verify():
+        return False
+    verifier, cls = _qwen4_verifier()
+    upstream = getattr(cls._hyper_connection, "_heylook_upstream", None)
+    if upstream is None:
+        return False
+    rows, dtype = _qwen4_hc_exact_rows(verifier, upstream, modules)
+    for module in modules:
+        setattr(module, QWEN4_HC_ROWS_ATTR, rows)
+        setattr(module, QWEN4_HC_DTYPE_ATTR, dtype)
+    if rows < MIN_VERIFY_T:
+        logging.info(
+            "%s not bound: the plain path is not row-exact on this checkpoint",
+            PATCH_QWEN4_HC_VERIFY,
+        )
+        return False
+    logging.info(
+        "%s bound: row-exact up to %d verify positions in %s",
+        PATCH_QWEN4_HC_VERIFY,
+        rows,
+        dtype,
+    )
+    return True
+
+
 def _bind_qwen4_shared(model, lm) -> bool:
-    """Bind the two pieces a Qwen4 model shares with Qwen 3.5, and nothing else.
+    """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own
+    hyper-connection verify path, and nothing else.
 
     The vision tower subclasses Qwen3-VL's, and the gated-delta layers call the
     same ``gated_delta_update_with_states`` this module replaces, which only
-    runs when a speculative verify asks for state snapshots. The verify
-    binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's decoder
-    layout and stay off.
+    runs when a speculative verify asks for state snapshots. The Qwen 3.5
+    verify binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's
+    decoder layout and stay off.
     """
     gdn_ok = install_qwen3_5_packed_gdn_with_states()
     vision_ok = bind_qwen3_5_vision(model)
-    bound = bool(gdn_ok or vision_ok)
+    hc_ok = bind_qwen4_hc_verify(lm)
+    bound = bool(gdn_ok or vision_ok or hc_ok)
     if bound:
         lm._heylook_qwen4_runtime = True
     return bound

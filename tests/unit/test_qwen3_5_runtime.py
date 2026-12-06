@@ -407,3 +407,118 @@ def test_native_8bit_qmv_for_t_env_overrides(monkeypatch):
     assert gemma4_runtime.native_8bit_qmv_beats_hoisted_for_t(lin, 4) is False
     monkeypatch.delenv("HEYLOOK_8BIT_QMV")
     gemma4_runtime._NATIVE_8BIT_QMV_FOR_T_CACHE.clear()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_qwen4_hc_verify_takes_the_plain_path_only_where_the_row_check_passed(monkeypatch):
+    """A stamped module uses the layer's own matmul only for one batch row, at
+    a width and in the dtype its check covered, and is bit-identical there to
+    upstream's single-row path; a projection that is not row-exact lowers the
+    stamp instead of being trusted.
+
+    Whether MLX's real kernels are row-exact depends on the machine, so the
+    projections here are stand-ins that are row-exact by construction: the
+    check MUST then pass at every width, which is what lets this test fail if
+    the check breaks and quietly returns 0."""
+    from mlx_vlm.models.qwen4_exp import language as q4
+
+    rt = qwen3_5_runtime
+    verifier = q4._QWEN4_BATCH_INVARIANT_FORWARD
+    cls = type(verifier)
+    # Registered first so pytest puts upstream's method back afterwards.
+    monkeypatch.setattr(cls, "_hyper_connection", cls._hyper_connection)
+
+    class _RowExact(nn.QuantizedLinear):
+        def __call__(self, x):
+            rows = [nn.QuantizedLinear.__call__(self, x[:, i : i + 1]) for i in range(x.shape[1])]
+            return mx.concatenate(rows, axis=1)
+
+    class _RowDependent(_RowExact):
+        def __call__(self, x):
+            return _RowExact.__call__(self, x) + (1.0 if x.shape[1] > 3 else 0.0)
+
+    cfg = SimpleNamespace(hc_count=4, hidden_size=64, hc_lowrank=64, rms_norm_eps=1e-6)
+
+    def make_lm(seed, projection_cls=_RowExact, **quantize):
+        mx.random.seed(seed)
+        modules = [
+            q4.Qwen4ExpGatedResidual(cfg),
+            q4.Qwen4ExpGatedResidual(cfg),
+            q4.Qwen4ExpGatedResidual(cfg, use_combine=False),
+        ]
+        for module in modules:
+            nn.quantize(module, **(quantize or {"group_size": 64, "bits": 8}))
+            module.set_dtype(mx.bfloat16)
+            for name in rt.QWEN4_HC_PROJECTIONS:
+                if name in module and projection_cls is not None:
+                    module[name].__class__ = projection_cls
+            mx.eval(module.parameters())
+        layer = SimpleNamespace(attn_hyper_connection=modules[0], mlp_hyper_connection=modules[1])
+        lm = SimpleNamespace(model=SimpleNamespace(layers=[layer], hyper_connection_mixer=modules[2]))
+        return lm, modules
+
+    plain_calls = []
+    real_plain = rt._PlainProjections._linear
+
+    def spy(linear, x):
+        plain_calls.append(x.shape[1])
+        return real_plain(linear, x)
+
+    monkeypatch.setattr(rt._PlainProjections, "_linear", staticmethod(spy))
+
+    lm, modules = make_lm(0)
+    assert rt.bind_qwen4_hc_verify(lm) is True
+    assert cls._hyper_connection._heylook_patch == rt.PATCH_QWEN4_HC_VERIFY
+    upstream = cls._hyper_connection._heylook_upstream
+    assert all(getattr(m, rt.QWEN4_HC_ROWS_ATTR) == rt.MAX_VERIFY_T for m in modules)
+    assert all(getattr(m, rt.QWEN4_HC_DTYPE_ATTR) == mx.bfloat16 for m in modules)
+    assert rt.bind_qwen4_hc_verify(lm) is True  # a second bind wraps nothing twice
+    assert cls._hyper_connection._heylook_upstream is upstream
+
+    def as_tuple(result):
+        return result if isinstance(result, tuple) else (result,)
+
+    hidden = mx.random.normal((1, 8, 256), key=mx.random.key(7)).astype(mx.bfloat16)
+    for module in modules:
+        single = [as_tuple(upstream(verifier, module, hidden[:, i : i + 1])) for i in range(8)]
+        for width in range(1, 9):
+            plain_calls.clear()
+            got = as_tuple(verifier._hyper_connection(module, hidden[:, :width]))
+            assert bool(plain_calls) == (width > 1), width
+            for slot, value in enumerate(got):
+                want = mx.concatenate([single[i][slot] for i in range(width)], axis=1)
+                assert mx.array_equal(value, want).item(), (width, slot)
+
+    # Upstream's dispatch, always: two batch rows, a dtype the check did not
+    # run in, and a module nobody stamped.
+    plain_calls.clear()
+    verifier._hyper_connection(modules[0], mx.concatenate([hidden[:, :2], hidden[:, 2:4]], axis=0))
+    verifier._hyper_connection(modules[0], hidden[:, :2].astype(mx.float32))
+    _, fresh = make_lm(1)
+    verifier._hyper_connection(fresh[0], hidden[:, :2])
+    assert plain_calls == []
+
+    # One projection whose output depends on how many rows share the call,
+    # from four rows up: the stamp stops at three, for every module.
+    lm_bad, bad = make_lm(2)
+    bad[0].block_inject_weight.__class__ = _RowDependent
+    assert rt.bind_qwen4_hc_verify(lm_bad) is True
+    assert all(getattr(m, rt.QWEN4_HC_ROWS_ATTR) == 3 for m in bad)
+    for width, expected in ((3, True), (4, False)):
+        plain_calls.clear()
+        verifier._hyper_connection(bad[1], hidden[:, :width])
+        assert bool(plain_calls) == expected, width
+
+    # An fp-mode layer's scales are integers; the check still runs in the
+    # activation dtype (the stand-ins make its outcome certain).
+    lm_fp4, fp4 = make_lm(3, mode="mxfp4")
+    assert fp4[0].input_mix_weight_down.scales.dtype == mx.uint8
+    assert rt.bind_qwen4_hc_verify(lm_fp4) is True
+    assert getattr(fp4[0], rt.QWEN4_HC_DTYPE_ATTR) == mx.bfloat16
+
+    # Unquantized projections were never measured: not bound.
+    unquantized = q4.Qwen4ExpGatedResidual(cfg)
+    lm_plain = SimpleNamespace(model=SimpleNamespace(layers=[], hyper_connection_mixer=unquantized))
+    assert rt.bind_qwen4_hc_verify(lm_plain) is False
+    assert getattr(unquantized, rt.QWEN4_HC_ROWS_ATTR) == 0

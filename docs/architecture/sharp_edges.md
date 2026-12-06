@@ -44,7 +44,8 @@ to it, so the headings stay stable as anchors.
   [logits shape](#logits-processor-shape), [tokenizers](#tokenizers-and-stop-tokens),
   [reasoning parsers](#reasoning-parsers),
   [template ladders](#template-ladders), [latency checks](#streaming-latency-checks),
-  [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache)
+  [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache),
+  [Qwen4 verify](#qwen4-hyper-connection-verify)
 - Repo conventions: [hand-copied lists](#hand-copied-constant-lists),
   [enforced rules](#enforced-rules-and-the-claude-allowlist), [docs layout](#docs-layout),
   [engine pins](#engine-pins-and-dependencies)
@@ -2289,6 +2290,49 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
 
 - **`BufferedRotatingKVCache` inherits from `RotatingKVCache` (`gemma4_runtime.py`, `gemma4_vision.py`, `v2.0.258`).**
   Upstream `BufferedRotatingKVCache` subclasses `RotatingKVCache`, so `isinstance(c, cs.RotatingKVCache)` in `_bind_speculative_verify_hidden` caught it and wrapped it in `_RotatingCacheTransaction`, whose `commit_rotating_prefix` returns `False` for subclasses and falls back to buffer copies/replay. Checking `not (isinstance(c, BufferedRotatingKVCache) and getattr(c, "keep", 0) == 0)` routes `BufferedRotatingKVCache` (`keep == 0`) to `SpeculativeCacheTransaction`'s O(1) `trim()` rollback while keeping plain `RotatingKVCache` on `_RotatingCacheTransaction`. In `gemma4_make_masks`, `use_bidirectional_attention` (`unpadded_b1`) must still gate `is_buf_rot and n == 1`, while keeping `not is_rotated` out of `native_window_bound` because both `RotatingKVCache._update_concat` and `BatchRotatingKVCache._update_concat` restore chronological order via `_temporal_order()` before SDPA runs on `N > 1` verification past `sliding_window`.
+
+### Qwen4 hyper-connection verify
+
+- **A two-position verify cost nearly two decode steps, and the MoE experts
+  were not why (`qwen3_5_runtime.py`, `bind_qwen4_hc_verify`, v2.0.302).**
+  Drafting on Qwen4 35B-A3B was slower than not drafting, and the first
+  reading blamed fan-out across the experts. Timing one verify by component
+  put nearly all of the jump from one position to two in the hyper-connection
+  step, with almost nothing added from two positions to four: a fixed cost,
+  not one that grows with tokens. Upstream's verifier sends every projection
+  through exact-arithmetic kernels once there is more than one position, so
+  that a verify reproduces sequential decode. The hyper-connection has three
+  small projections; two of them fail the shape guard of upstream's fast
+  kernel and take its singleton `gather_qmm` route, and the per-call overhead
+  is paid on every hyper-connection of every layer.
+- **MLX's own quantized matmul is already row-exact there, and upstream's
+  dispatch was the one that drifted.** With the three projections left on the
+  layer's own call, a verify matched sequential single-token decode bit for
+  bit: hidden states, greedy tokens and the cache left behind, at every
+  verify width, on short contexts and past the sparse-attention budget, and
+  on every captured projection call. Upstream's dispatch did not always: on
+  one reply it left hidden states off sequential decode at two positions
+  (same greedy tokens there), and the drafted reply parted from the undrafted
+  one later, as the chunking entry under Prompt cache says any rounding
+  difference on this model can.
+- **Why the guard is a measurement and not a rule about widths.** Which Metal
+  kernel MLX picks for a quantized matmul depends on the row count, the
+  layer's shape and bit width, and the GPU generation (`dispatch_qmm_t` in
+  MLX's `backend/metal/quantized.cpp`); a per-row kernel is row-exact and the
+  others are not. A parallel session's first guard was a fixed row limit read
+  off the result; the source says the limit moves with the machine and the
+  build. So `_qwen4_hc_exact_rows` checks every hyper-connection module of the
+  loaded model, each row through upstream's single-token path against the
+  rows together through the plain path, and stamps the widest width that
+  passed. The wrapper takes the plain path only for a stamped module, one
+  batch row, at a width within the stamp; anything else, an unquantized
+  checkpoint included, stays on upstream's dispatch. Sending every projection
+  of the forward through the plain path is faster still and is not exact from
+  four positions up, which is why the binding stops at the hyper-connection.
+- Records (local, unversioned): `internal/claude/qwen4/` `step_profile_q4.log`,
+  `hc_linear_bench_q4.log`, `verify_variants_q4.log`, `hc_exactness_q4.log`,
+  `drafted_divergence_q4.log`, `bound_q4.log`. Checked on the 8-bit checkpoint
+  with text prompts on one machine; a 4-bit copy and image prompts were not.
 
 ### Loop Contrastive Decoding (`loop_cd.py`, `v2.0.288`–`v2.0.292`)
 
