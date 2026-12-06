@@ -780,6 +780,10 @@ class ModelRouter:
                         setter = getattr(provider, "set_weight_patch_scale", None)
                         if callable(setter):
                             setter(fresh[key])
+                    elif key == "cot_thermostat_scale" and prev != fresh[key]:
+                        setter = getattr(provider, "set_cot_thermostat_scale", None)
+                        if callable(setter):
+                            setter(fresh[key])
 
     def _any_model_config(self, model_id: str):
         """The config entry for ``model_id`` regardless of ``enabled``."""

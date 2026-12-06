@@ -9,6 +9,7 @@ pipeline-parallel workers, and ``HEYLOOK_B1_RUNNER=0``.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 import os
 import time
@@ -485,8 +486,10 @@ def generate_b1(
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
+    cot_thermostat: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
+    from . import cot_thermostat as _cot_thermostat
     from . import loop_cd as _loop_cd
     from . import vlm_engine as _ve
     from .generation_core import generated_only
@@ -570,6 +573,12 @@ def generate_b1(
     draft_prefiller: Optional[StatefulDrafterPrefiller] = None
     spec_session: Optional[SpeculativeSession] = None
 
+    ct_ctx = (
+        cot_thermostat.session_from_criteria(thinking_budget or end_thinking_criteria)
+        if cot_thermostat is not None
+        else nullcontext(None)
+    )
+    ct_session = ct_ctx.__enter__()
     try:
         use_buf_rot = _should_use_buffered_rotating(lm, drafting=drafting)
         buf_size = (
@@ -592,6 +601,9 @@ def generate_b1(
             restored_drafter_last_hidden = None
             if b1_cache is not None:
                 salt = _ve.semantic_hash(raw_inputs, model, processor)
+                salt = _cot_thermostat.mix_thermostat_salt(
+                    salt, cot_thermostat, ct_session
+                )
                 lookup_res = b1_cache.lookup_full(
                     prompt_list,
                     extra_hash=salt,
@@ -899,6 +911,8 @@ def generate_b1(
             rope_deltas = _extract_rope_deltas(lm, gen_kwargs)
             mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
             first_tok = int(first_y.item())
+            if ct_session is not None:
+                ct_session.finish_prefill(first_tok)
 
             if b1_cache is not None and has_recurrent:
                 prompt_drafter_kw = (
@@ -1064,6 +1078,8 @@ def generate_b1(
                             pending_forced = forced_after
                     elif end_thinking_criteria is not None:
                         _track_end_thinking_criteria(end_thinking_criteria, tok)
+                    if ct_session is not None:
+                        ct_session.observe_token(tok)
 
                     is_last = generated + 1 >= max_tokens
                     if is_last:
@@ -1152,6 +1168,8 @@ def generate_b1(
                     if active_crit is None and end_thinking_criteria is not None:
                         for tok in toks:
                             _track_end_thinking_criteria(end_thinking_criteria, tok)
+                    if ct_session is not None and toks:
+                        ct_session.observe_tokens(toks)
 
                     steps: list[Optional[int]] = toks if toks else [None]
                     for idx, step_tok in enumerate(steps):
@@ -1168,6 +1186,7 @@ def generate_b1(
                         if is_final:
                             return
     finally:
+        ct_ctx.__exit__(None, None, None)
         if b1_cache is not None:
             if salt is not None and boundaries:
                 b1_cache.touch(prompt_list, boundaries, extra_hash=salt)

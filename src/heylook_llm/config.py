@@ -484,6 +484,24 @@ class MLXModelConfig(BaseModel):
             "model without reloading weights (clears prefix cache on change); "
             "inert without `weight_patch_path`."),
         json_schema_extra={"effect": EFFECT_APPLIES_LIVE, "ui": "advanced"})
+    cot_thermostat_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional path to a `heylook_cot_thermostat_v1` `.safetensors` "
+            "floor-safe Chain-of-Thought activation thermostat applied only "
+            "while inside a thinking block (exact 0.0 bypass once thinking "
+            "closes or when thinking is off). Relative paths in "
+            "model.heylook.toml resolve against the model folder; changing "
+            "this requires reload."),
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
+    cot_thermostat_scale: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description=(
+            "Live gain multiplier applied to `cot_thermostat_path` "
+            "(unset = 1.0, 0 = off / stock forward pass). Applies immediately "
+            "on a loaded model without reloading weights (clears prefix cache "
+            "on change); inert without `cot_thermostat_path`."),
+        json_schema_extra={"effect": EFFECT_APPLIES_LIVE, "ui": "advanced"})
     prefix_snapshot_path: Optional[str] = Field(
         default=None,
         description=(

@@ -32,7 +32,7 @@ import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
 import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX } from '../image-prep.js';
 import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
-import { buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
+import { buildCotThermostatPanel, buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
@@ -228,6 +228,7 @@ export default createPage({
         const onError = (msg) => showStatus(ctx, msg, true);
         return [
           buildWeightPatchPanel({ model: adminRow, onSaved, onError }),
+          buildCotThermostatPanel({ model: adminRow, onSaved, onError }),
           buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
         ].filter(Boolean);
       },

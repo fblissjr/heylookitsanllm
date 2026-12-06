@@ -560,6 +560,7 @@ def generate(
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
+    cot_thermostat: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
 
@@ -647,6 +648,7 @@ def generate(
             draft_block_size=draft_block_size,
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
+            cot_thermostat=cot_thermostat,
         )
         return
 
@@ -672,6 +674,8 @@ def generate(
         raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
         sampler._heylook_mtp_penalties = (raw_procs, mtp_gen_tokens)
         bg_kwargs["greedy_sampling"] = False
+    from contextlib import nullcontext
+    from . import cot_thermostat as _cot_thermostat
     from . import loop_cd as _loop_cd
     bg_lm = _loop_cd.wrap_language_model(
         model.language_model, strength=loop_contrast, processor=processor
@@ -679,6 +683,12 @@ def generate(
     bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
     detok = None
     salt, boundaries = None, []
+    ct_ctx = (
+        cot_thermostat.session_from_criteria(thinking_budget or end_thinking_criteria)
+        if cot_thermostat is not None
+        else nullcontext(None)
+    )
+    ct_session = ct_ctx.__enter__()
     try:
         boundaries = shared_prefix_len(prompt_list, shared_prefixes)
         install_media_token_ids(bg, model, processor)
@@ -693,7 +703,12 @@ def generate(
             mask=raw_inputs.get("attention_mask"), **data, **(embed_extras or {}))
         gen_kwargs = {**data, **{k: v for k, v in embed.to_dict().items() if v is not None}}
         if apc_manager is not None:
-            salt = gen_kwargs["_apc_semantic_hash"] = semantic_hash(raw_inputs, model, processor)
+            salt = _cot_thermostat.mix_thermostat_salt(
+                semantic_hash(raw_inputs, model, processor),
+                cot_thermostat,
+                ct_session,
+            )
+            gen_kwargs["_apc_semantic_hash"] = salt
         insert_processors = [[]] if mtp_gen_tokens is not None else [active]
         (uid,) = bg.insert([prompt_list], max_tokens=max_tokens, prompt_kwargs=[gen_kwargs],
                            logits_processors=insert_processors,
@@ -728,6 +743,8 @@ def generate(
                     cache_rep = cache_report(n, cached, cold=cold, has_media=has_media,
                                              memory=memory)
                     prefill_done_at = time.perf_counter()
+                    if ct_session is not None:
+                        ct_session.phase = "decode"
             if prefill_done_at is None and report_progress is not None:
                 progress = prefill_progress(getattr(bg, "_prompt_batch", None), n)
                 if progress is not None and progress != last_progress:
@@ -757,6 +774,8 @@ def generate(
                         finish = "stop"
                     else:
                         toks.append(tok)
+                        if ct_session is not None:
+                            ct_session.observe_token(tok)
                         if end_thinking_criteria is not None and end_thinking_criteria is not thinking_budget:
                             if (not end_thinking_criteria.in_thinking
                                     and getattr(end_thinking_criteria, "thinking_start_token_id", None) is not None
@@ -832,6 +851,7 @@ def generate(
             if finish is not None:
                 return
     finally:
+        ct_ctx.__exit__(None, None, None)
         if hasattr(sampler, "_heylook_mtp_penalties"):
             sampler._heylook_mtp_penalties = None
         if salt is not None and boundaries:

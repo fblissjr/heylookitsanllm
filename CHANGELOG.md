@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.308] - 2026-12-06
+
+Floor-safe Chain-of-Thought activation thermostat runtime (`heylook_cot_thermostat_v1`) for MLX models, with live zero-reload scaling in `#/models` and the Chat drawer.
+
+- **MLX CoT thermostat runtime (`src/heylook_llm/providers/common/cot_thermostat.py`)**:
+  - Added fail-closed `prepare_cot_thermostat` loader and live-scalable `CotThermostatHandle` for `heylook_cot_thermostat_v1` `.safetensors` sidecars carrying per-layer unit directions and `(p05, med_b, p95, width, alpha)` thresholds (compatible with quantized checkpoints and Qwen4 4-stream hyper-connection models).
+  - Hooks both decoder-layer `__call__` prefill and `Qwen4ExpBatchInvariantForward._layer` (single-token decode and MTP speculative verification) via per-instance layer stamps; applies a `p95` deadzone, a hard `p05` benign-floor clamp, a zero-host-sync `</think>` token mask on multi-token MTP verify blocks, and an exact zero-overhead bypass once thinking closes, when thinking is disabled, or when `scale == 0.0`.
+  - Mixes active prefill thermostat state into the prefix-cache salt (`mix_thermostat_salt`) so thinking-on and thinking-off prefixes never collide in `PrefixCacheStore` / APC.
+- **Config, router, provider & frontend (`config.py`, `router.py`, `mlx_provider.py`, `b1_runner.py`, `vlm_engine.py`, `frontend/js/model-config.js`, `frontend/js/pages/chat.js`)**:
+  - Added `MLXModelConfig.cot_thermostat_path` (`EFFECT_REQUIRES_RELOAD`, `ui="advanced"`) and `cot_thermostat_scale` (`EFFECT_APPLIES_LIVE`, `0.0..2.0`, `ui="advanced"`), wired live updates through `ModelRouter` -> `MLXProvider.set_cot_thermostat_scale` (clearing prefix cache on scale change), and reported observed status via `engine.decoding.cot_thermostat`.
+  - Added `buildCotThermostatPanel` (`Off (0)`, `0.5`, `1.0`, plus numeric input) to `#/models` and the Chat settings drawer whenever `cot_thermostat_path` is configured.
+- **Docs & tests (`tests/unit/test_cot_thermostat.py`, `docs/wiki/providers_architecture.md`)**:
+  - Added unit tests covering deadzone/ramp/benign-floor clamping, Qwen4 4-stream HC projection, `</think>` phase gating and MTP multi-token verify masking, fail-closed validation, prefix-cache salt isolation, config effect classes, and `MLXProvider.set_cot_thermostat_scale`.
+  - Verification: `tests/unit/test_cot_thermostat.py` (7/7), `tests/unit/` + `tests/contract/` full suite green, `node --test tests/e2e/*.test.mjs` (27/27), `node --check`, `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, plus live GPU end-to-end verification on `Qwen4-35B-A3B-MLX-8bit` + MTP drafter (`b1_runner`, live `0.0 <-> 1.0` toggle, CoW prefix cache repeat hit, neutral math, and non-thinking bypass). Not run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.307] - 2026-12-06
 
 Live Benchmark & Profile Observatory (`scripts/perf_dashboard.py`) with real-time progress heartbeats from `perf_ab.py` and `mlx_profile.py`.

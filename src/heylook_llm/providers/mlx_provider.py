@@ -587,6 +587,7 @@ class UnifiedTextStrategy:
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
+            cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -897,6 +898,7 @@ class VLMVisionStrategy:
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
+            cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -1093,6 +1095,8 @@ class MLXProvider(BaseProvider):
         self.drafter_skipped = None
         self._weight_patch_handle = None
         self._weight_patch_report = None
+        self._cot_thermostat_handle = None
+        self._cot_thermostat_report = None
         self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
         self._context_used = None  # the last request's context; None until one ran
@@ -1207,6 +1211,19 @@ class MLXProvider(BaseProvider):
                     else f"validated {wp.filename} with scale=0 (weights unchanged)"
                 ),
             )
+        ct = getattr(self, "_cot_thermostat_report", None)
+        if ct is not None:
+            layer_list = ",".join(f"L{i}" for i in ct.layer_indices)
+            decoding["cot_thermostat"] = Fact(
+                value=f"{ct.filename} (x{ct.scale:g})",
+                provenance="observed",
+                source=(
+                    f"floor-safe CoT thermostat active inside thinking on {layer_list} "
+                    f"(0.0 bypass once thinking closes)"
+                    if ct.scale > 0.0
+                    else f"validated {ct.filename} on {layer_list} with scale=0 (bypassed)"
+                ),
+            )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
             backend_label = (
@@ -1315,6 +1332,18 @@ class MLXProvider(BaseProvider):
             bind_position_gather(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
+            self._cot_thermostat_handle = None
+            self._cot_thermostat_report = None
+            thermostat_path = self.config.get("cot_thermostat_path")
+            if thermostat_path:
+                from .common.cot_thermostat import prepare_cot_thermostat
+                thermostat_scale = self.config.get("cot_thermostat_scale")
+                self._cot_thermostat_handle = prepare_cot_thermostat(
+                    self.model,
+                    thermostat_path,
+                    scale=1.0 if thermostat_scale is None else float(thermostat_scale),
+                )
+                self._cot_thermostat_report = self._cot_thermostat_handle.report
 
             # Stop-token completeness: raw HF tokenizers on the mlx-vlm path
             # don't absorb generation_config's eos list (gemma-4: <turn|>
@@ -2350,6 +2379,27 @@ class MLXProvider(BaseProvider):
         finally:
             self._gen_gate.release()
 
+    def set_cot_thermostat_scale(self, scale: Optional[float]) -> Any:
+        """Live-adjust the active CoT thermostat scale without reloading the model.
+
+        Clears in-memory prefix caches when the effective scale changes so
+        cached KV states from an earlier scale are never mixed with a new gain.
+        """
+        handle = getattr(self, "_cot_thermostat_handle", None)
+        if handle is None:
+            return None
+        target = 1.0 if scale is None else float(scale)
+        if abs(handle.scale - target) < 1e-9:
+            return handle.report
+        self._gen_gate.acquire()
+        try:
+            report = handle.set_scale(target)
+            self._cot_thermostat_report = report
+            self.clear_cache()
+            return report
+        finally:
+            self._gen_gate.release()
+
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty APC store and an
         empty vision feature cache. (Until 2026-09-24 the vision features
@@ -2457,6 +2507,13 @@ class MLXProvider(BaseProvider):
         self._draft = None
         self._weight_patch_handle = None
         self._weight_patch_report = None
+        if getattr(self, "_cot_thermostat_handle", None) is not None:
+            try:
+                self._cot_thermostat_handle.detach()
+            except Exception:  # noqa: BLE001
+                pass
+        self._cot_thermostat_handle = None
+        self._cot_thermostat_report = None
         self._prefix_snapshot_report = None
 
         if drain and getattr(self, "_pipeline_group", None) is not None:
