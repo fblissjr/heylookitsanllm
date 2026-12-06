@@ -486,10 +486,12 @@ def generate_b1(
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
+    layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import cot_thermostat as _cot_thermostat
+    from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
     from . import vlm_engine as _ve
     from .generation_core import generated_only
@@ -506,6 +508,9 @@ def generate_b1(
     lm = model.language_model
     decode_lm = _loop_cd.wrap_language_model(
         lm, strength=loop_contrast, processor=processor
+    )
+    decode_lm = _layer_cd.wrap_language_model(
+        decode_lm, strength=layer_contrast, processor=processor
     )
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
@@ -529,6 +534,7 @@ def generate_b1(
             prompt_tokens=n,
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
+            layer_contrast=layer_contrast,
         )
         if blocker is None:
             drafting = True

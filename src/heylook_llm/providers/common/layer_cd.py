@@ -1,0 +1,469 @@
+"""Layer Contrastive Decoding (DoLa) for non-looped MLX transformer models.
+
+Owned MLX runtime specialization (VISION.md principle 6, sibling to
+``loop_cd.py``): captures one premature upper-middle layer's hidden state
+during the normal forward pass via ``capture_layer_ids``, projects only the
+final token through the model's readout head, and contrasts final-layer vs
+premature-layer logits using the shared top-2 margin adaptive-alpha formula
+from :mod:`loop_cd`.
+
+Zero extra transformer layers are executed and all KV / recurrent caches
+remain bit-identical to native decode, so cross-request prefix caching
+(``PrefixCacheStore`` / APC) stays intact when ``layer_contrast`` is toggled
+on or off mid-conversation.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from collections.abc import Iterable
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from .loop_cd import (
+    DEFAULT_LOOP_CONTRAST_ALPHA,
+    _build_exempt_mask,
+    apply_adaptive_alpha_contrast,
+    checkpoint_supports_loop_contrast,
+    collect_control_token_ids,
+    model_supports_loop_contrast,
+)
+
+DEFAULT_LAYER_CONTRAST_ALPHA: float = DEFAULT_LOOP_CONTRAST_ALPHA
+DEFAULT_LAYER_CONTRAST_DEPTH: float = 0.75
+MIN_LAYER_CONTRAST_LAYERS: int = 4
+
+# Verified capture_layer_ids-capable mlx-vlm model_type families.
+# Looped checkpoints (e.g. inkling2_loop) are excluded in favor of loop_contrast.
+SUPPORTED_LAYER_CONTRAST_MODEL_TYPES: frozenset[str] = frozenset({
+    "qwen4",
+    "qwen4_text",
+    "qwen4_exp",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen3",
+    "qwen3_moe",
+    "gemma4",
+    "gemma4_text",
+    "gemma4_unified",
+    "llama",
+    "deepseek_v4",
+    "deepseek_v41",
+    "glm_moe_dsa",
+    "mistral3",
+    "mistral4",
+    "mistral_large4",
+    "mistral_large4_text",
+    "lfm2",
+    "lfm2_vl",
+    "lfm2-vl",
+    "nemotron_h",
+    "nemotron_h_nano_omni",
+    "kimi_k3",
+    "kimi_linear",
+    "minimax_m3",
+    "minimax_m3_vl",
+    "muse_glimmer",
+    "muse_glimmer_text",
+    "laguna",
+    "minicpm5_moe",
+    "ricursive",
+    "inkling2",
+    "inkling2_text",
+})
+
+
+def _never() -> bool:
+    return False
+
+
+def default_ref_layer_index(
+    num_layers: int,
+    depth: float = DEFAULT_LAYER_CONTRAST_DEPTH,
+) -> int:
+    """Return the default 0-based premature layer index for DoLa contrast."""
+    return max(0, min(num_layers - 2, int(round(num_layers * depth)) - 1))
+
+
+def _config_file_stamp(model_path: str) -> tuple[int | None, int | None]:
+    try:
+        st = (Path(model_path) / "config.json").stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (None, None)
+
+
+@lru_cache(maxsize=64)
+def _checkpoint_supports_layer_contrast_cached(
+    model_path: str, _stamp: tuple[int | None, int | None]
+) -> bool:
+    if checkpoint_supports_loop_contrast(model_path):
+        return False
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    blocks = [data] + [
+        b for b in (data.get("text_config"), data.get("language_config"))
+        if isinstance(b, dict)
+    ]
+    matched_type = any(
+        str(b.get("model_type") or "") in SUPPORTED_LAYER_CONTRAST_MODEL_TYPES
+        for b in blocks
+    )
+    if not matched_type:
+        return False
+
+    for b in blocks:
+        n_layers = b.get("num_hidden_layers")
+        if (
+            isinstance(n_layers, int)
+            and not isinstance(n_layers, bool)
+            and n_layers >= MIN_LAYER_CONTRAST_LAYERS
+        ):
+            return True
+    return False
+
+
+def checkpoint_supports_layer_contrast(model_path: str | Path | None) -> bool:
+    """True when the checkpoint on disk supports DoLa ``layer_contrast``.
+
+    Pure stdlib (no MLX import) so ``capabilities.py`` and ``mlx_describe.py``
+    can answer for unloaded models and in Metal-free test environments.
+    """
+    if not model_path:
+        return False
+    resolved = str(Path(str(model_path)).expanduser())
+    return _checkpoint_supports_layer_contrast_cached(
+        resolved, _config_file_stamp(resolved)
+    )
+
+
+def _resolve_layer_count(lm: Any) -> int | None:
+    for owner in (getattr(lm, "config", None), getattr(lm, "args", None)):
+        n = getattr(owner, "num_hidden_layers", None) if owner is not None else None
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            return n
+    text_model = getattr(lm, "model", None)
+    inner_layers = getattr(text_model, "layers", None) if text_model is not None else None
+    if inner_layers is not None:
+        try:
+            n = len(inner_layers)
+            if n > 0:
+                return n
+        except TypeError:
+            pass
+    return None
+
+
+def _callable_accepts_capture_layer_ids(fn: Any) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "capture_layer_ids" in sig.parameters
+
+
+def _supports_capture_layer_ids(lm: Any) -> bool:
+    text_model = getattr(lm, "model", None)
+    return _callable_accepts_capture_layer_ids(
+        getattr(lm, "__call__", None)
+    ) or _callable_accepts_capture_layer_ids(
+        getattr(text_model, "__call__", None) if text_model is not None else None
+    )
+
+
+def _has_logits_projector(lm: Any) -> bool:
+    if callable(getattr(lm, "lm_head", None)):
+        return True
+    text_model = getattr(lm, "model", None)
+    embed = getattr(text_model, "embed_tokens", None) if text_model is not None else None
+    if callable(getattr(embed, "as_linear", None)):
+        return True
+    if callable(getattr(lm, "_logits_from_norm", None)):
+        return True
+    return False
+
+
+def model_supports_layer_contrast(model: Any) -> bool:
+    """Runtime surface guard for DoLa ``layer_contrast`` on a loaded MLX model."""
+    if model is None or model_supports_loop_contrast(model):
+        return False
+    lm = getattr(model, "language_model", model)
+    if lm is None or getattr(lm, "model", None) is None:
+        return False
+    num_layers = _resolve_layer_count(lm)
+    if num_layers is None or num_layers < MIN_LAYER_CONTRAST_LAYERS:
+        return False
+    if not _supports_capture_layer_ids(lm):
+        return False
+    if not _has_logits_projector(lm):
+        return False
+    return True
+
+
+def _project_captured_hidden(mx: Any, lm: Any, h_ref: Any) -> Any:
+    """Project the last token of a captured premature layer hidden state to logits."""
+    h_last = h_ref[:, -1:, :] if getattr(h_ref, "ndim", 0) >= 3 else h_ref[-1:]
+    text_model = lm.model
+    norm_fn = (
+        getattr(text_model, "norm", None)
+        or getattr(text_model, "embedding_norm", None)
+        or getattr(text_model, "norm_f", None)
+    )
+    if callable(norm_fn):
+        h_last = norm_fn(h_last)
+
+    lm_head = getattr(lm, "lm_head", None)
+    if callable(lm_head):
+        z_ref = lm_head(h_last)
+    else:
+        embed = getattr(text_model, "embed_tokens", None)
+        as_linear = getattr(embed, "as_linear", None) if embed is not None else None
+        if callable(as_linear):
+            z_ref = as_linear(h_last)
+        else:
+            z_ref = lm._logits_from_norm(h_last)
+
+    softcap = (
+        getattr(lm, "final_logit_softcapping", None)
+        or getattr(getattr(lm, "config", None), "final_logit_softcapping", None)
+        or getattr(getattr(lm, "args", None), "final_logit_softcapping", None)
+    )
+    if isinstance(softcap, (int, float)) and not isinstance(softcap, bool) and softcap > 0:
+        sc = float(softcap)
+        z_ref = sc * mx.tanh(z_ref.astype(mx.float32) / sc)
+    return z_ref
+
+
+def _call_with_layer_capture(lm: Any, ref_layer: int, call_kwargs: dict[str, Any]) -> Any:
+    """Invoke ``lm`` with ``capture_layer_ids=[ref_layer]``.
+
+    On Qwen3.5 / Qwen4 checkpoints, ``T == 1`` decode normally routes through
+    ``_batch_invariant_decode`` which ignores ``capture_layer_ids``. Temporarily
+    shadowing ``_supports_batch_invariant_decode`` on the instance inside a
+    ``try ... finally`` routes cleanly through ``lm.model(..., capture_layer_ids)``
+    while preserving all MRoPE / ``position_ids`` / ``rope_deltas`` logic.
+    """
+    if not callable(getattr(lm, "_batch_invariant_decode", None)):
+        return lm(capture_layer_ids=[ref_layer], **call_kwargs)
+
+    had_own = "_supports_batch_invariant_decode" in getattr(lm, "__dict__", {})
+    prev_own = lm.__dict__.get("_supports_batch_invariant_decode") if had_own else None
+    lm._supports_batch_invariant_decode = _never
+    try:
+        return lm(capture_layer_ids=[ref_layer], **call_kwargs)
+    finally:
+        if had_own:
+            lm._supports_batch_invariant_decode = prev_own
+        else:
+            lm.__dict__.pop("_supports_batch_invariant_decode", None)
+
+
+def forward_layer_contrast(
+    lm: Any,
+    inputs: Any = None,
+    *,
+    inputs_embeds: Any = None,
+    cache: Any = None,
+    strength: float,
+    alpha: float = DEFAULT_LAYER_CONTRAST_ALPHA,
+    ref_layer: int | None = None,
+    exempt_token_ids: Iterable[int] | None = None,
+    _exempt_mask: Any = None,
+    skip_logits: bool = False,
+    return_hidden: bool = False,
+    return_shared_kv: bool = False,
+    capture_layer_ids: Any = None,
+    speculative_verify: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Single transformer forward with final-layer vs premature-layer DoLa contrast."""
+    ref_tensor = inputs_embeds if inputs_embeds is not None else inputs
+    batch_size = (
+        int(ref_tensor.shape[0])
+        if hasattr(ref_tensor, "shape") and len(ref_tensor.shape) > 0
+        else 1
+    )
+    logits_to_keep = kwargs.get("logits_to_keep")
+    if (
+        skip_logits
+        or kwargs.get("n_to_process") is not None
+        or (isinstance(logits_to_keep, int) and logits_to_keep > 1)
+        or batch_size > 1
+        or strength <= 0.0
+        or speculative_verify
+        or capture_layer_ids is not None
+        or return_hidden
+        or not model_supports_layer_contrast(lm)
+    ):
+        return lm(
+            inputs=inputs,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            return_hidden=return_hidden,
+            return_shared_kv=return_shared_kv,
+            skip_logits=skip_logits,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=speculative_verify,
+            **kwargs,
+        )
+
+    import mlx.core as mx
+    from mlx_vlm.models.base import LanguageModelOutput
+
+    num_layers = _resolve_layer_count(lm)
+    assert num_layers is not None
+    target_ref = (
+        default_ref_layer_index(num_layers)
+        if ref_layer is None
+        else max(0, min(num_layers - 2, int(ref_layer)))
+    )
+
+    call_kwargs: dict[str, Any] = {
+        "inputs": inputs,
+        "inputs_embeds": inputs_embeds,
+        "cache": cache,
+        **kwargs,
+    }
+    if return_shared_kv:
+        call_kwargs["return_shared_kv"] = True
+
+    output = _call_with_layer_capture(lm, target_ref, call_kwargs)
+    out_logits = getattr(output, "logits", None)
+    out_hidden = getattr(output, "hidden_states", None)
+    if out_logits is None or not out_hidden:
+        return output
+
+    z_final = out_logits[:, -1:, :]
+    z_ref = _project_captured_hidden(mx, lm, out_hidden[0])
+    logits = apply_adaptive_alpha_contrast(
+        mx,
+        z_final,
+        z_ref,
+        strength=strength,
+        alpha=alpha,
+        exempt_token_ids=exempt_token_ids,
+        exempt_mask=_exempt_mask,
+    )
+    return LanguageModelOutput(
+        logits=logits,
+        hidden_states=None,
+        shared_kv_states=getattr(output, "shared_kv_states", None),
+    )
+
+
+class _LayerContrastProxy:
+    """Non-mutating per-request proxy wrapping a loaded ``language_model``."""
+
+    def __init__(
+        self,
+        lm: Any,
+        *,
+        strength: float,
+        alpha: float = DEFAULT_LAYER_CONTRAST_ALPHA,
+        ref_layer: int | None = None,
+        exempt_token_ids: Iterable[int] | None = None,
+    ):
+        self._lm = lm
+        self._strength = float(strength)
+        self._alpha = float(alpha)
+        self._ref_layer = ref_layer
+        self._exempt_token_ids: frozenset[int] = (
+            frozenset(int(t) for t in exempt_token_ids)
+            if exempt_token_ids is not None
+            else collect_control_token_ids(lm=lm)
+        )
+        self._exempt_mask_cache: tuple[int, Any] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm, name)
+
+    def _get_exempt_mask(self, vocab: int) -> Any | None:
+        if not self._exempt_token_ids:
+            return None
+        cached = self._exempt_mask_cache
+        if cached is not None and cached[0] == vocab:
+            return cached[1]
+        import mlx.core as mx
+
+        mask = _build_exempt_mask(mx, vocab, self._exempt_token_ids)
+        self._exempt_mask_cache = (vocab, mask)
+        return mask
+
+    def __call__(
+        self,
+        inputs: Any = None,
+        inputs_embeds: Any = None,
+        cache: Any = None,
+        return_hidden: bool = False,
+        return_shared_kv: bool = False,
+        skip_logits: bool = False,
+        capture_layer_ids: Any = None,
+        speculative_verify: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        cfg = getattr(self._lm, "config", None) or getattr(self._lm, "args", None)
+        vocab = getattr(cfg, "unpadded_vocab_size", None) or getattr(cfg, "vocab_size", None)
+        exempt_mask = (
+            self._get_exempt_mask(int(vocab))
+            if isinstance(vocab, int) and vocab > 0 and self._exempt_token_ids
+            else None
+        )
+        return forward_layer_contrast(
+            self._lm,
+            inputs=inputs,
+            inputs_embeds=inputs_embeds,
+            cache=cache,
+            strength=self._strength,
+            alpha=self._alpha,
+            ref_layer=self._ref_layer,
+            exempt_token_ids=self._exempt_token_ids,
+            _exempt_mask=exempt_mask,
+            skip_logits=skip_logits,
+            return_hidden=return_hidden,
+            return_shared_kv=return_shared_kv,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=speculative_verify,
+            **kwargs,
+        )
+
+
+def wrap_language_model(
+    lm: Any,
+    *,
+    strength: float | None,
+    alpha: float = DEFAULT_LAYER_CONTRAST_ALPHA,
+    ref_layer: int | None = None,
+    processor: Any = None,
+    exempt_token_ids: Iterable[int] | None = None,
+) -> Any:
+    """Return a non-mutating DoLa layer-contrast proxy when ``strength > 0``, else ``lm`` unchanged."""
+    if strength is None or float(strength) <= 0.0:
+        return lm
+    exempt = (
+        frozenset(int(t) for t in exempt_token_ids)
+        if exempt_token_ids is not None
+        else collect_control_token_ids(processor=processor, lm=lm)
+    )
+    return _LayerContrastProxy(
+        lm,
+        strength=float(strength),
+        alpha=alpha,
+        ref_layer=ref_layer,
+        exempt_token_ids=exempt,
+    )

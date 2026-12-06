@@ -587,6 +587,7 @@ class UnifiedTextStrategy:
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
+            layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
         )
 
@@ -898,6 +899,7 @@ class VLMVisionStrategy:
             draft_block_size=effective_request.get('draft_block_size'),
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
+            layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
         )
 
@@ -1290,14 +1292,14 @@ class MLXProvider(BaseProvider):
                      else f"{kind} drafter {draft_path.name}")
             if kind == "mtp":
                 skipped_note = (
-                    "structured output, logit bias, loop_contrast > 0 or prompts "
+                    "structured output, logit bias, loop_contrast/layer_contrast > 0 or prompts "
                     "past draft_max_context run without it (penalties and thinking "
                     "budgets draft)"
                 )
             else:
                 skipped_note = (
                     "a request with a penalty, logit bias, structured output, "
-                    "loop_contrast > 0 or a prompt past draft_max_context runs "
+                    "loop_contrast/layer_contrast > 0 or a prompt past draft_max_context runs "
                     "without it"
                 )
             return Fact(value=True, provenance="observed", source=f"{where} loaded; {skipped_note}")
@@ -1968,6 +1970,23 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("loop_contrast", None)
+
+                    layer_contrast = effective_request.get("layer_contrast")
+                    if layer_contrast is not None and float(layer_contrast) > 0.0:
+                        from .common.layer_cd import model_supports_layer_contrast
+
+                        if self.is_diffusion or not model_supports_layer_contrast(self.model):
+                            if request.layer_contrast is not None and float(request.layer_contrast) > 0.0:
+                                raise InvalidGenerationRequest(
+                                    f"Model '{self.model_id}' does not support layer_contrast decoding "
+                                    "(requires a non-looped MLX transformer supporting layer capture)."
+                                )
+                            logging.warning(
+                                "stored layer_contrast=%s ignored on unsupported model '%s'",
+                                layer_contrast,
+                                self.model_id,
+                            )
+                            effective_request.pop("layer_contrast", None)
 
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.

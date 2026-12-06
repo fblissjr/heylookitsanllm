@@ -73,10 +73,10 @@ VENDOR_SAMPLING_KEYS = ('temperature', 'top_p', 'top_k')
 EFFECTIVE_SAMPLER_KEYS = (
     'temperature', 'top_p', 'top_k', 'min_p', 'max_tokens',
     'repetition_penalty', 'repetition_context_size', 'presence_penalty',
-    'enable_thinking', 'reasoning_effort', 'loop_contrast',
+    'enable_thinking', 'reasoning_effort', 'loop_contrast', 'layer_contrast',
 )
 # MLX-only sampler keys (no gguf config counterpart; gguf refuses non-zero values).
-MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast'})
+MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast', 'layer_contrast'})
 # Request-only: no model or vendor layer supplies these.
 REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed', 'thinking_budget_tokens')
 

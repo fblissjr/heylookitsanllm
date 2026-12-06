@@ -218,7 +218,8 @@ async def _subscribe(run: _Run):
 _SAMPLER_KEYS = REQUEST_SAMPLER_FIELDS
 # Cap-gated keys (the server-side twin of v3's PARAM_META requiresCap).
 _CAP_GATED = {"enable_thinking": "thinking", "reasoning_effort": "reasoning_effort",
-              "thinking_budget_tokens": "thinking_budget", "loop_contrast": "loop_contrast"}
+              "thinking_budget_tokens": "thinking_budget", "loop_contrast": "loop_contrast",
+              "layer_contrast": "layer_contrast"}
 
 
 class GenerateRequest(BaseModel):

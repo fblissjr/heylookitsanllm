@@ -671,6 +671,16 @@ class TestPayload:
         payload = p._build_payload(req(loop_contrast=0.0))
         assert "loop_contrast" not in payload
 
+    def test_layer_contrast_refused_on_gguf(self):
+        """GGUF (llama-server) cannot run MLX layer contrast: non-zero raises 400, 0 passes."""
+        from heylook_llm.providers.base import InvalidGenerationRequest
+
+        p = make_provider()
+        with pytest.raises(InvalidGenerationRequest, match="layer_contrast"):
+            p._build_payload(req(layer_contrast=0.5))
+        payload = p._build_payload(req(layer_contrast=0.0))
+        assert "layer_contrast" not in payload
+
 
 
     # The vendor layer: the model's OWN published settings (a real GGUF whose

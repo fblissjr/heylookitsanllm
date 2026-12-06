@@ -115,6 +115,14 @@ class ChatRequest(BaseModel):
                     "speculative drafting while active. Refused with 400 on models that do not "
                     "support it.",
     )
+    layer_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
+                    "transformer models (requires the `layer_contrast` capability). Contrasts "
+                    "the final layer against an upper-middle premature layer using adaptive "
+                    "plausibility-floored weighting; disables speculative drafting while active. "
+                    "Refused with 400 on models that do not support it.",
+    )
 
     # Structured output: the JSON schema the REPLY must match (the Messages
     # wire's `response_format`, normalized). None = free text; {} = any JSON
@@ -467,6 +475,16 @@ class MLXModelConfig(BaseModel):
             "disables speculative drafting while active. Ignored with a warning on "
             "non-looped models; a request field overrides this (send 0 to disable "
             "and keep speculative drafting active)."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
+    layer_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description=(
+            "Per-model default Layer Contrastive Decoding (DoLa) strength (0 or unset = off) "
+            "for non-looped MLX transformer models (e.g. Qwen4, Gemma 4, Qwen3.5). Contrasts "
+            "the final layer against an upper-middle premature layer to sharpen voice and "
+            "factuality; disables speculative drafting while active. Ignored with a warning on "
+            "unsupported models; a request field overrides this (send 0 to disable and keep "
+            "speculative drafting active)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
     weight_patch_path: Optional[str] = Field(
         default=None,

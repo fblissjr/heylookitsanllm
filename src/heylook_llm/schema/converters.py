@@ -157,6 +157,7 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         repetition_context_size=request.repetition_context_size,
         presence_penalty=request.presence_penalty,
         loop_contrast=request.loop_contrast,
+        layer_contrast=request.layer_contrast,
         max_tokens=request.max_tokens,
         stream=request.stream,
         seed=request.seed,

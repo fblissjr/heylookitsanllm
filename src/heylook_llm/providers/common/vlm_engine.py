@@ -501,6 +501,7 @@ def drafting_blocker(
     prompt_tokens: int = 0,
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
+    layer_contrast: Optional[float] = None,
 ) -> Optional[str]:
     """Why this request cannot draft, or None when it can.
 
@@ -514,10 +515,13 @@ def drafting_blocker(
     budget drafts directly (``mlx-vlm#2641``), non-greedy MTP sampling uses
     lossless rejection sampling or sequential per-position draws,
     ``draft_max_context`` skips drafting once the rendered prompt exceeds
-    that token count, and ``loop_contrast > 0`` disables drafting because
-    the target distribution shifts away from the pass-R drafter."""
+    that token count, and ``loop_contrast > 0`` or ``layer_contrast > 0``
+    disables drafting because the contrasted target distribution shifts away
+    from the base drafter."""
     if loop_contrast is not None and float(loop_contrast) > 0.0:
         return f"loop_contrast decoding is active (loop_contrast={float(loop_contrast):g})"
+    if layer_contrast is not None and float(layer_contrast) > 0.0:
+        return f"layer_contrast decoding is active (layer_contrast={float(layer_contrast):g})"
     if processors:
         if not (
             draft_kind == "mtp"
@@ -560,6 +564,7 @@ def generate(
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
+    layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
@@ -611,6 +616,7 @@ def generate(
             prompt_tokens=n,
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
+            layer_contrast=layer_contrast,
         )
         if blocker is None:
             drafting = True
@@ -648,6 +654,7 @@ def generate(
             draft_block_size=draft_block_size,
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
+            layer_contrast=layer_contrast,
             cot_thermostat=cot_thermostat,
         )
         return
@@ -676,9 +683,13 @@ def generate(
         bg_kwargs["greedy_sampling"] = False
     from contextlib import nullcontext
     from . import cot_thermostat as _cot_thermostat
+    from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
     bg_lm = _loop_cd.wrap_language_model(
         model.language_model, strength=loop_contrast, processor=processor
+    )
+    bg_lm = _layer_cd.wrap_language_model(
+        bg_lm, strength=layer_contrast, processor=processor
     )
     bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
     detok = None

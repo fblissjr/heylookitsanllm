@@ -488,7 +488,7 @@ a given size costs a resident model, which is how to pick the cap.
 ### Knobs
 
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
-`repetition_context_size`, `presence_penalty`, `loop_contrast`, `seed`,
+`repetition_context_size`, `presence_penalty`, `loop_contrast`, `layer_contrast`, `seed`,
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
 `stream`, `metadata`. (`stream_options` was removed in v2.0.148: a stream
 always carries usage in `message_delta`, so a client that still sends
@@ -1038,7 +1038,7 @@ rather than a guarantee, for reasons the closing note gives:
   omits `stop_reason` and `stop_sequence`.
 - **Extensions**: some request fields have no Anthropic equivalent —
   the sampling knobs (`min_p`, `repetition_penalty`,
-  `repetition_context_size`, `presence_penalty`, `loop_contrast`, `seed`), plus
+  `repetition_context_size`, `presence_penalty`, `loop_contrast`, `layer_contrast`, `seed`), plus
   `reasoning_effort` and `response_format` (OpenAI's shape). All are listed
   under [Knobs](#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT

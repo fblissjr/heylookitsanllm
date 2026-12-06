@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.309] - 2026-12-06
+
+Layer Contrastive Decoding (`layer_contrast`, DoLa) for non-looped MLX transformers, generalizing Inkling's adaptive-alpha contrast formulation across `capture_layer_ids`-capable `mlx-vlm` architectures.
+
+- **Shared adaptive contrast & DoLa runtime (`src/heylook_llm/providers/common/loop_cd.py`, `src/heylook_llm/providers/common/layer_cd.py`)**:
+  - Extracted `apply_adaptive_alpha_contrast` (top-2 probability-margin adaptive weighting, `alpha = 0.05` plausibility floor, and control-token exemption) in `loop_cd.py` so `loop_cd` and `layer_cd` share one implementation.
+  - Added `layer_cd.py`: pure-stdlib static capability check (`checkpoint_supports_layer_contrast`, mutually exclusive with `loop_contrast`), runtime surface guard (`model_supports_layer_contrast`), and non-mutating per-request proxy (`_LayerContrastProxy` / `wrap_language_model`) that captures one upper-middle premature layer (~75% depth via `capture_layer_ids`, temporarily bypassing `_batch_invariant_decode` on Qwen3.5/Qwen4 `T = 1` decode inside `try ... finally` so MRoPE/position logic stays intact), projects only the final token through the readout norm, `lm_head` / tied `embed_tokens.as_linear`, and optional `final_logit_softcapping`, and leaves all KV/recurrent caches bit-identical for prefix reuse with zero extra transformer layers and zero prefill overhead.
+- **Config, schema, providers & frontend (`config.py`, `samplers.py`, `schema/messages.py`, `schema/converters.py`, `capabilities.py`, `conversation_generate_api.py`, `mlx_provider.py`, `llama_server_provider.py`, `vlm_engine.py`, `b1_runner.py`, `frontend/js/settings.js`)**:
+  - Added `layer_contrast` (`0.0..2.0`, `EFFECT_PER_REQUEST`, `ui="advanced"`) across `ChatRequest`, `MLXModelConfig`, `MessageCreateRequest`, `EFFECTIVE_SAMPLER_KEYS`, `MLX_ONLY_SAMPLER_KEYS`, `_CAP_GATED`, and `PARAM_META` (`requiresCap: 'layer_contrast'`).
+  - Wired `drafting_blocker` to disable speculative drafting while `layer_contrast > 0`; GGUF (`LlamaServerProvider`), diffusion, looped, and unsupported MLX models refuse explicit non-zero `layer_contrast` with `400`.
+- **Docs & tests (`docs/frontend_v3_spec.md`, `docs/api_integration.md`, `docs/wiki/providers_architecture.md`, `docs/wiki/frontend/chat-model-and-settings.md`, `tests/unit/test_layer_cd.py`, `tests/unit/test_llama_server_provider.py`, `tests/unit/test_model_registry.py`, `tests/e2e/settings-thinking.test.mjs`)**:
+  - Added unit and real-MLX numerical tests covering static/runtime detection, capability inference, wire/cap-gating, GGUF/MLX refusals, adaptive-alpha plausibility/exemption math, Qwen4 `_batch_invariant_decode` bypass/restore, Gemma 4 tied-embedding + softcap projection, and frontend settings reconciliation.
+  - Verification: `tests/unit/test_loop_cd.py` + `tests/unit/test_layer_cd.py` (24/24), full `tests/unit/` + `tests/contract/` (1992 passed, 2 subtests passed), `node --test tests/e2e/settings-thinking.test.mjs` (5/5), `scripts/syntax_check.py`, `node --check frontend/js/settings.js`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean. Not run: live Chrome `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.308] - 2026-12-06
 
 Floor-safe Chain-of-Thought activation thermostat runtime (`heylook_cot_thermostat_v1`) for MLX models, with live zero-reload scaling in `#/models` and the Chat drawer.

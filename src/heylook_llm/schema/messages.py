@@ -150,6 +150,14 @@ class MessageCreateRequest(BaseModel):
                     "pass against the prior pass; disables speculative drafting while active. "
                     "A non-zero value on an unsupported model returns 400.",
     )
+    layer_contrast: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
+                    "transformer models carrying the `layer_contrast` capability. Contrasts "
+                    "the final layer against an upper-middle premature layer; disables "
+                    "speculative drafting while active. A non-zero value on an unsupported "
+                    "model returns 400.",
+    )
     seed: Optional[int] = None
     stream: bool = False
     # No stream_options (removed 2026-09-25): include_usage was copied onto

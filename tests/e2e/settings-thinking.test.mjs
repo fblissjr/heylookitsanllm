@@ -187,6 +187,35 @@ test('loop_contrast is capability-gated, flows onto /v1/messages, and reconciles
   assert.equal(samplerParams(loopedModel).loop_contrast, undefined);
 });
 
+test('layer_contrast is capability-gated, flows onto /v1/messages, and reconciles off unsupported models', () => {
+  resetSettings();
+  const plainPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking'],
+    modelDefaults: {},
+  });
+  assert.equal(plainPanel.find((n) => n.id === 'set-layer_contrast'), null);
+
+  const dolaPanel = buildSettingsPanel({
+    caps: ['chat', 'thinking', 'layer_contrast'],
+    modelDefaults: {},
+  });
+  const input = dolaPanel.find((n) => n.id === 'set-layer_contrast');
+  assert.ok(input, 'expected #set-layer_contrast on layer_contrast-capable model');
+  assert.equal(input.placeholder, 'off');
+
+  setSetting('layer_contrast', 0.75);
+  const dolaModel = { caps: ['chat', 'layer_contrast'], thinking: null };
+  const plainModel = { caps: ['chat'], thinking: null };
+  assert.equal(samplerParams(dolaModel).layer_contrast, 0.75);
+  assert.equal(messagesParams(dolaModel).layer_contrast, 0.75);
+  assert.equal(samplerParams(plainModel).layer_contrast, undefined);
+
+  const dropped = reconcileSettings(plainModel);
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].key, 'layer_contrast');
+  assert.equal(samplerParams(dolaModel).layer_contrast, undefined);
+});
+
 test('model.heylook.toml reasoning_effort overrides template default in Thinking dropdown and source badge', () => {
   resetSettings();
   const panel = buildSettingsPanel({

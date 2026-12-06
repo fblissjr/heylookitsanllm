@@ -1,0 +1,444 @@
+"""Tests for Layer Contrastive Decoding (`layer_contrast`, DoLa) capability, guards, and runtime."""
+
+from __future__ import annotations
+
+import json
+import math
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from heylook_llm.capabilities import infer_model_capabilities
+from heylook_llm.config import ChatMessage, ChatRequest, GGUFModelConfig, MLXModelConfig, ModelConfig
+from heylook_llm.conversation_generate_api import _build_chat_request
+from heylook_llm.providers.base import InvalidGenerationRequest
+from heylook_llm.providers.common.layer_cd import (
+    _LayerContrastProxy,
+    checkpoint_supports_layer_contrast,
+    default_ref_layer_index,
+    model_supports_layer_contrast,
+    wrap_language_model,
+)
+from heylook_llm.schema.converters import to_chat_request
+from heylook_llm.schema.messages import MessageCreateRequest
+
+
+def _write_config(tmp_path, payload: dict) -> str:
+    (tmp_path / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    return str(tmp_path)
+
+
+def _qwen4_config(num_layers: int = 40) -> dict:
+    return {
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "num_hidden_layers": num_layers,
+        },
+    }
+
+
+def _gemma4_config(num_layers: int = 30) -> dict:
+    return {
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "num_hidden_layers": num_layers,
+        },
+    }
+
+
+def _inkling_loop_config(num_passes: int = 3) -> dict:
+    return {
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "model_type": "inkling2_loop_text",
+            "num_hidden_layers": 24,
+            "loop_config": {
+                "core_start": 6,
+                "core_end": 18,
+                "num_passes": num_passes,
+            },
+        },
+    }
+
+
+class _FakeInnerModel:
+    def __init__(self, *, num_layers: int = 40, has_norm: bool = True, tied: bool = False):
+        self.layers = [object()] * num_layers
+        if has_norm:
+            self.norm = lambda h: h
+        if tied:
+            self.embed_tokens = SimpleNamespace(as_linear=lambda h: h)
+
+    def __call__(self, inputs, cache=None, capture_layer_ids=None, hidden_sink=None, **kwargs):
+        return inputs
+
+
+class _FakeLM:
+    def __init__(
+        self,
+        *,
+        num_layers: int = 40,
+        has_norm: bool = True,
+        tied: bool = False,
+        has_lm_head: bool = True,
+        supports_capture: bool = True,
+    ):
+        self.config = SimpleNamespace(num_hidden_layers=num_layers, vocab_size=8)
+        if supports_capture:
+            self.model = _FakeInnerModel(num_layers=num_layers, has_norm=has_norm, tied=tied)
+        else:
+            inner = SimpleNamespace(layers=[object()] * num_layers)
+            inner.__call__ = lambda inputs: inputs  # no capture_layer_ids
+            self.model = inner
+        if has_lm_head:
+            self.lm_head = lambda h: h
+
+    def __call__(self, inputs=None, **kwargs):
+        return inputs
+
+
+@pytest.mark.unit
+class TestLayerContrastDetection:
+    def test_default_ref_layer_index(self):
+        assert default_ref_layer_index(40) == 29
+        assert default_ref_layer_index(30) == 21
+        assert default_ref_layer_index(60) == 44
+        assert default_ref_layer_index(32) == 23
+        assert default_ref_layer_index(24) == 17
+        assert default_ref_layer_index(4) == 2
+
+    def test_checkpoint_supports_known_non_looped_families(self, tmp_path):
+        for name, cfg in (
+            ("qwen4", _qwen4_config(40)),
+            ("gemma4", _gemma4_config(30)),
+            ("qwen3_5", {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 24}}),
+            ("llama", {"model_type": "llama", "num_hidden_layers": 32}),
+            ("deepseek_v4", {"model_type": "deepseek_v4", "num_hidden_layers": 61}),
+        ):
+            d = tmp_path / name
+            d.mkdir()
+            assert checkpoint_supports_layer_contrast(_write_config(d, cfg)) is True, name
+
+    def test_checkpoint_rejects_looped_tiny_unknown_or_missing(self, tmp_path):
+        d1 = tmp_path / "inkling"
+        d1.mkdir()
+        assert checkpoint_supports_layer_contrast(_write_config(d1, _inkling_loop_config(3))) is False
+
+        d2 = tmp_path / "tiny"
+        d2.mkdir()
+        assert checkpoint_supports_layer_contrast(_write_config(d2, {"model_type": "llama", "num_hidden_layers": 2})) is False
+
+        d3 = tmp_path / "unknown"
+        d3.mkdir()
+        assert checkpoint_supports_layer_contrast(_write_config(d3, {"model_type": "mystery_arch", "num_hidden_layers": 32})) is False
+
+        assert checkpoint_supports_layer_contrast(str(tmp_path / "missing")) is False
+        assert checkpoint_supports_layer_contrast(None) is False
+
+    def test_model_surface_guard(self):
+        # Standard norm + lm_head
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM())) is True
+        # Qwen4 style: no norm on inner model (hyper_connection_mixer normalizes), has lm_head
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(has_norm=False, has_lm_head=True))) is True
+        # Gemma4 style: norm + tied embed_tokens.as_linear, no lm_head
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(has_norm=True, tied=True, has_lm_head=False))) is True
+
+        # Rejects: too few layers, missing capture_layer_ids, missing projector, None
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(num_layers=2))) is False
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(supports_capture=False))) is False
+        assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(has_lm_head=False, tied=False))) is False
+        assert model_supports_layer_contrast(None) is False
+
+        # Rejects looped model (mutually exclusive with loop_contrast)
+        looped = SimpleNamespace(
+            language_model=SimpleNamespace(
+                config=SimpleNamespace(num_hidden_layers=24),
+                model=SimpleNamespace(
+                    loop=SimpleNamespace(core_start=6, core_end=18, num_passes=3),
+                    embed=lambda x: x,
+                    layers=[object()] * 24,
+                    layer_indices=tuple(range(24)),
+                    message_queries=object(),
+                    final_input=lambda b, x: x,
+                    norm=lambda x: x,
+                ),
+                _logits_from_norm=lambda h: h,
+            )
+        )
+        assert model_supports_layer_contrast(looped) is False
+
+
+@pytest.mark.unit
+class TestLayerContrastCapabilitiesAndGuards:
+    def test_capabilities_advertises_layer_contrast_on_mlx_only(self, tmp_path):
+        d_qwen = tmp_path / "qwen4"
+        d_qwen.mkdir()
+        _write_config(d_qwen, _qwen4_config(40))
+        mc_qwen = ModelConfig(
+            id="qwen4", provider="mlx", config=MLXModelConfig(model_path=str(d_qwen))
+        )
+        caps_qwen = infer_model_capabilities(mc_qwen, serves_vision=False)
+        assert "layer_contrast" in caps_qwen
+        assert "loop_contrast" not in caps_qwen
+
+        d_ink = tmp_path / "inkling"
+        d_ink.mkdir()
+        _write_config(d_ink, _inkling_loop_config(3))
+        mc_ink = ModelConfig(
+            id="inkling", provider="mlx", config=MLXModelConfig(model_path=str(d_ink))
+        )
+        caps_ink = infer_model_capabilities(mc_ink, serves_vision=False)
+        assert "loop_contrast" in caps_ink
+        assert "layer_contrast" not in caps_ink
+
+        gguf_mc = ModelConfig(
+            id="qwen4-gguf", provider="gguf", config=GGUFModelConfig(model_path=str(tmp_path / "m.gguf"))
+        )
+        assert "layer_contrast" not in infer_model_capabilities(gguf_mc)
+
+    def test_drafting_blocker_disables_drafting_when_layer_contrast_active(self):
+        from heylook_llm.providers.common.vlm_engine import drafting_blocker
+
+        assert drafting_blocker([], draft_kind="mtp", layer_contrast=None) is None
+        assert drafting_blocker([], draft_kind="mtp", layer_contrast=0.0) is None
+        reason = drafting_blocker([], draft_kind="mtp", layer_contrast=0.75)
+        assert reason is not None and "layer_contrast" in reason
+
+    def test_wrap_language_model_is_noop_when_off(self):
+        lm = _FakeLM()
+        assert wrap_language_model(lm, strength=None) is lm
+        assert wrap_language_model(lm, strength=0.0) is lm
+        proxy = wrap_language_model(lm, strength=0.8)
+        assert isinstance(proxy, _LayerContrastProxy)
+        assert proxy.config is lm.config
+
+    def test_messages_wire_and_converter_carry_layer_contrast(self):
+        msg_req = MessageCreateRequest(
+            model="qwen4",
+            max_tokens=32,
+            messages=[{"role": "user", "content": "hi"}],
+            layer_contrast=0.75,
+        )
+        chat_req = to_chat_request(msg_req)
+        assert chat_req.layer_contrast == 0.75
+
+        with pytest.raises(Exception):
+            MessageCreateRequest(
+                model="qwen4",
+                max_tokens=32,
+                messages=[{"role": "user", "content": "hi"}],
+                layer_contrast=2.5,
+            )
+
+    def test_conversation_generate_cap_gates_layer_contrast(self):
+        conv = {"system_prompt": None, "params": {"layer_contrast": 0.75}}
+        rows = [{"role": "user", "content_blocks": [{"type": "text", "text": "hi"}]}]
+        req_with = _build_chat_request(
+            conv, rows, caps=["chat", "layer_contrast"], model_id="qwen4",
+            overrides={}, continuing=False, dropped={"images": 0, "audio": 0}, media={},
+        )
+        assert req_with.layer_contrast == 0.75
+
+        req_without = _build_chat_request(
+            conv, rows, caps=["chat"], model_id="gguf-model",
+            overrides={}, continuing=False, dropped={"images": 0, "audio": 0}, media={},
+        )
+        assert req_without.layer_contrast is None
+
+    def test_mlx_provider_refuses_explicit_layer_contrast_on_unsupported_model(self, tmp_path):
+        from heylook_llm.providers.mlx_provider import MLXProvider
+
+        provider = MLXProvider("plain", {"model_path": str(tmp_path)}, False)
+        provider.model = SimpleNamespace(language_model=_FakeLM(supports_capture=False))
+        provider.processor = MagicMock()
+        provider.is_vlm = False
+        provider.is_diffusion = False
+
+        req = ChatRequest(
+            model="plain",
+            messages=[ChatMessage(role="user", content="hi")],
+            layer_contrast=0.6,
+        )
+        with pytest.raises(InvalidGenerationRequest, match="layer_contrast"):
+            list(provider.create_chat_completion(req))
+
+
+@pytest.mark.unit
+class TestLayerContrastRuntimeMLX:
+    @staticmethod
+    def _require_mlx():
+        mx = pytest.importorskip("mlx.core")
+        if not mx.metal.is_available():
+            pytest.skip("Metal not available")
+        return mx
+
+    def test_standard_model_adaptive_alpha_plausibility_exempt_and_passthrough(self):
+        mx = self._require_mlx()
+        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.providers.common.layer_cd import forward_layer_contrast
+
+        # Construct a synthetic model where final layer prefers token 0 & 1 closely
+        # while premature layer (layer 2) strongly prefers token 1 -> contrast boosts token 0.
+        z_final_vec = mx.array([[[2.0, 1.9, -4.0, 1.5]]], dtype=mx.float32)  # (1, 1, 4)
+        h_ref_vec = mx.array([[[0.5, 2.5, 0.0, 0.2]]], dtype=mx.float32)     # (1, 1, 4)
+        captured_calls = []
+
+        class SynthInner:
+            layers = [object()] * 6
+
+            @staticmethod
+            def norm(h):
+                return h * 2.0
+
+            def __call__(self, inputs, cache=None, capture_layer_ids=None, hidden_sink=None, **kwargs):
+                captured_calls.append(capture_layer_ids)
+                if hidden_sink is not None and capture_layer_ids:
+                    hidden_sink.append(h_ref_vec)
+                return z_final_vec
+
+        class SynthLM:
+            config = SimpleNamespace(num_hidden_layers=6, vocab_size=4)
+            model = SynthInner()
+
+            @staticmethod
+            def lm_head(h):
+                return h
+
+            def __call__(self, inputs=None, cache=None, capture_layer_ids=None, return_hidden=False, skip_logits=False, **kwargs):
+                sink = [] if capture_layer_ids is not None else None
+                out = self.model(inputs, cache=cache, capture_layer_ids=capture_layer_ids, hidden_sink=sink)
+                return LanguageModelOutput(
+                    logits=None if skip_logits else out,
+                    hidden_states=sink if sink is not None else ([out] if return_hidden else None),
+                )
+
+        lm = SynthLM()
+        inp = mx.array([[1]], dtype=mx.int32)
+
+        # Contrast active (default ref layer for 6 layers = round(4.5)-1 = 3)
+        out_cd = forward_layer_contrast(lm, inp, strength=1.0, alpha=0.05)
+        mx.eval(out_cd.logits)
+        assert captured_calls[-1] == [3]
+        vals = out_cd.logits[0, 0].tolist()
+        # Token 2 has prob << 0.05 * max_p -> masked to -1e9
+        assert vals[2] < -1e8
+        # Token 0 boosted relative to token 1 (since z_ref = 2 * h_ref favors token 1)
+        assert vals[0] > vals[1]
+
+        # Exempt control token (token 3): must keep exact z_final[3] = 1.5
+        out_ex = forward_layer_contrast(lm, inp, strength=1.0, alpha=0.05, exempt_token_ids=[3])
+        mx.eval(out_ex.logits)
+        assert abs(out_ex.logits[0, 0, 3].item() - 1.5) < 1e-5
+        assert abs(out_cd.logits[0, 0, 3].item() - 1.5) > 0.1
+
+        # Passthrough cases: skip_logits, n_to_process, batch_size > 1, return_hidden
+        out_skip = forward_layer_contrast(lm, inp, strength=1.0, skip_logits=True)
+        assert out_skip.logits is None
+        assert captured_calls[-1] is None
+
+        out_prefill = forward_layer_contrast(lm, inp, strength=1.0, n_to_process=16)
+        assert captured_calls[-1] is None
+        assert out_prefill.logits is not None
+
+        out_b2 = forward_layer_contrast(lm, mx.array([[1], [2]], dtype=mx.int32), strength=1.0)
+        assert captured_calls[-1] is None
+        assert out_b2.logits is not None
+
+        out_rh = forward_layer_contrast(lm, inp, strength=1.0, return_hidden=True)
+        assert captured_calls[-1] is None
+        assert out_rh.hidden_states is not None
+
+    def test_qwen4_style_bypasses_batch_invariant_decode_and_restores_on_error(self):
+        mx = self._require_mlx()
+        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.providers.common.layer_cd import forward_layer_contrast
+
+        events = []
+
+        class Qwen4StyleInner:
+            # No `norm` attribute — Qwen4ExpModel applies hyper_connection_mixer in capture_layer_ids.
+            layers = [object()] * 8
+
+            def __call__(self, inputs, cache=None, capture_layer_ids=None, hidden_sink=None, **kwargs):
+                events.append(("model", capture_layer_ids))
+                if hidden_sink is not None and capture_layer_ids:
+                    hidden_sink.append(mx.array([[[0.2, 2.0, 0.1, 0.1]]], dtype=mx.float32))
+                return mx.array([[[2.0, 1.8, 0.1, 0.1]]], dtype=mx.float32)
+
+        class Qwen4StyleLM:
+            config = SimpleNamespace(num_hidden_layers=8, vocab_size=4)
+            model = Qwen4StyleInner()
+            fail_next = False
+
+            @staticmethod
+            def lm_head(h):
+                return h
+
+            def _batch_invariant_decode(self, *args, **kwargs):
+                events.append(("batch_invariant", None))
+                raise AssertionError("_batch_invariant_decode must be bypassed during layer_contrast")
+
+            def _supports_batch_invariant_decode(self):
+                return True
+
+            def __call__(self, inputs=None, cache=None, capture_layer_ids=None, **kwargs):
+                if self.fail_next:
+                    raise RuntimeError("boom")
+                if inputs is not None and inputs.shape[1] == 1 and self._supports_batch_invariant_decode():
+                    return self._batch_invariant_decode(inputs, cache=cache)
+                sink = [] if capture_layer_ids is not None else None
+                out = self.model(inputs, cache=cache, capture_layer_ids=capture_layer_ids, hidden_sink=sink)
+                return LanguageModelOutput(logits=self.lm_head(out), hidden_states=sink)
+
+        lm = Qwen4StyleLM()
+        inp = mx.array([[5]], dtype=mx.int32)
+        out = forward_layer_contrast(lm, inp, strength=1.0)
+        mx.eval(out.logits)
+        assert events == [("model", [5])]
+        assert lm._supports_batch_invariant_decode() is True
+        assert "_supports_batch_invariant_decode" not in lm.__dict__
+
+        # Even if lm raises, _supports_batch_invariant_decode must be cleanly restored.
+        lm.fail_next = True
+        with pytest.raises(RuntimeError, match="boom"):
+            forward_layer_contrast(lm, inp, strength=1.0)
+        assert lm._supports_batch_invariant_decode() is True
+        assert "_supports_batch_invariant_decode" not in lm.__dict__
+
+    def test_gemma4_style_tied_embed_and_softcap(self):
+        mx = self._require_mlx()
+        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.providers.common.layer_cd import _project_captured_hidden
+
+        softcap = 30.0
+
+        class Gemma4StyleInner:
+            layers = [object()] * 8
+
+            @staticmethod
+            def norm(h):
+                return h
+
+            embed_tokens = SimpleNamespace(as_linear=lambda h: h * 100.0)
+
+            def __call__(self, inputs, capture_layer_ids=None, **kwargs):
+                return inputs
+
+        class Gemma4StyleLM:
+            config = SimpleNamespace(num_hidden_layers=8, vocab_size=4, final_logit_softcapping=softcap)
+            final_logit_softcapping = softcap
+            model = Gemma4StyleInner()
+
+            def __call__(self, inputs=None, capture_layer_ids=None, **kwargs):
+                return LanguageModelOutput(logits=inputs)
+
+        lm = Gemma4StyleLM()
+        raw = mx.array([[[0.3, -0.6, 0.0, 1.0]]], dtype=mx.float32)
+        projected = _project_captured_hidden(mx, lm, raw)
+        mx.eval(projected)
+        expected = [softcap * math.tanh((v * 100.0) / softcap) for v in (0.3, -0.6, 0.0, 1.0)]
+        for got, exp in zip(projected[0, 0].tolist(), expected):
+            assert abs(got - exp) < 1e-4

@@ -211,6 +211,42 @@ def _build_exempt_mask(mx: Any, vocab: int, exempt_token_ids: Iterable[int] | No
     return mx.array(flags, dtype=mx.bool_)
 
 
+def apply_adaptive_alpha_contrast(
+    mx: Any,
+    z_final: Any,
+    z_ref: Any,
+    *,
+    strength: float,
+    alpha: float = DEFAULT_LOOP_CONTRAST_ALPHA,
+    exempt_token_ids: Iterable[int] | None = None,
+    exempt_mask: Any = None,
+) -> Any:
+    """Apply top-2 margin adaptive contrastive decoding with plausibility floor.
+
+    Shared by :mod:`loop_cd` (pass R vs pass R-1) and :mod:`layer_cd` (final
+    layer vs premature layer). Preserves native ``z_final`` logits on exempt
+    control tokens while still applying the ``alpha`` plausibility floor.
+    """
+    z_final = z_final.astype(mx.float32)
+    z_ref = z_ref.astype(mx.float32)
+    probs = mx.softmax(z_final, axis=-1)
+    top2 = mx.topk(probs, k=2, axis=-1)
+    margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
+    w_eff = float(strength) * (1.0 - margin)
+    z_cd = z_final + w_eff * (z_final - z_ref)
+    vocab_dim = int(z_final.shape[-1])
+    if (
+        (exempt_mask is None or int(exempt_mask.shape[-1]) != vocab_dim)
+        and exempt_token_ids
+    ):
+        exempt_mask = _build_exempt_mask(mx, vocab_dim, exempt_token_ids)
+    if exempt_mask is not None and int(exempt_mask.shape[-1]) == vocab_dim:
+        z_cd = mx.where(exempt_mask, z_final, z_cd)
+    max_p = mx.max(probs, axis=-1, keepdims=True)
+    mask = probs >= (float(alpha) * max_p)
+    return mx.where(mask, z_cd, mx.array(-1e9, dtype=mx.float32))
+
+
 def _run_coda_pre_norm(lm: Any, x_in: Any, blocks_in: list[Any], coda_caches: Any) -> Any:
     """Run coda layers ``[core_end .. num_hidden_layers)`` + ``final_input``, before RMSNorm."""
     text_model = lm.model
@@ -359,23 +395,15 @@ def forward_loop_contrast(
         z_both = lm._logits_from_norm(text_model.norm(h_both).astype(x.dtype)).astype(mx.float32)
         z3 = z_both[:, :1, :]
         zr = z_both[:, 1:, :]
-        probs = mx.softmax(z3, axis=-1)
-        top2 = mx.topk(probs, k=2, axis=-1)
-        margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
-        w_eff = float(strength) * (1.0 - margin)
-        z_cd = z3 + w_eff * (z3 - zr)
-        exempt_mask = _exempt_mask
-        vocab_dim = int(z3.shape[-1])
-        if (
-            (exempt_mask is None or int(exempt_mask.shape[-1]) != vocab_dim)
-            and exempt_token_ids
-        ):
-            exempt_mask = _build_exempt_mask(mx, vocab_dim, exempt_token_ids)
-        if exempt_mask is not None and int(exempt_mask.shape[-1]) == vocab_dim:
-            z_cd = mx.where(exempt_mask, z3, z_cd)
-        max_p = mx.max(probs, axis=-1, keepdims=True)
-        mask = probs >= (float(alpha) * max_p)
-        logits = mx.where(mask, z_cd, mx.array(-1e9, dtype=mx.float32))
+        logits = apply_adaptive_alpha_contrast(
+            mx,
+            z3,
+            zr,
+            strength=strength,
+            alpha=alpha,
+            exempt_token_ids=exempt_token_ids,
+            exempt_mask=_exempt_mask,
+        )
     else:
         raise ValueError(f"Unsupported loop contrast mode: {mode!r}")
 
