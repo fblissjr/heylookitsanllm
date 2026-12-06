@@ -21,11 +21,18 @@ and the Qwen3-VL vision tower, so it takes the vision fast path and the packed
 kernel from here. Its decoder layout differs (hyper-connection streams, sparse
 attention with an indexer, an n-gram embedding layer), so the verify binding
 and the suffix-embed shortcut are never attempted on it: see
-``_bind_qwen4_shared``. Its own verify gets one change, ``bind_qwen4_hc_verify``:
-the hyper-connection's projections stay on MLX's quantized matmul at verify
-widths where a load-time check proves that row-exact.
+``_bind_qwen4_shared``. Its own verify and decode path get five guarded
+improvements: ``bind_qwen4_hc_verify`` keeps hyper-connection projections on
+MLX's quantized matmul at load-time-proven row-exact widths;
+``install_qwen4_qsa_trim_preserve`` keeps valid pooled QSA indexer blocks across
+speculative trims; ``install_qwen4_qsa_single_rope`` drops the QSA indexer's
+throwaway duplicate MRoPE launch; ``bind_qwen4_dense_verify_sdpa`` replaces the
+per-token dense verify SDPA loop at ``2 < T <= rows`` where load-time checked
+row-exact; and ``install_qwen4_ple_fast_path`` computes small-``T`` PLE n-gram
+hashes on CPU and replaces per-shard scatter-adds with direct concatenation.
 """
 
+from bisect import bisect_right
 from functools import lru_cache
 import inspect
 import logging
@@ -55,6 +62,21 @@ QWEN4_HC_PROJECTIONS = (
 )
 QWEN4_HC_ROWS_ATTR = "_heylook_hc_plain_rows"
 QWEN4_HC_DTYPE_ATTR = "_heylook_hc_plain_dtype"
+PATCH_QWEN4_QSA_TRIM = "heylook#qwen4-qsa-trim"
+PATCH_QWEN4_QSA_SINGLE_ROPE = "heylook#qwen4-qsa-single-rope"
+PATCH_QWEN4_DENSE_VERIFY_SDPA = "heylook#qwen4-dense-verify-sdpa"
+PATCH_QWEN4_PLE_FAST = "heylook#qwen4-ple-fast"
+QWEN4_SDPA_ROWS_ATTR = "_heylook_qsa_sdpa_rows"
+QWEN4_SDPA_DTYPE_ATTR = "_heylook_qsa_sdpa_dtype"
+QWEN4_ATTN_PARAMS = (
+    "self",
+    "attention",
+    "x",
+    "mask",
+    "cache",
+    "position_ids",
+    "position_embeddings",
+)
 
 GDN_WITH_STATES_PARAMS = (
     "q",
@@ -1147,9 +1169,493 @@ def bind_qwen4_hc_verify(lm) -> bool:
     return True
 
 
+def install_qwen4_qsa_trim_preserve() -> bool:
+    """Keep valid pooled QSA indexer blocks across ``QSAKVCache.trim``.
+
+    Upstream's ``trim`` unconditionally clears ``index_block_keys``, forcing
+    every partial speculative rejection past the sparse-attention budget to
+    re-pool and re-RoPE all historical 4-token blocks. Complete blocks strictly
+    below ``self.offset // ratio`` are invariant under tail trims.
+    """
+    try:
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+    cache_cls = getattr(q4, "QSAKVCache", None)
+    upstream = getattr(cache_cls, "trim", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_QSA_TRIM:
+        return True
+    if (
+        not callable(upstream)
+        or tuple(inspect.signature(upstream).parameters) != ("self", "n")
+    ):
+        if cache_cls is not None:
+            logging.warning(
+                "%s stood down: QSAKVCache.trim signature changed",
+                PATCH_QWEN4_QSA_TRIM,
+            )
+        return False
+
+    def _trim(self, n):
+        prev_blocks = getattr(self, "index_block_keys", None)
+        prev_ratio = getattr(self, "index_block_ratio", None)
+        trimmed = upstream(self, n)
+        if (
+            prev_blocks is not None
+            and prev_ratio is not None
+            and int(prev_ratio) > 0
+            and getattr(self, "index_keys", None) is not None
+        ):
+            valid_blocks = int(self.offset) // int(prev_ratio)
+            if 0 < valid_blocks <= prev_blocks.shape[2]:
+                self.index_block_keys = prev_blocks[:, :, :valid_blocks, :]
+                self.index_block_ratio = prev_ratio
+        return trimmed
+
+    _trim._heylook_patch = PATCH_QWEN4_QSA_TRIM
+    _trim._heylook_upstream = upstream
+    cache_cls.trim = _trim
+    return True
+
+
+def install_qwen4_qsa_single_rope() -> bool:
+    """Eliminate the duplicate throwaway MRoPE launch in ``Qwen4ExpQSAIndexer._apply_rope``."""
+    try:
+        from mlx_vlm.models import rope_utils as ru
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+    indexer_cls = getattr(q4, "Qwen4ExpQSAIndexer", None)
+    upstream = getattr(indexer_cls, "_apply_rope", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_QSA_SINGLE_ROPE:
+        return True
+    mrope_kernel_fn = getattr(ru, "_mrope_apply_kernel", None)
+    if (
+        not callable(upstream)
+        or not callable(mrope_kernel_fn)
+        or tuple(inspect.signature(upstream).parameters)
+        != ("self", "x", "position_ids")
+    ):
+        if indexer_cls is not None:
+            logging.warning(
+                "%s stood down: Qwen4ExpQSAIndexer._apply_rope signature changed",
+                PATCH_QWEN4_QSA_SINGLE_ROPE,
+            )
+        return False
+
+    def _apply_rope(self, x, position_ids):
+        rotary = getattr(self, "rotary_emb", None)
+        if (
+            rotary is not None
+            and getattr(rotary, "fused_apply", False)
+            and getattr(position_ids, "ndim", 0) in (2, 3)
+            and getattr(x, "ndim", 0) == 4
+        ):
+            kernel = mrope_kernel_fn(rotary.dim, position_ids.ndim, rotary.pairing)
+            if kernel is not None:
+                inv_freq = rotary.inv_freq
+                half_dim = inv_freq.shape[0]
+                slots = half_dim + x.shape[-1] - half_dim * 2
+                work_size = x.shape[0] * x.shape[1] * x.shape[2] * slots
+                (out,) = kernel(
+                    inputs=[x, position_ids, inv_freq, rotary.position_selector],
+                    template=[("T", x.dtype)],
+                    grid=(work_size, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[x.shape],
+                    output_dtypes=[x.dtype],
+                )
+                return out
+        return upstream(self, x, position_ids)
+
+    _apply_rope._heylook_patch = PATCH_QWEN4_QSA_SINGLE_ROPE
+    _apply_rope._heylook_upstream = upstream
+    indexer_cls._apply_rope = _apply_rope
+    return True
+
+
+def _qwen4_qsa_attentions(lm) -> list:
+    inner = getattr(lm, "model", None)
+    attentions = []
+    for layer in getattr(inner, "layers", None) or ():
+        if getattr(layer, "is_linear", False):
+            continue
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            attentions.append(attn)
+    return attentions
+
+
+def install_qwen4_dense_verify_sdpa() -> bool:
+    """Wrap ``Qwen4ExpBatchInvariantForward._attention`` (not the Qwen 3.5 base)
+    so single-row dense verify widths ``2 < T <= rows`` use one causal-bool-masked
+    SDPA call where a load-time check proves that bit-identical to sequential decode.
+    """
+    verifier, cls = _qwen4_verifier()
+    if cls is None:
+        return False
+    own = cls.__dict__.get("_attention")
+    if getattr(own, "_heylook_patch", None) == PATCH_QWEN4_DENSE_VERIFY_SDPA:
+        return True
+    upstream = getattr(cls, "_attention", None)
+    if (
+        not callable(upstream)
+        or tuple(inspect.signature(upstream).parameters) != QWEN4_ATTN_PARAMS
+    ):
+        logging.warning(
+            "%s stood down: qwen4_exp verifier _attention signature changed",
+            PATCH_QWEN4_DENSE_VERIFY_SDPA,
+        )
+        return False
+
+    try:
+        from mlx_vlm.models.base import (
+            kv_sequence_length,
+            scaled_dot_product_attention,
+        )
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+
+    left_pad_fn = getattr(q4, "_qwen3_5_left_padding_info", None)
+    import mlx.core as mx
+
+    def _attention(
+        self,
+        attention,
+        x,
+        mask,
+        cache,
+        position_ids,
+        position_embeddings,
+    ):
+        rows = getattr(attention, QWEN4_SDPA_ROWS_ATTR, 0)
+        checked = getattr(attention, QWEN4_SDPA_DTYPE_ATTR, None)
+        pad_info = left_pad_fn(cache) if callable(left_pad_fn) else None
+        if (
+            rows >= 3
+            and checked is not None
+            and getattr(x, "ndim", 0) == 3
+            and x.shape[0] == 1
+            and 2 < x.shape[1] <= rows
+            and x.dtype == checked
+            and (mask is None or (isinstance(mask, str) and mask == "causal"))
+            and (pad_info is None or pad_info[1] == 0)
+        ):
+            batch, length, _ = x.shape
+            q_proj_output, keys, values = self._linears(
+                (attention.q_proj, attention.k_proj, attention.v_proj), x
+            )
+            queries, keys, values, gate, prep_mask = attention._prepare_projected_qkv(
+                q_proj_output,
+                keys,
+                values,
+                cache,
+                position_ids,
+                position_embeddings,
+                mask,
+            )
+            key_length = kv_sequence_length(keys)
+            prefix_length = key_length - length
+            causal_mask = (
+                mx.arange(key_length)[None, None, None, :]
+                < (prefix_length + mx.arange(length) + 1)[None, None, :, None]
+            )
+            output = scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=attention.scale,
+                mask=causal_mask,
+            )
+            output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            return self._linear(attention.o_proj, output * mx.sigmoid(gate))
+        return upstream(
+            self,
+            attention,
+            x,
+            mask,
+            cache,
+            position_ids,
+            position_embeddings,
+        )
+
+    _attention._heylook_patch = PATCH_QWEN4_DENSE_VERIFY_SDPA
+    _attention._heylook_upstream = upstream
+    cls._attention = _attention
+    return True
+
+
+def _qwen4_dense_sdpa_exact_rows(attentions, max_rows: int = MAX_VERIFY_T):
+    """``(rows, dtype)``: widest verify width ``3..max_rows`` where one
+    causal-bool-masked SDPA call matches sequential 1-token SDPA bit for bit.
+    Returns ``(0, None)`` when width 3 fails or any check raises.
+    """
+    import mlx.core as mx
+
+    try:
+        from mlx_vlm.models.base import scaled_dot_product_attention
+    except ImportError:
+        return 0, None
+
+    if max_rows < 3 or not attentions:
+        return 0, None
+
+    dtype = None
+    configs = set()
+    try:
+        for attn in attentions:
+            mod_dtype = attn.q_norm.weight.dtype
+            if not mx.issubdtype(mod_dtype, mx.floating) or (
+                dtype is not None and dtype != mod_dtype
+            ):
+                return 0, None
+            dtype = mod_dtype
+            configs.add(
+                (
+                    int(attn.num_heads),
+                    int(attn.num_key_value_heads),
+                    int(attn.head_dim),
+                    float(attn.scale),
+                )
+            )
+
+        per_width = {rows: [] for rows in range(3, max_rows + 1)}
+        for cfg_idx, (n_heads, n_kv_heads, head_dim, scale) in enumerate(sorted(configs)):
+            for p_idx, prefix in enumerate((32, 256)):
+                seed = 0x6A09 + cfg_idx * 17 + p_idx * 3
+                q = mx.random.normal(
+                    (1, n_heads, max_rows, head_dim), key=mx.random.key(seed)
+                ).astype(dtype)
+                k = mx.random.normal(
+                    (1, n_kv_heads, prefix + max_rows, head_dim),
+                    key=mx.random.key(seed + 1),
+                ).astype(dtype)
+                v = mx.random.normal(
+                    (1, n_kv_heads, prefix + max_rows, head_dim),
+                    key=mx.random.key(seed + 2),
+                ).astype(dtype)
+                single = [
+                    scaled_dot_product_attention(
+                        q[:, :, i : i + 1, :],
+                        k[:, :, : prefix + i + 1, :],
+                        v[:, :, : prefix + i + 1, :],
+                        cache=None,
+                        scale=scale,
+                        mask=None,
+                    )
+                    for i in range(max_rows)
+                ]
+                for rows, checks in per_width.items():
+                    key_len = prefix + rows
+                    causal_mask = (
+                        mx.arange(key_len)[None, None, None, :]
+                        < (prefix + mx.arange(rows) + 1)[None, None, :, None]
+                    )
+                    got = scaled_dot_product_attention(
+                        q[:, :, :rows, :],
+                        k[:, :, :key_len, :],
+                        v[:, :, :key_len, :],
+                        cache=None,
+                        scale=scale,
+                        mask=causal_mask,
+                    )
+                    want = mx.concatenate(single[:rows], axis=2)
+                    checks.append(mx.array_equal(got, want))
+
+        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
+        mx.eval(list(verdicts.values()))
+    except Exception as exc:  # noqa: BLE001 - any surprise means "not proven"
+        logging.info(
+            "%s not bound: SDPA check raised %r", PATCH_QWEN4_DENSE_VERIFY_SDPA, exc
+        )
+        return 0, None
+
+    exact = 0
+    for rows in sorted(verdicts):
+        if not bool(verdicts[rows].item()):
+            break
+        exact = rows
+    return exact, (dtype if exact else None)
+
+
+def bind_qwen4_dense_verify_sdpa(lm) -> bool:
+    """Enable single-call causal-bool-masked dense SDPA for Qwen4 verify widths
+    ``3..rows`` when the load-time check proves it bit-identical to sequential decode.
+    """
+    attentions = _qwen4_qsa_attentions(lm)
+    if not attentions or not install_qwen4_dense_verify_sdpa():
+        return False
+    rows, dtype = _qwen4_dense_sdpa_exact_rows(attentions)
+    for attn in attentions:
+        setattr(attn, QWEN4_SDPA_ROWS_ATTR, rows)
+        setattr(attn, QWEN4_SDPA_DTYPE_ATTR, dtype)
+    if rows < 3:
+        logging.info(
+            "%s not bound: batched dense verify SDPA is not bit-identical on this build",
+            PATCH_QWEN4_DENSE_VERIFY_SDPA,
+        )
+        return False
+    logging.info(
+        "%s bound: single-call dense verify SDPA exact up to %d positions in %s",
+        PATCH_QWEN4_DENSE_VERIFY_SDPA,
+        rows,
+        dtype,
+    )
+    return True
+
+
+def _sharded_lookup_host_indices(sharded_emb, host_indices: list[int], out_shape: tuple[int, ...]):
+    """Look up ``host_indices`` from ``ShardedEmbedding`` without ``mx.zeros`` +
+    per-shard ``.at[pos].add(...)`` scatter loops."""
+    import mlx.core as mx
+
+    if not host_indices:
+        empty = mx.array([], dtype=mx.int32)
+        return sharded_emb.shards[0](empty).reshape(*out_shape, sharded_emb.dims)
+
+    total_vocab = sharded_emb.shard_offsets[-1]
+    if any(index < 0 or index >= total_vocab for index in host_indices):
+        raise IndexError("embedding index is outside the sharded vocabulary")
+
+    offsets = sharded_emb.shard_offsets
+    shards = sharded_emb.shards
+    shard_indices = [bisect_right(offsets, idx) - 1 for idx in host_indices]
+
+    # Common T=1 case: every head hits a distinct shard -> direct gather + concat.
+    if len(set(shard_indices)) == len(shard_indices):
+        rows = [
+            shards[s](mx.array([idx - offsets[s]], dtype=mx.int32))
+            for s, idx in zip(shard_indices, host_indices)
+        ]
+        return mx.concatenate(rows, axis=0).reshape(*out_shape, sharded_emb.dims)
+
+    # Multi-token case (T=2..4): group by shard once, concat once, reorder once.
+    by_shard: dict[int, list[tuple[int, int]]] = {}
+    for pos, (s, idx) in enumerate(zip(shard_indices, host_indices)):
+        by_shard.setdefault(s, []).append((pos, idx - offsets[s]))
+
+    chunks = []
+    inv_perm = [0] * len(host_indices)
+    cursor = 0
+    for s, pairs in by_shard.items():
+        local = mx.array([loc for _, loc in pairs], dtype=mx.int32)
+        chunks.append(shards[s](local))
+        for pos, _ in pairs:
+            inv_perm[pos] = cursor
+            cursor += 1
+    stacked = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
+    reordered = mx.take(stacked, mx.array(inv_perm, dtype=mx.int32), axis=0)
+    return reordered.reshape(*out_shape, sharded_emb.dims)
+
+
+def install_qwen4_ple_fast_path() -> bool:
+    """Compute small-``T`` (``B=1, T<=MAX_VERIFY_T``) PLE n-gram hashes on CPU
+    and gather directly from ``ShardedEmbedding`` without GPU shift/cummax ops
+    or per-shard scatter-add loops, while preserving ``cache.update_window(3, ...)``
+    for speculative rollback and prefix snapshots."""
+    try:
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+    ngram_cls = getattr(q4, "Qwen4ExpNGramEmbedding", None)
+    sharded_cls = getattr(q4, "ShardedEmbedding", None)
+    upstream = getattr(ngram_cls, "__call__", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_PLE_FAST:
+        return True
+    if (
+        not callable(upstream)
+        or sharded_cls is None
+        or tuple(inspect.signature(upstream).parameters)
+        != ("self", "input_ids", "cache")
+    ):
+        if ngram_cls is not None:
+            logging.warning(
+                "%s stood down: Qwen4ExpNGramEmbedding.__call__ signature changed",
+                PATCH_QWEN4_PLE_FAST,
+            )
+        return False
+
+    import mlx.core as mx
+
+    def _call(self, input_ids, cache):
+        if (
+            getattr(input_ids, "ndim", 0) != 2
+            or input_ids.shape[0] != 1
+            or not (1 <= input_ids.shape[1] <= MAX_VERIFY_T)
+            or not isinstance(self.ngram_embedding, sharded_cls)
+            or self.ngram_size < 2
+            or (cache is not None and getattr(cache, "_lengths", None) is not None)
+        ):
+            return upstream(self, input_ids, cache)
+
+        eos = int(self.eos_token_id)
+        ctx_len = int(self.context_len)
+        if cache is not None and cache[3] is not None:
+            prev_ints = [int(v) for v in cache[3][0].tolist()]
+        else:
+            prev_ints = [eos] * ctx_len
+        cur_ints = [int(v) for v in input_ids[0].tolist()]
+        vocab_limit = int(self.unigram_vocab_size)
+        if len(prev_ints) != ctx_len or any(
+            t < 0 or t >= vocab_limit for t in prev_ints + cur_ints
+        ):
+            return upstream(self, input_ids, cache)
+
+        history = prev_ints + cur_ints
+        if cache is not None:
+            cache.update_window(3, mx.array([history], dtype=mx.int64), ctx_len)
+
+        consts = getattr(self, "_heylook_ple_consts", None)
+        if consts is None:
+            consts = (
+                tuple(int(v) for v in self.layer_multipliers.tolist()),
+                tuple(int(v) for v in self.ngram_heads_vocab_sizes.tolist()),
+                tuple(int(v) for v in self.ngram_heads_offsets.tolist()),
+            )
+            self._heylook_ple_consts = consts
+        multipliers, head_sizes, head_offsets = consts
+
+        # Exact match to _shift_right_ignore_eos: previous_eos is strictly < pos.
+        prev_eos = -1
+        seg_starts = []
+        for pos, tok in enumerate(history):
+            seg_starts.append(prev_eos + 1)
+            if tok == eos:
+                prev_eos = pos
+
+        ngram_size = int(self.ngram_size)
+        heads_per_ngram = int(self.heads_per_ngram)
+        host_indices: list[int] = []
+        for p in range(ctx_len, len(history)):
+            seg_start = seg_starts[p]
+            shifted = [
+                history[p - s] if (p - s >= seg_start and p - s >= 0) else eos
+                for s in range(ngram_size)
+            ]
+            mixed = shifted[0] * multipliers[0]
+            for ngram in range(2, ngram_size + 1):
+                mixed ^= shifted[ngram - 1] * multipliers[ngram - 1]
+                start = (ngram - 2) * heads_per_ngram
+                for h in range(start, start + heads_per_ngram):
+                    host_indices.append((mixed % head_sizes[h]) + head_offsets[h])
+
+        t_len = len(cur_ints)
+        embeddings = _sharded_lookup_host_indices(
+            self.ngram_embedding, host_indices, (1, t_len, int(self.ngram_heads))
+        )
+        return embeddings.reshape(1, t_len, -1)
+
+    _call._heylook_patch = PATCH_QWEN4_PLE_FAST
+    _call._heylook_upstream = upstream
+    ngram_cls.__call__ = _call
+    return True
+
+
 def _bind_qwen4_shared(model, lm) -> bool:
-    """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own
-    hyper-connection verify path, and nothing else.
+    """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own Wave 1
+    decode/verify bindings, and nothing else.
 
     The vision tower subclasses Qwen3-VL's, and the gated-delta layers call the
     same ``gated_delta_update_with_states`` this module replaces, which only
@@ -1160,7 +1666,13 @@ def _bind_qwen4_shared(model, lm) -> bool:
     gdn_ok = install_qwen3_5_packed_gdn_with_states()
     vision_ok = bind_qwen3_5_vision(model)
     hc_ok = bind_qwen4_hc_verify(lm)
-    bound = bool(gdn_ok or vision_ok or hc_ok)
+    trim_ok = install_qwen4_qsa_trim_preserve()
+    rope_ok = install_qwen4_qsa_single_rope()
+    sdpa_ok = bind_qwen4_dense_verify_sdpa(lm)
+    ple_ok = install_qwen4_ple_fast_path()
+    bound = bool(
+        gdn_ok or vision_ok or hc_ok or trim_ok or rope_ok or sdpa_ok or ple_ok
+    )
     if bound:
         lm._heylook_qwen4_runtime = True
     return bound

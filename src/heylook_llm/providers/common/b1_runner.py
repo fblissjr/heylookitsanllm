@@ -156,12 +156,38 @@ def _generation_stream():
         return mx.default_stream(mx.default_device())
 
 
+def _resolve_draft_block_size(
+    draft_model: Any,
+    draft_block_size: Optional[int],
+    *,
+    default: int = 5,
+) -> int:
+    """Resolve runtime draft block size matching mlx-vlm's _dflash_block_total.
+
+    Explicit draft_block_size wins; otherwise honor config.runtime_block_size
+    (clamped to config.block_size), then draft_model.default_runtime_block_size
+    (e.g. 4 on Qwen4ExpMTPDraftModel whose config.block_size is 2), else
+    config.block_size (or ``default``).
+    """
+    if draft_block_size is not None:
+        return int(draft_block_size)
+    cfg = getattr(draft_model, "config", None)
+    configured = int(getattr(cfg, "block_size", default) or default)
+    runtime = getattr(cfg, "runtime_block_size", None)
+    if runtime is not None:
+        return min(configured, max(1, int(runtime)))
+    default_runtime = getattr(draft_model, "default_runtime_block_size", None)
+    if default_runtime is not None:
+        return max(1, int(default_runtime))
+    return configured
+
+
 def _buffer_rotating_size(draft_model: Any, draft_block_size: Optional[int]) -> int:
     if draft_model is None:
         return 256
     cfg = getattr(draft_model, "config", None)
     configured = int(getattr(cfg, "block_size", draft_block_size or 1) or 1)
-    requested = int(draft_block_size or configured)
+    requested = _resolve_draft_block_size(draft_model, draft_block_size, default=1)
     raw = max(256, max(configured, requested) * 8)
     aligned = ((raw + 255) // 256) * 256
     return min(512, aligned)
@@ -1043,8 +1069,8 @@ def generate_b1(
                         mx.eval([c.state for c in prompt_cache])
                     next_input_tok = tok
             else:
-                block_size = draft_block_size or int(
-                    getattr(getattr(draft[0], "config", None), "block_size", 5) or 5
+                block_size = _resolve_draft_block_size(
+                    draft[0], draft_block_size, default=5
                 )
                 spec_session = SpeculativeSession(
                     model,

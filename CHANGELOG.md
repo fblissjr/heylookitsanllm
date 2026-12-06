@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.305] - 2026-12-06
+
+Wave 1 pure-Python Qwen4 MLX decode and multi-step MTP unblockers (`b1_runner.py`, `qwen3_5_runtime.py`).
+
+- **Multi-step Qwen4 MTP runtime block size (`src/heylook_llm/providers/common/b1_runner.py`)**:
+  - Added `_resolve_draft_block_size` (shared by `_buffer_rotating_size` and `SpeculativeSession` setup) matching `mlx-vlm`'s `_dflash_block_total`: preserves `draft_model.default_runtime_block_size` (e.g. `4` on `Qwen4ExpMTPDraftModel` whose `config.block_size` is `2`) instead of clobbering it with `config.block_size` when `draft_block_size` is unset, letting upstream's adaptive multi-step MTP policy ramp past `block_size = 2`.
+- **Guarded Qwen4 runtime bindings (`src/heylook_llm/providers/common/qwen3_5_runtime.py`, wired in `_bind_qwen4_shared`)**:
+  - `install_qwen4_qsa_trim_preserve` (`PATCH_QWEN4_QSA_TRIM`): preserves `QSAKVCache.index_block_keys[:, :, :offset // ratio, :]` across partial speculative trims instead of clearing all pooled blocks.
+  - `install_qwen4_qsa_single_rope` (`PATCH_QWEN4_QSA_SINGLE_ROPE`): invokes `_mrope_apply_kernel` once in `Qwen4ExpQSAIndexer._apply_rope` instead of rotating `x` twice and discarding the second copy.
+  - `bind_qwen4_dense_verify_sdpa` (`PATCH_QWEN4_DENSE_VERIFY_SDPA`): wraps `Qwen4ExpBatchInvariantForward._attention` (leaving `Qwen3_5BatchInvariantForward` untouched) to use a single causal-bool-masked SDPA call for `2 < T <= rows` when a load-time check proves it bit-identical to sequential decode.
+  - `install_qwen4_ple_fast_path` (`PATCH_QWEN4_PLE_FAST`): computes small-`T` (`B=1, T <= MAX_VERIFY_T`) `Qwen4ExpNGramEmbedding` hashes on CPU and gathers directly from `ShardedEmbedding` via `mx.concatenate` / `mx.take` (replacing GPU shift/cummax ops and per-shard scatter-add loops) while keeping `cache.update_window(3, ...)` intact for speculative rollback and prefix snapshots.
+- **Docs & tests (`docs/wiki/performance_optimizations.md`, `tests/unit/test_qwen3_5_runtime.py`, `tests/unit/test_prefix_cache_and_b1_runner.py`)**:
+  - Added 5 non-vacuous unit tests covering `_resolve_draft_block_size`, `QSAKVCache.trim` block preservation, single-launch QSA MRoPE bit-identity on 2D/3D interleaved positions, `bind_qwen4_dense_verify_sdpa` contract & base-class isolation, and `Qwen4ExpNGramEmbedding` CPU fast-path + speculative rollback parity.
+  - Verification: `tests/unit/` + `tests/contract/` full suite green; `scripts/check_version_sync.py` and `scripts/guard_stable_channel.sh` clean. Not run yet: live `scripts/perf_ab.py` on `Qwen4-35B-A3B-MLX-8bit` (deferred to afternoon window), `tests/smoke/`, `tests/eval/`, `tests/e2e/run.mjs`.
+
 ## [2.0.304] - 2026-12-06
 
 Steering Lab Anatomy Explorer (`/anatomy`) and `heylook_anatomy_v1` visual + raw-data mechanistic capture workbench, plus the `steering-anatomy` workspace skill for shared human/agent inspection.

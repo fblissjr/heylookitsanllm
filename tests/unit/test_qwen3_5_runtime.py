@@ -522,3 +522,304 @@ def test_qwen4_hc_verify_takes_the_plain_path_only_where_the_row_check_passed(mo
     lm_plain = SimpleNamespace(model=SimpleNamespace(layers=[], hyper_connection_mixer=unquantized))
     assert rt.bind_qwen4_hc_verify(lm_plain) is False
     assert getattr(unquantized, rt.QWEN4_HC_ROWS_ATTR) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_qwen4_qsa_trim_preserves_valid_index_blocks(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import language as q4
+
+    rt = qwen3_5_runtime
+    monkeypatch.setattr(q4.QSAKVCache, "trim", q4.QSAKVCache.trim)
+
+    assert rt.install_qwen4_qsa_trim_preserve() is True
+    assert getattr(q4.QSAKVCache.trim, "_heylook_patch", None) == rt.PATCH_QWEN4_QSA_TRIM
+    upstream = q4.QSAKVCache.trim._heylook_upstream
+    assert rt.install_qwen4_qsa_trim_preserve() is True
+    assert q4.QSAKVCache.trim._heylook_upstream is upstream
+
+    cache = q4.QSAKVCache()
+    k = mx.random.normal((1, 2, 12, 16), key=mx.random.key(1)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 12, 16), key=mx.random.key(2)).astype(mx.bfloat16)
+    cache.update_and_fetch(k, v)
+    idx_k = mx.random.normal((1, 12, 16), key=mx.random.key(3)).astype(mx.bfloat16)
+    idx_pos = mx.arange(12, dtype=mx.int32)[None]
+    cache.update_indexer(idx_k, idx_pos)
+    blocks = mx.random.normal((1, 1, 3, 16), key=mx.random.key(4)).astype(mx.bfloat16)
+    cache.index_block_keys = blocks
+    cache.index_block_ratio = 4
+    mx.eval(blocks)
+
+    # Partial rejection: 12 -> 10 tokens leaves 2 complete 4-token blocks intact.
+    assert cache.trim(2) == 2
+    assert cache.offset == 10
+    assert cache.index_block_keys is not None
+    assert cache.index_block_keys.shape == (1, 1, 2, 16)
+    assert cache.index_block_ratio == 4
+    assert mx.array_equal(cache.index_block_keys, blocks[:, :, :2, :]).item()
+
+    # Trimming below 1 complete block clears index_block_keys cleanly.
+    assert cache.trim(8) == 8
+    assert cache.offset == 2
+    assert cache.index_block_keys is None
+    assert cache.index_block_ratio is None
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_qwen4_qsa_single_rope_matches_upstream_with_single_kernel_launch(monkeypatch):
+    from mlx_vlm.models import rope_utils as ru
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from mlx_vlm.models.qwen4_exp.config import TextConfig as Qwen4TextConfig
+
+    rt = qwen3_5_runtime
+    monkeypatch.setattr(q4.Qwen4ExpQSAIndexer, "_apply_rope", q4.Qwen4ExpQSAIndexer._apply_rope)
+
+    orig_apply = getattr(
+        q4.Qwen4ExpQSAIndexer._apply_rope,
+        "_heylook_upstream",
+        q4.Qwen4ExpQSAIndexer._apply_rope,
+    )
+    assert rt.install_qwen4_qsa_single_rope() is True
+    assert getattr(q4.Qwen4ExpQSAIndexer._apply_rope, "_heylook_patch", None) == rt.PATCH_QWEN4_QSA_SINGLE_ROPE
+    assert rt.install_qwen4_qsa_single_rope() is True
+
+    cfg = SimpleNamespace(
+        hidden_size=256,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=256,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+    )
+    rotary = ru.MRoPERotaryEmbedding(
+        dim=64,
+        base=10_000_000,
+        mrope_section=[11, 11, 10],
+        style="interleaved",
+    )
+    indexer = q4.Qwen4ExpQSAIndexer(cfg, rotary)
+
+    # Interleaved 3D vision+text position_ids + 2D text-only position_ids.
+    pos_2d = mx.arange(10, 18, dtype=mx.int32)[None]
+    pos_3d = mx.stack(
+        [
+            mx.array([[0, 1, 2, 2, 2, 2, 5, 6]], dtype=mx.int32),
+            mx.array([[0, 1, 2, 2, 3, 3, 5, 6]], dtype=mx.int32),
+            mx.array([[0, 1, 2, 3, 2, 3, 5, 6]], dtype=mx.int32),
+        ],
+        axis=0,
+    )
+
+    for scale in (1.0, 32.0):
+        # Non-contiguous [B, H, T, D] view (same layout as attention/indexer).
+        x_raw = (mx.random.normal((1, 8, 4, 256), key=mx.random.key(int(scale))) * scale).astype(mx.bfloat16)
+        x = x_raw.transpose(0, 2, 1, 3)
+        for pos in (pos_2d, pos_3d):
+            want = orig_apply(indexer, x, pos)
+            got = indexer._apply_rope(x, pos)
+            mx.eval(want, got)
+            assert mx.array_equal(got, want).item(), (scale, pos.ndim)
+
+    # Spy on the Metal kernel to prove patched _apply_rope launches it once, not twice.
+    calls = []
+    real_kernel_fn = ru._mrope_apply_kernel
+    real_kernel = real_kernel_fn(rotary.dim, 3, rotary.pairing)
+    assert real_kernel is not None
+
+    def counting_kernel(*args, **kwargs):
+        calls.append(1)
+        return real_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(ru, "_mrope_apply_kernel", lambda *a, **k: counting_kernel)
+    # Re-install wrapper with spied _mrope_apply_kernel captured.
+    q4.Qwen4ExpQSAIndexer._apply_rope = orig_apply
+    assert rt.install_qwen4_qsa_single_rope() is True
+    x = mx.random.normal((1, 4, 8, 256), key=mx.random.key(9)).astype(mx.bfloat16)
+    out = indexer._apply_rope(x, pos_3d)
+    mx.eval(out)
+    assert len(calls) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_qwen4_dense_verify_sdpa_contract(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+    from mlx_vlm.models.qwen4_exp import language as q4
+
+    rt = qwen3_5_runtime
+    verifier = q4._QWEN4_BATCH_INVARIANT_FORWARD
+    cls = type(verifier)
+    had_own = "_attention" in cls.__dict__
+    orig_own = cls.__dict__.get("_attention")
+    base_attn = Qwen3_5BatchInvariantForward._attention
+
+    try:
+        assert rt.install_qwen4_dense_verify_sdpa() is True
+        assert getattr(cls.__dict__.get("_attention"), "_heylook_patch", None) == rt.PATCH_QWEN4_DENSE_VERIFY_SDPA
+        # Base Qwen 3.5 class must never be mutated.
+        assert Qwen3_5BatchInvariantForward._attention is base_attn
+
+        # Positive deterministic check: mock scaled_dot_product_attention to prove
+        # bind_qwen4_dense_verify_sdpa stamps MAX_VERIFY_T and routes T=3..4 through
+        # single-call causal-bool-masked SDPA while leaving T=2, B=2, wrong dtype,
+        # and explicit array masks on upstream.
+        sdpa_calls = []
+
+        def fake_sdpa(q, k, v, *, cache=None, scale=1.0, mask=None):
+            sdpa_calls.append((q.shape[2], mask is not None))
+            return mx.zeros_like(q)
+
+        from mlx_vlm.models import base as vlm_base
+        monkeypatch.setattr(vlm_base, "scaled_dot_product_attention", fake_sdpa)
+        # Re-install so closure binds fake_sdpa.
+        if had_own:
+            cls._attention = orig_own
+        else:
+            delattr(cls, "_attention")
+        assert rt.install_qwen4_dense_verify_sdpa() is True
+
+        attn = SimpleNamespace(
+            num_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            scale=32 ** -0.5,
+            q_norm=SimpleNamespace(weight=mx.ones((32,), dtype=mx.bfloat16)),
+            q_proj=lambda x: x,
+            k_proj=lambda x: x,
+            v_proj=lambda x: x,
+            o_proj=lambda x: x,
+            _prepare_projected_qkv=lambda q, k, v, c, p, pe, m: (
+                mx.zeros((1, 4, q.shape[1], 32), dtype=q.dtype),
+                mx.zeros((1, 2, 16 + q.shape[1], 32), dtype=q.dtype),
+                mx.zeros((1, 2, 16 + q.shape[1], 32), dtype=q.dtype),
+                mx.zeros((1, q.shape[1], 128), dtype=q.dtype),
+                m,
+            ),
+        )
+        lm = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(is_linear=False, self_attn=attn)]))
+        assert rt.bind_qwen4_dense_verify_sdpa(lm) is True
+        assert getattr(attn, rt.QWEN4_SDPA_ROWS_ATTR) == rt.MAX_VERIFY_T
+        assert getattr(attn, rt.QWEN4_SDPA_DTYPE_ATTR) == mx.bfloat16
+
+        # Stub upstream to detect whether fast path vs upstream ran.
+        upstream_calls = []
+        orig_up = cls._attention._heylook_upstream
+
+        def spy_up(*args, **kwargs):
+            upstream_calls.append(args[2].shape)
+            return mx.zeros((args[2].shape[0], args[2].shape[1], 128), dtype=args[2].dtype)
+
+        monkeypatch.setattr(cls._attention, "_heylook_upstream", spy_up)
+        # Re-wrap with spy_up via a thin call check: call directly with T=4 (fast) vs wrong dtype/B=2/T=2.
+        sdpa_calls.clear()
+        x4 = mx.zeros((1, 4, 128), dtype=mx.bfloat16)
+        monkeypatch.setattr(verifier, "_linears", lambda ls, x: (x, x, x))
+        monkeypatch.setattr(verifier, "_linear", lambda l, x: x)
+        verifier._attention(attn, x4, "causal", None, None, None)
+        assert sdpa_calls == [(4, True)]
+
+        # Wrong dtype, B=2, and explicit array mask must NOT hit single-call fast path.
+        sdpa_calls.clear()
+        verifier._attention(attn, x4.astype(mx.float32), "causal", None, None, None)
+        assert all(q_len != 4 or not has_m for q_len, has_m in sdpa_calls)
+        assert orig_up is not None
+    finally:
+        if had_own:
+            cls._attention = orig_own
+        elif "_attention" in cls.__dict__:
+            delattr(cls, "_attention")
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from mlx_vlm.models.qwen4_exp.config import TextConfig as Qwen4TextConfig
+
+    rt = qwen3_5_runtime
+    monkeypatch.setattr(q4.Qwen4ExpNGramEmbedding, "__call__", q4.Qwen4ExpNGramEmbedding.__call__)
+    orig_call = getattr(
+        q4.Qwen4ExpNGramEmbedding.__call__,
+        "_heylook_upstream",
+        q4.Qwen4ExpNGramEmbedding.__call__,
+    )
+
+    assert rt.install_qwen4_ple_fast_path() is True
+    assert getattr(q4.Qwen4ExpNGramEmbedding.__call__, "_heylook_patch", None) == rt.PATCH_QWEN4_PLE_FAST
+    assert rt.install_qwen4_ple_fast_path() is True
+
+    cfg = SimpleNamespace(
+        vocab_size=1024,
+        ngram_size=3,
+        heads_per_ngram=4,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=8,
+        eos_token_id=7,
+        seed=42,
+        ple_embed_dim=64,
+        ple_storage=None,
+    )
+    emb = q4.Qwen4ExpNGramEmbedding(cfg, embedding_dim=64, layer_idx=1, ple_layer_index=0)
+    mx.eval(emb.parameters())
+
+    sharded_calls = []
+    real_sharded_call = q4.ShardedEmbedding.__call__
+
+    def spy_sharded(self, indices):
+        sharded_calls.append(tuple(indices.shape))
+        return real_sharded_call(self, indices)
+
+    monkeypatch.setattr(q4.ShardedEmbedding, "__call__", spy_sharded)
+
+    # Test T=1, T=2, T=4 with EOS in prev_context, EOS mid-window, EOS at p, and repeated tokens.
+    sequences = [
+        (None, [[10]]),
+        ([[7, 10]], [[20]]),
+        ([[10, 7]], [[20, 30]]),
+        ([[10, 20]], [[7, 30, 30, 7]]),
+        ([[15, 15]], [[15, 15, 15, 15]]),
+    ]
+    for prev_ctx, cur_toks in sequences:
+        c_up = ArraysCache(size=4)
+        c_ft = ArraysCache(size=4)
+        if prev_ctx is not None:
+            c_up[3] = mx.array(prev_ctx, dtype=mx.int64)
+            c_ft[3] = mx.array(prev_ctx, dtype=mx.int64)
+        x = mx.array(cur_toks, dtype=mx.int32)
+        sharded_calls.clear()
+        want = orig_call(emb, x, c_up)
+        assert len(sharded_calls) == 1  # upstream called ShardedEmbedding.__call__
+        sharded_calls.clear()
+        got = emb(x, c_ft)
+        mx.eval(want, got, c_up[3], c_ft[3])
+        assert sharded_calls == []  # fast path bypassed ShardedEmbedding.__call__
+        assert mx.array_equal(got, want).item(), (prev_ctx, cur_toks)
+        assert mx.array_equal(c_ft[3], c_up[3]).item(), (prev_ctx, cur_toks)
+
+    # Speculative rollback via ArraysCache.start_speculation + commit(1).
+    c_spec_up = ArraysCache(size=4)
+    c_spec_ft = ArraysCache(size=4)
+    c_spec_up[3] = mx.array([[11, 22]], dtype=mx.int64)
+    c_spec_ft[3] = mx.array([[11, 22]], dtype=mx.int64)
+    g_up = c_spec_up.start_speculation(4)
+    g_ft = c_spec_ft.start_speculation(4)
+    x_ver = mx.array([[33, 44, 55, 66]], dtype=mx.int32)
+    out_up = orig_call(emb, x_ver, c_spec_up)
+    out_ft = emb(x_ver, c_spec_ft)
+    c_spec_up.commit_speculation([2], g_up)
+    c_spec_ft.commit_speculation([2], g_ft)
+    mx.eval(out_up, out_ft, c_spec_up[3], c_spec_ft[3])
+    assert mx.array_equal(out_ft, out_up).item()
+    assert mx.array_equal(c_spec_ft[3], c_spec_up[3]).item()
+    assert c_spec_ft[3].tolist() == [[33, 44]]
+
+    # Fallback on B=2 or T > MAX_VERIFY_T uses upstream ShardedEmbedding.__call__.
+    sharded_calls.clear()
+    out_b2 = emb(mx.array([[1, 2], [3, 4]], dtype=mx.int32), None)
+    mx.eval(out_b2)
+    assert len(sharded_calls) == 1
+

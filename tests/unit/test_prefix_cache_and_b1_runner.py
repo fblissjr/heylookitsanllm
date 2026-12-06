@@ -2642,3 +2642,34 @@ def test_b1_runner_qwen3_5_warm_text_suffix_embed_skips_full_prefix_and_matches_
     ]
 
 
+@pytest.mark.unit
+def test_resolve_draft_block_size_honors_default_runtime_block_size():
+    """b1_runner must preserve draft_model.default_runtime_block_size (e.g. 4 on
+    Qwen4ExpMTPDraftModel whose config.block_size is 2) instead of clobbering it
+    with config.block_size before calling SpeculativeSession."""
+    qwen4_like = SimpleNamespace(
+        config=SimpleNamespace(block_size=2),
+        default_runtime_block_size=4,
+    )
+    assert b1_runner._resolve_draft_block_size(qwen4_like, None) == 4
+    assert b1_runner._resolve_draft_block_size(qwen4_like, 3) == 3
+    assert b1_runner._buffer_rotating_size(qwen4_like, None) == 256
+
+    clamped = SimpleNamespace(
+        config=SimpleNamespace(block_size=3, runtime_block_size=6),
+        default_runtime_block_size=8,
+    )
+    assert b1_runner._resolve_draft_block_size(clamped, None) == 3
+
+    explicit_rt = SimpleNamespace(
+        config=SimpleNamespace(block_size=6, runtime_block_size=3),
+        default_runtime_block_size=8,
+    )
+    assert b1_runner._resolve_draft_block_size(explicit_rt, None) == 3
+
+    plain = SimpleNamespace(config=SimpleNamespace(block_size=5))
+    assert b1_runner._resolve_draft_block_size(plain, None) == 5
+    assert b1_runner._resolve_draft_block_size(SimpleNamespace(), None) == 5
+
+
+
