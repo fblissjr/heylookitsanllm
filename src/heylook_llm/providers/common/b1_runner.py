@@ -553,6 +553,9 @@ def generate_b1(
     finish = None
     generated = 0
     accepted = 0
+    drafted = 0
+    spec_rounds = 0
+    accept_hist: dict[int, int] = {}
     prompt_cache: list[Any] = []
     cache_tokens = list(prompt_list)
     cache_aligned = True
@@ -948,7 +951,15 @@ def generate_b1(
                     peak_memory=mx.get_peak_memory() / 1e9,
                 )
                 if drafting and is_last and fin is not None:
-                    chunk.spec = SpecReport(accepted=accepted, emitted=generated)
+                    chunk.spec = SpecReport(
+                        accepted=accepted,
+                        drafted=drafted or None,
+                        emitted=generated,
+                        rounds=spec_rounds or None,
+                        accept_hist=(
+                            tuple(sorted(accept_hist.items())) if accept_hist else None
+                        ),
+                    )
                 if is_first:
                     if not continuing and chunk.text.startswith(" "):
                         chunk.text = chunk.text.lstrip()
@@ -1120,6 +1131,11 @@ def generate_b1(
                         thinking_budget_criteria=active_crit,
                     )
                     accepted += step_res.accepted_count
+                    drafted += int(getattr(step_res, "drafted_count", 0) or 0)
+                    spec_rounds += 1
+                    accept_hist[step_res.accepted_count] = (
+                        accept_hist.get(step_res.accepted_count, 0) + 1
+                    )
 
                     if step_res.committed_tokens and (
                         len(cache_tokens) + len(step_res.committed_tokens)

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.306] - 2026-12-06
+
+Reusable model-agnostic MLX speculative telemetry, runtime binding inspection, `perf_ab.py` sampler flags, and `scripts/mlx_profile.py`.
+
+- **Passive MLX speculative telemetry (`src/heylook_llm/providers/base.py`, `speculative_session.py`, `b1_runner.py`)**:
+  - `SpeculativeStepResult` now carries `drafted_count` (`max(0, block_size - 1)`), and `b1_runner` populates `SpecReport.drafted` alongside internal-only `rounds` and `accept_hist` (omitted from `SpecReport.to_wire()`, keeping the HTTP/OpenAPI wire schema unchanged).
+- **Shared runtime binding inspector (`scripts/_inproc.py`)**:
+  - Added `collect_runtime_bindings(provider)` and `format_runtime_bindings(bindings)` to passively scan any loaded model/drafter/cache tree for `_heylook_*` metadata stamps, `_heylook_patch` wrappers, resolved `draft_block_size`, and `b1_runner` eligibility without running GPU kernels.
+- **`scripts/perf_ab.py` speculative telemetry & sampler flags**:
+  - Added optional `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--thinking`, and `--max-tokens` flags (preserving existing defaults and disclosing non-default sampling in `report_text`), plus passive worker `bindings` capture and informational `(info)` reporting for `spec_draft_accept_rate`, `spec_tokens_per_round`, and aggregated `spec_accept_hist`.
+- **New reusable `scripts/mlx_profile.py` & `scripts/README.md`**:
+  - Added a three-pass in-process MLX profiler (`Pass 0` binding audit + `--list-modules`, `Pass 1` unperturbed generation at model cascade defaults or `--both-thinking`, and `Pass 2` synchronized `SpecPhaseTracer` + nested-safe `ModuleTracer` split by prefill vs decode).
+- **Tests**:
+  - Added unit tests in `tests/unit/test_prefix_cache_and_b1_runner.py`, `tests/unit/test_perf_ab_verdict.py`, and `tests/unit/test_mlx_profile.py`.
+  - Verification: `tests/unit/` + `tests/contract/` full suite green; `scripts/syntax_check.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean. Not run yet: live GPU `perf_ab.py` / `mlx_profile.py` on `Qwen4-35B-A3B-MLX-8bit` (deferred to afternoon window), `tests/smoke/`, `tests/eval/`, `tests/e2e/run.mjs`.
+
 ## [2.0.305] - 2026-12-06
 
 Wave 1 pure-Python Qwen4 MLX decode and multi-step MTP unblockers (`b1_runner.py`, `qwen3_5_runtime.py`).

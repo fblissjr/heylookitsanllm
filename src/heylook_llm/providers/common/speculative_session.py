@@ -223,6 +223,7 @@ class SpeculativeStepResult:
     finish_reason: Optional[str]
     accepted_count: int
     stopped_on_eos: bool = False
+    drafted_count: int = 0
 
 
 class SpeculativeSession:
@@ -638,6 +639,7 @@ class SpeculativeSession:
             finish_reason=finish_reason,
             accepted_count=commit_accepted,
             stopped_on_eos=stopped_on_eos,
+            drafted_count=max(0, block_size - 1),
         )
 
     def drafter_cache_for_store(self, target_token_len: int) -> dict[str, Any]:

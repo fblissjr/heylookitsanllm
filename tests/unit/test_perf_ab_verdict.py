@@ -251,3 +251,107 @@ def test_vlm_parity_probe_margin_recorder_fires_and_aligns_to_emitted_tokens():
     # A prefill call that predicts token 0 by coincidence loses to the real run.
     assert align(prefill + gen, toks) == [0.7, 0.8, 0.9]
     assert align([], toks) == [None, None, None]
+
+
+@pytest.mark.unit
+def test_perf_ab_extended_spec_telemetry_and_sampling_overrides(monkeypatch):
+    """_timed extracts drafted/rounds/accept_hist, report_text surfaces them as
+    informational lines plus discloses non-default sampling without affecting
+    verdicts, and _request honors sampling overrides while keeping defaults."""
+    from types import SimpleNamespace
+
+    clock = iter([30.0, 30.1, 30.2, 30.25])
+    monkeypatch.setattr(perf_ab.time, "perf_counter", lambda: next(clock))
+
+    chunks = [
+        SimpleNamespace(text="a", thinking=None, generation_tokens=0, prompt_tokens=None, cache=None, spec=None),
+        SimpleNamespace(
+            text="b",
+            thinking=None,
+            generation_tokens=10,
+            prompt_tokens=16,
+            cache=SimpleNamespace(cached_tokens=0),
+            spec=SimpleNamespace(
+                accepted=6,
+                drafted=12,
+                emitted=10,
+                rounds=4,
+                accept_hist=((0, 1), (1, 1), (2, 1), (3, 1)),
+            ),
+        ),
+    ]
+
+    class _FakeProvider:
+        def create_chat_completion(self, _req):
+            yield from chunks
+
+    res = perf_ab._timed(_FakeProvider(), object())
+    assert res["spec_drafted"] == 12
+    assert res["spec_rounds"] == 4
+    assert res["spec_draft_accept_rate"] == pytest.approx(0.5)
+    assert res["spec_tokens_per_round"] == pytest.approx(2.5)
+    assert res["spec_accept_hist"] == {"0": 1, "1": 1, "2": 1, "3": 1}
+
+    req_default = perf_ab._request("m", [{"role": "user", "content": "hi"}], 64, 1)
+    assert req_default.top_k == 0
+    assert req_default.enable_thinking is False
+    req_custom = perf_ab._request(
+        "m",
+        [{"role": "user", "content": "hi"}],
+        64,
+        1,
+        {"top_k": 20, "enable_thinking": True, "temperature": 0.7},
+    )
+    assert req_custom.top_k == 20
+    assert req_custom.enable_thinking is True
+    assert req_custom.temperature == pytest.approx(0.7)
+
+    def _run(tps_vals, hist):
+        return {
+            "round": 0,
+            "load_s": 1.0,
+            "bindings": {
+                "draft_block_size": 4,
+                "module_stamps": {"_heylook_hc_verify_rows": {"4": 81}},
+                "patches": ["QSAKVCache.trim=qwen4_qsa_trim_preserve_v1"],
+            },
+            "foreign_start": [],
+            "foreign_end": [],
+            "idle_gpu_util": 0,
+            "samples": [{"footprint_gb": 20.0, "mlx_peak_gb": 19.0}],
+            "requests": [
+                {
+                    "warmup": False,
+                    "workload": "short",
+                    "ttft_s": 0.1,
+                    "decode_tps": d,
+                    "spec_accept_rate": 0.6,
+                    "spec_draft_accept_rate": 0.5,
+                    "spec_tokens_per_round": 2.5,
+                    "spec_accept_hist": hist,
+                }
+                for d in tps_vals
+            ],
+        }
+
+    record = {
+        "model": "qwen4",
+        "rounds": 3,
+        "reps": 3,
+        "sampling": {**perf_ab.DEFAULT_SAMPLING, "top_k": 20, "enable_thinking": True},
+        "max_tokens": 256,
+        "arms": {
+            "base": {"dirty": False, "runs": [_run([50, 51, 50], {"0": 2, "1": 3})]},
+            "new": {"dirty": False, "runs": [_run([60, 61, 62], {"0": 1, "1": 2, "2": 2})]},
+        },
+    }
+    text = perf_ab.report_text(record)
+    assert "spec_draft_accept_rate" in text
+    assert "spec_tokens_per_round" in text
+    assert "spec_accept_hist" in text
+    assert "0:3 1:6 2:6" in text
+    assert "non-default sampling (enable_thinking=True, top_k=20)" in text
+    assert "max_tokens overridden to 256" in text
+    assert "bindings new:" in text
+    assert "overall: free lunch" in text
+

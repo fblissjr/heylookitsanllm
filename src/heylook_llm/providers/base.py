@@ -55,17 +55,20 @@ class CacheReport:
 class SpecReport:
     """Speculative decoding for one request (plan W5), CUMULATIVE totals.
 
-    The two engines count different things, so neither is forced into the
-    other's number: ``drafted`` (tokens the drafter proposed) is known on
-    gguf only; ``emitted`` (tokens this request produced while drafting) on
-    both. ``acceptance_rate`` = accepted / drafted and ``draft_share`` =
+    ``drafted`` (tokens the drafter proposed) is populated on gguf and MLX
+    B=1 MTP runs; ``emitted`` (tokens this request produced while drafting)
+    on both. ``acceptance_rate`` = accepted / drafted and ``draft_share`` =
     accepted / emitted are therefore separate fields -- one
     ``draft_acceptance`` name used to carry either, depending on the engine.
+    ``rounds`` and ``accept_hist`` are internal in-process telemetry fields
+    omitted from ``to_wire()`` to keep the HTTP wire schema unchanged.
     """
 
     accepted: int
     drafted: Optional[int] = None
     emitted: Optional[int] = None
+    rounds: Optional[int] = None
+    accept_hist: Optional[tuple[tuple[int, int], ...]] = None
 
     def to_wire(self) -> dict:
         return {

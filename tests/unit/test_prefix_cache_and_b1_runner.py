@@ -2672,4 +2672,87 @@ def test_resolve_draft_block_size_honors_default_runtime_block_size():
     assert b1_runner._resolve_draft_block_size(SimpleNamespace(), None) == 5
 
 
+@pytest.mark.unit
+def test_b1_runner_populates_spec_report_drafted_rounds_and_hist_wire_neutral(monkeypatch):
+    """b1_runner populates SpecReport.drafted, rounds, and accept_hist across
+    multiple SpeculativeSession rounds while keeping SpecReport.to_wire() on
+    the exact 5-key wire contract."""
+    from mlx_vlm.speculative import utils as spec_utils
+    from heylook_llm.providers.common.speculative_session import SpeculativeStepResult
+
+    monkeypatch.setattr(spec_utils, "speculative_prefill_kwargs", lambda *_a, **_k: {})
+    monkeypatch.setattr(spec_utils, "speculative_hidden_state", lambda *_a, **_k: mx.zeros((1, 1, 1)))
+
+    class _FakeMultiRoundSession:
+        def __init__(self, _model, _draft, _cache, _hidden, first_token, *_args, **_kw):
+            self.position = 4
+            self._rounds = iter([
+                SpeculativeStepResult(
+                    emitted_tokens=[15, 16],
+                    committed_tokens=[first_token, 15],
+                    finish_reason=None,
+                    accepted_count=1,
+                    drafted_count=3,
+                ),
+                SpeculativeStepResult(
+                    emitted_tokens=[17],
+                    committed_tokens=[16],
+                    finish_reason=None,
+                    accepted_count=0,
+                    drafted_count=2,
+                ),
+                SpeculativeStepResult(
+                    emitted_tokens=[18, 19],
+                    committed_tokens=[17, 18],
+                    finish_reason="length",
+                    accepted_count=1,
+                    drafted_count=3,
+                ),
+            ])
+
+        def step(self, _budget, _position, **_kw):
+            res = next(self._rounds)
+            self.position += len(res.committed_tokens)
+            return res
+
+        def drafter_cache_for_store(self, _target_token_len: int):
+            return {}
+
+    monkeypatch.setattr(b1_runner, "SpeculativeSession", _FakeMultiRoundSession)
+    model, _ = _make_toy_vlm(vocab_size=32, window_size=8)
+    apc = _make_fake_apc()
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    draft_stub = (SimpleNamespace(config=SimpleNamespace(block_size=4)), "mtp")
+
+    chunks = list(
+        vlm_engine.generate(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=ids,
+            raw_inputs={"input_ids": ids},
+            sampler=None,
+            processors=[],
+            stop_tokens=[99],
+            max_tokens=6,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+            draft=draft_stub,
+        )
+    )
+    spec = chunks[-1].spec
+    assert spec is not None
+    assert spec.accepted == 2
+    assert spec.drafted == 8
+    assert spec.emitted == 6
+    assert spec.rounds == 3
+    assert spec.accept_hist == ((0, 1), (1, 2))
+    # Wire schema stays strictly on the 5 documented keys.
+    wire = spec.to_wire()
+    assert set(wire) == {"drafted", "accepted", "emitted", "acceptance_rate", "draft_share"}
+    assert wire["acceptance_rate"] == pytest.approx(2 / 8)
+    assert wire["draft_share"] == pytest.approx(2 / 6)
+
+
+
 

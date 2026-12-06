@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import importlib.util
 import json
 import os
 import platform
@@ -63,6 +64,30 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+_INPROC_MOD = None
+
+
+def _load_inproc():
+    """Load sibling ``scripts/_inproc.py`` without requiring ``scripts/`` on ``sys.path``."""
+    global _INPROC_MOD
+    if _INPROC_MOD is None:
+        path = Path(__file__).resolve().parent / "_inproc.py"
+        spec = importlib.util.spec_from_file_location("_heylook_scripts_inproc", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _INPROC_MOD = mod
+    return _INPROC_MOD
+
+
+DEFAULT_SAMPLING = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 0,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "enable_thinking": False,
+}
 FILLER = ("The archive held letters from a lighthouse keeper who wrote every "
           "evening about the weather, the ships, the gulls and the long dark. ")
 
@@ -96,7 +121,14 @@ METRICS = {
 # interpretation alongside decode_tps/ttft_s, never included in speed/memory
 # `verdicts` (a different block size can trade acceptance fraction for net
 # throughput).
-SPEC_INFO_METRICS = ("spec_accept_rate", "followup_spec_accept_rate")
+SPEC_INFO_METRICS = (
+    "spec_accept_rate",
+    "followup_spec_accept_rate",
+    "spec_draft_accept_rate",
+    "followup_spec_draft_accept_rate",
+    "spec_tokens_per_round",
+    "followup_spec_tokens_per_round",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -258,21 +290,25 @@ def _prompt(nonce: int, words: int) -> str:
     return f"[{nonce * 7919}] Read this, then continue it.\n\n" + " ".join(body)
 
 
-def _request(model_id, messages, gen, seed):
+def _request(model_id, messages, gen, seed, sampling: dict | None = None):
     from heylook_llm.config import ChatRequest
 
+    eff = {**DEFAULT_SAMPLING, **(sampling or {})}
     return ChatRequest.model_validate({
         "model": model_id, "messages": messages, "max_tokens": gen,
-        "temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0,
-        "presence_penalty": 0.0, "repetition_penalty": 1.0,
-        "enable_thinking": False, "seed": seed})
+        "temperature": eff["temperature"], "top_p": eff["top_p"],
+        "top_k": eff["top_k"], "min_p": eff["min_p"],
+        "presence_penalty": eff["presence_penalty"],
+        "repetition_penalty": eff["repetition_penalty"],
+        "enable_thinking": eff["enable_thinking"], "seed": seed})
 
 
 def _timed(provider, request) -> dict:
     t0 = time.perf_counter()
     first = last = None
     n, prompt_tokens, cached, text = 0, None, None, ""
-    spec_accepted = spec_emitted = None
+    spec_accepted = spec_drafted = spec_emitted = spec_rounds = None
+    spec_accept_hist = None
     for chunk in provider.create_chat_completion(request):
         now = time.perf_counter()
         text += chunk.text or ""
@@ -294,17 +330,37 @@ def _timed(provider, request) -> dict:
         spec = getattr(chunk, "spec", None)
         if spec is not None:
             spec_accepted = getattr(spec, "accepted", None)
+            spec_drafted = getattr(spec, "drafted", None)
             spec_emitted = getattr(spec, "emitted", None)
+            spec_rounds = getattr(spec, "rounds", None)
+            raw_hist = getattr(spec, "accept_hist", None)
+            if raw_hist:
+                pairs = raw_hist.items() if isinstance(raw_hist, dict) else raw_hist
+                spec_accept_hist = {str(k): int(v) for k, v in pairs}
     spec_rate = (
         round(spec_accepted / spec_emitted, 4)
         if spec_emitted and spec_accepted is not None
         else None
     )
+    spec_draft_rate = (
+        round(spec_accepted / spec_drafted, 4)
+        if spec_drafted and spec_accepted is not None
+        else None
+    )
+    spec_tpr = (
+        round(spec_emitted / spec_rounds, 3)
+        if spec_rounds and spec_emitted is not None
+        else None
+    )
     return {"ttft_s": round(first - t0, 4) if first else None,
             "decode_tps": round((n - 1) / (last - first), 2) if n > 1 and last > first else None,
             "gen_tokens": n, "prompt_tokens": prompt_tokens, "cached_tokens": cached,
-            "spec_accepted": spec_accepted, "spec_emitted": spec_emitted,
+            "spec_accepted": spec_accepted, "spec_drafted": spec_drafted,
+            "spec_emitted": spec_emitted, "spec_rounds": spec_rounds,
             "spec_accept_rate": spec_rate,
+            "spec_draft_accept_rate": spec_draft_rate,
+            "spec_tokens_per_round": spec_tpr,
+            "spec_accept_hist": spec_accept_hist,
             "wall_s": round(time.perf_counter() - t0, 4), "reply": text}
 
 
@@ -348,6 +404,13 @@ def worker(args) -> None:
     on_worker(provider.load_model)
     load_s = round(time.perf_counter() - t, 3)
     vision = bool(getattr(provider, "is_vlm", False) or cfg.get("mmproj_path"))
+    bindings = None
+    try:
+        bindings = _load_inproc().collect_runtime_bindings(provider)
+    except Exception:  # noqa: BLE001 - never fail an arm on passive metadata
+        bindings = None
+    sampling = json.loads(args.sampling) if getattr(args, "sampling", None) else {}
+    max_tokens_override = getattr(args, "max_tokens", None)
 
     requests = []
     nonce = args.nonce_base
@@ -355,6 +418,7 @@ def worker(args) -> None:
         spec = WORKLOADS[name]
         if spec.get("image") and not vision:
             continue
+        gen_cap = int(max_tokens_override) if max_tokens_override else spec["gen"]
         for rep in range(args.reps + 1):  # rep 0 is warmup
             nonce += 1
             content = _prompt(nonce, spec["words"])
@@ -364,18 +428,27 @@ def worker(args) -> None:
                            {"type": "text", "text": content}]
             messages = [{"role": "user", "content": content}]
             sampler.phase = f"{name}:{rep}"
-            row = on_worker(lambda: _timed(provider, _request(args.model, messages, spec["gen"], nonce)))
+            row = on_worker(
+                lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
+            )
             if spec.get("followup"):
                 messages += [{"role": "assistant", "content": row["reply"]},
                              {"role": "user", "content": _prompt(0, spec["followup"])}]
                 sampler.phase = f"{name}:{rep}:followup"
-                fu = on_worker(lambda: _timed(provider, _request(args.model, messages, spec["gen"], nonce)))
+                fu = on_worker(
+                    lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
+                )
                 row.update(followup_ttft_s=fu["ttft_s"], followup_decode_tps=fu["decode_tps"],
                            followup_cached=fu["cached_tokens"],
                            followup_prompt_tokens=fu["prompt_tokens"],
                            followup_spec_accepted=fu["spec_accepted"],
+                           followup_spec_drafted=fu["spec_drafted"],
                            followup_spec_emitted=fu["spec_emitted"],
-                           followup_spec_accept_rate=fu["spec_accept_rate"])
+                           followup_spec_rounds=fu["spec_rounds"],
+                           followup_spec_accept_rate=fu["spec_accept_rate"],
+                           followup_spec_draft_accept_rate=fu["spec_draft_accept_rate"],
+                           followup_spec_tokens_per_round=fu["spec_tokens_per_round"],
+                           followup_spec_accept_hist=fu["spec_accept_hist"])
             row.pop("reply", None)
             row.update(workload=name, rep=rep, warmup=rep == 0)
             requests.append(row)
@@ -388,6 +461,7 @@ def worker(args) -> None:
         pass
     Path(args.out).write_text(json.dumps({
         "provider": provider_name, "config_overrides": overrides, "load_s": load_s,
+        "bindings": bindings,
         "foreign_start": foreign_start, "foreign_end": foreign_inference(own),
         "idle_gpu_util": idle_gpu, "requests": requests, "samples": sampler.samples,
     }))
@@ -517,9 +591,20 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
     out = Path(args.out or REPO / "internal" / "claude" / "perf" /
                f"ab_{args.model}_{stamp}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
+    sampling = {
+        "temperature": float(args.temperature),
+        "top_p": float(args.top_p),
+        "top_k": int(args.top_k),
+        "min_p": float(args.min_p),
+        "presence_penalty": float(args.presence_penalty),
+        "repetition_penalty": 1.0,
+        "enable_thinking": bool(args.thinking),
+    }
     record = {"model": args.model, "workloads": args.workloads, "reps": args.reps,
               "rounds": args.rounds, "interval": args.interval,
               "gpu_max": int(args.gpu_max),
+              "sampling": sampling,
+              "max_tokens": args.max_tokens,
               "conditions": _conditions(), "arms": arms}
     sys.path.insert(0, str(REPO / "src"))
     _, cfg = _resolve_config(args.model, {})
@@ -535,7 +620,11 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
             cmd = [sys.executable, "-u", __file__, "_worker", "--model", args.model,
                    "--workloads", args.workloads, "--reps", str(args.reps),
                    "--interval", str(args.interval), "--nonce-base", str(nonce),
-                   "--overrides", json.dumps(arm["overrides"]), "--out", str(part)]
+                   "--overrides", json.dumps(arm["overrides"]),
+                   "--sampling", json.dumps(sampling),
+                   "--out", str(part)]
+            if args.max_tokens is not None:
+                cmd += ["--max-tokens", str(args.max_tokens)]
             quiet = wait_quiet(args.quiet_timeout, gpu_max=int(args.gpu_max))
             print(f"round {rnd} arm {name} ({arm['spec']}) waited {quiet['waited_s']}s"
                   f"{'' if quiet['quiet'] else ' -- NOT quiet'}", flush=True)
@@ -589,6 +678,29 @@ def arm_spec_values(arm: dict) -> dict:
                 if r.get(m) is not None:
                     out.setdefault((r["workload"], m), []).append(r[m])
     return out
+
+
+def arm_spec_hists(arm: dict) -> dict:
+    """{(workload, field): {accept_len_str: count}} summed across non-warmup reps."""
+    out: dict = {}
+    for run in arm["runs"]:
+        for r in run["requests"]:
+            if r["warmup"]:
+                continue
+            for field in ("spec_accept_hist", "followup_spec_accept_hist"):
+                hist = r.get(field)
+                if not isinstance(hist, dict) or not hist:
+                    continue
+                bucket = out.setdefault((r["workload"], field), {})
+                for k, v in hist.items():
+                    ks = str(k)
+                    bucket[ks] = bucket.get(ks, 0) + int(v)
+    return out
+
+
+def _format_hist(hist: dict) -> str:
+    items = sorted(hist.items(), key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 999, kv[0]))
+    return " ".join(f"{k}:{v}" for k, v in items)
 
 
 # A verdict needs this many values per arm; per-run metrics (load time,
@@ -656,8 +768,10 @@ def report_text(record: dict) -> str:
              f"rounds {record['rounds']} x reps {record['reps']}"]
     values = {n: arm_values(record["arms"][n]) for n in names}
     spec_values = {n: arm_spec_values(record["arms"][n]) for n in names}
+    spec_hists = {n: arm_spec_hists(record["arms"][n]) for n in names}
     keys = sorted({k for v in values.values() for k in v})
     spec_keys = sorted({k for v in spec_values.values() for k in v})
+    hist_keys = sorted({k for v in spec_hists.values() for k in v})
     base = names[0]
     verdicts = []
     for key in keys:
@@ -673,6 +787,38 @@ def report_text(record: dict) -> str:
         wl, metric = key
         cells = _format_arm_cells(names, spec_values, key)
         lines.append(f"  {wl:9s} {metric:18s} " + "  ".join(cells) + "  (info)")
+    for key in hist_keys:
+        wl, field = key
+        cells = [
+            f"{n}: {_format_hist(spec_hists[n][key])}" if key in spec_hists[n] else f"{n}: -"
+            for n in names
+        ]
+        lines.append(f"  {wl:9s} {field:18s} " + "  ".join(cells) + "  (info)")
+    for n in names:
+        runs = record["arms"][n].get("runs") or []
+        b = next((r.get("bindings") for r in runs if isinstance(r.get("bindings"), dict)), None)
+        if b:
+            parts = []
+            if b.get("draft_block_size") is not None:
+                parts.append(f"block_size={b['draft_block_size']}")
+            if b.get("module_stamps"):
+                stamps = " ".join(
+                    f"{k}={{{','.join(f'{vk}x{vc}' for vk, vc in v.items())}}}"
+                    for k, v in b["module_stamps"].items()
+                )
+                parts.append(stamps)
+            if b.get("patches"):
+                parts.append(f"patches={len(b['patches'])}")
+            if parts:
+                lines.append(f"  bindings {n}: " + "  ".join(parts))
+    sampling = record.get("sampling")
+    if isinstance(sampling, dict):
+        diffs = {k: v for k, v in sampling.items() if k in DEFAULT_SAMPLING and DEFAULT_SAMPLING[k] != v}
+        if diffs:
+            fmt = ", ".join(f"{k}={v}" for k, v in sorted(diffs.items()))
+            lines.append(f"  note: non-default sampling ({fmt})")
+    if record.get("max_tokens") is not None:
+        lines.append(f"  note: max_tokens overridden to {record['max_tokens']}")
     dirty = [n for n in names if record["arms"][n]["dirty"]]
     if dirty:
         lines.append(f"  note: arm(s) {', '.join(dirty)} ran an uncommitted src/ tree")
@@ -709,15 +855,25 @@ def main() -> None:
     r.add_argument("--gpu-max", type=int, default=DEFAULT_GPU_MAX,
                    help="maximum idle GPU utilization percent treated as quiet "
                         f"(default: {DEFAULT_GPU_MAX}); recorded in the report")
+    r.add_argument("--temperature", type=float, default=DEFAULT_SAMPLING["temperature"])
+    r.add_argument("--top-p", type=float, default=DEFAULT_SAMPLING["top_p"])
+    r.add_argument("--top-k", type=int, default=DEFAULT_SAMPLING["top_k"])
+    r.add_argument("--min-p", type=float, default=DEFAULT_SAMPLING["min_p"])
+    r.add_argument("--presence-penalty", type=float, default=DEFAULT_SAMPLING["presence_penalty"])
+    r.add_argument("--thinking", action="store_true",
+                   help="enable_thinking=True on every request (default: False)")
+    r.add_argument("--max-tokens", type=int, default=None,
+                   help="override workload generation cap (default: per-workload)")
     r.add_argument("--out")
     p = sub.add_parser("report")
     p.add_argument("path")
     w = sub.add_parser("_worker")
-    for flag in ("--model", "--workloads", "--overrides", "--out"):
+    for flag in ("--model", "--workloads", "--overrides", "--sampling", "--out"):
         w.add_argument(flag)
     w.add_argument("--reps", type=int)
     w.add_argument("--interval", type=float)
     w.add_argument("--nonce-base", type=int)
+    w.add_argument("--max-tokens", type=int, default=None)
     args = ap.parse_args()
     if args.cmd == "_worker":
         worker(args)

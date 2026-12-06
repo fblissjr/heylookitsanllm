@@ -115,3 +115,245 @@ def near_tie_verdict(provider, on_worker, request, fresh_tokens: list, restored_
     tie = picked == set(top) and margin <= NEAR_TIE_MARGIN
     return {"verdict": "NEAR-TIE" if tie else "MISMATCH", "first_divergence": k,
             "top2": top, "picked": sorted(picked), "margin": round(margin, 4)}
+
+
+_SCRATCH_STAMP_ATTRS = frozenset({
+    "_heylook_pending_draft",
+    "_heylook_captured_q",
+    "_heylook_seed_q",
+    "_heylook_ple_consts",
+    "_heylook_scaled_norm_weight",
+    "_heylook_scale_id",
+    "_heylook_lp_id",
+    "_heylook_mtp_penalties",
+    "_heylook_spec_probs",
+    "_heylook_greedy",
+    "_heylook_b1_cache",
+    "_heylook_patch",
+    "_heylook_upstream",
+})
+
+
+def _stamp_scalar(val) -> tuple[bool, object]:
+    """Return ``(ok, json_value)`` for scalar ``_heylook_*`` metadata stamps.
+
+    Never compares ``val`` with ``==`` against ``None`` because ``mlx.core.Dtype``
+    raises ``TypeError`` on equality with non-Dtype objects.
+    """
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return True, val
+    if callable(val):
+        return False, None
+    tname = type(val).__name__
+    tmod = type(val).__module__
+    if tname == "Dtype" or (tmod.startswith("mlx") and tname.endswith("Dtype")):
+        return True, str(val)
+    return False, None
+
+
+def _iter_cache_objects(cache_seq) -> list:
+    out = []
+    if not isinstance(cache_seq, (list, tuple)):
+        return out
+    for item in cache_seq:
+        if item is None:
+            continue
+        out.append(item)
+        nested = getattr(item, "caches", None)
+        if isinstance(nested, (list, tuple)):
+            out.extend(_iter_cache_objects(nested))
+    return out
+
+
+def _collect_patch_tags(obj, visited_classes: set[type], visited_modules: set[str], patches: set[str]) -> None:
+    if obj is None:
+        return
+    try:
+        inst_vars = vars(obj)
+    except TypeError:
+        inst_vars = {}
+    owner_name = type(obj).__name__
+    for name, val in list(inst_vars.items()):
+        tag = getattr(val, "_heylook_patch", None)
+        if isinstance(tag, str) and tag:
+            patches.add(f"{owner_name}.{name}={tag}")
+        else:
+            func = getattr(val, "__func__", None)
+            tag = getattr(func, "_heylook_patch", None) if func is not None else None
+            if isinstance(tag, str) and tag:
+                patches.add(f"{owner_name}.{name}={tag}")
+
+    for cls in type(obj).__mro__:
+        if cls is object or cls in visited_classes:
+            continue
+        visited_classes.add(cls)
+        mod_name = getattr(cls, "__module__", None)
+        if isinstance(mod_name, str) and mod_name:
+            visited_modules.add(mod_name)
+        for name, val in list(cls.__dict__.items()):
+            target = val.__func__ if isinstance(val, (staticmethod, classmethod)) else val
+            tag = getattr(target, "_heylook_patch", None)
+            if isinstance(tag, str) and tag:
+                patches.add(f"{cls.__name__}.{name}={tag}")
+
+
+def collect_runtime_bindings(provider) -> dict:
+    """Inspect active Heylook runtime bindings, stamps, and patches on ``provider``.
+
+    Purely passive metadata inspection: never runs GPU kernels or raises on
+    fakes/minimal providers. Works generically across MLX model families.
+    """
+    model = getattr(provider, "model", None)
+    lm = getattr(model, "language_model", None) if model is not None else None
+    draft_entry = getattr(provider, "_draft", None)
+    if isinstance(draft_entry, tuple) and len(draft_entry) >= 2:
+        draft_model, draft_kind = draft_entry[0], draft_entry[1]
+    else:
+        draft_model = getattr(provider, "draft_model", None)
+        draft_kind = None
+
+    cfg = getattr(provider, "config", None)
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    draft_block_size = None
+    b1_blocker = None
+    try:
+        from heylook_llm.providers.common import b1_runner
+
+        if draft_model is not None:
+            draft_block_size = b1_runner._resolve_draft_block_size(
+                draft_model, cfg.get("draft_block_size"), default=5
+            )
+        if model is not None:
+            b1_blocker = b1_runner.b1_runner_blocker(
+                model=model,
+                apc_manager=getattr(provider, "_apc", None),
+                draft=draft_entry,
+                kv_bits=cfg.get("kv_bits"),
+            )
+    except Exception:  # noqa: BLE001 - safe on minimal/fake environments
+        pass
+
+    root_stamps: dict[str, object] = {}
+    for prefix, root in (("model", model), ("lm", lm), ("draft", draft_model)):
+        if root is None:
+            continue
+        try:
+            items = list(vars(root).items())
+        except TypeError:
+            items = []
+        for attr, val in items:
+            if not attr.startswith("_heylook_") or attr in _SCRATCH_STAMP_ATTRS:
+                continue
+            ok, scalar = _stamp_scalar(val)
+            if ok:
+                root_stamps[f"{prefix}.{attr}"] = scalar
+
+    module_stamps: dict[str, dict[str, int]] = {}
+    patches: set[str] = set()
+    visited_classes: set[type] = set()
+    visited_modules: set[str] = set()
+    seen_ids: set[int] = set()
+
+    for root in (model, lm, draft_model):
+        _collect_patch_tags(root, visited_classes, visited_modules, patches)
+
+    for root in (model, draft_model):
+        if root is None:
+            continue
+        named = getattr(root, "named_modules", None)
+        if not callable(named):
+            continue
+        try:
+            mods = list(named())
+        except Exception:  # noqa: BLE001
+            mods = []
+        for _path, mod in mods:
+            if mod is None:
+                continue
+            mid = id(mod)
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            _collect_patch_tags(mod, visited_classes, visited_modules, patches)
+            if mod in (model, lm, draft_model):
+                continue
+            try:
+                m_items = list(vars(mod).items())
+            except TypeError:
+                m_items = []
+            for attr, val in m_items:
+                if not attr.startswith("_heylook_") or attr in _SCRATCH_STAMP_ATTRS:
+                    continue
+                ok, scalar = _stamp_scalar(val)
+                if not ok:
+                    continue
+                bucket = module_stamps.setdefault(attr, {})
+                key = str(scalar)
+                bucket[key] = bucket.get(key, 0) + 1
+
+    # Inspect cache classes returned by lm.make_cache() (e.g. QSAKVCache.trim).
+    make_cache = getattr(lm, "make_cache", None) if lm is not None else None
+    if callable(make_cache):
+        try:
+            for c in _iter_cache_objects(make_cache()):
+                _collect_patch_tags(c, visited_classes, visited_modules, patches)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Inspect top-level callables in visited model/cache modules + mlx_vlm MTP module.
+    module_names = set(visited_modules)
+    if "mlx_vlm.speculative.mtp" in sys.modules:
+        module_names.add("mlx_vlm.speculative.mtp")
+    for mod_name in sorted(module_names):
+        mod_obj = sys.modules.get(mod_name)
+        if mod_obj is None:
+            continue
+        short_mod = mod_name.rsplit(".", 1)[-1]
+        for attr, val in list(vars(mod_obj).items()):
+            tag = getattr(val, "_heylook_patch", None)
+            if isinstance(tag, str) and tag:
+                patches.add(f"{short_mod}.{attr}={tag}")
+
+    return {
+        "model_class": type(model).__name__ if model is not None else None,
+        "lm_class": type(lm).__name__ if lm is not None else None,
+        "draft_class": type(draft_model).__name__ if draft_model is not None else None,
+        "draft_kind": draft_kind,
+        "draft_block_size": draft_block_size,
+        "b1_runner_blocker": b1_blocker,
+        "root_stamps": dict(sorted(root_stamps.items())),
+        "module_stamps": {
+            k: dict(sorted(v.items())) for k, v in sorted(module_stamps.items())
+        },
+        "patches": sorted(patches),
+    }
+
+
+def format_runtime_bindings(bindings: dict) -> list[str]:
+    """Format ``collect_runtime_bindings`` output as compact human-readable lines."""
+    lines = []
+    head = [f"model={bindings.get('model_class') or '-'}"]
+    if bindings.get("lm_class"):
+        head.append(f"lm={bindings['lm_class']}")
+    if bindings.get("draft_class"):
+        dk = bindings.get("draft_kind") or "?"
+        bs = bindings.get("draft_block_size")
+        head.append(f"draft={bindings['draft_class']}({dk}, block_size={bs})")
+    else:
+        head.append("draft=none")
+    blocker = bindings.get("b1_runner_blocker")
+    head.append(f"b1_runner={'yes' if blocker is None else f'no ({blocker})'}")
+    lines.append("  " + "  ".join(head))
+    if bindings.get("root_stamps"):
+        stamps = ", ".join(f"{k}={v}" for k, v in bindings["root_stamps"].items())
+        lines.append(f"  root_stamps: {stamps}")
+    if bindings.get("module_stamps"):
+        parts = []
+        for attr, dist in bindings["module_stamps"].items():
+            summary = ", ".join(f"{val}x{cnt}" for val, cnt in dist.items())
+            parts.append(f"{attr}={{{summary}}}")
+        lines.append("  module_stamps: " + "  ".join(parts))
+    if bindings.get("patches"):
+        lines.append("  patches: " + ", ".join(bindings["patches"]))
+    return lines
