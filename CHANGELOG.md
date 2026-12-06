@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.307] - 2026-12-06
+
+Live Benchmark & Profile Observatory (`scripts/perf_dashboard.py`) with real-time progress heartbeats from `perf_ab.py` and `mlx_profile.py`.
+
+- **Atomic live-status heartbeats (`scripts/_inproc.py`, `scripts/perf_ab.py`, `scripts/mlx_profile.py`)**:
+  - Added `write_live_status` / `read_live_status` in `scripts/_inproc.py` writing atomically to `internal/claude/perf/.live_status.json` with PID liveness detection; wired per-arm/per-request heartbeats into `perf_ab.py` (including initial `status="running"` record write so in-progress arms appear live) and per-pass heartbeats into `mlx_profile.py`.
+- **Zero-dep live dashboard (`scripts/perf_dashboard.py`, `scripts/README.md`)**:
+  - Added a read-only `127.0.0.1` stdlib HTTP server + self-contained HTML/CSS/SVG/JS UI browsing `ab_*.json` and `profile_*.json` records live: active run progress strip, host GPU/RAM indicator, grouped Decode tok/s & TTFT bar+whisker SVG charts, speculative accept-length histograms, memory/GPU timelines, runtime binding diffs, Pass 2 speculative phase stacked bar, and sortable module breakdown table.
+  - All A/B verdicts, contamination checks, and aggregations are computed server-side via `scripts/perf_ab.py` (never duplicated in JS).
+- **Tests (`tests/unit/test_perf_dashboard.py`)**:
+  - Added unit tests covering atomic live-status writes & PID liveness, HTTP API endpoints (`/`, `/api/runs`, `/api/run/<file>`, `/api/live`), `perf_ab` verdict derivation, and path-traversal/symlink rejection.
+  - Verification: `tests/unit/` + `tests/contract/` full suite green; `scripts/syntax_check.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean.
+
 ## [2.0.306] - 2026-12-06
 
 Reusable model-agnostic MLX speculative telemetry, runtime binding inspection, `perf_ab.py` sampler flags, and `scripts/mlx_profile.py`.

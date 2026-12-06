@@ -633,12 +633,40 @@ def main() -> None:
     if provider_name != "mlx":
         sys.exit(f"{args.model}: provider is {provider_name!r}; mlx_profile.py is for MLX models")
 
+    started_at = round(time.time(), 3)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out_path = (
+        None
+        if args.no_save
+        else Path(
+            args.out
+            or REPO / "internal" / "claude" / "perf" / f"profile_{args.model}_{stamp}.json"
+        )
+    )
+    live_dir = out_path.parent if out_path is not None else inproc.DEFAULT_PERF_DIR
+
+    def _emit_live(phase: str, status: str = "running", **extra) -> None:
+        inproc.write_live_status(
+            {
+                "job": "mlx_profile",
+                "status": status,
+                "model": args.model,
+                "record_file": out_path.name if out_path is not None else None,
+                "started_at": started_at,
+                "phase": phase,
+                **extra,
+            },
+            perf_dir=live_dir,
+        )
+
+    _emit_live("loading")
     t_load = time.perf_counter()
     on_worker(provider.load_model)
     load_s = round(time.perf_counter() - t_load, 3)
 
     try:
         bindings = inproc.collect_runtime_bindings(provider)
+        _emit_live("pass0_bindings", load_s=load_s)
         print(f"[Pass 0: Runtime Bindings]  model={args.model}  load={load_s}s")
         for line in inproc.format_runtime_bindings(bindings):
             print(line)
@@ -673,6 +701,7 @@ def main() -> None:
 
         pass1_results: dict[str, dict[str, Any]] = {}
         for idx, (label, think_flag) in enumerate(think_modes):
+            _emit_live(f"pass1:{label}", completed_steps=idx, total_steps=len(think_modes) + (0 if args.skip_trace else 1))
             # Unique nonce per pass avoids prefix-cache crosstalk between modes.
             req_prompt = f"[profile:{args.seed}:{idx}] {prompt_text}"
             req = _build_request(
@@ -686,6 +715,17 @@ def main() -> None:
             res = on_worker(lambda r=req: _run_timed_request(provider, r))
             pass1_results[label] = res
             _print_pass1(label, res)
+            _emit_live(
+                f"pass1:{label}:done",
+                completed_steps=idx + 1,
+                total_steps=len(think_modes) + (0 if args.skip_trace else 1),
+                last_metrics={
+                    "ttft_s": res["ttft_s"],
+                    "decode_tps": res["decode_tps"],
+                    "spec_draft_accept_rate": res["spec_draft_accept_rate"],
+                    "spec_tokens_per_round": res["spec_tokens_per_round"],
+                },
+            )
 
         pass2_result: Optional[dict[str, Any]] = None
         if not args.skip_trace:
@@ -697,6 +737,11 @@ def main() -> None:
                 else None
             )
             if draft_model is not None or patterns:
+                _emit_live(
+                    "pass2_trace",
+                    completed_steps=len(think_modes),
+                    total_steps=len(think_modes) + 1,
+                )
                 state = {"phase": "prefill"}
                 req = _build_request(
                     args.model,
@@ -740,15 +785,16 @@ def main() -> None:
             "pass1": pass1_results,
             "pass2": pass2_result,
         }
-        if not args.no_save:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            out = Path(
-                args.out
-                or REPO / "internal" / "claude" / "perf" / f"profile_{args.model}_{stamp}.json"
-            )
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(record, indent=1))
-            print(f"\nwrote {out}")
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(record, indent=1))
+            print(f"\nwrote {out_path}")
+        _emit_live(
+            "done",
+            status="done",
+            completed_steps=len(think_modes) + (0 if args.skip_trace else 1),
+            total_steps=len(think_modes) + (0 if args.skip_trace else 1),
+        )
     finally:
         try:
             on_worker(provider.unload)

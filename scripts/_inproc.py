@@ -8,12 +8,17 @@ what derives `modalities`).
 """
 from __future__ import annotations
 
+import json
+import os
 import sys
+import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+DEFAULT_PERF_DIR = REPO / "internal" / "claude" / "perf"
+LIVE_STATUS_FILENAME = ".live_status.json"
 
 # One bf16 quantum at the logit magnitudes these models produce: the
 # smallest nonzero top-1/top-2 gap the dtype can express. A divergence at a
@@ -357,3 +362,51 @@ def format_runtime_bindings(bindings: dict) -> list[str]:
     if bindings.get("patches"):
         lines.append("  patches: " + ", ".join(bindings["patches"]))
     return lines
+
+
+def write_live_status(payload: dict, perf_dir: Path | None = None) -> None:
+    """Atomically write live benchmark/profile status for ``perf_dashboard.py``.
+
+    Swallows I/O and serialization errors so live UI heartbeats can never
+    disrupt an active benchmark or profiler run.
+    """
+    try:
+        root = Path(perf_dir) if perf_dir is not None else DEFAULT_PERF_DIR
+        root.mkdir(parents=True, exist_ok=True)
+        body = dict(payload)
+        body.setdefault("pid", os.getpid())
+        body["updated_at"] = round(time.time(), 3)
+        tmp = root / f"{LIVE_STATUS_FILENAME}.{os.getpid()}.tmp"
+        dst = root / LIVE_STATUS_FILENAME
+        tmp.write_text(json.dumps(body, indent=1))
+        os.replace(tmp, dst)
+    except Exception:  # noqa: BLE001 - telemetry must never break a run
+        pass
+
+
+def _pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_live_status(perf_dir: Path | None = None) -> dict | None:
+    """Read ``.live_status.json`` and annotate whether its ``pid`` is alive."""
+    try:
+        root = Path(perf_dir) if perf_dir is not None else DEFAULT_PERF_DIR
+        src = root / LIVE_STATUS_FILENAME
+        if not src.is_file():
+            return None
+        data = json.loads(src.read_text())
+        if not isinstance(data, dict):
+            return None
+        data["alive"] = _pid_alive(data.get("pid"))
+        return data
+    except Exception:  # noqa: BLE001
+        return None
