@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.333] - 2026-12-07
+
+Preserve safe same-origin `?next=` return paths across `/login`, inline 401 login, and `/logout`, and compact `/loom`'s portrait phone header/toolbar chrome (`src/heylook_llm/auth.py`, `src/heylook_llm/auth_api.py`, `frontend/login.html`, `frontend/js/login.js`, `frontend/js/api.js`, `frontend/js/loom/app.js`, `frontend/css/loom.css`, `tests/unit/test_access_gate.py`, `tests/contract/test_access_gate.py`, `tests/e2e/run.mjs`):
+- Added `safe_next_path()` (rejecting external URLs, protocol-relative `//`, backslashes, control characters, and `/login`/`/logout` loops), embedded hidden `next` on inline 401 HTML and `GET /login?next=...`, honored it in form + JSON `POST /login` and `login.js`, and preserved non-root paths on `logoutSession()`.
+- Collapsed `/loom` `New`/`Import`/`Export` into a 44px `⋯` overflow menu beside the shared icon-only `.drawer-gear-phone` on `<= 860px` and merged `Roll Seed` + `+ Image` onto one compact row when no images are attached, freeing ~96px of portrait height for keyboard-open reading.
+
 ## [2.0.332] - 2026-12-07
 
 Keep the mobile chat status readout (`.chat__readout`) strictly single-line (`white-space: nowrap; overflow: hidden; text-overflow: ellipsis`) when collapsed so long runtime/cache/preset/prompt readouts never consume multiple lines of vertical space on phones, expanding to full wrapped text plus the detail panel on tap (`frontend/css/app.css`, `tests/e2e/run.mjs`).

@@ -708,3 +708,66 @@ class TestAlwaysOnOriginAndFramingGuards:
         assert throttled.status_code == 429
         assert int(throttled.headers["retry-after"]) >= 1
         assert throttled.json()["error"]["code"] == "login_rate_limited"
+
+    def test_login_preserves_safe_next_path_and_rejects_open_redirects(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("HEYLOOK_API_KEY", TEST_KEY)
+
+        # Inline 401 login page at /loom embeds hidden next=/loom for no-JS fallback.
+        inline_401 = client.get("/loom", headers={"Accept": "text/html"})
+        assert inline_401.status_code == 401
+        assert 'name="next" value="/loom"' in inline_401.text
+
+        # GET /login?next=/loom embeds hidden next=/loom; unsafe next is dropped.
+        login_loom = client.get("/login?next=/loom")
+        assert login_loom.status_code == 200
+        assert 'name="next" value="/loom"' in login_loom.text
+
+        login_evil = client.get("/login?next=https://evil.example/steal")
+        assert login_evil.status_code == 200
+        assert 'name="next"' not in login_evil.text
+
+        # Failed form POST preserves next=/loom in re-rendered HTML.
+        bad_form = client.post(
+            "/login",
+            data={"api_key": "wrong-key", "next": "/loom"},
+            headers={"Origin": "http://testserver", "Accept": "text/html"},
+            follow_redirects=False,
+        )
+        assert bad_form.status_code == 401
+        assert 'name="next" value="/loom"' in bad_form.text
+
+        # Valid form POST redirects 303 to /loom.
+        ok_form = client.post(
+            "/login",
+            data={"api_key": TEST_KEY, "next": "/loom"},
+            headers={"Origin": "http://testserver", "Accept": "text/html"},
+            follow_redirects=False,
+        )
+        assert ok_form.status_code == 303
+        assert ok_form.headers["location"] == "/loom"
+
+        # Already-authenticated GET /login?next=/loom redirects straight to /loom.
+        already_in = client.get("/login?next=/loom", follow_redirects=False)
+        assert already_in.status_code == 303
+        assert already_in.headers["location"] == "/loom"
+
+        # Open redirect attempt on form POST falls back to /.
+        evil_form = client.post(
+            "/login",
+            data={"api_key": TEST_KEY, "next": "//evil.example/pwn"},
+            headers={"Origin": "http://testserver", "Accept": "text/html"},
+            follow_redirects=False,
+        )
+        assert evil_form.status_code == 303
+        assert evil_form.headers["location"] == "/"
+
+        # JSON POST /login echoes validated next=/loom.
+        ok_json = client.post(
+            "/login",
+            json={"api_key": TEST_KEY, "next": "/loom"},
+            headers={"Origin": "http://testserver", "Accept": "application/json"},
+        )
+        assert ok_json.status_code == 200
+        assert ok_json.json() == {"status": "ok", "next": "/loom"}

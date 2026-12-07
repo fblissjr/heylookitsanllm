@@ -81,7 +81,7 @@ const loomPage = createPage({
     });
 
     const headerActions = document.getElementById('loom-header-actions');
-    drawer.mountSettingsDrawer(headerActions, null);
+    drawer.mountSettingsDrawer(headerActions, headerActions);
     mountHotkeysModal();
 
     const unregister = drawer.registerSettings({
@@ -222,8 +222,7 @@ function buildShell(ctx) {
 
   headerCenter.replaceChildren(s.modelSelect, seg);
 
-  const newBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['New']);
-  newBtn.addEventListener('click', () => {
+  const onNewWeave = () => {
     if (s.running) stopRun(ctx);
     s.weave = createWeave();
     s.editingNodeId = null;
@@ -231,10 +230,15 @@ function buildShell(ctx) {
     s.scheduleSave();
     renderAll(ctx);
     showStatus(ctx, 'Started new weave.');
-  });
+  };
+  const onExportWeave = () => exportWeaveJson(ctx);
+  const onImportWeave = () => importInput.click();
 
-  const exportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Export']);
-  exportBtn.addEventListener('click', () => exportWeaveJson(ctx));
+  const newBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['New']);
+  newBtn.addEventListener('click', onNewWeave);
+
+  const exportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['Export']);
+  exportBtn.addEventListener('click', onExportWeave);
 
   const importInput = createEl('input', { type: 'file', accept: 'application/json,.json', hidden: true });
   importInput.addEventListener('change', async () => {
@@ -253,10 +257,33 @@ function buildShell(ctx) {
       showStatus(ctx, `Import failed: ${err.message}`, true);
     }
   });
-  const importBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Import']);
-  importBtn.addEventListener('click', () => importInput.click());
+  const importBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['Import']);
+  importBtn.addEventListener('click', onImportWeave);
 
-  headerActions.replaceChildren(newBtn, importBtn, exportBtn, importInput);
+  const moreNewBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['New weave']);
+  const moreImportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Import JSON…']);
+  const moreExportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Export JSON']);
+  const moreMenu = createEl('details', { class: 'loom-more' }, [
+    createEl('summary', {
+      class: 'btn btn--sm btn--ghost loom-more__btn',
+      'aria-label': 'Weave actions',
+      title: 'Weave actions',
+    }, ['⋯']),
+    createEl('div', { class: 'loom-more__menu' }, [moreNewBtn, moreImportBtn, moreExportBtn]),
+  ]);
+  moreNewBtn.addEventListener('click', () => { moreMenu.open = false; onNewWeave(); });
+  moreImportBtn.addEventListener('click', () => { moreMenu.open = false; onImportWeave(); });
+  moreExportBtn.addEventListener('click', () => { moreMenu.open = false; onExportWeave(); });
+
+  const onDocClickCloseMore = (e) => {
+    if (moreMenu.open && e.target instanceof Element && !moreMenu.contains(e.target)) {
+      moreMenu.open = false;
+    }
+  };
+  document.addEventListener('click', onDocClickCloseMore);
+  ctx.onTeardown(() => document.removeEventListener('click', onDocClickCloseMore));
+
+  headerActions.replaceChildren(newBtn, importBtn, exportBtn, moreMenu, importInput);
 
   // Stage (left)
   s.subbarEl = createEl('div', { class: 'loom-subbar' });
@@ -313,9 +340,9 @@ function buildShell(ctx) {
     s.statusEl,
   ]);
 
+  const toolsEl = createEl('div', { class: 'loom-tools' }, [s.subbarEl, s.mediaEl]);
   const stageEl = createEl('section', { class: 'loom-stage' }, [
-    s.subbarEl,
-    s.mediaEl,
+    toolsEl,
     readerEl,
     composerEl,
   ]);
@@ -547,6 +574,7 @@ function renderMedia(ctx) {
     cards.length ? cropLabel : createEl('span', { class: 'loom-media__hint' }, ['Drop or attach an image (click image to pin ①/② reticles).']),
   ]);
   const cardsWrap = createEl('div', { class: 'loom-media__cards' }, cards);
+  s.mediaEl.classList.toggle('loom-media--has-cards', cards.length > 0);
   s.mediaEl.replaceChildren(bar, cardsWrap);
 }
 

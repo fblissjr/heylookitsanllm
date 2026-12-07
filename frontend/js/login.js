@@ -50,18 +50,25 @@ if (form && input && submitBtn) {
     showError('');
 
     try {
+      const next = form.querySelector('input[name="next"]')?.value
+        || new URLSearchParams(window.location.search).get('next')
+        || '';
       const res = await fetch('/login', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
         },
-        body: JSON.stringify({ api_key: apiKey }),
+        body: JSON.stringify(next ? { api_key: apiKey, next } : { api_key: apiKey }),
       });
       if (res.ok) {
+        const body = await res.json().catch(() => ({}));
         const hash = window.location.hash || '';
         if (window.location.pathname === '/login') {
-          window.location.replace(`/${hash}`);
+          const dest = typeof body?.next === 'string' && body.next.startsWith('/') && !body.next.startsWith('//')
+            ? body.next
+            : '/';
+          window.location.replace(`${dest}${hash}`);
         } else {
           window.location.reload();
         }

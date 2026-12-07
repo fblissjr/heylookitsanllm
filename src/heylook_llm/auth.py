@@ -110,6 +110,7 @@ EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
 
 _LOGIN_HTML_PATH = Path(__file__).resolve().parent.parent.parent / "frontend" / "login.html"
 _LOGIN_ERROR_PLACEHOLDER = "<!--LOGIN_ERROR-->"
+_LOGIN_NEXT_PLACEHOLDER = "<!--LOGIN_NEXT-->"
 
 _LOG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -638,8 +639,29 @@ def log_auth_failure(scope: dict[str, Any], *, reason: str) -> None:
     )
 
 
-def render_login_html(error_message: str | None = None) -> bytes:
-    """Render ``frontend/login.html`` with an optional escaped alert banner."""
+def safe_next_path(raw: str | None) -> str:
+    """Validate a post-login redirect target to a same-origin relative path.
+
+    Rejects external URLs, protocol-relative paths (``//evil``), backslashes,
+    ASCII control characters, and ``/login`` / ``/logout`` loops; falls back
+    to ``"/"``.
+    """
+    if not isinstance(raw, str) or not raw:
+        return "/"
+    if "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "/"
+    if not raw.startswith("/") or raw.startswith("//"):
+        return "/"
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    if parsed.path in ("/login", "/logout") or parsed.path.startswith(("/login/", "/logout/")):
+        return "/"
+    return raw
+
+
+def render_login_html(error_message: str | None = None, *, next_path: str | None = None) -> bytes:
+    """Render ``frontend/login.html`` with an optional escaped alert banner and hidden ``next``."""
     try:
         template = _LOGIN_HTML_PATH.read_text(encoding="utf-8")
     except OSError:
@@ -647,7 +669,7 @@ def render_login_html(error_message: str | None = None) -> bytes:
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<title>Sign in · heylook</title></head><body>"
             "<h1>heylook</h1><!--LOGIN_ERROR-->"
-            "<form method='post' action='/login'>"
+            "<form method='post' action='/login'><!--LOGIN_NEXT-->"
             "<label for='api-key'>API key</label>"
             "<input type='password' id='api-key' name='api_key' autocomplete='current-password' required>"
             "<button type='submit'>Sign in</button></form></body></html>"
@@ -657,7 +679,15 @@ def render_login_html(error_message: str | None = None) -> bytes:
         banner = f'<div id="login-error" class="error-note" role="alert">{escaped}</div>'
     else:
         banner = '<div id="login-error" class="error-note" role="alert" hidden></div>'
-    return template.replace(_LOGIN_ERROR_PLACEHOLDER, banner, 1).encode("utf-8")
+    target = safe_next_path(next_path)
+    next_input = (
+        f'<input type="hidden" name="next" value="{html.escape(target, quote=True)}">'
+        if target != "/"
+        else ""
+    )
+    rendered = template.replace(_LOGIN_ERROR_PLACEHOLDER, banner, 1)
+    rendered = rendered.replace(_LOGIN_NEXT_PLACEHOLDER, next_input, 1)
+    return rendered.encode("utf-8")
 
 
 def _wants_html_login(scope: dict[str, Any], path: str, method: str) -> bool:
@@ -867,7 +897,9 @@ class AccessGateMiddleware:
             extra.append((b"set-cookie", format_clear_session_cookie(secure=is_https_scope(scope))))
 
         if _wants_html_login(scope, path, method):
-            html_body = render_login_html()
+            qs = (scope.get("query_string") or b"").decode("latin-1")
+            req_target = f"{path}?{qs}" if qs else path
+            html_body = render_login_html(next_path=req_target)
             return await _send_asgi_response(
                 send_out,
                 scope,

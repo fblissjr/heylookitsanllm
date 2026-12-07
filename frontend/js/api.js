@@ -32,7 +32,11 @@ export async function logoutSession() {
   } catch { /* navigate to /login either way */ }
   markSession(false);
   if (typeof window !== 'undefined' && window.location) {
-    window.location.assign('/login');
+    const p = window.location.pathname;
+    const next = p && p !== '/' && p !== '/login'
+      ? `?next=${encodeURIComponent(p + (window.location.search || ''))}`
+      : '';
+    window.location.assign(`/login${next}`);
   }
 }
 

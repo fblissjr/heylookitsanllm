@@ -31,6 +31,7 @@ from heylook_llm.auth import (
     peer_ip_from_scope,
     render_login_html,
     resolve_access_key,
+    safe_next_path,
     verify_api_key,
 )
 
@@ -47,11 +48,12 @@ def _prefers_json(request: Request) -> bool:
 
 @auth_router.api_route("/login", methods=["GET", "HEAD"], include_in_schema=False)
 def login_page(request: Request) -> Response:
+    next_path = safe_next_path(request.query_params.get("next"))
     state = resolve_access_key()
     if not state.enabled:
-        return RedirectResponse(url="/", status_code=303, headers={"Cache-Control": "no-store"})
+        return RedirectResponse(url=next_path, status_code=303, headers={"Cache-Control": "no-store"})
     if state.error or not state.key:
-        body = render_login_html(f"Server access key is misconfigured: {state.error}")
+        body = render_login_html(f"Server access key is misconfigured: {state.error}", next_path=next_path)
         return Response(
             content=b"" if request.method == "HEAD" else body,
             status_code=503,
@@ -61,9 +63,9 @@ def login_page(request: Request) -> Response:
 
     store = get_session_store()
     if any(store.verify(tok, state.key) for tok in extract_session_cookies(request.scope)):
-        return RedirectResponse(url="/", status_code=303, headers={"Cache-Control": "no-store"})
+        return RedirectResponse(url=next_path, status_code=303, headers={"Cache-Control": "no-store"})
 
-    body = render_login_html()
+    body = render_login_html(next_path=next_path)
     return Response(
         content=b"" if request.method == "HEAD" else body,
         status_code=200,
@@ -74,6 +76,7 @@ def login_page(request: Request) -> Response:
 
 @auth_router.post("/login", include_in_schema=False)
 async def login_submit(request: Request) -> Response:
+    query_next = safe_next_path(request.query_params.get("next"))
     csrf_ok, csrf_reason = check_cookie_csrf(request.scope)
     if not csrf_ok:
         log_auth_failure(request.scope, reason=f"cross_origin_login:{csrf_reason}")
@@ -93,7 +96,7 @@ async def login_submit(request: Request) -> Response:
                 headers={"Cache-Control": "no-store"},
             )
         return Response(
-            content=render_login_html("Cross-origin login request refused."),
+            content=render_login_html("Cross-origin login request refused.", next_path=query_next),
             status_code=403,
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-store"},
@@ -103,12 +106,12 @@ async def login_submit(request: Request) -> Response:
     if not state.enabled:
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({"status": "ok", "gate": "off"}),
+                content=orjson.dumps({"status": "ok", "gate": "off", "next": query_next}),
                 status_code=200,
                 media_type="application/json",
                 headers={"Cache-Control": "no-store"},
             )
-        return RedirectResponse(url="/", status_code=303, headers={"Cache-Control": "no-store"})
+        return RedirectResponse(url=query_next, status_code=303, headers={"Cache-Control": "no-store"})
 
     if state.error or not state.key:
         msg = f"Server access key is misconfigured: {state.error}"
@@ -120,7 +123,7 @@ async def login_submit(request: Request) -> Response:
                 headers={"Cache-Control": "no-store"},
             )
         return Response(
-            content=render_login_html(msg),
+            content=render_login_html(msg, next_path=query_next),
             status_code=503,
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-store"},
@@ -149,7 +152,7 @@ async def login_submit(request: Request) -> Response:
                 headers=headers,
             )
         return Response(
-            content=render_login_html(msg),
+            content=render_login_html(msg, next_path=query_next),
             status_code=429,
             media_type="text/html; charset=utf-8",
             headers=headers,
@@ -173,13 +176,17 @@ async def login_submit(request: Request) -> Response:
 
     ctype = (request.headers.get("content-type") or "").lower()
     submitted = ""
+    raw_next: str | None = request.query_params.get("next")
     if "application/json" in ctype:
         try:
             parsed = orjson.loads(raw_body) if raw_body else {}
         except Exception:
             parsed = {}
-        if isinstance(parsed, dict) and isinstance(parsed.get("api_key"), str):
-            submitted = parsed["api_key"]
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("api_key"), str):
+                submitted = parsed["api_key"]
+            if isinstance(parsed.get("next"), str) and parsed["next"]:
+                raw_next = parsed["next"]
     else:
         form = urllib.parse.parse_qs(
             raw_body.decode("utf-8", errors="replace"),
@@ -187,6 +194,11 @@ async def login_submit(request: Request) -> Response:
         )
         values = form.get("api_key") or []
         submitted = values[0] if values else ""
+        next_vals = form.get("next") or []
+        if next_vals and next_vals[0]:
+            raw_next = next_vals[0]
+
+    next_path = safe_next_path(raw_next)
 
     if not verify_api_key(submitted.strip(), state.key):
         limiter.record_failure(peer_ip)
@@ -207,7 +219,7 @@ async def login_submit(request: Request) -> Response:
                 headers={"Cache-Control": "no-store"},
             )
         return Response(
-            content=render_login_html("Invalid API key."),
+            content=render_login_html("Invalid API key.", next_path=next_path),
             status_code=401,
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-store"},
@@ -226,7 +238,7 @@ async def login_submit(request: Request) -> Response:
 
     if _prefers_json(request):
         return Response(
-            content=orjson.dumps({"status": "ok"}),
+            content=orjson.dumps({"status": "ok", "next": next_path}),
             status_code=200,
             media_type="application/json",
             headers={
@@ -236,7 +248,7 @@ async def login_submit(request: Request) -> Response:
         )
 
     return RedirectResponse(
-        url="/",
+        url=next_path,
         status_code=303,
         headers={
             "Set-Cookie": cookie_header,

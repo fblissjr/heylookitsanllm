@@ -395,3 +395,22 @@ class TestLoginRateLimiter:
 
         src = inspect.getsource(server.main)
         assert "proxy_headers=False" in src
+
+
+class TestSafeNextPath:
+    def test_allows_same_origin_paths_and_rejects_open_redirects_and_loops(self):
+        from heylook_llm.auth import safe_next_path
+
+        assert safe_next_path("/") == "/"
+        assert safe_next_path("/loom") == "/loom"
+        assert safe_next_path("/loom?substrate=tuple&v=1") == "/loom?substrate=tuple&v=1"
+        assert safe_next_path(None) == "/"
+        assert safe_next_path("") == "/"
+        assert safe_next_path("https://evil.example/loom") == "/"
+        assert safe_next_path("//evil.example/loom") == "/"
+        assert safe_next_path("/\\evil.example") == "/"
+        assert safe_next_path("javascript:alert(1)") == "/"
+        assert safe_next_path("/login") == "/"
+        assert safe_next_path("/login?next=/loom") == "/"
+        assert safe_next_path("/logout") == "/"
+        assert safe_next_path("/loom\r\nSet-Cookie: a=b") == "/"
