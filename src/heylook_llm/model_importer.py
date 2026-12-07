@@ -94,6 +94,7 @@ class ModelImporter:
                 logging.info(f"Skipping embedding checkpoint (no provider serves it): {rel_path}")
             elif self._is_decision_checkpoint(config_data):
                 logging.info(f"Skipping decision checkpoint (not a chat model): {rel_path}")
+                dirs.clear()
             elif self._is_audio_checkpoint(root_path):
                 logging.info(f"Found MLX audio model in: {rel_path}")
                 model = self._create_mlx_entry(root_path, config_data, is_audio=True)
@@ -116,6 +117,10 @@ class ModelImporter:
                 if model:
                     models.append(model)
                     logging.info(f"Added MLX model: {model['id']}")
+                # Multimodal MLX checkpoints bundle nested sub-modules (e.g.
+                # LFM3-Omni / LFM3-Audio audio_tokenizer/ with its own
+                # config.json + safetensors); never descend into them as models.
+                dirs.clear()
 
         logging.info(f"Scan complete: {dirs_scanned} directories scanned, {len(models)} models imported")
         return self._validate(models)

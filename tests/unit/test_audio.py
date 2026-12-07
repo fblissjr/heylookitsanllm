@@ -596,3 +596,17 @@ class TestWave1AudioAdditions:
         assert "CHILD_ENV_STRIPPED_SECRETS" in src
         assert "HEYLOOK_API_KEY" not in lsp._ENV_STRIPPED_AT_SPAWN
         assert "HEYLOOK_ADMIN_TOKEN" not in lsp._ENV_STRIPPED_AT_SPAWN
+
+    def test_model_importer_does_not_descend_into_mlx_audio_tokenizer(self, tmp_path):
+        omni = tmp_path / "LiquidAI" / "LFM3-Omni-2B-MLX-8bit"
+        omni.mkdir(parents=True)
+        (omni / "config.json").write_text(json.dumps({"model_type": "lfm3_omni"}), encoding="utf-8")
+        (omni / "model.safetensors").write_bytes(b"stub")
+        tok = omni / "audio_tokenizer"
+        tok.mkdir()
+        (tok / "config.json").write_text(json.dumps({"model_type": "liquid_codec"}), encoding="utf-8")
+        (tok / "model.safetensors").write_bytes(b"stub")
+
+        entries = ModelImporter().scan_directory(str(tmp_path))
+        ids = [e["id"] for e in entries]
+        assert ids == ["LFM3-Omni-2B-MLX-8bit"]

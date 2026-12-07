@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.320] - 2026-12-07
+
+Prevent MLX model discovery from descending into bundled component subdirectories.
+
+- **Model discovery (`src/heylook_llm/model_importer.py`)**:
+  - Added `dirs.clear()` on `_is_mlx_model` and `_is_decision_checkpoint` branches (matching `_is_audio_checkpoint`) so bundled sub-modules such as `LFM3-Omni-2B-MLX-8bit/audio_tokenizer/` are never imported as standalone models.
+
 ## [2.0.319] - 2026-12-07
 
 Security and streaming proxy hardening: vendored `DOMPurify` update (CVE-2026-144292), `load_image` SSRF/size caps, child-process secret scrubbing, voice symlink guards, global security headers, `/login` rate limiting, and anti-buffering streaming headers.
