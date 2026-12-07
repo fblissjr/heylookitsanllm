@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import http.client
 import io
 import json
 import logging
@@ -30,8 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 import wave
 from pathlib import Path
 from typing import Any, Optional
@@ -45,7 +45,6 @@ COREAI_WORKER_BIN_ENV = "HEYLOOK_COREAI_WORKER_BIN"
 
 _ACTIVE_COREAI_PROCS: set[subprocess.Popen] = set()
 _ACTIVE_COREAI_PROCS_LOCK = threading.Lock()
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _kill_orphan_coreai_workers() -> None:
@@ -172,6 +171,7 @@ class CoreAIRouter:
         self._registered_models: dict[str, str] = {}
         self._loaded_models: dict[str, dict[str, Any]] = {}
         self._requests_active: dict[str, int] = {}
+        self._active_conns: dict[str, http.client.HTTPConnection] = {}
         self._cancelled_requests: set[str] = set()
 
     @property
@@ -269,14 +269,19 @@ class CoreAIRouter:
                         detail = f"{detail}: {stderr_tail}"
                     raise AudioWorkerError(503, detail)
                 try:
-                    req = urllib.request.Request(f"{base_url}/v1/models", method="GET")
-                    with _NO_PROXY_OPENER.open(req, timeout=1.0) as resp:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                    try:
+                        conn.request("GET", "/v1/models", headers={"Accept": "application/json"})
+                        resp = conn.getresponse()
+                        resp.read()
                         if resp.status == 200:
                             logger.info(
                                 "[COREAI] Supervised CoreAI ANE worker ready (pid=%d, port=%d)",
                                 proc.pid, port,
                             )
                             return base_url
+                    finally:
+                        conn.close()
                 except Exception:
                     pass
                 time.sleep(0.05)
@@ -342,23 +347,39 @@ class CoreAIRouter:
         payload: Optional[dict[str, Any]] = None,
         *,
         timeout_s: float = 120.0,
+        request_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            headers["Content-Length"] = str(len(body))
+        if request_id:
+            headers["X-Request-ID"] = request_id
+
+        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+        if request_id:
+            with self._inflight_lock:
+                if request_id in self._cancelled_requests:
+                    conn.close()
+                    raise AudioWorkerError(499, f"CoreAI transcription request {request_id} cancelled")
+                self._active_conns[request_id] = conn
+
         try:
-            with _NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
-                raw = resp.read()
-                if not raw:
-                    return {}
-                data = json.loads(raw.decode("utf-8"))
-                return data if isinstance(data, dict) else {}
-        except urllib.error.HTTPError as exc:
-            detail = f"CoreAI worker HTTP {exc.code}"
-            try:
-                err_raw = exc.read().decode("utf-8", errors="replace").strip()
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = int(resp.status)
+            if status >= 400:
+                detail = f"CoreAI worker HTTP {status}"
+                err_raw = raw.decode("utf-8", errors="replace").strip()
                 if err_raw:
                     try:
                         err_json = json.loads(err_raw)
@@ -373,19 +394,79 @@ class CoreAIRouter:
                             detail = err_raw
                     except ValueError:
                         detail = err_raw
+                raise AudioWorkerError(status, detail[:500])
+            if not raw:
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except AudioWorkerError:
+            raise
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            if request_id:
+                with self._inflight_lock:
+                    was_cancelled = request_id in self._cancelled_requests
+                if was_cancelled:
+                    raise AudioWorkerError(
+                        499, f"CoreAI transcription request {request_id} cancelled"
+                    ) from exc
+            raise AudioWorkerError(503, f"CoreAI worker request failed: {exc}") from exc
+        finally:
+            if request_id:
+                with self._inflight_lock:
+                    if self._active_conns.get(request_id) is conn:
+                        self._active_conns.pop(request_id, None)
+            try:
+                conn.close()
             except Exception:
                 pass
-            raise AudioWorkerError(int(exc.code), detail[:500]) from exc
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise AudioWorkerError(503, f"CoreAI worker request failed: {exc}") from exc
 
     def cancel_request_sync(self, request_id: str) -> bool:
-        """Record best-effort cancellation for an in-flight CoreAI STT request."""
+        """Cancel an in-flight CoreAI STT request immediately.
+
+        Safe to invoke from an ``AbortEvent`` callback on any thread. Forwards
+        ``DELETE /v1/requests/{id}`` to the worker (best-effort) and closes the
+        active loopback HTTP socket so the blocked caller unwinds immediately.
+        """
         if not request_id:
             return False
         with self._inflight_lock:
             self._cancelled_requests.add(request_id)
-        return False
+            conn = self._active_conns.pop(request_id, None)
+
+        cancelled = False
+        with self._lock:
+            port = self._port if (self._proc is not None and self._proc.poll() is None) else None
+        if port is not None:
+            try:
+                cancel_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                try:
+                    encoded_id = urllib.parse.quote(request_id, safe="")
+                    cancel_conn.request("DELETE", f"/v1/requests/{encoded_id}")
+                    resp = cancel_conn.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        cancelled = True
+                finally:
+                    cancel_conn.close()
+            except Exception:
+                pass
+
+        if conn is not None:
+            cancelled = True
+            try:
+                if conn.sock is not None:
+                    try:
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    conn.sock.close()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return cancelled
 
     def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:
         """Return per-model metrics for currently loaded CoreAI ANE models."""
@@ -417,6 +498,14 @@ class CoreAIRouter:
         warm: bool = False,
     ) -> dict[str, Any]:
         base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
+        encoded_id = urllib.parse.quote(model_id, safe="")
+        await asyncio.to_thread(
+            self._http_json,
+            "POST",
+            f"{base_url}/v1/models/{encoded_id}/load?warm=false",
+            None,
+            timeout_s=120.0,
+        )
         result: dict[str, Any] = {"status": "loaded", "model_id": model_id}
         if warm:
             t0 = time.perf_counter()
@@ -444,6 +533,8 @@ class CoreAIRouter:
         return result
 
     async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
+        base_url: Optional[str] = None
+        should_unload_remote = False
         with self._lock:
             if not self._loaded_models:
                 return []
@@ -453,10 +544,29 @@ class CoreAIRouter:
                 return unloaded
             if model_id not in self._loaded_models:
                 return []
-            self._loaded_models.pop(model_id, None)
-            if not self._loaded_models:
+            remaining = len(self._loaded_models) - 1
+            if remaining <= 0:
+                self._loaded_models.pop(model_id, None)
                 self._terminate_locked()
-            return [model_id]
+                return [model_id]
+            if self._proc is not None and self._proc.poll() is None and self._port is not None:
+                base_url = f"http://127.0.0.1:{self._port}"
+                should_unload_remote = True
+            self._loaded_models.pop(model_id, None)
+
+        if should_unload_remote and base_url is not None:
+            encoded_id = urllib.parse.quote(model_id, safe="")
+            try:
+                await asyncio.to_thread(
+                    self._http_json,
+                    "POST",
+                    f"{base_url}/v1/admin/models/{encoded_id}/unload",
+                    None,
+                    timeout_s=15.0,
+                )
+            except Exception as exc:
+                logger.debug("[COREAI] Per-model unload for '%s' ignored: %s", model_id, exc)
+        return [model_id]
 
     async def transcribe(
         self,
@@ -485,6 +595,7 @@ class CoreAIRouter:
                 f"{base_url}/v1/audio/transcriptions",
                 payload,
                 timeout_s=120.0,
+                request_id=request_id,
             )
         finally:
             with self._inflight_lock:

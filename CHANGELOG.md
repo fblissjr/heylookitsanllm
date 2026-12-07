@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.324] - 2026-12-07
+
+Polish CoreAI ANE STT worker lifecycle and build reproducibility: eager ANE weight preload on `load_model(warm=False)`, per-model unload inside a multi-model worker, real in-flight `DELETE /v1/requests/{id}` cancellation, and `scripts/build_coreai_worker.py`.
+
+- **CoreAI worker lifecycle & cancellation (`src/heylook_llm/coreai_router.py`)**:
+  - Switched loopback calls to `http.client.HTTPConnection` with per-request connection tracking and `X-Request-ID` propagation; `cancel_request_sync` now forwards `DELETE /v1/requests/{id}` and aborts the active loopback socket immediately (raising `499`).
+  - `load_model(..., warm=False)` now calls `POST /v1/models/{id}/load?warm=false` so ANE weights preload eagerly even without a silence warmup pass.
+  - `unload_model(model_id)` now calls `POST /v1/admin/models/{id}/unload` when sibling CoreAI models remain loaded, keeping the child worker alive until the last model unloads.
+- **Reproducible worker build script (`scripts/build_coreai_worker.py`, `scripts/README.md`)**:
+  - Added `scripts/build_coreai_worker.py` (`--status`, `--configuration Release|Debug`, `--verify-model`, atomic install to `~/.heylook/bin/heylook-coreai-worker` + build stamp JSON, auto-cleaned DerivedData).
+
 ## [2.0.323] - 2026-12-07
 
 Harden the CoreAI ANE STT worker: replace undrained `stderr=subprocess.PIPE` with a file-backed log inside the worker temp dir, and advertise `endpoints.audio_transcriptions` in `GET /v1/capabilities` when either the MLX `[audio]` runtime or the CoreAI ANE worker is installed.

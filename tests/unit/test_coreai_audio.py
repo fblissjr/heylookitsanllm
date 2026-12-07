@@ -144,6 +144,7 @@ def test_coreai_router_env_strips_secrets_and_isolates_db(tmp_path: Path, monkey
 @pytest.mark.asyncio
 async def test_coreai_router_json_bridge_and_load_warm(tmp_path: Path):
     received: list[dict] = []
+    load_paths: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # noqa: A002
@@ -151,16 +152,21 @@ async def test_coreai_router_json_bridge_and_load_warm(tmp_path: Path):
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            received.append(body)
-            raw_wav = base64.b64decode(body["audio_base64"])
-            resp = json.dumps({
-                "text": "hello neural engine",
-                "model": body["model"],
-                "backend": "coreai",
-                "compute_placement": "ane",
-                "duration_seconds": _wav_duration_seconds(raw_wav),
-            }).encode("utf-8")
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            if self.path.startswith("/v1/models/") and "/load" in self.path:
+                load_paths.append(self.path)
+                resp = json.dumps({"status": "loaded", "model_id": "parakeet-ane"}).encode("utf-8")
+            else:
+                body = json.loads(raw_body.decode("utf-8"))
+                received.append(body)
+                raw_wav = base64.b64decode(body["audio_base64"])
+                resp = json.dumps({
+                    "text": "hello neural engine",
+                    "model": body["model"],
+                    "backend": "coreai",
+                    "compute_placement": "ane",
+                    "duration_seconds": _wav_duration_seconds(raw_wav),
+                }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(resp)))
@@ -176,6 +182,18 @@ async def test_coreai_router_json_bridge_and_load_warm(tmp_path: Path):
         router = CoreAIRouter()
         router._ensure_worker_started = lambda mid, mpath: f"http://127.0.0.1:{port}"  # type: ignore[method-assign]
 
+        # warm=False eagerly calls /v1/models/{id}/load?warm=false without silence transcription
+        cold_res = await router.load_model(
+            model_id="parakeet-ane",
+            model_path=str(tmp_path),
+            kind="stt",
+            warm=False,
+        )
+        assert cold_res["status"] == "loaded"
+        assert "warmed" not in cold_res
+        assert load_paths == ["/v1/models/parakeet-ane/load?warm=false"]
+        assert len(received) == 0
+
         load_res = await router.load_model(
             model_id="parakeet-ane",
             model_path=str(tmp_path),
@@ -185,6 +203,7 @@ async def test_coreai_router_json_bridge_and_load_warm(tmp_path: Path):
         assert load_res["status"] == "loaded"
         assert load_res["warmed"] is True
         assert isinstance(load_res["warm_ms"], int)
+        assert len(load_paths) == 2
         assert len(received) == 1
         assert received[0]["model"] == "parakeet-ane"
 
@@ -357,4 +376,144 @@ def test_capabilities_advertises_audio_transcriptions_for_coreai_only(monkeypatc
     endpoints = resp.json()["endpoints"]
     assert "audio_transcriptions" in endpoints
     assert "audio_speech" not in endpoints
+
+
+@pytest.mark.asyncio
+async def test_coreai_router_per_model_unload_and_final_terminate():
+    unloaded_paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_POST(self):
+            unloaded_paths.append(self.path)
+            resp = json.dumps({"status": "unloaded"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        router = CoreAIRouter()
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        router._proc = fake_proc
+        router._port = port
+        router._loaded_models = {
+            "model-a": {"kind": "stt", "compute": "ane"},
+            "model-b": {"kind": "stt", "compute": "ane"},
+        }
+        terminated = []
+        router._terminate_locked = lambda: terminated.append(True)  # type: ignore[method-assign]
+
+        # Unloading model-a while model-b remains calls per-model unload and keeps worker alive
+        res_a = await router.unload_model("model-a")
+        assert res_a == ["model-a"]
+        assert unloaded_paths == ["/v1/admin/models/model-a/unload"]
+        assert terminated == []
+        assert router.get_loaded_model_ids() == {"model-b"}
+
+        # Unloading the last model terminates the worker cleanly
+        res_b = await router.unload_model("model-b")
+        assert res_b == ["model-b"]
+        assert len(terminated) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_coreai_router_cancel_aborts_inflight_transcribe(tmp_path: Path):
+    import asyncio
+    from http.server import ThreadingHTTPServer
+
+    started = threading.Event()
+    release = threading.Event()
+    delete_paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            started.set()
+            release.wait(timeout=5.0)
+            try:
+                resp = json.dumps({"text": "too late"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            except OSError:
+                pass
+
+        def do_DELETE(self):
+            delete_paths.append(self.path)
+            resp = json.dumps({"cancelled": 1}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        router = CoreAIRouter()
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        router._proc = fake_proc
+        router._port = port
+        router._ensure_worker_started = lambda mid, mpath: f"http://127.0.0.1:{port}"  # type: ignore[method-assign]
+
+        task = asyncio.create_task(
+            router.transcribe(
+                request_id="req-cancel-1",
+                model_id="parakeet-ane",
+                model_path=str(tmp_path),
+                wav_bytes=_make_wav_bytes(0.25),
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 3.0)
+        assert router.cancel_request_sync("req-cancel-1") is True
+        with pytest.raises(AudioWorkerError) as exc_info:
+            await asyncio.wait_for(task, timeout=3.0)
+        assert exc_info.value.status_code == 499
+        assert delete_paths == ["/v1/requests/req-cancel-1"]
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_build_coreai_worker_status_cli(tmp_path: Path):
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "scripts" / "build_coreai_worker.py"
+    missing_bin = tmp_path / "heylook-coreai-worker"
+
+    out = subprocess.check_output(
+        [sys.executable, str(script), "--status", "--output", str(missing_bin)],
+        text=True,
+    )
+    data = json.loads(out)
+    assert data["installed"] is False
+    assert data["executable"] is False
+    assert data["stamp"] is None
+
 
