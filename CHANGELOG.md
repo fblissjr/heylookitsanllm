@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.314] - 2026-12-06
+
+Revert regressive custom Qwen4 RMSNorm Metal kernel while retaining `bind_qwen4_hc_fused_down_inject` (`qwen3_5_runtime.py`).
+
+- **Qwen4 runtime (`src/heylook_llm/providers/common/qwen3_5_runtime.py`, `docs/wiki/performance_optimizations.md`, `tests/unit/test_qwen3_5_runtime.py`)**:
+  - Removed `install_qwen4_fast_rms_norm` after live `scripts/perf_ab.py` (`internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261206-182555.json`) measured a prefill TTFT and decode regression against upstream's vectorized `@mx.compile` RMSNorm.
+  - Retained `bind_qwen4_hc_fused_down_inject`, which on isolated live `scripts/perf_ab.py` (`internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261206-184431.json`, `draft_block_size = 2`, `top_k = 20`) lifted decode across every workload with zero TTFT regression and load-time verified bit-identity.
+  - Verification: `tests/unit/` + `tests/contract/` full suite green; `scripts/syntax_check.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean.
+
 ## [2.0.313] - 2026-12-06
 
 Wave 2 Qwen4 Hyper-Connection optimizations (`qwen3_5_runtime.py`) plus live-run polish for `perf_ab.py`, `mlx_profile.py`, and `perf_dashboard.py`.

@@ -63,7 +63,6 @@ QWEN4_HC_PROJECTIONS = (
 )
 QWEN4_HC_ROWS_ATTR = "_heylook_hc_plain_rows"
 QWEN4_HC_DTYPE_ATTR = "_heylook_hc_plain_dtype"
-PATCH_QWEN4_RMS_NORM = "heylook#qwen4-fast-rms-norm"
 PATCH_QWEN4_HC_FUSED = "heylook#qwen4-hc-fused-down-inject"
 QWEN4_HC_FUSED_ATTR = "_heylook_hc_fused"
 QWEN4_HC_FUSED_ROWS_ATTR = "_heylook_hc_fused_rows"
@@ -1201,130 +1200,6 @@ def bind_qwen4_hc_verify(lm) -> bool:
     return True
 
 
-_QWEN4_RMS_NORM_KERNEL = None
-
-
-def _get_qwen4_rms_norm_kernel():
-    """Single-pass grouped/ungrouped Qwen4 RMSNorm Metal kernel (256 threads / group)."""
-    global _QWEN4_RMS_NORM_KERNEL
-    if _QWEN4_RMS_NORM_KERNEL is not None:
-        return _QWEN4_RMS_NORM_KERNEL
-    import mlx.core as mx
-
-    source = """
-        uint tid = thread_position_in_threadgroup.x;
-        uint row_group = threadgroup_position_in_grid.x;
-        uint group_size = meta[0];
-        uint num_groups = meta[1];
-        uint g = row_group % num_groups;
-        uint base = row_group * group_size;
-        uint w_base = g * group_size;
-
-        float acc = 0.0f;
-        for (uint i = tid; i < group_size; i += 256) {
-            float v = static_cast<float>(x[base + i]);
-            acc += v * v;
-        }
-
-        threadgroup float shared[8];
-        float s = simd_sum(acc);
-        if (thread_index_in_simdgroup == 0) {
-            shared[simdgroup_index_in_threadgroup] = s;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float total =
-            (shared[0] + shared[1]) + (shared[2] + shared[3]) +
-            (shared[4] + shared[5]) + (shared[6] + shared[7]);
-        float inv_rms = metal::rsqrt(total / static_cast<float>(group_size) + eps_arr[0]);
-
-        for (uint i = tid; i < group_size; i += 256) {
-            float v = static_cast<float>(x[base + i]);
-            float scale = 1.0f + static_cast<float>(w[w_base + i]);
-            out[base + i] = static_cast<InT>(v * inv_rms * scale);
-        }
-    """
-    _QWEN4_RMS_NORM_KERNEL = mx.fast.metal_kernel(
-        name="qwen4_fast_grouped_rms_norm",
-        input_names=["x", "w", "meta", "eps_arr"],
-        output_names=["out"],
-        source=source,
-    )
-    return _QWEN4_RMS_NORM_KERNEL
-
-
-@lru_cache(maxsize=64)
-def _qwen4_rms_norm_meta(group_size: int, num_groups: int, eps: float):
-    import mlx.core as mx
-
-    return (
-        mx.array([group_size, num_groups], dtype=mx.uint32),
-        mx.array([eps], dtype=mx.float32),
-    )
-
-
-def install_qwen4_fast_rms_norm() -> bool:
-    """Replace ``Qwen4ExpRMSNorm.__call__`` with a single-pass, row-invariant
-    Metal kernel handling both grouped (81 ``hc_norm`` modules) and ungrouped
-    (QSA indexer, PLE, final) zero-centered RMSNorms."""
-    try:
-        from mlx_vlm.models.qwen4_exp import language as q4
-    except ImportError:
-        return False
-    norm_cls = getattr(q4, "Qwen4ExpRMSNorm", None)
-    upstream = getattr(norm_cls, "__call__", None)
-    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_RMS_NORM:
-        return True
-    if (
-        not callable(upstream)
-        or tuple(inspect.signature(upstream).parameters) != ("self", "x")
-    ):
-        if norm_cls is not None:
-            logging.warning(
-                "%s stood down: Qwen4ExpRMSNorm.__call__ signature changed",
-                PATCH_QWEN4_RMS_NORM,
-            )
-        return False
-
-    import mlx.core as mx
-
-    kernel = _get_qwen4_rms_norm_kernel()
-
-    def _call(self, x):
-        if (
-            getattr(x, "ndim", 0) < 1
-            or x.size == 0
-            or not mx.issubdtype(x.dtype, mx.floating)
-            or not mx.issubdtype(self.weight.dtype, mx.floating)
-        ):
-            return upstream(self, x)
-        dim = int(x.shape[-1])
-        if dim <= 0 or int(self.weight.size) != dim:
-            return upstream(self, x)
-        gs = int(self.group_size) if self.group_size is not None else dim
-        if gs <= 0 or (dim % gs) != 0:
-            return upstream(self, x)
-        num_groups = dim // gs
-        num_rows = int(x.size) // dim
-        meta_arr, eps_arr = _qwen4_rms_norm_meta(gs, num_groups, float(self.eps))
-        x_c = mx.contiguous(x)
-        w_c = mx.contiguous(self.weight)
-        (out,) = kernel(
-            inputs=[x_c, w_c, meta_arr, eps_arr],
-            template=[("InT", x_c.dtype), ("WtT", w_c.dtype)],
-            grid=(num_rows * num_groups * 256, 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[x_c.shape],
-            output_dtypes=[x_c.dtype],
-        )
-        return out
-
-    _call._heylook_patch = PATCH_QWEN4_RMS_NORM
-    _call._heylook_upstream = upstream
-    norm_cls.__call__ = _call
-    return True
-
-
 @dataclass(slots=True)
 class _FusedHCDownInject:
     """Non-Module container holding concatenated ``input_mix_weight_down`` +
@@ -2001,7 +1876,6 @@ def _bind_qwen4_shared(model, lm) -> bool:
     verify binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's
     decoder layout and stay off.
     """
-    rms_ok = install_qwen4_fast_rms_norm()
     gdn_ok = install_qwen3_5_packed_gdn_with_states()
     vision_ok = bind_qwen3_5_vision(model)
     hc_ok = bind_qwen4_hc_verify(lm)
@@ -2011,8 +1885,7 @@ def _bind_qwen4_shared(model, lm) -> bool:
     sdpa_ok = bind_qwen4_dense_verify_sdpa(lm)
     ple_ok = install_qwen4_ple_fast_path()
     bound = bool(
-        rms_ok
-        or gdn_ok
+        gdn_ok
         or vision_ok
         or hc_ok
         or hc_fused_ok

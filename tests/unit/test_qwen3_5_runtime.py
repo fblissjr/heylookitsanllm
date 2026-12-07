@@ -825,46 +825,6 @@ def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
 
 
 @pytest.mark.unit
-def test_qwen4_fast_rms_norm_parity_and_row_invariance():
-    """Single-pass Metal Qwen4ExpRMSNorm matches upstream within 1 ULP across
-    grouped/ungrouped shapes and dtypes, is strictly row-invariant (T=1 vs T=4),
-    handles non-contiguous views, and does not mutate nn.Module.parameters()."""
-    from mlx_vlm.models.qwen4_exp import language as q4
-    from heylook_llm.providers.common import qwen3_5_runtime as qrt
-
-    orig_call = getattr(q4.Qwen4ExpRMSNorm.__call__, "_heylook_upstream", q4.Qwen4ExpRMSNorm.__call__)
-    assert qrt.install_qwen4_fast_rms_norm() is True
-    assert qrt.install_qwen4_fast_rms_norm() is True  # idempotent
-
-    for dtype, atol in ((mx.float32, 1e-5), (mx.bfloat16, 2e-2)):
-        for dim, gs in ((256, None), (2048, 512), (8192, 2048)):
-            mod = q4.Qwen4ExpRMSNorm(dim, group_size=gs, eps=1e-6)
-            mod.weight = (mx.random.normal((dim,), key=mx.random.key(dim + (gs or 0))) * 0.25).astype(dtype)
-            params_before = list(mod.parameters().keys())
-
-            x = mx.random.normal((1, 4, dim), key=mx.random.key(100 + dim)).astype(dtype)
-            want = orig_call(mod, x)
-            got = mod(x)
-            mx.eval(want, got)
-            assert got.dtype == dtype and got.shape == x.shape
-            assert mx.allclose(got.astype(mx.float32), want.astype(mx.float32), atol=atol, rtol=1e-2).item()
-
-            # Strict row invariance: T=4 matches concatenated T=1 bit-for-bit.
-            singles = [mod(x[:, i : i + 1, :]) for i in range(4)]
-            concat_single = mx.concatenate(singles, axis=1)
-            mx.eval(concat_single)
-            assert mx.array_equal(got, concat_single).item()
-
-            # Non-contiguous slice view works cleanly.
-            x_view = x[:, ::2, :]
-            got_view = mod(x_view)
-            want_view = mx.concatenate([singles[0], singles[2]], axis=1)
-            mx.eval(got_view, want_view)
-            assert mx.array_equal(got_view, want_view).item()
-            assert list(mod.parameters().keys()) == params_before
-
-
-@pytest.mark.unit
 def test_qwen4_hc_fused_down_inject_bit_identity_and_bypass():
     """bind_qwen4_hc_fused_down_inject concatenates input_mix_weight_down +
     block_inject_weight at load time, verifies bit-identity up to MAX_VERIFY_T,
@@ -895,7 +855,6 @@ def test_qwen4_hc_fused_down_inject_bit_identity_and_bypass():
             hyper_connection_mixer=hc_mixer,
         )
     )
-    assert qrt.install_qwen4_fast_rms_norm() is True
     assert qrt.bind_qwen4_hc_verify(lm) is True
     assert qrt.bind_qwen4_hc_fused_down_inject(lm) is True
 
