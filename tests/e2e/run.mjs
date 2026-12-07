@@ -1184,6 +1184,53 @@ async function main() {
       assert(warm === 'none', `the strip stays open (${warm}) with nothing to load`);
     });
 
+    await suite.check('touch: chat readout stays single-line when collapsed and expands on tap', async () => {
+      const result = await page.js(() => {
+        const el = document.querySelector('.chat__readout');
+        const panel = document.getElementById('chat-engine-panel');
+        const origText = el.textContent;
+        el.textContent = 'mlx-vlm · ctx 262k · cache 12.4k/24.8k · 63.1 tok/s · preset: Long Custom Preset Name · System prompt: Detailed instructions that would otherwise wrap across three lines on a phone';
+        const csCollapsed = getComputedStyle(el);
+        const lineHeight = parseFloat(csCollapsed.lineHeight) || 18;
+        const collapsedRect = el.getBoundingClientRect();
+        const collapsed = {
+          expanded: el.getAttribute('aria-expanded'),
+          whiteSpace: csCollapsed.whiteSpace,
+          textOverflow: csCollapsed.textOverflow,
+          height: collapsedRect.height,
+          lineHeight,
+          overflows: el.scrollWidth > el.clientWidth,
+        };
+        el.click();
+        const csExpanded = getComputedStyle(el);
+        const expanded = {
+          expanded: el.getAttribute('aria-expanded'),
+          whiteSpace: csExpanded.whiteSpace,
+          height: el.getBoundingClientRect().height,
+          panelVisible: !panel.hidden,
+        };
+        el.click();
+        const afterClose = {
+          expanded: el.getAttribute('aria-expanded'),
+          height: el.getBoundingClientRect().height,
+        };
+        el.textContent = origText;
+        return { collapsed, expanded, afterClose };
+      });
+      assert(result.collapsed.expanded === 'false', `expected readout collapsed, got ${result.collapsed.expanded}`);
+      assert(result.collapsed.whiteSpace === 'nowrap', `expected nowrap when collapsed, got ${result.collapsed.whiteSpace}`);
+      assert(result.collapsed.textOverflow === 'ellipsis', `expected ellipsis when collapsed, got ${result.collapsed.textOverflow}`);
+      assert(result.collapsed.overflows, 'long test string did not overflow horizontally on phone width');
+      assert(
+        result.collapsed.height <= Math.ceil(result.collapsed.lineHeight * 1.8) + 12,
+        `collapsed readout wrapped past 1 line (${result.collapsed.height}px vs lineHeight ${result.collapsed.lineHeight}px)`,
+      );
+      assert(result.expanded.expanded === 'true' && result.expanded.panelVisible, 'tapping readout did not expand details');
+      assert(result.expanded.whiteSpace === 'normal', `expected wrapped readout when expanded, got ${result.expanded.whiteSpace}`);
+      assert(result.expanded.height > result.collapsed.height, 'expanded readout did not reveal wrapped lines');
+      assert(result.afterClose.expanded === 'false' && result.afterClose.height <= result.collapsed.height + 1, 'second tap did not collapse readout back to 1 line');
+    });
+
     await suite.check('/loom sibling shell mounts, switches substrates, and runs a live Fork', async () => {
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
       await page.js(() => { location.href = '/loom'; });
@@ -1287,6 +1334,15 @@ async function main() {
         const composer = rect('.loom-composer');
         const railDisplayClosed = getComputedStyle(document.querySelector('.loom-rail')).display;
         const toggleRect = rect('.loom-rail-toggle');
+        const moreBtnRect = rect('.loom-more__btn');
+        const phoneGearRect = rect('.loom-header__actions .drawer-gear-phone');
+        const desktopActionDisplay = getComputedStyle(document.querySelector('.loom-action-desktop')).display;
+
+        // Open compact mobile weave menu and verify its 3 actions
+        document.querySelector('.loom-more__btn')?.click();
+        const moreOpen = Boolean(document.querySelector('.loom-more')?.open);
+        const moreItems = [...document.querySelectorAll('.loom-more__menu button')].map((b) => b.textContent.trim());
+        document.querySelector('.loom-more__btn')?.click();
 
         // Open Branches drawer and verify it enters render tree, then close via scrim
         document.querySelector('.loom-rail-toggle')?.click();
@@ -1308,6 +1364,11 @@ async function main() {
           reader,
           composer,
           toggleRect,
+          moreBtnRect,
+          phoneGearRect,
+          desktopActionDisplay,
+          moreOpen,
+          moreItems,
           railDisplayClosed,
           railDisplayOpen,
           scrimHit,
@@ -1328,9 +1389,15 @@ async function main() {
       ]) {
         assert(val !== null && val >= 16, `/loom ${name} font-size is ${val}px (< 16px iOS zoom floor)`);
       }
-      assert(metrics.reader.height >= 240, `expected usable reader height on iPhone 17 Pro, got ${metrics.reader.height}px`);
+      assert(metrics.reader.top <= 235, `expected compact mobile top chrome (reader.top <= 235px), got ${metrics.reader.top}px`);
+      assert(metrics.reader.height >= 360, `expected roomy reader height on iPhone 17 Pro (>= 360px), got ${metrics.reader.height}px`);
       assert(metrics.composer.bottom <= metrics.vh + 1, `composer clipped below viewport (${metrics.composer.bottom} > ${metrics.vh})`);
       assert(metrics.toggleRect.height >= 44, `Branches toggle touch height is ${metrics.toggleRect.height}px (< 44px)`);
+      assert(metrics.moreBtnRect.height >= 44 && metrics.phoneGearRect.height >= 44,
+        `mobile header icon buttons must be >= 44px (more=${metrics.moreBtnRect.height}, gear=${metrics.phoneGearRect.height})`);
+      assert(metrics.desktopActionDisplay === 'none', `desktop New/Import/Export buttons should hide on phone, got ${metrics.desktopActionDisplay}`);
+      assert(metrics.moreOpen && metrics.moreItems.join(',') === 'New weave,Import JSON…,Export JSON',
+        `unexpected mobile weave menu: open=${metrics.moreOpen} items=${JSON.stringify(metrics.moreItems)}`);
       assert(metrics.railDisplayClosed === 'none', `closed rail must be display:none for iOS Safari bar tinting, got ${metrics.railDisplayClosed}`);
       assert(metrics.railDisplayOpen === 'flex', `opened rail should be display:flex, got ${metrics.railDisplayOpen}`);
       assert(metrics.scrimHit, 'tapping the strip beside the open Branches drawer did not land on the scrim');

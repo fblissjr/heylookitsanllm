@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.332] - 2026-12-07
+
+Keep the mobile chat status readout (`.chat__readout`) strictly single-line (`white-space: nowrap; overflow: hidden; text-overflow: ellipsis`) when collapsed so long runtime/cache/preset/prompt readouts never consume multiple lines of vertical space on phones, expanding to full wrapped text plus the detail panel on tap (`frontend/css/app.css`, `tests/e2e/run.mjs`).
+
 ## [2.0.331] - 2026-12-07
 
 Harden `AudioRouter` and `CoreAIRouter` `_terminate_locked()` against rapid-fire `KeyboardInterrupt` during lifespan teardown (always escalating to `SIGKILL` and cleaning up temp dirs via `finally`) and bound `CoreAIRouter._cancelled_requests` to 256 entries.

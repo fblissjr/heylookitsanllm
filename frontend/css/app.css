@@ -1383,14 +1383,12 @@ h1, h2, h3 { text-wrap: balance; }
   .chat__settings-btn { display: none; }
   .chat__bar-spacer { display: none; }
   .chat__readout {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0 var(--space-1);
+    display: block;
     flex: 1 0 100%;
+    width: 100%;
     min-width: 0;
     min-height: var(--ctrl-h-sm);
-    padding: 2px var(--space-1);
+    padding: 4px var(--space-1);
     margin: 0;
     background: transparent;
     border: 1px solid transparent;
@@ -1401,12 +1399,16 @@ h1, h2, h3 { text-wrap: balance; }
     color: var(--ink-muted);
     text-align: left;
     cursor: pointer;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .chat__readout[aria-expanded="true"] {
     background: var(--surface-2);
     color: var(--ink);
     border-color: var(--line);
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   @media (hover: hover) {
     .chat__readout:where(:hover) {
