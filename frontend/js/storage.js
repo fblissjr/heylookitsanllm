@@ -14,6 +14,7 @@ export const STORAGE_KEYS = Object.freeze({
   CHAT_DRAFT_PROMPT: 'chat.draft-prompt',
   CHAT_LAST_CONVERSATION: 'chat.last-conversation',
   NOTEBOOK_DRAFT_PROMPT: 'notebook.draft-prompt',
+  LOOM_DRAFT: 'loom.draft',
 });
 
 // Single registry of every browser-stored key.
@@ -39,6 +40,13 @@ export const STORAGE_REGISTRY = Object.freeze([
     feature: 'notebook',
     holds: 'System-prompt draft typed before any notebook exists',
   }),
+  Object.freeze({
+    kind: 'localStorage',
+    key: STORAGE_KEYS.LOOM_DRAFT,
+    fullKey: `${LS_PREFIX}${STORAGE_KEYS.LOOM_DRAFT}`,
+    feature: 'loom',
+    holds: 'Autosaved draft weave for /loom (text/tree fallback when media exceeds quota)',
+  }),
 ]);
 
 const REGISTERED_LS_KEYS = new Set(
@@ -61,7 +69,10 @@ export function lsWrite(key, value) {
   try {
     if (value === null || value === undefined || value === '') localStorage.removeItem(LS_PREFIX + key);
     else localStorage.setItem(LS_PREFIX + key, value);
-  } catch { /* private mode / quota -- in-memory only */ }
+    return true;
+  } catch { /* private mode / quota -- in-memory only */
+    return false;
+  }
 }
 
 // Keys this app used to write and no longer reads. Swept once at boot.

@@ -46,24 +46,28 @@ export function mountSettingsDrawer(navDesktop, navPhone) {
   mounted = true;
   appEl = document.getElementById('app');
 
-  gearBtn = createEl('button', {
-    type: 'button', class: 'nav-item drawer-gear',
-    title: 'Settings', 'aria-label': 'Open settings',
-  }, ['⚙ Settings']);
-  gearBtn.addEventListener('click', () => open(gearBtn));
-  navDesktop.append(gearBtn);
+  if (navDesktop) {
+    gearBtn = createEl('button', {
+      type: 'button', class: 'nav-item drawer-gear',
+      title: 'Settings', 'aria-label': 'Open settings',
+    }, ['⚙ Settings']);
+    gearBtn.addEventListener('click', () => open(gearBtn));
+    navDesktop.append(gearBtn);
+  }
 
   // Phone widths hide #sidebar (and with it the desktop gear) as well as
   // chat's own bar gear, so the drawer has one reachable affordance on the
   // phone: a trailing gear beside the segmented control in #phone-nav.
   // #phone-nav rides its own <=767px show/hide, and lives inside #app so
   // the inert focus-trap covers it for free. Same open() target.
-  phoneGearBtn = createEl('button', {
-    type: 'button', class: 'nav-item drawer-gear drawer-gear-phone',
-    title: 'Settings', 'aria-label': 'Open settings',
-  }, ['⚙']);
-  phoneGearBtn.addEventListener('click', () => open(phoneGearBtn));
-  navPhone.append(phoneGearBtn);
+  if (navPhone) {
+    phoneGearBtn = createEl('button', {
+      type: 'button', class: 'nav-item drawer-gear drawer-gear-phone',
+      title: 'Settings', 'aria-label': 'Open settings',
+    }, ['⚙']);
+    phoneGearBtn.addEventListener('click', () => open(phoneGearBtn));
+    navPhone.append(phoneGearBtn);
+  }
 
   backdropEl = createEl('div', { class: 'drawer-backdrop' });
   backdropEl.addEventListener('click', () => close());

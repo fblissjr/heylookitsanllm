@@ -1,0 +1,169 @@
+// Sequential Fork xN runner and media helpers for /loom.
+// Reuses /js/streaming.js, /js/api.js, and /js/image-prep.js directly.
+
+import { request, requestId } from '../api.js';
+import { streamMessages } from '../streaming.js';
+import { prepareImage, blobToBase64 } from '../image-prep.js';
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not decode image'));
+    img.src = src;
+  });
+}
+
+export async function prepareMediaFile(file) {
+  const { blob, mediaType } = await prepareImage(file);
+  const b64 = await blobToBase64(blob);
+  const dataUrl = `data:${mediaType};base64,${b64}`;
+  let w = 0;
+  let h = 0;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(blob);
+      w = bmp.width;
+      h = bmp.height;
+      bmp.close?.();
+    } else {
+      const img = await loadImageElement(dataUrl);
+      w = img.naturalWidth;
+      h = img.naturalHeight;
+    }
+  } catch {
+    // Dimensions stay 0 if bitmap inspection fails; dataUrl is still valid.
+  }
+  return {
+    dataUrl,
+    mediaType,
+    w,
+    h,
+    name: file.name || 'image',
+  };
+}
+
+export async function buildReticleCrop(mediaEntry, reticle) {
+  const img = await loadImageElement(mediaEntry.dataUrl);
+  const nw = img.naturalWidth || mediaEntry.w || 512;
+  const nh = img.naturalHeight || mediaEntry.h || 512;
+  const side = Math.max(96, Math.round(Math.min(nw, nh) * 0.34));
+  const cx = Math.round(reticle.x * nw);
+  const cy = Math.round(reticle.y * nh);
+  const sx = Math.max(0, Math.min(nw - side, cx - Math.floor(side / 2)));
+  const sy = Math.max(0, Math.min(nh - side, cy - Math.floor(side / 2)));
+  const outSide = Math.min(512, side);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outSide;
+  canvas.height = outSide;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, sx, sy, side, side, 0, 0, outSide, outSide);
+
+  // Mark exact reticle point inside the crop so the VLM sees the anchor.
+  const px = ((cx - sx) / side) * outSide;
+  const py = ((cy - sy) / side) * outSide;
+  const r = Math.max(10, Math.round(outSide * 0.032));
+  ctx.beginPath();
+  ctx.arc(px, py, r, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(20, 18, 15, 0.78)';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `600 ${Math.round(r * 1.15)}px -apple-system, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(reticle.n), px, py + 0.5);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+  return {
+    dataUrl,
+    mediaType: 'image/jpeg',
+    w: outSide,
+    h: outSide,
+    name: `crop-${reticle.n}.jpg`,
+    label: `Tight crop around pinned region #${reticle.n} (${Math.round(reticle.x * 100)}%, ${Math.round(reticle.y * 100)}%)`,
+  };
+}
+
+export function cancelServerRequest(reqId) {
+  if (!reqId) return Promise.resolve();
+  return request('DELETE', `/v1/requests/${encodeURIComponent(reqId)}`).catch(() => null);
+}
+
+export function normalizeUsage(usage, performance) {
+  const perf = performance || {};
+  const cache = perf.cache || {};
+  const u = usage || {};
+  const promptTokens = Number(cache.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  const cachedTokens = Number(cache.cached_tokens ?? u.cache_read_input_tokens ?? 0) || 0;
+  const completionTokens = Number(u.output_tokens ?? 0) || 0;
+  const tps = Number(perf.generation_tps ?? 0) || 0;
+  const promptTps = Number(perf.prompt_tps ?? 0) || 0;
+  const durationMs = Number(perf.generation_duration_ms ?? perf.request_duration_ms ?? 0) || 0;
+  return {
+    prompt_tokens: promptTokens,
+    cached_tokens: cachedTokens,
+    cache_outcome: cache.outcome ?? null,
+    completion_tokens: completionTokens,
+    tps: tps ? Math.round(tps * 10) / 10 : 0,
+    prompt_tps: promptTps ? Math.round(promptTps * 10) / 10 : 0,
+    duration_ms: durationMs ? Math.round(durationMs) : 0,
+  };
+}
+
+// Runs Fork xN strictly sequentially so Fork #1 warms PrefixCacheStore + VisionFeatureCache
+// for Forks #2..N and respects heylook's process-wide B=1 FIFO generation gate.
+export async function runSequentialForks({
+  specs,
+  signal,
+  onStartArm,
+  onToken,
+  onProgress,
+  onRetryWait,
+  onCompleteArm,
+  onErrorArm,
+}) {
+  for (let i = 0; i < specs.length; i += 1) {
+    if (signal?.aborted) break;
+    const spec = specs[i];
+    const reqId = requestId();
+    const onAbort = () => { cancelServerRequest(reqId); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    onStartArm?.(i, spec, reqId);
+
+    let failed = false;
+    try {
+      await new Promise((resolve) => {
+        streamMessages(spec.body, {
+          signal,
+          requestId: reqId,
+          onToken: (delta, full) => onToken?.(i, delta, full),
+          onProgress: (prefill) => onProgress?.(i, prefill),
+          onRetryWait: (wait, attempt) => onRetryWait?.(i, wait, attempt),
+          onComplete: ({ content, thinking, usage, performance, aborted }) => {
+            onCompleteArm?.(i, {
+              content,
+              thinking,
+              usage: normalizeUsage(usage, performance),
+              aborted,
+            });
+            resolve();
+          },
+          onError: (err) => {
+            failed = true;
+            onErrorArm?.(i, err);
+            resolve();
+          },
+        });
+      });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (failed || signal?.aborted) break;
+  }
+}

@@ -1,0 +1,231 @@
+// Pure-JS unit tests for /loom headless core (weave.js + substrates.js).
+// Run via: node --test tests/e2e/loom.test.mjs
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createWeave,
+  nodeText,
+  setNodeText,
+  getPath,
+  getChildren,
+  getSiblings,
+  ensureMedia,
+  addImageBlock,
+  addReticle,
+  removeReticle,
+  appendNode,
+  splitNodeAt,
+  deleteSubtree,
+  serializeWeave,
+  deserializeWeave,
+} from '../../frontend/js/loom/weave.js';
+
+import {
+  FROZEN_TUPLE_PREFIX,
+  SEED_STOP_TOKENS,
+  buildSeedPrompt,
+  parseTupleRoll,
+  extractSpeakers,
+  sanitizeParamsForModel,
+  compileMessagesRequest,
+} from '../../frontend/js/loom/substrates.js';
+import { normalizeUsage } from '../../frontend/js/loom/runner.js';
+
+const SAMPLE_IMG = {
+  dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  mediaType: 'image/png',
+  w: 64,
+  h: 64,
+  name: 'scene.png',
+};
+
+test('weave: tree CRUD, splitNodeAt reparenting, and deleteSubtree', () => {
+  const w = createWeave({ title: 'Test', text: 'Alpha beta gamma.' });
+  const c1 = appendNode(w, w.rootId, { kind: 'gen', text: ' Child 1.' });
+  const gc1 = appendNode(w, c1.id, { kind: 'gen', text: ' Grandchild 1.' });
+
+  assert.equal(getPath(w, gc1.id).length, 3);
+  assert.equal(getPath(w, gc1.id).map(nodeText).join(''), 'Alpha beta gamma. Child 1. Grandchild 1.');
+
+  // Split c1 mid-text: gc1 must reparent under the tail half!
+  const split = splitNodeAt(w, c1.id, 6);
+  assert.ok(split);
+  assert.equal(nodeText(w.nodes[split.headId]), ' Child');
+  assert.equal(nodeText(w.nodes[split.tailId]), ' 1.');
+  assert.equal(w.nodes[gc1.id].parentId, split.tailId);
+  assert.equal(w.activeId, split.headId);
+
+  // Fork a new sibling off the split head
+  const alt = appendNode(w, split.headId, { kind: 'gen', text: ' 2.' });
+  assert.equal(getSiblings(w, alt.id).length, 2);
+
+  // Delete subtree cleans up tail + grandchild
+  assert.equal(deleteSubtree(w, split.tailId), true);
+  assert.equal(w.nodes[split.tailId], undefined);
+  assert.equal(w.nodes[gc1.id], undefined);
+  assert.equal(getChildren(w, split.headId).length, 1);
+
+  // Root cannot be deleted
+  assert.equal(deleteSubtree(w, w.rootId), false);
+});
+
+test('weave: media deduplication, reticles, and text-only fallback serialization', () => {
+  const w = createWeave({ text: 'Scene' });
+  const ref1 = ensureMedia(w, SAMPLE_IMG);
+  const ref2 = ensureMedia(w, { ...SAMPLE_IMG });
+  assert.equal(ref1, ref2);
+  assert.equal(Object.keys(w.media).length, 1);
+
+  addImageBlock(w, w.rootId, SAMPLE_IMG, 'scene');
+  const p1 = addReticle(w, w.rootId, ref1, { x: 0.25, y: 0.75 });
+  const p2 = addReticle(w, w.rootId, ref1, { x: 0.8, y: 0.2 });
+  assert.equal(p1.n, 1);
+  assert.equal(p2.n, 2);
+  assert.equal(removeReticle(w, w.rootId, ref1, 1), true);
+  // Remaining pin renumbers cleanly to #1
+  assert.equal(w.nodes[w.rootId].blocks.find((b) => b.type === 'image').reticles[0].n, 1);
+
+  const textOnly = serializeWeave(w, { includeMedia: false });
+  assert.deepEqual(textOnly.media, {});
+  const roundTripped = deserializeWeave(JSON.stringify(textOnly));
+  assert.equal(nodeText(roundTripped.nodes[roundTripped.rootId]), 'Scene');
+  assert.deepEqual(roundTripped.media, {});
+});
+
+test('substrates: v2.0.316 guard strips reasoning_effort/thinking_budget when thinking is forced off', () => {
+  const qwen4 = {
+    id: 'Qwen4-35B-A3B-MLX-8bit',
+    provider: 'mlx',
+    capabilities: ['chat', 'vision', 'thinking', 'reasoning_effort', 'thinking_budget', 'layer_contrast'],
+  };
+  const { params, warnings } = sanitizeParamsForModel(
+    {
+      temperature: 3.5, // clamped to 2.0
+      reasoning_effort: 'high',
+      thinking_budget_tokens: 1024,
+      layer_contrast: 0.6,
+      loop_contrast: 0.5, // unsupported -> dropped with warning
+    },
+    qwen4,
+    { forceNoThinking: true },
+  );
+
+  assert.equal(params.temperature, 2.0);
+  assert.equal(params.thinking, false);
+  assert.equal('reasoning_effort' in params, false);
+  assert.equal('thinking_budget_tokens' in params, false);
+  assert.equal(params.layer_contrast, 0.6);
+  assert.equal('loop_contrast' in params, false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /loop_contrast/);
+
+  // Model without 'thinking' capability must NOT receive thinking: false
+  const plain = { id: 'Plain-Model', provider: 'mlx', capabilities: ['chat'] };
+  const res2 = sanitizeParamsForModel({ reasoning_effort: 'high' }, plain, { forceNoThinking: true });
+  assert.equal('thinking' in res2.params, false);
+  assert.equal('reasoning_effort' in res2.params, false);
+});
+
+test('substrates: frozen prefix stays byte-identical across seed rolls, honors locks, preserves [brackets]', () => {
+  assert.equal(SEED_STOP_TOKENS.includes(']'), false);
+
+  let tick = 0.1;
+  const rng1 = () => { tick = (tick + 0.27) % 1; return tick; };
+  const rng2 = () => { tick = (tick + 0.61) % 1; return tick; };
+
+  const s1 = buildSeedPrompt({ locks: {}, rng: rng1 });
+  const s2 = buildSeedPrompt({ locks: { form: 'shipwright ledger', era: '1714' }, rng: rng2 });
+
+  const frozenPrefix = `${FROZEN_TUPLE_PREFIX.join('\n')}\n`;
+  assert.equal(s1.prompt.startsWith(frozenPrefix), true);
+  assert.equal(s2.prompt.startsWith(frozenPrefix), true);
+  assert.equal(s2.opener, "{'form': 'shipwright ledger', 'era': '1714', 'tone': '");
+
+  const parsed = parseTupleRoll(
+    "matter-of-fact', 'seed': '[03:14 UTC] Logged two crates on deck before the'}",
+    s2.opener,
+  );
+  assert.equal(parsed.form, 'shipwright ledger');
+  assert.equal(parsed.era, '1714');
+  assert.equal(parsed.tone, 'matter-of-fact');
+  assert.equal(parsed.text, '[03:14 UTC] Logged two crates on deck before the');
+});
+
+test('substrates: compileMessagesRequest builds deterministic multimodal prefill and voices turn', () => {
+  const w = createWeave({ text: 'The harbor fog lifted.' });
+  const ref = ensureMedia(w, SAMPLE_IMG);
+  addImageBlock(w, w.rootId, SAMPLE_IMG, 'scene');
+  addReticle(w, w.rootId, ref, { x: 0.5, y: 0.4 });
+  const child = appendNode(w, w.rootId, { kind: 'human', text: '\n@archivist: Check the manifest.' });
+
+  const vlmRow = {
+    id: 'Qwen4-35B-A3B-MLX-8bit',
+    provider: 'mlx',
+    capabilities: ['chat', 'vision', 'thinking', 'reasoning_effort'],
+  };
+
+  // Raw prefill with default/unset thinking forces thinking=false
+  const rawReq = compileMessagesRequest(w, child.id, {
+    substrate: 'raw',
+    modelRow: vlmRow,
+    baseParams: { temperature: 0.9 },
+  });
+  assert.equal(rawReq.body.messages.length, 2);
+  assert.equal(rawReq.body.messages[0].role, 'user');
+  assert.equal(rawReq.body.messages[1].role, 'assistant');
+  assert.equal(rawReq.body.messages[1].content, 'The harbor fog lifted.\n@archivist: Check the manifest.');
+  assert.equal(Array.isArray(rawReq.body.messages[0].content), true);
+  assert.equal(rawReq.body.messages[0].content[0].type, 'image');
+  assert.match(rawReq.body.messages[0].content[1].text, /Pinned regions on Image 1: ① \(50%, 40%\)/);
+  assert.equal(rawReq.body.thinking, false);
+  assert.equal('reasoning_effort' in rawReq.body, false);
+
+  // Explicit drawer reasoning_effort / thinking=true is honored on non-seed continuation
+  const thinkReq = compileMessagesRequest(w, child.id, {
+    substrate: 'raw',
+    modelRow: vlmRow,
+    baseParams: { thinking: true, reasoning_effort: 'medium' },
+  });
+  assert.equal(thinkReq.body.thinking, true);
+  assert.equal(thinkReq.body.reasoning_effort, 'medium');
+
+  // Seed rolls ALWAYS force thinking=false and strip reasoning_effort (v2.0.316)
+  const seedReq = compileMessagesRequest(w, child.id, {
+    substrate: 'tuple',
+    modelRow: vlmRow,
+    baseParams: { thinking: true, reasoning_effort: 'high' },
+    isSeedRoll: true,
+  });
+  assert.equal(seedReq.body.thinking, false);
+  assert.equal('reasoning_effort' in seedReq.body, false);
+
+  // Society of Voices
+  assert.deepEqual(extractSpeakers(rawReq.body.messages[1].content), ['archivist']);
+  const voiceReq = compileMessagesRequest(w, child.id, {
+    substrate: 'voices',
+    modelRow: vlmRow,
+    nextSpeaker: '@skeptic',
+  });
+  assert.equal(voiceReq.body.messages[1].content.endsWith('\n@skeptic: '), true);
+});
+
+test('runner: normalizeUsage reads nested build_performance cache contract', () => {
+  const norm = normalizeUsage(
+    { input_tokens: 200, output_tokens: 48 },
+    {
+      generation_tps: 42.34,
+      prompt_tps: 310.7,
+      generation_duration_ms: 1134,
+      cache: { cached_tokens: 180, prompt_tokens: 200, outcome: 'reused' },
+    },
+  );
+  assert.equal(norm.prompt_tokens, 200);
+  assert.equal(norm.cached_tokens, 180);
+  assert.equal(norm.cache_outcome, 'reused');
+  assert.equal(norm.completion_tokens, 48);
+  assert.equal(norm.tps, 42.3);
+  assert.equal(norm.prompt_tps, 310.7);
+  assert.equal(norm.duration_ms, 1134);
+});

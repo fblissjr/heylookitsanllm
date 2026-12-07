@@ -39,14 +39,14 @@ function sleep(ms, signal) {
 // for every consumer. Anything onEvent throws propagates to the caller's
 // catch (that is how streamMessages turns an in-band error event into
 // onError while streamGenerate deliberately keeps reading past one).
-async function streamTypedSSE(url, body, { signal, onRetryWait, onEvent }) {
+async function streamTypedSSE(url, body, { signal, requestId: reqId, onRetryWait, onEvent }) {
   let reader = null;
   try {
     let res;
     for (let attempt = 1; ; attempt++) {
       res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Request-ID': requestId() },
+        headers: { 'Content-Type': 'application/json', 'X-Request-ID': reqId || requestId() },
         body: JSON.stringify(body),
         signal,
       });
@@ -123,6 +123,7 @@ async function streamTypedSSE(url, body, { signal, onRetryWait, onEvent }) {
 //                               /generate's, so it routes here not onComplete)
 export async function streamMessages(body, {
   signal,
+  requestId: reqId,
   onToken,
   onThinking,
   onRetryWait,
@@ -138,6 +139,7 @@ export async function streamMessages(body, {
   try {
     const { aborted } = await streamTypedSSE('/v1/messages', { ...body, stream: true }, {
       signal,
+      requestId: reqId,
       onRetryWait,
       onEvent: (eventType, data) => {
         if (eventType === 'content_block_delta') {

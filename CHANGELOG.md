@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.325] - 2026-12-07
+
+Add `/loom`, a same-origin sibling-shell multimodal weave workbench reusing `frontend/js/*` and `frontend/css/app.css` with zero backend/DB schema changes.
+
+- **Same-origin mount & shared hooks (`src/heylook_llm/frontend_static.py`, `frontend/js/storage.js`, `frontend/js/streaming.js`, `frontend/js/settings-drawer.js`)**:
+  - Mounted `GET`/`HEAD` `/loom` and `/loom.html` behind `AccessGateMiddleware` (`EXEMPT_ROUTES` unchanged).
+  - Registered `STORAGE_KEYS.LOOM_DRAFT` and made `lsWrite()` return a boolean so `/loom` falls back to text-only autosave on browser quota errors when VLM images are attached.
+  - Added optional `requestId` to `streamMessages()` / `streamTypedSSE()` for explicit `X-Request-ID` cancellation, and guarded optional `navDesktop` / `navPhone` in `mountSettingsDrawer()`.
+- **3-layer `/loom` frontend (`frontend/loom.html`, `frontend/css/loom.css`, `frontend/js/loom/{weave,substrates,runner,app}.js`)**:
+  - Pure-JS `WeaveNode` tree (`blocks[]` text + deduplicated `weave.media[blobRef]` images + `scene`/`prior` roles + `①`–`⑨` reticles, `splitNodeAt()`, JSON import/export) and deterministic `/v1/messages` compiler supporting `Raw Prefill`, `Society of Voices`, and `Tuple Slot Machine` (frozen-prefix + rotating-tail KV caching, `v2.0.316`-safe `thinking: false` stripping, capability-gated `layer_contrast` / `loop_contrast`).
+  - Sequential `Fork ×N` runner warming `PrefixCacheStore` and `VisionFeatureCache` across siblings, firing `DELETE /v1/requests/{id}` on abort, and reading `message_stop.performance.cache` telemetry.
+  - Calm 2-pane UI using 100% `app.css` `--*` tokens with inline hover ghost preview, `Edit / Split`, one-click `Reroll`, Arm Compare, and shared settings drawer + presets.
+- **Tests (`tests/e2e/loom.test.mjs`, `tests/e2e/run.mjs`, `tests/e2e/embed-kit.test.mjs`, `tests/contract/test_frontend_mounts.py`, `tests/unit/test_css_token_contrast.py`)**:
+  - Added pure-JS unit tests for `weave.js`, `substrates.js`, and `normalizeUsage()`, `/loom` mount & CSS token guards, and a live Chrome E2E mount check.
+
 ## [2.0.324] - 2026-12-07
 
 Polish CoreAI ANE STT worker lifecycle and build reproducibility: eager ANE weight preload on `load_model(warm=False)`, per-model unload inside a multi-model worker, real in-flight `DELETE /v1/requests/{id}` cancellation, and `scripts/build_coreai_worker.py`.

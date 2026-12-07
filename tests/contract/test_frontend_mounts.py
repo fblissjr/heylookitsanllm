@@ -20,6 +20,18 @@ def test_index_served_at_root(client):
     assert '<base href="/">' in r.text
 
 
+def test_loom_sibling_shell_served(client):
+    for path in ("/loom", "/loom.html"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert "text/html" in r.headers["content-type"], path
+        assert r.headers.get("cache-control") == "no-cache", path
+        assert '<base href="/">' in r.text, path
+        assert client.head(path).status_code == 200, path
+    assert client.get("/js/loom/weave.js").status_code == 200
+    assert client.get("/css/loom.css").status_code == 200
+
+
 def test_asset_served(client):
     r = client.get("/js/app.js")
     assert r.status_code == 200

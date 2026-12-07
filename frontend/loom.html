@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8f6f1">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#191713">
+  <base href="/">
+  <title>Loom · heylook</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-title" content="heylook">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/loom.css">
+</head>
+<body>
+  <div id="app" class="loom-app">
+    <header class="loom-header">
+      <div class="loom-header__left">
+        <a class="brand loom-brand" href="/" title="Back to heylook">hey<span class="brand__accent">look</span></a>
+        <span class="loom-header__sep" aria-hidden="true">/</span>
+        <span class="loom-header__title">loom</span>
+      </div>
+      <div id="loom-header-center" class="loom-header__center"></div>
+      <div id="loom-header-actions" class="loom-header__actions"></div>
+    </header>
+    <main id="loom-main" class="loom-main"></main>
+  </div>
+  <script type="module" src="js/loom/app.js"></script>
+</body>
+</html>

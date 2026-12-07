@@ -1184,6 +1184,24 @@ async function main() {
       assert(warm === 'none', `the strip stays open (${warm}) with nothing to load`);
     });
 
+    await suite.check('/loom sibling shell mounts cleanly with model list and substrates', async () => {
+      await page.js(() => { location.href = '/loom'; });
+      await page.waitFor(
+        () => document.getElementById('loom-main')?.dataset?.mounted === 'loom',
+        '/loom to finish mounting',
+      );
+      const info = await page.js(() => {
+        const opts = [...document.querySelectorAll('.loom-model-select option')].map((o) => o.value);
+        const tabs = [...document.querySelectorAll('.loom-seg__btn')].map((b) => b.dataset.substrate);
+        document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
+        const slots = document.querySelectorAll('.loom-slot').length;
+        return { opts: opts.length, tabs, slots };
+      });
+      assert(info.opts >= 1, 'expected at least one model in /loom selector');
+      assert(info.tabs.join(',') === 'raw,voices,tuple', `unexpected substrates: ${info.tabs.join(',')}`);
+      assert(info.slots === 3, `expected 3 tuple slots, got ${info.slots}`);
+    });
+
     await suite.check('no page error across the whole run', async () => {
       assert(page.errors.length === 0, page.errors.join(' | '));
     });

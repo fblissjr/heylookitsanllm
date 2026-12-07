@@ -160,6 +160,11 @@ def mount_frontend(app: FastAPI) -> None:
     def serve_frontend_index(request: Request):
         return _serve(FRONTEND_DIR / "index.html", request)
 
+    @app.api_route("/loom", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/loom.html", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_frontend_loom(request: Request):
+        return _serve(FRONTEND_DIR / "loom.html", request)
+
     # The favicon is a FILE, not an inline data: URI, and that is the fix for a
     # real bug rather than a preference. The icon used to be a
     # `data:image/svg+xml,...` href; some client reached this server on every

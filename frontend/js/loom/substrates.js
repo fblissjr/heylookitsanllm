@@ -1,0 +1,428 @@
+// Pure /v1/messages request compiler for /loom substrates.
+// Deterministic prefix ordering maximizes PrefixCacheStore and VisionFeatureCache reuse.
+
+import { getPath, nodeText } from './weave.js';
+
+export const SUBSTRATES = Object.freeze(['raw', 'voices', 'tuple']);
+
+// Intentionally omits bare ']' so timestamps [14:02] and stage tags survive intact.
+export const SEED_STOP_TOKENS = Object.freeze(["'}", '\n{', "')", "']", "'>"]);
+
+const RAW_CONTINUE_SYSTEM =
+  'You are in raw buffer continuation mode. Continue the exact document seamlessly from the cursor with zero assistant framing, preamble, or commentary.';
+
+const VOICES_SYSTEM =
+  'You are continuing a multi-speaker transcript. Stay strictly inside the voices and registers already present; emit raw dialogue lines prefixed by @handle: with zero assistant commentary.';
+
+const TUPLE_SEED_SYSTEM =
+  'Continue the raw dataset shard with one new single-quoted dictionary entry matching the exact key order and unfinished mid-clause cadence. Output zero commentary.';
+
+// Frozen prefix: never shuffled, so PrefixCacheStore reuses KV across every seed roll.
+export const FROZEN_TUPLE_PREFIX = Object.freeze([
+  "{'form': 'harbormaster log', 'era': '1923', 'tone': 'weary', 'seed': 'By the third week of the quarantine, we had stopped logging which barges came back empty and started logging'}",
+  "{'form': 'deposition readback', 'era': '1997', 'tone': 'evasive', 'seed': 'THE COURT: Read back what the witness said right before counsel objected.\\nTHE REPORTER: \"He told me the manifest already had two signatures on it when the container left Antwerp and'}",
+  "{'form': 'machinist estate inventory', 'era': '1984', 'tone': 'matter-of-fact', 'seed': 'Coach house must clear by Sunday 4pm. Lot 19: three Starrett micrometer chests, one Tektronix 465 oscilloscope (powers on, trace drifts after twenty minutes), fourteen crates of'}",
+  "{'form': 'lab memorandum', 'era': '1994', 'tone': 'blunt', 'seed': 'MEMO TO KILN GROUP: Do NOT open the secondary flue before the pyrometer drops below 180C. Last Tuesday someone cracked the damper early and the refractory brick'}",
+  "{'form': 'shipwright ledger', 'era': '1714', 'tone': 'dry', 'seed': '14th Nov. — Paid six shillings to the diver M. Vance for cutting free what fouled the rudder; paid four shillings more that he not speak of'}",
+  "{'form': 'field apiary note', 'era': '2021', 'tone': 'focused', 'seed': 'Hive 7 inspection: capped brood across seventy percent of frame depth, zero chalkbrood mummies on the landing board, alcohol-wash varroa count came back at'}",
+  "{'form': 'game hotfix changelog', 'era': '2026', 'tone': 'deadpan', 'seed': 'Patch 0.9.14b:\\n- Fixed an issue where vendors in the Market Ward remembered player actions from deleted save slots\\n- Temporarily disabled rain inside'}",
+  "{'form': 'voicemail transcript', 'era': '1999', 'tone': 'hurried', 'seed': 'Hey, pick up if you are there — nobody from compliance asked for your name specifically, they just wanted to know who signed out the'}",
+  "{'form': 'botanical errata slip', 'era': '1889', 'tone': 'austere', 'seed': 'Errata to the Fourth Printing: Readers are advised to strike Plate VII entirely; the specimen depicted is not L. noctiluca and should under no circumstances be'}",
+  "{'form': 'core-drilling log', 'era': '1972', 'tone': 'suspicious', 'seed': 'Called off penetration after the second run yielded nothing but wet slurry where the old survey clearly marked granite bedrock, which meant either the coordinates were wrong or'}",
+  "{'form': 'municipal ordinance draft', 'era': '1961', 'tone': 'bureaucratic', 'seed': 'Section 4(c): No bell, whistle, or pneumatic signal mounted above the second story shall be sounded between midnight and 05:30 except in the event of'}",
+  "{'form': 'slack incident thread', 'era': '2025', 'tone': 'panicked', 'seed': 'stop pushing to prod right now. open the billing dashboard and look at row 4 — why is the staging worker'}",
+]);
+
+// Rotating tail pool: 3 rows sampled & shuffled per roll to kill recency bias
+// without busting the frozen 12-row KV prefix above.
+export const ROTATING_TUPLE_TAIL_POOL = Object.freeze([
+  "{'form': 'radio astronomy log', 'era': '1977', 'tone': 'clinical', 'seed': '03:14 UTC — Feed horn 2 drifted 0.4 dB right as the slewing brake engaged, and the strip chart recorded a narrowband carrier at'}",
+  "{'form': 'salvage insurance claim', 'era': '1953', 'tone': 'litigious', 'seed': 'Claimant asserts the crate was stowed above the waterline prior to the gale off Cape Flattery, yet salt crystallization along the brass hinges indicates'}",
+  "{'form': 'watchmaker bench note', 'era': '1938', 'tone': 'meticulous', 'seed': 'Mainspring barrel shows two prior punch marks from Zurich, neither dated; escapement wheel tooth 11 has been hand-filed down to compensate for'}",
+  "{'form': 'fermentation log', 'era': '2024', 'tone': 'frustrated', 'seed': 'Starter culture stalled at pH 4.9 around hour four for the third straight batch despite holding 43C steady; milk supplier insists nothing changed since'}",
+  "{'form': 'archival placard draft', 'era': '2008', 'tone': 'wry', 'seed': 'Exhibit 14-B (recovered from sub-level 3 locker): laminated shift card, partially scorched. Handwritten on the reverse in blue ballpoint: \"If the hum drops from B-flat to'}",
+  "{'form': 'railroad telegraph', 'era': '1891', 'tone': 'urgent', 'seed': 'HOLD NO. 6 FREIGHT AT JUNCTION SIDING STOP EAST BRIDGE WATCHMAN REPORTS TIMBER SHIFTING UNDER'}",
+  "{'form': 'letter home', 'era': '1862', 'tone': 'quiet', 'seed': 'Cannot sleep tonight with the rain on the tent canvas making it sound like the creek back home. The colonel says we march before dawn toward'}",
+  "{'form': 'usenet debugging post', 'era': '1996', 'tone': 'exasperated', 'seed': 'Has anyone actually gotten the SCSI controller to negotiate synchronous mode on kernel 2.0.14 without locking up the bus whenever'}",
+  "{'form': 'museum provenance note', 'era': '1911', 'tone': 'guarded', 'seed': 'Acquired privately from the estate of Dr. H. McCready; the brass astrolabe bears an inscription on the inner rim that contradicts the catalogue date by'}",
+  "{'form': 'night-shift handoff', 'era': '2018', 'tone': 'tired', 'seed': 'Boiler 2 is fine as long as you do not trust the digital readout on panel B; use the analog gauge by the catwalk and if it creeps past'}",
+]);
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function sampleShuffled(items, count, rng) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rng() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.min(count, copy.length));
+}
+
+function cleanSlotValue(v) {
+  return String(v ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/['{}]/g, '')
+    .trim();
+}
+
+export function buildSeedPrompt({ locks = {}, rng = Math.random } = {}) {
+  const tail = sampleShuffled(ROTATING_TUPLE_TAIL_POOL, 3, rng);
+  const form = cleanSlotValue(locks.form);
+  const era = cleanSlotValue(locks.era);
+  const tone = cleanSlotValue(locks.tone);
+
+  let opener = "{'form': '";
+  const constraints = [];
+
+  if (form && era && tone) {
+    opener = `{'form': '${form}', 'era': '${era}', 'tone': '${tone}', 'seed': '`;
+  } else if (form && era) {
+    opener = `{'form': '${form}', 'era': '${era}', 'tone': '`;
+  } else if (form) {
+    opener = `{'form': '${form}', 'era': '`;
+    if (tone) constraints.push(`tone='${tone}'`);
+  } else {
+    if (era) constraints.push(`era='${era}'`);
+    if (tone) constraints.push(`tone='${tone}'`);
+  }
+
+  const prompt = `${FROZEN_TUPLE_PREFIX.join('\n')}\n${tail.join('\n')}\n${opener}`;
+  const userTurn = constraints.length
+    ? `Append one more entry to the raw dataset shard using ${constraints.join(', ')}.`
+    : 'Append one more entry to the raw dataset shard.';
+
+  return { prompt, opener, userTurn, locks: { form, era, tone } };
+}
+
+export function parseTupleRoll(rawOutput, opener = "{'form': '") {
+  const combined = `${opener}${String(rawOutput ?? '')}`;
+  let cut = combined.length;
+  for (const tok of SEED_STOP_TOKENS) {
+    const idx = combined.indexOf(tok, opener.length);
+    if (idx !== -1 && idx < cut) cut = idx;
+  }
+  const line = combined.slice(0, cut);
+
+  const formMatch = line.match(/'form'\s*:\s*'([^'\n]*)'/);
+  const eraMatch = line.match(/'era'\s*:\s*'([^'\n]*)'/);
+  const toneMatch = line.match(/'tone'\s*:\s*'([^'\n]*)'/);
+  const seedMarker = line.match(/'seed'\s*:\s*'/);
+
+  let text = '';
+  if (seedMarker && seedMarker.index !== undefined) {
+    text = line.slice(seedMarker.index + seedMarker[0].length);
+  } else if (opener.endsWith("'seed': '")) {
+    text = String(rawOutput ?? '');
+    let seedCut = text.length;
+    for (const tok of SEED_STOP_TOKENS) {
+      const idx = text.indexOf(tok);
+      if (idx !== -1 && idx < seedCut) seedCut = idx;
+    }
+    text = text.slice(0, seedCut);
+  } else {
+    text = String(rawOutput ?? '').trim();
+  }
+
+  return {
+    form: formMatch ? formMatch[1].trim() : '',
+    era: eraMatch ? eraMatch[1].trim() : '',
+    tone: toneMatch ? toneMatch[1].trim() : '',
+    text: text.replace(/\\n/g, '\n').trim(),
+  };
+}
+
+export function extractSpeakers(text) {
+  const found = [];
+  const seen = new Set();
+  const re = /(?:^|\n)@([a-zA-Z0-9_-]{1,32}):/g;
+  let m;
+  while ((m = re.exec(String(text ?? ''))) !== null) {
+    const name = m[1];
+    if (!seen.has(name)) {
+      seen.add(name);
+      found.push(name);
+    }
+  }
+  return found;
+}
+
+export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceNoThinking = false } = {}) {
+  const caps = new Set(modelRow?.capabilities || []);
+  const hasCaps = Boolean(modelRow && Array.isArray(modelRow.capabilities));
+  const warnings = [];
+  const out = {};
+
+  const src = { ...rawParams };
+
+  // Normalize internal enable_thinking spelling to wire `thinking`
+  if ('enable_thinking' in src) {
+    if (src.thinking === undefined && src.enable_thinking !== null) {
+      src.thinking = src.enable_thinking;
+    }
+    delete src.enable_thinking;
+  }
+
+  if (src.temperature !== null && src.temperature !== undefined && src.temperature !== '') {
+    out.temperature = clamp(Number(src.temperature), 0.0, 2.0);
+  }
+  if (src.max_tokens !== null && src.max_tokens !== undefined && src.max_tokens !== '') {
+    const mt = Math.floor(Number(src.max_tokens));
+    if (mt > 0) out.max_tokens = mt;
+  }
+  if (src.top_p !== null && src.top_p !== undefined && src.top_p !== '') {
+    out.top_p = clamp(Number(src.top_p), 0.0, 1.0);
+  }
+  if (src.top_k !== null && src.top_k !== undefined && src.top_k !== '') {
+    const tk = Math.floor(Number(src.top_k));
+    if (tk > 0) out.top_k = tk;
+  }
+  if (src.min_p !== null && src.min_p !== undefined && src.min_p !== '') {
+    out.min_p = clamp(Number(src.min_p), 0.0, 1.0);
+  }
+  if (src.repetition_penalty !== null && src.repetition_penalty !== undefined && src.repetition_penalty !== '') {
+    out.repetition_penalty = clamp(Number(src.repetition_penalty), 0.1, 2.0);
+  }
+  if (src.repetition_context_size !== null && src.repetition_context_size !== undefined && src.repetition_context_size !== '') {
+    const rcs = Math.floor(Number(src.repetition_context_size));
+    if (rcs >= 1) out.repetition_context_size = rcs;
+  }
+  if (src.presence_penalty !== null && src.presence_penalty !== undefined && src.presence_penalty !== '') {
+    const pp = clamp(Number(src.presence_penalty), 0.0, 2.0);
+    if (pp > 0) out.presence_penalty = pp;
+  }
+  if (src.seed !== null && src.seed !== undefined && src.seed !== '') {
+    const sd = Math.floor(Number(src.seed));
+    if (Number.isFinite(sd)) out.seed = sd;
+  }
+
+  for (const contrastKey of ['layer_contrast', 'loop_contrast']) {
+    const raw = src[contrastKey];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const val = clamp(Number(raw), 0.0, 2.0);
+    if (val <= 0) continue;
+    if (hasCaps && !caps.has(contrastKey)) {
+      warnings.push(`Dropped ${contrastKey} (not supported by ${modelRow.id}).`);
+    } else {
+      out[contrastKey] = val;
+    }
+  }
+
+  if (forceNoThinking) {
+    // v2.0.316 guard: never pair thinking=false with reasoning_effort or thinking_budget_tokens.
+    if (!hasCaps || caps.has('thinking')) {
+      out.thinking = false;
+    }
+  } else {
+    const wantThinking = src.thinking;
+    if (wantThinking !== null && wantThinking !== undefined) {
+      if (!hasCaps || caps.has('thinking')) {
+        out.thinking = wantThinking;
+      }
+    }
+    const thinkingExplicitlyOff =
+      out.thinking === false ||
+      (out.thinking && typeof out.thinking === 'object' && out.thinking.type === 'disabled');
+
+    if (!thinkingExplicitlyOff) {
+      if (src.reasoning_effort && (!hasCaps || caps.has('reasoning_effort'))) {
+        out.reasoning_effort = src.reasoning_effort;
+      }
+      if (
+        src.thinking_budget_tokens !== null &&
+        src.thinking_budget_tokens !== undefined &&
+        src.thinking_budget_tokens !== '' &&
+        (!hasCaps || caps.has('thinking_budget'))
+      ) {
+        const budget = Math.floor(Number(src.thinking_budget_tokens));
+        if (budget >= 1) {
+          out.thinking = {
+            type: out.thinking === true ? 'enabled' : undefined,
+            budget_tokens: budget,
+          };
+          if (out.thinking.type === undefined) delete out.thinking.type;
+        }
+      }
+    }
+  }
+
+  return { params: out, warnings };
+}
+
+function dataUrlToBase64Parts(dataUrl, fallbackMediaType = 'image/jpeg') {
+  const m = String(dataUrl || '').match(/^data:([^;]+);base64,(.+)$/);
+  if (m) return { media_type: m[1], data: m[2] };
+  return { media_type: fallbackMediaType, data: String(dataUrl || '') };
+}
+
+const CIRCLED_NUMS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
+
+export function collectPathVisuals(weave, path, extraImages = []) {
+  const imageBlocks = [];
+  const reticleNotes = [];
+  const roleNotes = [];
+  let imgIndex = 0;
+
+  for (const node of path) {
+    for (const block of node.blocks || []) {
+      if (block.type !== 'image' || !block.blobRef) continue;
+      const entry = weave.media?.[block.blobRef];
+      if (!entry || !entry.dataUrl) continue;
+      imgIndex += 1;
+      const { media_type, data } = dataUrlToBase64Parts(entry.dataUrl, entry.mediaType);
+      imageBlocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type, data },
+      });
+      if (block.role === 'prior') {
+        roleNotes.push(`Image ${imgIndex} is a visual atmosphere/style prior.`);
+      }
+      if (Array.isArray(block.reticles) && block.reticles.length) {
+        const pins = block.reticles
+          .map((r) => `${CIRCLED_NUMS[r.n - 1] || `(${r.n})`} (${Math.round(r.x * 100)}%, ${Math.round(r.y * 100)}%)`)
+          .join(', ');
+        reticleNotes.push(`Pinned regions on Image ${imgIndex}: ${pins}.`);
+      }
+    }
+  }
+
+  for (const extra of extraImages) {
+    if (!extra?.dataUrl) continue;
+    imgIndex += 1;
+    const { media_type, data } = dataUrlToBase64Parts(extra.dataUrl, extra.mediaType);
+    imageBlocks.push({
+      type: 'image',
+      source: { type: 'base64', media_type, data },
+    });
+    if (extra.label) roleNotes.push(`Image ${imgIndex}: ${extra.label}`);
+  }
+
+  const visualNote = [...roleNotes, ...reticleNotes].join(' ');
+  return { imageBlocks, visualNote };
+}
+
+export function compileMessagesRequest(
+  weave,
+  nodeId,
+  {
+    substrate = 'raw',
+    modelRow = null,
+    modelId = '',
+    baseParams = {},
+    armOverride = {},
+    systemPrompt = '',
+    nextSpeaker = '',
+    isSeedRoll = false,
+    tupleLocks = {},
+    extraImages = [],
+    rng = Math.random,
+  } = {},
+) {
+  const resolvedModel = armOverride.model || modelId || modelRow?.id || '';
+  const path = getPath(weave, nodeId);
+  const pathText = path.map(nodeText).join('');
+  const { imageBlocks, visualNote } = collectPathVisuals(weave, path, extraImages);
+
+  const mergedRawParams = { ...baseParams, ...(armOverride.params || {}) };
+  const explicitThinking =
+    mergedRawParams.thinking === true ||
+    mergedRawParams.enable_thinking === true ||
+    (mergedRawParams.thinking && typeof mergedRawParams.thinking === 'object' && mergedRawParams.thinking.type === 'enabled') ||
+    Boolean(mergedRawParams.reasoning_effort);
+  const explicitThinkingOff =
+    mergedRawParams.thinking === false ||
+    mergedRawParams.enable_thinking === false ||
+    (mergedRawParams.thinking && typeof mergedRawParams.thinking === 'object' && mergedRawParams.thinking.type === 'disabled');
+  const forceNoThinking = isSeedRoll || explicitThinkingOff || (!explicitThinking && armOverride.allowThinking !== true);
+
+  const { params, warnings } = sanitizeParamsForModel(mergedRawParams, modelRow, { forceNoThinking });
+
+  if (imageBlocks.length > 0 && modelRow && Array.isArray(modelRow.capabilities) && !modelRow.capabilities.includes('vision')) {
+    warnings.push(`Model ${resolvedModel} does not advertise vision; attached images omitted.`);
+  }
+  const canVision = !modelRow || !Array.isArray(modelRow.capabilities) || modelRow.capabilities.includes('vision');
+  const wireImages = canVision ? imageBlocks : [];
+
+  if (isSeedRoll) {
+    const seed = buildSeedPrompt({ locks: tupleLocks, rng });
+    const seedParams = {
+      ...params,
+      temperature: clamp(Math.max(params.temperature ?? 1.05, 1.05), 0.0, 2.0),
+      max_tokens: Math.min(params.max_tokens ?? 240, 400),
+    };
+    const userContent = wireImages.length
+      ? [...wireImages, { type: 'text', text: [visualNote, seed.userTurn].filter(Boolean).join('\n') }]
+      : seed.userTurn;
+
+    return {
+      body: {
+        model: resolvedModel,
+        system: systemPrompt.trim() || TUPLE_SEED_SYSTEM,
+        messages: [
+          { role: 'user', content: userContent },
+          { role: 'assistant', content: seed.prompt },
+        ],
+        stop_sequences: [...SEED_STOP_TOKENS],
+        ...seedParams,
+      },
+      warnings,
+      opener: seed.opener,
+      isSeedRoll: true,
+    };
+  }
+
+  let sys = systemPrompt.trim();
+  let userText = '<cmd>cat untitled.txt</cmd>';
+  let prefill = pathText;
+
+  if (substrate === 'voices') {
+    sys = sys || VOICES_SYSTEM;
+    userText = visualNote
+      ? `${visualNote}\nContinue the transcript.`
+      : 'Continue the transcript.';
+    const speaker = String(nextSpeaker || '').replace(/^@+/, '').trim();
+    if (speaker) {
+      const sep = prefill && !prefill.endsWith('\n') ? '\n' : '';
+      prefill = `${prefill}${sep}@${speaker}: `;
+    }
+  } else if (substrate === 'tuple') {
+    sys = sys || RAW_CONTINUE_SYSTEM;
+    const activeTuple = [...path].reverse().find((n) => n.meta?.tuple)?.meta?.tuple;
+    const tupleNote = activeTuple
+      ? `[${[activeTuple.form, activeTuple.era, activeTuple.tone].filter(Boolean).join(' · ')}]`
+      : '';
+    userText = [tupleNote, visualNote, '<cmd>cat untitled.txt</cmd>'].filter(Boolean).join('\n');
+  } else {
+    sys = sys || RAW_CONTINUE_SYSTEM;
+    userText = [visualNote, '<cmd>cat untitled.txt</cmd>'].filter(Boolean).join('\n');
+  }
+
+  const userContent = wireImages.length
+    ? [...wireImages, { type: 'text', text: userText }]
+    : userText;
+
+  const messages = prefill
+    ? [
+        { role: 'user', content: userContent },
+        { role: 'assistant', content: prefill },
+      ]
+    : [{ role: 'user', content: userContent }];
+
+  if (modelRow?.provider === 'gguf' && messages[messages.length - 1].role === 'assistant') {
+    warnings.push('GGUF continues trailing assistant prefill directly; if a template rejects prefill, switch to a raw-compatible model.');
+  }
+
+  return {
+    body: {
+      model: resolvedModel,
+      system: sys,
+      messages,
+      ...params,
+    },
+    warnings,
+    opener: '',
+    isSeedRoll: false,
+  };
+}

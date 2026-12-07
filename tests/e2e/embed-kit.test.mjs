@@ -114,7 +114,7 @@ test('maxBytesFor and planBatches fail closed when limits are missing', () => {
 test('storage registry enforces registered keys and sweeps retired databases', async () => {
   assert.ok(RETIRED_DATABASES.includes('embed-kit:media-finder'));
   assert.ok(RETIRED_DATABASES.includes('heylook'));
-  assert.equal(STORAGE_REGISTRY.length, 3);
+  assert.equal(STORAGE_REGISTRY.length, Object.keys(STORAGE_KEYS).length);
   assert.throws(() => lsRead('unregistered.key'), /Unregistered browser storage key/);
   assert.throws(() => lsWrite('unregistered.key', 'v'), /Unregistered browser storage key/);
 
