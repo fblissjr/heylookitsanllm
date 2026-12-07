@@ -243,6 +243,16 @@ async def create_speech(body: SpeechRequest, request: Request):
             status_code=422,
             detail=f"Model {body.model!r} does not support ref_audio voice cloning",
         )
+    if body.instruct is not None and not info.get("supports_instruct"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Model {body.model!r} does not support instruct style cues",
+        )
+    if info.get("tts_model_type") == "voice_design" and not body.instruct:
+        raise HTTPException(
+            status_code=422,
+            detail=f"VoiceDesign model {body.model!r} requires instruct",
+        )
     if (
         body.ref_audio is not None
         and body.voice is not None
@@ -300,6 +310,7 @@ async def create_speech(body: SpeechRequest, request: Request):
             ref_audio_bytes=ref_audio_bytes,
             ref_audio_suffix=ref_audio_suffix,
             ref_text=effective_ref_text,
+            instruct=body.instruct.strip() if body.instruct is not None else None,
             response_format=body.response_format,
             stream=body.stream,
             streaming_interval=DEFAULT_TTS_STREAMING_INTERVAL_S,

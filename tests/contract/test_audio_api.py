@@ -289,13 +289,14 @@ def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
     assert llm_calls == []
     assert "Qwen4-35B-A3B-MLX-8bit" in fake_llm_router.providers
 
-    # CustomVoice also accepts voice="default" -> resolves to first built-in speaker
+    # CustomVoice also accepts voice="default" + instruct -> resolves to first built-in speaker
     res_cv = client.post(
         "/v1/audio/speech",
         json={
             "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
             "input": "Hello from custom voice.",
             "voice": "default",
+            "instruct": "Speak in a dry, deadpan tone.",
             "response_format": "wav",
             "stream": False,
         },
@@ -304,6 +305,7 @@ def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
     assert res_cv.headers["content-type"].startswith("audio/wav")
     assert res_cv.content.startswith(b"RIFF")
     assert stub_audio.last_speech_kwargs["speaker"] == "Ryan"
+    assert stub_audio.last_speech_kwargs["instruct"] == "Speak in a dry, deadpan tone."
 
 
 @pytest.mark.parametrize(
@@ -332,6 +334,24 @@ def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
                 "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
                 "input": "hi",
                 "ref_audio": {"type": "base64", "media_type": "audio/wav", "data": "UklGRg=="},
+            },
+            422,
+        ),
+        # instruct on Base model (supports_instruct=False) -> 422
+        (
+            {
+                "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                "input": "hi",
+                "instruct": "Speak warmly.",
+            },
+            422,
+        ),
+        # Blank instruct -> 422
+        (
+            {
+                "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                "input": "hi",
+                "instruct": "   ",
             },
             422,
         ),

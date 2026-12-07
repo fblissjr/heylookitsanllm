@@ -417,6 +417,7 @@ class AudioWorkerEngine:
         ref_audio_bytes: Optional[bytes],
         ref_audio_suffix: str,
         ref_text: Optional[str],
+        instruct: Optional[str],
         response_format: str,
         stream: bool,
         streaming_interval: float,
@@ -456,6 +457,8 @@ class AudioWorkerEngine:
                             gen_kwargs["ref_audio"] = effective_ref_path
                         if ref_text is not None:
                             gen_kwargs["ref_text"] = ref_text
+                        if instruct is not None:
+                            gen_kwargs["instruct"] = instruct
 
                         t0 = time.perf_counter()
                         ttfa_ms: Optional[float] = None
@@ -678,6 +681,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     ref_audio_bytes=ref_bytes,
                     ref_audio_suffix=str(req.get("ref_audio_suffix") or ".wav"),
                     ref_text=req.get("ref_text"),
+                    instruct=req.get("instruct"),
                     response_format=str(req.get("response_format") or "pcm"),
                     stream=bool(req.get("stream", True)),
                     streaming_interval=float(req.get("streaming_interval", 0.16)),

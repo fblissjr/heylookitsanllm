@@ -12,6 +12,7 @@ MAX_STT_AUDIO_BYTES = 32 * 1024 * 1024
 MAX_REF_AUDIO_BYTES = 16 * 1024 * 1024
 MAX_TTS_INPUT_CHARS = 8192
 MAX_REF_TEXT_CHARS = 2048
+MAX_INSTRUCT_CHARS = 512
 MAX_VOICE_NAME_CHARS = 128
 
 
@@ -30,6 +31,7 @@ def tts_limits() -> dict:
         "max_input_chars": MAX_TTS_INPUT_CHARS,
         "max_ref_audio_bytes": MAX_REF_AUDIO_BYTES,
         "max_ref_text_chars": MAX_REF_TEXT_CHARS,
+        "max_instruct_chars": MAX_INSTRUCT_CHARS,
     }
 
 
@@ -81,6 +83,7 @@ class SpeechRequest(BaseModel):
     stream: bool = Field(default=True)
     ref_audio: Optional[AudioRefSource] = Field(default=None)
     ref_text: Optional[str] = Field(default=None, max_length=MAX_REF_TEXT_CHARS)
+    instruct: Optional[str] = Field(default=None, max_length=MAX_INSTRUCT_CHARS)
 
     @model_validator(mode="after")
     def _validate_combinations(self) -> "SpeechRequest":
@@ -95,6 +98,8 @@ class SpeechRequest(BaseModel):
             raise ValueError("ref_text requires ref_audio")
         if self.ref_text is not None and not self.ref_text.strip():
             raise ValueError("ref_text must not be blank when provided")
+        if self.instruct is not None and not self.instruct.strip():
+            raise ValueError("instruct must not be blank when provided")
         return self
 
 

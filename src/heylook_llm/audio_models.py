@@ -158,6 +158,7 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supported_formats": ["wav"],
             "supports_streaming_pcm": False,
             "supports_ref_audio": False,
+            "supports_instruct": False,
             "voices": [],
             "limits": stt_limits(),
             "provenance": "model_files_and_architecture_contract",
@@ -165,6 +166,7 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
 
     if _is_qwen3_tts_config(cfg):
         tts_model_type = str(cfg.get("tts_model_type") or "base").lower()
+        tts_model_size = str(cfg.get("tts_model_size") or "").lower()
         sample_rate = int(cfg.get("sample_rate") or 24000)
         builtin_speakers = _qwen3_builtin_speakers(cfg)
         file_voices = discover_named_voices(root)
@@ -177,6 +179,12 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
                 seen.add(key)
                 voices.append(v)
         supports_ref_audio = tts_model_type == "base"
+        # Matches mlx_audio qwen3_tts: VoiceDesign and >=1.7B CustomVoice
+        # honour `instruct`; Base and 0.6B checkpoints do not.
+        supports_instruct = (
+            tts_model_type == "voice_design"
+            or (tts_model_type == "custom_voice" and tts_model_size != "0b6")
+        )
         return {
             "kind": "tts",
             "architecture": "qwen3_tts",
@@ -186,6 +194,7 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supported_formats": ["pcm", "wav"],
             "supports_streaming_pcm": True,
             "supports_ref_audio": supports_ref_audio,
+            "supports_instruct": supports_instruct,
             "voices": voices,
             "limits": tts_limits(),
             "provenance": "model_files_and_architecture_contract",
@@ -205,6 +214,8 @@ def audio_capabilities(info: dict[str, Any]) -> list[str]:
             caps.append("tts_streaming")
         if info.get("supports_ref_audio"):
             caps.append("voice_cloning")
+        if info.get("supports_instruct"):
+            caps.append("tts_instruct")
         return caps
     return []
 

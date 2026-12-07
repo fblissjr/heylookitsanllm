@@ -120,6 +120,7 @@ class TestAudioModelsRecognition:
         assert binfo["sample_rate"] == 24000
         assert binfo["supports_streaming_pcm"] is True
         assert binfo["supports_ref_audio"] is True
+        assert binfo["supports_instruct"] is False
         assert binfo["voices"] == ["aria", "default"]
         assert binfo["limits"] == audio_schema.tts_limits()
         assert audio_capabilities(binfo) == ["tts", "tts_streaming", "voice_cloning"]
@@ -135,8 +136,22 @@ class TestAudioModelsRecognition:
         cinfo = audio_info("mlx", {"model_path": str(cv)})
         assert cinfo is not None
         assert cinfo["supports_ref_audio"] is False
+        assert cinfo["supports_instruct"] is True
         assert cinfo["voices"] == ["Ryan", "Vivian"]
-        assert audio_capabilities(cinfo) == ["tts", "tts_streaming"]
+        assert audio_capabilities(cinfo) == ["tts", "tts_streaming", "tts_instruct"]
+
+        # 0.6B CustomVoice does NOT support instruct (matches mlx-audio qwen3_tts)
+        cv_small = _write_qwen3_tts_dir(
+            tmp_path / "Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            tts_model_type="custom_voice",
+            speakers=["Ryan"],
+        )
+        cfg_small = json.loads((cv_small / "config.json").read_text())
+        cfg_small["tts_model_size"] = "0b6"
+        (cv_small / "config.json").write_text(json.dumps(cfg_small))
+        sinfo = audio_info("mlx", {"model_path": str(cv_small)})
+        assert sinfo is not None and sinfo["supports_instruct"] is False
+        assert "tts_instruct" not in audio_capabilities(sinfo)
 
     def test_resolve_tts_voice_handles_default_named_and_unknown(self, tmp_path):
         base_with_default = _write_qwen3_tts_dir(
@@ -201,6 +216,8 @@ class TestAudioSchemas:
             audio_schema.SpeechRequest(model="tts", input="hi", response_format="wav", stream=True)
         with pytest.raises(ValueError):
             audio_schema.SpeechRequest(model="tts", input="hi", ref_text="orphan transcript")
+        with pytest.raises(ValueError):
+            audio_schema.SpeechRequest(model="tts", input="hi", instruct="   ")
 
     def test_speech_request_accepts_valid_shapes(self):
         req = audio_schema.SpeechRequest(

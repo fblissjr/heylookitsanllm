@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.317] - 2026-12-06
+
+Optional `instruct` vocal style/emotion cue support on `POST /v1/audio/speech` for `Qwen3-TTS` `CustomVoice` (>=1.7B) and `VoiceDesign` checkpoints.
+
+- **Schema, discovery & audio worker (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_api.py`, `src/heylook_llm/audio_router.py`, `src/heylook_llm/audio_worker.py`, `docs/frontend_v3_spec.md`)**:
+  - Added optional `instruct` (`max_length=512`, non-blank when set) to `SpeechRequest` and `max_instruct_chars` to `engine.audio.limits`.
+  - Derived `engine.audio.supports_instruct` from checkpoint metadata (`voice_design`, or `custom_voice` with `tts_model_size != "0b6"`), advertised `"tts_instruct"` in `/v1/models` `capabilities`, rejected unsupported `instruct` calls loudly with `422` (and required `instruct` on `voice_design`), and forwarded `instruct` over the UDS `speech` frame into `model.generate(..., instruct=...)`.
+- **Tests (`tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`)**:
+  - Verified `supports_instruct` / `"tts_instruct"` across `Base`, `1.7B CustomVoice`, and `0.6B CustomVoice`, `422` rejection on unsupported/blank `instruct`, forwarding through the speech route, and live streaming synthesis on `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16` with Parakeet STT round-trip.
+
 ## [2.0.316] - 2026-12-06
 
 Template-derived pre-stream guard for conflicting `enable_thinking=false` + `reasoning_effort` settings (`thinking_controls.py`, `samplers.py`, `messages_api.py`, `conversation_generate_api.py`).
