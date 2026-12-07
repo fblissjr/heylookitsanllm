@@ -517,3 +517,53 @@ def test_build_coreai_worker_status_cli(tmp_path: Path):
     assert data["stamp"] is None
 
 
+def test_orphan_reapers_escalate_on_keyboard_interrupt_and_close_stdin(monkeypatch):
+    import signal
+    from heylook_llm import audio_router as audio_mod
+    from heylook_llm import coreai_router as coreai_mod
+
+    for mod, procs_attr, reaper in (
+        (audio_mod, "_ACTIVE_AUDIO_PROCS", audio_mod._kill_orphan_audio_workers),
+        (coreai_mod, "_ACTIVE_COREAI_PROCS", coreai_mod._kill_orphan_coreai_workers),
+    ):
+        events: list[str] = []
+
+        class FakeStdin:
+            def close(self):
+                events.append("stdin.close")
+
+        class FakeProc:
+            pid = 424242
+            stdin = FakeStdin()
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                events.append("wait")
+                raise KeyboardInterrupt()
+
+        monkeypatch.setattr(mod.os, "getpgid", lambda pid: pid)
+        monkeypatch.setattr(mod.os, "killpg", lambda pgid, sig: events.append(f"killpg:{sig}"))
+        getattr(mod, procs_attr).add(FakeProc())
+
+        # Must NOT propagate KeyboardInterrupt out of atexit; must escalate to SIGKILL.
+        reaper()
+        assert events == [
+            "stdin.close",
+            f"killpg:{signal.SIGTERM}",
+            "wait",
+            f"killpg:{signal.SIGKILL}",
+        ]
+
+
+def test_audio_worker_uses_raw_os_read_not_buffered_stdin():
+    repo_root = Path(__file__).resolve().parents[2]
+    src = (repo_root / "src" / "heylook_llm" / "audio_worker.py").read_text(encoding="utf-8")
+    code_lines = [line for line in src.splitlines() if not line.lstrip().startswith("#")]
+    code = "\n".join(code_lines)
+    assert "sys.stdin.buffer.read" not in code
+    assert "os.read(fd, 1)" in code
+
+
+

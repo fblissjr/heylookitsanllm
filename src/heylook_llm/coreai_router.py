@@ -64,7 +64,7 @@ def _kill_orphan_coreai_workers() -> None:
                 continue
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             proc.wait(timeout=5)
-        except Exception:
+        except BaseException:
             try:
                 if proc.poll() is None:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)

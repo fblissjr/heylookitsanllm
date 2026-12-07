@@ -990,19 +990,27 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Parent-death pipe: AudioRouter spawns us with stdin=PIPE and keeps it open
     # for the worker's lifetime. If the parent dies for ANY reason -- including
-    # SIGKILL -- the OS closes the pipe, read() returns EOF immediately, and we
-    # shut down instead of surviving as a multi-GB orphan.
+    # SIGKILL -- the OS closes the pipe, os.read() returns b"" immediately, and
+    # we shut down instead of surviving as a multi-GB orphan. Use raw os.read()
+    # rather than sys.stdin.buffer.read() so the daemon thread never holds
+    # CPython's BufferedReader C lock during interpreter finalization.
     if sys.stdin is not None and not sys.stdin.isatty():
-        def _watch_parent_eof() -> None:
-            try:
-                while sys.stdin.buffer.read(1):
-                    pass
-            except Exception:
-                pass
-            logging.info("[AUDIO-WORKER] Parent pipe closed (EOF); shutting down.")
-            server.shutdown()
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError):
+            stdin_fd = None
 
-        threading.Thread(target=_watch_parent_eof, daemon=True).start()
+        if stdin_fd is not None:
+            def _watch_parent_eof(fd: int = stdin_fd) -> None:
+                try:
+                    while os.read(fd, 1):
+                        pass
+                except OSError:
+                    pass
+                logging.info("[AUDIO-WORKER] Parent pipe closed (EOF); shutting down.")
+                server.shutdown()
+
+            threading.Thread(target=_watch_parent_eof, daemon=True).start()
 
     logging.info("[AUDIO-WORKER] Ready on %s (pid=%d)", sock_path, os.getpid())
     try:

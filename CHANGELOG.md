@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.329] - 2026-12-07
+
+Fix clean `Ctrl-C` shutdown for `audio_worker` and `CoreAIRouter`: avoid Python 3.14 `_enter_buffered_busy` fatal abort on `<stdin>`, escalate repeated `Ctrl-C` during `atexit` reaping to `SIGKILL`, and bound Uvicorn graceful shutdown.
+
+- **Unbuffered parent-EOF watcher (`src/heylook_llm/audio_worker.py`)**:
+  - Switched `_watch_parent_eof` from `sys.stdin.buffer.read(1)` to raw `os.read(stdin_fd, 1)` so the daemon thread never holds CPython's `BufferedReader` C lock during interpreter finalization.
+- **Repeated `Ctrl-C` safe reaping (`src/heylook_llm/audio_router.py`, `coreai_router.py`)**:
+  - Closed `proc.stdin` before `SIGTERM` in `_kill_orphan_audio_workers` and caught `BaseException` around `proc.wait(timeout=5)` in both `atexit` reapers so a second `KeyboardInterrupt` immediately escalates to `SIGKILL` cleanly.
+- **Bounded graceful shutdown (`src/heylook_llm/server.py`)**:
+  - Passed `timeout_graceful_shutdown=5` to `uvicorn.run(...)` so idle keep-alive sockets cannot stall a single `Ctrl-C`.
+
 ## [2.0.328] - 2026-12-07
 
 Fix `/loom` layout breakage caused by `app.css`'s `#app` 2-column grid overriding `.loom-app` (`frontend/css/loom.css`): raise specificity to `#app.loom-app` on desktop and mobile, reset `.drawer-gear` inline alignment and `<select>` vertical padding in the header/composer, and assert desktop header/stage/rail bounding-box geometry in the live Chrome `/loom` E2E check (`tests/e2e/run.mjs`).

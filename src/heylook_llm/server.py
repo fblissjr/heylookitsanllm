@@ -395,6 +395,7 @@ def main():
         port=args.port,
         log_level=args.log_level.lower(),
         proxy_headers=False,
+        timeout_graceful_shutdown=5,
     )
 
 

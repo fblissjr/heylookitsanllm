@@ -58,11 +58,16 @@ def _kill_orphan_audio_workers() -> None:
                 return
             proc = _ACTIVE_AUDIO_PROCS.pop()
         try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
             if proc.poll() is not None:
                 continue
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             proc.wait(timeout=5)
-        except Exception:
+        except BaseException:
             try:
                 if proc.poll() is None:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
