@@ -3,7 +3,7 @@
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createPage } from '../page.js';
-import { createEl, debounce, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
+import { armedConfirm, createEl, debounce, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
 import { api } from '../api.js';
 import {
   rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
@@ -162,6 +162,15 @@ function reconcileForModel(ctx) {
   drawer.requestRebuild({ force: true });
 }
 
+function hasWeaveContent(weave) {
+  if (!weave?.nodes) return false;
+  if (Object.keys(weave.nodes).length > 1) return true;
+  const root = weave.nodes[weave.rootId];
+  if (!root) return false;
+  if (nodeText(root).trim().length > 0) return true;
+  return (root.blocks || []).some((b) => b.type === 'image');
+}
+
 function showStatus(ctx, text, isError = false) {
   if (!ctx.state.statusEl) return;
   setStatus(ctx.state.statusEl, text, isError);
@@ -235,7 +244,7 @@ function buildShell(ctx) {
   const onImportWeave = () => importInput.click();
 
   const newBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['New']);
-  newBtn.addEventListener('click', onNewWeave);
+  armedConfirm(newBtn, onNewWeave, 'New?', () => hasWeaveContent(s.weave), () => s.weave.id);
 
   const exportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['Export']);
   exportBtn.addEventListener('click', onExportWeave);
@@ -271,7 +280,16 @@ function buildShell(ctx) {
     }, ['⋯']),
     createEl('div', { class: 'loom-more__menu' }, [moreNewBtn, moreImportBtn, moreExportBtn]),
   ]);
-  moreNewBtn.addEventListener('click', () => { moreMenu.open = false; onNewWeave(); });
+  armedConfirm(
+    moreNewBtn,
+    () => { moreMenu.open = false; onNewWeave(); },
+    'New weave?',
+    () => hasWeaveContent(s.weave),
+    () => s.weave.id,
+  );
+  moreMenu.addEventListener('toggle', () => {
+    if (!moreMenu.open) moreNewBtn.disarm?.();
+  });
   moreImportBtn.addEventListener('click', () => { moreMenu.open = false; onImportWeave(); });
   moreExportBtn.addEventListener('click', () => { moreMenu.open = false; onExportWeave(); });
 
@@ -502,11 +520,15 @@ function renderMedia(ctx) {
   ]);
 
   const cards = [];
+  const missingBlocks = [];
   for (const node of path) {
     (node.blocks || []).forEach((block, blockIdx) => {
       if (block.type !== 'image') return;
       const entry = s.weave.media[block.blobRef];
-      if (!entry) return;
+      if (!entry) {
+        missingBlocks.push({ nodeId: node.id, blobRef: block.blobRef });
+        return;
+      }
 
       const imgEl = createEl('img', { src: entry.dataUrl, alt: entry.name || 'Attached image' });
       const wrap = createEl('div', {
@@ -568,11 +590,30 @@ function renderMedia(ctx) {
     });
   }
 
-  const bar = createEl('div', { class: 'loom-media__bar' }, [
+  const barItems = [
     addSceneBtn,
     fileInput,
     cards.length ? cropLabel : createEl('span', { class: 'loom-media__hint' }, ['Drop or attach an image (click image to pin ①/② reticles).']),
-  ]);
+  ];
+  if (missingBlocks.length) {
+    const clearMissingBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Clear']);
+    clearMissingBtn.addEventListener('click', () => {
+      for (const node of path) {
+        node.blocks = (node.blocks || []).filter(
+          (b) => b.type !== 'image' || Boolean(s.weave.media[b.blobRef]),
+        );
+      }
+      s.scheduleSave();
+      renderMedia(ctx);
+    });
+    barItems.push(
+      createEl('span', { class: 'loom-pill' }, [
+        `${missingBlocks.length} image${missingBlocks.length > 1 ? 's' : ''} not saved in draft`,
+      ]),
+      clearMissingBtn,
+    );
+  }
+  const bar = createEl('div', { class: 'loom-media__bar' }, barItems);
   const cardsWrap = createEl('div', { class: 'loom-media__cards' }, cards);
   s.mediaEl.classList.toggle('loom-media--has-cards', cards.length > 0);
   s.mediaEl.replaceChildren(bar, cardsWrap);
@@ -678,11 +719,17 @@ function renderPath(ctx) {
 
         if (node.id !== s.weave.rootId) {
           const delBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Delete']);
-          delBtn.addEventListener('click', () => {
-            deleteSubtree(s.weave, node.id);
-            s.scheduleSave();
-            renderAll(ctx);
-          });
+          armedConfirm(
+            delBtn,
+            () => {
+              deleteSubtree(s.weave, node.id);
+              s.scheduleSave();
+              renderAll(ctx);
+            },
+            'Delete?',
+            null,
+            () => node.id,
+          );
           actions.push(delBtn);
         }
       }

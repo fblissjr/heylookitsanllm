@@ -1294,6 +1294,29 @@ async function main() {
         },
         '/loom live Fork x1 to complete',
       );
+
+      // Verify armedConfirm on Delete and New (DESIGN.md §7 two-tap destructive confirm)
+      const confirmCheck = await page.js(() => {
+        const delBtn = [...document.querySelectorAll('.loom-node--active .loom-node__actions button')]
+          .find((b) => b.textContent.trim() === 'Delete');
+        delBtn?.click();
+        const delArmed = delBtn?.textContent?.trim() === 'Delete?' && delBtn?.classList.contains('btn--armed');
+        const genCountAfterArm = document.querySelectorAll('article.loom-node--gen').length;
+        delBtn?.click();
+        const genCountAfterConfirm = document.querySelectorAll('article.loom-node--gen').length;
+
+        const newBtn = [...document.querySelectorAll('#loom-header-actions .loom-action-desktop')]
+          .find((b) => b.textContent.trim() === 'New');
+        newBtn?.click();
+        const newArmed = newBtn?.textContent?.trim() === 'New?' && newBtn?.classList.contains('btn--armed');
+        newBtn?.click();
+        const afterNewText = document.querySelector('article.loom-node .loom-node__body')?.textContent || '';
+        return { delArmed, genCountAfterArm, genCountAfterConfirm, newArmed, afterNewText };
+      });
+      assert(confirmCheck.delArmed && confirmCheck.genCountAfterArm >= 1 && confirmCheck.genCountAfterConfirm === 0,
+        `expected Delete to arm then delete: ${JSON.stringify(confirmCheck)}`);
+      assert(confirmCheck.newArmed && /Empty root/.test(confirmCheck.afterNewText),
+        `expected New to arm then reset weave: ${JSON.stringify(confirmCheck)}`);
     });
 
     await suite.check('touch: /loom fits iPhone 17 Pro viewport, clears 16px zoom floor, and toggles Branches drawer', async () => {

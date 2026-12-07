@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.334] - 2026-12-07
+
+Harden `/loom` import sanitization, destructive-action confirmation, and missing-draft-media disclosure (`frontend/js/loom/weave.js`, `frontend/js/loom/app.js`, `tests/e2e/loom.test.mjs`, `tests/e2e/run.mjs`):
+- Allowlisted `dataUrl` in `ensureMedia()` and `deserializeWeave()` to base64 raster images (`png`, `jpeg`, `webp`, `gif`, `avif`, `heic`, `heif`), blocking external URLs and `data:image/svg+xml` on `.loom.json` import, and filtered `__proto__`/`constructor`/`prototype` keys across `nodes`, `media`, `arm.params`, and `meta`.
+- Wired `armedConfirm()` on `/loom` `New` (desktop + mobile overflow menu, when the weave has content) and `Delete` (node subtree), matching `frontend/DESIGN.md` §7.
+- Added a `N image(s) not saved in draft` badge with a `Clear` action when a text-only quota fallback reload leaves dangling `blobRef` image blocks on the active path.
+
 ## [2.0.333] - 2026-12-07
 
 Preserve safe same-origin `?next=` return paths across `/login`, inline 401 login, and `/logout`, and compact `/loom`'s portrait phone header/toolbar chrome (`src/heylook_llm/auth.py`, `src/heylook_llm/auth_api.py`, `frontend/login.html`, `frontend/js/login.js`, `frontend/js/api.js`, `frontend/js/loom/app.js`, `frontend/css/loom.css`, `tests/unit/test_access_gate.py`, `tests/contract/test_access_gate.py`, `tests/e2e/run.mjs`):

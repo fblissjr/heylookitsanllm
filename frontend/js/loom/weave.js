@@ -4,6 +4,27 @@
 export const WEAVE_VERSION = 1;
 export const MAX_RETICLES_PER_IMAGE = 9;
 
+const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(png|jpe?g|webp|gif|avif|heic|heif);base64,[A-Za-z0-9+/=\s]+$/i;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isSafeImageDataUrl(value) {
+  return typeof value === 'string' && SAFE_IMAGE_DATA_URL_RE.test(value);
+}
+
+function isSafeKey(key) {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_KEYS.has(key);
+}
+
+function safeShallowObj(obj) {
+  const out = {};
+  if (!obj || typeof obj !== 'object') return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (isSafeKey(k)) out[k] = v;
+  }
+  return out;
+}
+
 let _idCounter = 0;
 
 function makeId(prefix = 'n') {
@@ -52,10 +73,10 @@ function makeNode({
     arm: {
       model: arm?.model ?? null,
       substrate: arm?.substrate ?? 'raw',
-      params: arm?.params ? { ...arm.params } : {},
+      params: safeShallowObj(arm?.params),
       recipe: arm?.recipe ?? null,
     },
-    meta: meta ? { ...meta } : {},
+    meta: safeShallowObj(meta),
     createdAt,
   };
 }
@@ -154,8 +175,8 @@ export function getSiblings(weave, nodeId = weave.activeId) {
 }
 
 export function ensureMedia(weave, { dataUrl, mediaType = 'image/jpeg', w = 0, h = 0, name = '' }) {
-  if (!dataUrl || typeof dataUrl !== 'string') {
-    throw new Error('Media entry requires a dataUrl string.');
+  if (!isSafeImageDataUrl(dataUrl)) {
+    throw new Error('Unsupported or unsafe image data URL.');
   }
   const baseRef = makeMediaRef(mediaType, dataUrl);
   let ref = baseRef;
@@ -350,10 +371,10 @@ export function serializeWeave(weave, { includeMedia = true } = {}) {
       arm: {
         model: n.arm?.model ?? null,
         substrate: n.arm?.substrate ?? 'raw',
-        params: n.arm?.params ? { ...n.arm.params } : {},
+        params: safeShallowObj(n.arm?.params),
         recipe: n.arm?.recipe ?? null,
       },
-      meta: n.meta ? { ...n.meta } : {},
+      meta: safeShallowObj(n.meta),
       createdAt: n.createdAt,
     };
   }
@@ -382,10 +403,11 @@ export function deserializeWeave(raw) {
   }
   const nodes = {};
   for (const [id, n] of Object.entries(obj.nodes)) {
-    if (!n || typeof n !== 'object') continue;
-    nodes[id] = makeNode({
-      id: n.id || id,
-      parentId: n.parentId ?? null,
+    if (!isSafeKey(id) || !n || typeof n !== 'object') continue;
+    const safeId = isSafeKey(n.id) ? n.id : id;
+    nodes[safeId] = makeNode({
+      id: safeId,
+      parentId: isSafeKey(n.parentId) ? n.parentId : null,
       kind: n.kind || 'human',
       blocks: n.blocks,
       arm: n.arm,
@@ -393,15 +415,16 @@ export function deserializeWeave(raw) {
       createdAt: Number(n.createdAt) || Date.now(),
     });
   }
-  const rootId = obj.rootId && nodes[obj.rootId]
+  const hasNode = (k) => isSafeKey(k) && Object.prototype.hasOwnProperty.call(nodes, k);
+  const rootId = hasNode(obj.rootId)
     ? obj.rootId
     : Object.values(nodes).find((n) => !n.parentId)?.id;
   if (!rootId) throw new Error('Invalid weave format: missing root node.');
-  const activeId = obj.activeId && nodes[obj.activeId] ? obj.activeId : rootId;
+  const activeId = hasNode(obj.activeId) ? obj.activeId : rootId;
   const media = {};
   if (obj.media && typeof obj.media === 'object') {
     for (const [ref, entry] of Object.entries(obj.media)) {
-      if (entry && typeof entry.dataUrl === 'string') {
+      if (isSafeKey(ref) && entry && isSafeImageDataUrl(entry.dataUrl)) {
         media[ref] = {
           blobRef: ref,
           dataUrl: entry.dataUrl,

@@ -20,6 +20,7 @@ import {
   deleteSubtree,
   serializeWeave,
   deserializeWeave,
+  isSafeImageDataUrl,
 } from '../../frontend/js/loom/weave.js';
 
 import {
@@ -254,4 +255,50 @@ test('runner: normalizeUsage reads nested build_performance cache contract', () 
   assert.equal(norm.tps, 42.3);
   assert.equal(norm.prompt_tps, 310.7);
   assert.equal(norm.duration_ms, 1134);
+});
+
+test('weave: dataUrl allowlist and prototype-key sanitization on import', () => {
+  assert.equal(isSafeImageDataUrl('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isSafeImageDataUrl('data:image/jpeg;base64,/9j/4AAQ='), true);
+  assert.equal(isSafeImageDataUrl('data:image/webp;base64,UklGRg=='), true);
+  assert.equal(isSafeImageDataUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), false);
+  assert.equal(isSafeImageDataUrl('https://tracker.evil/pixel.png'), false);
+  assert.equal(isSafeImageDataUrl('javascript:alert(1)'), false);
+
+  const w = createWeave({ text: 'ok' });
+  assert.throws(() => ensureMedia(w, { dataUrl: 'https://evil.example/a.png' }), /unsafe image data URL/i);
+  assert.throws(() => ensureMedia(w, { dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=' }), /unsafe image data URL/i);
+
+  const untrustedJson = JSON.stringify({
+    version: 1,
+    rootId: 'r1',
+    activeId: 'constructor',
+    nodes: {
+      r1: {
+        id: 'r1',
+        parentId: null,
+        kind: 'root',
+        blocks: [{ type: 'text', text: 'safe root' }],
+        arm: { params: JSON.parse('{"temperature": 0.7, "__proto__": {"polluted": true}}') },
+        meta: JSON.parse('{"note": "ok", "constructor": "bad"}'),
+      },
+      __proto__: { id: '__proto__', parentId: null, kind: 'human', blocks: [] },
+      constructor: { id: 'constructor', parentId: 'r1', kind: 'human', blocks: [] },
+    },
+    media: {
+      m_ok: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mediaType: 'image/png', w: 1, h: 1 },
+      m_svg: { dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=', mediaType: 'image/svg+xml', w: 1, h: 1 },
+      m_http: { dataUrl: 'https://tracker.evil/pixel.png', mediaType: 'image/png', w: 1, h: 1 },
+      __proto__: { dataUrl: 'data:image/png;base64,iVBORw0KGgo=', mediaType: 'image/png', w: 1, h: 1 },
+    },
+  });
+
+  const parsed = deserializeWeave(untrustedJson);
+  assert.equal(parsed.rootId, 'r1');
+  assert.equal(parsed.activeId, 'r1');
+  assert.deepEqual(Object.keys(parsed.nodes), ['r1']);
+  assert.deepEqual(Object.keys(parsed.media), ['m_ok']);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed.nodes.r1.arm.params, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed.nodes.r1.meta, 'constructor'), false);
 });
