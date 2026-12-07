@@ -1,0 +1,304 @@
+"""Unit and route tests for CoreAI ANE speech_recognizer discovery and routing."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import threading
+import wave
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from heylook_llm.audio_api import audio_api_router
+from heylook_llm.audio_models import audio_info, is_coreai_audio
+from heylook_llm.audio_router import AudioWorkerError
+from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
+from heylook_llm.config import ModelConfig
+from heylook_llm.coreai_router import CoreAIRouter, _make_silence_wav_16k, _wav_duration_seconds
+from heylook_llm.model_importer import ModelImporter
+from heylook_llm.model_ops_api import load_and_warm
+from heylook_llm.providers import contract
+
+
+def _make_fake_coreai_parakeet(root: Path) -> Path:
+    bundle = root / "parakeet-tdt-0.6b-v3_float16_static"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "metadata.json").write_text(
+        json.dumps({
+            "metadata_version": "0.2",
+            "kind": "speech_recognizer",
+            "name": "parakeet-tdt-0.6b-v3_float16_static",
+            "config": {
+                "architecture": "parakeet_tdt",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (bundle / "parakeet_encoder.aimodel").mkdir()
+    (bundle / "processor").mkdir()
+    (bundle / "processor" / "config.json").write_text(
+        json.dumps({"model_type": "parakeet"}),
+        encoding="utf-8",
+    )
+    return bundle
+
+
+def _make_fake_mlx_parakeet(root: Path) -> Path:
+    bundle = root / "parakeet-tdt-0.6b-v3"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "config.json").write_text(
+        json.dumps({
+            "model_type": "parakeet_tdt",
+            "preprocessor": {"sample_rate": 16000},
+        }),
+        encoding="utf-8",
+    )
+    return bundle
+
+
+def _make_wav_bytes(duration_s: float = 0.25, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * int(sample_rate * duration_s))
+    return buf.getvalue()
+
+
+def test_audio_info_detects_coreai_speech_bundle(tmp_path: Path):
+    bundle = _make_fake_coreai_parakeet(tmp_path)
+    info = audio_info("mlx", {"model_path": str(bundle)})
+    assert info is not None
+    assert info["kind"] == "stt"
+    assert info["architecture"] == "coreai_parakeet"
+    assert info["compute"] == "ane"
+    assert info["sample_rate"] == 16000
+    assert is_coreai_audio(info) is True
+
+    mlx_bundle = _make_fake_mlx_parakeet(tmp_path)
+    mlx_info = audio_info("mlx", {"model_path": str(mlx_bundle)})
+    assert mlx_info is not None
+    assert mlx_info["architecture"] == "parakeet"
+    assert is_coreai_audio(mlx_info) is False
+
+
+def test_audio_info_ignores_metadata_without_aimodel(tmp_path: Path):
+    d = tmp_path / "not-a-bundle"
+    d.mkdir()
+    (d / "metadata.json").write_text(
+        json.dumps({"kind": "speech_recognizer", "architecture": "parakeet_tdt"}),
+        encoding="utf-8",
+    )
+    assert audio_info("mlx", {"model_path": str(d)}) is None
+
+
+def test_model_importer_discovers_coreai_bundle_without_descending(tmp_path: Path):
+    bundle = _make_fake_coreai_parakeet(tmp_path)
+    importer = ModelImporter()
+    models = importer.scan_directory(str(tmp_path))
+    ids = [m["id"] for m in models]
+    assert ids == [bundle.name]
+    assert models[0]["provider"] == "mlx"
+
+    mc = ModelConfig(**models[0])
+    assert mc.kind == "stt"
+    desc = contract.describe(mc)
+    assert desc.runtime.value == "coreai-ane"
+    assert desc.audio is not None
+    assert desc.audio["compute"] == "ane"
+    assert desc.audio["architecture"] == "coreai_parakeet"
+
+
+def test_coreai_router_missing_binary_raises_503(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HEYLOOK_COREAI_WORKER_BIN", str(tmp_path / "does-not-exist"))
+    router = CoreAIRouter()
+    with pytest.raises(AudioWorkerError) as exc_info:
+        router._ensure_worker_started("parakeet", str(tmp_path))
+    assert exc_info.value.status_code == 503
+
+
+def test_coreai_router_env_strips_secrets_and_isolates_db(tmp_path: Path, monkeypatch):
+    for key in CHILD_ENV_STRIPPED_SECRETS:
+        monkeypatch.setenv(key, "super-secret-value")
+    router = CoreAIRouter()
+    toml_path = str(tmp_path / "worker.toml")
+    env = router._build_worker_env(str(tmp_path), toml_path)
+
+    for key in CHILD_ENV_STRIPPED_SECRETS:
+        assert key not in env
+    assert env["HEYLOOK_CONFIG"] == toml_path
+    assert env["HEYLOOK_STORE_DB_PATH"] == os.path.join(str(tmp_path), "heylook.sqlite")
+    assert env["HEYLOOK_VECTOR_DB_PATH"] == os.path.join(str(tmp_path), "heylook_vectors.sqlite")
+    assert env["HEYLOOK_READONLY_MODEL_CONFIG"] == "1"
+    assert env["HEYLOOK_EXIT_ON_STDIN_EOF"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_coreai_router_json_bridge_and_load_warm(tmp_path: Path):
+    received: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append(body)
+            raw_wav = base64.b64decode(body["audio_base64"])
+            resp = json.dumps({
+                "text": "hello neural engine",
+                "model": body["model"],
+                "backend": "coreai",
+                "compute_placement": "ane",
+                "duration_seconds": _wav_duration_seconds(raw_wav),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        router = CoreAIRouter()
+        router._ensure_worker_started = lambda mid, mpath: f"http://127.0.0.1:{port}"  # type: ignore[method-assign]
+
+        load_res = await router.load_model(
+            model_id="parakeet-ane",
+            model_path=str(tmp_path),
+            kind="stt",
+            warm=True,
+        )
+        assert load_res["status"] == "loaded"
+        assert load_res["warmed"] is True
+        assert isinstance(load_res["warm_ms"], int)
+        assert len(received) == 1
+        assert received[0]["model"] == "parakeet-ane"
+
+        wav = _make_wav_bytes(0.5)
+        res = await router.transcribe(
+            request_id="req-1",
+            model_id="parakeet-ane",
+            model_path=str(tmp_path),
+            wav_bytes=wav,
+            language="en",
+        )
+        assert res["text"] == "hello neural engine"
+        assert res["compute_placement"] == "ane"
+        assert res["duration_s"] == pytest.approx(0.5, abs=0.05)
+        assert res["performance"]["model"] == "parakeet-ane"
+        assert res["performance"]["latency_ms"] >= 0.0
+        assert len(received) == 2
+        assert base64.b64decode(received[1]["audio_base64"]) == wav
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_transcription_route_dispatches_coreai_vs_mlx(tmp_path: Path):
+    coreai_bundle = _make_fake_coreai_parakeet(tmp_path)
+    mlx_bundle = _make_fake_mlx_parakeet(tmp_path)
+
+    coreai_mc = ModelConfig(
+        id=coreai_bundle.name,
+        provider="mlx",
+        config={"model_path": str(coreai_bundle)},
+    )
+    mlx_mc = ModelConfig(
+        id=mlx_bundle.name,
+        provider="mlx",
+        config={"model_path": str(mlx_bundle)},
+    )
+
+    configs = {coreai_mc.id: coreai_mc, mlx_mc.id: mlx_mc}
+    fake_app_config = SimpleNamespace(get_model_config=lambda mid: configs.get(mid))
+    fake_router = SimpleNamespace(app_config=fake_app_config)
+
+    fake_audio_router = MagicMock()
+    fake_audio_router.transcribe = AsyncMock(return_value={
+        "text": "from mlx",
+        "language": "en",
+        "duration_s": 0.25,
+        "performance": {"latency_ms": 12.0, "rtf": 0.048, "model": mlx_mc.id},
+    })
+    fake_audio_router.cancel_request_sync = MagicMock(return_value=False)
+
+    fake_coreai_router = MagicMock()
+    fake_coreai_router.transcribe = AsyncMock(return_value={
+        "text": "from ane",
+        "language": "en",
+        "duration_s": 0.25,
+        "performance": {"latency_ms": 8.0, "rtf": 0.032, "model": coreai_mc.id},
+    })
+    fake_coreai_router.cancel_request_sync = MagicMock(return_value=False)
+
+    app = FastAPI()
+    app.include_router(audio_api_router)
+    app.state.router_instance = fake_router
+    app.state.audio_router = fake_audio_router
+    app.state.coreai_router = fake_coreai_router
+
+    client = TestClient(app)
+    wav = _make_silence_wav_16k(0.25)
+
+    r1 = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("clip.wav", wav, "audio/wav")},
+        data={"model": coreai_mc.id},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["text"] == "from ane"
+    fake_coreai_router.transcribe.assert_awaited_once()
+    fake_audio_router.transcribe.assert_not_awaited()
+
+    r2 = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("clip.wav", wav, "audio/wav")},
+        data={"model": mlx_mc.id},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["text"] == "from mlx"
+    fake_audio_router.transcribe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_load_and_warm_dispatches_coreai_to_coreai_router(tmp_path: Path):
+    coreai_bundle = _make_fake_coreai_parakeet(tmp_path)
+    coreai_mc = ModelConfig(
+        id=coreai_bundle.name,
+        provider="mlx",
+        config={"model_path": str(coreai_bundle)},
+    )
+    fake_coreai_router = MagicMock()
+    fake_coreai_router.load_model = AsyncMock(return_value={
+        "status": "loaded",
+        "model_id": coreai_mc.id,
+        "warmed": True,
+        "warm_ms": 42,
+    })
+    fake_audio_router = MagicMock()
+    fake_audio_router.load_model = AsyncMock()
+
+    fake_router = SimpleNamespace(
+        app_config=SimpleNamespace(get_model_config=lambda mid: coreai_mc if mid == coreai_mc.id else None),
+        audio_router=fake_audio_router,
+        coreai_router=fake_coreai_router,
+    )
+    res = await load_and_warm(fake_router, coreai_mc.id, warm=True)
+    assert res["status"] == "loaded"
+    assert res["warmed"] is True
+    fake_coreai_router.load_model.assert_awaited_once()
+    fake_audio_router.load_model.assert_not_awaited()

@@ -381,12 +381,21 @@ def describe(model_config: Any, router: Any = None) -> EngineDescription:
 
     describer = _describers()[model_config.provider]
     cfg = config_dict(model_config.config)
-    from heylook_llm.audio_models import audio_info
+    from heylook_llm.audio_models import audio_info, is_coreai_audio
     audio = audio_info(model_config.provider, cfg)
     if audio:
+        coreai = is_coreai_audio(audio)
         na = Fact(provenance="not_applicable", source="audio operation")
         return EngineDescription(
-            runtime=Fact(value="mlx-audio", provenance="derived", source="isolated mlx-audio subprocess worker"),
+            runtime=Fact(
+                value="coreai-ane" if coreai else "mlx-audio",
+                provenance="derived",
+                source=(
+                    "isolated CoreAI ANE subprocess worker"
+                    if coreai
+                    else "isolated mlx-audio subprocess worker"
+                ),
+            ),
             context=ContextFacts(length=na, running=na),
             template=TemplateFacts(origin=na, path=na, sha256=na, running_sha256=na, caps=na),
             settings={},

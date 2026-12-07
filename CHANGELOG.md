@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.322] - 2026-12-07
+
+Add CoreAI Apple Neural Engine (ANE) Parakeet TDT STT support via a supervised loopback child worker (`CoreAIRouter`), keeping speech transcription completely off the Metal GPU during concurrent LLM streaming.
+
+- **CoreAI ANE STT discovery & contract (`src/heylook_llm/audio_models.py`, `providers/contract.py`, `docs/frontend_v3_spec.md`)**:
+  - Recognized Apple CoreAI `speech_recognizer` `.aimodel` bundles (`metadata.json` with `kind == "speech_recognizer"` and `*.aimodel` artifacts) as `kind="stt"`, `architecture="coreai_parakeet"` (or `"coreai_whisper"`), `compute="ane"`, keeping `provider="mlx"` for zero schema churn.
+  - Advertised `engine.runtime="coreai-ane"` and `engine.audio.compute="ane"` on `/v1/models` and `/v1/admin/models`.
+- **Supervised CoreAI child worker (`src/heylook_llm/coreai_router.py`, `api.py`, `audio_api.py`, `model_ops_api.py`, `admin_api.py`, `system_metrics.py`)**:
+  - Added `CoreAIRouter`, lazily spawning `~/.heylook/bin/heylook-coreai-worker serve <ephemeral-port>` (override via `HEYLOOK_COREAI_WORKER_BIN`) in an isolated temp directory with minimal `worker.toml`, private `HEYLOOK_STORE_DB_PATH` / `HEYLOOK_VECTOR_DB_PATH`, `HEYLOOK_READONLY_MODEL_CONFIG=1`, `HEYLOOK_EXIT_ON_STDIN_EOF=1`, `CHILD_ENV_STRIPPED_SECRETS` scrubbed, process-group reaping, and `atexit` backstop.
+  - Dispatched CoreAI STT models on `POST /v1/audio/transcriptions`, `POST /v1/models/{id}/load`, `/v1/admin/models/*`, and system metrics to `CoreAIRouter` without touching the LLM LRU or MLX audio worker.
+
 ## [2.0.321] - 2026-12-07
 
 Add Nemotron 3.5 streaming ASR (`nemotron_asr`) STT support, tighten `uvicorn.run(..., proxy_headers=False)`, and ignore empty `vision_config: {}` blocks in modality detection.

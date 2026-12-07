@@ -61,15 +61,16 @@ def _get_service(request: Request) -> ModelService:
 
 
 def _get_loaded_model_ids(request: Request) -> set[str]:
-    """Get the set of currently loaded model IDs (LLM + isolated audio worker)."""
+    """Get the set of currently loaded model IDs (LLM + isolated audio/CoreAI workers)."""
     router = request.app.state.router_instance
     loaded = set(router.get_loaded_models().keys())
-    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
-    if audio_router is not None:
-        try:
-            loaded |= set(audio_router.get_loaded_model_ids())
-        except Exception:
-            pass
+    for attr in ("audio_router", "coreai_router"):
+        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
+        if worker is not None:
+            try:
+                loaded |= set(worker.get_loaded_model_ids())
+            except Exception:
+                pass
     return loaded
 
 
@@ -282,16 +283,17 @@ async def get_model_status(model_id: str, request: Request):
     import asyncio
 
     router = request.app.state.router_instance
-    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
-    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
-        metrics = (await asyncio.to_thread(audio_router.collect_metrics_sync) or {}).get(model_id) or {}
-        return ModelStatusResponse(
-            loaded=True,
-            memory_mb=metrics.get("memory_mb"),
-            memory_source=metrics.get("memory_source"),
-            requests_active=int(metrics.get("requests_active", 0)),
-            requests_queued=int(metrics.get("requests_queued", 0)),
-        )
+    for attr in ("audio_router", "coreai_router"):
+        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
+        if worker is not None and model_id in worker.get_loaded_model_ids():
+            metrics = (await asyncio.to_thread(worker.collect_metrics_sync) or {}).get(model_id) or {}
+            return ModelStatusResponse(
+                loaded=True,
+                memory_mb=metrics.get("memory_mb"),
+                memory_source=metrics.get("memory_source"),
+                requests_active=int(metrics.get("requests_active", 0)),
+                requests_queued=int(metrics.get("requests_queued", 0)),
+            )
     status = router.get_model_status(model_id)
     return ModelStatusResponse(**status)
 
@@ -438,10 +440,11 @@ async def reload_model(
             detail=f"A load of '{model_id}' is already in flight; "
                    f"reload after it completes.",
         )
-    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
-    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
-        await audio_router.unload_model(model_id)
-        return await load_and_warm(router, model_id, warm)
+    for attr in ("audio_router", "coreai_router"):
+        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
+        if worker is not None and model_id in worker.get_loaded_model_ids():
+            await worker.unload_model(model_id)
+            return await load_and_warm(router, model_id, warm)
 
     try:
         # to_thread: the unload drain can wait up to 30s, and running it on
@@ -476,12 +479,13 @@ async def unload_model(model_id: str, request: Request):
     import asyncio
 
     router = request.app.state.router_instance
-    audio_router = getattr(request.app.state, "audio_router", None) or getattr(router, "audio_router", None)
-    if audio_router is not None and model_id in audio_router.get_loaded_model_ids():
-        unloaded_audio = await audio_router.unload_model(model_id)
-        if unloaded_audio:
-            return {"status": "unloaded", "model_id": model_id}
-        return {"status": "not_loaded", "model_id": model_id}
+    for attr in ("audio_router", "coreai_router"):
+        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
+        if worker is not None and model_id in worker.get_loaded_model_ids():
+            unloaded_worker = await worker.unload_model(model_id)
+            if unloaded_worker:
+                return {"status": "unloaded", "model_id": model_id}
+            return {"status": "not_loaded", "model_id": model_id}
 
     # Same two mechanisms as /reload (ride-along fixes, same review): the
     # unload drain must not run ON the event loop (it waits on gate waiters

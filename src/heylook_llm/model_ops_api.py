@@ -144,19 +144,26 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
     mc = router.app_config.get_model_config(model_id) if hasattr(router, "app_config") else None
     if mc is not None:
         from pathlib import Path
-        from heylook_llm.audio_models import audio_info
+        from heylook_llm.audio_models import audio_info, is_coreai_audio
         from heylook_llm.audio_router import AudioRouter, AudioWorkerError
         from heylook_llm.capabilities import config_dict
+        from heylook_llm.coreai_router import CoreAIRouter
 
         cfg = config_dict(mc.config)
         ainfo = audio_info(mc.provider, cfg)
         if ainfo is not None:
-            audio_router = getattr(router, "audio_router", None)
-            if audio_router is None:
-                audio_router = AudioRouter()
-                router.audio_router = audio_router
+            if is_coreai_audio(ainfo):
+                worker_router = getattr(router, "coreai_router", None)
+                if worker_router is None:
+                    worker_router = CoreAIRouter()
+                    router.coreai_router = worker_router
+            else:
+                worker_router = getattr(router, "audio_router", None)
+                if worker_router is None:
+                    worker_router = AudioRouter()
+                    router.audio_router = worker_router
             try:
-                return await audio_router.load_model(
+                return await worker_router.load_model(
                     model_id=model_id,
                     model_path=str(Path(str(cfg["model_path"])).expanduser()),
                     kind=ainfo["kind"],

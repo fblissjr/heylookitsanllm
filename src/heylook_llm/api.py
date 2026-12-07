@@ -77,6 +77,11 @@ async def lifespan(app: FastAPI):
         )
     router.audio_router = app.state.audio_router
 
+    from heylook_llm.coreai_router import CoreAIRouter
+    if getattr(app.state, "coreai_router", None) is None:
+        app.state.coreai_router = CoreAIRouter()
+    router.coreai_router = app.state.coreai_router
+
     from heylook_llm.memory import MemoryManager
     memory_manager = MemoryManager(router=router, app_config=router.app_config)
     app.state.memory_manager = memory_manager
@@ -126,6 +131,13 @@ async def lifespan(app: FastAPI):
             audio_router.shutdown()
     except Exception:
         logging.error("Error shutting down audio worker at shutdown", exc_info=True)
+
+    try:
+        coreai_router = getattr(app.state, "coreai_router", None)
+        if coreai_router is not None:
+            coreai_router.shutdown()
+    except Exception:
+        logging.error("Error shutting down CoreAI worker at shutdown", exc_info=True)
 
     try:
         router.unload_all()

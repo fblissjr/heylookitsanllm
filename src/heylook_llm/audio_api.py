@@ -27,10 +27,12 @@ from .audio_models import (
     DEFAULT_VOICE_ALIASES,
     audio_info,
     audio_runtime_available,
+    is_coreai_audio,
     resolve_tts_voice,
     validate_voice_name,
 )
 from .audio_router import AudioRouter, AudioWorkerError
+from .coreai_router import CoreAIRouter
 from .audio_worker import decode_wav_bytes
 from .capabilities import config_dict
 from .observability import record_event
@@ -67,6 +69,14 @@ def get_audio_router(request: Request) -> AudioRouter:
         audio_router = AudioRouter()
         request.app.state.audio_router = audio_router
     return audio_router
+
+
+def get_coreai_router(request: Request) -> CoreAIRouter:
+    coreai_router = getattr(request.app.state, "coreai_router", None)
+    if coreai_router is None:
+        coreai_router = CoreAIRouter()
+        request.app.state.coreai_router = coreai_router
+    return coreai_router
 
 
 def _looks_like_wav(raw: bytes) -> bool:
@@ -144,10 +154,10 @@ async def create_transcription(
     if not _looks_like_wav(raw):
         raise HTTPException(status_code=422, detail="Audio file must be a valid RIFF/WAVE clip")
 
-    audio_router = get_audio_router(request)
+    stt_router = get_coreai_router(request) if is_coreai_audio(info) else get_audio_router(request)
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="stt")
     abort = AbortEvent()
-    abort.set_abort_callback(lambda: audio_router.cancel_request_sync(request_id))
+    abort.set_abort_callback(lambda: stt_router.cancel_request_sync(request_id))
 
     model_path = str(Path(str(cfg["model_path"])).expanduser())
     started = time.perf_counter()
@@ -157,7 +167,7 @@ async def create_transcription(
     )
     try:
         with track_request(request_id, abort):
-            result = await audio_router.transcribe(
+            result = await stt_router.transcribe(
                 request_id=request_id,
                 model_id=model,
                 model_path=model_path,

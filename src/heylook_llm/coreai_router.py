@@ -1,0 +1,513 @@
+"""Supervised non-evicting CoreAI ANE worker router for Apple Neural Engine STT.
+
+Supervises one dedicated ``heylook-coreai-worker`` subprocess (built from the
+Swift CoreAI CLI) over loopback HTTP on an ephemeral ``127.0.0.1`` port. Lives
+outside ``ModelRouter``'s single-resident-model LLM LRU cache and outside the
+LLM ``GenerationGate``, so ANE speech transcription runs concurrently with GPU
+LLM streaming with zero Metal contention and zero LLM eviction.
+
+Mirrors ``AudioRouter`` and ``LlamaServerProvider`` process-group supervision:
+- ``start_new_session=True`` so shutdown/reaping kills the whole child group.
+- ``stdin=subprocess.PIPE`` + ``HEYLOOK_EXIT_ON_STDIN_EOF=1`` so the child
+  exits immediately if the parent dies unexpectedly.
+- ``atexit`` backstop in case lifespan shutdown is bypassed.
+- Explicit ``shutdown()`` called in ``api.py`` lifespan teardown.
+"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+import base64
+import io
+import json
+import logging
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Any, Optional
+
+from heylook_llm.audio_router import AudioWorkerError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_COREAI_WORKER_BIN = "~/.heylook/bin/heylook-coreai-worker"
+COREAI_WORKER_BIN_ENV = "HEYLOOK_COREAI_WORKER_BIN"
+
+_ACTIVE_COREAI_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_COREAI_PROCS_LOCK = threading.Lock()
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _kill_orphan_coreai_workers() -> None:
+    """Reap any CoreAI worker subprocess still registered at interpreter exit."""
+    while True:
+        with _ACTIVE_COREAI_PROCS_LOCK:
+            if not _ACTIVE_COREAI_PROCS:
+                return
+            proc = _ACTIVE_COREAI_PROCS.pop()
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is not None:
+                continue
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                if proc.poll() is None:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+
+
+atexit.register(_kill_orphan_coreai_workers)
+
+
+def coreai_worker_binary() -> Optional[Path]:
+    """Return the executable path for ``heylook-coreai-worker``, or None."""
+    raw = os.environ.get(COREAI_WORKER_BIN_ENV) or DEFAULT_COREAI_WORKER_BIN
+    candidate = Path(raw).expanduser()
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def coreai_runtime_available() -> bool:
+    """True on macOS when the CoreAI ANE worker binary is installed."""
+    return sys.platform == "darwin" and coreai_worker_binary() is not None
+
+
+def _wav_duration_seconds(wav_bytes: bytes) -> float:
+    """Best-effort WAV duration in seconds using stdlib ``wave``."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames > 0:
+                return float(frames) / float(rate)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _make_silence_wav_16k(duration_s: float = 0.5) -> bytes:
+    """Synthesize a short 16 kHz mono 16-bit PCM silence WAV for ANE warmup."""
+    sample_rate = 16000
+    n_samples = max(1, int(sample_rate * duration_s))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * n_samples)
+    return buf.getvalue()
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_worker_toml(work_dir: str, models: dict[str, str]) -> str:
+    """Write a minimal isolated ``worker.toml`` for the CoreAI child process."""
+    lines = [
+        'host = "127.0.0.1"',
+        "max_loaded_models = 2",
+        "",
+    ]
+    for mid, mpath in sorted(models.items()):
+        lines.extend([
+            "[[models]]",
+            f"id = {json.dumps(mid)}",
+            'provider = "coreai"',
+            f"model_path = {json.dumps(mpath)}",
+            'compute_unit = "ane"',
+            "",
+        ])
+    toml_path = os.path.join(work_dir, "worker.toml")
+    with open(toml_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return toml_path
+
+
+def _proc_rss_mb(pid: int) -> float:
+    try:
+        import psutil
+
+        return round(psutil.Process(pid).memory_info().rss / (1024.0 * 1024.0), 1)
+    except Exception:
+        return 0.0
+
+
+class CoreAIRouter:
+    """Supervises the isolated CoreAI ANE child worker and routes STT calls."""
+
+    def __init__(
+        self,
+        *,
+        ready_timeout_s: float = 30.0,
+        worker_bin: Optional[Path] = None,
+    ):
+        self._ready_timeout_s = ready_timeout_s
+        self._worker_bin = worker_bin
+        self._lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._port: Optional[int] = None
+        self._work_dir: Optional[str] = None
+        self._registered_models: dict[str, str] = {}
+        self._loaded_models: dict[str, dict[str, Any]] = {}
+        self._requests_active: dict[str, int] = {}
+        self._cancelled_requests: set[str] = set()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def get_loaded_model_ids(self) -> set[str]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._loaded_models.clear()
+                return set()
+            return set(self._loaded_models.keys())
+
+    def _build_worker_env(self, work_dir: str, toml_path: str) -> dict[str, str]:
+        from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
+
+        env = os.environ.copy()
+        for secret_key in CHILD_ENV_STRIPPED_SECRETS:
+            env.pop(secret_key, None)
+        env["HEYLOOK_CONFIG"] = toml_path
+        env["HEYLOOK_STORE_DB_PATH"] = os.path.join(work_dir, "heylook.sqlite")
+        env["HEYLOOK_VECTOR_DB_PATH"] = os.path.join(work_dir, "heylook_vectors.sqlite")
+        env["HEYLOOK_READONLY_MODEL_CONFIG"] = "1"
+        env["HEYLOOK_EXIT_ON_STDIN_EOF"] = "1"
+        return env
+
+    def _ensure_worker_started(self, model_id: str, model_path: str) -> str:
+        """Start (or reconfigure) the CoreAI worker lazily; return loopback base URL."""
+        worker_bin = self._worker_bin if self._worker_bin is not None else coreai_worker_binary()
+        if worker_bin is None:
+            raise AudioWorkerError(
+                503,
+                f"CoreAI ANE worker binary not found at {DEFAULT_COREAI_WORKER_BIN} "
+                f"(or {COREAI_WORKER_BIN_ENV}).",
+            )
+
+        resolved_path = str(Path(model_path).expanduser().resolve())
+        with self._lock:
+            if (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._port is not None
+                and self._registered_models.get(model_id) == resolved_path
+            ):
+                return f"http://127.0.0.1:{self._port}"
+
+            self._registered_models[model_id] = resolved_path
+            if self._proc is not None:
+                self._terminate_locked()
+            else:
+                self._cleanup_work_dir_locked()
+                self._loaded_models.clear()
+
+            work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
+            os.chmod(work_dir, 0o700)
+            toml_path = _write_worker_toml(work_dir, self._registered_models)
+            port = _pick_free_port()
+            env = self._build_worker_env(work_dir, toml_path)
+
+            proc = subprocess.Popen(
+                [str(worker_bin), "serve", str(port)],
+                env=env,
+                cwd=work_dir,
+                start_new_session=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            with _ACTIVE_COREAI_PROCS_LOCK:
+                _ACTIVE_COREAI_PROCS.add(proc)
+
+            self._proc = proc
+            self._port = port
+            self._work_dir = work_dir
+
+            base_url = f"http://127.0.0.1:{port}"
+            deadline = time.monotonic() + self._ready_timeout_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    rc = proc.returncode
+                    stderr_tail = ""
+                    try:
+                        if proc.stderr is not None:
+                            stderr_tail = proc.stderr.read().decode("utf-8", errors="replace")[-400:].strip()
+                    except Exception:
+                        pass
+                    self._cleanup_dead_locked()
+                    detail = f"CoreAI worker exited during startup (returncode={rc})"
+                    if stderr_tail:
+                        detail = f"{detail}: {stderr_tail}"
+                    raise AudioWorkerError(503, detail)
+                try:
+                    req = urllib.request.Request(f"{base_url}/v1/models", method="GET")
+                    with _NO_PROXY_OPENER.open(req, timeout=1.0) as resp:
+                        if resp.status == 200:
+                            logger.info(
+                                "[COREAI] Supervised CoreAI ANE worker ready (pid=%d, port=%d)",
+                                proc.pid, port,
+                            )
+                            return base_url
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+            self._terminate_locked()
+            raise AudioWorkerError(503, "Timed out waiting for CoreAI ANE worker subprocess to start")
+
+    def _cleanup_work_dir_locked(self) -> None:
+        if self._work_dir:
+            shutil.rmtree(self._work_dir, ignore_errors=True)
+            self._work_dir = None
+            self._port = None
+
+    def _cleanup_dead_locked(self) -> None:
+        if self._proc is not None:
+            with _ACTIVE_COREAI_PROCS_LOCK:
+                _ACTIVE_COREAI_PROCS.discard(self._proc)
+            self._proc = None
+        self._loaded_models.clear()
+        self._cleanup_work_dir_locked()
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._loaded_models.clear()
+        if proc is not None:
+            with _ACTIVE_COREAI_PROCS_LOCK:
+                _ACTIVE_COREAI_PROCS.discard(proc)
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("[COREAI] CoreAI worker ignored SIGTERM; sending SIGKILL")
+                        os.killpg(pgid, signal.SIGKILL)
+                        proc.wait(timeout=2.0)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                logger.debug("[COREAI] Error stopping CoreAI worker", exc_info=True)
+        self._cleanup_work_dir_locked()
+
+    def shutdown(self) -> None:
+        """Stop the supervised CoreAI ANE worker cleanly. Never raises."""
+        with self._lock:
+            if self._proc is None:
+                self._cleanup_work_dir_locked()
+                return
+            logger.info("[COREAI] Shutting down isolated CoreAI ANE worker subprocess...")
+            self._terminate_locked()
+
+    def _http_json(
+        self,
+        method: str,
+        url: str,
+        payload: Optional[dict[str, Any]] = None,
+        *,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
+                raw = resp.read()
+                if not raw:
+                    return {}
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+        except urllib.error.HTTPError as exc:
+            detail = f"CoreAI worker HTTP {exc.code}"
+            try:
+                err_raw = exc.read().decode("utf-8", errors="replace").strip()
+                if err_raw:
+                    try:
+                        err_json = json.loads(err_raw)
+                        if isinstance(err_json, dict):
+                            detail = str(
+                                err_json.get("detail")
+                                or err_json.get("error")
+                                or err_json.get("message")
+                                or err_raw
+                            )
+                        else:
+                            detail = err_raw
+                    except ValueError:
+                        detail = err_raw
+            except Exception:
+                pass
+            raise AudioWorkerError(int(exc.code), detail[:500]) from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise AudioWorkerError(503, f"CoreAI worker request failed: {exc}") from exc
+
+    def cancel_request_sync(self, request_id: str) -> bool:
+        """Record best-effort cancellation for an in-flight CoreAI STT request."""
+        if not request_id:
+            return False
+        with self._inflight_lock:
+            self._cancelled_requests.add(request_id)
+        return False
+
+    def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:
+        """Return per-model metrics for currently loaded CoreAI ANE models."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._loaded_models.clear()
+                return {}
+            pid = self._proc.pid
+            loaded = dict(self._loaded_models)
+        rss_mb = _proc_rss_mb(pid)
+        with self._inflight_lock:
+            active = dict(self._requests_active)
+        return {
+            mid: {
+                "memory_mb": rss_mb,
+                "memory_source": "coreai_worker_rss",
+                "requests_active": int(active.get(mid, 0)),
+                "requests_queued": 0,
+            }
+            for mid in loaded
+        }
+
+    async def load_model(
+        self,
+        *,
+        model_id: str,
+        model_path: str,
+        kind: str = "stt",
+        warm: bool = False,
+    ) -> dict[str, Any]:
+        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
+        result: dict[str, Any] = {"status": "loaded", "model_id": model_id}
+        if warm:
+            t0 = time.perf_counter()
+            try:
+                silence_b64 = base64.b64encode(_make_silence_wav_16k(0.5)).decode("ascii")
+                await asyncio.to_thread(
+                    self._http_json,
+                    "POST",
+                    f"{base_url}/v1/audio/transcriptions",
+                    {
+                        "audio_base64": silence_b64,
+                        "language_hint": "en",
+                        "model": model_id,
+                    },
+                    timeout_s=120.0,
+                )
+                result["warmed"] = True
+                result["warm_ms"] = int((time.perf_counter() - t0) * 1000)
+            except Exception as exc:
+                result["warmed"] = False
+                result["warm_error"] = str(exc)[:500]
+                logger.warning("[COREAI] Warmup failed for '%s': %s", model_id, exc)
+        with self._lock:
+            self._loaded_models[model_id] = {"kind": kind, "compute": "ane"}
+        return result
+
+    async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
+        with self._lock:
+            if not self._loaded_models:
+                return []
+            if model_id is None:
+                unloaded = list(self._loaded_models.keys())
+                self._terminate_locked()
+                return unloaded
+            if model_id not in self._loaded_models:
+                return []
+            self._loaded_models.pop(model_id, None)
+            if not self._loaded_models:
+                self._terminate_locked()
+            return [model_id]
+
+    async def transcribe(
+        self,
+        *,
+        request_id: str,
+        model_id: str,
+        model_path: str,
+        wav_bytes: bytes,
+        language: Optional[str] = None,
+    ) -> dict[str, Any]:
+        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
+        with self._inflight_lock:
+            self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
+            self._cancelled_requests.discard(request_id)
+
+        t0 = time.perf_counter()
+        try:
+            payload = {
+                "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                "language_hint": language or "en",
+                "model": model_id,
+            }
+            resp = await asyncio.to_thread(
+                self._http_json,
+                "POST",
+                f"{base_url}/v1/audio/transcriptions",
+                payload,
+                timeout_s=120.0,
+            )
+        finally:
+            with self._inflight_lock:
+                cur = self._requests_active.get(model_id, 1) - 1
+                if cur <= 0:
+                    self._requests_active.pop(model_id, None)
+                else:
+                    self._requests_active[model_id] = cur
+                self._cancelled_requests.discard(request_id)
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))
+        rtf = (latency_ms / 1000.0) / duration_s if duration_s > 0 else 0.0
+        with self._lock:
+            self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
+            pid = self._proc.pid if self._proc is not None and self._proc.poll() is None else None
+        rss_mb = _proc_rss_mb(pid) if pid is not None else 0.0
+        return {
+            "text": str(resp.get("text") or ""),
+            "language": language or "en",
+            "duration_s": duration_s,
+            "memory_mb": rss_mb,
+            "performance": {
+                "latency_ms": latency_ms,
+                "rtf": rtf,
+                "model": model_id,
+            },
+            "timings": {"infer_ms": latency_ms},
+            "compute_placement": str(resp.get("compute_placement") or "ane"),
+        }
