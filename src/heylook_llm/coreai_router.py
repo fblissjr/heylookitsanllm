@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+from collections import OrderedDict
 import http.client
 import io
 import json
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_COREAI_WORKER_BIN = "~/.heylook/bin/heylook-coreai-worker"
 COREAI_WORKER_BIN_ENV = "HEYLOOK_COREAI_WORKER_BIN"
+_MAX_CANCELLED_IDS = 256
 
 _ACTIVE_COREAI_PROCS: set[subprocess.Popen] = set()
 _ACTIVE_COREAI_PROCS_LOCK = threading.Lock()
@@ -172,7 +174,7 @@ class CoreAIRouter:
         self._loaded_models: dict[str, dict[str, Any]] = {}
         self._requests_active: dict[str, int] = {}
         self._active_conns: dict[str, http.client.HTTPConnection] = {}
-        self._cancelled_requests: set[str] = set()
+        self._cancelled_requests: OrderedDict[str, None] = OrderedDict()
 
     @property
     def is_running(self) -> bool:
@@ -307,29 +309,37 @@ class CoreAIRouter:
         proc = self._proc
         self._proc = None
         self._loaded_models.clear()
-        if proc is not None:
-            with _ACTIVE_COREAI_PROCS_LOCK:
-                _ACTIVE_COREAI_PROCS.discard(proc)
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        logger.warning("[COREAI] CoreAI worker ignored SIGTERM; sending SIGKILL")
-                        os.killpg(pgid, signal.SIGKILL)
-                        proc.wait(timeout=2.0)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                logger.debug("[COREAI] Error stopping CoreAI worker", exc_info=True)
-        self._cleanup_work_dir_locked()
+        try:
+            if proc is not None:
+                with _ACTIVE_COREAI_PROCS_LOCK:
+                    _ACTIVE_COREAI_PROCS.discard(proc)
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            logger.warning("[COREAI] CoreAI worker ignored SIGTERM; sending SIGKILL")
+                            os.killpg(pgid, signal.SIGKILL)
+                            proc.wait(timeout=2.0)
+                        except BaseException:
+                            try:
+                                if proc.poll() is None:
+                                    os.killpg(pgid, signal.SIGKILL)
+                            except Exception:
+                                pass
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    logger.debug("[COREAI] Error stopping CoreAI worker", exc_info=True)
+        finally:
+            self._cleanup_work_dir_locked()
 
     def shutdown(self) -> None:
         """Stop the supervised CoreAI ANE worker cleanly. Never raises."""
@@ -430,7 +440,10 @@ class CoreAIRouter:
         if not request_id:
             return False
         with self._inflight_lock:
-            self._cancelled_requests.add(request_id)
+            self._cancelled_requests[request_id] = None
+            self._cancelled_requests.move_to_end(request_id)
+            while len(self._cancelled_requests) > _MAX_CANCELLED_IDS:
+                self._cancelled_requests.popitem(last=False)
             conn = self._active_conns.pop(request_id, None)
 
         cancelled = False
@@ -580,7 +593,7 @@ class CoreAIRouter:
         base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
         with self._inflight_lock:
             self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
-            self._cancelled_requests.discard(request_id)
+            self._cancelled_requests.pop(request_id, None)
 
         t0 = time.perf_counter()
         try:
@@ -604,7 +617,7 @@ class CoreAIRouter:
                     self._requests_active.pop(model_id, None)
                 else:
                     self._requests_active[model_id] = cur
-                self._cancelled_requests.discard(request_id)
+                self._cancelled_requests.pop(request_id, None)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))

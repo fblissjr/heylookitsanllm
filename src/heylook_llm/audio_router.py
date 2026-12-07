@@ -217,29 +217,37 @@ class AudioRouter:
         proc = self._proc
         self._proc = None
         self._loaded_models.clear()
-        if proc is not None:
-            with _ACTIVE_AUDIO_PROCS_LOCK:
-                _ACTIVE_AUDIO_PROCS.discard(proc)
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        logger.warning("[AUDIO] Audio worker ignored SIGTERM; sending SIGKILL")
-                        os.killpg(pgid, signal.SIGKILL)
-                        proc.wait(timeout=2.0)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                logger.debug("[AUDIO] Error stopping audio worker", exc_info=True)
-        self._cleanup_socket_dir_locked()
+        try:
+            if proc is not None:
+                with _ACTIVE_AUDIO_PROCS_LOCK:
+                    _ACTIVE_AUDIO_PROCS.discard(proc)
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            logger.warning("[AUDIO] Audio worker ignored SIGTERM; sending SIGKILL")
+                            os.killpg(pgid, signal.SIGKILL)
+                            proc.wait(timeout=2.0)
+                        except BaseException:
+                            try:
+                                if proc.poll() is None:
+                                    os.killpg(pgid, signal.SIGKILL)
+                            except Exception:
+                                pass
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    logger.debug("[AUDIO] Error stopping audio worker", exc_info=True)
+        finally:
+            self._cleanup_socket_dir_locked()
 
     def shutdown(self) -> None:
         """Stop the supervised audio worker cleanly. Never raises."""

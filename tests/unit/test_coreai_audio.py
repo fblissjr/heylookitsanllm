@@ -566,4 +566,57 @@ def test_audio_worker_uses_raw_os_read_not_buffered_stdin():
     assert "os.read(fd, 1)" in code
 
 
+def test_terminate_locked_escalates_and_cleans_tempdir_on_keyboard_interrupt(tmp_path: Path, monkeypatch):
+    import signal
+    from heylook_llm import audio_router as audio_mod
+    from heylook_llm import coreai_router as coreai_mod
+
+    for mod, cls, dir_attr in (
+        (audio_mod, audio_mod.AudioRouter, "_socket_dir"),
+        (coreai_mod, coreai_mod.CoreAIRouter, "_work_dir"),
+    ):
+        work_dir = tmp_path / f"dir-{cls.__name__}"
+        work_dir.mkdir()
+        (work_dir / "marker").write_text("x", encoding="utf-8")
+        events: list[str] = []
+
+        class FakeProc:
+            pid = 515151
+            stdin = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                events.append("wait")
+                raise KeyboardInterrupt()
+
+        monkeypatch.setattr(mod.os, "getpgid", lambda pid: pid)
+        monkeypatch.setattr(mod.os, "killpg", lambda pgid, sig: events.append(f"killpg:{sig}"))
+
+        router = cls()
+        router._proc = FakeProc()
+        setattr(router, dir_attr, str(work_dir))
+
+        router._terminate_locked()
+        assert events == [
+            f"killpg:{signal.SIGTERM}",
+            "wait",
+            f"killpg:{signal.SIGKILL}",
+        ]
+        assert not work_dir.exists()
+
+
+def test_coreai_router_bounds_cancelled_requests():
+    from heylook_llm.coreai_router import _MAX_CANCELLED_IDS
+
+    router = CoreAIRouter()
+    for idx in range(_MAX_CANCELLED_IDS + 150):
+        router.cancel_request_sync(f"late-req-{idx}")
+    assert len(router._cancelled_requests) == _MAX_CANCELLED_IDS
+    assert "late-req-0" not in router._cancelled_requests
+    assert f"late-req-{_MAX_CANCELLED_IDS + 149}" in router._cancelled_requests
+
+
+
 
