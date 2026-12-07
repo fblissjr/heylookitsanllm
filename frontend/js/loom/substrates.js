@@ -239,10 +239,9 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
         const budget = Math.floor(Number(src.thinking_budget_tokens));
         if (budget >= 1) {
           out.thinking = {
-            type: out.thinking === true ? 'enabled' : undefined,
+            type: 'enabled',
             budget_tokens: budget,
           };
-          if (out.thinking.type === undefined) delete out.thinking.type;
         }
       }
     }

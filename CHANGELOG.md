@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.326] - 2026-12-07
+
+Polish `/loom` edge cases from peer review: emit `type: "enabled"` on object-form `thinking` budgets (`substrates.js`), allow Arm Compare to continue remaining arms when one arm errors (`stopOnError` in `runner.js` / `app.js`), and clamp `buildReticleCrop()` crop size on sub-96 px images (`runner.js`).
+
 ## [2.0.325] - 2026-12-07
 
 Add `/loom`, a same-origin sibling-shell multimodal weave workbench reusing `frontend/js/*` and `frontend/css/app.css` with zero backend/DB schema changes.

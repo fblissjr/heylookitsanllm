@@ -191,6 +191,15 @@ test('substrates: compileMessagesRequest builds deterministic multimodal prefill
   assert.equal(thinkReq.body.thinking, true);
   assert.equal(thinkReq.body.reasoning_effort, 'medium');
 
+  // Explicit thinking_budget_tokens emits strict Anthropic-shaped { type: 'enabled', budget_tokens }
+  const budgetRow = { ...vlmRow, capabilities: [...vlmRow.capabilities, 'thinking_budget'] };
+  const budgetReq = compileMessagesRequest(w, child.id, {
+    substrate: 'raw',
+    modelRow: budgetRow,
+    baseParams: { thinking: true, thinking_budget_tokens: 512 },
+  });
+  assert.deepEqual(budgetReq.body.thinking, { type: 'enabled', budget_tokens: 512 });
+
   // Seed rolls ALWAYS force thinking=false and strip reasoning_effort (v2.0.316)
   const seedReq = compileMessagesRequest(w, child.id, {
     substrate: 'tuple',

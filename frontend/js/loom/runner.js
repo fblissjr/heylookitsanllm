@@ -47,7 +47,7 @@ export async function buildReticleCrop(mediaEntry, reticle) {
   const img = await loadImageElement(mediaEntry.dataUrl);
   const nw = img.naturalWidth || mediaEntry.w || 512;
   const nh = img.naturalHeight || mediaEntry.h || 512;
-  const side = Math.max(96, Math.round(Math.min(nw, nh) * 0.34));
+  const side = Math.min(nw, nh, Math.max(96, Math.round(Math.min(nw, nh) * 0.34)));
   const cx = Math.round(reticle.x * nw);
   const cy = Math.round(reticle.y * nh);
   const sx = Math.max(0, Math.min(nw - side, cx - Math.floor(side / 2)));
@@ -119,6 +119,7 @@ export function normalizeUsage(usage, performance) {
 export async function runSequentialForks({
   specs,
   signal,
+  stopOnError = true,
   onStartArm,
   onToken,
   onProgress,
@@ -164,6 +165,6 @@ export async function runSequentialForks({
       signal?.removeEventListener('abort', onAbort);
     }
 
-    if (failed || signal?.aborted) break;
+    if ((failed && stopOnError) || signal?.aborted) break;
   }
 }

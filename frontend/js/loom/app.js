@@ -933,6 +933,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     await runSequentialForks({
       specs,
       signal: controller.signal,
+      stopOnError: !(s.armCompareOpen && specs.length > 1),
       onStartArm: (i, spec) => {
         if (seedIntoEmptyRoot && i === 0) {
           s.weave.nodes[parentId].arm = {
