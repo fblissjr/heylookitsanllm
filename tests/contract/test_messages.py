@@ -457,3 +457,43 @@ def test_an_unoffered_thinking_depth_is_a_400_before_any_stream(client, monkeypa
     assert r.status_code == 400 and "xhigh, medium, low" in r.text, r.text[:200]
     r = client.post("/v1/messages", json={**req, "reasoning_effort": "medium"})
     assert r.status_code == 200
+
+
+def test_messages_refuses_conflicting_thinking_disabled_and_depth_pre_stream(client, monkeypatch):
+    """Strict templates (like Qwen4) that raise on enable_thinking=false + reasoning_effort=low
+    must fail with HTTP 400 BEFORE the SSE stream opens, not mid-stream after 200 OK."""
+    import heylook_llm.providers.contract as contract
+    from heylook_llm.thinking_controls import detect
+
+    strict_tpl = (
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('bad effort') -}}{%- endif -%}"
+        "{%- if enable_thinking is false -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}"
+        "{{- raise_exception('Conflicting thinking settings') -}}{%- endif -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- else -%}"
+        "{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- endif -%}"
+        "Effort: {{ effort }}{% for m in messages %}{{ m.content }}{% endfor %}"
+    )
+    monkeypatch.setattr(contract, "thinking_controls", lambda mc: detect(strict_tpl))
+    req = {"model": "test-mlx-model", "messages": [{"role": "user", "content": "hi"}],
+           "max_tokens": 8, "stream": True}
+    bad = client.post(
+        "/v1/messages",
+        json={**req, "thinking": {"type": "disabled"}, "reasoning_effort": "low"},
+    )
+    assert bad.status_code == 400 and "conflicting thinking settings" in bad.text, bad.text[:200]
+
+    ok_off = client.post("/v1/messages", json={**req, "thinking": {"type": "disabled"}})
+    assert ok_off.status_code == 200
+
+    ok_low = client.post(
+        "/v1/messages",
+        json={**req, "thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+    )
+    assert ok_low.status_code == 200

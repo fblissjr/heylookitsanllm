@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.316] - 2026-12-06
+
+Template-derived pre-stream guard for conflicting `enable_thinking=false` + `reasoning_effort` settings (`thinking_controls.py`, `samplers.py`, `messages_api.py`, `conversation_generate_api.py`).
+
+- **Derived conflict detection (`src/heylook_llm/thinking_controls.py`)**:
+  - Detected `off_rejects_depth` by rendering templates with `enable_thinking=False` and non-off depth values (catching strict templates like Qwen4's `raise_exception` on `enable_thinking=false` + `reasoning_effort=low`).
+  - Extended `check_depth(..., enable_thinking=...)` to return an actionable conflict message when `enable_thinking=False` is combined with a non-off depth on a switch+depth template that rejects it.
+- **Pre-stream 400 & stored-default safety (`src/heylook_llm/messages_api.py`, `src/heylook_llm/samplers.py`, `src/heylook_llm/conversation_generate_api.py`)**:
+  - `POST /v1/messages` now refuses explicit `(thinking: disabled, reasoning_effort: <non-off>)` with HTTP `400` **before** opening the SSE stream instead of returning `200 OK` and raising a Jinja `TemplateError` mid-stream.
+  - `resolve_effective_sampling` drops an inherited stored `model.heylook.toml` `reasoning_effort` when a caller explicitly disables thinking on a switch-capable model (and `/v1/conversations/{id}/generate` drops conflicting saved `reasoning_effort`), preventing stored defaults from breaking thinking-off calls.
+- **Tests (`tests/unit/test_thinking_controls.py`, `tests/contract/test_messages.py`)**:
+  - Added unit and contract tests covering `off_rejects_depth` detection, stored-default dropping on thinking-off, and pre-stream `400` refusal on `/v1/messages`.
+
 ## [2.0.315] - 2026-12-06
 
 Snap Layer Contrastive Decoding (`layer_contrast` / DoLa) default premature layer onto the nearest non-linear attention layer for hybrid linear/attention MLX models (`layer_cd.py`).

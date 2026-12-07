@@ -403,7 +403,11 @@ def _refuse_unoffered_depth(router, chat_request) -> None:
     from heylook_llm.providers.contract import thinking_controls
     from heylook_llm.thinking_controls import check_depth
 
-    why = check_depth(value, thinking_controls(model_config))
+    why = check_depth(
+        value,
+        thinking_controls(model_config),
+        enable_thinking=chat_request.enable_thinking,
+    )
     if why:
         raise HTTPException(status_code=400, detail=why)
 

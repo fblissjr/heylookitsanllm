@@ -416,7 +416,8 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
     # (settings.reconcileSettings, v2.0.184); this drop is the safety net for
     # any other client writing params.
     if kwargs.get("reasoning_effort") is not None and check_depth(
-            kwargs["reasoning_effort"], thinking):
+            kwargs["reasoning_effort"], thinking,
+            enable_thinking=kwargs.get("enable_thinking")):
         kwargs.pop("reasoning_effort")
 
     return ChatRequest(

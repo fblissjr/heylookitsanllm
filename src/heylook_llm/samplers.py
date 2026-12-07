@@ -163,14 +163,27 @@ def resolve_effective_sampling(request: Any, model_config: dict,
     if thinking is not None and merged.get('reasoning_effort') is not None:
         from heylook_llm.thinking_controls import check_depth
 
-        why = check_depth(merged['reasoning_effort'], thinking)
-        if why:
-            if getattr(request, 'reasoning_effort', None) is not None:
-                from heylook_llm.providers.base import InvalidGenerationRequest
-                raise InvalidGenerationRequest(why)
-            import logging
-            logging.warning("stored reasoning_effort not sent: %s", why)
+        # When a model has a thinking switch (enable_thinking) and thinking is
+        # resolved OFF, drop an inherited model-config reasoning_effort rather
+        # than forwarding a conflicting stored default to strict templates like
+        # Qwen4. An explicit request reasoning_effort is checked loudly below.
+        if (
+            thinking.get('switch')
+            and not thinking_active
+            and getattr(request, 'reasoning_effort', None) is None
+        ):
             merged.pop('reasoning_effort')
+        else:
+            why = check_depth(
+                merged['reasoning_effort'], thinking, enable_thinking=thinking_active
+            )
+            if why:
+                if getattr(request, 'reasoning_effort', None) is not None:
+                    from heylook_llm.providers.base import InvalidGenerationRequest
+                    raise InvalidGenerationRequest(why)
+                import logging
+                logging.warning("stored reasoning_effort not sent: %s", why)
+                merged.pop('reasoning_effort')
     return merged
 
 

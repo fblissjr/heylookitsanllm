@@ -224,11 +224,22 @@ def _depth(template, ast, body: str, variable: str, switch_on: dict) -> Optional
     # everything here, so a client can fold them into its "Off" instead of
     # offering off twice. Empty for a template with no switch to compare to.
     off: list[str] = []
+    off_rejects_depth = False
     if switch_on:
         switched_off = _render(template, **{SWITCH: False})
         if switched_off is not None:
             off = [spelling for spelling in values
                    if _render(template, **switch_on, **{variable: spelling}) == switched_off]
+            # Templates like Qwen4 raise_exception() when enable_thinking=false
+            # is combined with a non-off reasoning_effort. Detect that by
+            # rendering so routes can refuse pre-stream (400) instead of failing
+            # mid-stream after 200 OK, and so stored defaults are dropped when
+            # a caller explicitly disables thinking.
+            off_rejects_depth = any(
+                spelling not in off
+                and _render(template, **{SWITCH: False, variable: spelling}) is None
+                for spelling in values
+            )
 
     return {
         "variable": variable,
@@ -238,6 +249,7 @@ def _depth(template, ast, body: str, variable: str, switch_on: dict) -> Optional
         "unknown": unknown,
         "changes_prefix": changes_prefix,
         "off": off,
+        "off_rejects_depth": off_rejects_depth,
     }
 
 
@@ -273,8 +285,14 @@ def detect(body: Optional[str]) -> Optional[dict]:
     return {"switch": switch, "depth": depth}
 
 
-def check_depth(value: Any, controls: Optional[dict]) -> Optional[str]:
-    """Why ``value`` is not a depth this model offers, or None when it is.
+def check_depth(
+    value: Any,
+    controls: Optional[dict],
+    *,
+    enable_thinking: Optional[bool] = None,
+) -> Optional[str]:
+    """Why ``value`` is not a depth this model offers (or conflicts with
+    ``enable_thinking=False``), or None when it is valid.
 
     Unknown controls (no template to judge) accept anything: refusing on a
     detection that could not run would be a false refusal. A template that
@@ -285,13 +303,22 @@ def check_depth(value: Any, controls: Optional[dict]) -> Optional[str]:
     depth = controls.get("depth")
     if depth is None:
         return "this model's chat template has no thinking-depth control"
-    if depth["unknown"] == "verbatim":
-        return None
-    if value in depth["values"] or value in depth["aliases"]:
-        return None
-    offered = ", ".join(depth["values"]) or "none"
-    return (f"thinking depth {value!r} is not offered by this model's chat "
-            f"template ({depth['variable']}: {offered})")
+    if depth["unknown"] != "verbatim" and value not in depth["values"] and value not in depth["aliases"]:
+        offered = ", ".join(depth["values"]) or "none"
+        return (f"thinking depth {value!r} is not offered by this model's chat "
+                f"template ({depth['variable']}: {offered})")
+    if (
+        enable_thinking is False
+        and controls.get("switch")
+        and depth.get("off_rejects_depth")
+        and value not in (depth.get("off") or ())
+    ):
+        return (
+            f"conflicting thinking settings: thinking is disabled (enable_thinking=false) "
+            f"while {depth['variable']}={value!r} was requested; omit reasoning_effort when "
+            f"thinking is disabled"
+        )
+    return None
 
 
 def depth_variable(controls: Optional[dict]) -> str:

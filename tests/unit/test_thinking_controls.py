@@ -94,3 +94,63 @@ def test_no_template_means_unknown_not_none():
     """No body to judge is unknown: nothing is refused on it."""
     assert detect(None) is None
     assert check_depth("anything", None) is None
+
+
+_QWEN4_STRICT_TEMPLATE = """
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort') -}}
+{%- endif -%}
+{%- if enable_thinking is false -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort) -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- else -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- endif -%}
+Effort: {{ effort }}
+{%- for m in messages %}{{ m.role }}: {{ m.content }}{% endfor -%}
+"""
+
+
+@pytest.mark.unit
+def test_off_rejects_depth_detected_and_enforced_in_cascade():
+    from types import SimpleNamespace
+    from heylook_llm.providers.base import InvalidGenerationRequest
+    from heylook_llm.samplers import resolve_effective_sampling
+
+    controls = detect(_QWEN4_STRICT_TEMPLATE)
+    assert controls is not None
+    assert controls["switch"] == "enable_thinking"
+    assert controls["depth"]["values"] == ["xhigh", "high", "low"]
+    assert controls["depth"]["off_rejects_depth"] is True
+
+    # Explicit conflict refused; thinking enabled or omitted allowed
+    assert check_depth("low", controls, enable_thinking=True) is None
+    assert check_depth("low", controls, enable_thinking=None) is None
+    why = check_depth("low", controls, enable_thinking=False)
+    assert why and "conflicting thinking settings" in why
+
+    # Stored model.heylook.toml reasoning_effort is dropped cleanly when caller disables thinking
+    merged = resolve_effective_sampling(
+        SimpleNamespace(enable_thinking=False, reasoning_effort=None),
+        {"reasoning_effort": "low"},
+        thinking_capable=True,
+        thinking=controls,
+    )
+    assert merged["enable_thinking"] is False
+    assert "reasoning_effort" not in merged
+
+    # Explicit request conflict raises InvalidGenerationRequest
+    with pytest.raises(InvalidGenerationRequest, match="conflicting thinking settings"):
+        resolve_effective_sampling(
+            SimpleNamespace(enable_thinking=False, reasoning_effort="low"),
+            {},
+            thinking_capable=True,
+            thinking=controls,
+        )
