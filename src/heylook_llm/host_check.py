@@ -109,5 +109,7 @@ class HostCheckMiddleware:
                     "headers": [(b"content-type", b"application/json"),
                                 (b"content-length", str(len(body)).encode()),
                                 (b"content-security-policy", b"frame-ancestors 'self'"),
-                                (b"x-frame-options", b"SAMEORIGIN")]})
+                                (b"x-frame-options", b"SAMEORIGIN"),
+                                (b"x-content-type-options", b"nosniff"),
+                                (b"referrer-policy", b"same-origin")]})
         await send({"type": "http.response.body", "body": body})

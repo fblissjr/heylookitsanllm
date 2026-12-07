@@ -359,3 +359,32 @@ class TestKeySubcommandLifecycle:
         )
         assert proc.returncode == 0
         assert proc.stdout.strip() == "Access gate: OFF (unset; run 'heylookllm key create --copy' to enable)"
+
+
+class TestLoginRateLimiter:
+    def test_throttles_after_max_failures_and_resets_on_success_or_window_expiry(self):
+        from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS, LoginRateLimiter
+
+        assert "HEYLOOK_API_KEY" in CHILD_ENV_STRIPPED_SECRETS
+        assert "HEYLOOK_ADMIN_TOKEN" in CHILD_ENV_STRIPPED_SECRETS
+
+        limiter = LoginRateLimiter(max_failures=3, window_seconds=60.0, max_peers=2)
+        assert limiter.check("10.0.0.1", now=100.0) is None
+        limiter.record_failure("10.0.0.1", now=100.0)
+        limiter.record_failure("10.0.0.1", now=101.0)
+        assert limiter.check("10.0.0.1", now=102.0) is None
+        limiter.record_failure("10.0.0.1", now=102.0)
+
+        retry = limiter.check("10.0.0.1", now=110.0)
+        assert retry == 50
+        # Other peers are unaffected.
+        assert limiter.check("10.0.0.2", now=110.0) is None
+        # Window expiry clears the block.
+        assert limiter.check("10.0.0.1", now=161.0) is None
+
+        # Explicit success clears failures immediately.
+        for t in (200.0, 201.0, 202.0):
+            limiter.record_failure("10.0.0.1", now=t)
+        assert limiter.check("10.0.0.1", now=203.0) is not None
+        limiter.record_success("10.0.0.1")
+        assert limiter.check("10.0.0.1", now=203.0) is None

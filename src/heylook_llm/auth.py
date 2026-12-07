@@ -83,6 +83,10 @@ MAX_ACTIVE_SESSIONS = 128
 _ADMIN_TOKEN_ENV = "HEYLOOK_ADMIN_TOKEN"
 _ADMIN_TOKEN_HEADER = "X-Heylook-Admin-Token"
 
+# Server-side auth secrets that model-loading child subprocesses (audio_worker,
+# llama-server) must never inherit.
+CHILD_ENV_STRIPPED_SECRETS: tuple[str, ...] = (API_KEY_ENV, _ADMIN_TOKEN_ENV)
+
 _SAFE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 # The ONLY routes reachable without credentials when the gate is on.
@@ -344,6 +348,82 @@ _session_store = SessionStore()
 
 def get_session_store() -> SessionStore:
     return _session_store
+
+
+LOGIN_RATE_LIMIT_MAX_FAILURES = 10
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+LOGIN_RATE_LIMIT_MAX_PEERS = 1024
+
+
+class LoginRateLimiter:
+    """Bounded per-peer sliding-window throttle for failed ``POST /login`` attempts."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = LOGIN_RATE_LIMIT_MAX_FAILURES,
+        window_seconds: float = LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        max_peers: int = LOGIN_RATE_LIMIT_MAX_PEERS,
+    ) -> None:
+        self._max_failures = max_failures
+        self._window_seconds = window_seconds
+        self._max_peers = max_peers
+        self._lock = threading.Lock()
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _prune_peer_unlocked(self, peer: str, now: float) -> list[float]:
+        cutoff = now - self._window_seconds
+        recent = [ts for ts in self._failures.get(peer, ()) if ts > cutoff]
+        if recent:
+            self._failures[peer] = recent
+            self._failures.move_to_end(peer)
+        else:
+            self._failures.pop(peer, None)
+        return recent
+
+    def check(self, peer: str, *, now: float | None = None) -> int | None:
+        """Return ``retry_after`` seconds (>= 1) if ``peer`` is throttled, else ``None``."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            recent = self._prune_peer_unlocked(peer, ts)
+            if len(recent) < self._max_failures:
+                return None
+            wait = self._window_seconds - (ts - recent[0])
+            return max(1, int(wait) + (1 if wait > int(wait) else 0))
+
+    def record_failure(self, peer: str, *, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            recent = self._prune_peer_unlocked(peer, ts)
+            recent.append(ts)
+            if peer not in self._failures:
+                while len(self._failures) >= self._max_peers:
+                    self._failures.popitem(last=False)
+            self._failures[peer] = recent
+            self._failures.move_to_end(peer)
+
+    def record_success(self, peer: str) -> None:
+        with self._lock:
+            self._failures.pop(peer, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
+_login_rate_limiter = LoginRateLimiter()
+
+
+def get_login_rate_limiter() -> LoginRateLimiter:
+    return _login_rate_limiter
+
+
+def peer_ip_from_scope(scope: dict[str, Any]) -> str:
+    """Return the socket peer IP (never spoofable ``X-Forwarded-For``)."""
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client and client[0]:
+        return str(client[0])
+    return "unknown"
 
 
 def _header_first(scope: dict[str, Any], name_lower: bytes) -> str | None:
@@ -613,6 +693,8 @@ async def _send_asgi_response(
 
 _CSP_FRAME_ANCESTORS = b"frame-ancestors 'self'"
 _X_FRAME_OPTIONS = b"SAMEORIGIN"
+_X_CONTENT_TYPE_OPTIONS = b"nosniff"
+_REFERRER_POLICY = b"same-origin"
 
 
 def _ensure_framing_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
@@ -621,6 +703,10 @@ def _ensure_framing_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[by
         headers.append((b"content-security-policy", _CSP_FRAME_ANCESTORS))
     if b"x-frame-options" not in present:
         headers.append((b"x-frame-options", _X_FRAME_OPTIONS))
+    if b"x-content-type-options" not in present:
+        headers.append((b"x-content-type-options", _X_CONTENT_TYPE_OPTIONS))
+    if b"referrer-policy" not in present:
+        headers.append((b"referrer-policy", _REFERRER_POLICY))
     return headers
 
 

@@ -55,11 +55,13 @@ def _reset_observability():
     themselves in-body (autouse runs first, so their override wins).
     """
     from heylook_llm import observability
-    from heylook_llm.auth import get_session_store
+    from heylook_llm.auth import get_login_rate_limiter, get_session_store
     observability.configure(level="minimal", log_dir=os.environ["HEYLOOK_LOGS_DIR"])
     get_session_store().clear()
+    get_login_rate_limiter().clear()
     yield
     get_session_store().clear()
+    get_login_rate_limiter().clear()
 
 
 # ---------------------------------------------------------------------------

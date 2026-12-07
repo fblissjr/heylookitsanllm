@@ -1,14 +1,21 @@
 # src/heylook_llm/utils.py
 import base64
 import io
+import ipaddress
 import json
 import logging
+import socket
+import urllib.parse
 import requests
 import time
 import os
 from PIL import Image
 from typing import Dict, Any, Optional
 from dataclasses import dataclass
+
+MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
+_MAX_REMOTE_IMAGE_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 # Optional psutil import for system monitoring
 try:
@@ -18,6 +25,110 @@ except ImportError:
     PSUTIL_AVAILABLE = False
     psutil = None
 
+
+def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        if _is_disallowed_ip(addr.ipv4_mapped):
+            return True
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _validate_remote_image_url(url: str) -> str:
+    """Validate an http(s) image URL and block non-public IP destinations (SSRF guard)."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported image URL scheme {scheme!r}; only http and https are allowed")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Image URLs with embedded credentials are not allowed")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Image URL is missing a hostname")
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+
+    if literal is not None:
+        if _is_disallowed_ip(literal):
+            raise ValueError(f"Refusing to fetch image from non-public address {literal}")
+        return url
+
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve image host {hostname!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"Image host {hostname!r} resolved to no addresses")
+
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = sockaddr[0]
+        # Strip IPv6 zone identifier if present (e.g. fe80::1%en0).
+        ip_str = raw_ip.split("%", 1)[0]
+        addr = ipaddress.ip_address(ip_str)
+        if _is_disallowed_ip(addr):
+            raise ValueError(
+                f"Refusing to fetch image from {hostname!r}: resolves to non-public address {addr}"
+            )
+    return url
+
+
+def _download_remote_image_bytes(source_str: str) -> bytes:
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+    }
+    current_url = _validate_remote_image_url(source_str)
+    for _ in range(_MAX_REMOTE_IMAGE_REDIRECTS + 1):
+        with requests.get(
+            current_url,
+            headers=headers,
+            stream=True,
+            timeout=10,
+            allow_redirects=False,
+        ) as response:
+            if response.status_code in _REDIRECT_STATUSES:
+                location = response.headers.get("Location") or response.headers.get("location")
+                if not location:
+                    raise ValueError(f"Image URL redirect ({response.status_code}) missing Location header")
+                current_url = _validate_remote_image_url(urllib.parse.urljoin(current_url, location))
+                continue
+
+            response.raise_for_status()
+            raw_len = response.headers.get("Content-Length") or response.headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    declared = int(raw_len.strip())
+                except ValueError:
+                    declared = 0
+                if declared > MAX_REMOTE_IMAGE_BYTES:
+                    raise ValueError(
+                        f"Remote image exceeds {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+                    )
+
+            buf = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > MAX_REMOTE_IMAGE_BYTES:
+                    raise ValueError(
+                        f"Remote image exceeds {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+                    )
+            return bytes(buf)
+
+    raise ValueError(f"Remote image exceeded maximum redirect limit ({_MAX_REMOTE_IMAGE_REDIRECTS})")
+
+
 def load_image(source_str: str) -> Image.Image:
     """Load an image from a data URL or an http(s) URL.
 
@@ -25,6 +136,9 @@ def load_image(source_str: str) -> Image.Image:
     could otherwise make the server open image files on this machine's disk
     by naming them. Nothing heylook ships sends paths (the UI, the stored
     conversations and batch-labeler all embed images as data URLs).
+
+    Remote http(s) URLs are SSRF-checked (non-public IPs refused on every
+    redirect hop) and size-capped at ``MAX_REMOTE_IMAGE_BYTES``.
 
     Raises on anything it cannot read. Until 2026-09-24 every failure became
     a small red image (a 1x1 for bad base64, a 64x64 otherwise), so a model
@@ -40,13 +154,9 @@ def load_image(source_str: str) -> Image.Image:
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms")
         return image
     if source_str.startswith(("http://", "https://")):
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
-        }
-        response = requests.get(source_str, headers=headers, stream=True, timeout=10)
-        response.raise_for_status()
-        content_size = len(response.content)
-        image = Image.open(io.BytesIO(response.content)).convert("RGB")
+        raw_bytes = _download_remote_image_bytes(source_str)
+        content_size = len(raw_bytes)
+        image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         logging.info(f"[IMAGE LOAD] URL image loaded | Size: {image.size} | "
                      f"Download: {_format_bytes(content_size)} | "
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms | "

@@ -132,7 +132,11 @@ class AudioRouter:
             os.chmod(sock_dir, 0o700)
             sock_path = os.path.join(sock_dir, "worker.sock")
 
+            from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
+
             env = os.environ.copy()
+            for secret_key in CHILD_ENV_STRIPPED_SECRETS:
+                env.pop(secret_key, None)
             env["TOKENIZERS_PARALLELISM"] = "false"
             if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
                 console_lvl = self._log_config.get("console_level")

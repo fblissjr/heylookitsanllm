@@ -539,7 +539,11 @@ async def create_speech(body: SpeechRequest, request: Request):
         return StreamingResponse(
             _pcm_stream(),
             media_type="audio/pcm",
-            headers=base_headers,
+            headers={
+                **base_headers,
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     # Non-streaming: collect complete PCM or WAV response.
@@ -613,6 +617,8 @@ async def create_speech(body: SpeechRequest, request: Request):
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError(f"Refusing to write voice file through symlink: {target.name}")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     try:
@@ -625,6 +631,25 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _safe_voice_paths(model_dir: Path, clean_name: str) -> tuple[Path, Path, Path]:
+    """Return ``(voices_dir, wav_path, txt_path)``, refusing symlinks or path escape."""
+    voices_dir = model_dir / "voices"
+    if voices_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="Refusing to access symlinked voices directory")
+    resolved_model_dir = model_dir.resolve()
+    if voices_dir.exists() and not voices_dir.resolve().is_relative_to(resolved_model_dir):
+        raise HTTPException(status_code=400, detail="Voices directory escapes model directory")
+    wav_path = voices_dir / f"{clean_name}.wav"
+    txt_path = voices_dir / f"{clean_name}.txt"
+    if wav_path.is_symlink() or txt_path.is_symlink():
+        raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
+    if voices_dir.exists():
+        resolved_voices = voices_dir.resolve()
+        if not wav_path.resolve().is_relative_to(resolved_voices) or not txt_path.resolve().is_relative_to(resolved_voices):
+            raise HTTPException(status_code=400, detail=f"Voice path {clean_name!r} escapes voices directory")
+    return voices_dir, wav_path, txt_path
 
 
 @audio_api_router.post(
@@ -698,9 +723,7 @@ async def register_voice(
     duration_s = round(float(samples.size) / float(sample_rate), 4)
 
     model_dir = Path(str(cfg["model_path"])).expanduser()
-    voices_dir = model_dir / "voices"
-    wav_path = voices_dir / f"{clean_name}.wav"
-    txt_path = voices_dir / f"{clean_name}.txt"
+    voices_dir, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
 
     existed = wav_path.is_file()
     if existed and not overwrite:
@@ -768,8 +791,7 @@ async def delete_voice(model: str, name: str, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     model_dir = Path(str(cfg["model_path"])).expanduser()
-    wav_path = model_dir / "voices" / f"{clean_name}.wav"
-    txt_path = model_dir / "voices" / f"{clean_name}.txt"
+    _, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
     if not wav_path.is_file():
         raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found on {model!r}")
 

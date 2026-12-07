@@ -566,6 +566,8 @@ def test_speech_forwards_bounded_tuning_knobs_and_request_id(audio_env):
     )
     assert res.status_code == 200, res.text
     assert res.headers.get("x-request-id") == "th-turn42-tts-c0"
+    assert res.headers.get("x-accel-buffering") == "no"
+    assert res.headers.get("cache-control") == "no-store"
     assert stub_audio.last_speech_kwargs["request_id"] == "th-turn42-tts-c0"
     assert stub_audio.last_speech_kwargs["language"] == "english"
     assert stub_audio.last_speech_kwargs["temperature"] == pytest.approx(0.7)
@@ -602,3 +604,28 @@ def test_load_route_warm_vision_on_vlm_and_noop_on_audio(audio_env):
     r_aud = client.post("/v1/models/parakeet-tdt-0.6b-v3/load?warm=true&warm_vision=true")
     assert r_aud.status_code == 200, r_aud.text
     assert r_aud.json()["warmed"] is True
+
+
+def test_voices_refuses_symlinks(audio_env, tmp_path):
+    client, _, fake_llm_router, _ = audio_env
+    base_dir = Path(
+        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-Base-bf16").config.model_path
+    )
+    wav = _make_wav(duration_s=0.5, sr=24000)
+    voices_dir = base_dir / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(wav)
+    (voices_dir / "sneaky.wav").symlink_to(outside)
+
+    r_post = client.post(
+        "/v1/audio/voices",
+        files={"file": ("sneaky.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "sneaky", "overwrite": "true"},
+    )
+    assert r_post.status_code == 400
+    assert "symlink" in r_post.json()["detail"].lower()
+
+    r_del = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/sneaky")
+    assert r_del.status_code == 400
+    assert outside.is_file()

@@ -671,10 +671,14 @@ class TestAlwaysOnOriginAndFramingGuards:
             res = client.get(path)
             assert res.headers.get("content-security-policy") == "frame-ancestors 'self'", path
             assert res.headers.get("x-frame-options") == "SAMEORIGIN", path
+            assert res.headers.get("x-content-type-options") == "nosniff", path
+            assert res.headers.get("referrer-policy") == "same-origin", path
 
         rebound = client.get("/v1/models", headers={"Host": "rebind.attacker.example:8000"})
         assert rebound.status_code == 403
         assert rebound.headers.get("content-security-policy") == "frame-ancestors 'self'"
+        assert rebound.headers.get("x-content-type-options") == "nosniff"
+        assert rebound.headers.get("referrer-policy") == "same-origin"
 
         monkeypatch.setenv("HEYLOOK_API_KEY", TEST_KEY)
         for path, hdrs in (
@@ -686,3 +690,21 @@ class TestAlwaysOnOriginAndFramingGuards:
             res = client.get(path, headers=hdrs)
             assert res.headers.get("content-security-policy") == "frame-ancestors 'self'", path
             assert res.headers.get("x-frame-options") == "SAMEORIGIN", path
+            assert res.headers.get("x-content-type-options") == "nosniff", path
+            assert res.headers.get("referrer-policy") == "same-origin", path
+
+    def test_login_rate_limits_repeated_failures_with_429(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        from heylook_llm.auth import LOGIN_RATE_LIMIT_MAX_FAILURES
+
+        monkeypatch.setenv("HEYLOOK_API_KEY", TEST_KEY)
+        hdrs = {"Origin": "http://testserver", "Accept": "application/json"}
+        for _ in range(LOGIN_RATE_LIMIT_MAX_FAILURES):
+            r = client.post("/login", headers=hdrs, json={"api_key": "wrong-key"})
+            assert r.status_code == 401
+
+        throttled = client.post("/login", headers=hdrs, json={"api_key": TEST_KEY})
+        assert throttled.status_code == 429
+        assert int(throttled.headers["retry-after"]) >= 1
+        assert throttled.json()["error"]["code"] == "login_rate_limited"

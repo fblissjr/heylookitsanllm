@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.319] - 2026-12-07
+
+Security and streaming proxy hardening: vendored `DOMPurify` update (CVE-2026-144292), `load_image` SSRF/size caps, child-process secret scrubbing, voice symlink guards, global security headers, `/login` rate limiting, and anti-buffering streaming headers.
+
+- **Frontend vendor update (`frontend/js/vendor/`)**:
+  - Updated `dompurify` `3.4.18 -> 3.5.1` (clears **CVE-2026-144292 / GHSA-hrxw-jjj6-2g2j**) and `marked` `18.2.0 -> 18.4.0` via `scripts/vendor_frontend.py --update`.
+- **SSRF & download-size hardening (`src/heylook_llm/utils.py`)**:
+  - Hardened `load_image` remote `http(s)` fetches to resolve hostnames and refuse non-public IPs (private, loopback, link-local, multicast, reserved, unspecified, IPv4-mapped IPv6) and embedded credentials across manual redirect hops (max 3), with a 25 MiB streaming cap (`MAX_REMOTE_IMAGE_BYTES`).
+- **Child-process secret scrubbing & voice symlink guards (`src/heylook_llm/auth.py`, `audio_router.py`, `providers/llama_server_provider.py`, `audio_api.py`)**:
+  - Exported `CHILD_ENV_STRIPPED_SECRETS` (`HEYLOOK_API_KEY`, `HEYLOOK_ADMIN_TOKEN`) and stripped them silently from `audio_worker` and `llama-server` child environments at spawn.
+  - Added symlink refusal and directory-containment checks (`_safe_voice_paths`) on `POST /v1/audio/voices` and `DELETE /v1/audio/voices/{model}/{name}`.
+- **Defense-in-depth HTTP headers, `/login` throttling & streaming proxy headers (`src/heylook_llm/auth.py`, `auth_api.py`, `host_check.py`, `messages_api.py`, `conversation_generate_api.py`, `audio_api.py`)**:
+  - Added `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` globally alongside `Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`.
+  - Added a bounded per-peer sliding-window `LoginRateLimiter` on `POST /login` (10 failures / 60 s -> `429 Too Many Requests` + `Retry-After`, cleared on successful login).
+  - Added `X-Accel-Buffering: no` and `Cache-Control: no-cache` / `no-store` to SSE (`/v1/messages`, `/v1/conversations/{id}/generate`) and streaming PCM (`/v1/audio/speech`) responses.
+
 ## [2.0.318] - 2026-12-07
 
 Wave 1 audio/LLM observability, MLX audio runtime overlays (`audio_runtime.py`), server-side named voice registry (`/v1/audio/voices`), bounded TTS knobs, `warm_vision=true`, and SQLite WAL hardening.

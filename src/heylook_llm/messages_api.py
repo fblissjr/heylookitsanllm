@@ -529,7 +529,11 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
                 ),
                 request_id, abort_event),
             media_type="text/event-stream",
-            headers={"X-Request-ID": request_id},
+            headers={
+                "X-Request-ID": request_id,
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
     else:
         # The case this exists for. Nothing is written to the connection until

@@ -1531,7 +1531,11 @@ class LlamaServerProvider(BaseProvider):
         # deliberately, and quietly editing the child's environment would be
         # its own invisible behaviour change. The ONE exception, and why it is
         # an exception, is at _ENV_STRIPPED_AT_SPAWN.
+        from ..auth import CHILD_ENV_STRIPPED_SECRETS
+
         child_env = os.environ.copy()
+        for secret_key in CHILD_ENV_STRIPPED_SECRETS:
+            child_env.pop(secret_key, None)
         for key in _ENV_STRIPPED_AT_SPAWN:
             stripped = child_env.pop(key, None)
             if stripped is not None:

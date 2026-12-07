@@ -552,3 +552,47 @@ class TestWave1AudioAdditions:
                     h.close()
             root.handlers[:] = orig_handlers
             root.setLevel(orig_level)
+
+    def test_audio_router_strips_server_auth_secrets_from_child_env(self, monkeypatch):
+        from heylook_llm import audio_router as ar_mod
+
+        captured_env = {}
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def _fake_popen(argv, *, env=None, **kwargs):
+            captured_env.update(env or {})
+            return _FakeProc()
+
+        monkeypatch.setenv("HEYLOOK_API_KEY", "hlk_super_secret_key")
+        monkeypatch.setenv("HEYLOOK_ADMIN_TOKEN", "admin_super_secret_token")
+        monkeypatch.setattr(ar_mod, "audio_runtime_available", lambda: True)
+        monkeypatch.setattr(ar_mod.subprocess, "Popen", _fake_popen)
+
+        router = ar_mod.AudioRouter(ready_timeout_s=0.05)
+        try:
+            router._ensure_worker_started()
+        except ar_mod.AudioWorkerError:
+            pass
+        finally:
+            router.shutdown()
+
+        assert "HEYLOOK_API_KEY" not in captured_env
+        assert "HEYLOOK_ADMIN_TOKEN" not in captured_env
+
+    def test_llama_server_strips_server_auth_secrets_without_logging_them(self):
+        import inspect
+        from heylook_llm.providers import llama_server_provider as lsp
+
+        src = inspect.getsource(lsp.LlamaServerProvider._load_once)
+        assert "CHILD_ENV_STRIPPED_SECRETS" in src
+        assert "HEYLOOK_API_KEY" not in lsp._ENV_STRIPPED_AT_SPAWN
+        assert "HEYLOOK_ADMIN_TOKEN" not in lsp._ENV_STRIPPED_AT_SPAWN

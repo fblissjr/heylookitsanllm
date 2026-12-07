@@ -24,9 +24,11 @@ from heylook_llm.auth import (
     format_clear_session_cookie,
     format_peer,
     format_session_cookie,
+    get_login_rate_limiter,
     get_session_store,
     is_https_scope,
     log_auth_failure,
+    peer_ip_from_scope,
     render_login_html,
     resolve_access_key,
     verify_api_key,
@@ -124,6 +126,35 @@ async def login_submit(request: Request) -> Response:
             headers={"Cache-Control": "no-store"},
         )
 
+    peer_ip = peer_ip_from_scope(request.scope)
+    limiter = get_login_rate_limiter()
+    retry_after = limiter.check(peer_ip)
+    if retry_after is not None:
+        log_auth_failure(request.scope, reason="login_rate_limited")
+        headers = {"Cache-Control": "no-store", "Retry-After": str(retry_after)}
+        msg = f"Too many failed sign-in attempts. Try again in {retry_after} seconds."
+        if _prefers_json(request):
+            return Response(
+                content=orjson.dumps({
+                    "detail": msg,
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "code": "login_rate_limited",
+                        "message": msg,
+                    },
+                }),
+                status_code=429,
+                media_type="application/json",
+                headers=headers,
+            )
+        return Response(
+            content=render_login_html(msg),
+            status_code=429,
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
     # Read bounded body so unauthenticated callers cannot stream unbounded bytes.
     chunks: list[bytes] = []
     total = 0
@@ -158,6 +189,7 @@ async def login_submit(request: Request) -> Response:
         submitted = values[0] if values else ""
 
     if not verify_api_key(submitted.strip(), state.key):
+        limiter.record_failure(peer_ip)
         log_auth_failure(request.scope, reason="invalid_login_key")
         if _prefers_json(request):
             return Response(
@@ -181,6 +213,7 @@ async def login_submit(request: Request) -> Response:
             headers={"Cache-Control": "no-store"},
         )
 
+    limiter.record_success(peer_ip)
     session_token = get_session_store().create(state.key)
     secure = is_https_scope(request.scope)
     cookie_header = format_session_cookie(session_token, secure=secure).decode("latin-1")

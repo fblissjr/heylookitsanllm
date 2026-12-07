@@ -678,6 +678,10 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         return StreamingResponse(
             _subscribe(run),
             media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
             # NOT an unconditional release any more: response cleanup now fires
             # while the run may still be going, and popping the claim there
             # would let a second POST start a rival generation into the same
