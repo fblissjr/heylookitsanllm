@@ -122,6 +122,7 @@ export async function runSequentialForks({
   stopOnError = true,
   onStartArm,
   onToken,
+  onThinking,
   onProgress,
   onRetryWait,
   onCompleteArm,
@@ -143,6 +144,7 @@ export async function runSequentialForks({
           signal,
           requestId: reqId,
           onToken: (delta, full) => onToken?.(i, delta, full),
+          onThinking: (delta, full) => onThinking?.(i, delta, full),
           onProgress: (prefill) => onProgress?.(i, prefill),
           onRetryWait: (wait, attempt) => onRetryWait?.(i, wait, attempt),
           onComplete: ({ content, thinking, usage, performance, aborted }) => {

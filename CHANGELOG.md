@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.327] - 2026-12-07
+
+Fix `/loom` second-pass audit bugs and UX gaps: multimodal empty-prefill framing (`substrates.js`), streaming `parseTupleRoll()` gating to prevent raw dict flashes, `thinking_budget_tokens` honoring without explicit `thinking: true`, auto-committing open `Edit / Split` text before Fork, preserving `Stopped` / partial-error status, clipboard image paste (`Cmd+V`), collapsible `<details>` thinking display, editable weave title, and a live `/loom` `Fork ×1` Chrome E2E check (`tests/e2e/run.mjs`).
+
 ## [2.0.326] - 2026-12-07
 
 Polish `/loom` edge cases from peer review: emit `type: "enabled"` on object-form `thinking` budgets (`substrates.js`), allow Arm Compare to continue remaining arms when one arm errors (`stopOnError` in `runner.js` / `app.js`), and clamp `buildReticleCrop()` crop size on sub-96 px images (`runner.js`).

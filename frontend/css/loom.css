@@ -51,6 +51,23 @@
   letter-spacing: 0.06em;
 }
 
+.loom-title-input {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  padding: 2px var(--space-2);
+  border-radius: var(--r-ctl);
+  width: 160px;
+}
+
+.loom-title-input:hover,
+.loom-title-input:focus {
+  border-color: var(--line-strong);
+  background: var(--bg);
+}
+
 .loom-header__center {
   display: flex;
   align-items: center;
@@ -352,6 +369,33 @@
 .loom-node__body--empty {
   color: var(--ink-faint);
   font-style: italic;
+}
+
+.loom-think {
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--bg);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.loom-think summary {
+  cursor: pointer;
+  padding: var(--space-1) var(--space-2);
+  font-weight: 500;
+}
+
+.loom-think pre {
+  margin: 0;
+  padding: var(--space-2);
+  border-top: 1px solid var(--line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  max-height: 220px;
+  overflow-y: auto;
 }
 
 .loom-node__bar {

@@ -151,6 +151,12 @@ test('substrates: frozen prefix stays byte-identical across seed rolls, honors l
   assert.equal(parsed.era, '1714');
   assert.equal(parsed.tone, 'matter-of-fact');
   assert.equal(parsed.text, '[03:14 UTC] Logged two crates on deck before the');
+  assert.equal(parsed.ready, true);
+
+  // Streaming mode suppresses raw dict syntax before "'seed': '" arrives
+  const partial = parseTupleRoll("matter-of-fact', 'se", s2.opener, { streaming: true });
+  assert.equal(partial.ready, false);
+  assert.equal(partial.text, '');
 });
 
 test('substrates: compileMessagesRequest builds deterministic multimodal prefill and voices turn', () => {
@@ -191,14 +197,25 @@ test('substrates: compileMessagesRequest builds deterministic multimodal prefill
   assert.equal(thinkReq.body.thinking, true);
   assert.equal(thinkReq.body.reasoning_effort, 'medium');
 
-  // Explicit thinking_budget_tokens emits strict Anthropic-shaped { type: 'enabled', budget_tokens }
+  // Explicit thinking_budget_tokens alone (without thinking: true) still emits { type: 'enabled', budget_tokens }
   const budgetRow = { ...vlmRow, capabilities: [...vlmRow.capabilities, 'thinking_budget'] };
   const budgetReq = compileMessagesRequest(w, child.id, {
     substrate: 'raw',
     modelRow: budgetRow,
-    baseParams: { thinking: true, thinking_budget_tokens: 512 },
+    baseParams: { thinking_budget_tokens: 512 },
   });
   assert.deepEqual(budgetReq.body.thinking, { type: 'enabled', budget_tokens: 512 });
+
+  // Empty-prefill with attached image uses multimodal visual cue (no <cmd>cat untitled.txt</cmd>)
+  const imgOnlyWeave = createWeave({ text: '' });
+  addImageBlock(imgOnlyWeave, imgOnlyWeave.rootId, SAMPLE_IMG, 'scene');
+  const imgReq = compileMessagesRequest(imgOnlyWeave, imgOnlyWeave.rootId, {
+    substrate: 'raw',
+    modelRow: vlmRow,
+  });
+  assert.equal(imgReq.body.messages.length, 1);
+  assert.doesNotMatch(imgReq.body.messages[0].content[1].text, /cat untitled\.txt/);
+  assert.match(imgReq.body.messages[0].content[1].text, /attached image/);
 
   // Seed rolls ALWAYS force thinking=false and strip reasoning_effort (v2.0.316)
   const seedReq = compileMessagesRequest(w, child.id, {

@@ -1184,7 +1184,7 @@ async function main() {
       assert(warm === 'none', `the strip stays open (${warm}) with nothing to load`);
     });
 
-    await suite.check('/loom sibling shell mounts cleanly with model list and substrates', async () => {
+    await suite.check('/loom sibling shell mounts, switches substrates, and runs a live Fork', async () => {
       await page.js(() => { location.href = '/loom'; });
       await page.waitFor(
         () => document.getElementById('loom-main')?.dataset?.mounted === 'loom',
@@ -1195,11 +1195,39 @@ async function main() {
         const tabs = [...document.querySelectorAll('.loom-seg__btn')].map((b) => b.dataset.substrate);
         document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
         const slots = document.querySelectorAll('.loom-slot').length;
+        document.querySelector('.loom-seg__btn[data-substrate="raw"]')?.click();
         return { opts: opts.length, tabs, slots };
       });
       assert(info.opts >= 1, 'expected at least one model in /loom selector');
       assert(info.tabs.join(',') === 'raw,voices,tuple', `unexpected substrates: ${info.tabs.join(',')}`);
       assert(info.slots === 3, `expected 3 tuple slots, got ${info.slots}`);
+
+      // Run a real Fork x1 generation on /loom against the isolated server
+      await page.js((m) => {
+        const sel = document.querySelector('.loom-model-select');
+        if (sel && [...sel.options].some((o) => o.value === m)) {
+          sel.value = m;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const countSel = document.querySelector('select[aria-label="Fork count"]');
+        if (countSel) {
+          countSel.value = '1';
+          countSel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const comp = document.querySelector('.loom-composer__input');
+        comp.value = 'By the third week of the quarantine, the harbormaster';
+        comp.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('.loom-composer .btn--primary').click();
+      }, MODEL);
+
+      await page.waitFor(
+        () => {
+          const gen = document.querySelector('article.loom-node--gen .loom-node__body');
+          const btn = document.querySelector('.loom-composer .btn--primary');
+          return Boolean(gen && gen.textContent.trim().length > 0 && btn?.textContent?.trim() === 'Fork');
+        },
+        '/loom live Fork x1 to complete',
+      );
     });
 
     await suite.check('no page error across the whole run', async () => {

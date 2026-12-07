@@ -107,6 +107,10 @@ const loomPage = createPage({
     document.addEventListener('keydown', onKeyDown);
     ctx.onTeardown(() => document.removeEventListener('keydown', onKeyDown));
 
+    const onPaste = (e) => handleDocumentPaste(ctx, e);
+    document.addEventListener('paste', onPaste);
+    ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
+
     const res = await api.listModels({ signal: ctx.signal }).catch((err) => {
       if (ctx.alive) showStatus(ctx, `Could not load models: ${err.message}`, true);
       return { data: [] };
@@ -170,8 +174,22 @@ function showStatus(ctx, text, isError = false) {
 
 function buildShell(ctx) {
   const s = ctx.state;
+  const headerLeft = document.querySelector('.loom-header__left');
   const headerCenter = document.getElementById('loom-header-center');
   const headerActions = document.getElementById('loom-header-actions');
+
+  s.titleInput = createEl('input', {
+    class: 'loom-title-input',
+    type: 'text',
+    'aria-label': 'Weave title',
+    placeholder: 'Untitled weave',
+    value: s.weave.title || '',
+  });
+  s.titleInput.addEventListener('input', () => {
+    s.weave.title = s.titleInput.value.trim() || 'Untitled weave';
+    s.scheduleSave();
+  });
+  headerLeft?.append(s.titleInput);
 
   s.modelSelect = createEl('select', { class: 'input loom-model-select', 'aria-label': 'Model' });
   s.modelSelect.addEventListener('change', () => {
@@ -320,6 +338,9 @@ function buildShell(ctx) {
 // ---------------------------------------------------------------------------
 
 function renderAll(ctx) {
+  if (ctx.state.titleInput && document.activeElement !== ctx.state.titleInput) {
+    ctx.state.titleInput.value = ctx.state.weave.title || '';
+  }
   renderSubbar(ctx);
   renderMedia(ctx);
   renderPath(ctx);
@@ -571,9 +592,16 @@ function renderPath(ctx) {
       ]);
       card.append(ta, actions);
     } else {
+      if (node.meta?.thinking) {
+        const thinkDetails = createEl('details', { class: 'loom-think' }, [
+          createEl('summary', {}, ['Thinking']),
+          createEl('pre', {}, [node.meta.thinking]),
+        ]);
+        card.append(thinkDetails);
+      }
       const body = createEl('div', {
         class: `loom-node__body${text ? '' : ' loom-node__body--empty'}`,
-      }, [text || (node.kind === 'root' ? 'Empty root — drop an image, roll a seed, or type below to begin…' : '(empty)')]);
+      }, [text || (node.kind === 'root' ? 'Empty root — drop/paste an image, roll a seed, or type below to begin…' : '(rolling…)')]);
       body.addEventListener('click', () => {
         if (s.weave.activeId !== node.id) {
           s.weave.activeId = node.id;
@@ -841,6 +869,17 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     return;
   }
 
+  // Commit any open inline Edit / Split editor before forking so edits are never lost.
+  if (s.editingNodeId) {
+    const openEditor = s.pathEl?.querySelector(
+      `article[data-node-id="${CSS.escape(s.editingNodeId)}"] .loom-node__editor`,
+    );
+    if (openEditor) {
+      setNodeText(s.weave, s.editingNodeId, openEditor.value);
+    }
+    s.editingNodeId = null;
+  }
+
   // If composer has text, append it as a human node first (or set root text if empty).
   const typed = s.composerInput.value;
   if (typed && !isSeedRoll) {
@@ -855,8 +894,11 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
 
   const parentId = s.weave.activeId;
   const activeNode = s.weave.nodes[parentId];
+  const pathHasImages = getPath(s.weave, parentId).some((n) => (n.blocks || []).some((b) => b.type === 'image'));
+  const pathHasText = Boolean(getPath(s.weave, parentId).map(nodeText).join('').trim());
+  const effectiveSeedRoll = isSeedRoll || (s.substrate === 'raw' && !pathHasText && !pathHasImages);
   const seedIntoEmptyRoot =
-    isSeedRoll &&
+    effectiveSeedRoll &&
     activeNode &&
     activeNode.id === s.weave.rootId &&
     !nodeText(activeNode).trim() &&
@@ -865,7 +907,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
 
   // Build reticle crops once per fork burst so every sibling shares identical image bytes.
   const extraImages = [];
-  if (s.attachReticleCrops && !isSeedRoll) {
+  if (s.attachReticleCrops && !effectiveSeedRoll) {
     const path = getPath(s.weave, parentId);
     for (const node of path) {
       for (const block of node.blocks || []) {
@@ -881,8 +923,8 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     }
   }
 
-  const count = isSeedRoll ? 1 : (countOverride ?? s.forkCount);
-  const usedSpeaker = s.substrate === 'voices' && !isSeedRoll
+  const count = effectiveSeedRoll ? 1 : (countOverride ?? s.forkCount);
+  const usedSpeaker = s.substrate === 'voices' && !effectiveSeedRoll
     ? s.nextSpeaker.replace(/^@+/, '').trim()
     : '';
   const activeLocks = {
@@ -910,7 +952,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
       armOverride: { model: armModelId, params: armParams },
       systemPrompt: s.systemPrompt,
       nextSpeaker: usedSpeaker,
-      isSeedRoll,
+      isSeedRoll: effectiveSeedRoll,
       tupleLocks: activeLocks,
       extraImages,
     });
@@ -929,6 +971,9 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
   showStatus(ctx, allWarnings.length ? allWarnings[0] : `Running ${specs.length} fork${specs.length > 1 ? 's' : ''}…`);
 
   const createdIds = [];
+  let wasAborted = false;
+  let okCount = 0;
+  let errCount = 0;
   try {
     await runSequentialForks({
       specs,
@@ -967,6 +1012,9 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
       onProgress: (i, prefill) => {
         showStatus(ctx, `Fork ${i + 1}/${specs.length} · prefill ${prefill.processed}/${prefill.total}…`);
       },
+      onThinking: (i) => {
+        showStatus(ctx, `Fork ${i + 1}/${specs.length} · thinking…`);
+      },
       onRetryWait: (i, wait) => {
         showStatus(ctx, `Fork ${i + 1}/${specs.length} · server busy, retrying in ${wait}s…`);
       },
@@ -975,20 +1023,22 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
         if (!id || !s.weave.nodes[id]) return;
         const spec = specs[i];
         if (spec.isSeedRoll) {
-          const parsed = parseTupleRoll(full, spec.opener);
-          setNodeText(s.weave, id, parsed.text);
+          const parsed = parseTupleRoll(full, spec.opener, { streaming: true });
+          if (parsed.ready) setNodeText(s.weave, id, parsed.text);
         } else {
           const prefix = usedSpeaker ? `\n@${usedSpeaker}: ` : '';
           setNodeText(s.weave, id, `${prefix}${full}`);
         }
         s.paint();
       },
-      onCompleteArm: (i, { content, usage, aborted }) => {
+      onCompleteArm: (i, { content, thinking, usage, aborted }) => {
         const id = createdIds[i];
         const spec = specs[i];
+        if (aborted) wasAborted = true;
+        else okCount += 1;
         if (id && s.weave.nodes[id]) {
           if (spec.isSeedRoll) {
-            const parsed = parseTupleRoll(content, spec.opener);
+            const parsed = parseTupleRoll(content, spec.opener, { streaming: false });
             setNodeText(s.weave, id, parsed.text);
             s.weave.nodes[id].meta.tuple = {
               form: parsed.form || activeLocks.form,
@@ -1002,11 +1052,12 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
             const prefix = usedSpeaker ? `\n@${usedSpeaker}: ` : '';
             setNodeText(s.weave, id, `${prefix}${content}`);
           }
+          if (thinking) s.weave.nodes[id].meta.thinking = thinking;
           s.weave.nodes[id].meta.usage = usage;
         }
-        if (aborted) showStatus(ctx, 'Stopped — partial text kept.');
       },
       onErrorArm: (i, err) => {
+        errCount += 1;
         showStatus(ctx, `Fork ${i + 1} failed: ${err.message}`, true);
       },
     });
@@ -1017,11 +1068,27 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
       s.forkBtn.textContent = 'Fork';
       s.scheduleSave();
       renderAll(ctx);
-      if (!s.statusEl.classList.contains('loom-status--error')) {
-        showStatus(ctx, `Done (${createdIds.filter(Boolean).length} branch${createdIds.length > 1 ? 'es' : ''}).`);
+      if (wasAborted) {
+        showStatus(ctx, 'Stopped — partial text kept.');
+      } else if (errCount > 0 && okCount > 0) {
+        showStatus(ctx, `Done (${okCount} ok, ${errCount} failed).`, true);
+      } else if (errCount === 0) {
+        showStatus(ctx, `Done (${okCount} branch${okCount === 1 ? '' : 'es'}).`);
       }
     }
   }
+}
+
+function handleDocumentPaste(ctx, e) {
+  if (e.target instanceof Element && e.target.closest('.drawer')) return;
+  const items = [...(e.clipboardData?.items || [])];
+  const files = items
+    .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  if (!files.length) return;
+  e.preventDefault();
+  attachImageFiles(ctx, files, 'scene');
 }
 
 function stopRun(ctx) {

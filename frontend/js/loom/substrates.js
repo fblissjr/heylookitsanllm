@@ -97,7 +97,7 @@ export function buildSeedPrompt({ locks = {}, rng = Math.random } = {}) {
   return { prompt, opener, userTurn, locks: { form, era, tone } };
 }
 
-export function parseTupleRoll(rawOutput, opener = "{'form': '") {
+export function parseTupleRoll(rawOutput, opener = "{'form': '", { streaming = false } = {}) {
   const combined = `${opener}${String(rawOutput ?? '')}`;
   let cut = combined.length;
   for (const tok of SEED_STOP_TOKENS) {
@@ -112,8 +112,10 @@ export function parseTupleRoll(rawOutput, opener = "{'form': '") {
   const seedMarker = line.match(/'seed'\s*:\s*'/);
 
   let text = '';
+  let ready = false;
   if (seedMarker && seedMarker.index !== undefined) {
     text = line.slice(seedMarker.index + seedMarker[0].length);
+    ready = true;
   } else if (opener.endsWith("'seed': '")) {
     text = String(rawOutput ?? '');
     let seedCut = text.length;
@@ -122,7 +124,8 @@ export function parseTupleRoll(rawOutput, opener = "{'form': '") {
       if (idx !== -1 && idx < seedCut) seedCut = idx;
     }
     text = text.slice(0, seedCut);
-  } else {
+    ready = true;
+  } else if (!streaming) {
     text = String(rawOutput ?? '').trim();
   }
 
@@ -131,6 +134,7 @@ export function parseTupleRoll(rawOutput, opener = "{'form': '") {
     era: eraMatch ? eraMatch[1].trim() : '',
     tone: toneMatch ? toneMatch[1].trim() : '',
     text: text.replace(/\\n/g, '\n').trim(),
+    ready,
   };
 }
 
@@ -329,7 +333,10 @@ export function compileMessagesRequest(
     mergedRawParams.thinking === true ||
     mergedRawParams.enable_thinking === true ||
     (mergedRawParams.thinking && typeof mergedRawParams.thinking === 'object' && mergedRawParams.thinking.type === 'enabled') ||
-    Boolean(mergedRawParams.reasoning_effort);
+    Boolean(mergedRawParams.reasoning_effort) ||
+    (mergedRawParams.thinking_budget_tokens !== null &&
+      mergedRawParams.thinking_budget_tokens !== undefined &&
+      mergedRawParams.thinking_budget_tokens !== '');
   const explicitThinkingOff =
     mergedRawParams.thinking === false ||
     mergedRawParams.enable_thinking === false ||
@@ -378,9 +385,10 @@ export function compileMessagesRequest(
 
   if (substrate === 'voices') {
     sys = sys || VOICES_SYSTEM;
-    userText = visualNote
-      ? `${visualNote}\nContinue the transcript.`
+    const defaultPrompt = !prefill.trim() && wireImages.length > 0
+      ? 'Start a concise multi-speaker observation thread (@handle:) grounded strictly in the attached image(s), with zero assistant preamble.'
       : 'Continue the transcript.';
+    userText = [visualNote, defaultPrompt].filter(Boolean).join('\n');
     const speaker = String(nextSpeaker || '').replace(/^@+/, '').trim();
     if (speaker) {
       const sep = prefill && !prefill.endsWith('\n') ? '\n' : '';
@@ -392,10 +400,16 @@ export function compileMessagesRequest(
     const tupleNote = activeTuple
       ? `[${[activeTuple.form, activeTuple.era, activeTuple.tone].filter(Boolean).join(' · ')}]`
       : '';
-    userText = [tupleNote, visualNote, '<cmd>cat untitled.txt</cmd>'].filter(Boolean).join('\n');
+    const cue = !prefill.trim() && wireImages.length > 0
+      ? 'Write an immediate, concrete opening fragment grounded strictly in the attached image(s), with zero assistant preamble or framing.'
+      : '<cmd>cat untitled.txt</cmd>';
+    userText = [tupleNote, visualNote, cue].filter(Boolean).join('\n');
   } else {
     sys = sys || RAW_CONTINUE_SYSTEM;
-    userText = [visualNote, '<cmd>cat untitled.txt</cmd>'].filter(Boolean).join('\n');
+    const cue = !prefill.trim() && wireImages.length > 0
+      ? 'Write an immediate, concrete opening fragment grounded strictly in the attached image(s), with zero assistant preamble or framing.'
+      : '<cmd>cat untitled.txt</cmd>';
+    userText = [visualNote, cue].filter(Boolean).join('\n');
   }
 
   const userContent = wireImages.length
