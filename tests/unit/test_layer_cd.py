@@ -15,6 +15,7 @@ from heylook_llm.conversation_generate_api import _build_chat_request
 from heylook_llm.providers.base import InvalidGenerationRequest
 from heylook_llm.providers.common.layer_cd import (
     _LayerContrastProxy,
+    _resolve_default_ref_layer,
     checkpoint_supports_layer_contrast,
     default_ref_layer_index,
     model_supports_layer_contrast,
@@ -109,6 +110,26 @@ class TestLayerContrastDetection:
         assert default_ref_layer_index(32) == 23
         assert default_ref_layer_index(24) == 17
         assert default_ref_layer_index(4) == 2
+
+    def test_resolve_default_ref_layer_snaps_hybrid_to_non_linear_attention(self):
+        qwen4_hybrid = SimpleNamespace(
+            model=SimpleNamespace(
+                layers=[SimpleNamespace(is_linear=(i % 4 != 3)) for i in range(40)]
+            )
+        )
+        assert _resolve_default_ref_layer(qwen4_hybrid, 40) == 27
+
+        qwen35_hybrid = SimpleNamespace(
+            model=SimpleNamespace(
+                layers=[SimpleNamespace(is_linear=(i % 4 != 3)) for i in range(24)]
+            )
+        )
+        assert _resolve_default_ref_layer(qwen35_hybrid, 24) == 15
+
+        gemma4_plain = SimpleNamespace(
+            model=SimpleNamespace(layers=[object() for _ in range(30)])
+        )
+        assert _resolve_default_ref_layer(gemma4_plain, 30) == 21
 
     def test_checkpoint_supports_known_non_looped_families(self, tmp_path):
         for name, cfg in (

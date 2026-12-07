@@ -91,6 +91,38 @@ def default_ref_layer_index(
     return max(0, min(num_layers - 2, int(round(num_layers * depth)) - 1))
 
 
+def _resolve_default_ref_layer(
+    lm: Any,
+    num_layers: int,
+    depth: float = DEFAULT_LAYER_CONTRAST_DEPTH,
+) -> int:
+    """Pick the default premature layer, snapping hybrid models onto full/QSA attention.
+
+    On hybrid linear/attention architectures (Qwen4 GDN+QSA, Qwen3.5 GDN+FA) whose
+    inner layers declare ``is_linear``, landing on a linear recurrent layer produces
+    a weaker contrast baseline than tapping the nearest non-linear attention layer
+    (e.g. L27 instead of L29 on 40-layer Qwen4). Pure-attention models keep ``base``.
+    """
+    base = default_ref_layer_index(num_layers, depth)
+    inner_layers = getattr(getattr(lm, "model", None), "layers", None)
+    if inner_layers is None:
+        return base
+    try:
+        if len(inner_layers) != num_layers:
+            return base
+    except TypeError:
+        return base
+    if getattr(inner_layers[base], "is_linear", None) is not True:
+        return base
+    non_linear = [
+        idx for idx in range(num_layers - 1)
+        if getattr(inner_layers[idx], "is_linear", None) is False
+    ]
+    if not non_linear:
+        return base
+    return min(non_linear, key=lambda idx: (abs(idx - base), idx))
+
+
 def _config_file_stamp(model_path: str) -> tuple[int | None, int | None]:
     try:
         st = (Path(model_path) / "config.json").stat()
@@ -329,7 +361,7 @@ def forward_layer_contrast(
     num_layers = _resolve_layer_count(lm)
     assert num_layers is not None
     target_ref = (
-        default_ref_layer_index(num_layers)
+        _resolve_default_ref_layer(lm, num_layers)
         if ref_layer is None
         else max(0, min(num_layers - 2, int(ref_layer)))
     )

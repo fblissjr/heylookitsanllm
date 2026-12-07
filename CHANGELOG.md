@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.315] - 2026-12-06
+
+Snap Layer Contrastive Decoding (`layer_contrast` / DoLa) default premature layer onto the nearest non-linear attention layer for hybrid linear/attention MLX models (`layer_cd.py`).
+
+- **Hybrid-aware default `ref_layer` (`src/heylook_llm/providers/common/layer_cd.py`, `docs/wiki/providers_architecture.md`, `tests/unit/test_layer_cd.py`)**:
+  - Added `_resolve_default_ref_layer`: on hybrid models whose inner layers declare `is_linear` (e.g. Qwen4 GDN+QSA, Qwen3.5 GDN+FA), snaps the ~75% depth default off linear recurrent layers onto the nearest non-linear attention layer (breaking ties slightly earlier: `L29 -> L27` on 40-layer Qwen4, `L17 -> L15` on 24-layer Qwen3.5), while leaving pure-attention models (Gemma 4, Llama, DeepSeek) unchanged.
+  - Motivated by live GPU `ref_layer` sweeps on `Qwen4-35B-A3B-MLX-8bit` and `gemma-4-26B-A4B-it-8bit`, where QSA layers outperformed GDN `L29` on both factual accuracy and creative novelty.
+  - Verification: `tests/unit/test_layer_cd.py` + `tests/unit/test_loop_cd.py` (25/25), `scripts/syntax_check.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean; Chrome E2E `tests/e2e/run.mjs` (33/33) green.
+
 ## [2.0.314] - 2026-12-06
 
 Revert regressive custom Qwen4 RMSNorm Metal kernel while retaining `bind_qwen4_hc_fused_down_inject` (`qwen3_5_runtime.py`).
