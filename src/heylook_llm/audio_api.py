@@ -9,8 +9,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import logging
 import mimetypes
+import os
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -25,8 +28,10 @@ from .audio_models import (
     audio_info,
     audio_runtime_available,
     resolve_tts_voice,
+    validate_voice_name,
 )
 from .audio_router import AudioRouter, AudioWorkerError
+from .audio_worker import decode_wav_bytes
 from .capabilities import config_dict
 from .observability import record_event
 from .perf_collector import AudioEvent, get_perf_collector
@@ -34,11 +39,14 @@ from .providers.abort import AbortEvent
 from .request_registry import get_request_registry, resolve_request_id, track_request
 from .schema.audio import (
     MAX_REF_AUDIO_BYTES,
+    MAX_REF_TEXT_CHARS,
     MAX_STT_AUDIO_BYTES,
     AudioRefSource,
     SpeechRequest,
     TranscriptionPerformance,
     TranscriptionResponse,
+    VoiceDeleteResponse,
+    VoiceRegisterResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -143,6 +151,10 @@ async def create_transcription(
 
     model_path = str(Path(str(cfg["model_path"])).expanduser())
     started = time.perf_counter()
+    logger.debug(
+        "[AUDIO] STT start %s model=%s bytes=%d lang=%s",
+        request_id, model, len(raw), language,
+    )
     try:
         with track_request(request_id, abort):
             result = await audio_router.transcribe(
@@ -153,20 +165,44 @@ async def create_transcription(
                 language=(language.strip() or None) if isinstance(language, str) else None,
             )
     except AudioWorkerError as exc:
+        err_ms = (time.perf_counter() - started) * 1000.0
+        logger.warning(
+            "[AUDIO] STT error %s model=%s status=%d (%.1fms): %s",
+            request_id, model, exc.status_code, err_ms, exc.detail,
+        )
         get_perf_collector().record_audio_event(AudioEvent(
             timestamp=time.time(),
             kind="stt",
             model=model,
             success=False,
-            latency_ms=(time.perf_counter() - started) * 1000.0,
+            latency_ms=err_ms,
         ))
+        record_event(
+            "audio_error",
+            tier="events",
+            min_level="minimal",
+            source="audio",
+            fields={
+                "request_id": request_id,
+                "kind": "stt",
+                "model": model,
+                "status": exc.status_code,
+                "latency_ms": round(err_ms, 2),
+                "error": str(exc.detail)[:200],
+            },
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     perf = result.get("performance") or {}
+    timings = result.get("timings") or {}
     latency_ms = float(perf.get("latency_ms", (time.perf_counter() - started) * 1000.0))
     rtf = float(perf.get("rtf", 0.0))
     duration_s = float(result.get("duration_s", 0.0))
     memory_mb = float(result.get("memory_mb") or 0.0)
+    logger.info(
+        "[AUDIO] STT %s model=%s dur=%.2fs latency=%.1fms rtf=%.3f rss=%.0fMB",
+        request_id, model, duration_s, latency_ms, rtf, memory_mb,
+    )
 
     get_perf_collector().record_audio_event(AudioEvent(
         timestamp=time.time(),
@@ -191,6 +227,22 @@ async def create_transcription(
             "latency_ms": latency_ms,
             "rtf": rtf,
             "memory_mb": memory_mb,
+        },
+    )
+    record_event(
+        "audio_trace",
+        tier="events",
+        min_level="debug",
+        source="audio",
+        fields={
+            "request_id": request_id,
+            "kind": "stt",
+            "model": model,
+            "wav_bytes": len(raw),
+            "duration_s": duration_s,
+            "latency_ms": latency_ms,
+            "rtf": rtf,
+            **{k: timings[k] for k in ("decode_ms", "lock_wait_ms", "resample_ms", "infer_ms") if k in timings},
         },
     )
 
@@ -293,7 +345,24 @@ async def create_speech(body: SpeechRequest, request: Request):
     abort.set_abort_callback(lambda: audio_router.cancel_request_sync(request_id))
 
     effective_ref_text = body.ref_text if body.ref_text is not None else resolved_voice["ref_text"]
+    effective_interval = (
+        float(body.streaming_interval)
+        if body.streaming_interval is not None
+        else DEFAULT_TTS_STREAMING_INTERVAL_S
+    )
+    effective_language = body.language.strip() if body.language is not None else None
     started = time.perf_counter()
+    logger.debug(
+        "[AUDIO] TTS start %s model=%s mode=%s stream=%s fmt=%s chars=%d interval=%.2fs lang=%s",
+        request_id,
+        body.model,
+        resolved_voice["mode"],
+        body.stream,
+        body.response_format,
+        len(body.input),
+        effective_interval,
+        effective_language,
+    )
 
     # Register BEFORE opening the worker stream so DELETE /v1/requests/{id}
     # can cancel even while loading or awaiting the first codec step.
@@ -313,18 +382,41 @@ async def create_speech(body: SpeechRequest, request: Request):
             instruct=body.instruct.strip() if body.instruct is not None else None,
             response_format=body.response_format,
             stream=body.stream,
-            streaming_interval=DEFAULT_TTS_STREAMING_INTERVAL_S,
+            streaming_interval=effective_interval,
+            language=effective_language,
+            temperature=body.temperature,
+            top_p=body.top_p,
+            repetition_penalty=body.repetition_penalty,
         )
     except AudioWorkerError as exc:
         registry.unregister(request_id, abort)
+        err_ms = (time.perf_counter() - started) * 1000.0
+        logger.warning(
+            "[AUDIO] TTS open error %s model=%s status=%d (%.1fms): %s",
+            request_id, body.model, exc.status_code, err_ms, exc.detail,
+        )
         get_perf_collector().record_audio_event(AudioEvent(
             timestamp=time.time(),
             kind="tts",
             model=body.model,
             success=False,
-            latency_ms=(time.perf_counter() - started) * 1000.0,
+            latency_ms=err_ms,
             was_streaming=body.stream,
         ))
+        record_event(
+            "audio_error",
+            tier="events",
+            min_level="minimal",
+            source="audio",
+            fields={
+                "request_id": request_id,
+                "kind": "tts",
+                "model": body.model,
+                "status": exc.status_code,
+                "latency_ms": round(err_ms, 2),
+                "error": str(exc.detail)[:200],
+            },
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except Exception:
         registry.unregister(request_id, abort)
@@ -381,6 +473,19 @@ async def create_speech(body: SpeechRequest, request: Request):
                     or ((total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0)
                 )
                 memory_mb = float(summary.get("memory_mb") or 0.0)
+                logger.info(
+                    "[AUDIO] TTS %s model=%s stream=True ttfa=%.1fms total=%.1fms dur=%.2fs "
+                    "rtf=%.3f cancelled=%s voice_cache=%s rss=%.0fMB",
+                    request_id,
+                    body.model,
+                    ttfa_ms,
+                    total_ms,
+                    audio_s,
+                    rtf,
+                    not ok,
+                    summary.get("voice_cache", "na"),
+                    memory_mb,
+                )
                 get_perf_collector().record_audio_event(AudioEvent(
                     timestamp=time.time(),
                     kind="tts",
@@ -408,6 +513,25 @@ async def create_speech(body: SpeechRequest, request: Request):
                         "audio_duration_s": round(audio_s, 4),
                         "rtf": round(rtf, 4),
                         "memory_mb": memory_mb,
+                        "cancelled": not ok,
+                    },
+                )
+                record_event(
+                    "audio_trace",
+                    tier="events",
+                    min_level="debug",
+                    source="audio",
+                    fields={
+                        "request_id": request_id,
+                        "kind": "tts",
+                        "model": body.model,
+                        "voice_mode": resolved_voice["mode"],
+                        "stream": True,
+                        "ttfa_ms": round(ttfa_ms, 2),
+                        "total_ms": round(total_ms, 2),
+                        "chunks": int(summary.get("chunks") or 0),
+                        "lock_wait_ms": float(summary.get("lock_wait_ms") or 0.0),
+                        "voice_cache": str(summary.get("voice_cache") or "na"),
                         "cancelled": not ok,
                     },
                 )
@@ -486,3 +610,185 @@ async def create_speech(body: SpeechRequest, request: Request):
 
     media_type = "audio/wav" if body.response_format == "wav" else "audio/pcm"
     return Response(content=out_bytes, media_type=media_type, headers=base_headers)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@audio_api_router.post(
+    "/voices",
+    response_model=VoiceRegisterResponse,
+    summary="Register Named Voice",
+    description=(
+        "Upload a reference WAV clip (and optional ref_text transcript) once under "
+        "`<model_dir>/voices/<name>.wav` so subsequent `/v1/audio/speech` calls can "
+        "reference it by `voice='<name>'` with zero per-clause base64 upload. "
+        "Automatically invalidates any cached voice tensors in the audio worker."
+    ),
+)
+async def register_voice(
+    request: Request,
+    model: str = Form(...),
+    name: str = Form(...),
+    file: UploadFile = File(...),
+    ref_text: Optional[str] = Form(default=None),
+    overwrite: bool = Form(default=True),
+):
+    router = request.app.state.router_instance
+    model_config = router.app_config.get_model_config(model)
+    if model_config is None:
+        raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
+
+    cfg = config_dict(model_config.config)
+    info = audio_info(model_config.provider, cfg)
+    if info is None or info.get("kind") != "tts":
+        raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
+    if not info.get("supports_ref_audio"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Model {model!r} does not support ref_audio voice cloning",
+        )
+
+    try:
+        clean_name = validate_voice_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    clean_ref_text: Optional[str] = None
+    if ref_text is not None:
+        stripped = ref_text.strip()
+        if not stripped:
+            raise HTTPException(status_code=422, detail="ref_text must not be blank when provided")
+        if len(stripped) > MAX_REF_TEXT_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"ref_text exceeds {MAX_REF_TEXT_CHARS} character limit",
+            )
+        clean_ref_text = stripped
+
+    raw = await file.read(MAX_REF_AUDIO_BYTES + 1)
+    if not raw:
+        raise HTTPException(status_code=422, detail="Uploaded voice audio file is empty")
+    if len(raw) > MAX_REF_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Uploaded voice audio exceeds {MAX_REF_AUDIO_BYTES // (1024 * 1024)} MiB limit",
+        )
+    if not _looks_like_wav(raw):
+        raise HTTPException(status_code=422, detail="Voice audio file must be a valid RIFF/WAVE clip")
+
+    try:
+        samples, sample_rate = await asyncio.to_thread(decode_wav_bytes, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if samples.size == 0 or sample_rate <= 0:
+        raise HTTPException(status_code=422, detail="Voice audio contains no samples")
+    duration_s = round(float(samples.size) / float(sample_rate), 4)
+
+    model_dir = Path(str(cfg["model_path"])).expanduser()
+    voices_dir = model_dir / "voices"
+    wav_path = voices_dir / f"{clean_name}.wav"
+    txt_path = voices_dir / f"{clean_name}.txt"
+
+    existed = wav_path.is_file()
+    if existed and not overwrite:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Voice {clean_name!r} already exists on {model!r} (set overwrite=true to replace)",
+        )
+
+    await asyncio.to_thread(_atomic_write_bytes, wav_path, raw)
+    if clean_ref_text is not None:
+        await asyncio.to_thread(_atomic_write_bytes, txt_path, clean_ref_text.encode("utf-8"))
+    elif txt_path.is_file():
+        try:
+            txt_path.unlink()
+        except OSError:
+            pass
+
+    audio_router = get_audio_router(request)
+    if hasattr(audio_router, "invalidate_voice"):
+        await audio_router.invalidate_voice(model_id=model, ref_audio_path=str(wav_path))
+
+    sha256 = hashlib.sha256(raw).hexdigest()
+    request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
+    logger.info(
+        "[AUDIO] Registered voice %r on %r (%d bytes, %.2fs, %dHz, ref_text=%s, overwrite=%s)",
+        clean_name, model, len(raw), duration_s, sample_rate, clean_ref_text is not None, existed,
+    )
+    body = VoiceRegisterResponse(
+        model=model,
+        name=clean_name,
+        bytes=len(raw),
+        duration_s=duration_s,
+        sample_rate=int(sample_rate),
+        has_ref_text=clean_ref_text is not None,
+        sha256=sha256,
+    )
+    return Response(
+        content=body.model_dump_json(),
+        status_code=200 if existed else 201,
+        media_type="application/json",
+        headers={"X-Request-ID": request_id},
+    )
+
+
+@audio_api_router.delete(
+    "/voices/{model}/{name}",
+    response_model=VoiceDeleteResponse,
+    summary="Delete Named Voice",
+    description="Delete a server-side named voice (`<model_dir>/voices/<name>.wav` and optional `.txt`) and evict it from the audio worker cache.",
+)
+async def delete_voice(model: str, name: str, request: Request):
+    router = request.app.state.router_instance
+    model_config = router.app_config.get_model_config(model)
+    if model_config is None:
+        raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
+
+    cfg = config_dict(model_config.config)
+    info = audio_info(model_config.provider, cfg)
+    if info is None or info.get("kind") != "tts":
+        raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
+
+    try:
+        clean_name = validate_voice_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    model_dir = Path(str(cfg["model_path"])).expanduser()
+    wav_path = model_dir / "voices" / f"{clean_name}.wav"
+    txt_path = model_dir / "voices" / f"{clean_name}.txt"
+    if not wav_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found on {model!r}")
+
+    wav_path.unlink()
+    if txt_path.is_file():
+        try:
+            txt_path.unlink()
+        except OSError:
+            pass
+
+    audio_router = get_audio_router(request)
+    if hasattr(audio_router, "invalidate_voice"):
+        await audio_router.invalidate_voice(model_id=model, ref_audio_path=str(wav_path))
+
+    request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
+    logger.info("[AUDIO] Deleted voice %r from %r", clean_name, model)
+    body = VoiceDeleteResponse(deleted=True, model=model, name=clean_name)
+    return Response(
+        content=body.model_dump_json(),
+        media_type="application/json",
+        headers={"X-Request-ID": request_id},
+    )

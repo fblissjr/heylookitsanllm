@@ -40,6 +40,7 @@ class _StubAudioRouter:
     def __init__(self):
         self.loaded: set[str] = set()
         self.cancelled_ids: list[str] = []
+        self.invalidated_voices: list[tuple[str, str]] = []
         self.last_speech_kwargs: dict | None = None
         self.last_transcribe_kwargs: dict | None = None
         self.cancel_events: dict[str, threading.Event] = {}
@@ -56,6 +57,10 @@ class _StubAudioRouter:
         if ev is not None:
             ev.set()
         self.release_stream.set()
+        return True
+
+    async def invalidate_voice(self, *, model_id: str, ref_audio_path: str) -> bool:
+        self.invalidated_voices.append((model_id, ref_audio_path))
         return True
 
     def collect_metrics_sync(self) -> dict:
@@ -312,7 +317,7 @@ def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
     "payload,expected_status",
     [
         # Extra unknown field -> 422
-        ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "temperature": 0.5}, 422),
+        ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "unknown_extra": 0.5}, 422),
         # Local filesystem path string for ref_audio -> 422
         ({"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "hi", "ref_audio": "/etc/passwd"}, 422),
         # file:// URL for ref_audio -> 422
@@ -467,3 +472,133 @@ def test_audio_routes_inherit_access_gate(audio_env, monkeypatch):
         files={"file": ("a.wav", _make_wav(), "audio/wav")},
         data={"model": "parakeet-tdt-0.6b-v3"},
     ).status_code == 401
+    assert client.post(
+        "/v1/audio/voices",
+        files={"file": ("v.wav", _make_wav(sr=24000), "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon"},
+    ).status_code == 401
+    assert client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon").status_code == 401
+
+
+def test_named_voice_registry_lifecycle_and_validation(audio_env):
+    client, stub_audio, _, _ = audio_env
+    wav = _make_wav(duration_s=0.5, sr=24000)
+
+    # 1. Create new named voice on Base (supports_ref_audio=True)
+    r1 = client.post(
+        "/v1/audio/voices",
+        files={"file": ("dragon.wav", wav, "audio/wav")},
+        data={
+            "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "name": "dragon_penny",
+            "ref_text": "Hello from the dragon cave.",
+        },
+        headers={"X-Request-ID": "th-voice-1"},
+    )
+    assert r1.status_code == 201, r1.text
+    assert r1.headers.get("x-request-id") == "th-voice-1"
+    body1 = r1.json()
+    assert body1["name"] == "dragon_penny"
+    assert body1["sample_rate"] == 24000
+    assert body1["has_ref_text"] is True
+    assert len(body1["sha256"]) == 64
+    assert any(m == "Qwen3-TTS-12Hz-1.7B-Base-bf16" and p.endswith("dragon_penny.wav") for m, p in stub_audio.invalidated_voices)
+
+    # 2. Immediately discoverable in GET /v1/models
+    models = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
+    assert "dragon_penny" in models["Qwen3-TTS-12Hz-1.7B-Base-bf16"]["engine"]["audio"]["voices"]
+
+    # 3. Overwrite=false returns 409; overwrite=true returns 200
+    r_conflict = client.post(
+        "/v1/audio/voices",
+        files={"file": ("dragon.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny", "overwrite": "false"},
+    )
+    assert r_conflict.status_code == 409
+
+    r_over = client.post(
+        "/v1/audio/voices",
+        files={"file": ("dragon.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny", "overwrite": "true"},
+    )
+    assert r_over.status_code == 200
+    assert r_over.json()["has_ref_text"] is False
+
+    # 4. Rejects non-cloning CustomVoice, bad slugs, and non-WAV bytes with 422
+    assert client.post(
+        "/v1/audio/voices",
+        files={"file": ("x.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", "name": "ok_name"},
+    ).status_code == 422
+    assert client.post(
+        "/v1/audio/voices",
+        files={"file": ("x.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "../escape"},
+    ).status_code == 422
+    assert client.post(
+        "/v1/audio/voices",
+        files={"file": ("x.wav", b"not-a-wav", "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "ok_name"},
+    ).status_code == 422
+
+    # 5. Delete removes voice and returns 404 on second delete
+    d1 = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon_penny")
+    assert d1.status_code == 200, d1.text
+    assert d1.json() == {"deleted": True, "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny"}
+    assert client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon_penny").status_code == 404
+
+
+def test_speech_forwards_bounded_tuning_knobs_and_request_id(audio_env):
+    client, stub_audio, _, _ = audio_env
+    res = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Hello world.",
+            "voice": "Vivian",
+            "language": "english",
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "repetition_penalty": 1.2,
+            "streaming_interval": 0.08,
+        },
+        headers={"X-Request-ID": "th-turn42-tts-c0"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.headers.get("x-request-id") == "th-turn42-tts-c0"
+    assert stub_audio.last_speech_kwargs["request_id"] == "th-turn42-tts-c0"
+    assert stub_audio.last_speech_kwargs["language"] == "english"
+    assert stub_audio.last_speech_kwargs["temperature"] == pytest.approx(0.7)
+    assert stub_audio.last_speech_kwargs["top_p"] == pytest.approx(0.9)
+    assert stub_audio.last_speech_kwargs["repetition_penalty"] == pytest.approx(1.2)
+    assert stub_audio.last_speech_kwargs["streaming_interval"] == pytest.approx(0.08)
+
+
+def test_load_route_warm_vision_on_vlm_and_noop_on_audio(audio_env):
+    client, _, fake_llm_router, _ = audio_env
+    vision_requests = []
+
+    class _FakeVLMProvider:
+        is_vlm = True
+        embedding = False
+        is_diffusion = False
+
+        def create_chat_completion(self, req):
+            vision_requests.append(req)
+            yield SimpleNamespace(text="ok", generation_tokens=1)
+
+    fake_llm_router.get_provider = lambda mid: _FakeVLMProvider()
+
+    r_vlm = client.post("/v1/models/Qwen4-35B-A3B-MLX-8bit/load?warm=true&warm_vision=true")
+    assert r_vlm.status_code == 200, r_vlm.text
+    data = r_vlm.json()
+    assert data["warmed"] is True
+    assert data["warmed_vision"] is True
+    assert isinstance(data["warm_vision_ms"], int)
+    assert len(vision_requests) == 2  # 1 text warm + 1 vision warm
+    assert isinstance(vision_requests[1].messages[0].content, list)
+
+    # Audio models accept warm_vision=true as a clean no-op
+    r_aud = client.post("/v1/models/parakeet-tdt-0.6b-v3/load?warm=true&warm_vision=true")
+    assert r_aud.status_code == 200, r_aud.text
+    assert r_aud.json()["warmed"] is True

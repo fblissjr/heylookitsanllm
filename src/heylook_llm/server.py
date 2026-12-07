@@ -264,6 +264,7 @@ def main():
     root_logger.addHandler(console_handler)
 
     # File handler (optional)
+    file_log_path: str | None = None
     if args.file_log_level:
         # Create log directory if it doesn't exist
         log_dir = Path(args.log_dir)
@@ -273,6 +274,7 @@ def main():
         log_file = (
             log_dir / f"heylookllm_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
         )
+        file_log_path = str(log_file)
 
         # Set up rotating file handler
         file_level = getattr(logging, args.file_log_level.upper())
@@ -291,6 +293,12 @@ def main():
         logging.info(f"File logging enabled: {log_file} (level: {args.file_log_level})")
     else:
         logging.info("File logging disabled (use --file-log-level to enable)")
+
+    audio_log_config = {
+        "console_level": args.log_level.upper(),
+        "file_level": args.file_log_level.upper() if args.file_log_level else None,
+        "file_path": file_log_path,
+    }
 
     # Log uvloop status
     if HAS_UVLOOP:
@@ -344,8 +352,9 @@ def main():
     # Use the app from api.py directly (single source of truth for endpoints)
     from heylook_llm.api import app
 
-    # Attach router to app state
+    # Attach router and audio log config to app state
     app.state.router_instance = router
+    app.state.audio_log_config = audio_log_config
 
     # Log disk usage of persistent storage
     _log_disk_usage(args)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import io
 import json
 import logging
@@ -222,9 +223,27 @@ class AudioWorkerEngine:
             ev = self._cancel_events.get(request_id)
             if ev is not None:
                 ev.set()
+                logging.debug("[AUDIO-WORKER] Cancel %s active=True", request_id)
                 return True
             self._early_cancels[request_id] = time.monotonic()
+            logging.debug("[AUDIO-WORKER] Cancel %s active=False (recorded early)", request_id)
             return False
+
+    def invalidate_voice(self, model_id: str, ref_audio_path: str) -> int:
+        """Drop any cached voice tensors for ``ref_audio_path`` on ``model_id``."""
+        with self._state_lock:
+            entry = self._models.get(model_id)
+        if entry is None:
+            return 0
+        vcache = getattr(entry.get("model"), "_heylook_voice_cache", None)
+        if vcache is None or not hasattr(vcache, "invalidate_path"):
+            return 0
+        removed = int(vcache.invalidate_path(ref_audio_path))
+        logging.info(
+            "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
+            model_id, ref_audio_path, removed,
+        )
+        return removed
 
     def metrics(self) -> dict[str, Any]:
         with self._state_lock:
@@ -249,22 +268,39 @@ class AudioWorkerEngine:
 
         logging.info("[AUDIO-WORKER] Loading %s model '%s' from %s", kind, model_id, model_path)
         t0 = time.perf_counter()
+        from heylook_llm.audio_runtime import (
+            bind_parakeet_runtime,
+            bind_qwen3_tts_runtime,
+            configure_audio_worker_mlx,
+        )
+        configure_audio_worker_mlx()
         if kind == "stt":
             from mlx_audio.stt import load as stt_load
 
             model = stt_load(model_path)
             pre = getattr(model, "preprocessor_config", None)
             sample_rate = int(getattr(pre, "sample_rate", 16000) or 16000)
+            try:
+                bind_parakeet_runtime(model)
+            except Exception:
+                logging.warning("[AUDIO-WORKER] Parakeet runtime overlay failed; using stock", exc_info=True)
         elif kind == "tts":
             from mlx_audio.tts import load as tts_load
 
             model = tts_load(model_path)
             sample_rate = int(getattr(model, "sample_rate", 24000) or 24000)
+            try:
+                bind_qwen3_tts_runtime(model)
+            except Exception:
+                logging.warning("[AUDIO-WORKER] Qwen3-TTS runtime overlay failed; using stock", exc_info=True)
         else:
             raise ValueError(f"Unsupported audio kind: {kind}")
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logging.info("[AUDIO-WORKER] Loaded '%s' (%s, %d Hz) in %.1f ms", model_id, kind, sample_rate, elapsed_ms)
+        logging.info(
+            "[AUDIO-WORKER] Loaded '%s' (%s, %d Hz) in %.1f ms (rss=%s MB)",
+            model_id, kind, sample_rate, elapsed_ms, _worker_rss_mb(),
+        )
         entry = {
             "model": model,
             "model_path": model_path,
@@ -283,33 +319,61 @@ class AudioWorkerEngine:
                 t0 = time.perf_counter()
                 try:
                     import mlx.core as mx
+                    from heylook_llm.audio_runtime import suppress_per_call_clear_cache
 
-                    if kind == "stt":
-                        sr = entry["sample_rate"]
-                        silence = mx.zeros((sr // 2,), dtype=mx.bfloat16)
-                        entry["model"].generate(silence)
-                    else:
-                        warm_kwargs: dict[str, Any] = {
-                            "text": "Hi.",
-                            "stream": True,
-                            "streaming_interval": 0.16,
-                            "max_tokens": 24,
-                        }
-                        speakers = getattr(entry["model"], "supported_speakers", None) or []
-                        if speakers:
-                            warm_kwargs["voice"] = speakers[0]
-                        gen = entry["model"].generate(**warm_kwargs)
-                        try:
-                            for _ in gen:
-                                break
-                        finally:
-                            gen.close()
-                    mx.clear_cache()
+                    model = entry["model"]
+                    with suppress_per_call_clear_cache():
+                        if kind == "stt":
+                            sr = entry["sample_rate"]
+                            silence = mx.zeros((sr // 2,), dtype=mx.bfloat16)
+                            model.generate(silence)
+                        else:
+                            cfg = getattr(model, "config", None)
+                            tts_type = str(getattr(cfg, "tts_model_type", "") or "").lower()
+                            tts_size = str(getattr(cfg, "tts_model_size", "") or "").lower()
+                            warm_kwargs: dict[str, Any] = {
+                                "text": "Hi.",
+                                "stream": True,
+                                "streaming_interval": 0.16,
+                                "max_tokens": 24,
+                            }
+                            speakers = getattr(model, "supported_speakers", None) or []
+                            if tts_type == "voice_design":
+                                warm_kwargs["instruct"] = "A warm, clear natural voice."
+                            elif speakers:
+                                warm_kwargs["voice"] = speakers[0]
+                                if tts_type == "custom_voice" and tts_size != "0b6":
+                                    warm_kwargs["instruct"] = "Speak naturally."
+                            gen = model.generate(**warm_kwargs)
+                            try:
+                                for _ in gen:
+                                    break
+                            finally:
+                                gen.close()
+                            # For Base voice-cloning checkpoints, also pre-compile
+                            # speaker_encoder and speech_tokenizer.encode Metal kernels.
+                            if tts_type == "base" or (not speakers and getattr(model, "speaker_encoder", None) is not None):
+                                sr = entry["sample_rate"]
+                                spk_enc = getattr(model, "speaker_encoder", None)
+                                if spk_enc is not None and callable(getattr(model, "extract_speaker_embedding", None)):
+                                    mx.eval(model.extract_speaker_embedding(mx.zeros((sr // 2,), dtype=mx.float32)))
+                                st = getattr(model, "speech_tokenizer", None)
+                                if st is not None and getattr(st, "has_encoder", False):
+                                    mx.eval(st.encode(mx.zeros((1, 1, sr // 2), dtype=mx.float32)))
+                    warm_ms = int((time.perf_counter() - t0) * 1000)
                     result["warmed"] = True
-                    result["warm_ms"] = int((time.perf_counter() - t0) * 1000)
+                    result["warm_ms"] = warm_ms
+                    logging.info(
+                        "[AUDIO-WORKER] Warmed '%s' (%s) in %d ms (rss=%s MB)",
+                        model_id, kind, warm_ms, _worker_rss_mb(),
+                    )
                 except Exception as exc:
                     result["warmed"] = False
                     result["warm_error"] = str(exc)[:500]
+                    logging.warning(
+                        "[AUDIO-WORKER] Warmup failed for '%s' (%s): %s",
+                        model_id, kind, exc,
+                    )
             return result
 
     def unload_model(self, model_id: Optional[str] = None) -> list[str]:
@@ -348,7 +412,9 @@ class AudioWorkerEngine:
     ) -> dict[str, Any]:
         cancel_ev = self._register_cancel(request_id)
         try:
+            t_decode0 = time.perf_counter()
             samples, sr = decode_wav_bytes(wav_bytes)
+            decode_ms = (time.perf_counter() - t_decode0) * 1000.0
             if samples.size == 0 or sr <= 0:
                 raise ValueError("Audio contains no samples")
             duration_s = float(samples.size) / float(sr)
@@ -357,19 +423,25 @@ class AudioWorkerEngine:
                 raise InterruptedError("STT request cancelled")
 
             self._inc_active(model_id, 1)
+            resample_ms = 0.0
             try:
+                t_lock0 = time.perf_counter()
                 with self._infer_lock:
+                    lock_wait_ms = (time.perf_counter() - t_lock0) * 1000.0
                     if cancel_ev.is_set():
                         raise InterruptedError("STT request cancelled")
                     entry = self._ensure_loaded_locked(model_id, model_path, "stt")
                     model = entry["model"]
                     target_sr = entry["sample_rate"]
                     if sr != target_sr:
+                        t_rs0 = time.perf_counter()
                         from mlx_audio.stt.utils import resample_audio
 
                         samples = np.asarray(resample_audio(samples, sr, target_sr), dtype=np.float32)
+                        resample_ms = (time.perf_counter() - t_rs0) * 1000.0
 
                     import mlx.core as mx
+                    from heylook_llm.audio_runtime import suppress_per_call_clear_cache
 
                     t0 = time.perf_counter()
                     audio_mx = mx.array(samples, dtype=mx.bfloat16)
@@ -381,8 +453,8 @@ class AudioWorkerEngine:
                         sig = inspect.signature(model.generate)
                         if "language" in sig.parameters:
                             kwargs["language"] = language
-                    res = model.generate(audio_mx, **kwargs)
-                    mx.clear_cache()
+                    with suppress_per_call_clear_cache():
+                        res = model.generate(audio_mx, **kwargs)
                     latency_ms = (time.perf_counter() - t0) * 1000.0
             finally:
                 self._inc_active(model_id, -1)
@@ -390,6 +462,20 @@ class AudioWorkerEngine:
             text = str(getattr(res, "text", res) or "").strip()
             detected_lang = str(language or getattr(res, "language", None) or "en")
             rtf = (latency_ms / 1000.0) / duration_s if duration_s > 0 else 0.0
+            rss_mb = _worker_rss_mb()
+            logging.info(
+                "[AUDIO-WORKER] STT %s model=%s dur=%.2fs decode=%.1fms lock=%.1fms "
+                "resample=%.1fms infer=%.1fms rtf=%.3f rss=%sMB",
+                request_id,
+                model_id,
+                duration_s,
+                decode_ms,
+                lock_wait_ms,
+                resample_ms,
+                latency_ms,
+                rtf,
+                rss_mb,
+            )
             return {
                 "text": text,
                 "language": detected_lang,
@@ -399,7 +485,13 @@ class AudioWorkerEngine:
                     "rtf": round(rtf, 4),
                     "model": model_id,
                 },
-                "memory_mb": _worker_rss_mb(),
+                "timings": {
+                    "decode_ms": round(decode_ms, 2),
+                    "lock_wait_ms": round(lock_wait_ms, 2),
+                    "resample_ms": round(resample_ms, 2),
+                    "infer_ms": round(latency_ms, 2),
+                },
+                "memory_mb": rss_mb,
             }
         finally:
             self._unregister_cancel(request_id)
@@ -421,6 +513,10 @@ class AudioWorkerEngine:
         response_format: str,
         stream: bool,
         streaming_interval: float,
+        language: Optional[str] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
     ) -> None:
         cancel_ev = self._register_cancel(request_id)
         try:
@@ -428,23 +524,51 @@ class AudioWorkerEngine:
                 send_json_sync(sock, FRAME_ERROR, {"status": 409, "detail": "Speech request cancelled"})
                 return
 
+            logging.debug(
+                "[AUDIO-WORKER] TTS start %s model=%s stream=%s fmt=%s chars=%d speaker=%s "
+                "ref=%s interval=%.2fs lang=%s temp=%s top_p=%s rep=%s",
+                request_id,
+                model_id,
+                stream,
+                response_format,
+                len(text),
+                speaker,
+                "inline" if ref_audio_bytes is not None else ("file" if ref_audio_path else "none"),
+                streaming_interval,
+                language,
+                temperature,
+                top_p,
+                repetition_penalty,
+            )
+
+            t_ref0 = time.perf_counter()
+            ref_sha256: Optional[str] = None
             with tempfile.TemporaryDirectory(prefix="heylook-audio-ref-") as tmpdir:
                 effective_ref_path = ref_audio_path
                 if ref_audio_bytes is not None:
+                    ref_sha256 = hashlib.sha256(ref_audio_bytes).hexdigest()
                     suffix = ref_audio_suffix if ref_audio_suffix.startswith(".") else ".wav"
                     ref_file = Path(tmpdir) / f"ref{suffix}"
                     ref_file.write_bytes(ref_audio_bytes)
                     effective_ref_path = str(ref_file)
+                ref_prep_ms = (time.perf_counter() - t_ref0) * 1000.0
 
                 self._inc_active(model_id, 1)
                 try:
+                    t_lock0 = time.perf_counter()
                     with self._infer_lock:
+                        lock_wait_ms = (time.perf_counter() - t_lock0) * 1000.0
                         if cancel_ev.is_set():
                             send_json_sync(sock, FRAME_ERROR, {"status": 409, "detail": "Speech request cancelled"})
                             return
                         entry = self._ensure_loaded_locked(model_id, model_path, "tts")
                         model = entry["model"]
                         sample_rate = entry["sample_rate"]
+
+                        from heylook_llm.audio_runtime import (
+                            make_voice_cache_key,
+                            suppress_per_call_clear_cache,
+                        )
 
                         gen_kwargs: dict[str, Any] = {
                             "text": text,
@@ -459,6 +583,52 @@ class AudioWorkerEngine:
                             gen_kwargs["ref_text"] = ref_text
                         if instruct is not None:
                             gen_kwargs["instruct"] = instruct
+                        if language is not None:
+                            gen_kwargs["lang_code"] = language
+                        if temperature is not None:
+                            gen_kwargs["temperature"] = float(temperature)
+                        if top_p is not None:
+                            gen_kwargs["top_p"] = float(top_p)
+                        if repetition_penalty is not None:
+                            gen_kwargs["repetition_penalty"] = float(repetition_penalty)
+
+                        # Use cached PreparedVoice + eager 1-frame chunk-1 path when
+                        # Base ICL cloning is bound on Qwen3-TTS.
+                        voice_cache_state = "na"
+                        icl_fast = getattr(model, "_heylook_generate_icl_cached", None)
+                        use_cached_icl = (
+                            callable(icl_fast)
+                            and effective_ref_path is not None
+                            and ref_text is not None
+                            and speaker is None
+                            and instruct is None
+                        )
+
+                        def _open_gen():
+                            nonlocal voice_cache_state
+                            if use_cached_icl:
+                                cache_key = make_voice_cache_key(
+                                    ref_audio_path=ref_audio_path,
+                                    ref_audio_sha256=ref_sha256,
+                                    ref_text=ref_text,
+                                )
+                                if cache_key is not None:
+                                    hit, g = icl_fast(
+                                        text=text,
+                                        ref_audio_src=effective_ref_path,
+                                        ref_text=ref_text,
+                                        cache_key=cache_key,
+                                        language=language or "auto",
+                                        temperature=temperature,
+                                        top_p=top_p,
+                                        repetition_penalty=repetition_penalty,
+                                        stream=stream,
+                                        streaming_interval=float(streaming_interval),
+                                        first_chunk_frames=1,
+                                    )
+                                    voice_cache_state = "hit" if hit else "miss"
+                                    return g
+                            return model.generate(**gen_kwargs)
 
                         t0 = time.perf_counter()
                         ttfa_ms: Optional[float] = None
@@ -466,14 +636,91 @@ class AudioWorkerEngine:
                         chunk_count = 0
                         cancelled = False
 
-                        if stream and response_format == "pcm":
-                            # Send stream header frame first so the parent can
-                            # populate X-Audio-Sample-Rate / X-Audio-Channels.
-                            send_json_sync(sock, FRAME_JSON, {
-                                "sample_rate": sample_rate,
-                                "channels": 1,
-                            })
-                            gen = model.generate(**gen_kwargs)
+                        with suppress_per_call_clear_cache():
+                            if stream and response_format == "pcm":
+                                # Send stream header frame first so the parent can
+                                # populate X-Audio-Sample-Rate / X-Audio-Channels.
+                                send_json_sync(sock, FRAME_JSON, {
+                                    "sample_rate": sample_rate,
+                                    "channels": 1,
+                                })
+                                gen = _open_gen()
+                                try:
+                                    for res in gen:
+                                        if cancel_ev.is_set():
+                                            cancelled = True
+                                            break
+                                        audio = getattr(res, "audio", None)
+                                        if audio is None:
+                                            continue
+                                        pcm_bytes = float_to_pcm16_bytes(audio)
+                                        if not pcm_bytes:
+                                            continue
+                                        if ttfa_ms is None:
+                                            ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                                            logging.debug(
+                                                "[AUDIO-WORKER] TTS %s chunk#1 ttfa=%.1fms bytes=%d voice_cache=%s",
+                                                request_id, ttfa_ms, len(pcm_bytes), voice_cache_state,
+                                            )
+                                        total_samples += len(pcm_bytes) // 2
+                                        chunk_count += 1
+                                        try:
+                                            send_frame_sync(sock, FRAME_BYTES, pcm_bytes)
+                                        except (BrokenPipeError, ConnectionResetError, OSError):
+                                            cancelled = True
+                                            break
+                                        if cancel_ev.is_set():
+                                            cancelled = True
+                                            break
+                                finally:
+                                    try:
+                                        gen.close()
+                                    except Exception:
+                                        pass
+
+                                total_ms = (time.perf_counter() - t0) * 1000.0
+                                audio_s = total_samples / float(sample_rate) if sample_rate > 0 else 0.0
+                                rtf = (total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0
+                                rss_mb = _worker_rss_mb()
+                                logging.info(
+                                    "[AUDIO-WORKER] TTS %s model=%s stream=True ttfa=%.1fms total=%.1fms "
+                                    "dur=%.2fs chunks=%d rtf=%.3f lock=%.1fms ref_prep=%.1fms "
+                                    "voice_cache=%s cancelled=%s rss=%sMB",
+                                    request_id,
+                                    model_id,
+                                    ttfa_ms or total_ms,
+                                    total_ms,
+                                    audio_s,
+                                    chunk_count,
+                                    rtf,
+                                    lock_wait_ms,
+                                    ref_prep_ms,
+                                    voice_cache_state,
+                                    cancelled,
+                                    rss_mb,
+                                )
+                                if not cancelled:
+                                    try:
+                                        send_json_sync(sock, FRAME_DONE, {
+                                            "sample_rate": sample_rate,
+                                            "channels": 1,
+                                            "ttfa_ms": round(ttfa_ms or total_ms, 2),
+                                            "total_ms": round(total_ms, 2),
+                                            "audio_duration_s": round(audio_s, 4),
+                                            "rtf": round(rtf, 4),
+                                            "chunks": chunk_count,
+                                            "lock_wait_ms": round(lock_wait_ms, 2),
+                                            "voice_cache": voice_cache_state,
+                                            "cancelled": False,
+                                            "memory_mb": rss_mb,
+                                        })
+                                    except (BrokenPipeError, ConnectionResetError, OSError):
+                                        pass
+                                return
+
+                            # Non-streaming: collect all segments, then emit one payload.
+                            parts: list[np.ndarray] = []
+                            gen = _open_gen()
                             try:
                                 for res in gen:
                                     if cancel_ev.is_set():
@@ -482,80 +729,16 @@ class AudioWorkerEngine:
                                     audio = getattr(res, "audio", None)
                                     if audio is None:
                                         continue
-                                    pcm_bytes = float_to_pcm16_bytes(audio)
-                                    if not pcm_bytes:
-                                        continue
-                                    if ttfa_ms is None:
-                                        ttfa_ms = (time.perf_counter() - t0) * 1000.0
-                                    total_samples += len(pcm_bytes) // 2
-                                    chunk_count += 1
-                                    try:
-                                        send_frame_sync(sock, FRAME_BYTES, pcm_bytes)
-                                    except (BrokenPipeError, ConnectionResetError, OSError):
-                                        cancelled = True
-                                        break
-                                    if cancel_ev.is_set():
-                                        cancelled = True
-                                        break
+                                    arr = np.asarray(audio, dtype=np.float32)
+                                    if arr.ndim > 1:
+                                        arr = arr.reshape(-1) if min(arr.shape) == 1 else arr.mean(axis=-1)
+                                    if arr.size:
+                                        parts.append(arr)
                             finally:
                                 try:
                                     gen.close()
                                 except Exception:
                                     pass
-                                try:
-                                    import mlx.core as mx
-
-                                    mx.clear_cache()
-                                except Exception:
-                                    pass
-
-                            total_ms = (time.perf_counter() - t0) * 1000.0
-                            audio_s = total_samples / float(sample_rate) if sample_rate > 0 else 0.0
-                            rtf = (total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0
-                            if not cancelled:
-                                try:
-                                    send_json_sync(sock, FRAME_DONE, {
-                                        "sample_rate": sample_rate,
-                                        "channels": 1,
-                                        "ttfa_ms": round(ttfa_ms or total_ms, 2),
-                                        "total_ms": round(total_ms, 2),
-                                        "audio_duration_s": round(audio_s, 4),
-                                        "rtf": round(rtf, 4),
-                                        "chunks": chunk_count,
-                                        "cancelled": False,
-                                        "memory_mb": _worker_rss_mb(),
-                                    })
-                                except (BrokenPipeError, ConnectionResetError, OSError):
-                                    pass
-                            return
-
-                        # Non-streaming: collect all segments, then emit one payload.
-                        parts: list[np.ndarray] = []
-                        gen = model.generate(**gen_kwargs)
-                        try:
-                            for res in gen:
-                                if cancel_ev.is_set():
-                                    cancelled = True
-                                    break
-                                audio = getattr(res, "audio", None)
-                                if audio is None:
-                                    continue
-                                arr = np.asarray(audio, dtype=np.float32)
-                                if arr.ndim > 1:
-                                    arr = arr.reshape(-1) if min(arr.shape) == 1 else arr.mean(axis=-1)
-                                if arr.size:
-                                    parts.append(arr)
-                        finally:
-                            try:
-                                gen.close()
-                            except Exception:
-                                pass
-                            try:
-                                import mlx.core as mx
-
-                                mx.clear_cache()
-                            except Exception:
-                                pass
 
                         if cancelled:
                             send_json_sync(sock, FRAME_ERROR, {"status": 409, "detail": "Speech request cancelled"})
@@ -565,6 +748,20 @@ class AudioWorkerEngine:
                         total_ms = (time.perf_counter() - t0) * 1000.0
                         audio_s = full_audio.size / float(sample_rate) if sample_rate > 0 else 0.0
                         rtf = (total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0
+                        rss_mb = _worker_rss_mb()
+                        logging.info(
+                            "[AUDIO-WORKER] TTS %s model=%s stream=False total=%.1fms dur=%.2fs "
+                            "rtf=%.3f lock=%.1fms ref_prep=%.1fms voice_cache=%s rss=%sMB",
+                            request_id,
+                            model_id,
+                            total_ms,
+                            audio_s,
+                            rtf,
+                            lock_wait_ms,
+                            ref_prep_ms,
+                            voice_cache_state,
+                            rss_mb,
+                        )
                         out_bytes = (
                             encode_wav_bytes(full_audio, sample_rate)
                             if response_format == "wav"
@@ -583,8 +780,10 @@ class AudioWorkerEngine:
                             "audio_duration_s": round(audio_s, 4),
                             "rtf": round(rtf, 4),
                             "chunks": 1,
+                            "lock_wait_ms": round(lock_wait_ms, 2),
+                            "voice_cache": voice_cache_state,
                             "cancelled": False,
-                            "memory_mb": _worker_rss_mb(),
+                            "memory_mb": rss_mb,
                         })
                 finally:
                     self._inc_active(model_id, -1)
@@ -631,6 +830,14 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
             if op == "cancel":
                 cancelled = engine.cancel_request(str(req.get("request_id") or ""))
                 send_json_sync(sock, FRAME_DONE, {"cancelled": cancelled})
+                return
+
+            if op == "invalidate_voice":
+                removed = engine.invalidate_voice(
+                    str(req.get("model_id") or ""),
+                    str(req.get("ref_audio_path") or ""),
+                )
+                send_json_sync(sock, FRAME_DONE, {"removed": removed})
                 return
 
             if op == "load":
@@ -685,6 +892,10 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     response_format=str(req.get("response_format") or "pcm"),
                     stream=bool(req.get("stream", True)),
                     streaming_interval=float(req.get("streaming_interval", 0.16)),
+                    language=req.get("language"),
+                    temperature=req.get("temperature"),
+                    top_p=req.get("top_p"),
+                    repetition_penalty=req.get("repetition_penalty"),
                 )
                 return
 
@@ -709,12 +920,35 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                 pass
 
 
+def _configure_worker_logging() -> None:
+    """Configure console + optional file logging matching parent server.py flags."""
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    root.handlers.clear()
+
+    console_level_name = os.environ.get("HEYLOOK_AUDIO_LOG_LEVEL", "INFO").upper()
+    console_level = getattr(logging, console_level_name, logging.INFO)
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(console_level)
+    console_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root.addHandler(console_handler)
+
+    file_level_name = (os.environ.get("HEYLOOK_AUDIO_FILE_LOG_LEVEL") or "").strip().upper()
+    file_path = (os.environ.get("HEYLOOK_AUDIO_LOG_FILE") or "").strip()
+    if file_level_name and file_path:
+        try:
+            Path(file_path).parent.mkdir(parents=True, exist_ok=True)
+            fh = logging.FileHandler(file_path, mode="a", encoding="utf-8")
+            fh.setLevel(getattr(logging, file_level_name, logging.INFO))
+            fh.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+            root.addHandler(fh)
+        except OSError:
+            logging.warning("[AUDIO-WORKER] Could not open log file %s", file_path, exc_info=True)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    logging.basicConfig(
-        level=os.environ.get("HEYLOOK_AUDIO_LOG_LEVEL", "INFO"),
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
+    _configure_worker_logging()
     args = argv if argv is not None else sys.argv[1:]
     if not args:
         print("Usage: python -m heylook_llm.audio_worker <socket_path>", file=sys.stderr)

@@ -750,9 +750,32 @@ async def _non_stream_messages(
     )
     response.stop_sequence = matched_stop
 
+    _first_ts = min(
+        (t for t in (thinking_start, content_start) if t is not None),
+        default=None,
+    )
+    _ttft_ms = int((_first_ts - request_start_time) * 1000) if _first_ts is not None else -1
+    _cache = telemetry.cache
+    _cache_tag = (
+        f"{_cache.outcome}({_cache.cause or '-'},{_cache.cached_tokens}/{_cache.prompt_tokens})"
+        if _cache is not None
+        else "none"
+    )
+    _had_imgs = perf_ctx.get("had_images", False) if perf_ctx else False
     logging.info(
-        f"[MESSAGES] {request_id[:12]} completed | "
-        f"tokens={total_tokens} | {elapsed:.2f}s"
+        "[MESSAGES] %s completed | model=%s | prompt=%d gen=%d | ttft=%dms qwait=%.0fms "
+        "| ptps=%.1f gtps=%.1f | cache=%s | images=%s | %.2fs",
+        request_id,
+        msg_request.model,
+        telemetry.prompt_tokens,
+        total_tokens,
+        _ttft_ms,
+        telemetry.queue_wait_ms,
+        telemetry.prompt_tps,
+        telemetry.generation_tps,
+        _cache_tag,
+        _had_imgs,
+        elapsed,
     )
 
     # Record perf event
@@ -941,7 +964,34 @@ async def _stream_messages(
         telemetry, request_start_time=perf_ctx["request_start_time"] if perf_ctx else None
     )
 
-    logging.info(f"[MESSAGES] {request_id[:12]} stream complete")
+    _req_t0 = perf_ctx["request_start_time"] if perf_ctx else translator.start_time
+    _first_ts = min(
+        (t for t in (translator.thinking_start, translator.content_start) if t is not None),
+        default=None,
+    )
+    _ttft_ms = int((_first_ts - _req_t0) * 1000) if _first_ts is not None else -1
+    _cache = telemetry.cache
+    _cache_tag = (
+        f"{_cache.outcome}({_cache.cause or '-'},{_cache.cached_tokens}/{_cache.prompt_tokens})"
+        if _cache is not None
+        else "none"
+    )
+    _gen_tokens = translator.completion_tokens or (translator.thinking_tokens + translator.content_tokens)
+    _had_imgs = perf_ctx.get("had_images", False) if perf_ctx else False
+    logging.info(
+        "[MESSAGES] %s stream complete | model=%s | prompt=%d gen=%d | ttft=%dms qwait=%.0fms "
+        "| ptps=%.1f gtps=%.1f | cache=%s | images=%s",
+        request_id,
+        model,
+        translator.prompt_tokens,
+        _gen_tokens,
+        _ttft_ms,
+        telemetry.queue_wait_ms,
+        telemetry.prompt_tps,
+        telemetry.generation_tps,
+        _cache_tag,
+        _had_imgs,
+    )
 
     # Record perf event
     if perf_ctx:

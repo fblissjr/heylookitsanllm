@@ -111,12 +111,29 @@ def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
         "500 here is a genuine load failure and nothing else."
     ),
 )
-async def load_model(model_id: str, request: Request, warm: bool = False):
+async def load_model(
+    model_id: str,
+    request: Request,
+    warm: bool = False,
+    warm_vision: bool = False,
+):
     router = request.app.state.router_instance
-    return await load_and_warm(router, model_id, warm)
+    return await load_and_warm(router, model_id, warm, warm_vision=warm_vision)
 
 
-async def load_and_warm(router, model_id: str, warm: bool):
+def _synthetic_vision_data_url() -> str:
+    """Build a tiny 64x64 solid-gray PNG data URL for VLM vision-tower JIT warmup."""
+    import base64
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (128, 128, 128)).save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = False):
     """Returns the load result dict, or a 503 JSONResponse when the model
     is busy -- FastAPI passes a returned Response straight through, and
     both callers (`/v1/models/{id}/load`, admin `/reload`) return this
@@ -230,6 +247,55 @@ async def load_and_warm(router, model_id: str, warm: bool):
         except Exception as e:
             result["warmed"] = False
             result["warm_error"] = str(e)[:500]
+
+    if (
+        warm_vision
+        and bool(getattr(provider, "is_vlm", False))
+        and not getattr(provider, "embedding", False)
+        and not getattr(provider, "is_diffusion", False)
+    ):
+        from heylook_llm.config import ChatMessage, ChatRequest, ImageUrl, ImageContentPart, TextContentPart
+
+        vision_req = ChatRequest(
+            model=model_id,
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content=[
+                        ImageContentPart(
+                            type="image_url",
+                            image_url=ImageUrl(url=_synthetic_vision_data_url()),
+                        ),
+                        TextContentPart(type="text", text="hi"),
+                    ],
+                )
+            ],
+            max_tokens=1,
+            stream=False,
+        )
+
+        def _consume_vision() -> None:
+            gen = provider.create_chat_completion(vision_req)
+            produced = 0
+            try:
+                for chunk in gen:
+                    if getattr(chunk, "text", None) or getattr(chunk, "thinking", None) \
+                            or getattr(chunk, "generation_tokens", 0):
+                        produced += 1
+            finally:
+                gen.close()
+            if not produced:
+                raise RuntimeError("warm_vision generation produced no tokens")
+
+        v_start = time.time()
+        try:
+            await asyncio.to_thread(_consume_vision)
+            result["warmed_vision"] = True
+            result["warm_vision_ms"] = int((time.time() - v_start) * 1000)
+        except Exception as e:
+            logger.warning("warm_vision failed for %s: %s", model_id, e)
+            result["warmed_vision"] = False
+            result["warm_vision_error"] = str(e)[:500]
     return result
 
 

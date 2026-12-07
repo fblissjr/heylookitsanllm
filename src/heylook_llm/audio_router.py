@@ -85,8 +85,14 @@ class AudioWorkerError(RuntimeError):
 class AudioRouter:
     """Supervises the isolated MLX audio child worker and routes STT/TTS calls."""
 
-    def __init__(self, *, ready_timeout_s: float = 30.0):
+    def __init__(
+        self,
+        *,
+        ready_timeout_s: float = 30.0,
+        log_config: Optional[dict[str, Optional[str]]] = None,
+    ):
         self._ready_timeout_s = ready_timeout_s
+        self._log_config = dict(log_config) if log_config else {}
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._socket_dir: Optional[str] = None
@@ -128,6 +134,19 @@ class AudioRouter:
 
             env = os.environ.copy()
             env["TOKENIZERS_PARALLELISM"] = "false"
+            if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
+                console_lvl = self._log_config.get("console_level")
+                if not console_lvl:
+                    console_lvl = logging.getLevelName(logging.getLogger().getEffectiveLevel())
+                env["HEYLOOK_AUDIO_LOG_LEVEL"] = str(console_lvl or "INFO").upper()
+            file_lvl = self._log_config.get("file_level")
+            file_path = self._log_config.get("file_path")
+            if file_lvl and file_path:
+                env["HEYLOOK_AUDIO_FILE_LOG_LEVEL"] = str(file_lvl).upper()
+                env["HEYLOOK_AUDIO_LOG_FILE"] = str(file_path)
+            else:
+                env.pop("HEYLOOK_AUDIO_FILE_LOG_LEVEL", None)
+                env.pop("HEYLOOK_AUDIO_LOG_FILE", None)
             proc = subprocess.Popen(
                 [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
                 env=env,
@@ -241,10 +260,45 @@ class AudioRouter:
                 send_json_sync(s, FRAME_JSON, {"op": "cancel", "request_id": request_id})
                 ftype, payload = recv_frame_sync(s)
                 if ftype == FRAME_DONE and payload:
-                    return bool(json.loads(payload.decode("utf-8")).get("cancelled"))
+                    cancelled = bool(json.loads(payload.decode("utf-8")).get("cancelled"))
+                    logger.debug("[AUDIO] cancel_request_sync(%s) -> %s", request_id, cancelled)
+                    return cancelled
         except OSError:
             return False
         return False
+
+    async def invalidate_voice(self, *, model_id: str, ref_audio_path: str) -> bool:
+        """Evict cached voice tensors in the live worker if running (no-op if stopped)."""
+        if not self.is_running:
+            return False
+        with self._lock:
+            sock_path = self._socket_path
+        if not sock_path or not os.path.exists(sock_path):
+            return False
+        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            await write_json_async(writer, FRAME_JSON, {
+                "op": "invalidate_voice",
+                "model_id": model_id,
+                "ref_audio_path": ref_audio_path,
+            })
+            ftype, payload = await read_frame_async(reader)
+            if ftype == FRAME_DONE and payload:
+                removed = int(json.loads(payload.decode("utf-8")).get("removed", 0))
+                logger.debug(
+                    "[AUDIO] invalidate_voice(%s, %s) -> removed=%d",
+                    model_id, ref_audio_path, removed,
+                )
+                return removed > 0
+            return False
+        except OSError:
+            return False
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
 
     def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:
         """Query the live worker for per-model metrics (non-blocking if stopped)."""
@@ -382,6 +436,10 @@ class AudioRouter:
         response_format: str,
         stream: bool,
         streaming_interval: float = DEFAULT_TTS_STREAMING_INTERVAL_S,
+        language: Optional[str] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
     ) -> tuple[dict[str, Any], AsyncIterator[tuple[str, Any]]]:
         """Connect to the worker, read the initial audio header, and return
         ``(header_meta, event_stream)`` yielding ``("chunk", bytes)`` and
@@ -405,6 +463,10 @@ class AudioRouter:
                 "response_format": response_format,
                 "stream": stream,
                 "streaming_interval": streaming_interval,
+                "language": language,
+                "temperature": temperature,
+                "top_p": top_p,
+                "repetition_penalty": repetition_penalty,
             })
             if ref_audio_bytes is not None:
                 await write_frame_async(writer, FRAME_BYTES, ref_audio_bytes)

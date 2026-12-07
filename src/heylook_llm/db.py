@@ -375,6 +375,7 @@ class Store:
     _BUSY_TIMEOUT_MS = 10_000
 
     def __init__(self, resolved: str):
+        self._is_memory = resolved == ":memory:"
         self._conn = sqlite3.connect(
             resolved,
             timeout=self._BUSY_TIMEOUT_MS / 1000.0,
@@ -383,9 +384,13 @@ class Store:
         )
         self._conn.execute(f"PRAGMA busy_timeout = {self._BUSY_TIMEOUT_MS}")
         self._conn.execute("PRAGMA foreign_keys = ON")
-        if resolved != ":memory:":
+        if not self._is_memory:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
+            self._conn.execute("PRAGMA cache_size = -64000")
+            self._conn.execute("PRAGMA temp_store = MEMORY")
+            self._conn.execute("PRAGMA mmap_size = 268435456")
+            self._conn.execute("PRAGMA journal_size_limit = 67108864")
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-store")
         self._create_schema()
         row = self._conn.execute(
@@ -420,7 +425,7 @@ class Store:
     async def run(self, fn, *args):
         """Run a sync store operation, transactionally, on the store thread."""
         def op():
-            self._conn.execute("BEGIN")
+            self._conn.execute("BEGIN IMMEDIATE")
             try:
                 result = fn(self._conn, *args)
             except BaseException:
@@ -433,7 +438,17 @@ class Store:
         return await asyncio.get_running_loop().run_in_executor(self._executor, op)
 
     async def close(self):
-        await asyncio.get_running_loop().run_in_executor(self._executor, self._conn.close)
+        def _close():
+            try:
+                self._conn.execute("PRAGMA optimize")
+                if not self._is_memory:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                logger.debug("SQLite shutdown optimize/checkpoint skipped", exc_info=True)
+            finally:
+                self._conn.close()
+
+        await asyncio.get_running_loop().run_in_executor(self._executor, _close)
         self._executor.shutdown(wait=True)
 
 

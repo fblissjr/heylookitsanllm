@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -24,9 +25,26 @@ TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
 # failing as an unknown speaker name.
 DEFAULT_VOICE_ALIASES = frozenset({"", "default"})
 
+# Strict character-voice slug pattern for server-side named voices.
+VOICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
 # Default PCM streaming chunk cadence for Qwen3-TTS (12.5 Hz codec frames:
 # 0.16 s = 2 codec frames = 160 ms chunks; verified live artifact-free).
 DEFAULT_TTS_STREAMING_INTERVAL_S = 0.16
+
+
+def validate_voice_name(name: str) -> str:
+    """Validate and normalize a server-side named voice slug.
+
+    Rejects blank names, path separators, ``..`` traversal, and control chars.
+    """
+    clean = (name or "").strip()
+    if not clean or ".." in clean or not VOICE_NAME_RE.match(clean):
+        raise ValueError(
+            f"Invalid voice name {name!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ "
+            "and must not contain '..'"
+        )
+    return clean
 
 
 def audio_runtime_available() -> bool:

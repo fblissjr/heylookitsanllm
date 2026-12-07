@@ -203,7 +203,7 @@ class TestAudioModelsRecognition:
 class TestAudioSchemas:
     def test_speech_request_forbids_extra_fields_and_local_paths(self):
         with pytest.raises(ValueError):
-            audio_schema.SpeechRequest(model="tts", input="hi", temperature=0.5)  # type: ignore[call-arg]
+            audio_schema.SpeechRequest(model="tts", input="hi", unknown_extra=0.5)  # type: ignore[call-arg]
         with pytest.raises(ValueError):
             audio_schema.SpeechRequest(model="tts", input="hi", ref_audio="/etc/passwd")  # type: ignore[arg-type]
         with pytest.raises(ValueError):
@@ -424,3 +424,131 @@ class TestPerfCollectorAudioEvents:
         assert profile["audio"]["tts"]["requests"] == 1
         assert profile["audio"]["tts"]["avg_ttfa_ms"] == 110.0
         assert profile["audio"]["tts"]["peak_memory_mb"] == 3500.0
+
+
+class TestWave1AudioAdditions:
+    def test_validate_voice_name_accepts_slugs_and_rejects_traversal(self):
+        from heylook_llm.audio_models import validate_voice_name
+
+        assert validate_voice_name("dragon_penny-1.0") == "dragon_penny-1.0"
+        for bad in ("", "   ", "../evil", "a/b", "bad name", ".leadingdot", "a" * 65):
+            with pytest.raises(ValueError):
+                validate_voice_name(bad)
+
+    def test_speech_request_bounded_tuning_knobs(self):
+        from pydantic import ValidationError
+        from heylook_llm.schema.audio import SpeechRequest
+
+        req = SpeechRequest(
+            model="Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            input="Hello.",
+            language="english",
+            temperature=0.8,
+            top_p=0.95,
+            repetition_penalty=1.5,
+            streaming_interval=0.08,
+        )
+        assert req.language == "english"
+        assert req.streaming_interval == pytest.approx(0.08)
+
+        for bad_kwargs in (
+            {"language": "   "},
+            {"temperature": 0.01},
+            {"temperature": 2.5},
+            {"top_p": 1.5},
+            {"repetition_penalty": 0.5},
+            {"streaming_interval": 0.02},
+            {"streaming_interval": 3.0},
+        ):
+            with pytest.raises(ValidationError):
+                SpeechRequest(model="m", input="hi", **bad_kwargs)
+
+    def test_prepared_voice_cache_and_runtime_guards(self, tmp_path):
+        from heylook_llm.audio_runtime import (
+            PreparedVoiceCache,
+            bind_parakeet_runtime,
+            bind_qwen3_tts_runtime,
+            make_voice_cache_key,
+        )
+
+        wav_path = tmp_path / "hero.wav"
+        wav_path.write_bytes(b"RIFF0000WAVE")
+        k1 = make_voice_cache_key(ref_audio_path=str(wav_path), ref_audio_sha256=None, ref_text="hi")
+        assert k1 is not None
+
+        cache = PreparedVoiceCache(max_entries=2)
+        assert cache.get(k1) is None
+        cache.put(k1, {"speaker_embed": "v1"})
+        assert cache.get(k1) == {"speaker_embed": "v1"}
+        assert cache.hits == 1 and cache.misses == 1
+        assert cache.invalidate_path(str(wav_path)) == 1
+        assert len(cache) == 0
+
+        # Signature guards stand down cleanly on unmatched objects
+        assert bind_parakeet_runtime(object())["applied"] is False
+        assert bind_qwen3_tts_runtime(object())["applied"] is False
+
+    def test_load_model_warm_supports_voice_design_and_custom_voice_instruct(self):
+        from types import SimpleNamespace
+
+        seen_vd = {}
+        seen_cv = {}
+
+        class _VDStub:
+            sample_rate = 24000
+            supported_speakers = []
+            config = SimpleNamespace(tts_model_type="voice_design", tts_model_size="1b7")
+
+            def generate(self, **kwargs):
+                seen_vd.update(kwargs)
+                if not kwargs.get("instruct"):
+                    raise ValueError("VoiceDesign requires instruct")
+                yield SimpleNamespace(audio=np.zeros((1600,), dtype=np.float32))
+
+        class _CVStub:
+            sample_rate = 24000
+            supported_speakers = ["vivian"]
+            config = SimpleNamespace(tts_model_type="custom_voice", tts_model_size="1b7")
+
+            def generate(self, **kwargs):
+                seen_cv.update(kwargs)
+                yield SimpleNamespace(audio=np.zeros((1600,), dtype=np.float32))
+
+        engine = AudioWorkerEngine()
+        engine._models["vd"] = {"model": _VDStub(), "model_path": "/v/vd", "kind": "tts", "sample_rate": 24000}
+        engine._models["cv"] = {"model": _CVStub(), "model_path": "/v/cv", "kind": "tts", "sample_rate": 24000}
+        assert engine.load_model("vd", "/v/vd", "tts", warm=True)["warmed"] is True
+        assert seen_vd.get("instruct")
+        assert engine.load_model("cv", "/v/cv", "tts", warm=True)["warmed"] is True
+        assert seen_cv.get("voice") == "vivian"
+        assert seen_cv.get("instruct")
+
+    def test_worker_logging_config_respects_file_opt_in(self, tmp_path, monkeypatch):
+        import logging
+        from heylook_llm.audio_worker import _configure_worker_logging
+
+        root = logging.getLogger()
+        orig_handlers = list(root.handlers)
+        orig_level = root.level
+        try:
+            monkeypatch.setenv("HEYLOOK_AUDIO_LOG_LEVEL", "DEBUG")
+            monkeypatch.delenv("HEYLOOK_AUDIO_LOG_FILE", raising=False)
+            monkeypatch.delenv("HEYLOOK_AUDIO_FILE_LOG_LEVEL", raising=False)
+            _configure_worker_logging()
+            assert not any(isinstance(h, logging.FileHandler) for h in root.handlers)
+
+            log_file = tmp_path / "worker.log"
+            monkeypatch.setenv("HEYLOOK_AUDIO_LOG_FILE", str(log_file))
+            monkeypatch.setenv("HEYLOOK_AUDIO_FILE_LOG_LEVEL", "DEBUG")
+            _configure_worker_logging()
+            assert any(isinstance(h, logging.FileHandler) for h in root.handlers)
+            logging.debug("wave1-worker-file-check")
+            for h in root.handlers:
+                h.flush()
+            assert "wave1-worker-file-check" in log_file.read_text(encoding="utf-8")
+        finally:
+            for h in list(root.handlers):
+                if h not in orig_handlers:
+                    h.close()
+            root.handlers[:] = orig_handlers
+            root.setLevel(orig_level)

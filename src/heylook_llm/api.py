@@ -72,7 +72,9 @@ async def lifespan(app: FastAPI):
     router: ModelRouter = app.state.router_instance
     from heylook_llm.audio_router import AudioRouter
     if getattr(app.state, "audio_router", None) is None:
-        app.state.audio_router = AudioRouter()
+        app.state.audio_router = AudioRouter(
+            log_config=getattr(app.state, "audio_log_config", None),
+        )
     router.audio_router = app.state.audio_router
 
     from heylook_llm.memory import MemoryManager
@@ -130,14 +132,21 @@ async def lifespan(app: FastAPI):
     except Exception:
         logging.error("Error unloading models at shutdown", exc_info=True)
 
-    # Close database connection
+    # Cancel background tasks BEFORE closing the database so no task can
+    # touch a closed connection during shutdown.
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    # Close database connection (runs PRAGMA optimize + WAL checkpoint)
     try:
         if hasattr(app.state, "db") and app.state.db:
             await app.state.db.close()
     except Exception:
         logging.error("Error closing the database at shutdown", exc_info=True)
 
-    task.cancel()
     logging.info("Server shut down.")
 
 app = FastAPI(

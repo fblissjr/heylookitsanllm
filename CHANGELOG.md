@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.318] - 2026-12-07
+
+Wave 1 audio/LLM observability, MLX audio runtime overlays (`audio_runtime.py`), server-side named voice registry (`/v1/audio/voices`), bounded TTS knobs, `warm_vision=true`, and SQLite WAL hardening.
+
+- **Unified console/file debug logging & `X-Request-ID` correlation (`src/heylook_llm/server.py`, `api.py`, `audio_router.py`, `audio_worker.py`, `audio_api.py`, `messages_api.py`)**:
+  - Propagated parent `--log-level` and optional `--file-log-level` / log file path into the isolated `audio_worker` subprocess (remaining completely silent on disk when `--file-log-level` is unset).
+  - Added structured per-stage STT/TTS timings (`decode_ms`, `lock_wait_ms`, `resample_ms`, `infer_ms`, `ttfa_ms`, `rtf`, `voice_cache`, `rss_mb`) and full `X-Request-ID` + `ttft_ms`/`queue_wait_ms`/`cache` logging on `/v1/messages`, plus `audio_error` and `debug`-tier `audio_trace` events on the observability spine.
+- **MLX audio runtime overlays & named voice registry (`src/heylook_llm/audio_runtime.py`, `audio_models.py`, `schema/audio.py`, `audio_api.py`, `audio_router.py`, `audio_worker.py`)**:
+  - Added signature-guarded `bind_parakeet_runtime` (Conformer `BatchNorm` folding, BF16 weight cast, batched `joint.enc`, blank-cached `ParakeetTDT` decode) and `bind_qwen3_tts_runtime` (`PreparedVoiceCache` caching decoded `ref_audio`, `speaker_embed`, summed `ref_codec_embed`, and primed vocoder streaming state with eager `0.08s` chunk-1 streaming), plus `configure_audio_worker_mlx` / `suppress_per_call_clear_cache` to eliminate per-clause Metal allocator thrash.
+  - Added `POST /v1/audio/voices` (`multipart/form-data`) and `DELETE /v1/audio/voices/{model}/{name}` behind `AccessGateMiddleware` with atomic writes and live `audio_worker` cache invalidation.
+- **Warmups & bounded Qwen3-TTS tuning knobs (`src/heylook_llm/model_ops_api.py`, `schema/audio.py`, `audio_worker.py`)**:
+  - Added optional bounded `language`, `temperature`, `top_p`, `repetition_penalty`, and `streaming_interval` to `SpeechRequest`.
+  - Extended TTS `load_model(warm=True)` for `VoiceDesign`, `CustomVoice` (`instruct`), and `Base` cloning encoders, and added optional `warm_vision=true` on `POST /v1/models/{id}/load` for VLM vision-tower JIT warmup.
+- **SQLite WAL hardening (`src/heylook_llm/db.py`, `api.py`)**:
+  - Switched `Store.run` to `BEGIN IMMEDIATE`, added tuned WAL PRAGMAs (`cache_size=-64000`, `temp_store=MEMORY`, `mmap_size=268435456`, `journal_size_limit=67108864`), cancelled background tasks before DB close in `api.py`, and added `PRAGMA optimize` + `PRAGMA wal_checkpoint(TRUNCATE)` on clean shutdown.
+
 ## [2.0.317] - 2026-12-06
 
 Optional `instruct` vocal style/emotion cue support on `POST /v1/audio/speech` for `Qwen3-TTS` `CustomVoice` (>=1.7B) and `VoiceDesign` checkpoints.

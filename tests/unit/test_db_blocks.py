@@ -359,3 +359,33 @@ class TestMessageStats:
         await db.set_message_stats(conn, cid, row["id"], {"output_tokens": 1})
         await db.delete_conversation(conn, cid)
         assert await kept() == set()
+
+
+class TestStoreWalAndPragmas:
+    @pytest.mark.asyncio
+    async def test_file_store_sets_wal_pragmas_and_checkpoints_on_close(self, tmp_path):
+        db_path = tmp_path / "wal_check.db"
+        store = await db.get_connection(db_path)
+        try:
+            def _inspect(c):
+                return {
+                    "journal_mode": c.execute("PRAGMA journal_mode").fetchone()[0].lower(),
+                    "cache_size": c.execute("PRAGMA cache_size").fetchone()[0],
+                    "journal_size_limit": c.execute("PRAGMA journal_size_limit").fetchone()[0],
+                    "foreign_keys": c.execute("PRAGMA foreign_keys").fetchone()[0],
+                }
+            pragmas = await store.run(_inspect)
+            assert pragmas["journal_mode"] == "wal"
+            assert pragmas["cache_size"] == -64000
+            assert pragmas["journal_size_limit"] == 67108864
+            assert pragmas["foreign_keys"] == 1
+
+            conv = await db.create_conversation(store, title="wal-test")
+            await db.append_message(store, conv["id"], role="user", content="hello")
+        finally:
+            await store.close()
+
+        # After clean close + TRUNCATE checkpoint, WAL sidecar is either gone or 0 bytes.
+        wal_path = tmp_path / "wal_check.db-wal"
+        if wal_path.exists():
+            assert wal_path.stat().st_size == 0

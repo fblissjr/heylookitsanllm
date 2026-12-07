@@ -32,6 +32,8 @@ def tts_limits() -> dict:
         "max_ref_audio_bytes": MAX_REF_AUDIO_BYTES,
         "max_ref_text_chars": MAX_REF_TEXT_CHARS,
         "max_instruct_chars": MAX_INSTRUCT_CHARS,
+        "streaming_interval_min_s": 0.08,
+        "streaming_interval_max_s": 2.0,
     }
 
 
@@ -84,6 +86,11 @@ class SpeechRequest(BaseModel):
     ref_audio: Optional[AudioRefSource] = Field(default=None)
     ref_text: Optional[str] = Field(default=None, max_length=MAX_REF_TEXT_CHARS)
     instruct: Optional[str] = Field(default=None, max_length=MAX_INSTRUCT_CHARS)
+    language: Optional[str] = Field(default=None, max_length=64)
+    temperature: Optional[float] = Field(default=None, ge=0.05, le=2.0)
+    top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
+    repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=3.0)
+    streaming_interval: Optional[float] = Field(default=None, ge=0.08, le=2.0)
 
     @model_validator(mode="after")
     def _validate_combinations(self) -> "SpeechRequest":
@@ -100,6 +107,8 @@ class SpeechRequest(BaseModel):
             raise ValueError("ref_text must not be blank when provided")
         if self.instruct is not None and not self.instruct.strip():
             raise ValueError("instruct must not be blank when provided")
+        if self.language is not None and not self.language.strip():
+            raise ValueError("language must not be blank when provided")
         return self
 
 
@@ -114,3 +123,19 @@ class TranscriptionResponse(BaseModel):
     language: str
     duration_s: float
     performance: TranscriptionPerformance
+
+
+class VoiceRegisterResponse(BaseModel):
+    model: str
+    name: str
+    bytes: int
+    duration_s: float
+    sample_rate: int
+    has_ref_text: bool
+    sha256: str
+
+
+class VoiceDeleteResponse(BaseModel):
+    deleted: bool
+    model: str
+    name: str
