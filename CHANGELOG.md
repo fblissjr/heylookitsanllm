@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.313] - 2026-12-06
+
+Wave 2 Qwen4 Hyper-Connection optimizations (`qwen3_5_runtime.py`) plus live-run polish for `perf_ab.py`, `mlx_profile.py`, and `perf_dashboard.py`.
+
+- **Wave 2 Qwen4 runtime bindings (`src/heylook_llm/providers/common/qwen3_5_runtime.py`, wired in `_bind_qwen4_shared`)**:
+  - `install_qwen4_fast_rms_norm` (`PATCH_QWEN4_RMS_NORM`): single-pass, row-invariant Metal kernel replacing `Qwen4ExpRMSNorm.__call__` across both grouped (`hc_norm`, 81 modules) and ungrouped (QSA indexer, PLE, final) zero-centered RMSNorms without materializing `1.0 + weight` per call.
+  - `bind_qwen4_hc_fused_down_inject` (`PATCH_QWEN4_HC_FUSED`): concatenates `input_mix_weight_down` + `block_inject_weight` (`8192 -> 260`) at load time inside a non-`Module` container (hidden from `nn.Module.parameters()`) and runs one fused `quantized_matmul` + one compiled `_qwen4_hc_split_gates` launch on `B=1, 1 <= T <= rows` wherever load-time verified bit-identical to upstream's single-token path (cutting 160 Metal launches per decode/verify step; leaves `_layer` untouched for `cot_thermostat` / `layer_cd` compatibility).
+- **Perf/profile tooling polish (`scripts/perf_ab.py`, `scripts/mlx_profile.py`, `scripts/perf_dashboard.py`)**:
+  - `perf_ab.py`: orchestrator now passes `--base-config` into `_worker`, where `_apply_base_config` filters newer `model.heylook.toml` keys unknown to an older git-rev arm's schema (fixing `extra="forbid"` crashes when comparing older commits against newer configs).
+  - `mlx_profile.py`: `collect_mx_arrays` now skips `mlx.nn.Module` (`dict` subclass) and guards against cyclic containers.
+  - `perf_dashboard.py`: widened `padR` (`72 -> 136`) in `renderGroupedBarSvg` so right-hand delta percentage labels never clip on wide bars.
+- **Docs & tests (`docs/wiki/performance_optimizations.md`, `tests/unit/test_qwen3_5_runtime.py`, `tests/unit/test_mlx_profile.py`, `tests/unit/test_perf_ab_verdict.py`)**:
+  - Added real-MLX Metal tests for `install_qwen4_fast_rms_norm` parity/row-invariance and `bind_qwen4_hc_fused_down_inject` bit-identity/bypass, plus regression tests for `collect_mx_arrays` and `_apply_base_config`.
+  - Verification: `tests/unit/` + `tests/contract/` full suite green; `scripts/syntax_check.py`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean.
+
 ## [2.0.312] - 2026-12-06
 
 Audio follow-up polish: `CustomVoice` warm fix, admin `/status` + `/reload` audio routing, frontend non-chat picker exclusion, and `0.16s` default PCM streaming cadence.

@@ -33,6 +33,7 @@ hashes on CPU and replaces per-shard scatter-adds with direct concatenation.
 """
 
 from bisect import bisect_right
+from dataclasses import dataclass
 from functools import lru_cache
 import inspect
 import logging
@@ -62,6 +63,11 @@ QWEN4_HC_PROJECTIONS = (
 )
 QWEN4_HC_ROWS_ATTR = "_heylook_hc_plain_rows"
 QWEN4_HC_DTYPE_ATTR = "_heylook_hc_plain_dtype"
+PATCH_QWEN4_RMS_NORM = "heylook#qwen4-fast-rms-norm"
+PATCH_QWEN4_HC_FUSED = "heylook#qwen4-hc-fused-down-inject"
+QWEN4_HC_FUSED_ATTR = "_heylook_hc_fused"
+QWEN4_HC_FUSED_ROWS_ATTR = "_heylook_hc_fused_rows"
+QWEN4_HC_FUSED_DTYPE_ATTR = "_heylook_hc_fused_dtype"
 PATCH_QWEN4_QSA_TRIM = "heylook#qwen4-qsa-trim"
 PATCH_QWEN4_QSA_SINGLE_ROPE = "heylook#qwen4-qsa-single-rope"
 PATCH_QWEN4_DENSE_VERIFY_SDPA = "heylook#qwen4-dense-verify-sdpa"
@@ -1026,6 +1032,32 @@ def install_qwen4_hc_plain_verify() -> bool:
         return False
 
     def _hyper_connection(self, module, hidden_states):
+        fused = getattr(module, QWEN4_HC_FUSED_ATTR, None)
+        fused_rows = getattr(module, QWEN4_HC_FUSED_ROWS_ATTR, 0)
+        fused_dtype = getattr(module, QWEN4_HC_FUSED_DTYPE_ATTR, None)
+        if (
+            fused is not None
+            and fused_rows
+            and fused_dtype is not None
+            and getattr(hidden_states, "ndim", 0) == 3
+            and hidden_states.shape[0] == 1
+            and 1 <= hidden_states.shape[1] <= fused_rows
+            and hidden_states.dtype == fused_dtype
+        ):
+            plain_rows = getattr(module, QWEN4_HC_ROWS_ATTR, 0)
+            plain_dtype = getattr(module, QWEN4_HC_DTYPE_ATTR, None)
+            use_plain_up = bool(
+                plain_rows
+                and plain_dtype is not None
+                and hidden_states.dtype == plain_dtype
+            )
+            return _run_qwen4_hc_fused(
+                self,
+                module,
+                hidden_states,
+                fused,
+                plain_rows if use_plain_up else 0,
+            )
         rows = getattr(module, QWEN4_HC_ROWS_ATTR, 0)
         checked = getattr(module, QWEN4_HC_DTYPE_ATTR, None)
         if (
@@ -1164,6 +1196,312 @@ def bind_qwen4_hc_verify(lm) -> bool:
         "%s bound: row-exact up to %d verify positions in %s",
         PATCH_QWEN4_HC_VERIFY,
         rows,
+        dtype,
+    )
+    return True
+
+
+_QWEN4_RMS_NORM_KERNEL = None
+
+
+def _get_qwen4_rms_norm_kernel():
+    """Single-pass grouped/ungrouped Qwen4 RMSNorm Metal kernel (256 threads / group)."""
+    global _QWEN4_RMS_NORM_KERNEL
+    if _QWEN4_RMS_NORM_KERNEL is not None:
+        return _QWEN4_RMS_NORM_KERNEL
+    import mlx.core as mx
+
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint row_group = threadgroup_position_in_grid.x;
+        uint group_size = meta[0];
+        uint num_groups = meta[1];
+        uint g = row_group % num_groups;
+        uint base = row_group * group_size;
+        uint w_base = g * group_size;
+
+        float acc = 0.0f;
+        for (uint i = tid; i < group_size; i += 256) {
+            float v = static_cast<float>(x[base + i]);
+            acc += v * v;
+        }
+
+        threadgroup float shared[8];
+        float s = simd_sum(acc);
+        if (thread_index_in_simdgroup == 0) {
+            shared[simdgroup_index_in_threadgroup] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float total =
+            (shared[0] + shared[1]) + (shared[2] + shared[3]) +
+            (shared[4] + shared[5]) + (shared[6] + shared[7]);
+        float inv_rms = metal::rsqrt(total / static_cast<float>(group_size) + eps_arr[0]);
+
+        for (uint i = tid; i < group_size; i += 256) {
+            float v = static_cast<float>(x[base + i]);
+            float scale = 1.0f + static_cast<float>(w[w_base + i]);
+            out[base + i] = static_cast<InT>(v * inv_rms * scale);
+        }
+    """
+    _QWEN4_RMS_NORM_KERNEL = mx.fast.metal_kernel(
+        name="qwen4_fast_grouped_rms_norm",
+        input_names=["x", "w", "meta", "eps_arr"],
+        output_names=["out"],
+        source=source,
+    )
+    return _QWEN4_RMS_NORM_KERNEL
+
+
+@lru_cache(maxsize=64)
+def _qwen4_rms_norm_meta(group_size: int, num_groups: int, eps: float):
+    import mlx.core as mx
+
+    return (
+        mx.array([group_size, num_groups], dtype=mx.uint32),
+        mx.array([eps], dtype=mx.float32),
+    )
+
+
+def install_qwen4_fast_rms_norm() -> bool:
+    """Replace ``Qwen4ExpRMSNorm.__call__`` with a single-pass, row-invariant
+    Metal kernel handling both grouped (81 ``hc_norm`` modules) and ungrouped
+    (QSA indexer, PLE, final) zero-centered RMSNorms."""
+    try:
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+    norm_cls = getattr(q4, "Qwen4ExpRMSNorm", None)
+    upstream = getattr(norm_cls, "__call__", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_RMS_NORM:
+        return True
+    if (
+        not callable(upstream)
+        or tuple(inspect.signature(upstream).parameters) != ("self", "x")
+    ):
+        if norm_cls is not None:
+            logging.warning(
+                "%s stood down: Qwen4ExpRMSNorm.__call__ signature changed",
+                PATCH_QWEN4_RMS_NORM,
+            )
+        return False
+
+    import mlx.core as mx
+
+    kernel = _get_qwen4_rms_norm_kernel()
+
+    def _call(self, x):
+        if (
+            getattr(x, "ndim", 0) < 1
+            or x.size == 0
+            or not mx.issubdtype(x.dtype, mx.floating)
+            or not mx.issubdtype(self.weight.dtype, mx.floating)
+        ):
+            return upstream(self, x)
+        dim = int(x.shape[-1])
+        if dim <= 0 or int(self.weight.size) != dim:
+            return upstream(self, x)
+        gs = int(self.group_size) if self.group_size is not None else dim
+        if gs <= 0 or (dim % gs) != 0:
+            return upstream(self, x)
+        num_groups = dim // gs
+        num_rows = int(x.size) // dim
+        meta_arr, eps_arr = _qwen4_rms_norm_meta(gs, num_groups, float(self.eps))
+        x_c = mx.contiguous(x)
+        w_c = mx.contiguous(self.weight)
+        (out,) = kernel(
+            inputs=[x_c, w_c, meta_arr, eps_arr],
+            template=[("InT", x_c.dtype), ("WtT", w_c.dtype)],
+            grid=(num_rows * num_groups * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[x_c.shape],
+            output_dtypes=[x_c.dtype],
+        )
+        return out
+
+    _call._heylook_patch = PATCH_QWEN4_RMS_NORM
+    _call._heylook_upstream = upstream
+    norm_cls.__call__ = _call
+    return True
+
+
+@dataclass(slots=True)
+class _FusedHCDownInject:
+    """Non-Module container holding concatenated ``input_mix_weight_down`` +
+    ``block_inject_weight`` quantized tensors (hidden from ``nn.Module.parameters``)."""
+
+    weight: Any
+    scales: Any
+    biases: Any
+    group_size: int
+    bits: int
+    mode: str
+    down_out: int
+
+
+@lru_cache(maxsize=None)
+def _qwen4_hc_split_gates(hc_count: int, down_out: int):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    @mx.compile
+    def split_gates(raw):
+        return (
+            nn.silu(raw[..., :down_out] / hc_count),
+            2 * mx.sigmoid(raw[..., down_out:] / hc_count),
+        )
+
+    return split_gates
+
+
+def _run_qwen4_hc_fused(verifier_self, module, hidden_states, fused: _FusedHCDownInject, plain_rows: int):
+    import mlx.core as mx
+    from mlx_vlm.models.qwen4_exp.language import _qwen4_hyper_pointwise
+
+    normed = module.hc_norm(hidden_states)
+    raw = mx.quantized_matmul(
+        normed,
+        fused.weight,
+        scales=fused.scales,
+        biases=fused.biases,
+        transpose=True,
+        group_size=fused.group_size,
+        bits=fused.bits,
+        mode=fused.mode,
+    )
+    mix, injection = _qwen4_hc_split_gates(int(module.hc_count), fused.down_out)(raw)
+    t_len = int(hidden_states.shape[1])
+    if t_len == 1 or (plain_rows and t_len <= plain_rows):
+        up_proj = module.input_mix_weight_up(mix)
+    else:
+        up_proj = verifier_self._linear(module.input_mix_weight_up, mix)
+    _, mix_streams, _ = _qwen4_hyper_pointwise(int(module.hc_count), int(module.hidden_size))
+    mixed = mix_streams(up_proj, normed)
+    return mixed, hidden_states, injection
+
+
+def _build_fused_hc_down_inject(module) -> Optional[_FusedHCDownInject]:
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    if "input_mix_weight_down" not in module or "block_inject_weight" not in module:
+        return None
+    down = module["input_mix_weight_down"]
+    inj = module["block_inject_weight"]
+    if not (isinstance(down, nn.QuantizedLinear) and isinstance(inj, nn.QuantizedLinear)):
+        return None
+    if _has_additive_bias(down) or _has_additive_bias(inj):
+        return None
+    if (
+        int(down.bits) != int(inj.bits)
+        or int(down.group_size) != int(inj.group_size)
+        or str(getattr(down, "mode", "affine")) != str(getattr(inj, "mode", "affine"))
+        or down.weight.shape[1] != inj.weight.shape[1]
+        or down.scales.shape[1] != inj.scales.shape[1]
+    ):
+        return None
+    down_b = getattr(down, "biases", None)
+    inj_b = getattr(inj, "biases", None)
+    if (down_b is None) != (inj_b is None):
+        return None
+    weight = mx.concatenate([down.weight, inj.weight], axis=0)
+    scales = mx.concatenate([down.scales, inj.scales], axis=0)
+    biases = mx.concatenate([down_b, inj_b], axis=0) if down_b is not None else None
+    mx.eval(weight, scales, *( [biases] if biases is not None else () ))
+    return _FusedHCDownInject(
+        weight=weight,
+        scales=scales,
+        biases=biases,
+        group_size=int(down.group_size),
+        bits=int(down.bits),
+        mode=str(getattr(down, "mode", "affine")),
+        down_out=int(down.weight.shape[0]),
+    )
+
+
+def _qwen4_hc_fused_exact_rows(verifier, upstream, pairs: list[tuple[Any, _FusedHCDownInject]], max_rows: int = MAX_VERIFY_T):
+    """Measure widest ``T`` in ``1..max_rows`` where fused ``down+inject`` is bit-identical
+    to upstream's single-token ``_hyper_connection`` across every candidate module."""
+    import mlx.core as mx
+
+    dtype = None
+    try:
+        per_width = {rows: [] for rows in range(1, max_rows + 1)}
+        for index, (module, fused) in enumerate(pairs):
+            module_dtype = module.hc_norm.weight.dtype
+            if not mx.issubdtype(module_dtype, mx.floating) or (
+                dtype is not None and dtype != module_dtype
+            ):
+                return 0, None
+            dtype = module_dtype
+            dims = int(module.hc_count) * int(module.hidden_size)
+            hidden = mx.random.normal(
+                (1, max_rows, dims), key=mx.random.key(0x62F1 + index)
+            ).astype(dtype)
+            single = [
+                upstream(verifier, module, hidden[:, i : i + 1])
+                for i in range(max_rows)
+            ]
+            plain_rows = getattr(module, QWEN4_HC_ROWS_ATTR, 0)
+            for rows, checks in per_width.items():
+                together = _run_qwen4_hc_fused(
+                    verifier,
+                    module,
+                    hidden[:, :rows],
+                    fused,
+                    plain_rows if plain_rows else 0,
+                )
+                for slot, got in enumerate(together):
+                    want = mx.concatenate([single[i][slot] for i in range(rows)], axis=1)
+                    checks.append(mx.array_equal(got, want))
+        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
+        mx.eval(list(verdicts.values()))
+    except Exception as exc:  # noqa: BLE001
+        logging.info("%s not bound: fused check raised %r", PATCH_QWEN4_HC_FUSED, exc)
+        return 0, None
+
+    exact = 0
+    for rows in sorted(verdicts):
+        if not bool(verdicts[rows].item()):
+            break
+        exact = rows
+    return exact, (dtype if exact else None)
+
+
+def bind_qwen4_hc_fused_down_inject(lm) -> bool:
+    """Concatenate ``input_mix_weight_down`` + ``block_inject_weight`` at load time
+    so decode and verify compute both projections + gates in one matmul + one
+    compiled split-gate launch wherever load-time verified bit-identical."""
+    modules = _qwen4_hc_modules(lm)
+    if not modules or not install_qwen4_hc_plain_verify():
+        return False
+    verifier, cls = _qwen4_verifier()
+    upstream = getattr(cls._hyper_connection, "_heylook_upstream", None)
+    if upstream is None:
+        return False
+    pairs = []
+    for module in modules:
+        fused = _build_fused_hc_down_inject(module)
+        if fused is not None:
+            pairs.append((module, fused))
+    if not pairs:
+        return False
+    rows, dtype = _qwen4_hc_fused_exact_rows(verifier, upstream, pairs)
+    for module, fused in pairs:
+        setattr(module, QWEN4_HC_FUSED_ATTR, fused if rows >= 1 else None)
+        setattr(module, QWEN4_HC_FUSED_ROWS_ATTR, rows)
+        setattr(module, QWEN4_HC_FUSED_DTYPE_ATTR, dtype)
+    if rows < 1:
+        logging.info(
+            "%s not bound: fused down+inject is not bit-identical on this checkpoint",
+            PATCH_QWEN4_HC_FUSED,
+        )
+        return False
+    logging.info(
+        "%s bound: fused down+inject exact up to %d positions across %d modules in %s",
+        PATCH_QWEN4_HC_FUSED,
+        rows,
+        len(pairs),
         dtype,
     )
     return True
@@ -1663,15 +2001,25 @@ def _bind_qwen4_shared(model, lm) -> bool:
     verify binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's
     decoder layout and stay off.
     """
+    rms_ok = install_qwen4_fast_rms_norm()
     gdn_ok = install_qwen3_5_packed_gdn_with_states()
     vision_ok = bind_qwen3_5_vision(model)
     hc_ok = bind_qwen4_hc_verify(lm)
+    hc_fused_ok = bind_qwen4_hc_fused_down_inject(lm)
     trim_ok = install_qwen4_qsa_trim_preserve()
     rope_ok = install_qwen4_qsa_single_rope()
     sdpa_ok = bind_qwen4_dense_verify_sdpa(lm)
     ple_ok = install_qwen4_ple_fast_path()
     bound = bool(
-        gdn_ok or vision_ok or hc_ok or trim_ok or rope_ok or sdpa_ok or ple_ok
+        rms_ok
+        or gdn_ok
+        or vision_ok
+        or hc_ok
+        or hc_fused_ok
+        or trim_ok
+        or rope_ok
+        or sdpa_ok
+        or ple_ok
     )
     if bound:
         lm._heylook_qwen4_runtime = True

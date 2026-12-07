@@ -54,38 +54,60 @@ def _load_inproc():
 
 
 def collect_mx_arrays(obj: Any) -> list[Any]:
-    """Recursively collect ``mlx.core.array`` leaves from nested containers/outputs."""
+    """Recursively collect ``mlx.core.array`` leaves from nested containers/outputs.
+
+    Skips ``mlx.nn.Module`` instances (which subclass ``dict``) and guards
+    against cyclic containers so syncing function arguments never recurses
+    into model weight trees.
+    """
     try:
         import mlx.core as mx
 
         arr_type = mx.array
     except ImportError:
         return []
+    try:
+        import mlx.nn as nn
+
+        module_type = nn.Module
+    except ImportError:
+        module_type = ()
 
     found: list[Any] = []
-    seen: set[int] = set()
+    seen_arrays: set[int] = set()
+    seen_containers: set[int] = set()
 
-    def _walk(item: Any) -> None:
-        if item is None:
+    def _walk(item: Any, depth: int = 0) -> None:
+        if item is None or depth > 6:
             return
         if isinstance(item, arr_type):
             oid = id(item)
-            if oid not in seen:
-                seen.add(oid)
+            if oid not in seen_arrays:
+                seen_arrays.add(oid)
                 found.append(item)
             return
+        if module_type and isinstance(item, module_type):
+            return
         if isinstance(item, (tuple, list)):
+            cid = id(item)
+            if cid in seen_containers:
+                return
+            seen_containers.add(cid)
             for sub in item:
-                _walk(sub)
+                _walk(sub, depth + 1)
             return
         if isinstance(item, dict):
+            cid = id(item)
+            if cid in seen_containers:
+                return
+            seen_containers.add(cid)
             for sub in item.values():
-                _walk(sub)
+                _walk(sub, depth + 1)
             return
         for attr in ("logits", "hidden_states", "target_tokens", "hidden"):
             val = getattr(item, attr, None)
             if val is not None:
-                _walk(val)
+                _walk(val, depth + 1)
 
     _walk(obj)
     return found

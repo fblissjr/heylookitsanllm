@@ -355,3 +355,25 @@ def test_perf_ab_extended_spec_telemetry_and_sampling_overrides(monkeypatch):
     assert "bindings new:" in text
     assert "overall: free lunch" in text
 
+
+@pytest.mark.unit
+def test_apply_base_config_drops_unknown_newer_keys():
+    provider, cfg = perf_ab._apply_base_config(
+        "test-mlx",
+        {
+            "provider": "mlx",
+            "config": {
+                "model_path": "/tmp/fake-model",
+                "temperature": 0.8,
+                "future_unknown_flag_v999": True,
+            },
+        },
+        {"top_k": 20, "another_unknown_override": 123},
+    )
+    assert provider == "mlx"
+    assert cfg["model_path"] == "/tmp/fake-model"
+    assert cfg["top_k"] == 20
+    assert "future_unknown_flag_v999" not in cfg
+    assert "another_unknown_override" not in cfg
+
+

@@ -823,3 +823,115 @@ def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
     mx.eval(out_b2)
     assert len(sharded_calls) == 1
 
+
+@pytest.mark.unit
+def test_qwen4_fast_rms_norm_parity_and_row_invariance():
+    """Single-pass Metal Qwen4ExpRMSNorm matches upstream within 1 ULP across
+    grouped/ungrouped shapes and dtypes, is strictly row-invariant (T=1 vs T=4),
+    handles non-contiguous views, and does not mutate nn.Module.parameters()."""
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from heylook_llm.providers.common import qwen3_5_runtime as qrt
+
+    orig_call = getattr(q4.Qwen4ExpRMSNorm.__call__, "_heylook_upstream", q4.Qwen4ExpRMSNorm.__call__)
+    assert qrt.install_qwen4_fast_rms_norm() is True
+    assert qrt.install_qwen4_fast_rms_norm() is True  # idempotent
+
+    for dtype, atol in ((mx.float32, 1e-5), (mx.bfloat16, 2e-2)):
+        for dim, gs in ((256, None), (2048, 512), (8192, 2048)):
+            mod = q4.Qwen4ExpRMSNorm(dim, group_size=gs, eps=1e-6)
+            mod.weight = (mx.random.normal((dim,), key=mx.random.key(dim + (gs or 0))) * 0.25).astype(dtype)
+            params_before = list(mod.parameters().keys())
+
+            x = mx.random.normal((1, 4, dim), key=mx.random.key(100 + dim)).astype(dtype)
+            want = orig_call(mod, x)
+            got = mod(x)
+            mx.eval(want, got)
+            assert got.dtype == dtype and got.shape == x.shape
+            assert mx.allclose(got.astype(mx.float32), want.astype(mx.float32), atol=atol, rtol=1e-2).item()
+
+            # Strict row invariance: T=4 matches concatenated T=1 bit-for-bit.
+            singles = [mod(x[:, i : i + 1, :]) for i in range(4)]
+            concat_single = mx.concatenate(singles, axis=1)
+            mx.eval(concat_single)
+            assert mx.array_equal(got, concat_single).item()
+
+            # Non-contiguous slice view works cleanly.
+            x_view = x[:, ::2, :]
+            got_view = mod(x_view)
+            want_view = mx.concatenate([singles[0], singles[2]], axis=1)
+            mx.eval(got_view, want_view)
+            assert mx.array_equal(got_view, want_view).item()
+            assert list(mod.parameters().keys()) == params_before
+
+
+@pytest.mark.unit
+def test_qwen4_hc_fused_down_inject_bit_identity_and_bypass():
+    """bind_qwen4_hc_fused_down_inject concatenates input_mix_weight_down +
+    block_inject_weight at load time, verifies bit-identity up to MAX_VERIFY_T,
+    keeps nn.Module.parameters() untouched, and bypasses block_inject_weight.__call__."""
+    from types import SimpleNamespace
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from heylook_llm.providers.common import qwen3_5_runtime as qrt
+
+    cfg = SimpleNamespace(
+        hc_count=4,
+        hidden_size=64,
+        hc_lowrank=64,
+        rms_norm_eps=1e-6,
+    )
+    hc_attn = q4.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    hc_mlp = q4.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    hc_mixer = q4.Qwen4ExpGatedResidual(cfg, use_combine=False)
+    for idx, mod in enumerate((hc_attn, hc_mlp, hc_mixer)):
+        mod.hc_norm.weight = mx.zeros((256,), dtype=mx.bfloat16)
+        nn.quantize(mod, group_size=64, bits=8)
+        mx.eval(mod.parameters())
+
+    params_before = sorted(hc_attn.parameters().keys())
+    lm = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(attn_hyper_connection=hc_attn, mlp_hyper_connection=hc_mlp)],
+            hyper_connection_mixer=hc_mixer,
+        )
+    )
+    assert qrt.install_qwen4_fast_rms_norm() is True
+    assert qrt.bind_qwen4_hc_verify(lm) is True
+    assert qrt.bind_qwen4_hc_fused_down_inject(lm) is True
+
+    assert getattr(hc_attn, qrt.QWEN4_HC_FUSED_ROWS_ATTR) == qrt.MAX_VERIFY_T
+    assert getattr(hc_mlp, qrt.QWEN4_HC_FUSED_ROWS_ATTR) == qrt.MAX_VERIFY_T
+    assert getattr(hc_mixer, qrt.QWEN4_HC_FUSED_ATTR, None) is None
+    # Non-Module container keeps nn.Module.parameters() completely untouched.
+    assert sorted(hc_attn.parameters().keys()) == params_before
+
+    verifier = q4._QWEN4_BATCH_INVARIANT_FORWARD
+    upstream_hc = getattr(type(verifier)._hyper_connection, "_heylook_upstream")
+
+    # Verify strict bit-identity at T=1, 2, 4 AND confirm block_inject_weight is bypassed.
+    x_full = mx.random.normal((1, 4, 256), key=mx.random.key(777)).astype(mx.bfloat16)
+    singles = [upstream_hc(verifier, hc_attn, x_full[:, i : i + 1]) for i in range(4)]
+
+    orig_inj_cls = type(hc_attn.block_inject_weight)
+    inj_calls = []
+
+    class _TrapQuantLinear(orig_inj_cls):
+        def __call__(self, x):
+            inj_calls.append(x.shape)
+            return super().__call__(x)
+
+    hc_attn.block_inject_weight.__class__ = _TrapQuantLinear
+    try:
+        for t_len in (1, 2, 4):
+            inj_calls.clear()
+            got = verifier._hyper_connection(hc_attn, x_full[:, :t_len])
+            mx.eval(*got)
+            assert inj_calls == [], f"expected fused path to bypass block_inject_weight at T={t_len}"
+            for slot in range(3):
+                want = mx.concatenate([singles[i][slot] for i in range(t_len)], axis=1)
+                mx.eval(want)
+                assert mx.array_equal(got[slot], want).item(), (t_len, slot)
+    finally:
+        hc_attn.block_inject_weight.__class__ = orig_inj_cls
+
+

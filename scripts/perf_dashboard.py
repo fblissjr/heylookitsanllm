@@ -709,7 +709,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       if (!rows.length) return '<div class="empty">No measurements yet.</div>';
       const maxVal = Math.max(1e-6, ...rows.flatMap((r) => armNames.map((n) => (r.arms[n]?.max ?? r.arms[n]?.median ?? 0))));
       const W = 560;
-      const padL = 112, padR = 72, padT = 10, barH = 16, gapBar = 4, gapGroup = 14;
+      const padL = 112, padR = 136, padT = 10, barH = 16, gapBar = 4, gapGroup = 14;
       const groupH = armNames.length * (barH + gapBar) + gapGroup;
       const H = padT + rows.length * groupH + 8;
       const plotW = W - padL - padR;

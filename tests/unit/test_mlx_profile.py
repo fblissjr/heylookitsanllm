@@ -261,3 +261,21 @@ def test_spec_phase_tracer_times_all_phases_and_restores_hooks():
     assert summary["phases"]["draft_accept"]["ms_per_round"] == pytest.approx(1.0)
     assert summary["phases"]["verify_commit"]["ms_per_round"] == pytest.approx(2.0)
     assert summary["phases"]["other"]["ms_per_round"] == pytest.approx(4.0)
+
+
+@pytest.mark.unit
+def test_collect_mx_arrays_handles_cyclic_containers_and_nn_modules():
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    class _ToyMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = mx.zeros((4,))
+
+    cyclic: list = []
+    cyclic.append(cyclic)
+    arr = mx.ones((2,))
+    got = mlx_profile.collect_mx_arrays((_ToyMod(), cyclic, {"a": arr}))
+    assert len(got) == 1 and got[0] is arr
+

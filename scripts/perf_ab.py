@@ -251,9 +251,42 @@ class Sampler(threading.Thread):
 # worker: one arm, one fresh process
 # ---------------------------------------------------------------------------
 
+def _apply_base_config(model_id: str, base_payload: dict, overrides: dict) -> tuple[str, dict]:
+    """Validate an orchestrator-resolved base config against this arm's schema,
+    dropping newer keys unknown to an older git rev."""
+    from heylook_llm import config as cfg_mod
+    from heylook_llm.config import ModelConfig
+
+    provider = base_payload["provider"]
+    raw_cfg = dict(base_payload.get("config") or {})
+    cfg_cls = (
+        getattr(cfg_mod, "MLXModelConfig", None)
+        if provider == "mlx"
+        else getattr(cfg_mod, "LlamaServerModelConfig", None)
+    )
+    known = set(getattr(cfg_cls, "model_fields", ())) if cfg_cls is not None else set()
+    if known:
+        dropped = sorted(k for k in raw_cfg if k not in known)
+        if dropped:
+            print(
+                f"perf_ab: ignoring newer config keys unknown to this rev: {', '.join(dropped)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            raw_cfg = {k: v for k, v in raw_cfg.items() if k in known}
+    mc = ModelConfig.model_validate({"id": model_id, "provider": provider, "config": raw_cfg})
+    cfg = mc.config.model_dump()
+    if known:
+        cfg.update({k: v for k, v in overrides.items() if k in known})
+    else:
+        cfg.update(overrides)
+    return mc.provider, cfg
+
+
 def _resolve_config(model_id: str, overrides: dict) -> tuple[str, dict]:
     import tomllib
 
+    from heylook_llm import config as cfg_mod
     from heylook_llm.config import ModelConfig
     from heylook_llm.model_registry import discover, merge_discovered
 
@@ -262,9 +295,28 @@ def _resolve_config(model_id: str, overrides: dict) -> tuple[str, dict]:
     data = tomllib.loads((REPO / CONFIG_FILENAME).read_text())
     for m in merge_discovered(data, discover(data))["models"]:
         if m["id"] == model_id:
+            provider = m.get("provider")
+            cfg_cls = (
+                getattr(cfg_mod, "MLXModelConfig", None)
+                if provider == "mlx"
+                else getattr(cfg_mod, "LlamaServerModelConfig", None)
+            )
+            known = set(getattr(cfg_cls, "model_fields", ())) if cfg_cls is not None else set()
+            if known and isinstance(m.get("config"), dict):
+                dropped = sorted(k for k in m["config"] if k not in known)
+                if dropped:
+                    print(
+                        f"perf_ab: ignoring newer config keys unknown to this rev: {', '.join(dropped)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    m = {**m, "config": {k: v for k, v in m["config"].items() if k in known}}
             mc = ModelConfig.model_validate(m)
             cfg = mc.config.model_dump()
-            cfg.update(overrides)
+            if known:
+                cfg.update({k: v for k, v in overrides.items() if k in known})
+            else:
+                cfg.update(overrides)
             return mc.provider, cfg
     sys.exit(f"{model_id}: not served (heylook.toml + discovery)")
 
@@ -371,7 +423,12 @@ def worker(args) -> None:
     activate_all_overlays(log=False)
     print(f"HEYLOOK_FILE {heylook_llm.__file__}", flush=True)
     overrides = json.loads(args.overrides or "{}")
-    provider_name, cfg = _resolve_config(args.model, overrides)
+    if getattr(args, "base_config", None):
+        provider_name, cfg = _apply_base_config(
+            args.model, json.loads(args.base_config), overrides
+        )
+    else:
+        provider_name, cfg = _resolve_config(args.model, overrides)
     own = {os.getpid()}
     foreign_start = foreign_inference(own)
     idle_gpu = gpu_counters().get("gpu_util")
@@ -656,7 +713,8 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
               "status": "running",
               "conditions": _conditions(), "arms": arms}
     sys.path.insert(0, str(REPO / "src"))
-    _, cfg = _resolve_config(args.model, {})
+    base_provider, cfg = _resolve_config(args.model, {})
+    base_config_json = json.dumps({"provider": base_provider, "config": cfg})
     record["page_cache"] = prime_page_cache(str(cfg.get("model_path") or ""))
     out.write_text(json.dumps(record, indent=1))
     inproc = _load_inproc()
@@ -712,6 +770,7 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
                    "--workloads", args.workloads, "--reps", str(args.reps),
                    "--interval", str(args.interval), "--nonce-base", str(nonce),
                    "--overrides", json.dumps(arm["overrides"]),
+                   "--base-config", base_config_json,
                    "--sampling", json.dumps(sampling),
                    "--live-meta", json.dumps(live_meta),
                    "--out", str(part)]
@@ -973,7 +1032,7 @@ def main() -> None:
     p = sub.add_parser("report")
     p.add_argument("path")
     w = sub.add_parser("_worker")
-    for flag in ("--model", "--workloads", "--overrides", "--sampling", "--live-meta", "--out"):
+    for flag in ("--model", "--workloads", "--overrides", "--base-config", "--sampling", "--live-meta", "--out"):
         w.add_argument(flag)
     w.add_argument("--reps", type=int)
     w.add_argument("--interval", type=float)
