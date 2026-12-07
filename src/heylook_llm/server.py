@@ -389,7 +389,13 @@ def main():
             "X-Heylook-Admin-Token header."
         )
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level.lower())
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level.lower(),
+        proxy_headers=False,
+    )
 
 
 if __name__ == "__main__":

@@ -18,7 +18,9 @@ from typing import Any, Optional
 from .schema.audio import stt_limits, tts_limits
 
 # Supported mlx-audio checkpoint families (positive knowledge only).
-STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
+PARAKEET_STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
+NEMOTRON_STT_MODEL_TYPES = frozenset({"nemotron_asr", "nemotron_asr_streaming"})
+STT_MODEL_TYPES = PARAKEET_STT_MODEL_TYPES | NEMOTRON_STT_MODEL_TYPES
 TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
 
 # Special voice aliases that resolve to the model's default voice rather than
@@ -74,6 +76,14 @@ def _read_json_cached(path: str, mtime_ns: int, size: int) -> dict:
         return {}
 
 
+def _is_nemotron_asr_config(cfg: dict) -> bool:
+    """Recognize Nemotron 3.5 streaming ASR checkpoints."""
+    if not cfg:
+        return False
+    mtype = str(cfg.get("model_type") or "").lower()
+    return mtype in NEMOTRON_STT_MODEL_TYPES
+
+
 def _is_parakeet_config(cfg: dict) -> bool:
     """Recognize Parakeet STT checkpoints with or without ``model_type``.
 
@@ -81,10 +91,10 @@ def _is_parakeet_config(cfg: dict) -> bool:
     omit ``model_type`` and carry ``preprocessor`` + ``encoder`` + ``decoding``
     (with ``decoding.model_type`` in {tdt, rnnt, ctc}).
     """
-    if not cfg:
+    if not cfg or _is_nemotron_asr_config(cfg):
         return False
     mtype = str(cfg.get("model_type") or "").lower()
-    if mtype in STT_MODEL_TYPES:
+    if mtype in PARAKEET_STT_MODEL_TYPES:
         return True
     target = str(cfg.get("target") or "").lower()
     if "encdecrnnt" in target or "parakeet" in target:
@@ -165,12 +175,13 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
     if not cfg:
         return None
 
-    if _is_parakeet_config(cfg):
+    if _is_nemotron_asr_config(cfg) or _is_parakeet_config(cfg):
+        arch = "nemotron_asr" if _is_nemotron_asr_config(cfg) else "parakeet"
         pre = cfg.get("preprocessor") if isinstance(cfg.get("preprocessor"), dict) else {}
         sample_rate = int(pre.get("sample_rate") or 16000)
         return {
             "kind": "stt",
-            "architecture": "parakeet",
+            "architecture": arch,
             "sample_rate": sample_rate,
             "channels": 1,
             "supported_formats": ["wav"],

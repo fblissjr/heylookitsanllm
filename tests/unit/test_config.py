@@ -287,12 +287,12 @@ class TestModalitiesDeriveAtLoad:
     # - no_config_json: fake paths (tests, HF repo ids) keep the pre-6a
     #   derivation from the legacy vision bool.
     @pytest.mark.parametrize("config_json, kwargs, expected", [
-        pytest.param({"model_type": "gemma4", "vision_config": {}, "audio_config": {}},
+        pytest.param({"model_type": "gemma4", "vision_config": {"depth": 1}, "audio_config": {"n_mels": 128}},
                      {}, ["text", "vision", "audio"],
                      id="unset_modalities_detects_from_model_dir"),
         pytest.param({"model_type": "llama"}, {}, ["text"],
                      id="unset_modalities_text_only_dir"),
-        pytest.param({"model_type": "x", "vision_config": {}}, {"modalities": ["text"]},
+        pytest.param({"model_type": "x", "vision_config": {"depth": 1}}, {"modalities": ["text"]},
                      ["text"], id="stored_modalities_override_detection"),
         pytest.param(None, {"vision": True}, ["text", "vision"],
                      id="no_config_json_falls_back_to_legacy_vision_bool"),

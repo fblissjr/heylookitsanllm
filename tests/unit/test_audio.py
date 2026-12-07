@@ -610,3 +610,26 @@ class TestWave1AudioAdditions:
         entries = ModelImporter().scan_directory(str(tmp_path))
         ids = [e["id"] for e in entries]
         assert ids == ["LFM3-Omni-2B-MLX-8bit"]
+
+    def test_nemotron_asr_recognized_as_stt_not_parakeet(self, tmp_path):
+        nemo_dir = tmp_path / "audio" / "nemotron-3.5-asr-streaming-0.6b-bf16"
+        nemo_dir.mkdir(parents=True)
+        (nemo_dir / "config.json").write_text(
+            json.dumps({
+                "model_type": "nemotron_asr",
+                "target": "nemo.collections.asr.models.rnnt_bpe_models_prompt.EncDecRNNTBPEModelWithPrompt",
+                "preprocessor": {"sample_rate": 16000},
+            }),
+            encoding="utf-8",
+        )
+        (nemo_dir / "model.safetensors").write_bytes(b"stub")
+
+        info = audio_info("mlx", {"model_path": str(nemo_dir)})
+        assert info is not None
+        assert info["kind"] == "stt"
+        assert info["architecture"] == "nemotron_asr"
+        assert info["sample_rate"] == 16000
+        assert audio_capabilities(info) == ["stt"]
+
+        entries = ModelImporter().scan_directory(str(tmp_path))
+        assert [e["id"] for e in entries] == ["nemotron-3.5-asr-streaming-0.6b-bf16"]

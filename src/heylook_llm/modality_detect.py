@@ -69,7 +69,7 @@ def detect_modalities(path: Path, config_data: Optional[dict] = None) -> list[st
 
     mods = ["text"]
     if (
-        "vision_config" in cfg
+        bool(cfg.get("vision_config"))
         or "image_token_id" in cfg
         or "image_token_index" in cfg   # LLaVA/Mistral/Pixtral spelling of the above
         or "vision_start_token_id" in cfg
@@ -77,8 +77,13 @@ def detect_modalities(path: Path, config_data: Optional[dict] = None) -> list[st
         or has_vision_weight_files(path)
     ):
         mods.append("vision")
-    if "audio_config" in cfg or "audio_token_id" in cfg:
+    if (
+        bool(cfg.get("audio_config"))
+        or bool(cfg.get("audio_encoder_config"))
+        or "audio_token_id" in cfg
+        or "audio_vocab_size" in cfg
+    ):
         mods.append("audio")
-    if "video_config" in cfg or "video_token_id" in cfg:
+    if bool(cfg.get("video_config")) or "video_token_id" in cfg:
         mods.append("video")
     return mods

@@ -97,7 +97,7 @@ class TestCapabilitiesReachBothSurfaces:
         # A model_type mlx-vlm registers: the vision capability resolves
         # through its registry probe (the `loader` field that could pin it
         # was retired in plan W10 stage 3).
-        (tmp_path / "config.json").write_text('{"model_type": "gemma4", "vision_config": {}}')
+        (tmp_path / "config.json").write_text('{"model_type": "gemma4", "vision_config": {"depth": 1}}')
         mc = ModelConfig(id="m", provider="mlx",
                          config={"model_path": str(tmp_path)})
         assert mc.capabilities == [], "fixture must not pre-set an override"

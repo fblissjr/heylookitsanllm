@@ -49,8 +49,14 @@ class TestDetectModalities:
         pytest.param({"model_type": "gemma4", "vision_config": {}, "audio_config": {},
                       "image_token_id": 1, "audio_token_id": 2}, [],
                      ["text", "vision", "audio"], id="vision_and_audio"),
-        pytest.param({"model_type": "x", "vision_config": {}, "video_token_id": 9}, [],
+        pytest.param({"model_type": "x", "vision_config": {"depth": 1}, "video_token_id": 9}, [],
                      ["text", "vision", "video"], id="video_signal"),
+        # Empty vision_config: {} emitted by converters on audio-only checkpoints must not tag vision.
+        pytest.param({"model_type": "lfm3_audio", "vision_config": {}, "audio_vocab_size": 2049}, [],
+                     ["text", "audio"], id="empty_vision_config_with_audio"),
+        pytest.param({"model_type": "lfm3_omni", "vision_config": {"hidden_size": 768},
+                      "audio_encoder_config": {"n_mels": 128}}, [],
+                     ["text", "vision", "audio"], id="audio_encoder_config_signal"),
         # A draft/MTP head or a sparse dir with no config.json must never
         # crash -- default to text.
         pytest.param(None, [], ["text"], id="missing_config_is_text_only"),

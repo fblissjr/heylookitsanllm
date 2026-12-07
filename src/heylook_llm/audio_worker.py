@@ -280,10 +280,16 @@ class AudioWorkerEngine:
             model = stt_load(model_path)
             pre = getattr(model, "preprocessor_config", None)
             sample_rate = int(getattr(pre, "sample_rate", 16000) or 16000)
-            try:
-                bind_parakeet_runtime(model)
-            except Exception:
-                logging.warning("[AUDIO-WORKER] Parakeet runtime overlay failed; using stock", exc_info=True)
+            mtype = str(getattr(model, "model_type", "") or "").lower()
+            is_nemotron = (
+                mtype in {"nemotron_asr", "nemotron_asr_streaming"}
+                or "nemotron" in type(model).__module__.lower()
+            )
+            if not is_nemotron:
+                try:
+                    bind_parakeet_runtime(model)
+                except Exception:
+                    logging.warning("[AUDIO-WORKER] Parakeet runtime overlay failed; using stock", exc_info=True)
         elif kind == "tts":
             from mlx_audio.tts import load as tts_load
 

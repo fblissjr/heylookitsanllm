@@ -388,3 +388,10 @@ class TestLoginRateLimiter:
         assert limiter.check("10.0.0.1", now=203.0) is not None
         limiter.record_success("10.0.0.1")
         assert limiter.check("10.0.0.1", now=203.0) is None
+
+    def test_server_passes_proxy_headers_false_to_uvicorn(self):
+        import inspect
+        from heylook_llm import server
+
+        src = inspect.getsource(server.main)
+        assert "proxy_headers=False" in src

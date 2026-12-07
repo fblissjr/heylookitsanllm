@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.321] - 2026-12-07
+
+Add Nemotron 3.5 streaming ASR (`nemotron_asr`) STT support, tighten `uvicorn.run(..., proxy_headers=False)`, and ignore empty `vision_config: {}` blocks in modality detection.
+
+- **Nemotron 3.5 ASR STT (`src/heylook_llm/audio_models.py`, `audio_worker.py`, `docs/frontend_v3_spec.md`)**:
+  - Added `NEMOTRON_STT_MODEL_TYPES` (`nemotron_asr`, `nemotron_asr_streaming`) to `STT_MODEL_TYPES` with dedicated `architecture="nemotron_asr"` recognition before Parakeet's `encdecrnnt` fallback, and gated `bind_parakeet_runtime` to Parakeet models only.
+- **Modality detection (`src/heylook_llm/modality_detect.py`)**:
+  - Required non-empty `bool(cfg.get("vision_config"))` (avoiding false `vision` tags on audio-only checkpoints whose converter writes `"vision_config": {}`) and recognized `audio_encoder_config` / `audio_vocab_size`.
+- **Proxy-header hygiene (`src/heylook_llm/server.py`)**:
+  - Passed `proxy_headers=False` to `uvicorn.run` so loopback `X-Forwarded-For` headers cannot rotate `scope["client"][0]` behind `LoginRateLimiter`.
+
 ## [2.0.320] - 2026-12-07
 
 Prevent MLX model discovery from descending into bundled component subdirectories.
