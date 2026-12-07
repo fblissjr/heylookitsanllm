@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.328] - 2026-12-07
+
+Fix `/loom` layout breakage caused by `app.css`'s `#app` 2-column grid overriding `.loom-app` (`frontend/css/loom.css`): raise specificity to `#app.loom-app` on desktop and mobile, reset `.drawer-gear` inline alignment and `<select>` vertical padding in the header/composer, and assert desktop header/stage/rail bounding-box geometry in the live Chrome `/loom` E2E check (`tests/e2e/run.mjs`).
+
 ## [2.0.327] - 2026-12-07
 
 Fix `/loom` second-pass audit bugs and UX gaps: multimodal empty-prefill framing (`substrates.js`), streaming `parseTupleRoll()` gating to prevent raw dict flashes, `thinking_budget_tokens` honoring without explicit `thinking: true`, auto-committing open `Edit / Split` text before Fork, preserving `Stopped` / partial-error status, clipboard image paste (`Cmd+V`), collapsible `<details>` thinking display, editable weave title, and a live `/loom` `Fork ×1` Chrome E2E check (`tests/e2e/run.mjs`).

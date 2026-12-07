@@ -1185,6 +1185,7 @@ async function main() {
     });
 
     await suite.check('/loom sibling shell mounts, switches substrates, and runs a live Fork', async () => {
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
       await page.js(() => { location.href = '/loom'; });
       await page.waitFor(
         () => document.getElementById('loom-main')?.dataset?.mounted === 'loom',
@@ -1193,14 +1194,32 @@ async function main() {
       const info = await page.js(() => {
         const opts = [...document.querySelectorAll('.loom-model-select option')].map((o) => o.value);
         const tabs = [...document.querySelectorAll('.loom-seg__btn')].map((b) => b.dataset.substrate);
+        const header = document.querySelector('.loom-header').getBoundingClientRect();
+        const main = document.getElementById('loom-main').getBoundingClientRect();
+        const stage = document.querySelector('.loom-stage').getBoundingClientRect();
+        const rail = document.querySelector('.loom-rail').getBoundingClientRect();
         document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
         const slots = document.querySelectorAll('.loom-slot').length;
         document.querySelector('.loom-seg__btn[data-substrate="raw"]')?.click();
-        return { opts: opts.length, tabs, slots };
+        return {
+          opts: opts.length,
+          tabs,
+          slots,
+          vw: window.innerWidth,
+          header: { width: header.width, height: header.height, bottom: header.bottom },
+          main: { top: main.top, width: main.width },
+          stage: { width: stage.width, right: stage.right },
+          rail: { width: rail.width, left: rail.left },
+        };
       });
       assert(info.opts >= 1, 'expected at least one model in /loom selector');
       assert(info.tabs.join(',') === 'raw,voices,tuple', `unexpected substrates: ${info.tabs.join(',')}`);
       assert(info.slots === 3, `expected 3 tuple slots, got ${info.slots}`);
+      assert(info.header.width >= info.vw * 0.9, `expected full-width top header, got ${info.header.width}px vs ${info.vw}px`);
+      assert(info.header.height > 32 && info.header.height < 120, `expected compact top header bar, got ${info.header.height}px`);
+      assert(info.main.top >= info.header.bottom - 1, `expected #loom-main below header (${info.main.top} < ${info.header.bottom})`);
+      assert(info.stage.width > 400 && info.rail.width >= 260 && info.rail.left >= info.stage.right - 2,
+        `expected side-by-side stage + rail, got stage=${JSON.stringify(info.stage)} rail=${JSON.stringify(info.rail)}`);
 
       // Run a real Fork x1 generation on /loom against the isolated server
       await page.js((m) => {

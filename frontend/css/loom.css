@@ -1,16 +1,23 @@
 /* /loom sibling shell stylesheet.
    Uses only design tokens from app.css (zero hardcoded colour literals). */
 
-.loom-app {
+#app.loom-app {
   display: flex;
   flex-direction: column;
+  grid-template-columns: none;
+  grid-template-rows: none;
   height: 100dvh;
   min-height: 100vh;
+  padding-inline: 0;
   background: var(--bg);
   color: var(--ink);
+  overflow: hidden;
 }
 
 .loom-header {
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 48px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -83,13 +90,19 @@
 }
 
 .loom-header__actions .drawer-gear {
+  margin-top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  line-height: 1;
   padding: var(--space-1) var(--space-2);
   border-radius: var(--r-ctl);
   border: 1px solid var(--line-strong);
   background: var(--bg);
   color: var(--ink);
   font-size: var(--text-sm);
-  height: var(--ctrl-h-sm);
+  height: 30px;
   cursor: pointer;
 }
 
@@ -98,9 +111,17 @@
 }
 
 .loom-model-select {
-  max-width: 260px;
-  height: var(--ctrl-h-sm);
+  max-width: 280px;
+  height: 30px;
+  padding: 2px var(--space-2);
+  line-height: 1.2;
   font-size: var(--text-sm);
+}
+
+.loom-composer select {
+  padding: 2px var(--space-2);
+  height: 30px;
+  line-height: 1.2;
 }
 
 .loom-seg {
@@ -135,12 +156,15 @@
 
 .loom-main {
   flex: 1 1 auto;
+  width: 100%;
   min-height: 0;
   display: flex;
+  overflow: hidden;
 }
 
 .loom-layout {
   flex: 1 1 auto;
+  width: 100%;
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 310px;
