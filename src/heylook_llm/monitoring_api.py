@@ -155,6 +155,7 @@ async def get_capabilities(request: Request):
         metal_info = {"available": False}
 
     from heylook_llm.audio_models import audio_runtime_available
+    from heylook_llm.coreai_router import coreai_runtime_available
 
     endpoints: dict = {
         # ONE inference wire (v1.79.66). Images ride it as content blocks;
@@ -169,12 +170,15 @@ async def get_capabilities(request: Request):
             "server_side_image_resize": False,
         },
     }
-    if audio_runtime_available():
+    has_mlx_audio = audio_runtime_available()
+    has_coreai_stt = coreai_runtime_available()
+    if has_mlx_audio or has_coreai_stt:
         endpoints["audio_transcriptions"] = {
             "endpoint": "/v1/audio/transcriptions",
-            "description": "Multipart WAV speech-to-text in an isolated non-evicting MLX worker.",
+            "description": "Multipart WAV speech-to-text in an isolated non-evicting MLX or CoreAI ANE worker.",
             "supported_formats": ["wav"],
         }
+    if has_mlx_audio:
         endpoints["audio_speech"] = {
             "endpoint": "/v1/audio/speech",
             "description": "Streaming containerless PCM16 and WAV text-to-speech in an isolated non-evicting MLX worker.",

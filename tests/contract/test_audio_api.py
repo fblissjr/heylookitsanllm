@@ -262,8 +262,11 @@ def test_discovery_models_and_capabilities(audio_env):
         assert caps_on["endpoints"]["audio_transcriptions"]["endpoint"] == "/v1/audio/transcriptions"
         assert caps_on["endpoints"]["audio_speech"]["endpoint"] == "/v1/audio/speech"
 
-    # ...and OMITS them completely when [audio] is not installed
-    with patch("heylook_llm.audio_models.audio_runtime_available", return_value=False):
+    # ...and OMITS them completely when neither [audio] nor CoreAI ANE worker is installed
+    with (
+        patch("heylook_llm.audio_models.audio_runtime_available", return_value=False),
+        patch("heylook_llm.coreai_router.coreai_runtime_available", return_value=False),
+    ):
         caps_off = client.get("/v1/capabilities").json()
         assert "audio_transcriptions" not in caps_off["endpoints"]
         assert "audio_speech" not in caps_off["endpoints"]

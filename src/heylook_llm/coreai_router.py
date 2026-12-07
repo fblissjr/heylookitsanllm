@@ -229,18 +229,22 @@ class CoreAIRouter:
             work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
             os.chmod(work_dir, 0o700)
             toml_path = _write_worker_toml(work_dir, self._registered_models)
+            stderr_path = os.path.join(work_dir, "worker.stderr.log")
             port = _pick_free_port()
             env = self._build_worker_env(work_dir, toml_path)
 
-            proc = subprocess.Popen(
-                [str(worker_bin), "serve", str(port)],
-                env=env,
-                cwd=work_dir,
-                start_new_session=True,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+            # File-backed stderr (never subprocess.PIPE): an undrained pipe
+            # would deadlock the worker once macOS's 64 KB buffer fills.
+            with open(stderr_path, "wb") as stderr_fh:
+                proc = subprocess.Popen(
+                    [str(worker_bin), "serve", str(port)],
+                    env=env,
+                    cwd=work_dir,
+                    start_new_session=True,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_fh,
+                )
             with _ACTIVE_COREAI_PROCS_LOCK:
                 _ACTIVE_COREAI_PROCS.add(proc)
 
@@ -255,8 +259,8 @@ class CoreAIRouter:
                     rc = proc.returncode
                     stderr_tail = ""
                     try:
-                        if proc.stderr is not None:
-                            stderr_tail = proc.stderr.read().decode("utf-8", errors="replace")[-400:].strip()
+                        raw_err = Path(stderr_path).read_bytes()
+                        stderr_tail = raw_err.decode("utf-8", errors="replace")[-400:].strip()
                     except Exception:
                         pass
                     self._cleanup_dead_locked()

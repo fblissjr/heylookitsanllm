@@ -302,3 +302,59 @@ async def test_load_and_warm_dispatches_coreai_to_coreai_router(tmp_path: Path):
     assert res["warmed"] is True
     fake_coreai_router.load_model.assert_awaited_once()
     fake_audio_router.load_model.assert_not_awaited()
+
+
+def test_coreai_router_uses_file_backed_stderr_and_surfaces_startup_tail(tmp_path: Path, monkeypatch):
+    import subprocess
+    from heylook_llm import coreai_router as mod
+
+    fake_bin = tmp_path / "fake-worker"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    captured_kwargs: dict = {}
+
+    class DeadProc:
+        pid = 999999
+        returncode = 42
+        stdin = None
+
+        def poll(self):
+            return 42
+
+    def fake_popen(cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        stderr_fh = kwargs.get("stderr")
+        assert stderr_fh is not None and stderr_fh != subprocess.PIPE
+        stderr_fh.write(b"fatal: simulated coreai startup failure\n")
+        stderr_fh.flush()
+        return DeadProc()
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+    router = CoreAIRouter(worker_bin=fake_bin, ready_timeout_s=1.0)
+    with pytest.raises(AudioWorkerError) as exc_info:
+        router._ensure_worker_started("parakeet-ane", str(tmp_path))
+    assert exc_info.value.status_code == 503
+    assert "simulated coreai startup failure" in exc_info.value.detail
+    assert captured_kwargs["stderr"] != subprocess.PIPE
+
+
+def test_capabilities_advertises_audio_transcriptions_for_coreai_only(monkeypatch):
+    import heylook_llm.audio_models as audio_models_mod
+    import heylook_llm.coreai_router as coreai_mod
+    from heylook_llm.monitoring_api import monitoring_router
+
+    monkeypatch.setattr(audio_models_mod, "audio_runtime_available", lambda: False)
+    monkeypatch.setattr(coreai_mod, "coreai_runtime_available", lambda: True)
+
+    app = FastAPI()
+    app.include_router(monitoring_router)
+    app.state.router_instance = SimpleNamespace(app_config=SimpleNamespace(models=[]))
+
+    client = TestClient(app)
+    resp = client.get("/v1/capabilities")
+    assert resp.status_code == 200
+    endpoints = resp.json()["endpoints"]
+    assert "audio_transcriptions" in endpoints
+    assert "audio_speech" not in endpoints
+

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.323] - 2026-12-07
+
+Harden the CoreAI ANE STT worker: replace undrained `stderr=subprocess.PIPE` with a file-backed log inside the worker temp dir, and advertise `endpoints.audio_transcriptions` in `GET /v1/capabilities` when either the MLX `[audio]` runtime or the CoreAI ANE worker is installed.
+
+- **CoreAI worker stderr safety (`src/heylook_llm/coreai_router.py`)**:
+  - Redirected child `stderr` to `worker.stderr.log` inside the worker's `0700` temp directory (cleaned automatically on shutdown) so long-running workers can never block on macOS's 64 KB pipe buffer while still surfacing startup error tails on early exit.
+- **Capabilities discovery (`src/heylook_llm/monitoring_api.py`, `docs/frontend_v3_spec.md`)**:
+  - Gated `endpoints.audio_transcriptions` on `audio_runtime_available() or coreai_runtime_available()` while keeping `endpoints.audio_speech` gated on `audio_runtime_available()`.
+
 ## [2.0.322] - 2026-12-07
 
 Add CoreAI Apple Neural Engine (ANE) Parakeet TDT STT support via a supervised loopback child worker (`CoreAIRouter`), keeping speech transcription completely off the Metal GPU during concurrent LLM streaming.
