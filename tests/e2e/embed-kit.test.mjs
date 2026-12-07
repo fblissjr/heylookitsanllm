@@ -122,6 +122,7 @@ test('storage registry enforces registered keys and sweeps retired databases', a
   const bag = new Map([
     ['heylook.v3.chat.draft-prompt', 'migrated draft'],
     ['heylook-v3-settings', 'stale'],
+    ['heylook.loom.draft', '{"version":1}'],
   ]);
   globalThis.localStorage = {
     getItem: (k) => (bag.has(k) ? bag.get(k) : null),
@@ -135,6 +136,7 @@ test('storage registry enforces registered keys and sweeps retired databases', a
     sweepRetiredStorage();
     assert.equal(lsRead(STORAGE_KEYS.CHAT_DRAFT_PROMPT), 'migrated draft');
     assert.equal(bag.has('heylook-v3-settings'), false);
+    assert.equal(bag.has('heylook.loom.draft'), false);
     assert.deepEqual(deletedDbs, ['embed-kit:media-finder', 'heylook']);
     lsWrite(STORAGE_KEYS.CHAT_LAST_CONVERSATION, 'conv-1');
     assert.equal(lsRead(STORAGE_KEYS.CHAT_LAST_CONVERSATION), 'conv-1');

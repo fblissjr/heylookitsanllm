@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.335] - 2026-12-07
+
+Remove `/loom` browser-storage draft autosave and retire `heylook.loom.draft` (`frontend/js/storage.js`, `frontend/js/loom/app.js`, `tests/e2e/embed-kit.test.mjs`): weaves stay in-memory with explicit `.loom.json` Export/Import until a dedicated SQLite DB (`data/loom.db`) is added, and `sweepRetiredStorage()` deletes any previously saved `heylook.loom.draft` on next page load.
+
 ## [2.0.334] - 2026-12-07
 
 Harden `/loom` import sanitization, destructive-action confirmation, and missing-draft-media disclosure (`frontend/js/loom/weave.js`, `frontend/js/loom/app.js`, `tests/e2e/loom.test.mjs`, `tests/e2e/run.mjs`):

@@ -3,7 +3,7 @@
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createPage } from '../page.js';
-import { armedConfirm, createEl, debounce, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
+import { armedConfirm, createEl, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
 import { api } from '../api.js';
 import {
   rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
@@ -12,7 +12,7 @@ import * as drawer from '../settings-drawer.js';
 import { createPresetBar } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
 import { mountHotkeysModal } from '../hotkeys.js';
-import { lsRead, lsWrite, STORAGE_KEYS, sweepRetiredStorage } from '../storage.js';
+import { sweepRetiredStorage } from '../storage.js';
 
 import {
   createWeave, nodeText, setNodeText, getPath, getChildren, getSiblings,
@@ -47,13 +47,9 @@ const loomPage = createPage({
     s.editingNodeId = null;
     s.hoverSiblingId = null;
     s.running = null; // { controller }
-    s.weave = loadDraftWeave();
+    s.weave = createWeave();
 
     buildShell(ctx);
-
-    s.scheduleSave = debounce(() => saveDraftWeave(ctx), 400);
-    ctx.onTeardown(() => s.scheduleSave.flush());
-    ctx.onHide(() => s.scheduleSave.flush());
 
     s.presetBar = createPresetBar(ctx, {
       noun: 'weave',
@@ -126,28 +122,6 @@ const loomPage = createPage({
   },
 });
 
-function loadDraftWeave() {
-  const raw = lsRead(STORAGE_KEYS.LOOM_DRAFT);
-  if (raw) {
-    try {
-      return deserializeWeave(raw);
-    } catch {
-      // Corrupt draft falls back to a fresh weave.
-    }
-  }
-  return createWeave();
-}
-
-function saveDraftWeave(ctx) {
-  const s = ctx.state;
-  const fullJson = JSON.stringify(serializeWeave(s.weave, { includeMedia: true }));
-  if (lsWrite(STORAGE_KEYS.LOOM_DRAFT, fullJson)) return;
-  const textOnlyJson = JSON.stringify(serializeWeave(s.weave, { includeMedia: false }));
-  if (lsWrite(STORAGE_KEYS.LOOM_DRAFT, textOnlyJson)) {
-    showStatus(ctx, 'Draft saved (text only — export JSON to keep attached images).');
-  }
-}
-
 function selectedModelRow(ctx) {
   return ctx.state.models.find((m) => m.id === ctx.state.modelId) || null;
 }
@@ -196,7 +170,6 @@ function buildShell(ctx) {
   });
   s.titleInput.addEventListener('input', () => {
     s.weave.title = s.titleInput.value.trim() || 'Untitled weave';
-    s.scheduleSave();
   });
   headerLeft?.append(s.titleInput);
 
@@ -236,7 +209,6 @@ function buildShell(ctx) {
     s.weave = createWeave();
     s.editingNodeId = null;
     s.hoverSiblingId = null;
-    s.scheduleSave();
     renderAll(ctx);
     showStatus(ctx, 'Started new weave.');
   };
@@ -259,7 +231,6 @@ function buildShell(ctx) {
       s.weave = deserializeWeave(text);
       s.editingNodeId = null;
       s.hoverSiblingId = null;
-      s.scheduleSave();
       renderAll(ctx);
       showStatus(ctx, `Imported "${s.weave.title}".`);
     } catch (err) {
@@ -543,7 +514,6 @@ function renderMedia(ctx) {
         const x = (e.clientX - rect.left) / rect.width;
         const y = (e.clientY - rect.top) / rect.height;
         addReticle(s.weave, node.id, block.blobRef, { x, y });
-        s.scheduleSave();
         renderMedia(ctx);
       });
 
@@ -557,7 +527,6 @@ function renderMedia(ctx) {
         pinBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           removeReticle(s.weave, node.id, block.blobRef, pin.n);
-          s.scheduleSave();
           renderMedia(ctx);
         });
         wrap.append(pinBtn);
@@ -570,14 +539,12 @@ function renderMedia(ctx) {
       }, [block.role === 'prior' ? 'Prior' : 'Scene']);
       roleBtn.addEventListener('click', () => {
         setImageRole(s.weave, node.id, blockIdx, block.role === 'prior' ? 'scene' : 'prior');
-        s.scheduleSave();
         renderMedia(ctx);
       });
 
       const rmBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['×']);
       rmBtn.addEventListener('click', () => {
         removeImageBlock(s.weave, node.id, blockIdx);
-        s.scheduleSave();
         renderMedia(ctx);
       });
 
@@ -603,12 +570,11 @@ function renderMedia(ctx) {
           (b) => b.type !== 'image' || Boolean(s.weave.media[b.blobRef]),
         );
       }
-      s.scheduleSave();
       renderMedia(ctx);
     });
     barItems.push(
       createEl('span', { class: 'loom-pill' }, [
-        `${missingBlocks.length} image${missingBlocks.length > 1 ? 's' : ''} not saved in draft`,
+        `${missingBlocks.length} image${missingBlocks.length > 1 ? 's' : ''} missing media`,
       ]),
       clearMissingBtn,
     );
@@ -640,7 +606,6 @@ function renderPath(ctx) {
       saveBtn.addEventListener('click', () => {
         setNodeText(s.weave, node.id, ta.value);
         s.editingNodeId = null;
-        s.scheduleSave();
         renderAll(ctx);
       });
 
@@ -658,7 +623,6 @@ function renderPath(ctx) {
           return;
         }
         s.editingNodeId = null;
-        s.scheduleSave();
         renderAll(ctx);
         showStatus(ctx, 'Split node at cursor — click Fork to branch from here.');
       });
@@ -723,7 +687,6 @@ function renderPath(ctx) {
             delBtn,
             () => {
               deleteSubtree(s.weave, node.id);
-              s.scheduleSave();
               renderAll(ctx);
             },
             'Delete?',
@@ -910,7 +873,6 @@ function renderRail(ctx) {
       s.hoverSiblingId = null;
       s.editingNodeId = null;
       closeRail();
-      s.scheduleSave();
       renderAll(ctx);
     });
     return btn;
@@ -934,7 +896,6 @@ function renderRail(ctx) {
       s.hoverSiblingId = null;
       s.editingNodeId = null;
       closeRail();
-      s.scheduleSave();
       renderAll(ctx);
     });
     treeRows.push(btn);
@@ -969,7 +930,6 @@ async function attachImageFiles(ctx, files, role = 'scene') {
     }
   }
   if (added) {
-    s.scheduleSave();
     renderMedia(ctx);
     showStatus(ctx, `Attached ${added} image${added > 1 ? 's' : ''} to active node.`);
   }
@@ -1180,7 +1140,6 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     if (usedSpeaker) s.nextSpeaker = '';
     if (ctx.alive) {
       s.forkBtn.textContent = 'Fork';
-      s.scheduleSave();
       renderAll(ctx);
       if (wasAborted) {
         showStatus(ctx, 'Stopped — partial text kept.');
@@ -1252,7 +1211,6 @@ function handleGlobalKey(ctx, e) {
       : (idx + 1) % siblings.length;
     s.weave.activeId = siblings[nextIdx].id;
     s.hoverSiblingId = null;
-    s.scheduleSave();
     renderAll(ctx);
   }
 }

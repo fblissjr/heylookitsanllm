@@ -14,7 +14,6 @@ export const STORAGE_KEYS = Object.freeze({
   CHAT_DRAFT_PROMPT: 'chat.draft-prompt',
   CHAT_LAST_CONVERSATION: 'chat.last-conversation',
   NOTEBOOK_DRAFT_PROMPT: 'notebook.draft-prompt',
-  LOOM_DRAFT: 'loom.draft',
 });
 
 // Single registry of every browser-stored key.
@@ -39,13 +38,6 @@ export const STORAGE_REGISTRY = Object.freeze([
     fullKey: `${LS_PREFIX}${STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT}`,
     feature: 'notebook',
     holds: 'System-prompt draft typed before any notebook exists',
-  }),
-  Object.freeze({
-    kind: 'localStorage',
-    key: STORAGE_KEYS.LOOM_DRAFT,
-    fullKey: `${LS_PREFIX}${STORAGE_KEYS.LOOM_DRAFT}`,
-    feature: 'loom',
-    holds: 'Autosaved draft weave for /loom (text/tree fallback when media exceeds quota)',
   }),
 ]);
 
@@ -80,6 +72,7 @@ export const RETIRED_KEYS = Object.freeze([
   'heylook-v3-settings',    // sampler bag: de-persisted in v2.0.38
   'heylook-v3-display',     // display prefs: removed with show_special_tokens
   'heylook-v3-scan-paths',  // one-off scan paths: no longer remembered
+  'heylook.loom.draft',     // retired in v2.0.335: weaves stay in-memory until separate SQLite DB
 ]);
 
 // Keys that were renamed, not retired: [old, new]. Moved once at boot without overwriting new data.
