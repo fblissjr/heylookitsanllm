@@ -7,8 +7,7 @@
   grid-template-columns: none;
   grid-template-rows: none;
   height: 100dvh;
-  min-height: 100vh;
-  padding-inline: 0;
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
   background: var(--bg);
   color: var(--ink);
   overflow: hidden;
@@ -22,7 +21,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
+  padding: calc(var(--space-2) + env(safe-area-inset-top, 0px)) var(--space-4) var(--space-2);
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
@@ -118,10 +117,23 @@
   font-size: var(--text-sm);
 }
 
-.loom-composer select {
+.loom-composer select,
+.loom-fork-select {
   padding: 2px var(--space-2);
-  height: 30px;
+  height: var(--ctrl-h-sm);
   line-height: 1.2;
+  font-size: var(--text-xs);
+}
+
+.loom-voice-input {
+  height: var(--ctrl-h-sm);
+  width: 150px;
+  font-size: var(--text-xs);
+}
+
+.loom-subbar__note {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
 }
 
 .loom-seg {
@@ -327,6 +339,7 @@
   justify-content: center;
   cursor: pointer;
   padding: 0;
+  touch-action: manipulation;
 }
 
 .loom-img-card__meta {
@@ -344,6 +357,9 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  -webkit-overflow-scrolling: touch;
   padding: var(--space-5) var(--space-6);
 }
 
@@ -480,7 +496,7 @@
 /* ================= composer & arm compare ================= */
 
 .loom-composer {
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   background: var(--surface);
   border-top: 1px solid var(--line);
   display: flex;
@@ -553,10 +569,30 @@
   color: var(--ink);
 }
 
+.loom-arm-num {
+  width: 72px;
+}
+
+.loom-arm-num--wide {
+  width: 105px;
+}
+
+.loom-rail-toggle {
+  display: none;
+}
+
+.loom-rail__close {
+  display: none;
+}
+
 .loom-status {
   font-size: var(--text-xs);
   color: var(--ink-muted);
   min-height: 1.2em;
+}
+
+.loom-status:empty {
+  display: none;
 }
 
 .loom-status--error {
@@ -571,6 +607,9 @@
   min-height: 0;
   background: var(--surface);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  -webkit-overflow-scrolling: touch;
   padding: var(--space-3);
   gap: var(--space-4);
 }
@@ -667,24 +706,154 @@
 }
 
 @media (max-width: 860px) {
+  .loom-header {
+    gap: var(--space-2);
+    padding: calc(var(--space-2) + env(safe-area-inset-top, 0px)) var(--space-3) var(--space-2);
+  }
+  .loom-header__left {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .loom-title-input {
+    width: auto;
+    flex: 1 1 110px;
+    min-width: 80px;
+  }
+  .loom-header__center {
+    width: 100%;
+    order: 3;
+  }
+  .loom-model-select {
+    flex: 1 1 140px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .loom-header__actions {
+    gap: var(--space-1);
+  }
+  .loom-subbar {
+    padding: var(--space-1) var(--space-3);
+  }
+  .loom-subbar__note {
+    display: none;
+  }
+  .loom-media {
+    padding: var(--space-1) var(--space-3);
+  }
+  .loom-media__hint {
+    display: none;
+  }
+  .loom-composer__right {
+    margin-left: auto;
+  }
   .loom-layout {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr);
   }
   .loom-stage {
     border-right: 0;
-    border-bottom: 1px solid var(--line);
   }
+  .loom-rail-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .loom-rail__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  /* Closed overlay leaves the render tree (display: none) so iOS 27 Safari
+     does not sample an offscreen fixed surface for bar tinting. */
   .loom-rail {
-    max-height: 260px;
+    display: none;
+    position: fixed;
+    inset: 0 0 env(safe-area-inset-bottom, 0px) 16%;
+    z-index: var(--z-drawer);
+    border-left: 1px solid var(--line-strong);
+    box-shadow: -8px 0 28px var(--shadow-ink);
+    padding-top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
+    padding-right: max(var(--space-3), env(safe-area-inset-right, 0px));
+  }
+  .loom-layout--rail-open .loom-rail {
+    display: flex;
+  }
+  .loom-layout--rail-open::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-drawer) - 1);
+    background: var(--scrim);
   }
   .loom-reader {
     padding: var(--space-3);
+  }
+  .loom-composer {
+    padding: var(--space-2) var(--space-3) calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
   }
 }
 
 @media (hover: none) {
   .loom-node__bar {
     opacity: 1;
+  }
+  .loom-reticle {
+    width: 28px;
+    height: 28px;
+  }
+  .loom-reticle::after {
+    content: '';
+    position: absolute;
+    inset: -8px;
+  }
+  :where(.loom-node__actions, .loom-img-card__meta, .loom-header__actions) :where(.btn--sm) {
+    position: relative;
+  }
+  :is(.loom-node__actions, .loom-img-card__meta, .loom-header__actions) .btn--sm::after {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
+  }
+  .loom-node__editor + .loom-node__bar .loom-node__actions .btn--sm {
+    min-height: var(--ctrl-h-touch);
+  }
+  .loom-seg__btn,
+  .loom-header__actions .drawer-gear,
+  .loom-composer .btn,
+  .loom-rail-toggle,
+  .loom-rail__close {
+    min-height: var(--ctrl-h-touch);
+  }
+  .loom-header__actions .drawer-gear {
+    height: auto;
+  }
+}
+
+/* Last in file on purpose (mirrors app.css): iOS Safari zooms on focus when
+   any input/select/textarea font-size is below 16px. Raise all /loom fields
+   to max(16px, 1rem) on coarse pointers so they beat class rules above and
+   follow iOS Text Size when larger than 16px. */
+@media (pointer: coarse) {
+  .loom-title-input,
+  .loom-model-select,
+  .loom-slot__input,
+  .loom-voice-input,
+  .loom-composer__input,
+  .loom-composer select,
+  .loom-fork-select,
+  .loom-arm-row select,
+  .loom-arm-row input,
+  .loom-node__editor {
+    font-size: max(16px, 1rem);
+  }
+  .loom-model-select,
+  .loom-composer select,
+  .loom-fork-select,
+  .loom-voice-input,
+  .loom-arm-row select,
+  .loom-arm-row input {
+    height: auto;
+    min-height: var(--ctrl-h-touch);
   }
 }

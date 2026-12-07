@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.330] - 2026-12-07
+
+Harden `/loom` for iPhone 17 Pro iOS 27 Safari WebKit (`frontend/css/loom.css`, `frontend/js/loom/app.js`, `frontend/js/loom/runner.js`, `tests/e2e/run.mjs`):
+- Drop `min-height: 100vh` so `height: 100dvh` tracks Safari's dynamic toolbar/keyboard; restore `env(safe-area-inset-*)` padding on the shell, header, composer, and mobile drawer; add `overflow-anchor: none` and `overscroll-behavior: contain` on `.loom-reader` and `.loom-rail`.
+- Move inline `font-size`/`height` styles out of JS and add a trailing `@media (pointer: coarse)` block raising every `/loom` input, select, and textarea to `max(16px, 1rem)` and `44px` touch targets so iOS Safari never auto-zooms on focus.
+- Turn `.loom-rail` into a collapsible slide-over `Branches (i/N)` drawer on `<= 860px` (`display: none` when closed so iOS 27 Safari does not tint bars from offscreen fixed surfaces, scrim dismiss via `dismissPaneOnOutsideClick`), hide verbose desktop-only hints on phone, and right-align `Fork`.
+- Guard sibling ghost preview with `pointerenter`/`pointerleave` (`e.pointerType === 'mouse'`) to eliminate iOS Safari double-tap swallowing, attach the temporary `<a download>` to `document.body` with a 10s revoke delay in `exportWeaveJson()`, prefer EXIF-oriented dimensions from `prepareImage()` in `prepareMediaFile()`, and add an iPhone 17 Pro (`402×874`, `touch: true`, `13px` root font) `/loom` E2E check.
+
 ## [2.0.329] - 2026-12-07
 
 Fix clean `Ctrl-C` shutdown for `audio_worker` and `CoreAIRouter`: avoid Python 3.14 `_enter_buffered_busy` fatal abort on `<stdin>`, escalate repeated `Ctrl-C` during `atexit` reaping to `SIGKILL`, and bound Uvicorn graceful shutdown.

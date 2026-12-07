@@ -15,24 +15,26 @@ function loadImageElement(src) {
 }
 
 export async function prepareMediaFile(file) {
-  const { blob, mediaType } = await prepareImage(file);
+  const { blob, mediaType, width, height } = await prepareImage(file);
   const b64 = await blobToBase64(blob);
   const dataUrl = `data:${mediaType};base64,${b64}`;
-  let w = 0;
-  let h = 0;
-  try {
-    if (typeof createImageBitmap === 'function') {
-      const bmp = await createImageBitmap(blob);
-      w = bmp.width;
-      h = bmp.height;
-      bmp.close?.();
-    } else {
-      const img = await loadImageElement(dataUrl);
-      w = img.naturalWidth;
-      h = img.naturalHeight;
+  let w = width || 0;
+  let h = height || 0;
+  if (!w || !h) {
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+        w = bmp.width;
+        h = bmp.height;
+        bmp.close?.();
+      } else {
+        const img = await loadImageElement(dataUrl);
+        w = img.naturalWidth;
+        h = img.naturalHeight;
+      }
+    } catch {
+      // Dimensions stay 0 if bitmap inspection fails; dataUrl is still valid.
     }
-  } catch {
-    // Dimensions stay 0 if bitmap inspection fails; dataUrl is still valid.
   }
   return {
     dataUrl,

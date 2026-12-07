@@ -3,7 +3,7 @@
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createPage } from '../page.js';
-import { createEl, debounce, fillOptions, setStatus } from '../utils.js';
+import { createEl, debounce, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
 import { api } from '../api.js';
 import {
   rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
@@ -271,7 +271,7 @@ function buildShell(ctx) {
     placeholder: 'Optional text to append before forking (or leave blank to continue directly from cursor)…',
   });
 
-  s.forkCountSelect = createEl('select', { class: 'input', 'aria-label': 'Fork count', style: 'height: var(--ctrl-h-sm); font-size: var(--text-xs);' }, [
+  s.forkCountSelect = createEl('select', { class: 'input loom-fork-select', 'aria-label': 'Fork count' }, [
     createEl('option', { value: '1' }, ['Fork ×1']),
     createEl('option', { value: '2', selected: true }, ['Fork ×2']),
     createEl('option', { value: '3' }, ['Fork ×3']),
@@ -287,6 +287,16 @@ function buildShell(ctx) {
     renderArms(ctx);
   });
 
+  s.railToggleBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost loom-rail-toggle',
+    'aria-expanded': 'false',
+  }, ['Branches (1/1)']);
+  s.railToggleBtn.addEventListener('click', () => {
+    const open = s.layoutEl.classList.toggle('loom-layout--rail-open');
+    s.railToggleBtn.setAttribute('aria-expanded', String(open));
+  });
+
   s.forkBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Fork']);
   s.forkBtn.addEventListener('click', () => (s.running ? stopRun(ctx) : startFork(ctx, { isSeedRoll: false })));
 
@@ -297,7 +307,7 @@ function buildShell(ctx) {
     createEl('div', { class: 'loom-composer__row' }, [s.composerInput]),
     s.armsEl,
     createEl('div', { class: 'loom-composer__controls' }, [
-      createEl('div', { class: 'loom-composer__left' }, [s.forkCountSelect, s.armToggleBtn]),
+      createEl('div', { class: 'loom-composer__left' }, [s.forkCountSelect, s.armToggleBtn, s.railToggleBtn]),
       createEl('div', { class: 'loom-composer__right' }, [s.forkBtn]),
     ]),
     s.statusEl,
@@ -330,6 +340,11 @@ function buildShell(ctx) {
   ]);
 
   const layout = createEl('div', { class: 'loom-layout' }, [stageEl, railEl]);
+  s.layoutEl = layout;
+  dismissPaneOnOutsideClick(layout, 'loom-layout--rail-open', '.loom-rail', '.loom-rail-toggle');
+  layout.addEventListener('click', () => {
+    s.railToggleBtn?.setAttribute('aria-expanded', String(layout.classList.contains('loom-layout--rail-open')));
+  });
   ctx.el.replaceChildren(layout);
 }
 
@@ -356,7 +371,7 @@ function renderSubbar(ctx) {
     const seedBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Roll Seed']);
     seedBtn.disabled = Boolean(s.running);
     seedBtn.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
-    const note = createEl('span', { style: 'color: var(--ink-muted); font-size: var(--text-xs);' }, [
+    const note = createEl('span', { class: 'loom-subbar__note' }, [
       'Trailing-assistant prefill · zero assistant voice · frozen-prefix seed rolls.',
     ]);
     s.subbarEl.replaceChildren(seedBtn, note);
@@ -365,11 +380,10 @@ function renderSubbar(ctx) {
 
   if (sub === 'voices') {
     const input = createEl('input', {
-      class: 'input',
+      class: 'input loom-voice-input',
       type: 'text',
       placeholder: '@speaker (optional)',
       value: s.nextSpeaker,
-      style: 'height: var(--ctrl-h-sm); width: 150px; font-size: var(--text-xs);',
     });
     input.addEventListener('input', () => { s.nextSpeaker = input.value; });
 
@@ -530,7 +544,7 @@ function renderMedia(ctx) {
   const bar = createEl('div', { class: 'loom-media__bar' }, [
     addSceneBtn,
     fileInput,
-    cards.length ? cropLabel : createEl('span', {}, ['Drop or attach an image (click image to pin ①/② reticles).']),
+    cards.length ? cropLabel : createEl('span', { class: 'loom-media__hint' }, ['Drop or attach an image (click image to pin ①/② reticles).']),
   ]);
   const cardsWrap = createEl('div', { class: 'loom-media__cards' }, cards);
   s.mediaEl.replaceChildren(bar, cardsWrap);
@@ -723,9 +737,9 @@ function renderArms(ctx) {
     });
 
     const tempInput = createEl('input', {
+      class: 'loom-arm-num',
       type: 'number', step: '0.05', min: '0', max: '2', placeholder: 'temp',
       value: ov.temperature ?? '',
-      style: 'width: 72px;',
     });
     tempInput.addEventListener('input', () => { ov.temperature = tempInput.value; });
 
@@ -737,18 +751,18 @@ function renderArms(ctx) {
 
     if (caps.has('layer_contrast')) {
       const dola = createEl('input', {
+        class: 'loom-arm-num--wide',
         type: 'number', step: '0.1', min: '0', max: '2', placeholder: 'layer_contrast',
         value: ov.layer_contrast ?? '',
-        style: 'width: 105px;',
       });
       dola.addEventListener('input', () => { ov.layer_contrast = dola.value; });
       controls.push(dola);
     }
     if (caps.has('loop_contrast')) {
       const lc = createEl('input', {
+        class: 'loom-arm-num--wide',
         type: 'number', step: '0.1', min: '0', max: '2', placeholder: 'loop_contrast',
         value: ov.loop_contrast ?? '',
-        style: 'width: 105px;',
       });
       lc.addEventListener('input', () => { ov.loop_contrast = lc.value; });
       controls.push(lc);
@@ -764,9 +778,28 @@ function renderRail(ctx) {
   const siblings = getSiblings(s.weave, s.weave.activeId);
   const activeIdx = siblings.findIndex((n) => n.id === s.weave.activeId);
 
+  if (s.railToggleBtn) {
+    s.railToggleBtn.textContent = `Branches (${activeIdx + 1}/${siblings.length})`;
+  }
+
+  const closeRail = () => {
+    s.layoutEl?.classList.remove('loom-layout--rail-open');
+    s.railToggleBtn?.setAttribute('aria-expanded', 'false');
+  };
+
+  const closeRailBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost loom-rail__close',
+    'aria-label': 'Close branches',
+  }, ['Close']);
+  closeRailBtn.addEventListener('click', closeRail);
+
   const sibHead = createEl('div', { class: 'loom-rail__head' }, [
     createEl('span', {}, [`Siblings (${activeIdx + 1}/${siblings.length})`]),
-    createEl('span', {}, ['[ / ]']),
+    createEl('span', { style: 'display: inline-flex; align-items: center; gap: var(--space-2);' }, [
+      createEl('span', {}, ['[ / ]']),
+      closeRailBtn,
+    ]),
   ]);
 
   const sibCards = siblings.map((sib, i) => {
@@ -781,13 +814,17 @@ function renderRail(ctx) {
         ...buildNodeBadges(sib),
       ]),
     ]);
-    btn.addEventListener('mouseenter', () => {
+    // Mouse-only ghost preview: on iOS Safari WebKit, mutating DOM on touch
+    // mouseenter swallows the first tap and forces a double-tap.
+    btn.addEventListener('pointerenter', (e) => {
+      if (e.pointerType !== 'mouse') return;
       if (sib.id !== s.weave.activeId) {
         s.hoverSiblingId = sib.id;
         renderPath(ctx);
       }
     });
-    btn.addEventListener('mouseleave', () => {
+    btn.addEventListener('pointerleave', (e) => {
+      if (e.pointerType !== 'mouse') return;
       if (s.hoverSiblingId === sib.id) {
         s.hoverSiblingId = null;
         renderPath(ctx);
@@ -797,6 +834,7 @@ function renderRail(ctx) {
       s.weave.activeId = sib.id;
       s.hoverSiblingId = null;
       s.editingNodeId = null;
+      closeRail();
       s.scheduleSave();
       renderAll(ctx);
     });
@@ -820,6 +858,7 @@ function renderRail(ctx) {
       s.weave.activeId = id;
       s.hoverSiblingId = null;
       s.editingNodeId = null;
+      closeRail();
       s.scheduleSave();
       renderAll(ctx);
     });
@@ -1101,8 +1140,10 @@ function exportWeaveJson(ctx) {
   const blob = new Blob([payload], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = createEl('a', { href: url, download: `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json` });
+  document.body.append(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function handleGlobalKey(ctx, e) {
@@ -1112,10 +1153,18 @@ function handleGlobalKey(ctx, e) {
     if (!s.running) startFork(ctx, { isSeedRoll: false });
     return;
   }
-  if (e.key === 'Escape' && s.running && !e.defaultPrevented) {
-    e.preventDefault();
-    stopRun(ctx);
-    return;
+  if (e.key === 'Escape' && !e.defaultPrevented) {
+    if (s.layoutEl?.classList.contains('loom-layout--rail-open')) {
+      e.preventDefault();
+      s.layoutEl.classList.remove('loom-layout--rail-open');
+      s.railToggleBtn?.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    if (s.running) {
+      e.preventDefault();
+      stopRun(ctx);
+      return;
+    }
   }
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;

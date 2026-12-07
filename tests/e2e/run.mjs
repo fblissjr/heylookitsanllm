@@ -1249,6 +1249,96 @@ async function main() {
       );
     });
 
+    await suite.check('touch: /loom fits iPhone 17 Pro viewport, clears 16px zoom floor, and toggles Branches drawer', async () => {
+      await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
+      await page.reload();
+      await page.waitFor(
+        () => document.getElementById('loom-main')?.dataset?.mounted === 'loom',
+        '/loom to finish mounting at iPhone 17 Pro size',
+      );
+      await page.js(() => { document.documentElement.style.fontSize = '13px'; });
+
+      const metrics = await page.js(() => {
+        const px = (sel) => {
+          const el = document.querySelector(sel);
+          return el ? parseFloat(getComputedStyle(el).fontSize) : null;
+        };
+        const rect = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
+        };
+
+        // Measure default Raw substrate fields
+        const titlePx = px('.loom-title-input');
+        const modelPx = px('.loom-model-select');
+        const composerPx = px('.loom-composer__input');
+        const forkSelPx = px('.loom-fork-select');
+
+        // Switch to Tuple and Voices to measure their inputs too
+        document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
+        const slotPx = px('.loom-slot__input');
+        document.querySelector('.loom-seg__btn[data-substrate="voices"]')?.click();
+        const voicePx = px('.loom-voice-input');
+        document.querySelector('.loom-seg__btn[data-substrate="raw"]')?.click();
+
+        const reader = rect('.loom-reader');
+        const composer = rect('.loom-composer');
+        const railDisplayClosed = getComputedStyle(document.querySelector('.loom-rail')).display;
+        const toggleRect = rect('.loom-rail-toggle');
+
+        // Open Branches drawer and verify it enters render tree, then close via scrim
+        document.querySelector('.loom-rail-toggle')?.click();
+        const railDisplayOpen = getComputedStyle(document.querySelector('.loom-rail')).display;
+        const scrimHit = document.elementFromPoint(16, 400) === document.querySelector('.loom-layout');
+        document.elementFromPoint(16, 400)?.click();
+        const railDisplayAfterScrim = getComputedStyle(document.querySelector('.loom-rail')).display;
+
+        return {
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          scrollWidth: document.documentElement.scrollWidth,
+          titlePx,
+          modelPx,
+          composerPx,
+          forkSelPx,
+          slotPx,
+          voicePx,
+          reader,
+          composer,
+          toggleRect,
+          railDisplayClosed,
+          railDisplayOpen,
+          scrimHit,
+          railDisplayAfterScrim,
+          readerAnchor: getComputedStyle(document.querySelector('.loom-reader')).overflowAnchor,
+          railAnchor: getComputedStyle(document.querySelector('.loom-rail')).overflowAnchor,
+        };
+      });
+
+      assert(metrics.scrollWidth <= metrics.vw, `horizontal overflow on iPhone 17 Pro: scrollWidth=${metrics.scrollWidth} > vw=${metrics.vw}`);
+      for (const [name, val] of [
+        ['title', metrics.titlePx],
+        ['modelSelect', metrics.modelPx],
+        ['composer', metrics.composerPx],
+        ['forkSelect', metrics.forkSelPx],
+        ['tupleSlot', metrics.slotPx],
+        ['voiceInput', metrics.voicePx],
+      ]) {
+        assert(val !== null && val >= 16, `/loom ${name} font-size is ${val}px (< 16px iOS zoom floor)`);
+      }
+      assert(metrics.reader.height >= 240, `expected usable reader height on iPhone 17 Pro, got ${metrics.reader.height}px`);
+      assert(metrics.composer.bottom <= metrics.vh + 1, `composer clipped below viewport (${metrics.composer.bottom} > ${metrics.vh})`);
+      assert(metrics.toggleRect.height >= 44, `Branches toggle touch height is ${metrics.toggleRect.height}px (< 44px)`);
+      assert(metrics.railDisplayClosed === 'none', `closed rail must be display:none for iOS Safari bar tinting, got ${metrics.railDisplayClosed}`);
+      assert(metrics.railDisplayOpen === 'flex', `opened rail should be display:flex, got ${metrics.railDisplayOpen}`);
+      assert(metrics.scrimHit, 'tapping the strip beside the open Branches drawer did not land on the scrim');
+      assert(metrics.railDisplayAfterScrim === 'none', `scrim tap did not close Branches drawer (display=${metrics.railDisplayAfterScrim})`);
+      assert(metrics.readerAnchor === 'none' && metrics.railAnchor === 'none',
+        `expected overflow-anchor: none on scrollers, got reader=${metrics.readerAnchor} rail=${metrics.railAnchor}`);
+    });
+
     await suite.check('no page error across the whole run', async () => {
       assert(page.errors.length === 0, page.errors.join(' | '));
     });
