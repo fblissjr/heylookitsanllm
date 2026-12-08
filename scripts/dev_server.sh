@@ -276,7 +276,7 @@ PY
     for p in $TARGETS; do
       for c in $(pgrep -P "$p" 2>/dev/null || true); do
         case "$(ps -o args= -p "$c" 2>/dev/null || true)" in
-          *llama-server*|*audio_worker*) KIDS="$KIDS $c" ;;
+          *llama-server*|*audio_worker*|*heylook-coreai-worker*) KIDS="$KIDS $c" ;;
         esac
       done
     done
