@@ -72,6 +72,8 @@ A foundational design decision in `heylookitsanllm` is how providers are hosted:
 | :--- | :--- | :--- | :--- |
 | **`mlx`** (Text/Vision) | **In-Process** | `mlx` and `mlx-vlm` Python packages running on GPU streams | Memory-managed by MLX cache and Python GC; pinned executor threadpool |
 | **`gguf`** | **Out-of-Process Subprocess** | Zero MLX dependency; pure Python stdlib (`urllib`, `subprocess`, `socket`) | 1 `llama-server` process per loaded model; spawned on load, killed on unload |
+| **`mlx-audio`** (STT/TTS) | **Out-of-Process Subprocess** | Isolated `audio_worker.py` (`mlx-audio` + `audio_runtime.py`) over loopback UDS | Non-evicting pool separate from LLM LRU & FIFO gate; parent-EOF + process-group reaped |
+| **`coreai-ane`** (ANE STT) | **Out-of-Process Subprocess** | Isolated Swift `heylook-coreai-worker` (`.aimodel` / `.mlmodelc` on Apple Neural Engine) over loopback HTTP | Non-evicting pool separate from LLM LRU & GPU; parent-EOF + process-group reaped |
 
 ### Why Out-of-Process `llama-server`?
 1. **Crash Isolation**: a memory fault, invalid GGUF tensor format, or Metal shader abort inside llama.cpp crashes only the child process, leaving the FastAPI backend alive to report it. How it surfaces depends on whether headers have gone out: a **non-streaming** request raises and becomes an HTTP 500; a **streaming** one is already past its 200, so the failure arrives as an in-band SSE `error` event, never as a status code. A 503 is *not* a crash outcome -- that code belongs to the gate's backpressure contract (§3.1) and to an uninitialized database.
@@ -131,6 +133,11 @@ heylookitsanllm/
 │   ├── toml_comments.py         # Comment-preserving heylook.toml writes
 │   ├── auth.py                  # Server-wide ASGI access gate ($HEYLOOK_API_KEY / ~/.heylook/api_key) + optional $HEYLOOK_ADMIN_TOKEN
 │   ├── auth_api.py              # Browser session sign-in & logout (/login, /logout)
+│   ├── audio_models.py          # Zero-MLX STT/TTS & CoreAI ANE speech bundle recognition and voice discovery
+│   ├── audio_router.py          # Isolated non-evicting MLX audio_worker.py subprocess supervisor
+│   ├── audio_worker.py          # Child worker running mlx-audio STT (Parakeet, Nemotron, Cohere) & streaming Qwen3-TTS
+│   ├── audio_runtime.py         # Signature-guarded MLX audio runtime overlays (Parakeet & PreparedVoiceCache)
+│   ├── coreai_router.py         # Isolated non-evicting Swift heylook-coreai-worker supervisor for ANE STT
 │   ├── providers/               # Engine provider implementations
 │   │   ├── base.py              # BaseProvider, GenerationChunk, error classes
 │   │   ├── mlx_provider.py      # MLX text & vision unified generation

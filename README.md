@@ -1,6 +1,6 @@
 # Hey Look, It's an LLM
 
-Last updated: 2026-11-24
+Last updated: 2026-12-08
 
 <p align="center">
   <a href="assets/heylookitsanllm.jpeg">
@@ -45,6 +45,14 @@ it holds to: [VISION.md](VISION.md).
   clear 400
 - **Embeddings**: `/v1/embeddings` on embedding models of either engine,
   one vector per ordered text/image/audio/video item
+- **Native Audio (STT & Streaming TTS)**: isolated, non-evicting child workers
+  serving `/v1/audio/transcriptions` (MLX `parakeet`, `nemotron_asr`,
+  `cohere_asr`/`cohere_asr_v2`, plus Apple Neural Engine CoreAI/CoreML
+  `.aimodel`/`.mlmodelc` speech bundles via `heylook-coreai-worker`),
+  `/v1/audio/speech` (streaming containerless PCM16 and WAV Qwen3-TTS with
+  voice cloning and optional `instruct`), and `/v1/audio/voices` (named voice
+  registry), running concurrently with LLM generation without evicting the
+  active LLM
 - **Model management**: watch folders, configure, load/unload from the web UI
   or API
 - **Local-only logging**: opt-in JSONL metrics/events under `logs/`
@@ -54,9 +62,14 @@ it holds to: [VISION.md](VISION.md).
 - **Defaults**: port 8000 (`--port`), bound to `127.0.0.1` (`--host 0.0.0.0`
   to expose it on your network). HTTPS is not built in; put your own reverse
   proxy in front if you need it.
-- **Opt-in admin auth, off by default**: `HEYLOOK_ADMIN_TOKEN` gates admin and
-  destructive endpoints (`X-Heylook-Admin-Token` header). Inference has no
-  key: the server is meant for a trusted home LAN.
+- **Opt-in server-wide access gate, off by default**: set `HEYLOOK_API_KEY` or
+  create a mode-600 `~/.heylook/api_key` (`heylookllm key create`) to require
+  `x-api-key`, `Authorization: Bearer`, or a `/login` session cookie across
+  every route with zero IP exemptions. `HEYLOOK_ADMIN_TOKEN`
+  (`X-Heylook-Admin-Token`) is an optional second factor for headless admin
+  callers only. Always-on browser defenses (`Host` check, state-changing
+  `Origin`/`Sec-Fetch-Site` CSRF guard, no CORS, `frame-ancestors 'self'`)
+  apply regardless of whether a key is set.
 - **`heylook.toml` is override-only.** Anything under a `[scan].folders` watch
   folder is served automatically with defaults derived from the model's own
   files (modalities, chat template, sampling, KV-cache sizing) -- a new

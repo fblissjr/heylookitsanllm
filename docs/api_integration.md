@@ -24,7 +24,9 @@ is prose, and prose rots — the shapes are derived, the story around them is
 not. Treat the schema as the field reference and this document as the map.
 
 **`GET /v1/capabilities`** — what this server build can do: `server_version`,
-active `optimizations`, and Metal device info. Query it once at
+active `optimizations`, Metal device info, and the `endpoints` map (including
+`audio_transcriptions` when either MLX audio or the CoreAI ANE worker is
+available, and `audio_speech` when MLX audio is available). Query it once at
 integration time. (It carried a `samplers.available` roster of named bundles
 until v2.0.30, when that system was removed -- send the sampler fields
 themselves.)
@@ -35,22 +37,24 @@ themselves.)
 { "id": "...", "object": "model", "owned_by": "user",
   "provider": "mlx" | "gguf",
   "modalities": ["text", "vision", ...],
-  "capabilities": ["chat", "vision", "thinking", "reasoning_effort", "thinking_budget", ...],
+  "capabilities": ["chat", "vision", "tools", "thinking", "reasoning_effort", "thinking_budget", ...],
   "thinking_default": true,
   "sampler_defaults": { ... },
   "sampler_sources": { "temperature": "model" | "vendor" | "default", ... },
   "engine": { "runtime": {...}, "context": {...}, "template": {...},
               "settings": {...}, "cache": {...}, "thinking": {...},
               "decoding": {...}, "speculative": {...},
-              "image": null, "steering": null, "embedding": null } }
+              "image": null, "steering": null, "embedding": null,
+              "audio": null } }
 ```
 
 `engine` (v2.0.73) is the same object on every engine: which library runs the
-model (`engine.runtime.value`: `mlx-vlm` or `llama.cpp`), its context
+model (`engine.runtime.value`: `mlx-vlm`, `llama.cpp`, `mlx-audio`, or
+`coreai-ane`), its context
 ceiling (`engine.context.length.value`), the template in force, and every
 setting with its value, the stored value, what auto would pick and why. Each
 value carries a `provenance`. It replaced the top-level `context_length`.
-Two slots a client reads directly:
+Four slots a client reads directly:
 
 - `engine.thinking`: `{switch, depth: {variable, values, aliases, default,
   unknown, changes_prefix, off}, template, budget: {enforced, reason}}`, or
@@ -62,12 +66,19 @@ Two slots a client reads directly:
   masked-diffusion checkpoint) and `request_fields`, the sampler fields that
   engine path reads (null = all of them). Hide a control whose field is not
   listed.
-- `engine.embedding`: null on a chat model; on an embedding model, its
+- `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](#10-embeddings)).
   An embedding model's `capabilities` lists `embedding` and its input
   modalities and **no `chat`**, so a chat selector filters on `chat`.
   Generation sent to one is a 400 (`Embedding models accept /v1/embeddings,
   not generation`), after the model loads.
+- `engine.audio`: null on a chat or embedding model; on an STT or TTS model,
+  its `kind` (`"stt"` | `"tts"`), `architecture`, optional `compute` (`"ane"`
+  for CoreAI/CoreML Apple Neural Engine speech bundles running on
+  `coreai-ane`), sample rate, supported formats, voice list, feature flags, and
+  `limits` (see [§11](#11-audio-stt-streaming-tts-and-named-voices)). Audio
+  models advertise `stt` or `tts` (plus `tts_streaming`, `voice_cloning`,
+  `tts_instruct`) and **never `chat`**.
 
 `engine.template.caps` (v2.0.216) is llama-server's own report of what the
 template accepts (`/props` `chat_template_caps`): observed on a loaded gguf
@@ -443,10 +454,14 @@ the only thing separating it from a genuine load failure is the substring
 token rather than on the status.
 
 `?warm=true` additionally runs a one-token generation, which pays the first
-forward pass (Metal kernel JIT). That takes the server's FIFO generation
-gate, so it can queue behind another request's long run — right for a
-startup or model-switch readiness call, wrong for a per-request pre-flight.
-Bare `/load` never touches the gate.
+forward pass (Metal kernel JIT); adding `&warm_vision=true` (v2.0.318) also
+warms a VLM's vision tower on a tiny synthetic image. That takes the server's
+FIFO generation gate, so it can queue behind another request's long run — right
+for a startup or model-switch readiness call, wrong for a per-request
+pre-flight. Bare `/load` never touches the gate. Calling `/load` on an audio
+model preloads (and with `warm=true`, warms) it inside its isolated worker
+(`AudioRouter` or `CoreAIRouter`) without evicting the resident LLM or entering
+the LLM FIFO gate.
 
 **This is not an admin route** (it was until v1.79.48). It is gated like
 inference, on the principle that a client which can generate can already
@@ -490,9 +505,9 @@ a given size costs a resident model, which is how to pick the cap.
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
 `repetition_context_size`, `presence_penalty`, `loop_contrast`, `layer_contrast`, `seed`,
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
-`stream`, `metadata`. (`stream_options` was removed in v2.0.148: a stream
-always carries usage in `message_delta`, so a client that still sends
-`include_usage` gets what it asked for and the field is ignored.)
+`tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
+v2.0.148: a stream always carries usage in `message_delta`, so a client that
+still sends `include_usage` gets what it asked for and the field is ignored.)
 
 Every one is optional and **absent means the server's cascade decides**
 (server floor, then the model's vendor `generation_config`, then its
@@ -503,12 +518,24 @@ heylook config; `sampler_sources` on `/v1/models` says which won per field).
 **Unknown fields are ignored, not rejected** — by design, so an Anthropic SDK
 sending a field heylook does not implement still works. The exceptions are
 named: a removed field (`logprobs`, `top_logprobs`, `sampler`, `preset`,
-`show_special_tokens: true`, `vision_tokens`), a misspelling of a real one
+`show_special_tokens: true`, `vision_tokens`) and a misspelling of a real one
 (`enable_thinking`, `max_new_tokens`, `system_prompt`,
-`chat_template_kwargs`), and an unbuilt one (`tools`, `tool_choice`) each
-answer **422** naming the right field or the removal. Any other typo in an
-optional field is a silent no-op, so check field names against
-`/openapi.json`.
+`chat_template_kwargs`) each answer **422** naming the right field or the
+removal. Any other typo in an optional field is a silent no-op, so check field
+names against `/openapi.json`.
+
+`tools` and `tool_choice` (v2.0.283+) follow Anthropic's Messages shape across
+both MLX (`mlx_vlm.tools`) and GGUF (`llama-server`): declare function tools
+(`{name, description, input_schema}`), optionally constrain selection via
+`tool_choice` (`auto`, `any`, `none`, or `{type: "tool", name}`), handle
+`tool_use` content blocks (SSE `input_json_delta`, `stop_reason: "tool_use"`),
+and return `tool_result` blocks on the next user turn. Gate on the `"tools"`
+capability in `/v1/models`; sending `tools` to a model without it (including
+diffusion models) answers 400.
+
+Combining `thinking: false` (or `{"type": "disabled"}`) with a non-off
+`reasoning_effort` on a template that rejects that combination answers **400**
+before the stream opens (v2.0.316).
 
 `stop_sequences` (v2.0.151): up to 16 strings of 1-256 characters. The
 reply is cut before the first match (the thinking channel is never matched),
@@ -699,10 +726,16 @@ Three always-on browser defenses apply regardless of whether a key is set:
   are unaffected. (If using `tailscale serve`, which rewrites `Host` to
   `127.0.0.1` and passes `X-Forwarded-Host`, list your `.ts.net` hostname in
   `allowed_hosts`.)
-- **No CORS & `frame-ancestors 'self'`** (v2.0.123 / v2.0.264). The server sends
-  no CORS headers and sets `Content-Security-Policy: frame-ancestors 'self'`
-  (`+ X-Frame-Options: SAMEORIGIN`) on every response. Call the API server-side,
-  or serve the page from the same origin.
+- **No CORS & security headers** (v2.0.123 / v2.0.264 / v2.0.319). The server
+  sends no CORS headers and sets `Content-Security-Policy: frame-ancestors 'self'`,
+  `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and
+  `Referrer-Policy: same-origin` on every response (plus `X-Accel-Buffering: no`
+  on SSE and streaming PCM routes). `POST /login` is per-peer rate-limited
+  (`429` + `Retry-After` after 10 failures in 60 s) and honours only safe
+  same-origin `?next=` return paths (v2.0.333). Remote `http(s)` image URLs on
+  `/v1/messages` refuse private/loopback/link-local IPs and embedded credentials
+  across up to 3 redirects, capped at 25 MiB (v2.0.319). Call the API
+  server-side, or serve the page from the same origin.
 
 Send `X-Request-ID` on every request, and **make it unique per request** — a
 fresh UUID each time, not one stable id per session or per client. This is
@@ -773,9 +806,12 @@ accepted (v2.0.182; before that it was a 404 and the run went ahead): the
 load itself cannot be interrupted, and the run ends with no tokens once it
 finishes.
 
-This endpoint covers `/v1/messages`. A conversation generate is stopped with
+This endpoint covers `/v1/messages`, `/v1/embeddings`,
+`/v1/audio/transcriptions` (including CoreAI ANE runs), and
+`/v1/audio/speech`. A conversation generate is stopped with
 `DELETE /v1/conversations/{id}/generate`, which also persists the partial
-reply; its `X-Request-ID` is not a cancel handle. The cancelled request still returns a normal response carrying
+reply; its `X-Request-ID` is not a cancel handle. On `/v1/messages`, the
+cancelled request still returns a normal response carrying
 whatever was generated, and it reports `stop_reason: "max_tokens"`. **There
 is no distinct cancellation value** -- Anthropic's vocabulary has none, since
 cancellation there is a dropped connection rather than an end state. So a
@@ -847,8 +883,8 @@ with its anchor still resolving because only the target's CONTENT moved. An
 anchor checker reports that green. Link, and state the rule where it is
 stated; do not restate it here.
 
-- Offer chat models by the `chat` capability; embedding models have none
-  ([§1](#1-discovery-three-surfaces-and-what-each-one-can-tell-you)).
+- Offer chat models by the `chat` capability; embedding and audio models have
+  none ([§1](#1-discovery-three-surfaces-and-what-each-one-can-tell-you)).
 - Resolve model ids at runtime, and gate features on `capabilities` **and**
   handle the refusal anyway — gating alone is correct only on MLX, only on
   new servers, and only where no `capabilities` override was hand-written.
@@ -887,11 +923,14 @@ sets no token); everything else is open.
 | `POST /v1/messages` | The inference wire (§2-§5) |
 | `GET /v1/models` | Served models, capabilities, the `engine` object (§1) |
 | `GET /v1/capabilities` | Server version, optimizations, Metal info (§1) |
-| `POST /v1/models/{id}/load[?warm=true]` | Pay a model load up front (§3) |
+| `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
 | `POST /v1/models/{id}/image-plan` | Tokens and resize target per image size, resident models only (§3, spec §4 "Image plan") |
-| `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` (§6) |
+| `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
 | `POST /v1/requests/{request_id}/reasoning-end` | Close the open thinking block early, by `X-Request-ID` (§6) |
 | `POST /v1/embeddings` | One pooled vector per input item, embedding models only (§10) |
+| `POST /v1/audio/transcriptions` | Multipart WAV speech-to-text on an isolated MLX or CoreAI ANE worker (§11) |
+| `POST /v1/audio/speech` | Streaming raw PCM16 or WAV text-to-speech on an isolated MLX worker (§11) |
+| `POST /v1/audio/voices`, `DELETE /v1/audio/voices/{model}/{name}` | Register or delete a server-side named TTS voice with live cache invalidation (§11) |
 
 **Server-side conversation store** (spec §4, conversations; SQLite WAL-backed,
 what this repo's chat page uses). An alternative to keeping history
@@ -1006,6 +1045,92 @@ Use `X-Request-ID` and `DELETE /v1/requests/{id}` for cooperative cancellation.
 A running forward can finish before cancellation takes effect. The detailed
 limits, response and error contract are in [spec §4](frontend_v3_spec.md#4-backend-api-contract-integration-surface--verified-against-source).
 
+## 11. Audio (STT, Streaming TTS, and Named Voices)
+
+Native speech-to-text and streaming text-to-speech run in isolated,
+non-evicting child workers so audio overlaps cleanly with `/v1/messages`
+without entering the LLM LRU cache or the process-wide LLM generation gate:
+
+- **MLX audio worker (`AudioRouter`, `engine.runtime.value == "mlx-audio"`)**:
+  runs `mlx-audio` (a direct macOS dependency since v2.0.336) for STT
+  (`parakeet`, `nemotron_asr`, `cohere_asr` / `cohere_asr_v2`) and streaming
+  TTS (`qwen3_tts`).
+- **CoreAI / CoreML ANE worker (`CoreAIRouter`, `engine.runtime.value == "coreai-ane"`,
+  `engine.audio.compute == "ane"`)**: runs compiled Apple Neural Engine
+  `speech_recognizer` `.aimodel` and `.mlmodelc` bundles (`coreai_parakeet`,
+  `coreai_whisper`, `coreai_cohere_asr_v2`) via `heylook-coreai-worker`,
+  keeping STT completely off the Metal GPU while an LLM is streaming.
+
+Check `GET /v1/capabilities` for `endpoints.audio_transcriptions` and
+`endpoints.audio_speech`, and discover models on `GET /v1/models` by
+`engine.audio` and `capabilities` (`stt`, or `tts` plus `tts_streaming`,
+`voice_cloning`, `tts_instruct` — never `chat`). Preload and warm any audio
+model without evicting the active LLM via `POST /v1/models/{id}/load?warm=true`.
+
+### Speech-to-text: `POST /v1/audio/transcriptions`
+
+Multipart form upload (`file` RIFF/WAVE up to 32 MiB, `model`, optional
+`language`). Returns `200 OK`:
+
+```json
+{
+  "text": "...",
+  "language": "en",
+  "duration_s": 2.14,
+  "performance": { "latency_ms": 180.0, "rtf": 0.084, "model": "<id>" }
+}
+```
+
+Echoes `X-Request-ID`; `DELETE /v1/requests/{id}` cancels in-flight MLX and
+CoreAI ANE transcriptions (`409`/`499`). Unknown model is `404`; non-STT model
+is `400`; empty/oversized/non-WAV upload is `422`.
+
+### Streaming text-to-speech: `POST /v1/audio/speech`
+
+Strict JSON body (`extra="forbid"`, any unknown field is `422`):
+
+```json
+{
+  "model": "<discovered tts model id>",
+  "input": "Text to speak.",
+  "voice": "default",
+  "response_format": "pcm",
+  "stream": true
+}
+```
+
+- `stream: true` (default) requires `response_format: "pcm"` and returns raw
+  containerless signed 16-bit little-endian mono PCM (`Content-Type: audio/pcm`,
+  headers `X-Audio-Sample-Rate`, `X-Audio-Channels`, `X-Request-ID`,
+  `Cache-Control: no-store`, `X-Accel-Buffering: no`). Set `stream: false` for
+  `response_format: "wav"` (`audio/wav`).
+- **Voices & cloning**: pass a built-in speaker or registered server voice in
+  `voice` (read `engine.audio.voices`), or pass inline `ref_audio`
+  (`{"type": "base64", "media_type": "audio/wav", "data": "..."}` or
+  `{"type": "url", "url": "https://..."}`, up to 16 MiB — raw local server
+  paths are never accepted and return `422`) with optional `ref_text` on
+  `voice_cloning` models. Do not combine an explicit non-default `voice` with
+  `ref_audio` (`422`).
+- **Style & sampling knobs**: `instruct` (up to 512 chars) is gated on
+  `tts_instruct` (`422` if unsupported; required on `voice_design` models).
+  Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
+  (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and `streaming_interval`
+  (`0.08..2.0` s).
+- **Barge-in cancellation**: closing the stream or calling
+  `DELETE /v1/requests/{id}` stops synthesis between codec frames.
+
+### Named voice registry: `/v1/audio/voices`
+
+Upload a reusable reference WAV once so per-clause `/v1/audio/speech` calls
+never re-send base64 audio:
+
+- `POST /v1/audio/voices` (`multipart/form-data`: `model`, `name` matching
+  `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` RIFF/WAVE up to 16 MiB, optional
+  `ref_text`, `overwrite` default `true`). Returns `201` (new) or `200`
+  (overwritten), `409` if `overwrite=false` and the voice exists.
+- `DELETE /v1/audio/voices/{model}/{name}` removes the voice and immediately
+  invalidates cached voice tensors in the audio worker.
+
 ## Where this still differs from Anthropic's Messages API
 
 As of v1.79.39 the payloads conform: nested `source` on media blocks,
@@ -1027,9 +1152,13 @@ rather than a guarantee, for reasons the closing note gives:
   are top-level fields (`thinking`, `reasoning_effort`); a request sending
   llama-server's `chat_template_kwargs` gets a 422 naming them (v2.0.86)
   rather than a silent drop.
-- **No tools yet.** `tools` and `tool_choice` are a 422 (v2.0.151; silently
-  dropped before), so there is no `tool_use` block, `tool_result` or
-  `tool_use` stop reason.
+- **Tools are engine-neutral (`tools` / `tool_choice`, v2.0.283+).** Declaring
+  `tools` (`{name, description, input_schema}`), setting `tool_choice` (`auto`,
+  `any`, `none`, or `{type: "tool", name}`), reading `tool_use` blocks / SSE
+  `input_json_delta` / `stop_reason: "tool_use"`, and returning `tool_result`
+  blocks all work on models carrying the `"tools"` capability across MLX and
+  GGUF (400 on models without it). Built-in Anthropic server tools (web search,
+  bash, computer use) are not implemented.
 - **Thinking blocks carry no `signature`.** Anthropic's is
   `{type, thinking, signature}` and emits a `signature_delta`; heylook emits
   neither. Nothing to verify, nothing to echo back.
@@ -1074,10 +1203,13 @@ them and cannot drift.
 - [README.md](../README.md) — running the server, importing models.
 
 For an agent working in a **consuming** project, this contract also ships as
-a skill (`heylook-provider`, in the owner's `fb-claude-skills` marketplace):
-same rules, plus a capability probe and working client code, loaded on demand
-rather than pasted. Install with
-`/plugin install heylook-provider@fb-claude-skills`.
+the `heylook-provider` skill, maintained in one place in
+`fb-gemini-plugins` (`skills/heylook-provider`) and referenced from
+`fb-claude-skills` via `git-subdir`: same rules, plus a capability probe and
+working client code, loaded on demand rather than pasted. Install in
+Antigravity with
+`agy plugin install https://github.com/fblissjr/fb-gemini-plugins/tree/main/skills/heylook-provider`
+or in Claude Code with `/plugin install heylook-provider@fb-claude-skills`.
 
 **That skill and this document are TWINS and must move together.** They
 describe one contract from the two ends, so a change to the wire belongs in

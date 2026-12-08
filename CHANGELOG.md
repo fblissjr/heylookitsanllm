@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.339] - 2026-12-08
+
+Refresh API integration, wiki, README, and status docs to match current wire behavior (`docs/api_integration.md`, `docs/wiki/{backend_core,architecture_overview,providers_architecture}.md`, `docs/project/CURRENT.md`, `README.md`):
+- Documented native `/v1/audio/transcriptions` (MLX + CoreAI/CoreML ANE `coreai-ane`), streaming `/v1/audio/speech`, `/v1/audio/voices`, engine-neutral Anthropic `tools` / `tool_choice` (`v2.0.283+`), `warm_vision=true` (`v2.0.318`), `off_rejects_depth` pre-stream 400 (`v2.0.316`), security/SSRF/rate-limit headers (`v2.0.319`/`v2.0.333`), and the `fb-gemini-plugins` single-source twin for `heylook-provider`.
+- Updated `backend_core.md`, `architecture_overview.md`, `providers_architecture.md`, and `README.md` to cover `CoreAIRouter` (`coreai_router.py`), `audio_models.py`, `audio_runtime.py`, and direct macOS `mlx-audio` packaging.
+
 ## [2.0.338] - 2026-12-08
 
 Recognize CoreML `.mlmodelc` ANE `speech_recognizer` bundles (including `cohere_asr_v2` / Cohere Transcribe 2.0 Nano) in `audio_models.py` and route them through `CoreAIRouter` (`src/heylook_llm/audio_models.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_coreai_audio.py`):

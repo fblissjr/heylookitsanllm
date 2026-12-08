@@ -15,7 +15,7 @@ The entry point [`api.py`](../../src/heylook_llm/api.py) is intended as the **ap
 ```
 Route modules in src/heylook_llm/:
 ├── auth_api.py                  # Browser session sign-in & logout: GET/POST /login, POST /logout
-├── audio_api.py                 # Isolated MLX STT & streaming PCM16 TTS: /v1/audio/transcriptions, /v1/audio/speech
+├── audio_api.py                 # Isolated MLX + CoreAI ANE STT, streaming PCM16 TTS, and named voices: /v1/audio/{transcriptions,speech,voices}
 ├── embeddings_api.py            # Multimodal embeddings: POST /v1/embeddings
 ├── messages_api.py              # THE inference wire: POST /v1/messages
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
@@ -50,8 +50,8 @@ Model *load* is deliberately not behind it -- a generate request already loads a
 ### Application Lifespan
 The FastAPI `lifespan` handler coordinates subsystem lifecycle. Note that the `ModelRouter` is **not** built here -- `server.py` constructs it and passes it in on `app.state`. Nothing is warmed *by the lifespan*; a model named with `--model-id` is pre-warmed inside the router's own construction, before the lifespan runs.
 
-1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for optional `[audio]` STT/TTS models) and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, then resolves operational settings and configures the observability spine from them (`apply_runtime_settings`). The startup telemetry record is written *after* that, so it honours the level it just resolved rather than the pre-configure default.
-2. **Shutdown**: `audio_router.shutdown()` and `router.unload_all()` run **first and in their own `try` blocks**. Both the isolated MLX audio worker (`audio_worker.py`, also guarded by a parent-death `stdin` EOF pipe) and any gguf `llama-server` subprocess live in their own process groups (`start_new_session=True`), which the terminal's Ctrl-C never reaches; ordering teardown ahead of the DB close prevents multi-GB orphans reparented to PID 1. The database connection is closed next, then the snapshot task is cancelled.
+1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for MLX STT/TTS models via `audio_worker.py` + `audio_runtime.py`), a [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) (non-evicting child-worker supervisor for Apple Neural Engine `.aimodel`/`.mlmodelc` speech bundles via `heylook-coreai-worker`), and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, then resolves operational settings and configures the observability spine from them (`apply_runtime_settings`). The startup telemetry record is written *after* that, so it honours the level it just resolved rather than the pre-configure default.
+2. **Shutdown**: `audio_router.shutdown()`, `coreai_router.shutdown()`, and `router.unload_all()` run **first and in their own `try` blocks**. The isolated MLX audio worker (`audio_worker.py`), the Swift `heylook-coreai-worker`, and any gguf `llama-server` subprocess all live in their own process groups (`start_new_session=True`, with parent-death `stdin` EOF guards on the audio/CoreAI workers), which the terminal's Ctrl-C never reaches; ordering teardown ahead of the DB close prevents multi-GB orphans reparented to PID 1. The database connection is closed next, then the snapshot task is cancelled.
 
 ---
 
