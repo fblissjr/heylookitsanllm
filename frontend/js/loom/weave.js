@@ -319,6 +319,111 @@ export function splitNodeAt(weave, nodeId, charOffset) {
   return { headId: nodeId, tailId: tailNode.id };
 }
 
+export function toggleStar(weave, nodeId = weave.activeId) {
+  const node = weave.nodes[nodeId];
+  if (!node) return false;
+  if (!node.meta || typeof node.meta !== 'object') node.meta = {};
+  node.meta.starred = !node.meta.starred;
+  weave.updatedAt = Date.now();
+  return Boolean(node.meta.starred);
+}
+
+export function getStarredNodes(weave) {
+  return Object.values(weave.nodes || {})
+    .filter((n) => Boolean(n?.meta?.starred))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+export function getWeaveStats(weave) {
+  const all = Object.values(weave.nodes || {});
+  const childCounts = new Map();
+  let starredCount = 0;
+  for (const n of all) {
+    if (n?.meta?.starred) starredCount += 1;
+    if (n?.parentId) {
+      childCounts.set(n.parentId, (childCounts.get(n.parentId) || 0) + 1);
+    }
+  }
+  let branchPoints = 0;
+  for (const count of childCounts.values()) {
+    if (count > 1) branchPoints += 1;
+  }
+  return {
+    nodeCount: all.length,
+    branchPoints,
+    starredCount,
+    activeDepth: getPath(weave, weave.activeId).length,
+    imageCount: Object.keys(weave.media || {}).length,
+  };
+}
+
+// Pure tidy left-to-right 2D tree layout for the interactive Canvas view.
+export function computeCanvasLayout(
+  weave,
+  { colGap = 272, rowGap = 118, padX = 36, padY = 36, cardW = 224, cardH = 88 } = {},
+) {
+  const activeSet = new Set(getPath(weave, weave.activeId).map((n) => n.id));
+  const positions = new Map();
+  const nodes = [];
+  const edges = [];
+  const visited = new Set();
+  let nextLeafRow = 0;
+  let maxDepth = 0;
+
+  const place = (id, depth) => {
+    const node = weave.nodes[id];
+    if (!node || visited.has(id)) return null;
+    visited.add(id);
+    if (depth > maxDepth) maxDepth = depth;
+
+    const children = getChildren(weave, id);
+    const childYs = [];
+    for (const child of children) {
+      const cy = place(child.id, depth + 1);
+      if (cy !== null) {
+        childYs.push(cy);
+        edges.push({
+          fromId: id,
+          toId: child.id,
+          onActivePath: activeSet.has(id) && activeSet.has(child.id),
+        });
+      }
+    }
+
+    const row = childYs.length
+      ? (childYs[0] + childYs[childYs.length - 1]) / 2
+      : (nextLeafRow += 1, nextLeafRow - 1);
+
+    const x = padX + depth * colGap;
+    const y = padY + row * rowGap;
+    const entry = {
+      id,
+      x,
+      y,
+      depth,
+      onActivePath: activeSet.has(id),
+    };
+    positions.set(id, entry);
+    nodes.push(entry);
+    return row;
+  };
+
+  if (weave.rootId && weave.nodes[weave.rootId]) {
+    place(weave.rootId, 0);
+  }
+
+  const maxRow = Math.max(1, nextLeafRow);
+  return {
+    nodes,
+    edges,
+    positions,
+    cardW,
+    cardH,
+    width: Math.max(480, padX * 2 + maxDepth * colGap + cardW),
+    height: Math.max(320, padY * 2 + (maxRow - 1) * rowGap + cardH),
+  };
+}
+
 export function deleteSubtree(weave, nodeId) {
   if (!nodeId || nodeId === weave.rootId) return false;
   const target = weave.nodes[nodeId];

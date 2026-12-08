@@ -17,6 +17,10 @@ import {
   removeReticle,
   appendNode,
   splitNodeAt,
+  toggleStar,
+  getStarredNodes,
+  getWeaveStats,
+  computeCanvasLayout,
   deleteSubtree,
   serializeWeave,
   deserializeWeave,
@@ -24,6 +28,9 @@ import {
 } from '../../frontend/js/loom/weave.js';
 
 import {
+  FORK_LENSES,
+  availableForkLenses,
+  resolveArmOverride,
   FROZEN_TUPLE_PREFIX,
   SEED_STOP_TOKENS,
   buildSeedPrompt,
@@ -301,4 +308,111 @@ test('weave: dataUrl allowlist and prototype-key sanitization on import', () => 
   assert.equal(({}).polluted, undefined);
   assert.equal(Object.prototype.hasOwnProperty.call(parsed.nodes.r1.arm.params, '__proto__'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(parsed.nodes.r1.meta, 'constructor'), false);
+});
+
+test('weave: starring, stats, and computeCanvasLayout tidy 2D geometry', () => {
+  const w = createWeave({ title: 'Spatial', text: 'Root scene.' });
+  addImageBlock(w, w.rootId, SAMPLE_IMG, 'scene');
+  const b1 = appendNode(w, w.rootId, { kind: 'gen', text: ' Branch A.' });
+  const b2 = appendNode(w, w.rootId, { kind: 'gen', text: ' Branch B.' });
+  const c1 = appendNode(w, b1.id, { kind: 'gen', text: ' Leaf A1.' });
+
+  assert.equal(toggleStar(w, b2.id), true);
+  assert.equal(toggleStar(w, c1.id), true);
+  assert.equal(getStarredNodes(w).length, 2);
+  assert.equal(toggleStar(w, b2.id), false);
+  assert.equal(getStarredNodes(w).map((n) => n.id).join(','), c1.id);
+
+  const stats = getWeaveStats(w);
+  assert.equal(stats.nodeCount, 4);
+  assert.equal(stats.branchPoints, 1);
+  assert.equal(stats.starredCount, 1);
+  assert.equal(stats.activeDepth, 3);
+  assert.equal(stats.imageCount, 1);
+
+  const layout = computeCanvasLayout(w);
+  assert.equal(layout.nodes.length, 4);
+  assert.equal(layout.edges.length, 3);
+  const pRoot = layout.positions.get(w.rootId);
+  const pB1 = layout.positions.get(b1.id);
+  const pB2 = layout.positions.get(b2.id);
+  const pC1 = layout.positions.get(c1.id);
+  assert.ok(pRoot && pB1 && pB2 && pC1);
+  assert.ok(pB1.x > pRoot.x && pC1.x > pB1.x);
+  assert.notEqual(pB1.y, pB2.y);
+  assert.equal(pRoot.y, (pB1.y + pB2.y) / 2);
+
+  const activeEdges = layout.edges.filter((e) => e.onActivePath);
+  assert.equal(activeEdges.length, 2);
+});
+
+test('substrates: Fork lenses, resolveArmOverride, reticleFocus, and voiceCastFromImage', () => {
+  const fullModel = {
+    id: 'org/Qwen4-35B-MLX',
+    provider: 'mlx',
+    capabilities: ['chat', 'vision', 'layer_contrast', 'loop_contrast'],
+  };
+  const basicModel = {
+    id: 'org/Plain-8B',
+    provider: 'mlx',
+    capabilities: ['chat', 'vision'],
+  };
+
+  assert.equal(availableForkLenses(fullModel).length, FORK_LENSES.length);
+  const basicIds = availableForkLenses(basicModel).map((l) => l.id);
+  assert.equal(basicIds.includes('dola'), false);
+  assert.equal(basicIds.includes('loop'), false);
+  assert.equal(basicIds.includes('wild'), true);
+
+  const wildRes = resolveArmOverride(
+    { lensId: 'wild' },
+    { defaultModelId: fullModel.id, models: [fullModel, basicModel] },
+  );
+  assert.equal(wildRes.recipe, 'Wild');
+  assert.equal(wildRes.params.temperature, 1.35);
+  assert.equal(wildRes.params.min_p, 0.08);
+
+  // DoLa lens on a model lacking layer_contrast must not emit layer_contrast or claim "DoLa"
+  const unsupportedDola = resolveArmOverride(
+    { lensId: 'dola' },
+    { defaultModelId: basicModel.id, models: [basicModel] },
+  );
+  assert.equal('layer_contrast' in unsupportedDola.params, false);
+  assert.equal(unsupportedDola.recipe, 'Base');
+
+  // Preset override carries params + system_prompt + recipe name
+  const presetRes = resolveArmOverride(
+    { model: basicModel.id, presetId: 'p1', temperature: '1.1' },
+    {
+      defaultModelId: fullModel.id,
+      models: [fullModel, basicModel],
+      presets: [{ id: 'p1', name: 'Noir', system_prompt: 'Write clipped noir.', params: { min_p: 0.07 } }],
+    },
+  );
+  assert.equal(presetRes.model, basicModel.id);
+  assert.equal(presetRes.params.min_p, 0.07);
+  assert.equal(presetRes.params.temperature, 1.1);
+  assert.equal(presetRes.systemPrompt, 'Write clipped noir.');
+  assert.match(presetRes.recipe, /Plain-8B · Noir · t=1\.1/);
+
+  // reticleFocus + voiceCastFromImage prompt cues
+  const w = createWeave({ text: '' });
+  const ref = ensureMedia(w, SAMPLE_IMG);
+  addImageBlock(w, w.rootId, SAMPLE_IMG, 'scene');
+  addReticle(w, w.rootId, ref, { x: 0.2, y: 0.3 });
+  addReticle(w, w.rootId, ref, { x: 0.7, y: 0.8 });
+
+  const riffReq = compileMessagesRequest(w, w.rootId, {
+    substrate: 'raw',
+    modelRow: fullModel,
+    reticleFocus: 2,
+  });
+  assert.match(riffReq.body.messages[0].content[1].text, /Focus closely on pinned region ②/);
+
+  const castReq = compileMessagesRequest(w, w.rootId, {
+    substrate: 'voices',
+    modelRow: fullModel,
+    voiceCastFromImage: true,
+  });
+  assert.match(castReq.body.messages[0].content[1].text, /3 distinct @handles reacting directly/);
 });

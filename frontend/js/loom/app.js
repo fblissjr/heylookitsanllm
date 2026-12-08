@@ -1,9 +1,9 @@
-// /loom sibling-shell UI controller.
+// /loom spatial multimodal workbench UI controller.
 // Reuses /js/api.js, /js/streaming.js, /js/image-prep.js, /js/settings.js,
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createPage } from '../page.js';
-import { armedConfirm, createEl, dismissPaneOnOutsideClick, fillOptions, setStatus } from '../utils.js';
+import { armedConfirm, createEl, fillOptions, setStatus } from '../utils.js';
 import { api } from '../api.js';
 import {
   rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
@@ -15,37 +15,60 @@ import { mountHotkeysModal } from '../hotkeys.js';
 import { sweepRetiredStorage } from '../storage.js';
 
 import {
-  createWeave, nodeText, setNodeText, getPath, getChildren, getSiblings,
+  createWeave, nodeText, setNodeText, nodeImages, getPath, getChildren, getSiblings,
   addImageBlock, removeImageBlock, setImageRole, addReticle, removeReticle,
-  appendNode, splitNodeAt, deleteSubtree, serializeWeave, deserializeWeave,
+  appendNode, splitNodeAt, toggleStar, getWeaveStats, deleteSubtree,
+  serializeWeave, deserializeWeave,
 } from './weave.js';
 import {
-  SUBSTRATES, compileMessagesRequest, parseTupleRoll, extractSpeakers,
+  SUBSTRATES, availableForkLenses, resolveArmOverride,
+  compileMessagesRequest, parseTupleRoll, extractSpeakers,
 } from './substrates.js';
 import {
   prepareMediaFile, buildReticleCrop, runSequentialForks,
 } from './runner.js';
+import { createCanvasController } from './canvas.js';
+import { collectPathImages, renderVisualStage } from './stage.js';
 
 const PAINT_INTERVAL_MS = 66;
+const SUPPORTS_ANCHOR_POS = typeof CSS !== 'undefined' && CSS.supports?.('position-area: block-end');
+
+const SUBSTRATE_LABELS = Object.freeze({
+  raw: 'Weave',
+  voices: 'Voices',
+  tuple: 'Slot',
+});
 
 const loomPage = createPage({
   async setup(ctx) {
     sweepRetiredStorage();
     const s = ctx.state;
     s.models = [];
+    s.presets = [];
     s.modelId = '';
     s.substrate = 'raw';
     s.systemPrompt = '';
     s.appliedPresetId = null;
     s.forkCount = 2;
-    s.armCompareOpen = false;
-    s.armOverrides = [{}, {}]; // overrides for Fork #2 and Fork #3
+    s.armOverrides = [
+      { lensId: 'wild' },
+      { lensId: 'dola' },
+    ];
     s.tupleLocks = { form: '', era: '', tone: '' };
     s.tupleLocked = { form: false, era: false, tone: false };
     s.nextSpeaker = '';
     s.attachReticleCrops = true;
-    s.editingNodeId = null;
+    s.stageMode = 'split'; // 'split' | 'strip' | 'full'
+    s.activeImageKey = null;
+    s.leftTab = 'tree'; // 'tree' | 'canvas' | 'compare'
+    s.phonePane = 'write'; // 'write' | 'explore'
+    s.monoMode = false;
+    s.starredOnly = false;
+    s.collapsedIds = new Set();
+    s.splitTarget = null; // { nodeId, offset }
+    s.editingAncId = null;
     s.hoverSiblingId = null;
+    s.streamingNodeIds = new Set();
     s.running = null; // { controller }
     s.weave = createWeave();
 
@@ -78,7 +101,7 @@ const loomPage = createPage({
 
     const headerActions = document.getElementById('loom-header-actions');
     drawer.mountSettingsDrawer(headerActions, headerActions);
-    mountHotkeysModal();
+    s.hotkeysDialog = mountHotkeysModal();
 
     const unregister = drawer.registerSettings({
       caps: () => selectedModelRow(ctx)?.capabilities ?? [],
@@ -88,16 +111,23 @@ const loomPage = createPage({
       samplerDefaults: () => selectedModelRow(ctx)?.sampler_defaults ?? null,
       samplerSources: () => selectedModelRow(ctx)?.sampler_sources ?? null,
       samplers: 'enabled',
-      scope: () => 'Applies to /loom generations (Arm Compare overrides individual forks).',
+      scope: () => 'Applies to Fork 1 and any Arm without an override.',
       sections: () => [s.presetBar.buildSection(), s.promptSection.element],
       onOpen: s.presetBar.onDrawerOpen,
     });
     ctx.onTeardown(unregister);
 
     s.paint = ctx.throttleTime(() => {
-      renderPath(ctx);
-      renderRail(ctx);
+      syncStreamingTail(ctx);
+      renderLeftPane(ctx);
+      renderFooter(ctx);
     }, PAINT_INTERVAL_MS);
+
+    s.syncEditMirrors = ctx.throttleTime(() => {
+      renderLeftPane(ctx);
+      renderFooter(ctx);
+      renderPhoneSwitch(ctx);
+    }, 120);
 
     const onKeyDown = (e) => handleGlobalKey(ctx, e);
     document.addEventListener('keydown', onKeyDown);
@@ -107,15 +137,20 @@ const loomPage = createPage({
     document.addEventListener('paste', onPaste);
     ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
 
-    const res = await api.listModels({ signal: ctx.signal }).catch((err) => {
-      if (ctx.alive) showStatus(ctx, `Could not load models: ${err.message}`, true);
-      return { data: [] };
-    });
+    const [modelsRes, presetsRes] = await Promise.all([
+      api.listModels({ signal: ctx.signal }).catch((err) => {
+        if (ctx.alive) showStatus(ctx, `Could not load models: ${err.message}`, true);
+        return { data: [] };
+      }),
+      api.listPresets({ signal: ctx.signal }).catch(() => ({ presets: [] })),
+    ]);
     if (!ctx.alive) return;
 
-    s.models = (res.data ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.models = (modelsRes.data ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.presets = presetsRes.presets ?? [];
     fillOptions(s.modelSelect, s.models.map((m) => m.id));
     s.modelId = s.modelSelect.value || '';
+    reconcileArmLensesForModel(ctx);
     reconcileForModel(ctx);
     renderAll(ctx);
     document.getElementById('loom-main').dataset.mounted = 'loom';
@@ -128,6 +163,18 @@ function selectedModelRow(ctx) {
 
 function selectedRowModel(ctx) {
   return rowModel(selectedModelRow(ctx));
+}
+
+function reconcileArmLensesForModel(ctx) {
+  const s = ctx.state;
+  const row = selectedModelRow(ctx);
+  if (!row) return;
+  const caps = new Set(row.capabilities || []);
+  // Default Fork 3 lens falls back to Sharp if the active model does not advertise DoLa.
+  const ov3 = s.armOverrides[1];
+  if (ov3 && !ov3.model && ov3.lensId === 'dola' && !caps.has('layer_contrast')) {
+    ov3.lensId = 'sharp';
+  }
 }
 
 function reconcileForModel(ctx) {
@@ -145,21 +192,198 @@ function hasWeaveContent(weave) {
   return (root.blocks || []).some((b) => b.type === 'image');
 }
 
+function isPhoneViewport() {
+  return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 768px)').matches;
+}
+
 function showStatus(ctx, text, isError = false) {
   if (!ctx.state.statusEl) return;
   setStatus(ctx.state.statusEl, text, isError);
   ctx.state.statusEl.classList.toggle('loom-status--error', Boolean(isError && text));
 }
 
+function shortModelName(modelId) {
+  if (!modelId) return '';
+  return String(modelId).split('/').pop();
+}
+
+function attachPopoverPositioner(popoverEl, triggerEl, placement = 'below') {
+  const anchorName = `--${popoverEl.id}`;
+  if (SUPPORTS_ANCHOR_POS) {
+    triggerEl.style.anchorName = anchorName;
+    popoverEl.style.positionAnchor = anchorName;
+    return;
+  }
+  popoverEl.addEventListener('beforetoggle', (e) => {
+    if (e.newState !== 'open') return;
+    requestAnimationFrame(() => {
+      const tr = triggerEl.getBoundingClientRect();
+      const pr = popoverEl.getBoundingClientRect();
+      const pad = 8;
+      let left = tr.left;
+      if (left + pr.width > window.innerWidth - pad) {
+        left = Math.max(pad, window.innerWidth - pr.width - pad);
+      }
+      let top = placement === 'above' ? tr.top - pr.height - 6 : tr.bottom + 4;
+      if (top < pad) top = tr.bottom + 4;
+      if (top + pr.height > window.innerHeight - pad) {
+        top = Math.max(pad, tr.top - pr.height - 6);
+      }
+      popoverEl.style.position = 'fixed';
+      popoverEl.style.margin = '0';
+      popoverEl.style.inset = 'auto';
+      popoverEl.style.left = `${Math.round(left)}px`;
+      popoverEl.style.top = `${Math.round(top)}px`;
+    });
+  });
+}
+
+function makePlainEditable(el) {
+  el.setAttribute('contenteditable', 'plaintext-only');
+  if (el.contentEditable !== 'plaintext-only') {
+    el.setAttribute('contenteditable', 'true');
+  }
+}
+
+function readEditableText(el) {
+  if (!el) return '';
+  const text = el.textContent ?? '';
+  return text === '\n' && el.children.length === 1 && el.firstElementChild?.tagName === 'BR'
+    ? ''
+    : text;
+}
+
+function caretOffsetInNode(rootEl) {
+  const sel = window.getSelection?.();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!rootEl.contains(range.startContainer)) return null;
+  const pre = document.createRange();
+  pre.selectNodeContents(rootEl);
+  pre.setEnd(range.startContainer, range.startOffset);
+  return pre.toString().length;
+}
+
+function focusEndOfEditable(el) {
+  if (!el) return;
+  el.focus();
+  const sel = window.getSelection?.();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 // ---------------------------------------------------------------------------
-// DOM shell
+// DOM shell (50/50 resizable spatial split + native popovers + Tapestry footer)
 // ---------------------------------------------------------------------------
 
 function buildShell(ctx) {
   const s = ctx.state;
-  const headerLeft = document.querySelector('.loom-header__left');
+  const weaveSlot = document.getElementById('loom-weave-slot');
   const headerCenter = document.getElementById('loom-header-center');
   const headerActions = document.getElementById('loom-header-actions');
+  const phoneSwitch = document.getElementById('loom-phone-switch');
+  const footerEl = document.getElementById('loom-footer');
+
+  // Hidden file inputs reused across triggers
+  s.importInput = createEl('input', { type: 'file', accept: 'application/json,.json', hidden: true });
+  s.importInput.addEventListener('change', async () => {
+    const file = s.importInput.files?.[0];
+    s.importInput.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (s.running) stopRun(ctx);
+      s.weave = deserializeWeave(text);
+      s.splitTarget = null;
+      s.editingAncId = null;
+      s.hoverSiblingId = null;
+      s.collapsedIds.clear();
+      s.canvasCtrl?.resetFit();
+      renderAll(ctx);
+      showStatus(ctx, `Imported "${s.weave.title}".`);
+    } catch (err) {
+      showStatus(ctx, `Import failed: ${err.message}`, true);
+    }
+  });
+
+  s.imageInput = createEl('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
+  s.imageInput.addEventListener('change', () => {
+    const files = [...(s.imageInput.files || [])];
+    s.imageInput.value = '';
+    if (files.length) attachImageFiles(ctx, files, 'scene');
+  });
+
+  // Top bar left: Weaves popover slot + inline title
+  const weavesPopoverId = 'loom-weaves-popover';
+  const weavesTrigger = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost loom-weave-trigger',
+    popovertarget: weavesPopoverId,
+    title: 'Weave actions (New, Import, Export)',
+  }, ['Weaves ▾']);
+
+  const newWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['New weave']);
+  const importWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Import .loom.json…']);
+  const exportWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Export .loom.json']);
+  s.weavesStatsEl = createEl('span', { class: 'loom-pill' }, ['1 node']);
+
+  s.weavesPopover = createEl('div', {
+    id: weavesPopoverId,
+    popover: 'auto',
+    class: 'loom-popover loom-popover--below',
+  }, [
+    createEl('div', { class: 'loom-popover__head' }, [
+      createEl('span', {}, ['Current weave']),
+      s.weavesStatsEl,
+    ]),
+    createEl('div', { class: 'loom-popover__actions' }, [
+      newWeaveBtn,
+      importWeaveBtn,
+      exportWeaveBtn,
+    ]),
+    createEl('p', { class: 'loom-popover__note' }, [
+      'Weaves live in memory during your session. Export .loom.json anytime to save (SQLite weave library slot reserved here next).',
+    ]),
+  ]);
+
+  attachPopoverPositioner(s.weavesPopover, weavesTrigger, 'below');
+
+  const onNewWeave = () => {
+    if (s.running) stopRun(ctx);
+    s.weave = createWeave();
+    s.splitTarget = null;
+    s.editingAncId = null;
+    s.hoverSiblingId = null;
+    s.collapsedIds.clear();
+    s.activeImageKey = null;
+    s.canvasCtrl?.resetFit();
+    s.weavesPopover.hidePopover?.();
+    renderAll(ctx);
+    showStatus(ctx, 'Started new weave.');
+  };
+
+  armedConfirm(
+    newWeaveBtn,
+    onNewWeave,
+    'New weave?',
+    () => hasWeaveContent(s.weave),
+    () => s.weave.id,
+  );
+  s.weavesPopover.addEventListener('toggle', (e) => {
+    if (e.newState !== 'open') newWeaveBtn.disarm?.();
+  });
+  importWeaveBtn.addEventListener('click', () => {
+    s.weavesPopover.hidePopover?.();
+    s.importInput.click();
+  });
+  exportWeaveBtn.addEventListener('click', () => {
+    s.weavesPopover.hidePopover?.();
+    exportWeaveJson(ctx);
+  });
 
   s.titleInput = createEl('input', {
     class: 'loom-title-input',
@@ -171,197 +395,373 @@ function buildShell(ctx) {
   s.titleInput.addEventListener('input', () => {
     s.weave.title = s.titleInput.value.trim() || 'Untitled weave';
   });
-  headerLeft?.append(s.titleInput);
 
+  weaveSlot?.replaceChildren(weavesTrigger, s.weavesPopover, s.titleInput);
+
+  // Top bar center: model selector + streamlined mode switcher (Weave | Voices | Slot)
   s.modelSelect = createEl('select', { class: 'input loom-model-select', 'aria-label': 'Model' });
   s.modelSelect.addEventListener('change', () => {
     s.modelId = s.modelSelect.value;
+    reconcileArmLensesForModel(ctx);
     reconcileForModel(ctx);
-    renderArms(ctx);
+    renderActionBar(ctx);
+    renderArmPopovers(ctx);
   });
 
   s.substrateBtns = {};
-  const seg = createEl('div', { class: 'loom-seg', role: 'tablist', 'aria-label': 'Substrate' }, SUBSTRATES.map((sub) => {
-    const label = sub === 'raw' ? 'Raw' : sub === 'voices' ? 'Voices' : 'Tuple';
-    const btn = createEl('button', {
-      type: 'button',
-      class: `loom-seg__btn${s.substrate === sub ? ' loom-seg__btn--active' : ''}`,
-      role: 'tab',
-      'aria-selected': String(s.substrate === sub),
-      dataset: { substrate: sub },
-    }, [label]);
-    btn.addEventListener('click', () => {
-      s.substrate = sub;
-      for (const [k, b] of Object.entries(s.substrateBtns)) {
-        b.classList.toggle('loom-seg__btn--active', k === sub);
-        b.setAttribute('aria-selected', String(k === sub));
-      }
-      renderSubbar(ctx);
-    });
-    s.substrateBtns[sub] = btn;
-    return btn;
+  const modeSeg = createEl(
+    'div',
+    { class: 'loom-seg', role: 'tablist', 'aria-label': 'Weave mode' },
+    SUBSTRATES.map((sub) => {
+      const btn = createEl('button', {
+        type: 'button',
+        class: `loom-seg__btn${s.substrate === sub ? ' loom-seg__btn--active' : ''}`,
+        role: 'tab',
+        'aria-selected': String(s.substrate === sub),
+        dataset: { substrate: sub },
+      }, [SUBSTRATE_LABELS[sub]]);
+      btn.addEventListener('click', () => {
+        setSubstrate(ctx, sub);
+      });
+      s.substrateBtns[sub] = btn;
+      return btn;
+    }),
+  );
+  headerCenter?.replaceChildren(s.modelSelect, modeSeg);
+
+  // Top bar right: Aa/Mono toggle + settings drawer button (mounted right after buildShell)
+  s.monoBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost loom-mono-toggle',
+    'aria-pressed': 'false',
+    title: 'Toggle prose / monospace font (m)',
+  }, ['Aa']);
+  s.monoBtn.addEventListener('click', () => toggleMono(ctx));
+  headerActions?.replaceChildren(s.monoBtn, s.importInput, s.imageInput);
+
+  // Phone companion switcher (<= 768px)
+  s.phoneWriteBtn = createEl('button', {
+    type: 'button',
+    class: 'loom-seg__btn loom-seg__btn--active',
+    'aria-pressed': 'true',
+    dataset: { phonePane: 'write' },
+  }, ['Write']);
+  s.phoneExploreBtn = createEl('button', {
+    type: 'button',
+    class: 'loom-seg__btn',
+    'aria-pressed': 'false',
+    dataset: { phonePane: 'explore' },
+  }, ['Explore (1)']);
+  s.phoneWriteBtn.addEventListener('click', () => setPhonePane(ctx, 'write'));
+  s.phoneExploreBtn.addEventListener('click', () => setPhonePane(ctx, 'explore'));
+  phoneSwitch?.replaceChildren(
+    createEl('div', { class: 'loom-seg' }, [s.phoneWriteBtn, s.phoneExploreBtn]),
+  );
+
+  // Left Pane: Visual Stage Dock + Stage Splitter + Explorer Tab Bar + Views
+  s.stageDockEl = createEl('div', { class: 'loom-stage-dock', hidden: true });
+  s.stageSplitterEl = createEl('div', {
+    class: 'loom-stage-splitter',
+    role: 'separator',
+    'aria-orientation': 'horizontal',
+    'aria-label': 'Resize visual stage',
+    hidden: true,
+  });
+
+  s.leftTabBtns = {};
+  const leftTabs = [
+    { id: 'tree', label: 'Tree' },
+    { id: 'canvas', label: 'Canvas' },
+    { id: 'compare', label: 'Compare' },
+  ];
+  const paneTabList = createEl(
+    'div',
+    { class: 'loom-pane-tabs', role: 'tablist', 'aria-label': 'Branch view' },
+    leftTabs.map((t) => {
+      const btn = createEl('button', {
+        type: 'button',
+        class: `loom-pane-tab${s.leftTab === t.id ? ' loom-pane-tab--active' : ''}`,
+        role: 'tab',
+        'aria-selected': String(s.leftTab === t.id),
+        dataset: { leftTab: t.id },
+      }, [t.label]);
+      btn.addEventListener('click', () => setLeftTab(ctx, t.id));
+      s.leftTabBtns[t.id] = btn;
+      return btn;
+    }),
+  );
+
+  s.starFilterBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost loom-star-filter',
+    'aria-pressed': 'false',
+    title: 'Filter to starred branches',
+    hidden: true,
+  }, ['★ 0']);
+  s.starFilterBtn.addEventListener('click', () => {
+    s.starredOnly = !s.starredOnly;
+    renderLeftPane(ctx);
+  });
+
+  const paneBar = createEl('div', { class: 'loom-pane-bar' }, [
+    paneTabList,
+    createEl('div', { class: 'loom-pane-bar__right' }, [s.starFilterBtn]),
+  ]);
+
+  s.treeViewEl = createEl('div', { class: 'loom-tree-view' });
+  s.compareViewEl = createEl('div', { class: 'loom-compare-view', hidden: true });
+  s.canvasCtrl = createCanvasController({
+    onSelect: (id) => selectNode(ctx, id, { switchToWriteOnPhone: true }),
+    onHover: (id) => setHoverSibling(ctx, id),
+    onToggleStar: (id) => {
+      toggleStar(s.weave, id);
+      renderAll(ctx);
+    },
+    isStreaming: (id) => s.streamingNodeIds.has(id),
+  });
+  s.canvasCtrl.element.hidden = true;
+
+  s.leftBodyEl = createEl('div', { class: 'loom-left-body' }, [
+    s.treeViewEl,
+    s.canvasCtrl.element,
+    s.compareViewEl,
+  ]);
+
+  s.leftEl = createEl('section', { class: 'loom-left', 'aria-label': 'Visual stage and branch explorer' }, [
+    s.stageDockEl,
+    s.stageSplitterEl,
+    paneBar,
+    s.leftBodyEl,
+  ]);
+
+  // Vertical resizable splitter between Left and Right panes
+  s.splitterEl = createEl('div', {
+    class: 'loom-splitter',
+    role: 'separator',
+    tabindex: '0',
+    'aria-orientation': 'vertical',
+    'aria-label': 'Resize explorer and document panes',
+    'aria-valuemin': '25',
+    'aria-valuemax': '75',
+    'aria-valuenow': '50',
+  });
+
+  // Right Pane: Mode Strip + Editorial Document + Slim Action Strip
+  s.modeStripEl = createEl('div', { class: 'loom-mode-strip', hidden: true });
+  s.thinkSlotEl = createEl('div');
+  s.splitBarSlotEl = createEl('div');
+  s.ancEditorSlotEl = createEl('div');
+  s.proseEl = createEl('div', { class: 'loom-prose' });
+  s.startersEl = createEl('div', { class: 'loom-starters' });
+
+  const docInner = createEl('div', { class: 'loom-doc__inner' }, [
+    s.thinkSlotEl,
+    s.splitBarSlotEl,
+    s.ancEditorSlotEl,
+    s.proseEl,
+    s.startersEl,
+  ]);
+  s.docScrollEl = createEl('div', { class: 'loom-doc' }, [docInner]);
+
+  // Clicking empty paper anywhere in the Right Pane focuses the live editable tail.
+  s.docScrollEl.addEventListener('click', (e) => {
+    if ((e.target === s.docScrollEl || e.target === docInner || e.target === s.proseEl) && s.tailEl && !s.running) {
+      focusEndOfEditable(s.tailEl);
+    }
+  });
+
+  // Persistent Arm Lens Popovers (kept mounted so typing/selecting never tears them down)
+  s.armPopovers = [2, 3].map((armNum) => createEl('div', {
+    id: `loom-arm-popover-${armNum}`,
+    popover: 'auto',
+    class: 'loom-popover loom-popover--above',
+    dataset: { armNum: String(armNum) },
   }));
 
-  headerCenter.replaceChildren(s.modelSelect, seg);
-
-  const onNewWeave = () => {
-    if (s.running) stopRun(ctx);
-    s.weave = createWeave();
-    s.editingNodeId = null;
-    s.hoverSiblingId = null;
-    renderAll(ctx);
-    showStatus(ctx, 'Started new weave.');
-  };
-  const onExportWeave = () => exportWeaveJson(ctx);
-  const onImportWeave = () => importInput.click();
-
-  const newBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['New']);
-  armedConfirm(newBtn, onNewWeave, 'New?', () => hasWeaveContent(s.weave), () => s.weave.id);
-
-  const exportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['Export']);
-  exportBtn.addEventListener('click', onExportWeave);
-
-  const importInput = createEl('input', { type: 'file', accept: 'application/json,.json', hidden: true });
-  importInput.addEventListener('change', async () => {
-    const file = importInput.files?.[0];
-    importInput.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      s.weave = deserializeWeave(text);
-      s.editingNodeId = null;
-      s.hoverSiblingId = null;
-      renderAll(ctx);
-      showStatus(ctx, `Imported "${s.weave.title}".`);
-    } catch (err) {
-      showStatus(ctx, `Import failed: ${err.message}`, true);
-    }
-  });
-  const importBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost loom-action-desktop' }, ['Import']);
-  importBtn.addEventListener('click', onImportWeave);
-
-  const moreNewBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['New weave']);
-  const moreImportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Import JSON…']);
-  const moreExportBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Export JSON']);
-  const moreMenu = createEl('details', { class: 'loom-more' }, [
-    createEl('summary', {
-      class: 'btn btn--sm btn--ghost loom-more__btn',
-      'aria-label': 'Weave actions',
-      title: 'Weave actions',
-    }, ['⋯']),
-    createEl('div', { class: 'loom-more__menu' }, [moreNewBtn, moreImportBtn, moreExportBtn]),
-  ]);
-  armedConfirm(
-    moreNewBtn,
-    () => { moreMenu.open = false; onNewWeave(); },
-    'New weave?',
-    () => hasWeaveContent(s.weave),
-    () => s.weave.id,
-  );
-  moreMenu.addEventListener('toggle', () => {
-    if (!moreMenu.open) moreNewBtn.disarm?.();
-  });
-  moreImportBtn.addEventListener('click', () => { moreMenu.open = false; onImportWeave(); });
-  moreExportBtn.addEventListener('click', () => { moreMenu.open = false; onExportWeave(); });
-
-  const onDocClickCloseMore = (e) => {
-    if (moreMenu.open && e.target instanceof Element && !moreMenu.contains(e.target)) {
-      moreMenu.open = false;
-    }
-  };
-  document.addEventListener('click', onDocClickCloseMore);
-  ctx.onTeardown(() => document.removeEventListener('click', onDocClickCloseMore));
-
-  headerActions.replaceChildren(newBtn, importBtn, exportBtn, moreMenu, importInput);
-
-  // Stage (left)
-  s.subbarEl = createEl('div', { class: 'loom-subbar' });
-  s.mediaEl = createEl('div', { class: 'loom-media' });
-  s.pathEl = createEl('div', { class: 'loom-path' });
-  const readerEl = createEl('div', { class: 'loom-reader' }, [s.pathEl]);
-
-  // Composer
-  s.composerInput = createEl('textarea', {
-    class: 'loom-composer__input',
-    rows: 2,
-    placeholder: 'Optional text to append before forking (or leave blank to continue directly from cursor)…',
-  });
-
-  s.forkCountSelect = createEl('select', { class: 'input loom-fork-select', 'aria-label': 'Fork count' }, [
-    createEl('option', { value: '1' }, ['Fork ×1']),
-    createEl('option', { value: '2', selected: true }, ['Fork ×2']),
-    createEl('option', { value: '3' }, ['Fork ×3']),
-  ]);
-  s.forkCountSelect.addEventListener('change', () => {
-    s.forkCount = Number(s.forkCountSelect.value) || 1;
-    renderArms(ctx);
-  });
-
-  s.armToggleBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Arm Compare']);
-  s.armToggleBtn.addEventListener('click', () => {
-    s.armCompareOpen = !s.armCompareOpen;
-    renderArms(ctx);
-  });
-
-  s.railToggleBtn = createEl('button', {
-    type: 'button',
-    class: 'btn btn--sm btn--ghost loom-rail-toggle',
-    'aria-expanded': 'false',
-  }, ['Branches (1/1)']);
-  s.railToggleBtn.addEventListener('click', () => {
-    const open = s.layoutEl.classList.toggle('loom-layout--rail-open');
-    s.railToggleBtn.setAttribute('aria-expanded', String(open));
-  });
-
-  s.forkBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Fork']);
-  s.forkBtn.addEventListener('click', () => (s.running ? stopRun(ctx) : startFork(ctx, { isSeedRoll: false })));
-
-  s.armsEl = createEl('div', { class: 'loom-arms', hidden: true });
-  s.statusEl = createEl('div', { class: 'loom-status', role: 'status', 'aria-live': 'polite' });
-
-  const composerEl = createEl('div', { class: 'loom-composer' }, [
-    createEl('div', { class: 'loom-composer__row' }, [s.composerInput]),
-    s.armsEl,
-    createEl('div', { class: 'loom-composer__controls' }, [
-      createEl('div', { class: 'loom-composer__left' }, [s.forkCountSelect, s.armToggleBtn, s.railToggleBtn]),
-      createEl('div', { class: 'loom-composer__right' }, [s.forkBtn]),
-    ]),
-    s.statusEl,
+  s.actionBarEl = createEl('div', { class: 'loom-actionbar' });
+  s.rightEl = createEl('section', { class: 'loom-right', 'aria-label': 'Active weave document' }, [
+    s.modeStripEl,
+    s.docScrollEl,
+    s.actionBarEl,
+    ...s.armPopovers,
   ]);
 
-  const toolsEl = createEl('div', { class: 'loom-tools' }, [s.subbarEl, s.mediaEl]);
-  const stageEl = createEl('section', { class: 'loom-stage' }, [
-    toolsEl,
-    readerEl,
-    composerEl,
+  s.splitEl = createEl('div', { class: 'loom-split', dataset: { phonePane: s.phonePane } }, [
+    s.leftEl,
+    s.splitterEl,
+    s.rightEl,
   ]);
 
-  // Drag & drop image attach on stage
-  stageEl.addEventListener('dragover', (e) => {
+  // Wire desktop resizers
+  wireVerticalSplitter(ctx);
+  wireStageSplitter(ctx);
+
+  // Drag & drop image attach anywhere in workspace
+  s.splitEl.addEventListener('dragover', (e) => {
     if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
   });
-  stageEl.addEventListener('drop', (e) => {
+  s.splitEl.addEventListener('drop', (e) => {
     const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
     if (!files.length) return;
     e.preventDefault();
     attachImageFiles(ctx, files, 'scene');
   });
 
-  // Right rail
-  s.siblingsEl = createEl('div', { class: 'loom-rail__section' });
-  s.treeEl = createEl('div', { class: 'loom-rail__section' });
-  const railEl = createEl('aside', { class: 'loom-rail', 'aria-label': 'Branches and weave tree' }, [
-    s.siblingsEl,
-    s.treeEl,
-  ]);
+  ctx.el.replaceChildren(s.splitEl);
 
-  const layout = createEl('div', { class: 'loom-layout' }, [stageEl, railEl]);
-  s.layoutEl = layout;
-  dismissPaneOnOutsideClick(layout, 'loom-layout--rail-open', '.loom-rail', '.loom-rail-toggle');
-  layout.addEventListener('click', () => {
-    s.railToggleBtn?.setAttribute('aria-expanded', String(layout.classList.contains('loom-layout--rail-open')));
+  // Tapestry-style thin bottom status footer
+  s.statusEl = createEl('span', { class: 'loom-status', role: 'status', 'aria-live': 'polite' });
+  s.footerTelemetryEl = createEl('span', { class: 'loom-footer__telemetry' });
+  s.footerStatsEl = createEl('span', { class: 'loom-footer__stats' });
+  const helpBtn = createEl('button', {
+    type: 'button',
+    class: 'loom-footer__help',
+    title: 'Keyboard shortcuts (?)',
+    'aria-label': 'Keyboard shortcuts',
+  }, ['?']);
+  helpBtn.addEventListener('click', () => {
+    if (s.hotkeysDialog?.open) s.hotkeysDialog.close();
+    else s.hotkeysDialog?.showModal?.();
   });
-  ctx.el.replaceChildren(layout);
+
+  footerEl?.replaceChildren(
+    createEl('div', { class: 'loom-footer__left' }, [s.statusEl, s.footerTelemetryEl]),
+    createEl('div', { class: 'loom-footer__right' }, [s.footerStatsEl, helpBtn]),
+  );
+}
+
+function wireVerticalSplitter(ctx) {
+  const s = ctx.state;
+  let splitPct = 50;
+  let dragging = null;
+
+  const apply = (pct) => {
+    splitPct = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
+    s.splitEl.style.setProperty('--loom-split', `${splitPct}%`);
+    s.splitterEl.setAttribute('aria-valuenow', String(Math.round(splitPct)));
+  };
+
+  s.splitterEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    dragging = { pointerId: e.pointerId };
+    s.splitEl.classList.add('loom-split--dragging');
+    s.splitterEl.setPointerCapture?.(e.pointerId);
+  });
+
+  s.splitterEl.addEventListener('pointermove', (e) => {
+    if (!dragging || e.pointerId !== dragging.pointerId) return;
+    const rect = s.splitEl.getBoundingClientRect();
+    if (!rect.width) return;
+    apply(((e.clientX - rect.left) / rect.width) * 100);
+  });
+
+  const end = (e) => {
+    if (!dragging || e.pointerId !== dragging.pointerId) return;
+    s.splitEl.classList.remove('loom-split--dragging');
+    try { s.splitterEl.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    dragging = null;
+  };
+  s.splitterEl.addEventListener('pointerup', end);
+  s.splitterEl.addEventListener('pointercancel', end);
+  s.splitterEl.addEventListener('dblclick', () => apply(50));
+  s.splitterEl.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); apply(splitPct - 3); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); apply(splitPct + 3); }
+  });
+}
+
+function wireStageSplitter(ctx) {
+  const s = ctx.state;
+  let dragging = null;
+
+  const apply = (pct) => {
+    const clamped = Math.max(18, Math.min(72, Math.round(pct * 10) / 10));
+    s.leftEl.style.setProperty('--loom-stage-h', `${clamped}%`);
+  };
+
+  s.stageSplitterEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    dragging = { pointerId: e.pointerId };
+    s.stageSplitterEl.setPointerCapture?.(e.pointerId);
+  });
+  s.stageSplitterEl.addEventListener('pointermove', (e) => {
+    if (!dragging || e.pointerId !== dragging.pointerId) return;
+    const rect = s.leftEl.getBoundingClientRect();
+    if (!rect.height) return;
+    apply(((e.clientY - rect.top) / rect.height) * 100);
+  });
+  const end = (e) => {
+    if (!dragging || e.pointerId !== dragging.pointerId) return;
+    try { s.stageSplitterEl.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    dragging = null;
+  };
+  s.stageSplitterEl.addEventListener('pointerup', end);
+  s.stageSplitterEl.addEventListener('pointercancel', end);
+  s.stageSplitterEl.addEventListener('dblclick', () => apply(42));
+}
+
+function setSubstrate(ctx, sub) {
+  const s = ctx.state;
+  s.substrate = sub;
+  for (const [k, b] of Object.entries(s.substrateBtns)) {
+    b.classList.toggle('loom-seg__btn--active', k === sub);
+    b.setAttribute('aria-selected', String(k === sub));
+  }
+  renderModeStrip(ctx);
+}
+
+function setLeftTab(ctx, tab) {
+  const s = ctx.state;
+  s.leftTab = tab;
+  for (const [k, btn] of Object.entries(s.leftTabBtns)) {
+    btn.classList.toggle('loom-pane-tab--active', k === tab);
+    btn.setAttribute('aria-selected', String(k === tab));
+  }
+  renderLeftPane(ctx);
+}
+
+function setPhonePane(ctx, pane) {
+  const s = ctx.state;
+  s.phonePane = pane;
+  s.splitEl.dataset.phonePane = pane;
+  renderPhoneSwitch(ctx);
+  if (pane === 'explore' && s.leftTab === 'canvas') {
+    requestAnimationFrame(() => s.canvasCtrl?.fit());
+  }
+}
+
+function toggleMono(ctx) {
+  const s = ctx.state;
+  s.monoMode = !s.monoMode;
+  s.rightEl.classList.toggle('loom-right--mono', s.monoMode);
+  s.monoBtn.textContent = s.monoMode ? 'Mono' : 'Aa';
+  s.monoBtn.setAttribute('aria-pressed', String(s.monoMode));
+}
+
+function selectNode(ctx, nodeId, { switchToWriteOnPhone = false } = {}) {
+  const s = ctx.state;
+  if (!s.weave.nodes[nodeId]) return;
+  s.weave.activeId = nodeId;
+  s.hoverSiblingId = null;
+  s.splitTarget = null;
+  s.editingAncId = null;
+  if (switchToWriteOnPhone && isPhoneViewport()) {
+    s.phonePane = 'write';
+    s.splitEl.dataset.phonePane = 'write';
+  }
+  renderAll(ctx);
+}
+
+function setHoverSibling(ctx, nodeId) {
+  const s = ctx.state;
+  if (s.running) return;
+  const active = s.weave.nodes[s.weave.activeId];
+  const next = nodeId && nodeId !== s.weave.activeId && s.weave.nodes[nodeId]?.parentId === active?.parentId
+    ? nodeId
+    : null;
+  if (next === s.hoverSiblingId) return;
+  s.hoverSiblingId = next;
+  renderDocument(ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -369,42 +769,436 @@ function buildShell(ctx) {
 // ---------------------------------------------------------------------------
 
 function renderAll(ctx) {
-  if (ctx.state.titleInput && document.activeElement !== ctx.state.titleInput) {
-    ctx.state.titleInput.value = ctx.state.weave.title || '';
+  const s = ctx.state;
+  if (s.titleInput && document.activeElement !== s.titleInput) {
+    s.titleInput.value = s.weave.title || '';
   }
-  renderSubbar(ctx);
-  renderMedia(ctx);
-  renderPath(ctx);
-  renderArms(ctx);
-  renderRail(ctx);
+  renderStage(ctx);
+  renderLeftPane(ctx);
+  renderModeStrip(ctx);
+  renderDocument(ctx);
+  renderActionBar(ctx);
+  renderArmPopovers(ctx);
+  renderPhoneSwitch(ctx);
+  renderFooter(ctx);
 }
 
-function renderSubbar(ctx) {
+function renderStage(ctx) {
   const s = ctx.state;
-  const sub = s.substrate;
+  const res = renderVisualStage(s.stageDockEl, s.stageSplitterEl, {
+    weave: s.weave,
+    activeImageKey: s.activeImageKey,
+    stageMode: s.stageMode,
+    attachReticleCrops: s.attachReticleCrops,
+    running: Boolean(s.running),
+    onSelectImage: (key) => {
+      s.activeImageKey = key;
+      renderStage(ctx);
+    },
+    onSetStageMode: (mode) => {
+      s.stageMode = mode;
+      renderStage(ctx);
+    },
+    onToggleCrops: (checked) => {
+      s.attachReticleCrops = checked;
+    },
+    onAddImageClick: () => s.imageInput.click(),
+    onAddReticle: (nodeId, blobRef, coords) => {
+      addReticle(s.weave, nodeId, blobRef, coords);
+      renderStage(ctx);
+    },
+    onRemoveReticle: (nodeId, blobRef, pinNum) => {
+      removeReticle(s.weave, nodeId, blobRef, pinNum);
+      renderStage(ctx);
+    },
+    onToggleRole: (nodeId, blockIdx, nextRole) => {
+      setImageRole(s.weave, nodeId, blockIdx, nextRole);
+      renderStage(ctx);
+    },
+    onRemoveImage: (nodeId, blockIdx) => {
+      removeImageBlock(s.weave, nodeId, blockIdx);
+      renderAll(ctx);
+    },
+    onRiffOnPin: (pinNum) => {
+      startFork(ctx, { isSeedRoll: false, reticleFocus: pinNum });
+    },
+    onClearMissing: () => {
+      for (const node of getPath(s.weave, s.weave.activeId)) {
+        node.blocks = (node.blocks || []).filter(
+          (b) => b.type !== 'image' || Boolean(s.weave.media[b.blobRef]),
+        );
+      }
+      renderStage(ctx);
+    },
+  });
+  s.activeImageKey = res.selectedKey;
+}
 
-  if (sub === 'raw') {
-    const seedBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Roll Seed']);
-    seedBtn.disabled = Boolean(s.running);
-    seedBtn.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
-    const note = createEl('span', { class: 'loom-subbar__note' }, [
-      'Trailing-assistant prefill · zero assistant voice · frozen-prefix seed rolls.',
+function renderLeftPane(ctx) {
+  const s = ctx.state;
+  const siblings = getSiblings(s.weave, s.weave.activeId);
+  const stats = getWeaveStats(s.weave);
+
+  if (s.leftTabBtns.compare) {
+    s.leftTabBtns.compare.textContent = siblings.length > 1
+      ? `Compare (${siblings.length})`
+      : 'Compare';
+  }
+  for (const [k, btn] of Object.entries(s.leftTabBtns)) {
+    btn.classList.toggle('loom-pane-tab--active', k === s.leftTab);
+    btn.setAttribute('aria-selected', String(k === s.leftTab));
+  }
+
+  s.starFilterBtn.hidden = stats.starredCount === 0 && !s.starredOnly;
+  s.starFilterBtn.textContent = `★ ${stats.starredCount}`;
+  s.starFilterBtn.setAttribute('aria-pressed', String(s.starredOnly));
+
+  s.treeViewEl.hidden = s.leftTab !== 'tree';
+  s.canvasCtrl.element.hidden = s.leftTab !== 'canvas';
+  s.compareViewEl.hidden = s.leftTab !== 'compare';
+
+  if (s.leftTab === 'tree') {
+    renderTreeView(ctx);
+  } else if (s.leftTab === 'canvas') {
+    s.canvasCtrl.render(s.weave, { starredOnly: s.starredOnly });
+  } else {
+    renderCompareView(ctx, siblings);
+  }
+}
+
+function renderTreeView(ctx) {
+  const s = ctx.state;
+  const activePathIds = new Set(getPath(s.weave, s.weave.activeId).map((n) => n.id));
+  const activeNode = s.weave.nodes[s.weave.activeId];
+
+  // If starred-only filter is active, keep starred nodes and their ancestor chain so context stays readable.
+  let keepIds = null;
+  if (s.starredOnly) {
+    keepIds = new Set();
+    for (const n of Object.values(s.weave.nodes)) {
+      if (n.meta?.starred) {
+        for (const anc of getPath(s.weave, n.id)) keepIds.add(anc.id);
+      }
+    }
+  }
+
+  const rows = [];
+  const walk = (id, depth) => {
+    const node = s.weave.nodes[id];
+    if (!node) return;
+    if (keepIds && !keepIds.has(id)) return;
+
+    const children = getChildren(s.weave, id).filter((c) => !keepIds || keepIds.has(c.id));
+    const hasKids = children.length > 0;
+    const isCollapsed = hasKids && s.collapsedIds.has(id);
+    const isActive = id === s.weave.activeId;
+    const onPath = activePathIds.has(id);
+    const starred = Boolean(node.meta?.starred);
+    const streaming = s.streamingNodeIds.has(id);
+    const text = nodeText(node).trim();
+    const imgs = nodeImages(node);
+    const visualDepth = Math.min(depth, 8);
+
+    const foldBtn = createEl('button', {
+      type: 'button',
+      class: 'loom-trow__fold',
+      'aria-label': hasKids ? (isCollapsed ? 'Expand branch' : 'Collapse branch') : '',
+      disabled: !hasKids,
+    }, [hasKids ? (isCollapsed ? '▸' : '▾') : '']);
+    if (hasKids) {
+      foldBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (s.collapsedIds.has(id)) s.collapsedIds.delete(id);
+        else s.collapsedIds.add(id);
+        renderTreeView(ctx);
+      });
+    }
+
+    const metaPills = [];
+    if (streaming) {
+      metaPills.push(createEl('span', { class: 'loom-pill loom-pill--streaming' }, ['live']));
+    }
+    if (node.arm?.recipe && node.arm.recipe !== 'Base') {
+      metaPills.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, [node.arm.recipe]));
+    } else if (node.arm?.model && node.kind === 'gen') {
+      metaPills.push(createEl('span', { class: 'loom-pill' }, [shortModelName(node.arm.model)]));
+    }
+    if (node.meta?.tuple?.form) {
+      const t = [node.meta.tuple.form, node.meta.tuple.era].filter(Boolean).join(' · ');
+      metaPills.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, [t]));
+    }
+    if (imgs.length) {
+      metaPills.push(createEl('span', { class: 'loom-pill' }, [`img ×${imgs.length}`]));
+    }
+    if (isCollapsed) {
+      metaPills.push(createEl('span', { class: 'loom-pill' }, [`+${children.length} hidden`]));
+    } else if (children.length > 1) {
+      metaPills.push(createEl('span', { class: 'loom-pill' }, [`⑂${children.length}`]));
+    }
+    const u = node.meta?.usage;
+    if (u?.tps) {
+      metaPills.push(createEl('span', { class: 'loom-pill' }, [`${u.tps} tok/s`]));
+    }
+
+    const starBtn = createEl('button', {
+      type: 'button',
+      class: `loom-icon-btn${starred ? ' loom-icon-btn--starred' : ''}`,
+      'aria-label': starred ? 'Unstar branch' : 'Star branch',
+      title: starred ? 'Unstar (s)' : 'Star (s)',
+    }, [starred ? '★' : '☆']);
+    starBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleStar(s.weave, id);
+      renderAll(ctx);
+    });
+
+    const rowActions = [starBtn];
+    if (!s.running) {
+      const forkHereBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        title: 'Fork from this node',
+      }, ['Fork']);
+      forkHereBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        s.weave.activeId = id;
+        startFork(ctx, { isSeedRoll: false });
+      });
+      rowActions.push(forkHereBtn);
+
+      if (id !== s.weave.rootId) {
+        const delBtn = createEl('button', {
+          type: 'button',
+          class: 'btn btn--sm btn--ghost',
+          title: 'Delete this branch',
+        }, ['×']);
+        delBtn.addEventListener('click', (e) => e.stopPropagation());
+        armedConfirm(
+          delBtn,
+          () => {
+            deleteSubtree(s.weave, id);
+            renderAll(ctx);
+          },
+          'Del?',
+          null,
+          () => id,
+        );
+        rowActions.push(delBtn);
+      }
+    }
+
+    const mainCol = createEl('div', { class: 'loom-trow__main' }, [
+      createEl('div', { class: `loom-trow__text${text ? '' : ' loom-trow__text--empty'}` }, [
+        text || (node.kind === 'root' ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)'),
+      ]),
+      ...(metaPills.length ? [createEl('div', { class: 'loom-trow__meta' }, metaPills)] : []),
     ]);
-    s.subbarEl.replaceChildren(seedBtn, note);
+
+    const rowEl = createEl('div', {
+      role: 'button',
+      tabindex: '0',
+      class: `loom-trow${onPath ? ' loom-trow--path' : ''}${isActive ? ' loom-trow--active' : ''}${starred ? ' loom-trow--starred' : ''}`,
+      style: `--depth: ${visualDepth}; padding-inline-start: ${12 + visualDepth * 18}px;`,
+      dataset: { nodeId: id, depth: String(visualDepth) },
+    }, [
+      foldBtn,
+      mainCol,
+      createEl('div', { class: 'loom-trow__actions' }, rowActions),
+    ]);
+
+    rowEl.addEventListener('click', () => selectNode(ctx, id, { switchToWriteOnPhone: true }));
+    rowEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectNode(ctx, id, { switchToWriteOnPhone: true });
+      }
+    });
+    if (activeNode && node.parentId === activeNode.parentId && id !== activeNode.id) {
+      rowEl.addEventListener('pointerenter', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        setHoverSibling(ctx, id);
+      });
+      rowEl.addEventListener('pointerleave', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        if (s.hoverSiblingId === id) setHoverSibling(ctx, null);
+      });
+    }
+
+    rows.push(rowEl);
+    if (!isCollapsed) {
+      for (const child of children) {
+        walk(child.id, depth + 1);
+      }
+    }
+  };
+
+  walk(s.weave.rootId, 0);
+
+  if (!rows.length) {
+    s.treeViewEl.replaceChildren(
+      createEl('div', { class: 'loom-empty-pane' }, ['No starred branches yet. Click ☆ on any branch to bookmark it.']),
+    );
+    return;
+  }
+  s.treeViewEl.replaceChildren(...rows);
+}
+
+function renderCompareView(ctx, siblings) {
+  const s = ctx.state;
+  const visible = s.starredOnly ? siblings.filter((n) => n.meta?.starred) : siblings;
+  if (!visible.length) {
+    s.compareViewEl.replaceChildren(
+      createEl('div', { class: 'loom-empty-pane' }, ['No starred siblings at this branch point.']),
+    );
     return;
   }
 
-  if (sub === 'voices') {
+  const gridClass = `loom-compare-grid${visible.length >= 2 ? ' loom-compare-grid--multi' : ''}${visible.length >= 3 ? ' loom-compare-grid--three' : ''}`;
+  const cards = visible.map((sib, idx) => {
+    const isActive = sib.id === s.weave.activeId;
+    const starred = Boolean(sib.meta?.starred);
+    const streaming = s.streamingNodeIds.has(sib.id);
+    const text = nodeText(sib);
+
+    const headPills = [createEl('span', { class: 'loom-keycap' }, [String(idx + 1)])];
+    if (sib.arm?.recipe) {
+      headPills.push(createEl('span', {
+        class: `loom-pill${sib.arm.recipe !== 'Base' ? ' loom-pill--accent' : ''}`,
+      }, [sib.arm.recipe]));
+    } else if (sib.arm?.model) {
+      headPills.push(createEl('span', { class: 'loom-pill' }, [shortModelName(sib.arm.model)]));
+    }
+    if (streaming) {
+      headPills.push(createEl('span', { class: 'loom-pill loom-pill--streaming' }, ['live']));
+    }
+
+    const starBtn = createEl('button', {
+      type: 'button',
+      class: `loom-icon-btn${starred ? ' loom-icon-btn--starred' : ''}`,
+      'aria-label': starred ? 'Unstar branch' : 'Star branch',
+    }, [starred ? '★' : '☆']);
+    starBtn.addEventListener('click', () => {
+      toggleStar(s.weave, sib.id);
+      renderAll(ctx);
+    });
+
+    const metrics = [];
+    const u = sib.meta?.usage;
+    if (u?.cached_tokens) {
+      metrics.push(createEl('span', { class: 'loom-pill' }, [
+        u.prompt_tokens ? `${u.cached_tokens}/${u.prompt_tokens} cached` : `${u.cached_tokens} cached`,
+      ]));
+    }
+    if (u?.tps) {
+      metrics.push(createEl('span', { class: 'loom-pill' }, [`${u.tps} tok/s`]));
+    }
+
+    const footActions = [];
+    if (isActive) {
+      footActions.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, ['Active']));
+    } else {
+      const adoptBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--primary',
+      }, ['Adopt']);
+      adoptBtn.addEventListener('click', () => selectNode(ctx, sib.id, { switchToWriteOnPhone: true }));
+      footActions.push(adoptBtn);
+    }
+
+    if (!s.running && sib.parentId) {
+      const rerollBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        title: 'Generate another sibling from the same parent',
+      }, ['Reroll']);
+      rerollBtn.addEventListener('click', () => {
+        s.weave.activeId = sib.parentId;
+        startFork(ctx, { isSeedRoll: false, countOverride: 1 });
+      });
+      footActions.push(rerollBtn);
+    }
+
+    if (!s.running && sib.id !== s.weave.rootId) {
+      const delBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+      }, ['Delete']);
+      armedConfirm(
+        delBtn,
+        () => {
+          deleteSubtree(s.weave, sib.id);
+          renderAll(ctx);
+        },
+        'Delete?',
+        null,
+        () => sib.id,
+      );
+      footActions.push(delBtn);
+    }
+
+    const card = createEl('article', {
+      class: `loom-compare-card${isActive ? ' loom-compare-card--active' : ''}`,
+      dataset: { nodeId: sib.id },
+    }, [
+      createEl('div', { class: 'loom-compare-card__head' }, [
+        createEl('span', { style: 'display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;' }, headPills),
+        starBtn,
+      ]),
+      createEl('div', { class: 'loom-compare-card__body' }, [
+        text || (streaming ? '(streaming…)' : '(empty)'),
+      ]),
+      createEl('div', { class: 'loom-compare-card__foot' }, [
+        createEl('span', { style: 'display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;' }, metrics),
+        createEl('span', { style: 'display: inline-flex; align-items: center; gap: 4px;' }, footActions),
+      ]),
+    ]);
+
+    if (!isActive) {
+      card.addEventListener('pointerenter', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        setHoverSibling(ctx, sib.id);
+      });
+      card.addEventListener('pointerleave', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        if (s.hoverSiblingId === sib.id) setHoverSibling(ctx, null);
+      });
+    }
+
+    return card;
+  });
+
+  const children = [createEl('div', { class: gridClass }, cards)];
+  if (visible.length === 1 && !s.running) {
+    children.push(
+      createEl('div', { class: 'loom-empty-pane', style: 'padding-block: var(--space-3);' }, [
+        'Run Fork ×2 or ×3 to stream contrasting branches side-by-side here, then press 1 / 2 / 3 to adopt.',
+      ]),
+    );
+  }
+  s.compareViewEl.replaceChildren(...children);
+}
+
+function renderModeStrip(ctx) {
+  const s = ctx.state;
+  if (s.substrate === 'raw') {
+    s.modeStripEl.hidden = true;
+    s.modeStripEl.replaceChildren();
+    return;
+  }
+  s.modeStripEl.hidden = false;
+
+  if (s.substrate === 'voices') {
     const input = createEl('input', {
       class: 'input loom-voice-input',
       type: 'text',
       placeholder: '@speaker (optional)',
+      'aria-label': 'Next speaker handle',
       value: s.nextSpeaker,
     });
     input.addEventListener('input', () => { s.nextSpeaker = input.value; });
 
-    const pathText = getPath(s.weave, s.weave.activeId).map(nodeText).join('');
-    const speakers = extractSpeakers(pathText);
+    const path = getPath(s.weave, s.weave.activeId);
+    const speakers = extractSpeakers(path.map(nodeText).join(''));
     const chips = speakers.map((sp) => {
       const btn = createEl('button', { type: 'button', class: 'loom-voice-chip' }, [`@${sp}`]);
       btn.addEventListener('click', () => {
@@ -413,21 +1207,37 @@ function renderSubbar(ctx) {
       });
       return btn;
     });
-    s.subbarEl.replaceChildren(
-      createEl('span', { style: 'color: var(--ink-muted); font-size: var(--text-xs);' }, ['Next voice:']),
+
+    const items = [
+      createEl('span', { class: 'muted' }, ['Next voice:']),
       input,
       ...chips,
-    );
+    ];
+
+    const { items: pathImages } = collectPathImages(s.weave);
+    if (pathImages.length > 0) {
+      const castBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        disabled: Boolean(s.running),
+        title: 'Generate 3 fresh @handles reacting directly to the attached image',
+      }, ['Cast from image']);
+      castBtn.addEventListener('click', () => startFork(ctx, { voiceCastFromImage: true }));
+      items.push(castBtn);
+    }
+
+    s.modeStripEl.replaceChildren(...items);
     return;
   }
 
-  // Tuple slot machine
+  // Slot machine ('tuple')
   const slots = ['form', 'era', 'tone'].map((key) => {
     const locked = Boolean(s.tupleLocked[key]);
     const inp = createEl('input', {
       class: 'loom-slot__input',
       type: 'text',
       placeholder: `any ${key}`,
+      'aria-label': `Tuple ${key}`,
       value: s.tupleLocks[key] || '',
     });
     const lockBtn = createEl('button', {
@@ -462,455 +1272,640 @@ function renderSubbar(ctx) {
     return slotEl;
   });
 
-  const rollBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Roll Tuple Seed']);
-  rollBtn.disabled = Boolean(s.running);
-  rollBtn.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
-  s.subbarEl.replaceChildren(...slots, rollBtn);
+  const spinBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--primary',
+    disabled: Boolean(s.running),
+  }, ['Spin 🎲']);
+  spinBtn.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
+  s.modeStripEl.replaceChildren(...slots, spinBtn);
 }
 
-function renderMedia(ctx) {
+function renderDocument(ctx) {
   const s = ctx.state;
-  const activeNode = s.weave.nodes[s.weave.activeId];
   const path = getPath(s.weave, s.weave.activeId);
+  const ancestors = path.slice(0, -1);
+  const activeNode = path[path.length - 1];
+  if (!activeNode) return;
 
-  const fileInput = createEl('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
-  fileInput.addEventListener('change', () => {
-    const files = [...(fileInput.files || [])];
-    fileInput.value = '';
-    if (files.length) attachImageFiles(ctx, files, 'scene');
-  });
-
-  const addSceneBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['+ Image']);
-  addSceneBtn.addEventListener('click', () => fileInput.click());
-
-  const cropCheck = createEl('input', { type: 'checkbox', checked: s.attachReticleCrops });
-  cropCheck.addEventListener('change', () => { s.attachReticleCrops = cropCheck.checked; });
-  const cropLabel = createEl('label', { style: 'display: inline-flex; align-items: center; gap: 4px; cursor: pointer;' }, [
-    cropCheck,
-    'Send reticle crops',
-  ]);
-
-  const cards = [];
-  const missingBlocks = [];
-  for (const node of path) {
-    (node.blocks || []).forEach((block, blockIdx) => {
-      if (block.type !== 'image') return;
-      const entry = s.weave.media[block.blobRef];
-      if (!entry) {
-        missingBlocks.push({ nodeId: node.id, blobRef: block.blobRef });
-        return;
-      }
-
-      const imgEl = createEl('img', { src: entry.dataUrl, alt: entry.name || 'Attached image' });
-      const wrap = createEl('div', {
-        class: 'loom-img-wrap',
-        title: 'Click image to drop a numbered reticle pin',
-      }, [imgEl]);
-
-      wrap.addEventListener('click', (e) => {
-        if (e.target.closest('.loom-reticle')) return;
-        const rect = imgEl.getBoundingClientRect();
-        if (!rect.width || !rect.height) return;
-        const x = (e.clientX - rect.left) / rect.width;
-        const y = (e.clientY - rect.top) / rect.height;
-        addReticle(s.weave, node.id, block.blobRef, { x, y });
-        renderMedia(ctx);
-      });
-
-      for (const pin of block.reticles || []) {
-        const pinBtn = createEl('button', {
-          type: 'button',
-          class: 'loom-reticle',
-          style: `left: ${pin.x * 100}%; top: ${pin.y * 100}%;`,
-          title: `Pin #${pin.n} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%) — click to remove`,
-        }, [String(pin.n)]);
-        pinBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          removeReticle(s.weave, node.id, block.blobRef, pin.n);
-          renderMedia(ctx);
-        });
-        wrap.append(pinBtn);
-      }
-
-      const roleBtn = createEl('button', {
-        type: 'button',
-        class: 'btn btn--sm btn--ghost',
-        title: 'Toggle Scene vs Prior role',
-      }, [block.role === 'prior' ? 'Prior' : 'Scene']);
-      roleBtn.addEventListener('click', () => {
-        setImageRole(s.weave, node.id, blockIdx, block.role === 'prior' ? 'scene' : 'prior');
-        renderMedia(ctx);
-      });
-
-      const rmBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['×']);
-      rmBtn.addEventListener('click', () => {
-        removeImageBlock(s.weave, node.id, blockIdx);
-        renderMedia(ctx);
-      });
-
-      const metaRow = createEl('div', { class: 'loom-img-card__meta' }, [
-        createEl('span', {}, [`${entry.w || '?'}×${entry.h || '?'}${node.id === activeNode?.id ? '' : ' (anc)'}`]),
-        createEl('span', { style: 'display: inline-flex; gap: 2px;' }, [roleBtn, rmBtn]),
-      ]);
-
-      cards.push(createEl('div', { class: 'loom-img-card' }, [wrap, metaRow]));
-    });
-  }
-
-  const barItems = [
-    addSceneBtn,
-    fileInput,
-    cards.length ? cropLabel : createEl('span', { class: 'loom-media__hint' }, ['Drop or attach an image (click image to pin ①/② reticles).']),
-  ];
-  if (missingBlocks.length) {
-    const clearMissingBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Clear']);
-    clearMissingBtn.addEventListener('click', () => {
-      for (const node of path) {
-        node.blocks = (node.blocks || []).filter(
-          (b) => b.type !== 'image' || Boolean(s.weave.media[b.blobRef]),
-        );
-      }
-      renderMedia(ctx);
-    });
-    barItems.push(
-      createEl('span', { class: 'loom-pill' }, [
-        `${missingBlocks.length} image${missingBlocks.length > 1 ? 's' : ''} missing media`,
+  // Collapsible thinking disclosure (outside prose flow)
+  if (activeNode.meta?.thinking) {
+    s.thinkSlotEl.replaceChildren(
+      createEl('details', { class: 'loom-think' }, [
+        createEl('summary', {}, ['Model reasoning']),
+        createEl('pre', {}, [activeNode.meta.thinking]),
       ]),
-      clearMissingBtn,
     );
+  } else {
+    s.thinkSlotEl.replaceChildren();
   }
-  const bar = createEl('div', { class: 'loom-media__bar' }, barItems);
-  const cardsWrap = createEl('div', { class: 'loom-media__cards' }, cards);
-  s.mediaEl.classList.toggle('loom-media--has-cards', cards.length > 0);
-  s.mediaEl.replaceChildren(bar, cardsWrap);
-}
 
-function renderPath(ctx) {
-  const s = ctx.state;
-  const path = getPath(s.weave, s.weave.activeId);
-  const els = [];
+  // Contextual Split Bar when an ancestor segment was clicked
+  if (s.splitTarget && s.weave.nodes[s.splitTarget.nodeId] && !s.running) {
+    const targetNode = s.weave.nodes[s.splitTarget.nodeId];
+    const full = nodeText(targetNode);
+    const offset = Math.max(0, Math.min(full.length, s.splitTarget.offset));
+    const canSplit = offset > 0 && offset < full.length;
+    const before = full.slice(Math.max(0, offset - 20), offset).replace(/\s+/g, ' ');
+    const after = full.slice(offset, offset + 20).replace(/\s+/g, ' ');
 
-  for (const node of path) {
-    const isActive = node.id === s.weave.activeId;
-    const isEditing = s.editingNodeId === node.id;
-    const text = nodeText(node);
-
-    const card = createEl('article', {
-      class: `loom-node${isActive ? ' loom-node--active' : ''}${node.kind === 'gen' ? ' loom-node--gen' : ''}`,
-      dataset: { nodeId: node.id },
+    const splitForkBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--primary',
+      disabled: !canSplit,
+    }, ['Split & Fork here']);
+    splitForkBtn.addEventListener('click', () => {
+      const res = splitNodeAt(s.weave, targetNode.id, offset);
+      if (!res) return;
+      s.splitTarget = null;
+      renderAll(ctx);
+      startFork(ctx, { isSeedRoll: false });
     });
 
-    if (isEditing) {
-      const ta = createEl('textarea', { class: 'loom-node__editor', value: text });
-      const saveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Done']);
-      saveBtn.addEventListener('click', () => {
-        setNodeText(s.weave, node.id, ta.value);
-        s.editingNodeId = null;
-        renderAll(ctx);
-      });
+    const splitOnlyBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      disabled: !canSplit,
+    }, ['Split only']);
+    splitOnlyBtn.addEventListener('click', () => {
+      const res = splitNodeAt(s.weave, targetNode.id, offset);
+      if (!res) return;
+      s.splitTarget = null;
+      renderAll(ctx);
+      focusEndOfEditable(s.tailEl);
+      showStatus(ctx, 'Split ancestor — ready to fork from here.');
+    });
 
-      const splitBtn = createEl('button', {
+    const editSegBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+    }, ['Edit segment']);
+    editSegBtn.addEventListener('click', () => {
+      s.editingAncId = targetNode.id;
+      s.splitTarget = null;
+      renderDocument(ctx);
+    });
+
+    const jumpBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+    }, ['Jump here']);
+    jumpBtn.addEventListener('click', () => selectNode(ctx, targetNode.id));
+
+    const closeBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      'aria-label': 'Dismiss split bar',
+    }, ['×']);
+    closeBtn.addEventListener('click', () => {
+      s.splitTarget = null;
+      renderDocument(ctx);
+    });
+
+    s.splitBarSlotEl.replaceChildren(
+      createEl('div', { class: 'loom-split-bar' }, [
+        createEl('span', { class: 'loom-split-bar__preview' }, [
+          canSplit ? `…${before} | ${after}…` : 'Ancestor segment selected',
+        ]),
+        createEl('div', { class: 'loom-split-bar__actions' }, [
+          splitForkBtn,
+          splitOnlyBtn,
+          editSegBtn,
+          jumpBtn,
+          closeBtn,
+        ]),
+      ]),
+    );
+  } else {
+    s.splitBarSlotEl.replaceChildren();
+  }
+
+  // Inline ancestor editor (only when user explicitly clicks Edit segment)
+  if (s.editingAncId && s.weave.nodes[s.editingAncId] && !s.running) {
+    const ancNode = s.weave.nodes[s.editingAncId];
+    const ta = createEl('textarea', {
+      class: 'input',
+      'aria-label': 'Edit ancestor segment',
+      value: nodeText(ancNode),
+    });
+    const saveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Done']);
+    saveBtn.addEventListener('click', () => {
+      setNodeText(s.weave, ancNode.id, ta.value);
+      s.editingAncId = null;
+      renderAll(ctx);
+    });
+    const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
+    cancelBtn.addEventListener('click', () => {
+      s.editingAncId = null;
+      renderDocument(ctx);
+    });
+    s.ancEditorSlotEl.replaceChildren(
+      createEl('div', { class: 'loom-anc-editor' }, [
+        ta,
+        createEl('div', { style: 'display: flex; justify-content: flex-end; gap: var(--space-2);' }, [
+          cancelBtn,
+          saveBtn,
+        ]),
+      ]),
+    );
+    requestAnimationFrame(() => ta.focus());
+  } else {
+    s.ancEditorSlotEl.replaceChildren();
+  }
+
+  // Continuous inline-flow prose: ancestor spans + inline fork markers + live editable tail
+  const proseChildren = [];
+  ancestors.forEach((anc, idx) => {
+    const text = nodeText(anc);
+    const isSelectedSplit = s.splitTarget?.nodeId === anc.id;
+    const span = createEl('span', {
+      class: `loom-seg-anc${isSelectedSplit ? ' loom-seg-anc--selected' : ''}`,
+      dataset: { nodeId: anc.id },
+      title: 'Click to split, branch, or jump to this segment',
+    }, [text]);
+
+    span.addEventListener('click', () => {
+      if (s.running) return;
+      const offset = caretOffsetInNode(span) ?? Math.floor(text.length / 2);
+      s.splitTarget = { nodeId: anc.id, offset };
+      s.editingAncId = null;
+      renderDocument(ctx);
+    });
+    proseChildren.push(span);
+
+    const kids = getChildren(s.weave, anc.id);
+    if (kids.length > 1) {
+      const nextOnPath = path[idx + 1];
+      const forkPill = createEl('button', {
         type: 'button',
-        class: 'btn btn--sm',
-        title: 'Split this node at the current cursor position so you can fork mid-sentence',
-      }, ['Split at cursor']);
-      splitBtn.addEventListener('click', () => {
-        setNodeText(s.weave, node.id, ta.value);
-        const pos = ta.selectionStart ?? 0;
-        const res = splitNodeAt(s.weave, node.id, pos);
-        if (!res) {
-          showStatus(ctx, 'Place cursor inside the text (not at start or end) to split.', true);
-          return;
-        }
-        s.editingNodeId = null;
-        renderAll(ctx);
-        showStatus(ctx, 'Split node at cursor — click Fork to branch from here.');
-      });
-
-      const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
-      cancelBtn.addEventListener('click', () => {
-        s.editingNodeId = null;
-        renderPath(ctx);
-      });
-
-      const actions = createEl('div', { class: 'loom-node__bar' }, [
-        createEl('span', {}, ['Place cursor inside text to split and branch mid-sentence.']),
-        createEl('div', { class: 'loom-node__actions' }, [cancelBtn, splitBtn, saveBtn]),
-      ]);
-      card.append(ta, actions);
-    } else {
-      if (node.meta?.thinking) {
-        const thinkDetails = createEl('details', { class: 'loom-think' }, [
-          createEl('summary', {}, ['Thinking']),
-          createEl('pre', {}, [node.meta.thinking]),
-        ]);
-        card.append(thinkDetails);
-      }
-      const body = createEl('div', {
-        class: `loom-node__body${text ? '' : ' loom-node__body--empty'}`,
-      }, [text || (node.kind === 'root' ? 'Empty root — drop/paste an image, roll a seed, or type below to begin…' : '(rolling…)')]);
-      body.addEventListener('click', () => {
-        if (s.weave.activeId !== node.id) {
-          s.weave.activeId = node.id;
-          s.hoverSiblingId = null;
+        class: 'loom-inline-fork',
+        title: `${kids.length} branches from here — click to compare`,
+      }, [`⑂${kids.length}`]);
+      forkPill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (nextOnPath) {
+          s.weave.activeId = nextOnPath.id;
+          s.splitTarget = null;
+          s.leftTab = 'compare';
+          if (isPhoneViewport()) {
+            s.phonePane = 'explore';
+            s.splitEl.dataset.phonePane = 'explore';
+          }
           renderAll(ctx);
         }
       });
-      card.append(body);
+      proseChildren.push(forkPill);
+    }
+  });
 
-      const badges = buildNodeBadges(node);
-      const actions = [];
-      if (isActive && !s.running) {
-        if (node.kind === 'gen' && node.parentId) {
-          const rerollBtn = createEl('button', {
-            type: 'button',
-            class: 'btn btn--sm btn--ghost',
-            title: 'Generate a fresh sibling branch from the same parent (reuses prefix cache)',
-          }, ['Reroll']);
-          rerollBtn.addEventListener('click', () => {
-            s.weave.activeId = node.parentId;
-            startFork(ctx, { isSeedRoll: false, countOverride: 1 });
-          });
-          actions.push(rerollBtn);
-        }
-
-        const editBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Edit / Split']);
-        editBtn.addEventListener('click', () => {
-          s.editingNodeId = node.id;
-          renderPath(ctx);
-        });
-        actions.push(editBtn);
-
-        if (node.id !== s.weave.rootId) {
-          const delBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Delete']);
-          armedConfirm(
-            delBtn,
-            () => {
-              deleteSubtree(s.weave, node.id);
-              renderAll(ctx);
-            },
-            'Delete?',
-            null,
-            () => node.id,
-          );
-          actions.push(delBtn);
-        }
-      }
-      if (badges.length || actions.length) {
-        card.append(createEl('div', { class: 'loom-node__bar' }, [
-          createEl('div', { class: 'loom-node__badges' }, badges),
-          createEl('div', { class: 'loom-node__actions' }, actions),
-        ]));
-      }
+  // Inline Ghost Preview replaces active tail in place during mouse hover over a sibling
+  const ghostNode = s.hoverSiblingId && s.hoverSiblingId !== activeNode.id
+    ? s.weave.nodes[s.hoverSiblingId]
+    : null;
+  if (ghostNode && ghostNode.parentId === activeNode.parentId) {
+    s.tailEl = null;
+    proseChildren.push(
+      createEl('span', { class: 'loom-ghost' }, [nodeText(ghostNode) || '(empty branch)']),
+    );
+  } else {
+    const activeText = nodeText(activeNode);
+    const isStreamingActive = s.streamingNodeIds.has(activeNode.id);
+    const isEmptyRoot = ancestors.length === 0 && activeText.length === 0;
+    const tailEl = createEl('span', {
+      class: `loom-tail${isEmptyRoot ? ' loom-tail--empty' : ''}${isStreamingActive ? ' loom-tail--streaming' : ''}`,
+      role: 'textbox',
+      'aria-multiline': 'true',
+      'aria-label': 'Active weave prose',
+      spellcheck: 'true',
+      dataset: {
+        nodeId: activeNode.id,
+        placeholder: 'Start writing anywhere, drop or paste an image, or roll a seed below…',
+      },
+    });
+    if (activeText) tailEl.textContent = activeText;
+    if (!s.running) {
+      makePlainEditable(tailEl);
+    } else {
+      tailEl.setAttribute('contenteditable', 'false');
     }
 
-    // Inline ghost preview replaces the active sibling in place while hovered in the rail.
-    if (isActive && s.hoverSiblingId && s.hoverSiblingId !== s.weave.activeId) {
-      const ghost = s.weave.nodes[s.hoverSiblingId];
-      if (ghost && ghost.parentId === node.parentId) {
-        const ghostCard = createEl('article', { class: 'loom-node loom-node--ghost' }, [
-          createEl('div', { class: 'loom-node__badges', style: 'margin-bottom: 4px;' }, [
-            createEl('span', { class: 'loom-pill loom-pill--accent' }, ['Ghost preview']),
-            ...buildNodeBadges(ghost),
-          ]),
-          createEl('div', { class: 'loom-node__body' }, [nodeText(ghost) || '(empty)']),
-        ]);
-        els.push(ghostCard);
-        continue;
-      }
-    }
+    tailEl.addEventListener('input', () => {
+      if (s.running) return;
+      const next = readEditableText(tailEl);
+      if (!next && tailEl.childNodes.length) tailEl.replaceChildren();
+      setNodeText(s.weave, activeNode.id, next);
+      tailEl.classList.toggle('loom-tail--empty', ancestors.length === 0 && next.length === 0);
+      s.startersEl.hidden = hasWeaveContent(s.weave) || Boolean(s.running);
+      s.syncEditMirrors();
+    });
 
-    els.push(card);
+    tailEl.addEventListener('paste', (e) => {
+      const hasImage = [...(e.clipboardData?.items || [])].some(
+        (it) => it.kind === 'file' && it.type.startsWith('image/'),
+      );
+      if (hasImage) return; // handled by document paste listener
+      if (tailEl.contentEditable === 'true') {
+        e.preventDefault();
+        const plain = e.clipboardData?.getData('text/plain') ?? '';
+        document.execCommand?.('insertText', false, plain);
+      }
+    });
+
+    s.tailEl = tailEl;
+    proseChildren.push(tailEl);
   }
 
-  s.pathEl.replaceChildren(...els);
+  s.proseEl.replaceChildren(...proseChildren);
+
+  // Playful empty-state starters (only when weave has zero text & zero images)
+  const showStarters = !hasWeaveContent(s.weave) && !s.running;
+  s.startersEl.hidden = !showStarters;
+  if (showStarters) {
+    const seedStarter = createEl('button', { type: 'button', class: 'loom-starter-btn' }, ['🎲 Roll a Seed']);
+    seedStarter.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
+
+    const slotStarter = createEl('button', { type: 'button', class: 'loom-starter-btn' }, ['🎰 Spin a Slot']);
+    slotStarter.addEventListener('click', () => {
+      setSubstrate(ctx, 'tuple');
+      startFork(ctx, { isSeedRoll: true });
+    });
+
+    const imgStarter = createEl('button', { type: 'button', class: 'loom-starter-btn' }, ['🖼 Drop or Attach Image']);
+    imgStarter.addEventListener('click', () => s.imageInput.click());
+
+    s.startersEl.replaceChildren(seedStarter, slotStarter, imgStarter);
+  } else {
+    s.startersEl.replaceChildren();
+  }
 }
 
-function buildNodeBadges(node) {
-  const pills = [];
-  if (node.arm?.model) {
-    pills.push(createEl('span', { class: 'loom-pill' }, [node.arm.model]));
-  }
-  if (node.meta?.tuple) {
-    const t = [node.meta.tuple.form, node.meta.tuple.era, node.meta.tuple.tone].filter(Boolean).join(' · ');
-    if (t) pills.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, [t]));
-  }
-  if (node.arm?.params?.layer_contrast) {
-    pills.push(createEl('span', { class: 'loom-pill' }, [`DoLa ${node.arm.params.layer_contrast}`]));
-  }
-  if (node.arm?.params?.loop_contrast) {
-    pills.push(createEl('span', { class: 'loom-pill' }, [`loop ${node.arm.params.loop_contrast}`]));
-  }
-  const u = node.meta?.usage;
-  if (u && (u.cached_tokens || u.tps)) {
-    const parts = [];
-    if (u.cached_tokens) {
-      parts.push(u.prompt_tokens ? `${u.cached_tokens}/${u.prompt_tokens} cached` : `${u.cached_tokens} cached`);
-    }
-    if (u.tps) parts.push(`${u.tps} tok/s`);
-    pills.push(createEl('span', { class: 'loom-pill' }, [parts.join(' · ')]));
-  }
-  return pills;
-}
-
-function renderArms(ctx) {
+function syncStreamingTail(ctx) {
   const s = ctx.state;
-  const show = s.armCompareOpen && s.forkCount > 1;
-  s.armsEl.hidden = !show;
-  if (!show) return;
+  const activeNode = s.weave.nodes[s.weave.activeId];
+  if (!activeNode) return;
+  if (s.tailEl && s.tailEl.dataset.nodeId === activeNode.id) {
+    const text = nodeText(activeNode);
+    if (s.tailEl.textContent !== text) {
+      s.tailEl.textContent = text;
+    }
+    s.tailEl.classList.toggle('loom-tail--empty', false);
+    s.tailEl.classList.toggle('loom-tail--streaming', s.streamingNodeIds.has(activeNode.id));
+    // Auto-scroll gently only if already near bottom
+    const scroller = s.docScrollEl;
+    if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  } else {
+    renderDocument(ctx);
+  }
+}
 
-  const rows = [];
+function renderActionBar(ctx) {
+  const s = ctx.state;
+  const activeNode = s.weave.nodes[s.weave.activeId];
+  const starred = Boolean(activeNode?.meta?.starred);
+  const running = Boolean(s.running);
+
+  // Left group: + Image, Seed, Fork count pill (×1 ×2 ×3), clickable Arm recipe pills
+  const addImgBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    disabled: running,
+    title: 'Attach an image to the active node',
+  }, ['+ Image']);
+  addImgBtn.addEventListener('click', () => s.imageInput.click());
+
+  const seedBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    disabled: running,
+    title: 'Roll a fresh non-assistant seed entry',
+  }, ['🎲 Seed']);
+  seedBtn.addEventListener('click', () => startFork(ctx, { isSeedRoll: true }));
+
+  const forkSeg = createEl(
+    'div',
+    { class: 'loom-seg', role: 'group', 'aria-label': 'Fork count' },
+    [1, 2, 3].map((n) => {
+      const btn = createEl('button', {
+        type: 'button',
+        class: `loom-seg__btn${s.forkCount === n ? ' loom-seg__btn--active' : ''}`,
+        'aria-pressed': String(s.forkCount === n),
+        disabled: running,
+        dataset: { forkCount: String(n) },
+      }, [`×${n}`]);
+      btn.addEventListener('click', () => {
+        s.forkCount = n;
+        renderActionBar(ctx);
+        renderArmPopovers(ctx);
+      });
+      return btn;
+    }),
+  );
+
+  const armPills = [];
   for (let idx = 1; idx < s.forkCount; idx += 1) {
-    const ov = s.armOverrides[idx - 1] || (s.armOverrides[idx - 1] = {});
+    const armNum = idx + 1;
+    const ov = s.armOverrides[idx - 1] || (s.armOverrides[idx - 1] = { lensId: 'same' });
+    const resolved = resolveArmOverride(ov, {
+      defaultModelId: s.modelId,
+      models: s.models,
+      presets: s.presets,
+    });
+    const isCustom = resolved.recipe !== 'Base';
+    const popEl = s.armPopovers[idx - 1];
+    const pillBtn = createEl('button', {
+      type: 'button',
+      class: `loom-arm-pill${isCustom ? ' loom-arm-pill--custom' : ''}`,
+      popovertarget: popEl.id,
+      disabled: running,
+      dataset: { armPill: String(armNum) },
+      title: `Configure Arm ${armNum} lens, model, preset, or sampler overrides`,
+    }, [`Arm ${armNum}: ${resolved.recipe} ▾`]);
+    attachPopoverPositioner(popEl, pillBtn, 'above');
+    armPills.push(pillBtn);
+  }
+
+  const leftItems = [addImgBtn, seedBtn, forkSeg];
+  if (armPills.length) {
+    leftItems.push(createEl('div', { class: 'loom-arm-pills' }, armPills));
+  }
+
+  // Right group: Star, Split (mid-tail), Reroll, Delete (armedConfirm), primary Fork/Stop
+  const rightItems = [];
+  if (activeNode) {
+    const starBtn = createEl('button', {
+      type: 'button',
+      class: `btn btn--sm btn--ghost${starred ? ' loom-icon-btn--starred' : ''}`,
+      'aria-pressed': String(starred),
+      title: starred ? 'Unstar active node (s)' : 'Star active node (s)',
+    }, [starred ? '★' : '☆']);
+    starBtn.addEventListener('click', () => {
+      toggleStar(s.weave, activeNode.id);
+      renderAll(ctx);
+    });
+    rightItems.push(starBtn);
+
+    if (!running && nodeText(activeNode).length > 1) {
+      const splitTailBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        title: 'Place caret inside the active prose and click to split mid-sentence',
+      }, ['Split']);
+      // Prevent blur so selection inside s.tailEl stays readable on click.
+      splitTailBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      splitTailBtn.addEventListener('click', () => {
+        const offset = s.tailEl ? caretOffsetInNode(s.tailEl) : null;
+        if (offset === null) {
+          showStatus(ctx, 'Place your cursor inside the active prose to split mid-sentence.');
+          return;
+        }
+        const res = splitNodeAt(s.weave, activeNode.id, offset);
+        if (!res) {
+          showStatus(ctx, 'Move the cursor away from the very start or end to split.');
+          return;
+        }
+        renderAll(ctx);
+        showStatus(ctx, 'Split at cursor — press Fork to branch from here.');
+      });
+      rightItems.push(splitTailBtn);
+    }
+
+    if (!running && activeNode.kind === 'gen' && activeNode.parentId) {
+      const rerollBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        title: 'Generate a fresh sibling from the same parent (reuses prefix cache)',
+      }, ['↻ Reroll']);
+      rerollBtn.addEventListener('click', () => {
+        s.weave.activeId = activeNode.parentId;
+        startFork(ctx, { isSeedRoll: false, countOverride: 1 });
+      });
+      rightItems.push(rerollBtn);
+    }
+
+    if (!running && activeNode.id !== s.weave.rootId) {
+      const delBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        dataset: { action: 'delete-active' },
+      }, ['Delete']);
+      armedConfirm(
+        delBtn,
+        () => {
+          deleteSubtree(s.weave, activeNode.id);
+          renderAll(ctx);
+        },
+        'Delete?',
+        null,
+        () => activeNode.id,
+      );
+      rightItems.push(delBtn);
+    }
+  }
+
+  s.forkBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--primary loom-fork-btn',
+    title: running ? 'Stop active generation (Esc)' : 'Fork continuation (⌘/Ctrl+Enter)',
+  }, [running ? 'Stop' : (s.forkCount > 1 ? `Fork ×${s.forkCount}` : 'Fork')]);
+  s.forkBtn.addEventListener('click', () => (s.running ? stopRun(ctx) : startFork(ctx, { isSeedRoll: false })));
+  rightItems.push(s.forkBtn);
+
+  s.actionBarEl.replaceChildren(
+    createEl('div', { class: 'loom-actionbar__left' }, leftItems),
+    createEl('div', { class: 'loom-actionbar__right' }, rightItems),
+  );
+}
+
+function renderArmPopovers(ctx) {
+  const s = ctx.state;
+  for (let idx = 0; idx < s.armPopovers.length; idx += 1) {
+    const popEl = s.armPopovers[idx];
+    const armNum = idx + 2;
+    const ov = s.armOverrides[idx] || (s.armOverrides[idx] = { lensId: 'same' });
     const targetRow = s.models.find((m) => m.id === (ov.model || s.modelId)) || selectedModelRow(ctx);
     const caps = new Set(targetRow?.capabilities || []);
+    const lenses = availableForkLenses(targetRow);
 
-    const modelSel = createEl('select', { 'aria-label': `Arm ${idx + 1} model` }, [
-      createEl('option', { value: '' }, ['Same model']),
+    const syncPillLabel = () => {
+      const resolved = resolveArmOverride(ov, {
+        defaultModelId: s.modelId,
+        models: s.models,
+        presets: s.presets,
+      });
+      const pill = s.actionBarEl?.querySelector(`[data-arm-pill="${armNum}"]`);
+      if (pill) {
+        pill.textContent = `Arm ${armNum}: ${resolved.recipe} ▾`;
+        pill.classList.toggle('loom-arm-pill--custom', resolved.recipe !== 'Base');
+      }
+    };
+
+    const resetBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+    }, ['Reset']);
+    resetBtn.addEventListener('click', () => {
+      s.armOverrides[idx] = { lensId: 'same' };
+      renderArmPopovers(ctx);
+      syncPillLabel();
+    });
+
+    const lensChips = lenses.map((lens) => {
+      const active = (ov.lensId || 'same') === lens.id && !ov.presetId;
+      const chip = createEl('button', {
+        type: 'button',
+        class: `loom-lens-chip${active ? ' loom-lens-chip--active' : ''}`,
+        title: lens.description,
+      }, [lens.label]);
+      chip.addEventListener('click', () => {
+        ov.lensId = lens.id;
+        ov.presetId = '';
+        delete ov.temperature;
+        delete ov.layer_contrast;
+        delete ov.loop_contrast;
+        renderArmPopovers(ctx);
+        syncPillLabel();
+      });
+      return chip;
+    });
+
+    const modelSel = createEl('select', { class: 'input', 'aria-label': `Arm ${armNum} model` }, [
+      createEl('option', { value: '' }, ['Same as Fork 1']),
       ...s.models.map((m) => createEl('option', { value: m.id, selected: ov.model === m.id }, [m.id])),
     ]);
     modelSel.addEventListener('change', () => {
       ov.model = modelSel.value || '';
-      renderArms(ctx);
+      renderArmPopovers(ctx);
+      syncPillLabel();
+    });
+
+    const presetSel = createEl('select', { class: 'input', 'aria-label': `Arm ${armNum} preset` }, [
+      createEl('option', { value: '' }, ['None']),
+      ...s.presets.map((p) => createEl('option', { value: p.id, selected: ov.presetId === p.id }, [p.name])),
+    ]);
+    presetSel.addEventListener('change', () => {
+      ov.presetId = presetSel.value || '';
+      if (ov.presetId) ov.lensId = 'same';
+      renderArmPopovers(ctx);
+      syncPillLabel();
     });
 
     const tempInput = createEl('input', {
-      class: 'loom-arm-num',
-      type: 'number', step: '0.05', min: '0', max: '2', placeholder: 'temp',
+      class: 'input',
+      type: 'number',
+      step: '0.05',
+      min: '0',
+      max: '2',
+      placeholder: 'inherit',
       value: ov.temperature ?? '',
     });
-    tempInput.addEventListener('input', () => { ov.temperature = tempInput.value; });
+    tempInput.addEventListener('input', () => {
+      ov.temperature = tempInput.value;
+      syncPillLabel();
+    });
 
-    const controls = [
-      createEl('strong', {}, [`Arm ${idx + 1}:`]),
-      modelSel,
-      tempInput,
+    const fieldRows = [
+      createEl('div', { class: 'loom-lens-row' }, [
+        createEl('label', {}, ['Model']),
+        modelSel,
+      ]),
+      createEl('div', { class: 'loom-lens-row' }, [
+        createEl('label', {}, ['Preset']),
+        presetSel,
+      ]),
+      createEl('div', { class: 'loom-lens-row' }, [
+        createEl('label', {}, ['Temperature']),
+        tempInput,
+      ]),
     ];
 
     if (caps.has('layer_contrast')) {
-      const dola = createEl('input', {
-        class: 'loom-arm-num--wide',
-        type: 'number', step: '0.1', min: '0', max: '2', placeholder: 'layer_contrast',
+      const dolaInput = createEl('input', {
+        class: 'input',
+        type: 'number',
+        step: '0.1',
+        min: '0',
+        max: '2',
+        placeholder: '0.0 – 2.0',
         value: ov.layer_contrast ?? '',
       });
-      dola.addEventListener('input', () => { ov.layer_contrast = dola.value; });
-      controls.push(dola);
+      dolaInput.addEventListener('input', () => {
+        ov.layer_contrast = dolaInput.value;
+        syncPillLabel();
+      });
+      fieldRows.push(createEl('div', { class: 'loom-lens-row' }, [
+        createEl('label', {}, ['DoLa contrast']),
+        dolaInput,
+      ]));
     }
+
     if (caps.has('loop_contrast')) {
-      const lc = createEl('input', {
-        class: 'loom-arm-num--wide',
-        type: 'number', step: '0.1', min: '0', max: '2', placeholder: 'loop_contrast',
+      const loopInput = createEl('input', {
+        class: 'input',
+        type: 'number',
+        step: '0.1',
+        min: '0',
+        max: '2',
+        placeholder: '0.0 – 2.0',
         value: ov.loop_contrast ?? '',
       });
-      lc.addEventListener('input', () => { ov.loop_contrast = lc.value; });
-      controls.push(lc);
+      loopInput.addEventListener('input', () => {
+        ov.loop_contrast = loopInput.value;
+        syncPillLabel();
+      });
+      fieldRows.push(createEl('div', { class: 'loom-lens-row' }, [
+        createEl('label', {}, ['Loop contrast']),
+        loopInput,
+      ]));
     }
 
-    rows.push(createEl('div', { class: 'loom-arm-row' }, controls));
+    popEl.replaceChildren(
+      createEl('div', { class: 'loom-popover__head' }, [
+        createEl('span', {}, [`Arm ${armNum} recipe`]),
+        resetBtn,
+      ]),
+      createEl('div', { class: 'loom-lens-grid' }, lensChips),
+      createEl('div', { class: 'loom-lens-fields' }, fieldRows),
+    );
   }
-  s.armsEl.replaceChildren(...rows);
 }
 
-function renderRail(ctx) {
+function renderPhoneSwitch(ctx) {
   const s = ctx.state;
-  const siblings = getSiblings(s.weave, s.weave.activeId);
-  const activeIdx = siblings.findIndex((n) => n.id === s.weave.activeId);
+  const stats = getWeaveStats(s.weave);
+  s.phoneWriteBtn.classList.toggle('loom-seg__btn--active', s.phonePane === 'write');
+  s.phoneWriteBtn.setAttribute('aria-pressed', String(s.phonePane === 'write'));
+  s.phoneExploreBtn.classList.toggle('loom-seg__btn--active', s.phonePane === 'explore');
+  s.phoneExploreBtn.setAttribute('aria-pressed', String(s.phonePane === 'explore'));
+  s.phoneExploreBtn.textContent = `Explore (${stats.nodeCount})`;
+}
 
-  if (s.railToggleBtn) {
-    s.railToggleBtn.textContent = `Branches (${activeIdx + 1}/${siblings.length})`;
+function renderFooter(ctx) {
+  const s = ctx.state;
+  const stats = getWeaveStats(s.weave);
+  const activeNode = s.weave.nodes[s.weave.activeId];
+
+  const statsParts = [
+    `${stats.nodeCount} node${stats.nodeCount === 1 ? '' : 's'}`,
+    `${stats.branchPoints} fork${stats.branchPoints === 1 ? '' : 's'}`,
+  ];
+  if (stats.starredCount) statsParts.push(`${stats.starredCount} ★`);
+  if (stats.imageCount) statsParts.push(`${stats.imageCount} img`);
+  s.footerStatsEl.textContent = statsParts.join(' · ');
+
+  if (s.weavesStatsEl) {
+    s.weavesStatsEl.textContent = `${stats.nodeCount} node${stats.nodeCount === 1 ? '' : 's'}`;
   }
 
-  const closeRail = () => {
-    s.layoutEl?.classList.remove('loom-layout--rail-open');
-    s.railToggleBtn?.setAttribute('aria-expanded', 'false');
-  };
-
-  const closeRailBtn = createEl('button', {
-    type: 'button',
-    class: 'btn btn--sm btn--ghost loom-rail__close',
-    'aria-label': 'Close branches',
-  }, ['Close']);
-  closeRailBtn.addEventListener('click', closeRail);
-
-  const sibHead = createEl('div', { class: 'loom-rail__head' }, [
-    createEl('span', {}, [`Siblings (${activeIdx + 1}/${siblings.length})`]),
-    createEl('span', { style: 'display: inline-flex; align-items: center; gap: var(--space-2);' }, [
-      createEl('span', {}, ['[ / ]']),
-      closeRailBtn,
-    ]),
-  ]);
-
-  const sibCards = siblings.map((sib, i) => {
-    const active = sib.id === s.weave.activeId;
-    const btn = createEl('button', {
-      type: 'button',
-      class: `loom-sibling${active ? ' loom-sibling--active' : ''}`,
-    }, [
-      createEl('div', { class: 'loom-sibling__snippet' }, [nodeText(sib) || '(empty)']),
-      createEl('div', { class: 'loom-sibling__meta' }, [
-        createEl('span', { class: 'loom-pill' }, [`#${i + 1}`]),
-        ...buildNodeBadges(sib),
-      ]),
-    ]);
-    // Mouse-only ghost preview: on iOS Safari WebKit, mutating DOM on touch
-    // mouseenter swallows the first tap and forces a double-tap.
-    btn.addEventListener('pointerenter', (e) => {
-      if (e.pointerType !== 'mouse') return;
-      if (sib.id !== s.weave.activeId) {
-        s.hoverSiblingId = sib.id;
-        renderPath(ctx);
-      }
-    });
-    btn.addEventListener('pointerleave', (e) => {
-      if (e.pointerType !== 'mouse') return;
-      if (s.hoverSiblingId === sib.id) {
-        s.hoverSiblingId = null;
-        renderPath(ctx);
-      }
-    });
-    btn.addEventListener('click', () => {
-      s.weave.activeId = sib.id;
-      s.hoverSiblingId = null;
-      s.editingNodeId = null;
-      closeRail();
-      renderAll(ctx);
-    });
-    return btn;
-  });
-
-  s.siblingsEl.replaceChildren(sibHead, ...sibCards);
-
-  // Compact tree minimap
-  const treeRows = [];
-  const walk = (id, depth) => {
-    const n = s.weave.nodes[id];
-    if (!n) return;
-    const preview = (nodeText(n).replace(/\s+/g, ' ').trim() || '(root)').slice(0, 48);
-    const btn = createEl('button', {
-      type: 'button',
-      class: `loom-tree__row${id === s.weave.activeId ? ' loom-tree__row--active' : ''}`,
-      style: `padding-left: ${8 + depth * 12}px;`,
-    }, [`${n.kind === 'gen' ? '◆' : '○'} ${preview}`]);
-    btn.addEventListener('click', () => {
-      s.weave.activeId = id;
-      s.hoverSiblingId = null;
-      s.editingNodeId = null;
-      closeRail();
-      renderAll(ctx);
-    });
-    treeRows.push(btn);
-    for (const child of getChildren(s.weave, id)) {
-      walk(child.id, depth + 1);
-    }
-  };
-  walk(s.weave.rootId, 0);
-
-  s.treeEl.replaceChildren(
-    createEl('div', { class: 'loom-rail__head' }, [
-      createEl('span', {}, [`Weave Tree (${Object.keys(s.weave.nodes).length})`]),
-    ]),
-    createEl('div', { class: 'loom-tree' }, treeRows),
-  );
+  const tel = [];
+  if (activeNode?.arm?.model) tel.push(shortModelName(activeNode.arm.model));
+  const u = activeNode?.meta?.usage;
+  if (u?.cached_tokens) {
+    tel.push(u.prompt_tokens ? `${u.cached_tokens}/${u.prompt_tokens} cached` : `${u.cached_tokens} cached`);
+  }
+  if (u?.tps) tel.push(`${u.tps} tok/s`);
+  s.footerTelemetryEl.textContent = tel.length ? `· ${tel.join(' · ')}` : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -920,22 +1915,33 @@ function renderRail(ctx) {
 async function attachImageFiles(ctx, files, role = 'scene') {
   const s = ctx.state;
   let added = 0;
+  let lastKey = null;
   for (const file of files) {
     try {
       const mediaRecord = await prepareMediaFile(file);
-      addImageBlock(s.weave, s.weave.activeId, mediaRecord, role);
+      const activeId = s.weave.activeId;
+      addImageBlock(s.weave, activeId, mediaRecord, role);
+      const node = s.weave.nodes[activeId];
+      lastKey = `${activeId}:${(node?.blocks?.length || 1) - 1}`;
       added += 1;
     } catch (err) {
       showStatus(ctx, `Image attach failed: ${err.message}`, true);
     }
   }
   if (added) {
-    renderMedia(ctx);
-    showStatus(ctx, `Attached ${added} image${added > 1 ? 's' : ''} to active node.`);
+    if (lastKey) s.activeImageKey = lastKey;
+    if (s.stageMode === 'strip') s.stageMode = 'split';
+    renderAll(ctx);
+    showStatus(ctx, `Attached ${added} image${added > 1 ? 's' : ''} — click image to pin ① reticles.`);
   }
 }
 
-async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {}) {
+async function startFork(ctx, {
+  isSeedRoll = false,
+  countOverride = null,
+  reticleFocus = null,
+  voiceCastFromImage = false,
+} = {}) {
   const s = ctx.state;
   if (s.running) return;
   if (!s.modelId) {
@@ -943,33 +1949,25 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     return;
   }
 
-  // Commit any open inline Edit / Split editor before forking so edits are never lost.
-  if (s.editingNodeId) {
-    const openEditor = s.pathEl?.querySelector(
-      `article[data-node-id="${CSS.escape(s.editingNodeId)}"] .loom-node__editor`,
-    );
-    if (openEditor) {
-      setNodeText(s.weave, s.editingNodeId, openEditor.value);
-    }
-    s.editingNodeId = null;
+  // Commit any open ancestor editor before forking so edits are never lost.
+  if (s.editingAncId) {
+    const ta = s.ancEditorSlotEl?.querySelector('textarea');
+    if (ta) setNodeText(s.weave, s.editingAncId, ta.value);
+    s.editingAncId = null;
   }
+  s.splitTarget = null;
+  s.hoverSiblingId = null;
 
-  // If composer has text, append it as a human node first (or set root text if empty).
-  const typed = s.composerInput.value;
-  if (typed && !isSeedRoll) {
-    const active = s.weave.nodes[s.weave.activeId];
-    if (active && active.kind === 'root' && !nodeText(active).trim()) {
-      setNodeText(s.weave, active.id, typed);
-    } else {
-      appendNode(s.weave, s.weave.activeId, { kind: 'human', text: typed });
-    }
-    s.composerInput.value = '';
+  // Flush current inline editable tail text into the active node.
+  if (s.tailEl && s.tailEl.dataset.nodeId === s.weave.activeId) {
+    setNodeText(s.weave, s.weave.activeId, readEditableText(s.tailEl));
   }
 
   const parentId = s.weave.activeId;
   const activeNode = s.weave.nodes[parentId];
-  const pathHasImages = getPath(s.weave, parentId).some((n) => (n.blocks || []).some((b) => b.type === 'image'));
-  const pathHasText = Boolean(getPath(s.weave, parentId).map(nodeText).join('').trim());
+  const path = getPath(s.weave, parentId);
+  const pathHasImages = path.some((n) => (n.blocks || []).some((b) => b.type === 'image'));
+  const pathHasText = Boolean(path.map(nodeText).join('').trim());
   const effectiveSeedRoll = isSeedRoll || (s.substrate === 'raw' && !pathHasText && !pathHasImages);
   const seedIntoEmptyRoot =
     effectiveSeedRoll &&
@@ -982,7 +1980,6 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
   // Build reticle crops once per fork burst so every sibling shares identical image bytes.
   const extraImages = [];
   if (s.attachReticleCrops && !effectiveSeedRoll) {
-    const path = getPath(s.weave, parentId);
     for (const node of path) {
       for (const block of node.blocks || []) {
         if (block.type !== 'image' || !block.reticles?.length) continue;
@@ -998,7 +1995,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
   }
 
   const count = effectiveSeedRoll ? 1 : (countOverride ?? s.forkCount);
-  const usedSpeaker = s.substrate === 'voices' && !effectiveSeedRoll
+  const usedSpeaker = s.substrate === 'voices' && !effectiveSeedRoll && !voiceCastFromImage
     ? s.nextSpeaker.replace(/^@+/, '').trim()
     : '';
   const activeLocks = {
@@ -1010,39 +2007,60 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
   const specs = [];
   const allWarnings = [];
   for (let i = 0; i < count; i += 1) {
-    const ov = i === 0 || !s.armCompareOpen ? {} : (s.armOverrides[i - 1] || {});
-    const armModelId = ov.model || s.modelId;
-    const armModelRow = s.models.find((m) => m.id === armModelId) || selectedModelRow(ctx);
-    const armParams = {};
-    if (ov.temperature !== undefined && ov.temperature !== '') armParams.temperature = Number(ov.temperature);
-    if (ov.layer_contrast !== undefined && ov.layer_contrast !== '') armParams.layer_contrast = Number(ov.layer_contrast);
-    if (ov.loop_contrast !== undefined && ov.loop_contrast !== '') armParams.loop_contrast = Number(ov.loop_contrast);
+    const resolvedArm = i === 0
+      ? {
+          model: s.modelId,
+          modelRow: selectedModelRow(ctx),
+          params: {},
+          systemPrompt: '',
+          recipe: 'Base',
+        }
+      : resolveArmOverride(s.armOverrides[i - 1], {
+          defaultModelId: s.modelId,
+          models: s.models,
+          presets: s.presets,
+        });
 
     const compiled = compileMessagesRequest(s.weave, parentId, {
       substrate: s.substrate,
-      modelRow: armModelRow,
-      modelId: armModelId,
+      modelRow: resolvedArm.modelRow,
+      modelId: resolvedArm.model,
       baseParams,
-      armOverride: { model: armModelId, params: armParams },
+      armOverride: {
+        model: resolvedArm.model,
+        params: resolvedArm.params,
+        systemPrompt: resolvedArm.systemPrompt,
+      },
       systemPrompt: s.systemPrompt,
       nextSpeaker: usedSpeaker,
       isSeedRoll: effectiveSeedRoll,
       tupleLocks: activeLocks,
       extraImages,
+      reticleFocus,
+      voiceCastFromImage,
     });
     allWarnings.push(...compiled.warnings);
     specs.push({
       ...compiled,
-      armModelId,
-      armParams,
+      armModelId: resolvedArm.model,
+      armParams: resolvedArm.params,
+      armRecipe: resolvedArm.recipe,
     });
   }
 
   const controller = ctx.linkedController();
   s.running = { controller };
-  s.forkBtn.textContent = 'Stop';
-  renderSubbar(ctx);
-  showStatus(ctx, allWarnings.length ? allWarnings[0] : `Running ${specs.length} fork${specs.length > 1 ? 's' : ''}…`);
+  s.streamingNodeIds.clear();
+
+  // Auto-switch Left Pane to live Compare when streaming multiple forks side-by-side on desktop.
+  if (specs.length > 1 && !isPhoneViewport()) {
+    s.leftTab = 'compare';
+  }
+
+  renderActionBar(ctx);
+  renderModeStrip(ctx);
+  renderStage(ctx);
+  showStatus(ctx, allWarnings.length ? allWarnings[0] : `Streaming ${specs.length} fork${specs.length > 1 ? 's' : ''}…`);
 
   const createdIds = [];
   let wasAborted = false;
@@ -1052,17 +2070,20 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
     await runSequentialForks({
       specs,
       signal: controller.signal,
-      stopOnError: !(s.armCompareOpen && specs.length > 1),
+      stopOnError: !(specs.length > 1),
       onStartArm: (i, spec) => {
         if (seedIntoEmptyRoot && i === 0) {
           s.weave.nodes[parentId].arm = {
             model: spec.armModelId,
             substrate: s.substrate,
             params: spec.armParams,
-            recipe: null,
+            recipe: spec.armRecipe,
           };
           createdIds[i] = parentId;
-          s.paint();
+          s.streamingNodeIds.add(parentId);
+          renderDocument(ctx);
+          renderLeftPane(ctx);
+          renderFooter(ctx);
           return;
         }
         const prefix = usedSpeaker ? `\n@${usedSpeaker}: ` : '';
@@ -1073,7 +2094,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
             model: spec.armModelId,
             substrate: s.substrate,
             params: spec.armParams,
-            recipe: null,
+            recipe: spec.armRecipe,
           },
           meta: {
             speaker: usedSpeaker || undefined,
@@ -1081,7 +2102,10 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
           select: i === 0,
         });
         createdIds[i] = child.id;
-        s.paint();
+        s.streamingNodeIds.add(child.id);
+        if (i === 0) renderDocument(ctx);
+        renderLeftPane(ctx);
+        renderFooter(ctx);
       },
       onProgress: (i, prefill) => {
         showStatus(ctx, `Fork ${i + 1}/${specs.length} · prefill ${prefill.processed}/${prefill.total}…`);
@@ -1108,6 +2132,7 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
       onCompleteArm: (i, { content, thinking, usage, aborted }) => {
         const id = createdIds[i];
         const spec = specs[i];
+        if (id) s.streamingNodeIds.delete(id);
         if (aborted) wasAborted = true;
         else okCount += 1;
         if (id && s.weave.nodes[id]) {
@@ -1129,24 +2154,28 @@ async function startFork(ctx, { isSeedRoll = false, countOverride = null } = {})
           if (thinking) s.weave.nodes[id].meta.thinking = thinking;
           s.weave.nodes[id].meta.usage = usage;
         }
+        renderLeftPane(ctx);
       },
       onErrorArm: (i, err) => {
+        const id = createdIds[i];
+        if (id) s.streamingNodeIds.delete(id);
         errCount += 1;
         showStatus(ctx, `Fork ${i + 1} failed: ${err.message}`, true);
       },
     });
   } finally {
     s.running = null;
+    s.streamingNodeIds.clear();
     if (usedSpeaker) s.nextSpeaker = '';
     if (ctx.alive) {
-      s.forkBtn.textContent = 'Fork';
       renderAll(ctx);
       if (wasAborted) {
         showStatus(ctx, 'Stopped — partial text kept.');
       } else if (errCount > 0 && okCount > 0) {
         showStatus(ctx, `Done (${okCount} ok, ${errCount} failed).`, true);
       } else if (errCount === 0) {
-        showStatus(ctx, `Done (${okCount} branch${okCount === 1 ? '' : 'es'}).`);
+        const hint = okCount > 1 ? ` — press 1–${okCount} to adopt` : '';
+        showStatus(ctx, `Done (${okCount} branch${okCount === 1 ? '' : 'es'}${hint}).`);
       }
     }
   }
@@ -1173,45 +2202,98 @@ function exportWeaveJson(ctx) {
   const payload = JSON.stringify(serializeWeave(s.weave, { includeMedia: true }), null, 2);
   const blob = new Blob([payload], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
-  const a = createEl('a', { href: url, download: `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json` });
+  const a = createEl('a', {
+    href: url,
+    download: `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json`,
+  });
   document.body.append(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+function isEditableEl(el) {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 function handleGlobalKey(ctx, e) {
   const s = ctx.state;
+  if (document.querySelector('dialog[open]') || document.querySelector('.drawer--open')) return;
+
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
     if (!s.running) startFork(ctx, { isSeedRoll: false });
     return;
   }
+
   if (e.key === 'Escape' && !e.defaultPrevented) {
-    if (s.layoutEl?.classList.contains('loom-layout--rail-open')) {
-      e.preventDefault();
-      s.layoutEl.classList.remove('loom-layout--rail-open');
-      s.railToggleBtn?.setAttribute('aria-expanded', 'false');
-      return;
-    }
     if (s.running) {
       e.preventDefault();
       stopRun(ctx);
       return;
     }
+    if (s.splitTarget) {
+      e.preventDefault();
+      s.splitTarget = null;
+      renderDocument(ctx);
+      return;
+    }
+    if (s.editingAncId) {
+      e.preventDefault();
+      s.editingAncId = null;
+      renderDocument(ctx);
+      return;
+    }
+    if (document.activeElement === s.tailEl) {
+      s.tailEl?.blur();
+      return;
+    }
   }
-  const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (isEditableEl(document.activeElement)) return;
+
   if (e.key === '[' || e.key === ']') {
     const siblings = getSiblings(s.weave, s.weave.activeId);
     if (siblings.length <= 1) return;
+    e.preventDefault();
     const idx = siblings.findIndex((n) => n.id === s.weave.activeId);
     const nextIdx = e.key === '['
       ? (idx - 1 + siblings.length) % siblings.length
       : (idx + 1) % siblings.length;
-    s.weave.activeId = siblings[nextIdx].id;
-    s.hoverSiblingId = null;
+    selectNode(ctx, siblings[nextIdx].id);
+    return;
+  }
+
+  if (e.key >= '1' && e.key <= '9') {
+    const siblings = getSiblings(s.weave, s.weave.activeId);
+    const idx = Number(e.key) - 1;
+    if (idx < siblings.length && siblings.length > 1) {
+      e.preventDefault();
+      selectNode(ctx, siblings[idx].id);
+    }
+    return;
+  }
+
+  if (e.key === 's') {
+    e.preventDefault();
+    toggleStar(s.weave, s.weave.activeId);
     renderAll(ctx);
+  } else if (e.key === 't') {
+    e.preventDefault();
+    setLeftTab(ctx, 'tree');
+  } else if (e.key === 'c') {
+    e.preventDefault();
+    setLeftTab(ctx, 'canvas');
+  } else if (e.key === 'v') {
+    e.preventDefault();
+    setLeftTab(ctx, 'compare');
+  } else if (e.key === 'm') {
+    e.preventDefault();
+    toggleMono(ctx);
   }
 }
 

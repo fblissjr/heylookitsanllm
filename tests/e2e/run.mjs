@@ -1231,7 +1231,7 @@ async function main() {
       assert(result.afterClose.expanded === 'false' && result.afterClose.height <= result.collapsed.height + 1, 'second tap did not collapse readout back to 1 line');
     });
 
-    await suite.check('/loom sibling shell mounts, switches substrates, and runs a live Fork', async () => {
+    await suite.check('/loom spatial workbench mounts 50/50 split, switches views/lenses, and runs live Fork', async () => {
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
       await page.js(() => { location.href = '/loom'; });
       await page.waitFor(
@@ -1240,86 +1240,121 @@ async function main() {
       );
       const info = await page.js(() => {
         const opts = [...document.querySelectorAll('.loom-model-select option')].map((o) => o.value);
-        const tabs = [...document.querySelectorAll('.loom-seg__btn')].map((b) => b.dataset.substrate);
+        const tabs = [...document.querySelectorAll('#loom-header-center .loom-seg__btn')].map((b) => b.dataset.substrate);
         const header = document.querySelector('.loom-header').getBoundingClientRect();
         const main = document.getElementById('loom-main').getBoundingClientRect();
-        const stage = document.querySelector('.loom-stage').getBoundingClientRect();
-        const rail = document.querySelector('.loom-rail').getBoundingClientRect();
+        const left = document.querySelector('.loom-left').getBoundingClientRect();
+        const right = document.querySelector('.loom-right').getBoundingClientRect();
+        const stageHidden = document.querySelector('.loom-stage-dock').hidden;
+        const modeStripRawHidden = document.querySelector('.loom-mode-strip').hidden;
+
+        // Switch mode to Slot (tuple) and back to Weave (raw)
         document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
         const slots = document.querySelectorAll('.loom-slot').length;
         document.querySelector('.loom-seg__btn[data-substrate="raw"]')?.click();
+        const modeStripAfterRaw = document.querySelector('.loom-mode-strip').hidden;
+
+        // Switch Left Pane to Canvas and verify SVG + node card rendered, then back to Tree
+        document.querySelector('.loom-pane-tab[data-left-tab="canvas"]')?.click();
+        const canvasNodes = document.querySelectorAll('.loom-cnode').length;
+        const canvasSvg = Boolean(document.querySelector('.loom-canvas-edges'));
+        document.querySelector('.loom-pane-tab[data-left-tab="tree"]')?.click();
+
+        // Open Arm 2 Lens popover (default Fork count is x2)
+        const arm2Pill = document.querySelector('[data-arm-pill="2"]');
+        const arm2Text = arm2Pill?.textContent?.trim() || '';
+        arm2Pill?.click();
+        const arm2Open = Boolean(document.getElementById('loom-arm-popover-2')?.matches(':popover-open'));
+        document.getElementById('loom-arm-popover-2')?.hidePopover?.();
+
         return {
           opts: opts.length,
           tabs,
           slots,
+          stageHidden,
+          modeStripRawHidden,
+          modeStripAfterRaw,
+          canvasNodes,
+          canvasSvg,
+          arm2Text,
+          arm2Open,
           vw: window.innerWidth,
           header: { width: header.width, height: header.height, bottom: header.bottom },
           main: { top: main.top, width: main.width },
-          stage: { width: stage.width, right: stage.right },
-          rail: { width: rail.width, left: rail.left },
+          left: { width: left.width, right: left.right },
+          right: { width: right.width, left: right.left },
         };
       });
       assert(info.opts >= 1, 'expected at least one model in /loom selector');
       assert(info.tabs.join(',') === 'raw,voices,tuple', `unexpected substrates: ${info.tabs.join(',')}`);
-      assert(info.slots === 3, `expected 3 tuple slots, got ${info.slots}`);
+      assert(info.stageHidden, 'visual stage dock should take 0px (hidden) when text-only');
+      assert(info.modeStripRawHidden && info.modeStripAfterRaw, 'mode strip should hide in Weave/Raw mode');
+      assert(info.slots === 3, `expected 3 tuple slots in Slot mode, got ${info.slots}`);
+      assert(info.canvasSvg && info.canvasNodes >= 1, `expected Canvas SVG and >=1 node card, got svg=${info.canvasSvg} nodes=${info.canvasNodes}`);
+      assert(/Arm 2:/.test(info.arm2Text) && info.arm2Open, `expected Arm 2 lens popover to open, got text="${info.arm2Text}" open=${info.arm2Open}`);
       assert(info.header.width >= info.vw * 0.9, `expected full-width top header, got ${info.header.width}px vs ${info.vw}px`);
-      assert(info.header.height > 32 && info.header.height < 120, `expected compact top header bar, got ${info.header.height}px`);
+      assert(info.header.height > 32 && info.header.height < 80, `expected slim top header bar, got ${info.header.height}px`);
       assert(info.main.top >= info.header.bottom - 1, `expected #loom-main below header (${info.main.top} < ${info.header.bottom})`);
-      assert(info.stage.width > 400 && info.rail.width >= 260 && info.rail.left >= info.stage.right - 2,
-        `expected side-by-side stage + rail, got stage=${JSON.stringify(info.stage)} rail=${JSON.stringify(info.rail)}`);
+      assert(info.left.width >= 400 && info.right.width >= 400 && info.right.left >= info.left.right - 2,
+        `expected 50/50 spatial split, got left=${JSON.stringify(info.left)} right=${JSON.stringify(info.right)}`);
 
-      // Run a real Fork x1 generation on /loom against the isolated server
+      // Type directly into the live inline-flow prose surface (no bottom chat composer!) and run Fork x1
       await page.js((m) => {
         const sel = document.querySelector('.loom-model-select');
         if (sel && [...sel.options].some((o) => o.value === m)) {
           sel.value = m;
           sel.dispatchEvent(new Event('change', { bubbles: true }));
         }
-        const countSel = document.querySelector('select[aria-label="Fork count"]');
-        if (countSel) {
-          countSel.value = '1';
-          countSel.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        const comp = document.querySelector('.loom-composer__input');
-        comp.value = 'By the third week of the quarantine, the harbormaster';
-        comp.dispatchEvent(new Event('input', { bubbles: true }));
-        document.querySelector('.loom-composer .btn--primary').click();
+        document.querySelector('[data-fork-count="1"]')?.click();
+        const tail = document.querySelector('.loom-tail');
+        tail.textContent = 'By the third week of the quarantine, the harbormaster';
+        tail.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('.loom-fork-btn')?.click();
       }, MODEL);
 
       await page.waitFor(
         () => {
-          const gen = document.querySelector('article.loom-node--gen .loom-node__body');
-          const btn = document.querySelector('.loom-composer .btn--primary');
-          return Boolean(gen && gen.textContent.trim().length > 0 && btn?.textContent?.trim() === 'Fork');
+          const anc = document.querySelector('.loom-seg-anc');
+          const tail = document.querySelector('.loom-tail');
+          const btn = document.querySelector('.loom-fork-btn');
+          return Boolean(
+            anc
+            && anc.textContent.includes('harbormaster')
+            && tail
+            && tail.textContent.trim().length > 0
+            && btn?.textContent?.trim() === 'Fork',
+          );
         },
-        '/loom live Fork x1 to complete',
+        '/loom live Fork x1 to stream inline continuation',
       );
 
-      // Verify armedConfirm on Delete and New (DESIGN.md §7 two-tap destructive confirm)
+      // Verify armedConfirm on Delete and New weave (DESIGN.md §7 two-tap destructive confirm)
       const confirmCheck = await page.js(() => {
-        const delBtn = [...document.querySelectorAll('.loom-node--active .loom-node__actions button')]
-          .find((b) => b.textContent.trim() === 'Delete');
+        const delBtn = document.querySelector('[data-action="delete-active"]');
         delBtn?.click();
         const delArmed = delBtn?.textContent?.trim() === 'Delete?' && delBtn?.classList.contains('btn--armed');
-        const genCountAfterArm = document.querySelectorAll('article.loom-node--gen').length;
+        const rowsAfterArm = document.querySelectorAll('.loom-trow').length;
         delBtn?.click();
-        const genCountAfterConfirm = document.querySelectorAll('article.loom-node--gen').length;
+        const rowsAfterConfirm = document.querySelectorAll('.loom-trow').length;
 
-        const newBtn = [...document.querySelectorAll('#loom-header-actions .loom-action-desktop')]
-          .find((b) => b.textContent.trim() === 'New');
+        // Open Weaves popover and test two-tap armedConfirm on New weave
+        document.querySelector('.loom-weave-trigger')?.click();
+        const newBtn = [...document.querySelectorAll('#loom-weaves-popover button')]
+          .find((b) => b.textContent.trim() === 'New weave');
         newBtn?.click();
-        const newArmed = newBtn?.textContent?.trim() === 'New?' && newBtn?.classList.contains('btn--armed');
+        const newArmed = newBtn?.textContent?.trim() === 'New weave?' && newBtn?.classList.contains('btn--armed');
         newBtn?.click();
-        const afterNewText = document.querySelector('article.loom-node .loom-node__body')?.textContent || '';
-        return { delArmed, genCountAfterArm, genCountAfterConfirm, newArmed, afterNewText };
+        const startersVisible = !document.querySelector('.loom-starters')?.hidden;
+        const tailAfterNew = document.querySelector('.loom-tail')?.textContent || '';
+        return { delArmed, rowsAfterArm, rowsAfterConfirm, newArmed, startersVisible, tailAfterNew };
       });
-      assert(confirmCheck.delArmed && confirmCheck.genCountAfterArm >= 1 && confirmCheck.genCountAfterConfirm === 0,
-        `expected Delete to arm then delete: ${JSON.stringify(confirmCheck)}`);
-      assert(confirmCheck.newArmed && /Empty root/.test(confirmCheck.afterNewText),
-        `expected New to arm then reset weave: ${JSON.stringify(confirmCheck)}`);
+      assert(confirmCheck.delArmed && confirmCheck.rowsAfterArm >= 2 && confirmCheck.rowsAfterConfirm === 1,
+        `expected Delete to arm then delete generated branch: ${JSON.stringify(confirmCheck)}`);
+      assert(confirmCheck.newArmed && confirmCheck.startersVisible && confirmCheck.tailAfterNew === '',
+        `expected New weave to arm then reset to empty starters: ${JSON.stringify(confirmCheck)}`);
     });
 
-    await suite.check('touch: /loom fits iPhone 17 Pro viewport, clears 16px zoom floor, and toggles Branches drawer', async () => {
+    await suite.check('touch: /loom fits iPhone 17 Pro viewport, clears 16px zoom floor, and switches Write/Explore', async () => {
       await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
       await page.reload();
       await page.waitFor(
@@ -1340,39 +1375,41 @@ async function main() {
           return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height };
         };
 
-        // Measure default Raw substrate fields
+        // Measure default Weave inputs + inline editable tail
         const titlePx = px('.loom-title-input');
         const modelPx = px('.loom-model-select');
-        const composerPx = px('.loom-composer__input');
-        const forkSelPx = px('.loom-fork-select');
+        const tailPx = px('.loom-tail');
 
-        // Switch to Tuple and Voices to measure their inputs too
+        // Switch to Slot and Voices to measure their inputs too
         document.querySelector('.loom-seg__btn[data-substrate="tuple"]')?.click();
         const slotPx = px('.loom-slot__input');
         document.querySelector('.loom-seg__btn[data-substrate="voices"]')?.click();
         const voicePx = px('.loom-voice-input');
         document.querySelector('.loom-seg__btn[data-substrate="raw"]')?.click();
 
-        const reader = rect('.loom-reader');
-        const composer = rect('.loom-composer');
-        const railDisplayClosed = getComputedStyle(document.querySelector('.loom-rail')).display;
-        const toggleRect = rect('.loom-rail-toggle');
-        const moreBtnRect = rect('.loom-more__btn');
+        const docRect = rect('.loom-doc');
+        const actionRect = rect('.loom-actionbar');
+        const weaveTriggerRect = rect('.loom-weave-trigger');
         const phoneGearRect = rect('.loom-header__actions .drawer-gear-phone');
-        const desktopActionDisplay = getComputedStyle(document.querySelector('.loom-action-desktop')).display;
+        const forkBtnRect = rect('.loom-fork-btn');
+        const phoneExploreBtnRect = rect('[data-phone-pane="explore"]');
 
-        // Open compact mobile weave menu and verify its 3 actions
-        document.querySelector('.loom-more__btn')?.click();
-        const moreOpen = Boolean(document.querySelector('.loom-more')?.open);
-        const moreItems = [...document.querySelectorAll('.loom-more__menu button')].map((b) => b.textContent.trim());
-        document.querySelector('.loom-more__btn')?.click();
+        const leftInWrite = getComputedStyle(document.querySelector('.loom-left')).display;
+        const rightInWrite = getComputedStyle(document.querySelector('.loom-right')).display;
 
-        // Open Branches drawer and verify it enters render tree, then close via scrim
-        document.querySelector('.loom-rail-toggle')?.click();
-        const railDisplayOpen = getComputedStyle(document.querySelector('.loom-rail')).display;
-        const scrimHit = document.elementFromPoint(16, 400) === document.querySelector('.loom-layout');
-        document.elementFromPoint(16, 400)?.click();
-        const railDisplayAfterScrim = getComputedStyle(document.querySelector('.loom-rail')).display;
+        // Open Weaves popover and verify its 3 actions
+        document.querySelector('.loom-weave-trigger')?.click();
+        const weavesPop = document.getElementById('loom-weaves-popover');
+        const weavesOpen = Boolean(weavesPop?.matches(':popover-open'));
+        const weavesItems = [...weavesPop.querySelectorAll('.loom-popover__actions button')].map((b) => b.textContent.trim());
+        weavesPop?.hidePopover?.();
+
+        // Switch Phone Companion to Explore and back to Write
+        document.querySelector('[data-phone-pane="explore"]')?.click();
+        const leftInExplore = getComputedStyle(document.querySelector('.loom-left')).display;
+        const rightInExplore = getComputedStyle(document.querySelector('.loom-right')).display;
+        document.querySelector('[data-phone-pane="write"]')?.click();
+        const leftBackToWrite = getComputedStyle(document.querySelector('.loom-left')).display;
 
         return {
           vw: window.innerWidth,
@@ -1380,24 +1417,25 @@ async function main() {
           scrollWidth: document.documentElement.scrollWidth,
           titlePx,
           modelPx,
-          composerPx,
-          forkSelPx,
+          tailPx,
           slotPx,
           voicePx,
-          reader,
-          composer,
-          toggleRect,
-          moreBtnRect,
+          docRect,
+          actionRect,
+          weaveTriggerRect,
           phoneGearRect,
-          desktopActionDisplay,
-          moreOpen,
-          moreItems,
-          railDisplayClosed,
-          railDisplayOpen,
-          scrimHit,
-          railDisplayAfterScrim,
-          readerAnchor: getComputedStyle(document.querySelector('.loom-reader')).overflowAnchor,
-          railAnchor: getComputedStyle(document.querySelector('.loom-rail')).overflowAnchor,
+          forkBtnRect,
+          phoneExploreBtnRect,
+          weavesOpen,
+          weavesItems,
+          leftInWrite,
+          rightInWrite,
+          leftInExplore,
+          rightInExplore,
+          leftBackToWrite,
+          docAnchor: getComputedStyle(document.querySelector('.loom-doc')).overflowAnchor,
+          treeAnchor: getComputedStyle(document.querySelector('.loom-tree-view')).overflowAnchor,
+          compareAnchor: getComputedStyle(document.querySelector('.loom-compare-view')).overflowAnchor,
         };
       });
 
@@ -1405,28 +1443,26 @@ async function main() {
       for (const [name, val] of [
         ['title', metrics.titlePx],
         ['modelSelect', metrics.modelPx],
-        ['composer', metrics.composerPx],
-        ['forkSelect', metrics.forkSelPx],
+        ['inlineTail', metrics.tailPx],
         ['tupleSlot', metrics.slotPx],
         ['voiceInput', metrics.voicePx],
       ]) {
         assert(val !== null && val >= 16, `/loom ${name} font-size is ${val}px (< 16px iOS zoom floor)`);
       }
-      assert(metrics.reader.top <= 235, `expected compact mobile top chrome (reader.top <= 235px), got ${metrics.reader.top}px`);
-      assert(metrics.reader.height >= 360, `expected roomy reader height on iPhone 17 Pro (>= 360px), got ${metrics.reader.height}px`);
-      assert(metrics.composer.bottom <= metrics.vh + 1, `composer clipped below viewport (${metrics.composer.bottom} > ${metrics.vh})`);
-      assert(metrics.toggleRect.height >= 44, `Branches toggle touch height is ${metrics.toggleRect.height}px (< 44px)`);
-      assert(metrics.moreBtnRect.height >= 44 && metrics.phoneGearRect.height >= 44,
-        `mobile header icon buttons must be >= 44px (more=${metrics.moreBtnRect.height}, gear=${metrics.phoneGearRect.height})`);
-      assert(metrics.desktopActionDisplay === 'none', `desktop New/Import/Export buttons should hide on phone, got ${metrics.desktopActionDisplay}`);
-      assert(metrics.moreOpen && metrics.moreItems.join(',') === 'New weave,Import JSON…,Export JSON',
-        `unexpected mobile weave menu: open=${metrics.moreOpen} items=${JSON.stringify(metrics.moreItems)}`);
-      assert(metrics.railDisplayClosed === 'none', `closed rail must be display:none for iOS Safari bar tinting, got ${metrics.railDisplayClosed}`);
-      assert(metrics.railDisplayOpen === 'flex', `opened rail should be display:flex, got ${metrics.railDisplayOpen}`);
-      assert(metrics.scrimHit, 'tapping the strip beside the open Branches drawer did not land on the scrim');
-      assert(metrics.railDisplayAfterScrim === 'none', `scrim tap did not close Branches drawer (display=${metrics.railDisplayAfterScrim})`);
-      assert(metrics.readerAnchor === 'none' && metrics.railAnchor === 'none',
-        `expected overflow-anchor: none on scrollers, got reader=${metrics.readerAnchor} rail=${metrics.railAnchor}`);
+      assert(metrics.docRect.height >= 360, `expected roomy document height on iPhone 17 Pro (>= 360px), got ${metrics.docRect.height}px`);
+      assert(metrics.actionRect.bottom <= metrics.vh + 1, `actionbar clipped below viewport (${metrics.actionRect.bottom} > ${metrics.vh})`);
+      assert(metrics.weaveTriggerRect.height >= 44 && metrics.phoneGearRect.height >= 44 && metrics.forkBtnRect.height >= 44,
+        `touch controls must be >= 44px (weaves=${metrics.weaveTriggerRect.height}, gear=${metrics.phoneGearRect.height}, fork=${metrics.forkBtnRect.height})`);
+      assert(metrics.phoneExploreBtnRect.height >= 44, `phone switch button < 44px (${metrics.phoneExploreBtnRect.height}px)`);
+      assert(metrics.weavesOpen && metrics.weavesItems.join(',') === 'New weave,Import .loom.json…,Export .loom.json',
+        `unexpected Weaves popover: open=${metrics.weavesOpen} items=${JSON.stringify(metrics.weavesItems)}`);
+      assert(metrics.leftInWrite === 'none' && metrics.rightInWrite === 'flex',
+        `Write phone mode should hide left pane cleanly (left=${metrics.leftInWrite} right=${metrics.rightInWrite})`);
+      assert(metrics.leftInExplore === 'flex' && metrics.rightInExplore === 'none',
+        `Explore phone mode should show left pane cleanly (left=${metrics.leftInExplore} right=${metrics.rightInExplore})`);
+      assert(metrics.leftBackToWrite === 'none', `returning to Write did not hide left pane (${metrics.leftBackToWrite})`);
+      assert(metrics.docAnchor === 'none' && metrics.treeAnchor === 'none' && metrics.compareAnchor === 'none',
+        `expected overflow-anchor: none on scrollers, got doc=${metrics.docAnchor} tree=${metrics.treeAnchor} compare=${metrics.compareAnchor}`);
     });
 
     await suite.check('no page error across the whole run', async () => {

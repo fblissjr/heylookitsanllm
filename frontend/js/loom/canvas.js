@@ -1,0 +1,300 @@
+// Interactive 2D pan/zoom spatial tree canvas for /loom.
+// Pure DOM + SVG cubic bezier edges using only app.css design tokens.
+
+import { createEl } from '../utils.js';
+import { computeCanvasLayout, nodeText, nodeImages } from './weave.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MIN_SCALE = 0.35;
+const MAX_SCALE = 1.85;
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function makeSvgEl(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+export function createCanvasController({
+  onSelect,
+  onHover,
+  onToggleStar,
+  isStreaming = () => false,
+}) {
+  const wrap = createEl('div', {
+    class: 'loom-canvas-wrap',
+    role: 'region',
+    'aria-label': 'Spatial weave canvas',
+  });
+  const world = createEl('div', { class: 'loom-canvas-world' });
+  const svg = makeSvgEl('svg', { class: 'loom-canvas-edges' });
+  const nodesLayer = createEl('div', { class: 'loom-canvas-nodes' });
+  world.append(svg, nodesLayer);
+
+  const zoomLabel = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    title: 'Reset zoom to 100%',
+  }, ['100%']);
+  const zoomOutBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    'aria-label': 'Zoom out',
+    title: 'Zoom out',
+  }, ['−']);
+  const zoomInBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    'aria-label': 'Zoom in',
+    title: 'Zoom in',
+  }, ['+']);
+  const fitBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    title: 'Fit whole weave in view',
+  }, ['Fit']);
+  const centerBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost',
+    title: 'Center on active node',
+  }, ['Active']);
+
+  const hud = createEl('div', { class: 'loom-canvas-hud' }, [
+    zoomOutBtn,
+    zoomLabel,
+    zoomInBtn,
+    fitBtn,
+    centerBtn,
+  ]);
+
+  wrap.append(world, hud);
+
+  const view = {
+    tx: 24,
+    ty: 24,
+    scale: 1,
+    hasFitted: false,
+    lastLayout: null,
+    lastWeave: null,
+  };
+
+  function applyTransform() {
+    world.style.transform = `translate3d(${view.tx}px, ${view.ty}px, 0) scale(${view.scale})`;
+    zoomLabel.textContent = `${Math.round(view.scale * 100)}%`;
+  }
+
+  function zoomAround(nextScale, pivotX, pivotY) {
+    const clamped = clamp(nextScale, MIN_SCALE, MAX_SCALE);
+    const wx = (pivotX - view.tx) / view.scale;
+    const wy = (pivotY - view.ty) / view.scale;
+    view.scale = clamped;
+    view.tx = pivotX - wx * clamped;
+    view.ty = pivotY - wy * clamped;
+    applyTransform();
+  }
+
+  function fit() {
+    const layout = view.lastLayout;
+    if (!layout) return;
+    const rect = wrap.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const sx = (rect.width - 32) / layout.width;
+    const sy = (rect.height - 48) / layout.height;
+    view.scale = clamp(Math.min(sx, sy, 1), MIN_SCALE, 1);
+    view.tx = Math.max(16, (rect.width - layout.width * view.scale) / 2);
+    view.ty = Math.max(16, (rect.height - layout.height * view.scale) / 2);
+    view.hasFitted = true;
+    applyTransform();
+  }
+
+  function centerOnActive() {
+    const layout = view.lastLayout;
+    const weave = view.lastWeave;
+    if (!layout || !weave) return;
+    const pos = layout.positions.get(weave.activeId);
+    const rect = wrap.getBoundingClientRect();
+    if (!pos || !rect.width || !rect.height) return;
+    const cx = pos.x + layout.cardW / 2;
+    const cy = pos.y + layout.cardH / 2;
+    view.tx = rect.width / 2 - cx * view.scale;
+    view.ty = rect.height / 2 - cy * view.scale;
+    applyTransform();
+  }
+
+  zoomOutBtn.addEventListener('click', () => {
+    const r = wrap.getBoundingClientRect();
+    zoomAround(view.scale * 0.85, r.width / 2, r.height / 2);
+  });
+  zoomInBtn.addEventListener('click', () => {
+    const r = wrap.getBoundingClientRect();
+    zoomAround(view.scale * 1.18, r.width / 2, r.height / 2);
+  });
+  zoomLabel.addEventListener('click', () => {
+    const r = wrap.getBoundingClientRect();
+    zoomAround(1, r.width / 2, r.height / 2);
+  });
+  fitBtn.addEventListener('click', fit);
+  centerBtn.addEventListener('click', centerOnActive);
+
+  // Drag-to-pan on empty canvas background
+  let panState = null;
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('.loom-cnode, .loom-canvas-hud')) return;
+    panState = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origTx: view.tx,
+      origTy: view.ty,
+    };
+    wrap.classList.add('loom-canvas-wrap--panning');
+    wrap.setPointerCapture?.(e.pointerId);
+  });
+
+  wrap.addEventListener('pointermove', (e) => {
+    if (!panState || e.pointerId !== panState.pointerId) return;
+    view.tx = panState.origTx + (e.clientX - panState.startX);
+    view.ty = panState.origTy + (e.clientY - panState.startY);
+    applyTransform();
+  });
+
+  const endPan = (e) => {
+    if (!panState || e.pointerId !== panState.pointerId) return;
+    wrap.classList.remove('loom-canvas-wrap--panning');
+    try { wrap.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    panState = null;
+  };
+  wrap.addEventListener('pointerup', endPan);
+  wrap.addEventListener('pointercancel', endPan);
+
+  wrap.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = wrap.getBoundingClientRect();
+    const factor = e.deltaY < 0 ? 1.09 : 0.92;
+    zoomAround(view.scale * factor, e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+
+  wrap.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.loom-cnode, .loom-canvas-hud')) return;
+    fit();
+  });
+
+  function render(weave, { starredOnly = false } = {}) {
+    view.lastWeave = weave;
+    const layout = computeCanvasLayout(weave);
+    view.lastLayout = layout;
+
+    world.style.width = `${layout.width}px`;
+    world.style.height = `${layout.height}px`;
+    svg.setAttribute('width', String(layout.width));
+    svg.setAttribute('height', String(layout.height));
+    svg.setAttribute('viewBox', `0 0 ${layout.width} ${layout.height}`);
+
+    const edgeEls = [];
+    for (const edge of layout.edges) {
+      const from = layout.positions.get(edge.fromId);
+      const to = layout.positions.get(edge.toId);
+      if (!from || !to) continue;
+      const x1 = from.x + layout.cardW;
+      const y1 = from.y + layout.cardH / 2;
+      const x2 = to.x;
+      const y2 = to.y + layout.cardH / 2;
+      const dx = Math.max(32, (x2 - x1) * 0.5);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      const streaming = Boolean(isStreaming(edge.toId));
+      const cls = `loom-edge${edge.onActivePath ? ' loom-edge--active' : ''}${streaming ? ' loom-edge--streaming' : ''}`;
+      edgeEls.push(makeSvgEl('path', { d, class: cls }));
+    }
+    svg.replaceChildren(...edgeEls);
+
+    const cardEls = [];
+    for (const item of layout.nodes) {
+      const node = weave.nodes[item.id];
+      if (!node) continue;
+      const isActive = item.id === weave.activeId;
+      const starred = Boolean(node.meta?.starred);
+      const dimmed = starredOnly && !starred && !item.onActivePath;
+      const streaming = Boolean(isStreaming(item.id));
+      const text = nodeText(node).trim();
+      const imgs = nodeImages(node);
+
+      const starBtn = createEl('button', {
+        type: 'button',
+        class: `loom-icon-btn${starred ? ' loom-icon-btn--starred' : ''}`,
+        'aria-label': starred ? 'Unstar branch' : 'Star branch',
+        title: starred ? 'Unstar branch' : 'Star branch',
+      }, [starred ? '★' : '☆']);
+      starBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onToggleStar?.(item.id);
+      });
+
+      const footLeft = [];
+      if (streaming) {
+        footLeft.push(createEl('span', { class: 'loom-pill loom-pill--streaming' }, ['live']));
+      } else if (node.arm?.recipe && node.arm.recipe !== 'Base') {
+        footLeft.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, [node.arm.recipe]));
+      } else if (node.meta?.tuple?.form) {
+        footLeft.push(createEl('span', { class: 'loom-pill loom-pill--accent' }, [node.meta.tuple.form]));
+      } else if (node.kind === 'root') {
+        footLeft.push(createEl('span', { class: 'loom-pill' }, ['root']));
+      }
+      if (imgs.length) {
+        footLeft.push(createEl('span', { class: 'loom-pill' }, [`img ×${imgs.length}`]));
+      }
+
+      const card = createEl('div', {
+        role: 'button',
+        tabindex: '0',
+        class: `loom-cnode${item.onActivePath ? ' loom-cnode--path' : ''}${isActive ? ' loom-cnode--active' : ''}`,
+        style: `left: ${item.x}px; top: ${item.y}px;${dimmed ? ' opacity: 0.38;' : ''}`,
+        dataset: { nodeId: item.id },
+      }, [
+        createEl('div', { class: 'loom-cnode__text' }, [text || (node.kind === 'root' ? '(empty root)' : '(rolling…)')]),
+        createEl('div', { class: 'loom-cnode__foot' }, [
+          createEl('span', { style: 'display: inline-flex; gap: 4px; overflow: hidden;' }, footLeft),
+          starBtn,
+        ]),
+      ]);
+
+      card.addEventListener('click', () => onSelect?.(item.id));
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect?.(item.id);
+        }
+      });
+      card.addEventListener('pointerenter', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        onHover?.(item.id);
+      });
+      card.addEventListener('pointerleave', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        onHover?.(null);
+      });
+
+      cardEls.push(card);
+    }
+    nodesLayer.replaceChildren(...cardEls);
+
+    if (!view.hasFitted) {
+      requestAnimationFrame(() => fit());
+    } else {
+      applyTransform();
+    }
+  }
+
+  return {
+    element: wrap,
+    render,
+    fit,
+    centerOnActive,
+    resetFit() { view.hasFitted = false; },
+  };
+}

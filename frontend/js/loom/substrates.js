@@ -5,6 +5,108 @@ import { getPath, nodeText } from './weave.js';
 
 export const SUBSTRATES = Object.freeze(['raw', 'voices', 'tuple']);
 
+// Playful 1-click Fork Lenses backed by real sampler / contrastive overrides.
+export const FORK_LENSES = Object.freeze([
+  Object.freeze({
+    id: 'same',
+    label: 'Base',
+    description: 'Same model and settings as Fork 1',
+    params: Object.freeze({}),
+  }),
+  Object.freeze({
+    id: 'wild',
+    label: 'Wild',
+    description: 'Higher temperature and wider tail for bolder leaps',
+    params: Object.freeze({ temperature: 1.35, min_p: 0.08, presence_penalty: 0.4 }),
+  }),
+  Object.freeze({
+    id: 'dola',
+    label: 'DoLa',
+    description: 'Layer contrastive decoding for sharper, less-cliché phrasing',
+    capability: 'layer_contrast',
+    params: Object.freeze({ layer_contrast: 0.75 }),
+  }),
+  Object.freeze({
+    id: 'loop',
+    label: 'Loop CD',
+    description: 'Adaptive loop contrastive decoding',
+    capability: 'loop_contrast',
+    params: Object.freeze({ loop_contrast: 0.6 }),
+  }),
+  Object.freeze({
+    id: 'sharp',
+    label: 'Sharp',
+    description: 'Tighter, focused continuation',
+    params: Object.freeze({ temperature: 0.65, min_p: 0.05 }),
+  }),
+]);
+
+export function availableForkLenses(modelRow = null) {
+  if (!modelRow || !Array.isArray(modelRow.capabilities)) return [...FORK_LENSES];
+  const caps = new Set(modelRow.capabilities);
+  return FORK_LENSES.filter((lens) => !lens.capability || caps.has(lens.capability));
+}
+
+export function resolveArmOverride(
+  overrideSpec = {},
+  { defaultModelId = '', models = [], presets = [] } = {},
+) {
+  const spec = overrideSpec || {};
+  const model = spec.model || defaultModelId || '';
+  const modelRow = models.find((m) => m.id === model) || null;
+  const lens = FORK_LENSES.find((l) => l.id === spec.lensId) || FORK_LENSES[0];
+  const preset = spec.presetId ? presets.find((p) => p.id === spec.presetId) || null : null;
+
+  const params = {};
+  let appliedLens = null;
+  if (lens && lens.id !== 'same') {
+    const caps = Array.isArray(modelRow?.capabilities) ? new Set(modelRow.capabilities) : null;
+    if (!lens.capability || !caps || caps.has(lens.capability)) {
+      Object.assign(params, lens.params);
+      appliedLens = lens;
+    }
+  }
+  if (preset?.params && typeof preset.params === 'object') {
+    Object.assign(params, preset.params);
+  }
+  if (spec.temperature !== undefined && spec.temperature !== '' && spec.temperature !== null) {
+    params.temperature = Number(spec.temperature);
+  }
+  if (spec.layer_contrast !== undefined && spec.layer_contrast !== '' && spec.layer_contrast !== null) {
+    params.layer_contrast = Number(spec.layer_contrast);
+  }
+  if (spec.loop_contrast !== undefined && spec.loop_contrast !== '' && spec.loop_contrast !== null) {
+    params.loop_contrast = Number(spec.loop_contrast);
+  }
+
+  const labelParts = [];
+  if (spec.model && spec.model !== defaultModelId) {
+    labelParts.push(spec.model.split('/').pop());
+  }
+  if (preset?.name) {
+    labelParts.push(preset.name);
+  } else if (appliedLens) {
+    labelParts.push(appliedLens.label);
+  }
+  if (spec.temperature !== undefined && spec.temperature !== '' && spec.temperature !== null) {
+    labelParts.push(`t=${spec.temperature}`);
+  }
+  if (spec.layer_contrast !== undefined && spec.layer_contrast !== '' && spec.layer_contrast !== null) {
+    labelParts.push(`DoLa ${spec.layer_contrast}`);
+  }
+  if (spec.loop_contrast !== undefined && spec.loop_contrast !== '' && spec.loop_contrast !== null) {
+    labelParts.push(`loop ${spec.loop_contrast}`);
+  }
+
+  return {
+    model,
+    modelRow,
+    params,
+    systemPrompt: preset?.system_prompt ? String(preset.system_prompt) : '',
+    recipe: labelParts.length ? labelParts.join(' · ') : 'Base',
+  };
+}
+
 // Intentionally omits bare ']' so timestamps [14:02] and stage tags survive intact.
 export const SEED_STOP_TOKENS = Object.freeze(["'}", '\n{', "')", "']", "'>"]);
 
@@ -320,13 +422,21 @@ export function compileMessagesRequest(
     isSeedRoll = false,
     tupleLocks = {},
     extraImages = [],
+    reticleFocus = null,
+    voiceCastFromImage = false,
     rng = Math.random,
   } = {},
 ) {
   const resolvedModel = armOverride.model || modelId || modelRow?.id || '';
+  const effectiveSystemPrompt = (armOverride.systemPrompt || systemPrompt || '').trim();
   const path = getPath(weave, nodeId);
   const pathText = path.map(nodeText).join('');
   const { imageBlocks, visualNote } = collectPathVisuals(weave, path, extraImages);
+  const focusPinNum = Number(reticleFocus);
+  const focusNote = Number.isInteger(focusPinNum) && focusPinNum >= 1 && focusPinNum <= 9
+    ? `Focus closely on pinned region ${CIRCLED_NUMS[focusPinNum - 1]} and weave directly from what is happening right there.`
+    : '';
+  const combinedVisualNote = [visualNote, focusNote].filter(Boolean).join(' ');
 
   const mergedRawParams = { ...baseParams, ...(armOverride.params || {}) };
   const explicitThinking =
@@ -359,13 +469,13 @@ export function compileMessagesRequest(
       max_tokens: Math.min(params.max_tokens ?? 240, 400),
     };
     const userContent = wireImages.length
-      ? [...wireImages, { type: 'text', text: [visualNote, seed.userTurn].filter(Boolean).join('\n') }]
+      ? [...wireImages, { type: 'text', text: [combinedVisualNote, seed.userTurn].filter(Boolean).join('\n') }]
       : seed.userTurn;
 
     return {
       body: {
         model: resolvedModel,
-        system: systemPrompt.trim() || TUPLE_SEED_SYSTEM,
+        system: effectiveSystemPrompt || TUPLE_SEED_SYSTEM,
         messages: [
           { role: 'user', content: userContent },
           { role: 'assistant', content: seed.prompt },
@@ -379,16 +489,16 @@ export function compileMessagesRequest(
     };
   }
 
-  let sys = systemPrompt.trim();
+  let sys = effectiveSystemPrompt;
   let userText = '<cmd>cat untitled.txt</cmd>';
   let prefill = pathText;
 
   if (substrate === 'voices') {
     sys = sys || VOICES_SYSTEM;
-    const defaultPrompt = !prefill.trim() && wireImages.length > 0
-      ? 'Start a concise multi-speaker observation thread (@handle:) grounded strictly in the attached image(s), with zero assistant preamble.'
+    const defaultPrompt = (voiceCastFromImage || !prefill.trim()) && wireImages.length > 0
+      ? 'Start a vivid multi-speaker observation thread with 3 distinct @handles reacting directly to the attached image(s), with zero assistant preamble.'
       : 'Continue the transcript.';
-    userText = [visualNote, defaultPrompt].filter(Boolean).join('\n');
+    userText = [combinedVisualNote, defaultPrompt].filter(Boolean).join('\n');
     const speaker = String(nextSpeaker || '').replace(/^@+/, '').trim();
     if (speaker) {
       const sep = prefill && !prefill.endsWith('\n') ? '\n' : '';
@@ -403,13 +513,13 @@ export function compileMessagesRequest(
     const cue = !prefill.trim() && wireImages.length > 0
       ? 'Write an immediate, concrete opening fragment grounded strictly in the attached image(s), with zero assistant preamble or framing.'
       : '<cmd>cat untitled.txt</cmd>';
-    userText = [tupleNote, visualNote, cue].filter(Boolean).join('\n');
+    userText = [tupleNote, combinedVisualNote, cue].filter(Boolean).join('\n');
   } else {
     sys = sys || RAW_CONTINUE_SYSTEM;
     const cue = !prefill.trim() && wireImages.length > 0
       ? 'Write an immediate, concrete opening fragment grounded strictly in the attached image(s), with zero assistant preamble or framing.'
       : '<cmd>cat untitled.txt</cmd>';
-    userText = [visualNote, cue].filter(Boolean).join('\n');
+    userText = [combinedVisualNote, cue].filter(Boolean).join('\n');
   }
 
   const userContent = wireImages.length
