@@ -21,7 +21,13 @@ from .schema.audio import stt_limits, tts_limits
 PARAKEET_STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
 NEMOTRON_STT_MODEL_TYPES = frozenset({"nemotron_asr", "nemotron_asr_streaming"})
 COHERE_ASR_STT_MODEL_TYPES = frozenset({"cohere_asr", "cohere_asr_v2"})
-COREAI_STT_ARCHITECTURES = frozenset({"parakeet_tdt", "parakeet", "whisper"})
+COREAI_STT_ARCHITECTURES = frozenset({
+    "parakeet_tdt",
+    "parakeet",
+    "whisper",
+    "cohere_asr_v2",
+    "cohere_asr",
+})
 STT_MODEL_TYPES = (
     PARAKEET_STT_MODEL_TYPES | NEMOTRON_STT_MODEL_TYPES | COHERE_ASR_STT_MODEL_TYPES
 )
@@ -132,11 +138,11 @@ def _is_qwen3_tts_config(cfg: dict) -> bool:
 
 
 def _coreai_speech_metadata(root: Path) -> Optional[tuple[dict[str, Any], str]]:
-    """Recognize Apple CoreAI ANE speech_recognizer ``.aimodel`` bundles.
+    """Recognize Apple CoreAI / CoreML ANE speech_recognizer bundles.
 
     Checks ``metadata.json`` (``kind == "speech_recognizer"``) and confirms at
-    least one ``*.aimodel`` entry sits directly in ``root`` so arbitrary JSON
-    files are never misclassified.
+    least one ``*.aimodel`` or ``*.mlmodelc`` entry sits directly in ``root``
+    so arbitrary JSON files are never misclassified.
     """
     meta = _read_json(root / "metadata.json")
     if not meta:
@@ -144,10 +150,12 @@ def _coreai_speech_metadata(root: Path) -> Optional[tuple[dict[str, Any], str]]:
     if str(meta.get("kind") or "").lower() != "speech_recognizer":
         return None
     try:
-        has_aimodel = any(entry.name.endswith(".aimodel") for entry in root.iterdir())
+        has_compiled = any(
+            entry.name.endswith((".aimodel", ".mlmodelc")) for entry in root.iterdir()
+        )
     except OSError:
         return None
-    if not has_aimodel:
+    if not has_compiled:
         return None
     nested_cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
     arch = str(meta.get("architecture") or nested_cfg.get("architecture") or "").lower()
@@ -216,25 +224,25 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
     if not raw_path:
         return None
     root = Path(str(raw_path)).expanduser()
+    coreai = _coreai_speech_metadata(root)
+    if coreai is not None:
+        _meta, coreai_arch = coreai
+        return {
+            "kind": "stt",
+            "architecture": coreai_arch,
+            "compute": "ane",
+            "sample_rate": 16000,
+            "channels": 1,
+            "supported_formats": ["wav"],
+            "supports_streaming_pcm": False,
+            "supports_ref_audio": False,
+            "supports_instruct": False,
+            "voices": [],
+            "limits": stt_limits(),
+            "provenance": "model_files_and_architecture_contract",
+        }
     cfg = _read_json(root / "config.json")
     if not cfg:
-        coreai = _coreai_speech_metadata(root)
-        if coreai is not None:
-            _meta, coreai_arch = coreai
-            return {
-                "kind": "stt",
-                "architecture": coreai_arch,
-                "compute": "ane",
-                "sample_rate": 16000,
-                "channels": 1,
-                "supported_formats": ["wav"],
-                "supports_streaming_pcm": False,
-                "supports_ref_audio": False,
-                "supports_instruct": False,
-                "voices": [],
-                "limits": stt_limits(),
-                "provenance": "model_files_and_architecture_contract",
-            }
         return None
 
     if _is_nemotron_asr_config(cfg) or _is_cohere_asr_config(cfg) or _is_parakeet_config(cfg):

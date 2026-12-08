@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.338] - 2026-12-08
+
+Recognize CoreML `.mlmodelc` ANE `speech_recognizer` bundles (including `cohere_asr_v2` / Cohere Transcribe 2.0 Nano) in `audio_models.py` and route them through `CoreAIRouter` (`src/heylook_llm/audio_models.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_coreai_audio.py`):
+- Extended `_coreai_speech_metadata()` to accept `.mlmodelc` alongside `.aimodel` assets and added `cohere_asr_v2` / `cohere_asr` to `COREAI_STT_ARCHITECTURES`, checking `metadata.json` before `config.json` so CoreML ANE speech bundles always route to `heylook-coreai-worker` (`engine.runtime: "coreai-ane"`, `engine.audio.compute: "ane"`).
+
 ## [2.0.337] - 2026-12-08
 
 Add `cohere_asr` / `cohere_asr_v2` (Cohere Transcribe 2.0 / 2.0 Nano) STT support in `mlx-audio` discovery and the isolated audio worker (`src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_worker.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_audio.py`):

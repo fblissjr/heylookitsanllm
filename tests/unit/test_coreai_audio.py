@@ -117,6 +117,41 @@ def test_model_importer_discovers_coreai_bundle_without_descending(tmp_path: Pat
     assert desc.audio["architecture"] == "coreai_parakeet"
 
 
+def test_model_importer_discovers_coreml_cohere_ane_bundle(tmp_path: Path):
+    bundle = tmp_path / "cohere-transcribe-2.0-nano_q8_ane"
+    bundle.mkdir(parents=True)
+    (bundle / "metadata.json").write_text(
+        json.dumps({
+            "metadata_version": "0.2",
+            "kind": "speech_recognizer",
+            "name": "cohere-transcribe-2.0-nano_q8_ane",
+            "config": {"architecture": "cohere_asr_v2"},
+        }),
+        encoding="utf-8",
+    )
+    (bundle / "cohere_encoder.mlmodelc").mkdir()
+    (bundle / "cohere_decoder_cache_external_v3.mlmodelc").mkdir()
+    (bundle / "vocab.json").write_text("{}", encoding="utf-8")
+
+    info = audio_info("mlx", {"model_path": str(bundle)})
+    assert info is not None
+    assert info["kind"] == "stt"
+    assert info["architecture"] == "coreai_cohere_asr_v2"
+    assert info["compute"] == "ane"
+    assert is_coreai_audio(info) is True
+
+    importer = ModelImporter()
+    models = importer.scan_directory(str(tmp_path))
+    assert [m["id"] for m in models] == [bundle.name]
+    mc = ModelConfig(**models[0])
+    assert mc.kind == "stt"
+    desc = contract.describe(mc)
+    assert desc.runtime.value == "coreai-ane"
+    assert desc.audio is not None
+    assert desc.audio["architecture"] == "coreai_cohere_asr_v2"
+    assert desc.audio["compute"] == "ane"
+
+
 def test_coreai_router_missing_binary_raises_503(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HEYLOOK_COREAI_WORKER_BIN", str(tmp_path / "does-not-exist"))
     router = CoreAIRouter()
