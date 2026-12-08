@@ -20,8 +20,11 @@ from .schema.audio import stt_limits, tts_limits
 # Supported mlx-audio checkpoint families (positive knowledge only).
 PARAKEET_STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
 NEMOTRON_STT_MODEL_TYPES = frozenset({"nemotron_asr", "nemotron_asr_streaming"})
+COHERE_ASR_STT_MODEL_TYPES = frozenset({"cohere_asr", "cohere_asr_v2"})
 COREAI_STT_ARCHITECTURES = frozenset({"parakeet_tdt", "parakeet", "whisper"})
-STT_MODEL_TYPES = PARAKEET_STT_MODEL_TYPES | NEMOTRON_STT_MODEL_TYPES
+STT_MODEL_TYPES = (
+    PARAKEET_STT_MODEL_TYPES | NEMOTRON_STT_MODEL_TYPES | COHERE_ASR_STT_MODEL_TYPES
+)
 TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
 
 
@@ -87,6 +90,14 @@ def _is_nemotron_asr_config(cfg: dict) -> bool:
     return mtype in NEMOTRON_STT_MODEL_TYPES
 
 
+def _is_cohere_asr_config(cfg: dict) -> bool:
+    """Recognize Cohere Transcribe (``cohere_asr`` / ``cohere_asr_v2``) STT checkpoints."""
+    if not cfg:
+        return False
+    mtype = str(cfg.get("model_type") or "").lower()
+    return mtype in COHERE_ASR_STT_MODEL_TYPES
+
+
 def _is_parakeet_config(cfg: dict) -> bool:
     """Recognize Parakeet STT checkpoints with or without ``model_type``.
 
@@ -94,7 +105,7 @@ def _is_parakeet_config(cfg: dict) -> bool:
     omit ``model_type`` and carry ``preprocessor`` + ``encoder`` + ``decoding``
     (with ``decoding.model_type`` in {tdt, rnnt, ctc}).
     """
-    if not cfg or _is_nemotron_asr_config(cfg):
+    if not cfg or _is_nemotron_asr_config(cfg) or _is_cohere_asr_config(cfg):
         return False
     mtype = str(cfg.get("model_type") or "").lower()
     if mtype in PARAKEET_STT_MODEL_TYPES:
@@ -226,10 +237,26 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             }
         return None
 
-    if _is_nemotron_asr_config(cfg) or _is_parakeet_config(cfg):
-        arch = "nemotron_asr" if _is_nemotron_asr_config(cfg) else "parakeet"
+    if _is_nemotron_asr_config(cfg) or _is_cohere_asr_config(cfg) or _is_parakeet_config(cfg):
+        if _is_nemotron_asr_config(cfg):
+            arch = "nemotron_asr"
+        elif _is_cohere_asr_config(cfg):
+            arch = str(cfg.get("model_type") or "cohere_asr_v2").lower()
+        else:
+            arch = "parakeet"
         pre = cfg.get("preprocessor") if isinstance(cfg.get("preprocessor"), dict) else {}
-        sample_rate = int(pre.get("sample_rate") or 16000)
+        proc_cfg = _read_json(root / "processor_config.json") if not pre else {}
+        fe = (
+            proc_cfg.get("feature_extractor")
+            if isinstance(proc_cfg.get("feature_extractor"), dict)
+            else {}
+        )
+        sample_rate = int(
+            pre.get("sample_rate")
+            or fe.get("sampling_rate")
+            or cfg.get("sample_rate")
+            or 16000
+        )
         return {
             "kind": "stt",
             "architecture": arch,

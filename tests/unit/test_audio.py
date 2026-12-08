@@ -680,3 +680,60 @@ class TestWave1AudioAdditions:
 
         entries = ModelImporter().scan_directory(str(tmp_path))
         assert [e["id"] for e in entries] == ["nemotron-3.5-asr-streaming-0.6b-bf16"]
+
+    def test_cohere_asr_v2_recognized_as_stt_not_parakeet(self, tmp_path):
+        cohere_dir = tmp_path / "audio" / "CohereLabs_cohere-transcribe-2.0-nano"
+        cohere_dir.mkdir(parents=True)
+        (cohere_dir / "config.json").write_text(
+            json.dumps({
+                "architectures": ["CohereAsrV2ForConditionalGeneration"],
+                "model_type": "cohere_asr_v2",
+                "encoder_config": {"model_type": "cohere_asr_v2_encoder", "hidden_size": 768},
+                "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 1024},
+                "is_encoder_decoder": True,
+            }),
+            encoding="utf-8",
+        )
+        (cohere_dir / "processor_config.json").write_text(
+            json.dumps({"feature_extractor": {"sampling_rate": 16000}}),
+            encoding="utf-8",
+        )
+        (cohere_dir / "model.safetensors").write_bytes(b"stub")
+
+        info = audio_info("mlx", {"model_path": str(cohere_dir)})
+        assert info is not None
+        assert info["kind"] == "stt"
+        assert info["architecture"] == "cohere_asr_v2"
+        assert info["sample_rate"] == 16000
+        assert audio_capabilities(info) == ["stt"]
+
+        entries = ModelImporter().scan_directory(str(tmp_path))
+        assert [e["id"] for e in entries] == ["CohereLabs_cohere-transcribe-2.0-nano"]
+
+    def test_audio_worker_skips_parakeet_overlay_for_cohere_asr_v2(self, monkeypatch):
+        import types
+        from heylook_llm import audio_runtime
+
+        parakeet_overlay_calls = []
+        monkeypatch.setattr(
+            audio_runtime,
+            "bind_parakeet_runtime",
+            lambda model: parakeet_overlay_calls.append(model),
+        )
+        monkeypatch.setattr(audio_runtime, "configure_audio_worker_mlx", lambda: None)
+
+        class _FakeCohereAsrV2:
+            sample_rate = 16000
+
+            def generate(self, audio, *, language="en", max_tokens=1024):
+                return types.SimpleNamespace(text="ok", language=language)
+
+        fake_mod = types.ModuleType("mlx_audio.stt")
+        fake_mod.load = lambda path: _FakeCohereAsrV2()
+        monkeypatch.setitem(__import__("sys").modules, "mlx_audio.stt", fake_mod)
+
+        engine = AudioWorkerEngine()
+        entry = engine._ensure_loaded_locked("cohere-nano", "/virtual/cohere-nano", "stt")
+        assert entry["sample_rate"] == 16000
+        assert entry["is_parakeet"] is False
+        assert parakeet_overlay_calls == []

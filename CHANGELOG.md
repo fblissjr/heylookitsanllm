@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.337] - 2026-12-08
+
+Add `cohere_asr` / `cohere_asr_v2` (Cohere Transcribe 2.0 / 2.0 Nano) STT support in `mlx-audio` discovery and the isolated audio worker (`src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_worker.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_audio.py`):
+- Recognized `cohere_asr` and `cohere_asr_v2` in `audio_models.py` (`COHERE_ASR_STT_MODEL_TYPES` derived into `STT_MODEL_TYPES`), reading `feature_extractor.sampling_rate` from `processor_config.json` when `config.json` has no `preprocessor` block.
+- Switched `audio_worker.py` from a negative `not is_nemotron` check to positive Parakeet detection for `bind_parakeet_runtime()`, preserved `float32` waveform precision for non-Parakeet STT checkpoints before feature extraction, and capped STT silence warmup at `max_tokens=16` on autoregressive decoders.
+
 ## [2.0.336] - 2026-12-07
 
 Drop the unused `soundfile` dependency / `[audio]` optional extra and fix the `Qwen4ExpAttention` head-count attribute in `bind_qwen4_dense_verify_sdpa` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_worker.py`, `src/heylook_llm/audio_router.py`, `src/heylook_llm/audio_api.py`, `src/heylook_llm/providers/common/qwen3_5_runtime.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_audio.py`, `tests/unit/test_qwen3_5_runtime.py`):

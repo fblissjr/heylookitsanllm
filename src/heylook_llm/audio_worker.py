@@ -293,18 +293,22 @@ class AudioWorkerEngine:
             configure_audio_worker_mlx,
         )
         configure_audio_worker_mlx()
+        is_parakeet = False
         if kind == "stt":
             from mlx_audio.stt import load as stt_load
 
             model = stt_load(model_path)
             pre = getattr(model, "preprocessor_config", None)
-            sample_rate = int(getattr(pre, "sample_rate", 16000) or 16000)
-            mtype = str(getattr(model, "model_type", "") or "").lower()
-            is_nemotron = (
-                mtype in {"nemotron_asr", "nemotron_asr_streaming"}
-                or "nemotron" in type(model).__module__.lower()
+            sample_rate = int(
+                getattr(pre, "sample_rate", None)
+                or getattr(model, "sample_rate", 16000)
+                or 16000
             )
-            if not is_nemotron:
+            is_parakeet = (
+                type(model).__name__ == "ParakeetTDT"
+                or "parakeet" in type(model).__module__.lower()
+            )
+            if is_parakeet:
                 try:
                     bind_parakeet_runtime(model)
                 except Exception:
@@ -331,6 +335,7 @@ class AudioWorkerEngine:
             "model_path": model_path,
             "kind": kind,
             "sample_rate": sample_rate,
+            "is_parakeet": is_parakeet,
         }
         with self._state_lock:
             self._models[model_id] = entry
@@ -349,9 +354,16 @@ class AudioWorkerEngine:
                     model = entry["model"]
                     with suppress_per_call_clear_cache():
                         if kind == "stt":
+                            import inspect
+
                             sr = entry["sample_rate"]
-                            silence = mx.zeros((sr // 2,), dtype=mx.bfloat16)
-                            model.generate(silence)
+                            silence_dtype = mx.bfloat16 if entry.get("is_parakeet") else mx.float32
+                            silence = mx.zeros((sr // 2,), dtype=silence_dtype)
+                            warm_stt_kwargs: dict[str, Any] = {}
+                            sig = inspect.signature(model.generate)
+                            if "max_tokens" in sig.parameters:
+                                warm_stt_kwargs["max_tokens"] = 16
+                            model.generate(silence, **warm_stt_kwargs)
                         else:
                             cfg = getattr(model, "config", None)
                             tts_type = str(getattr(cfg, "tts_model_type", "") or "").lower()
@@ -469,7 +481,8 @@ class AudioWorkerEngine:
                     from heylook_llm.audio_runtime import suppress_per_call_clear_cache
 
                     t0 = time.perf_counter()
-                    audio_mx = mx.array(samples, dtype=mx.bfloat16)
+                    audio_dtype = mx.bfloat16 if entry.get("is_parakeet") else mx.float32
+                    audio_mx = mx.array(samples, dtype=audio_dtype)
                     kwargs: dict[str, Any] = {}
                     # Forward language only if the underlying model accepts it.
                     if language:
