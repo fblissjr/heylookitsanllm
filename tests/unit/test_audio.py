@@ -246,6 +246,53 @@ class TestAudioWorkerFramingAndOutOfBandCancel:
         assert sr == 24000
         assert len(decoded) == len(samples)
 
+        # Stereo PCM16 WAV folds cleanly to mono float32.
+        import io as _io
+        import wave as _wave
+
+        stereo_buf = _io.BytesIO()
+        stereo_i16 = np.array([[16384, -16384], [16384, 16384]], dtype="<i2")
+        with _wave.open(stereo_buf, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(stereo_i16.tobytes())
+        stereo_dec, stereo_sr = decode_wav_bytes(stereo_buf.getvalue())
+        assert stereo_sr == 16000
+        assert stereo_dec.shape == (2,)
+        assert np.allclose(stereo_dec, [0.0, 0.5], atol=1e-3)
+
+        # 32-bit IEEE float WAV decodes via scipy.io.wavfile when available.
+        try:
+            from scipy.io import wavfile as _wavfile
+        except ImportError:
+            _wavfile = None
+        if _wavfile is not None:
+            f32_buf = _io.BytesIO()
+            _wavfile.write(f32_buf, 22050, samples)
+            f32_dec, f32_sr = decode_wav_bytes(f32_buf.getvalue())
+            assert f32_sr == 22050
+            assert np.allclose(f32_dec, samples, atol=1e-6)
+
+        with pytest.raises(ValueError):
+            decode_wav_bytes(b"not a wav file")
+
+    def test_audio_runtime_available_does_not_require_soundfile(self, monkeypatch):
+        import importlib.util as _iu
+        import sys as _sys
+        from heylook_llm import audio_models as _am
+
+        monkeypatch.setattr(_sys, "platform", "darwin")
+        monkeypatch.setattr(
+            _iu,
+            "find_spec",
+            lambda name: object() if name == "mlx_audio" else None,
+        )
+        assert _am.audio_runtime_available() is True
+
+        monkeypatch.setattr(_iu, "find_spec", lambda name: None)
+        assert _am.audio_runtime_available() is False
+
     def test_out_of_band_cancel_over_separate_uds_connection_stops_stream(self):
         """Prove a separate UDS cancel connection aborts an active TTS stream immediately."""
         chunk_sent = threading.Event()

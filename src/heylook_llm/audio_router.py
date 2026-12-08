@@ -121,8 +121,7 @@ class AudioRouter:
         if not audio_runtime_available():
             raise AudioWorkerError(
                 503,
-                "Audio runtime requires the optional [audio] extra "
-                "(mlx-audio>=0.6.9 and soundfile). Install with: uv sync --extra audio",
+                "Audio runtime requires mlx-audio>=0.6.9 on macOS. Install with: uv sync",
             )
 
         with self._lock:

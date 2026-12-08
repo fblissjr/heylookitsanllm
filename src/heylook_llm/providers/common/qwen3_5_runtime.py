@@ -1625,9 +1625,12 @@ def _qwen4_dense_sdpa_exact_rows(attentions, max_rows: int = MAX_VERIFY_T):
             ):
                 return 0, None
             dtype = mod_dtype
+            n_heads = getattr(attn, "num_attention_heads", None)
+            if n_heads is None:
+                n_heads = attn.num_heads
             configs.add(
                 (
-                    int(attn.num_heads),
+                    int(n_heads),
                     int(attn.num_key_value_heads),
                     int(attn.head_dim),
                     float(attn.scale),
@@ -1690,7 +1693,13 @@ def _qwen4_dense_sdpa_exact_rows(attentions, max_rows: int = MAX_VERIFY_T):
         if not bool(verdicts[rows].item()):
             break
         exact = rows
-    return exact, (dtype if exact else None)
+    if exact < 3:
+        logging.info(
+            "%s not bound: batched dense verify SDPA is not bit-identical on this build",
+            PATCH_QWEN4_DENSE_VERIFY_SDPA,
+        )
+        return 0, None
+    return exact, dtype
 
 
 def bind_qwen4_dense_verify_sdpa(lm) -> bool:
@@ -1705,10 +1714,6 @@ def bind_qwen4_dense_verify_sdpa(lm) -> bool:
         setattr(attn, QWEN4_SDPA_ROWS_ATTR, rows)
         setattr(attn, QWEN4_SDPA_DTYPE_ATTR, dtype)
     if rows < 3:
-        logging.info(
-            "%s not bound: batched dense verify SDPA is not bit-identical on this build",
-            PATCH_QWEN4_DENSE_VERIFY_SDPA,
-        )
         return False
     logging.info(
         "%s bound: single-call dense verify SDPA exact up to %d positions in %s",

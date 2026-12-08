@@ -56,13 +56,10 @@ def validate_voice_name(name: str) -> str:
 
 
 def audio_runtime_available() -> bool:
-    """True when the optional [audio] extra (mlx-audio + soundfile) is importable."""
+    """True on macOS when ``mlx-audio`` is importable."""
     if sys.platform != "darwin":
         return False
-    return (
-        importlib.util.find_spec("mlx_audio") is not None
-        and importlib.util.find_spec("soundfile") is not None
-    )
+    return importlib.util.find_spec("mlx_audio") is not None
 
 
 def _read_json(path: Path) -> dict:

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.336] - 2026-12-07
+
+Drop the unused `soundfile` dependency / `[audio]` optional extra and fix the `Qwen4ExpAttention` head-count attribute in `bind_qwen4_dense_verify_sdpa` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/audio_models.py`, `src/heylook_llm/audio_worker.py`, `src/heylook_llm/audio_router.py`, `src/heylook_llm/audio_api.py`, `src/heylook_llm/providers/common/qwen3_5_runtime.py`, `docs/frontend_v3_spec.md`, `tests/unit/test_audio.py`, `tests/unit/test_qwen3_5_runtime.py`):
+- Removed `[project.optional-dependencies] audio` (`soundfile>=0.13.0`) and declared direct imports `mlx-audio>=0.6.9; sys_platform == 'darwin'` and `python-multipart>=0.0.20` in `[project.dependencies]` (already pulled transitively by `mlx-vlm`), decoded WAV uploads in `audio_worker.decode_wav_bytes()` with `scipy.io.wavfile` + stdlib `wave` fallback, and gated `audio_runtime_available()` solely on `darwin` + `mlx_audio` so bare `uv sync` / `uv run` never strips TTS/STT availability into `503`.
+- Fixed `_qwen4_dense_sdpa_exact_rows()` to read `attn.num_attention_heads` (matching `Qwen4ExpAttention` / `Qwen3_5Attention`, falling back to `attn.num_heads` if absent) and avoided logging a misleading second "not bit-identical" line when the check raises an exception; verified `exact_rows == (4, bfloat16)` on `Qwen4-35B-A3B` attention geometry.
+
 ## [2.0.335] - 2026-12-07
 
 Remove `/loom` browser-storage draft autosave and retire `heylook.loom.draft` (`frontend/js/storage.js`, `frontend/js/loom/app.js`, `tests/e2e/embed-kit.test.mjs`): weaves stay in-memory with explicit `.loom.json` Export/Import until a dedicated SQLite DB (`data/loom.db`) is added, and `sweepRetiredStorage()` deletes any previously saved `heylook.loom.draft` on next page load.

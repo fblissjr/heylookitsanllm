@@ -681,7 +681,7 @@ def test_qwen4_dense_verify_sdpa_contract(monkeypatch):
         assert rt.install_qwen4_dense_verify_sdpa() is True
 
         attn = SimpleNamespace(
-            num_heads=4,
+            num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=32,
             scale=32 ** -0.5,

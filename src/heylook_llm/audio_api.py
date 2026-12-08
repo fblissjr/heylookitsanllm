@@ -347,7 +347,7 @@ async def create_speech(body: SpeechRequest, request: Request):
     if not audio_runtime_available() and type(audio_router) is AudioRouter:
         raise HTTPException(
             status_code=503,
-            detail="Audio runtime requires optional [audio] extra: uv sync --extra audio",
+            detail="Audio runtime requires mlx-audio>=0.6.9 on macOS.",
         )
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="tts")

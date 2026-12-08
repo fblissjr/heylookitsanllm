@@ -106,7 +106,7 @@ async def read_frame_async(reader: asyncio.StreamReader) -> tuple[int, bytes]:
 
 
 # ---------------------------------------------------------------------------
-# Audio encoding / decoding helpers (pure numpy + soundfile/wave, no MLX)
+# Audio encoding / decoding helpers (pure numpy + scipy.io.wavfile/wave, no MLX)
 # ---------------------------------------------------------------------------
 
 def float_to_pcm16_bytes(audio: Any) -> bytes:
@@ -141,30 +141,49 @@ def decode_wav_bytes(raw: bytes) -> tuple[np.ndarray, int]:
     """Decode WAV bytes into mono float32 samples in [-1, 1] and sample_rate."""
     if not raw:
         raise ValueError("Uploaded audio file is empty")
+    scipy_exc: Optional[Exception] = None
     try:
-        import soundfile as sf
+        from scipy.io import wavfile
 
-        data, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
-        arr = np.asarray(data, dtype=np.float32)
+        sr, data = wavfile.read(io.BytesIO(raw))
+        arr = np.asarray(data)
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = arr.astype(np.float32, copy=False)
+        elif arr.dtype == np.uint8:
+            arr = (arr.astype(np.float32) - 128.0) / 128.0
+        elif arr.dtype == np.int16:
+            arr = arr.astype(np.float32) / 32768.0
+        elif arr.dtype == np.int32:
+            # SciPy returns both 24-bit and 32-bit PCM scaled into int32 full range.
+            arr = arr.astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported WAV sample dtype: {arr.dtype}")
         if arr.ndim > 1:
             arr = arr.mean(axis=1)
         return arr, int(sr)
-    except Exception as sf_exc:
-        # Fall back to stdlib wave for simple PCM WAV files if soundfile fails.
-        try:
-            with wave.open(io.BytesIO(raw), "rb") as wf:
-                n_channels = wf.getnchannels()
-                sampwidth = wf.getsampwidth()
-                sr = wf.getframerate()
-                frames = wf.readframes(wf.getnframes())
-            if sampwidth != 2:
-                raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit")
+    except Exception as exc:
+        scipy_exc = exc
+
+    # Fall back to stdlib wave when scipy is unavailable or cannot parse a simple PCM WAV.
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if sampwidth == 1:
+            arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 2:
             arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-            if n_channels > 1:
-                arr = arr.reshape(-1, n_channels).mean(axis=1)
-            return arr, int(sr)
-        except Exception:
-            raise ValueError(f"Invalid or unsupported WAV audio: {sf_exc}") from sf_exc
+        elif sampwidth == 4:
+            arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit")
+        if n_channels > 1:
+            arr = arr.reshape(-1, n_channels).mean(axis=1)
+        return arr, int(sr)
+    except Exception:
+        raise ValueError(f"Invalid or unsupported WAV audio: {scipy_exc}") from scipy_exc
 
 
 def _worker_rss_mb() -> Optional[float]:
