@@ -459,7 +459,7 @@ class TalkerPrefixCache:
     static ``instruct`` + role + codec prefix on every request.
     """
 
-    def __init__(self, max_entries: int = 32) -> None:
+    def __init__(self, max_entries: int = 96) -> None:
         self._max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self.hits = 0
@@ -765,7 +765,7 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         return {"applied": False, "reason": str(exc)}
 
     voice_cache = PreparedVoiceCache(max_entries=32)
-    prefix_cache = TalkerPrefixCache(max_entries=32)
+    prefix_cache = TalkerPrefixCache(max_entries=96)
     model._heylook_voice_cache = voice_cache
     model._heylook_prefix_cache = prefix_cache
 

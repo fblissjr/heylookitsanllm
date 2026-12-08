@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.342] - 2026-12-08
+
+Raise `TalkerPrefixCache` default capacity from `32` to `96` entries in `src/heylook_llm/audio_runtime.py` so multi-persona sessions with per-reply `instruct` mood steering stay cached across persona switches without LRU eviction.
+
 ## [2.0.341] - 2026-12-08
 
 Add `TalkerPrefixCache`, a single-graph compiled 15-step residual code predictor, and eager 1-frame chunk-1 streaming for Qwen3-TTS `CustomVoice` and `VoiceDesign` checkpoints (`src/heylook_llm/audio_runtime.py`, `src/heylook_llm/audio_worker.py`, `docs/wiki/architecture_overview.md`, `tests/unit/test_audio.py`, commit `e3ff7e17`):
