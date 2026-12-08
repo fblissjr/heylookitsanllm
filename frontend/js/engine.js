@@ -303,8 +303,112 @@ export function renderEngineCompact(engine) {
   if (spec) rows.push(factRow('spec decode', spec.word, spec.provenance, spec.reason));
   const dist = distributedState(engine);
   if (dist) rows.push(factRow(dist.label, dist.word, dist.provenance, dist.reason));
+  const ct = engine.decoding?.cot_thermostat;
+  if (ct && readFact(ct) != null) {
+    rows.push(factRow('cot thermostat', ct.value, ct.provenance, ct.source));
+  }
+  const wp = engine.decoding?.weight_patch;
+  if (wp && readFact(wp) != null) {
+    rows.push(factRow('weight patch', wp.value, wp.provenance, wp.source));
+  }
   return createEl('div', { class: 'engine-panel__body engine-panel__body--compact' }, [
     ...rows,
     createEl('a', { href: '#/models', class: 'small' }, ['Every setting and why: Models page']),
   ]);
+}
+
+function fmtScale(n) {
+  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(3)));
+}
+
+// Per-reply decoding stamps from `stats.decoding` (DecodingInfo).
+// Returns an array of short human-readable labels for the assistant footer.
+export function formatDecodingStats(decoding) {
+  if (!decoding || typeof decoding !== 'object') return [];
+  const parts = [];
+  const lc = Number(decoding.layer_contrast);
+  const lcActive = Number.isFinite(lc) && lc > 0;
+  const loopC = Number(decoding.loop_contrast);
+  const loopActive = Number.isFinite(loopC) && loopC > 0;
+
+  if (lcActive) {
+    const bits = [];
+    if (decoding.layer_contrast_ref_layer != null) bits.push(`L${decoding.layer_contrast_ref_layer}`);
+    if (decoding.draft_blocked === 'layer_contrast') bits.push('draft off');
+    parts.push(`DoLa x${fmtScale(lc)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
+  }
+  if (loopActive) {
+    const bits = [];
+    if (decoding.draft_blocked === 'loop_contrast') bits.push('draft off');
+    parts.push(`LoopCD x${fmtScale(loopC)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
+  }
+  const ct = Number(decoding.cot_thermostat_scale);
+  if (Number.isFinite(ct) && ct > 0) {
+    parts.push(`CoT thermo x${fmtScale(ct)}`);
+  }
+  const wp = Number(decoding.weight_patch_scale);
+  if (Number.isFinite(wp) && wp > 0) {
+    parts.push(`weight patch x${fmtScale(wp)}`);
+  }
+  if (decoding.draft_blocked) {
+    if (decoding.draft_blocked === 'max_context') {
+      parts.push('draft off (context cap)');
+    } else if (decoding.draft_blocked === 'logits_processor') {
+      parts.push('draft off (processor)');
+    } else if (decoding.draft_blocked === 'layer_contrast' && !lcActive) {
+      parts.push('draft off (DoLa)');
+    } else if (decoding.draft_blocked === 'loop_contrast' && !loopActive) {
+      parts.push('draft off (LoopCD)');
+    }
+  }
+  return parts;
+}
+
+// What decoding modifiers are currently ARMED for the next reply.
+// Returns { labels: string[], details: string[], focusSelector: string | null }.
+export function activeDecodingSummary({
+  caps = [],
+  params = {},
+  adminRow = null,
+  thinkingActive = true,
+} = {}) {
+  const labels = [];
+  const details = [];
+  let focusSelector = null;
+
+  const capSet = new Set(caps || []);
+  const lc = Number(params?.layer_contrast);
+  if (capSet.has('layer_contrast') && Number.isFinite(lc) && lc > 0) {
+    labels.push(`DoLa x${fmtScale(lc)}`);
+    details.push(`Layer contrast (DoLa) x${fmtScale(lc)} — contrasts final vs premature layer logits (disables speculative drafting).`);
+    if (!focusSelector) focusSelector = '#set-layer_contrast';
+  }
+  const loopC = Number(params?.loop_contrast);
+  if (capSet.has('loop_contrast') && Number.isFinite(loopC) && loopC > 0) {
+    labels.push(`LoopCD x${fmtScale(loopC)}`);
+    details.push(`Loop contrast (LoopCD) x${fmtScale(loopC)} — contrasts final vs early loop logits (disables speculative drafting).`);
+    if (!focusSelector) focusSelector = '#set-loop_contrast';
+  }
+
+  const cfg = adminRow?.config;
+  if (adminRow?.provider === 'mlx' && cfg) {
+    if (cfg.cot_thermostat_path) {
+      const ct = Number(cfg.cot_thermostat_scale ?? 1.0);
+      if (Number.isFinite(ct) && ct > 0 && thinkingActive) {
+        labels.push(`CoT thermo x${fmtScale(ct)}`);
+        details.push(`CoT thermostat x${fmtScale(ct)} — active inside thinking, 0.0 bypass once thinking closes.`);
+        if (!focusSelector) focusSelector = 'input[aria-label="CoT thermostat scale"]';
+      }
+    }
+    if (cfg.weight_patch_path) {
+      const wp = Number(cfg.weight_patch_scale ?? 1.0);
+      if (Number.isFinite(wp) && wp > 0) {
+        labels.push(`weight patch x${fmtScale(wp)}`);
+        details.push(`Weight patch x${fmtScale(wp)} — applied live to model weights.`);
+        if (!focusSelector) focusSelector = 'input[aria-label="Weight patch scale"]';
+      }
+    }
+  }
+
+  return { labels, details, focusSelector };
 }

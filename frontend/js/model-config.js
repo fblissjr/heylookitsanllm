@@ -775,6 +775,11 @@ export function buildWeightPatchPanel({ model, onSaved, onError }) {
       onError('Weight patch scale must be between 0 and 4.');
       return;
     }
+    if (model.config?.weight_patch_scale !== undefined && val === Number(model.config.weight_patch_scale)) {
+      const label = val === 0 ? 'off (stock weights)' : `x${val}`;
+      onSaved(model, `Weight patch already at ${label}.`);
+      return;
+    }
     busy = true;
     input.disabled = true;
     for (const b of buttons) b.disabled = true;
@@ -853,6 +858,11 @@ export function buildCotThermostatPanel({ model, onSaved, onError }) {
     const val = Number(nextScale);
     if (!Number.isFinite(val) || val < 0 || val > 2) {
       onError('CoT thermostat scale must be between 0 and 2.');
+      return;
+    }
+    if (model.config?.cot_thermostat_scale !== undefined && val === Number(model.config.cot_thermostat_scale)) {
+      const label = val === 0 ? 'off (stock forward pass)' : `x${val}`;
+      onSaved(model, `CoT thermostat already at ${label}.`);
       return;
     }
     busy = true;

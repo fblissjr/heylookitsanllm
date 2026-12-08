@@ -80,6 +80,51 @@ class SpecReport:
         }
 
 
+@dataclass(slots=True, frozen=True)
+class DecodingReport:
+    """Active decoding modifiers and draft-skip status for one request.
+
+    Content-free (numbers and enum tokens only) so it is safe to persist in
+    ``db.message_stats`` alongside timing telemetry.
+    """
+
+    layer_contrast: Optional[float] = None
+    layer_contrast_ref_layer: Optional[int] = None
+    loop_contrast: Optional[float] = None
+    cot_thermostat_scale: Optional[float] = None
+    weight_patch_scale: Optional[float] = None
+    draft_blocked: Optional[str] = None
+
+    @property
+    def has_any(self) -> bool:
+        return any(
+            v is not None
+            for v in (
+                self.layer_contrast,
+                self.loop_contrast,
+                self.cot_thermostat_scale,
+                self.weight_patch_scale,
+                self.draft_blocked,
+            )
+        )
+
+    def to_wire(self) -> dict:
+        out: dict[str, Any] = {}
+        if self.layer_contrast is not None:
+            out["layer_contrast"] = self.layer_contrast
+        if self.layer_contrast_ref_layer is not None:
+            out["layer_contrast_ref_layer"] = self.layer_contrast_ref_layer
+        if self.loop_contrast is not None:
+            out["loop_contrast"] = self.loop_contrast
+        if self.cot_thermostat_scale is not None:
+            out["cot_thermostat_scale"] = self.cot_thermostat_scale
+        if self.weight_patch_scale is not None:
+            out["weight_patch_scale"] = self.weight_patch_scale
+        if self.draft_blocked is not None:
+            out["draft_blocked"] = self.draft_blocked
+        return out
+
+
 @dataclass(slots=True)
 class GenerationChunk:
     """The one chunk type providers yield -- heylook-owned, engine-neutral.
@@ -117,6 +162,7 @@ class GenerationChunk:
     # plan W10); llama-server reports both on its final usage/timings frames.
     cache: Optional[CacheReport] = None
     spec: Optional[SpecReport] = None
+    decoding: Optional[DecodingReport] = None
 
     @classmethod
     def from_engine(cls, r: Any) -> "GenerationChunk":

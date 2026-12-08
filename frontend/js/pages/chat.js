@@ -38,7 +38,7 @@ import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
 import { createDocumentWriter } from '../document-writer.js';
 import { createLoadPanel } from '../load-panel.js';
-import { contextCeiling, contextRunning, readFact, renderEngineCompact } from '../engine.js';
+import { activeDecodingSummary, contextCeiling, contextRunning, formatDecodingStats, readFact, renderEngineCompact } from '../engine.js';
 import { paintPromptPreview, paintPromptPreviewError } from '../prompt-preview.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 
@@ -223,6 +223,7 @@ export default createPage({
         const onSaved = (updated, note) => {
           if (updated?.id) s.adminRows.set(updated.id, updated);
           showStatus(ctx, note);
+          paintEngineChip(ctx);
           drawer.requestRebuild({ force: true });
         };
         const onError = (msg) => showStatus(ctx, msg, true);
@@ -580,6 +581,30 @@ function buildSkeleton(ctx) {
     });
   });
 
+  s.decodingChip = createEl('button', {
+    class: 'btn preset-chip chat__decoding-chip',
+    type: 'button',
+    hidden: true,
+    title: 'Active decoding modifiers — click to inspect or change',
+  });
+  s.decodingChip.addEventListener('click', () => {
+    const { focusSelector } = currentDecodingSummary(ctx);
+    drawer.openSettings(s.decodingChip);
+    if (focusSelector) {
+      queueMicrotask(() => {
+        const target = document.querySelector(focusSelector);
+        if (!target) return;
+        let det = target.closest('details');
+        while (det) {
+          det.open = true;
+          det = det.parentElement?.closest('details');
+        }
+        target.focus();
+        target.scrollIntoView({ block: 'nearest' });
+      });
+    }
+  });
+
   s.barEl = createEl('header', { class: 'chat__bar' }, [
     convsToggle,
     s.modelSelect,
@@ -591,6 +616,7 @@ function buildSkeleton(ctx) {
       createEl('div', { class: 'chat__bar-load' }, [s.loadPanel.element, s.loadNowBtn]),
       s.presetChip,
       s.sysPromptChip,
+      s.decodingChip,
       s.engineChip,
     ]),
     createEl('div', { class: 'chat__bar-spacer' }),
@@ -800,7 +826,33 @@ function paintEngineChip(ctx) {
     setBarPanelOpen(ctx, false);
   }
   if (!s.enginePanelEl.hidden) paintEnginePanel(ctx);
+  paintDecodingChip(ctx);
   paintReadout(ctx);
+}
+
+function currentDecodingSummary(ctx) {
+  const s = ctx.state;
+  const id = s.modelSelect?.value;
+  return activeDecodingSummary({
+    caps: currentCaps(ctx),
+    params: {
+      layer_contrast: getSetting('layer_contrast'),
+      loop_contrast: getSetting('loop_contrast'),
+    },
+    adminRow: id ? s.adminRows?.get(id) ?? null : null,
+    thinkingActive: effectiveThinking(ctx),
+  });
+}
+
+function paintDecodingChip(ctx) {
+  const s = ctx.state;
+  if (!s.decodingChip) return;
+  const { labels, details } = currentDecodingSummary(ctx);
+  s.decodingChip.hidden = labels.length === 0;
+  if (labels.length > 0) {
+    s.decodingChip.textContent = labels.join(' · ');
+    s.decodingChip.title = details.join('\n');
+  }
 }
 
 function paintEnginePanel(ctx) {
@@ -854,6 +906,11 @@ function paintReadout(ctx) {
 
   if (s.presetChip && !s.presetChip.hidden && s.presetChip.textContent) {
     parts.push(`preset: ${s.presetChip.textContent}`);
+  }
+
+  const decoding = currentDecodingSummary(ctx);
+  if (decoding.labels.length > 0) {
+    parts.push(...decoding.labels);
   }
 
   const sysText = s.sysPromptChip?.textContent || 'No system prompt';
@@ -1062,6 +1119,8 @@ function refreshThinkBtn(ctx) {
   s.thinkBtn.title = explicit == null
     ? `Thinking: ${on ? 'on' : 'off'} (model default)`
     : `Thinking: ${on ? 'on' : 'off'}`;
+  paintDecodingChip(ctx);
+  paintReadout(ctx);
 }
 
 // The model's own thinking default, off the /v1/models row (it has carried
@@ -1911,6 +1970,7 @@ function formatStats(stats) {
   } else if (spec?.draft_share != null) {
     parts.push(`${(spec.draft_share * 100).toFixed(0)}% from draft (${spec.accepted}/${spec.emitted})`);
   }
+  parts.push(...formatDecodingStats(stats.decoding));
   if (stats.peak_memory_gb != null) parts.push(`${stats.peak_memory_gb.toFixed(1)} GB peak`);
   return parts.join(' · ');
 }

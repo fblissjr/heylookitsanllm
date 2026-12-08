@@ -364,7 +364,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   probable_budget_skipped | probable_evicted` (gguf, from heylook's cache witness;
   `probable_*` is inferred, not engine-reported); `reason` says it as a sentence; `performance.speculative` = `{drafted, accepted,
   emitted, acceptance_rate, draft_share}` (replaces `draft_acceptance`, which
-  meant accepted/drafted on gguf and accepted/emitted on MLX).
+  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, cot_thermostat_scale?, weight_patch_scale?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `cot_thermostat_scale` is reported only when thinking was active for the request).
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,
@@ -551,7 +551,7 @@ truncate→stream→persist sequences):**
     end_reason:"complete"|"aborted"|"error", messages:[<full stored rows>],
     dropped_media:{images,audio}, timing:<the performance object, from the
     same builder as message_stop.performance (v2.0.78): peak_memory_gb,
-    queue_wait_ms, prompt_tps, cache, speculative, ...>}` —
+    queue_wait_ms, prompt_tps, cache, speculative, decoding, ...>}` —
     the client's post-stream state is
     ASSIGNMENT from `messages`, never position arithmetic. An ABORTED run also
     reports `stop_reason:"max_tokens"` on `message_delta` (v1.79.40): it used

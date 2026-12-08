@@ -142,4 +142,12 @@ test('buildCotThermostatPanel renders scale, sends live PATCH, and validates ran
   assert.equal(lastFetch, null);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /between 0 and 2/);
+
+  // Clicking Apply with the already-saved scale skips a redundant PATCH
+  lastFetch = null;
+  input.value = '1';
+  await applyBtn.click();
+  assert.equal(lastFetch, null);
+  assert.equal(saved.length, 3);
+  assert.match(saved[2].note, /already at x1/);
 });

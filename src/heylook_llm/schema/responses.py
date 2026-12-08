@@ -83,6 +83,39 @@ class SpeculativeInfo(BaseModel):
     draft_share: Optional[float] = Field(default=None, description="accepted / emitted")
 
 
+DraftBlockedReason = Literal[
+    "layer_contrast",
+    "loop_contrast",
+    "logits_processor",
+    "max_context",
+]
+
+
+class DecodingInfo(BaseModel):
+    """providers.base.DecodingReport on the wire: active decoding modifiers
+    and whether a loaded drafter was skipped for this request."""
+    layer_contrast: Optional[float] = Field(
+        default=None, description="Active DoLa layer-contrast strength for this request"
+    )
+    layer_contrast_ref_layer: Optional[int] = Field(
+        default=None, description="0-based premature layer index contrasted by DoLa"
+    )
+    loop_contrast: Optional[float] = Field(
+        default=None, description="Active LoopCD loop-contrast strength for this request"
+    )
+    cot_thermostat_scale: Optional[float] = Field(
+        default=None,
+        description="Active CoT thermostat scale (reported only when thinking was enabled for this request)",
+    )
+    weight_patch_scale: Optional[float] = Field(
+        default=None, description="Active load-time weight-patch scale applied to the model"
+    )
+    draft_blocked: Optional[DraftBlockedReason] = Field(
+        default=None,
+        description="Why a loaded speculative drafter was skipped on this request",
+    )
+
+
 class PerformanceInfo(BaseModel):
     """Generation performance metrics.
 
@@ -173,6 +206,8 @@ class PerformanceInfo(BaseModel):
         default=None, description="What this request reused of its prompt (plan W5)")
     speculative: Optional[SpeculativeInfo] = Field(
         default=None, description="Speculative decoding for this request, when a drafter ran")
+    decoding: Optional[DecodingInfo] = Field(
+        default=None, description="Active decoding modifiers and draft-skip status for this request")
 
 
 class MessageResponse(BaseModel):

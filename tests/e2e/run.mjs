@@ -1053,6 +1053,80 @@ async function main() {
       assert(JSON.stringify(row).includes('what is this, edited'), 'the edited text was not saved');
     });
 
+    await suite.check('decoding visibility: DoLa top-bar chip, drawer jump, and per-reply footer stamp', async () => {
+      await chooseModel(page, MODEL);
+      await selectConv(page, convB);
+      const hiddenInitially = await page.js(() => document.querySelector('.chat__decoding-chip')?.hidden);
+      assert(hiddenInitially === true, 'decoding chip should be hidden when nothing is armed');
+
+      // Open settings drawer, expand Advanced, and set Layer contrast = 0.75
+      await page.js(() => { document.querySelector('.chat__settings-btn')?.click(); });
+      await page.waitFor(() => Boolean(document.getElementById('set-layer_contrast')), '#set-layer_contrast in settings drawer');
+      await page.js(() => {
+        const input = document.getElementById('set-layer_contrast');
+        let det = input.closest('details');
+        while (det) { det.open = true; det = det.parentElement?.closest('details'); }
+        input.value = '0.75';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('.drawer__close')?.click();
+      });
+      await sleep(600);
+
+      const armed = await page.js(() => {
+        const chip = document.querySelector('.chat__decoding-chip');
+        const readout = document.querySelector('.chat__readout');
+        return {
+          hidden: chip?.hidden,
+          text: chip?.textContent?.trim(),
+          readout: readout?.textContent?.trim(),
+        };
+      });
+      assert(armed.hidden === false && armed.text === 'DoLa x0.75',
+        `expected visible DoLa x0.75 chip, got ${JSON.stringify(armed)}`);
+      assert(armed.readout.includes('DoLa x0.75'),
+        `expected readout to include DoLa x0.75, got ${armed.readout}`);
+
+      // Clicking the chip opens the settings drawer and focuses #set-layer_contrast
+      await page.js(() => { document.querySelector('.chat__decoding-chip')?.click(); });
+      await page.waitFor(
+        () => document.activeElement?.id === 'set-layer_contrast',
+        'decoding chip click to focus #set-layer_contrast',
+      );
+      await page.js(() => { document.querySelector('.drawer__close')?.click(); });
+
+      // Send a short turn and verify the saved assistant footer stamps DoLa x0.75 (L...)
+      const prevCount = await page.js(() => document.querySelectorAll('.message--assistant').length);
+      await disarmHold(page);
+      await typeComposer(page, 'Reply with the single word ok.');
+      await clickSend(page);
+      await page.waitFor(
+        (n) => document.querySelectorAll('.message--assistant').length > n && !document.querySelector('.message--streaming'),
+        'the DoLa reply to finish streaming',
+        { args: [prevCount], timeout: 90000 },
+      );
+      const lastStats = await page.js(
+        () => [...document.querySelectorAll('.message--assistant .message-stats')].at(-1)?.textContent ?? '',
+      );
+      assert(/DoLa x0\.75 \(L\d+/.test(lastStats), `expected DoLa stamp in message-stats, got ${JSON.stringify(lastStats)}`);
+
+      // Clean up: reset Layer contrast so later checks start clean
+      await page.js(() => { document.querySelector('.chat__decoding-chip')?.click(); });
+      await page.waitFor(() => Boolean(document.getElementById('set-layer_contrast')), '#set-layer_contrast to clear');
+      await page.js(() => {
+        const input = document.getElementById('set-layer_contrast');
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('.drawer__close')?.click();
+      });
+      await sleep(600);
+      await page.waitFor(
+        () => document.querySelector('.chat__decoding-chip')?.hidden === true,
+        'decoding chip to hide after clearing layer_contrast',
+      );
+    });
+
     // A phone-shaped, touch-only viewport with the root font shrunk the way a
     // small iOS Text Size shrinks it. Holds two CSS rules, both of which only
     // WebKit acts on: fields stay at or above the size under which iOS zooms

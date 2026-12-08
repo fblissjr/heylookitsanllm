@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from heylook_llm.config import ChatRequest
-from heylook_llm.providers.base import CacheReport, GenerationChunk, SpecReport
+from heylook_llm.providers.base import CacheReport, DecodingReport, GenerationChunk, SpecReport
 from heylook_llm.perf_collector import ChunkTelemetry
 
 from _fake_chunk import fake_chunk as _chunk
@@ -105,11 +105,14 @@ class TestTelemetryLatch:
              (_chunk("", finish_reason="length"), {"finish_reason": "length"})],
             [(_chunk("", finish_reason="length"), {}),
              (_chunk("", finish_reason=None), {"finish_reason": "length"})],
+            [(GenerationChunk(text="a", decoding=DecodingReport(layer_contrast=1.0, layer_contrast_ref_layer=27)), {}),
+             (GenerationChunk(text="b"), {"decoding": DecodingReport(layer_contrast=1.0, layer_contrast_ref_layer=27)})],
         ],
         ids=[
             "first-chunk-snapshot-fields-survive-later-zeros", "zero-tps-does-not-regress",
             "finish-reason-latches", "peak-memory-monotonic", "spec-report-latches-the-latest",
             "absorbs-engine-finish-reason", "later-none-does-not-clear-a-seen-reason",
+            "decoding-report-survives-later-none",
         ],
     )
     def test_latch(self, steps):

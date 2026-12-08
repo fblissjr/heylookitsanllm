@@ -15,7 +15,7 @@ from mlx_vlm.prompt_utils import apply_chat_template as mlx_vlm_apply_chat_templ
 
 from ..config import ChatRequest, ModelMetrics, MLX_RUNTIME_DEFAULT_FIELDS
 from .abort import AbortEvent
-from .base import BaseProvider, CacheReport, GenerationChunk, GenerationFailed, InvalidGenerationRequest
+from .base import BaseProvider, CacheReport, DecodingReport, GenerationChunk, GenerationFailed, InvalidGenerationRequest
 # Layer-1 sampler floor -- provider-shared, defined in heylook_llm.samplers
 # (the llama-server provider applies the same floor).
 from ..capabilities import model_context_length
@@ -589,6 +589,7 @@ class UnifiedTextStrategy:
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
+            weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -901,6 +902,7 @@ class VLMVisionStrategy:
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
+            weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -2012,6 +2014,16 @@ class MLXProvider(BaseProvider):
                         for chunk in inner:
                             if not tagged:
                                 chunk.queue_wait_ms = queue_wait_ms
+                                if getattr(chunk, "decoding", None) is None:
+                                    wp = getattr(self, "_weight_patch_report", None)
+                                    if (
+                                        wp is not None
+                                        and float(getattr(wp, "scale", 0.0) or 0.0) > 0.0
+                                        and int(getattr(wp, "applied_tensors", 1) or 0) > 0
+                                    ):
+                                        chunk.decoding = DecodingReport(
+                                            weight_patch_scale=float(wp.scale)
+                                        )
                                 tagged = True
                             if getattr(chunk, "prompt_tokens", 0):
                                 self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)

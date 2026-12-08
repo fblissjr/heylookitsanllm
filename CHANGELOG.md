@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.340] - 2026-12-08
+
+Surface active decoding modifiers (`layer_contrast` / DoLa, `loop_contrast` / LoopCD, `cot_thermostat`, `weight_patch`) and draft-skip reasons in both per-request telemetry and the chat UI (`src/heylook_llm/providers/base.py`, `src/heylook_llm/providers/common/{layer_cd,vlm_engine,b1_runner}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/perf_collector.py`, `src/heylook_llm/schema/responses.py`, `frontend/js/{engine,model-config,pages/chat}.js`, `frontend/css/app.css`):
+- Added content-free `DecodingReport` on `GenerationChunk.decoding` -> `ChunkTelemetry.decoding` -> `PerformanceInfo.decoding` (`DecodingInfo`: `layer_contrast`, `layer_contrast_ref_layer`, `loop_contrast`, `cot_thermostat_scale`, `weight_patch_scale`, `draft_blocked`), persisted in `db.message_stats`. `cot_thermostat_scale` is reported only when the request actually entered thinking (`ct_session.enabled`), and `drafting_blocker_info` derives both the human sentence and machine code from one helper.
+- Added an armed top-bar `.chat__decoding-chip` (clicking opens Settings and focuses the active control, expanding ancestor `<details>`), appended armed labels to the phone `.chat__readout`, added observed `cot thermostat` and `weight patch` rows to `renderEngineCompact`, stamped `stats.decoding` in the per-reply `.message-stats` footer, and guarded `buildCotThermostatPanel` / `buildWeightPatchPanel` against redundant `PATCH` calls when `Apply` matches the already-saved scale.
+
 ## [2.0.339] - 2026-12-08
 
 Refresh API integration, wiki, README, and status docs to match current wire behavior (`docs/api_integration.md`, `docs/wiki/{backend_core,architecture_overview,providers_architecture}.md`, `docs/project/CURRENT.md`, `README.md`):

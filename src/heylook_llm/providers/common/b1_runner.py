@@ -488,6 +488,7 @@ def generate_b1(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
+    weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import cot_thermostat as _cot_thermostat
@@ -527,8 +528,9 @@ def generate_b1(
     }
     active = generated_only(processors) or []
     drafting = False
+    draft_blocked: Optional[str] = None
     if draft is not None:
-        blocker = _ve.drafting_blocker(
+        blocker_info = _ve.drafting_blocker_info(
             active,
             draft_kind=draft[1],
             prompt_tokens=n,
@@ -536,9 +538,10 @@ def generate_b1(
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
         )
-        if blocker is None:
+        if blocker_info is None:
             drafting = True
         else:
+            draft_blocked, blocker = blocker_info
             logging.debug(f"{model_id}: not drafting this request: {blocker}")
 
     raw_procs: list[Any] = []
@@ -585,6 +588,15 @@ def generate_b1(
         else nullcontext(None)
     )
     ct_session = ct_ctx.__enter__()
+    decoding_rep = _ve.build_decoding_report(
+        model=model,
+        layer_contrast=layer_contrast,
+        loop_contrast=loop_contrast,
+        cot_thermostat=cot_thermostat,
+        ct_session=ct_session,
+        weight_patch=weight_patch,
+        draft_blocked=draft_blocked,
+    )
     try:
         use_buf_rot = _should_use_buffered_rotating(lm, drafting=drafting)
         buf_size = (
@@ -984,6 +996,7 @@ def generate_b1(
                     if not continuing and chunk.text.startswith(" "):
                         chunk.text = chunk.text.lstrip()
                     chunk.cache = cache_rep
+                    chunk.decoding = decoding_rep
                 return chunk
 
             # Handle zero-token cap and first token (never emit a stop token as text).

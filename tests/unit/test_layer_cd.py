@@ -221,12 +221,55 @@ class TestLayerContrastCapabilitiesAndGuards:
         assert "layer_contrast" not in infer_model_capabilities(gguf_mc)
 
     def test_drafting_blocker_disables_drafting_when_layer_contrast_active(self):
-        from heylook_llm.providers.common.vlm_engine import drafting_blocker
+        from heylook_llm.providers.common.vlm_engine import (
+            build_decoding_report,
+            drafting_blocker,
+            drafting_blocker_code,
+        )
+        from heylook_llm.providers.common.layer_cd import resolve_ref_layer
 
         assert drafting_blocker([], draft_kind="mtp", layer_contrast=None) is None
         assert drafting_blocker([], draft_kind="mtp", layer_contrast=0.0) is None
         reason = drafting_blocker([], draft_kind="mtp", layer_contrast=0.75)
         assert reason is not None and "layer_contrast" in reason
+        assert drafting_blocker_code([], draft_kind="mtp", layer_contrast=0.75) == "layer_contrast"
+        assert drafting_blocker_code([], draft_kind="mtp", loop_contrast=0.5) == "loop_contrast"
+        assert drafting_blocker_code([object()], draft_kind="mtp") == "logits_processor"
+        assert drafting_blocker_code([], draft_kind="mtp", prompt_tokens=200, draft_max_context=100) == "max_context"
+        assert drafting_blocker_code([], draft_kind="mtp") is None
+
+        fake_model = SimpleNamespace(language_model=_FakeLM(num_layers=40))
+        assert resolve_ref_layer(fake_model) == 29
+        assert resolve_ref_layer(fake_model, ref_layer=20) == 20
+
+        # Empty report returns None
+        assert build_decoding_report(model=fake_model) is None
+
+        # Active DoLa + CoT thermostat (when session enabled) + weight patch
+        rep = build_decoding_report(
+            model=fake_model,
+            layer_contrast=1.0,
+            cot_thermostat=SimpleNamespace(scale=1.0),
+            ct_session=SimpleNamespace(enabled=True),
+            weight_patch=SimpleNamespace(scale=0.5, applied_tensors=4),
+            draft_blocked="layer_contrast",
+        )
+        assert rep is not None
+        assert rep.to_wire() == {
+            "layer_contrast": 1.0,
+            "layer_contrast_ref_layer": 29,
+            "cot_thermostat_scale": 1.0,
+            "weight_patch_scale": 0.5,
+            "draft_blocked": "layer_contrast",
+        }
+
+        # CoT thermostat is NOT reported when thinking session is disabled
+        rep_no_think = build_decoding_report(
+            model=fake_model,
+            cot_thermostat=SimpleNamespace(scale=1.0),
+            ct_session=SimpleNamespace(enabled=False),
+        )
+        assert rep_no_think is None
 
     def test_wrap_language_model_is_noop_when_off(self):
         lm = _FakeLM()

@@ -44,7 +44,7 @@ from typing import Any, Generator, Iterable, Optional
 
 import mlx.core as mx
 
-from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
+from ..base import CacheReport, DecodingReport, GenerationChunk, InvalidGenerationRequest, SpecReport
 from . import mlx_vlm_patches
 
 # The spike's settings (2026-09-23, measured): at mlx-vlm's defaults a
@@ -494,7 +494,7 @@ def release_prefill(bg) -> None:
         logging.debug(f"APC block release skipped: {e}")
 
 
-def drafting_blocker(
+def drafting_blocker_info(
     processors: list,
     *,
     draft_kind: Optional[str] = None,
@@ -502,8 +502,8 @@ def drafting_blocker(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
-) -> Optional[str]:
-    """Why this request cannot draft, or None when it can.
+) -> Optional[tuple[str, str]]:
+    """Return ``(code, reason)`` for why this request cannot draft, or ``None`` when it can.
 
     mlx-vlm's speculative loop (``SpeculativeGenerationBatch``) takes no
     logits processors, so stateful or non-MTP-safe processors (structured
@@ -519,18 +519,127 @@ def drafting_blocker(
     disables drafting because the contrasted target distribution shifts away
     from the base drafter."""
     if loop_contrast is not None and float(loop_contrast) > 0.0:
-        return f"loop_contrast decoding is active (loop_contrast={float(loop_contrast):g})"
+        return (
+            "loop_contrast",
+            f"loop_contrast decoding is active (loop_contrast={float(loop_contrast):g})",
+        )
     if layer_contrast is not None and float(layer_contrast) > 0.0:
-        return f"layer_contrast decoding is active (layer_contrast={float(layer_contrast):g})"
+        return (
+            "layer_contrast",
+            f"layer_contrast decoding is active (layer_contrast={float(layer_contrast):g})",
+        )
     if processors:
         if not (
             draft_kind == "mtp"
             and all(getattr(p, "_heylook_mtp_safe", False) for p in processors)
         ):
-            return "a logits processor (structured output, logit bias or non-MTP drafter)"
+            return (
+                "logits_processor",
+                "a logits processor (structured output, logit bias or non-MTP drafter)",
+            )
     if draft_max_context is not None and prompt_tokens > draft_max_context:
-        return f"prompt length ({prompt_tokens}) exceeds draft_max_context ({draft_max_context})"
+        return (
+            "max_context",
+            f"prompt length ({prompt_tokens}) exceeds draft_max_context ({draft_max_context})",
+        )
     return None
+
+
+def drafting_blocker(
+    processors: list,
+    *,
+    draft_kind: Optional[str] = None,
+    prompt_tokens: int = 0,
+    draft_max_context: Optional[int] = None,
+    loop_contrast: Optional[float] = None,
+    layer_contrast: Optional[float] = None,
+) -> Optional[str]:
+    """Why this request cannot draft, as a sentence, or None when it can."""
+    info = drafting_blocker_info(
+        processors,
+        draft_kind=draft_kind,
+        prompt_tokens=prompt_tokens,
+        draft_max_context=draft_max_context,
+        loop_contrast=loop_contrast,
+        layer_contrast=layer_contrast,
+    )
+    return info[1] if info is not None else None
+
+
+def drafting_blocker_code(
+    processors: list,
+    *,
+    draft_kind: Optional[str] = None,
+    prompt_tokens: int = 0,
+    draft_max_context: Optional[int] = None,
+    loop_contrast: Optional[float] = None,
+    layer_contrast: Optional[float] = None,
+) -> Optional[str]:
+    """Machine-readable code for why this request cannot draft, or None."""
+    info = drafting_blocker_info(
+        processors,
+        draft_kind=draft_kind,
+        prompt_tokens=prompt_tokens,
+        draft_max_context=draft_max_context,
+        loop_contrast=loop_contrast,
+        layer_contrast=layer_contrast,
+    )
+    return info[0] if info is not None else None
+
+
+def build_decoding_report(
+    *,
+    model: Any = None,
+    layer_contrast: Optional[float] = None,
+    loop_contrast: Optional[float] = None,
+    cot_thermostat: Any = None,
+    ct_session: Any = None,
+    weight_patch: Any = None,
+    draft_blocked: Optional[str] = None,
+) -> Optional[DecodingReport]:
+    """Build a content-free ``DecodingReport`` for this request, or None if nothing is active."""
+    from . import layer_cd as _layer_cd
+
+    lc = (
+        float(layer_contrast)
+        if layer_contrast is not None and float(layer_contrast) > 0.0
+        else None
+    )
+    ref_layer = (
+        _layer_cd.resolve_ref_layer(model)
+        if lc is not None and model is not None
+        else None
+    )
+    loop_c = (
+        float(loop_contrast)
+        if loop_contrast is not None and float(loop_contrast) > 0.0
+        else None
+    )
+
+    ct_scale: Optional[float] = None
+    if (
+        cot_thermostat is not None
+        and float(getattr(cot_thermostat, "scale", 0.0) or 0.0) > 0.0
+        and ct_session is not None
+        and bool(getattr(ct_session, "enabled", False))
+    ):
+        ct_scale = float(cot_thermostat.scale)
+
+    wp_scale: Optional[float] = None
+    if weight_patch is not None:
+        raw_wp = float(getattr(weight_patch, "scale", 0.0) or 0.0)
+        if raw_wp > 0.0 and int(getattr(weight_patch, "applied_tensors", 1) or 0) > 0:
+            wp_scale = raw_wp
+
+    rep = DecodingReport(
+        layer_contrast=lc,
+        layer_contrast_ref_layer=ref_layer,
+        loop_contrast=loop_c,
+        cot_thermostat_scale=ct_scale,
+        weight_patch_scale=wp_scale,
+        draft_blocked=draft_blocked,
+    )
+    return rep if rep.has_any else None
 
 
 def _token_int(t) -> int:
@@ -566,6 +675,7 @@ def generate(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
+    weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
 
@@ -609,8 +719,9 @@ def generate(
     stop = set(int(t) for t in stop_tokens)
     active = generated_only(processors) or []
     drafting = False
+    draft_blocked: Optional[str] = None
     if draft is not None:
-        blocker = drafting_blocker(
+        blocker_info = drafting_blocker_info(
             active,
             draft_kind=draft[1],
             prompt_tokens=n,
@@ -618,9 +729,10 @@ def generate(
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
         )
-        if blocker is None:
+        if blocker_info is None:
             drafting = True
         else:
+            draft_blocked, blocker = blocker_info
             logging.debug(f"{model_id}: not drafting this request: {blocker}")
 
     if b1_runner.can_use_b1_runner(
@@ -656,6 +768,7 @@ def generate(
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
             cot_thermostat=cot_thermostat,
+            weight_patch=weight_patch,
         )
         return
 
@@ -700,6 +813,15 @@ def generate(
         else nullcontext(None)
     )
     ct_session = ct_ctx.__enter__()
+    decoding_rep = build_decoding_report(
+        model=model,
+        layer_contrast=layer_contrast,
+        loop_contrast=loop_contrast,
+        cot_thermostat=cot_thermostat,
+        ct_session=ct_session,
+        weight_patch=weight_patch,
+        draft_blocked=draft_blocked,
+    )
     try:
         boundaries = shared_prefix_len(prompt_list, shared_prefixes)
         install_media_token_ids(bg, model, processor)
@@ -857,6 +979,7 @@ def generate(
                     if not continuing and chunk.text.startswith(" "):
                         chunk.text = chunk.text.lstrip()
                     chunk.cache = cache_rep
+                    chunk.decoding = decoding_rep
                     first = False
                 yield chunk
             if finish is not None:

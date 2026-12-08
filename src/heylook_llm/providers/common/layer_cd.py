@@ -123,6 +123,19 @@ def _resolve_default_ref_layer(
     return min(non_linear, key=lambda idx: (abs(idx - base), idx))
 
 
+def resolve_ref_layer(model: Any, ref_layer: int | None = None) -> int | None:
+    """Resolve the 0-based premature layer index used by DoLa for ``model`` or ``lm``."""
+    lm = getattr(model, "language_model", model)
+    if lm is None:
+        return None
+    num_layers = _resolve_layer_count(lm)
+    if num_layers is None or num_layers < MIN_LAYER_CONTRAST_LAYERS:
+        return None
+    if ref_layer is None:
+        return _resolve_default_ref_layer(lm, num_layers)
+    return max(0, min(num_layers - 2, int(ref_layer)))
+
+
 def _config_file_stamp(model_path: str) -> tuple[int | None, int | None]:
     try:
         st = (Path(model_path) / "config.json").stat()
@@ -358,13 +371,8 @@ def forward_layer_contrast(
     import mlx.core as mx
     from mlx_vlm.models.base import LanguageModelOutput
 
-    num_layers = _resolve_layer_count(lm)
-    assert num_layers is not None
-    target_ref = (
-        _resolve_default_ref_layer(lm, num_layers)
-        if ref_layer is None
-        else max(0, min(num_layers - 2, int(ref_layer)))
-    )
+    target_ref = resolve_ref_layer(lm, ref_layer=ref_layer)
+    assert target_ref is not None
 
     call_kwargs: dict[str, Any] = {
         "inputs": inputs,

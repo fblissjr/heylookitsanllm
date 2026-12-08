@@ -609,6 +609,12 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
   font-weight: 550;
 }
 
+.chat__decoding-chip {
+  border-color: var(--accent);
+  font-weight: 550;
+  max-width: 18rem;
+}
+
 /* ================= settings drawer (app-shell singleton) ================= */
 
 /* desktop gear: a nav-item pinned to the foot of the sidebar rail. It is a
@@ -1490,7 +1496,8 @@ h1, h2, h3 { text-wrap: balance; }
     font-size: var(--text-sm);
   }
   .chat__preset-chip,
-  .chat__sysprompt-chip {
+  .chat__sysprompt-chip,
+  .chat__decoding-chip {
     flex: 0 0 auto;
     min-height: var(--ctrl-h);
     padding: var(--space-1) 0.65rem;

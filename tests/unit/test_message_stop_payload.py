@@ -29,7 +29,7 @@ import pytest
 
 from heylook_llm.messages_api import StreamingEventTranslator
 from heylook_llm.perf_collector import ChunkTelemetry, build_performance
-from heylook_llm.providers.base import CacheReport, SpecReport
+from heylook_llm.providers.base import CacheReport, DecodingReport, SpecReport
 from heylook_llm.schema.responses import PerformanceInfo
 
 
@@ -42,6 +42,12 @@ def _fully_measured() -> ChunkTelemetry:
     t.queue_wait_ms = 7.5
     t.cache = CacheReport(prompt_tokens=100, cached_tokens=60, outcome="reused")
     t.spec = SpecReport(accepted=5, drafted=10, emitted=8)
+    t.decoding = DecodingReport(
+        layer_contrast=1.0,
+        layer_contrast_ref_layer=27,
+        cot_thermostat_scale=1.0,
+        draft_blocked="layer_contrast",
+    )
     return t
 
 
@@ -151,8 +157,14 @@ class TestAbsentMeansUnmeasurable:
         (dict(completion_tokens=500), dict(request_duration_ms=1000, generation_duration_ms=1000),
          {}, ("generation_tps",)),
         (None, dict(request_duration_ms=100), {}, ("generation_duration_ms", "thinking_duration_ms")),
+        (dict(), dict(request_duration_ms=10), {}, ("decoding",)),
+        (dict(decoding=DecodingReport()), dict(request_duration_ms=10), {}, ("decoding",)),
+        (dict(decoding=DecodingReport(layer_contrast=1.0, layer_contrast_ref_layer=27)),
+         dict(request_duration_ms=10),
+         {"decoding": {"layer_contrast": 1.0, "layer_contrast_ref_layer": 27}}, ()),
     ], ids=["unmeasured_queue_wait_absent", "real_queue_wait_survives", "unreported_rate_absent_not_zero",
-            "no_rate_synthesized", "unmeasurable_span_omitted"])
+            "no_rate_synthesized", "unmeasurable_span_omitted",
+            "no_decoding_report_absent", "empty_decoding_report_absent", "active_decoding_report_survives"])
     def test_present_iff_measured(self, telemetry, kwargs, present, absent):
         if telemetry is None:
             t = _fully_measured()
