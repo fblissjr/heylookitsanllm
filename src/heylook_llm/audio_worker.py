@@ -381,12 +381,29 @@ class AudioWorkerEngine:
                                 warm_kwargs["voice"] = speakers[0]
                                 if tts_type == "custom_voice" and tts_size != "0b6":
                                     warm_kwargs["instruct"] = "Speak naturally."
-                            gen = model.generate(**warm_kwargs)
+                            custom_fast = getattr(model, "_heylook_generate_custom_voice_cached", None)
+                            if callable(custom_fast) and tts_type in ("custom_voice", "voice_design"):
+                                _, gen = custom_fast(
+                                    text=warm_kwargs["text"],
+                                    speaker=warm_kwargs.get("voice"),
+                                    language="auto",
+                                    instruct=warm_kwargs.get("instruct"),
+                                    max_tokens=warm_kwargs["max_tokens"],
+                                    stream=True,
+                                    streaming_interval=0.16,
+                                    first_chunk_frames=1,
+                                )
+                            else:
+                                gen = model.generate(**warm_kwargs)
                             try:
-                                for _ in gen:
-                                    break
+                                # Consume up to 2 chunks so both eager chunk-1 (1-frame)
+                                # and steady-state (2-frame) vocoder shapes JIT at load.
+                                for idx, _ in enumerate(gen):
+                                    if idx >= 1:
+                                        break
                             finally:
-                                gen.close()
+                                if hasattr(gen, "close"):
+                                    gen.close()
                             # For Base voice-cloning checkpoints, also pre-compile
                             # speaker_encoder and speech_tokenizer.encode Metal kernels.
                             if tts_type == "base" or (not speakers and getattr(model, "speaker_encoder", None) is not None):
@@ -631,7 +648,8 @@ class AudioWorkerEngine:
                             gen_kwargs["repetition_penalty"] = float(repetition_penalty)
 
                         # Use cached PreparedVoice + eager 1-frame chunk-1 path when
-                        # Base ICL cloning is bound on Qwen3-TTS.
+                        # Base ICL cloning is bound, or cached TalkerPrefixCache +
+                        # compiled 15-step code predictor on CustomVoice / VoiceDesign.
                         voice_cache_state = "na"
                         icl_fast = getattr(model, "_heylook_generate_icl_cached", None)
                         use_cached_icl = (
@@ -640,6 +658,14 @@ class AudioWorkerEngine:
                             and ref_text is not None
                             and speaker is None
                             and instruct is None
+                        )
+                        custom_fast = getattr(model, "_heylook_generate_custom_voice_cached", None)
+                        tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
+                        use_cached_custom = (
+                            not use_cached_icl
+                            and callable(custom_fast)
+                            and effective_ref_path is None
+                            and tts_type in ("custom_voice", "voice_design")
                         )
 
                         def _open_gen():
@@ -666,6 +692,21 @@ class AudioWorkerEngine:
                                     )
                                     voice_cache_state = "hit" if hit else "miss"
                                     return g
+                            if use_cached_custom:
+                                hit, g = custom_fast(
+                                    text=text,
+                                    speaker=speaker,
+                                    language=language or "auto",
+                                    instruct=instruct,
+                                    temperature=temperature,
+                                    top_p=top_p,
+                                    repetition_penalty=repetition_penalty,
+                                    stream=stream,
+                                    streaming_interval=float(streaming_interval),
+                                    first_chunk_frames=1,
+                                )
+                                voice_cache_state = "prefix_hit" if hit else "prefix_miss"
+                                return g
                             return model.generate(**gen_kwargs)
 
                         t0 = time.perf_counter()

@@ -737,3 +737,228 @@ class TestWave1AudioAdditions:
         assert entry["sample_rate"] == 16000
         assert entry["is_parakeet"] is False
         assert parakeet_overlay_calls == []
+
+
+class TestQwen3TTSFastPath:
+    def test_talker_prefix_cache_lru_and_key_normalization(self):
+        from heylook_llm.audio_runtime import TalkerPrefixCache, make_talker_prefix_key
+
+        k1 = make_talker_prefix_key(
+            mode="Custom_Voice ",
+            speaker=" Ryan ",
+            language=" English ",
+            instruct="  Warm chuckle.  ",
+        )
+        k2 = make_talker_prefix_key(
+            mode="custom_voice",
+            speaker="ryan",
+            language="english",
+            instruct="Warm chuckle.",
+        )
+        assert k1 == k2 == ("custom_voice", "ryan", "english", "Warm chuckle.")
+
+        k_default = make_talker_prefix_key(mode="", speaker=None, language=None, instruct=None)
+        assert k_default == ("custom_voice", "", "auto", "")
+
+        k3 = make_talker_prefix_key(
+            mode="voice_design", speaker=None, language="auto", instruct="Calm announcer."
+        )
+
+        cache = TalkerPrefixCache(max_entries=2)
+        assert cache.get(k1) is None
+        assert cache.misses == 1 and cache.hits == 0
+
+        cache.put(k1, {"prefix_tokens": 33})
+        cache.put(k_default, {"prefix_tokens": 9})
+        assert len(cache) == 2
+
+        # Touch k1 so k_default becomes LRU, then insert k3 to evict k_default.
+        assert cache.get(k1) == {"prefix_tokens": 33}
+        assert cache.hits == 1
+        cache.put(k3, {"prefix_tokens": 20})
+        assert len(cache) == 2
+        assert cache.get(k_default) is None
+        assert cache.get(k1) == {"prefix_tokens": 33}
+        assert cache.get(k3) == {"prefix_tokens": 20}
+
+        cache.clear()
+        assert len(cache) == 0
+
+    def test_talker_kv_snapshot_trims_to_offset_and_restores_fresh_cache(self, monkeypatch):
+        import sys
+        import types
+        from heylook_llm.audio_runtime import restore_talker_kv_cache, snapshot_talker_kv_cache
+
+        class _FakeMX:
+            @staticmethod
+            def array(x):
+                return np.array(x, copy=True)
+
+            @staticmethod
+            def eval(*args):
+                return None
+
+        monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=_FakeMX))
+        monkeypatch.setitem(sys.modules, "mlx.core", _FakeMX)
+
+        class _FakeKVCache:
+            def __init__(self, keys=None, values=None, offset=0):
+                self.keys = keys
+                self.values = values
+                self.offset = offset
+
+        # Simulate step=256 pre-allocated KV buffer where only offset=33 tokens are populated.
+        k_full = np.arange(1 * 2 * 64 * 4, dtype=np.float32).reshape(1, 2, 64, 4)
+        v_full = k_full * 2.0
+        src_cache = [_FakeKVCache(k_full, v_full, offset=33), _FakeKVCache(None, None, offset=0)]
+
+        snaps = snapshot_talker_kv_cache(src_cache)
+        assert len(snaps) == 2
+        assert snaps[0][0].shape == (1, 2, 33, 4)
+        assert snaps[0][1].shape == (1, 2, 33, 4)
+        assert snaps[0][2] == 33
+        assert snaps[1] == (None, None, 0)
+
+        # Mutating the original source buffer must not affect the snapshot.
+        k_full[:] = -1.0
+        assert float(snaps[0][0][0, 0, 0, 0]) == 0.0
+
+        class _FakeTalker:
+            def make_cache(self):
+                return [_FakeKVCache(), _FakeKVCache()]
+
+        restored = restore_talker_kv_cache(_FakeTalker(), snaps)
+        assert len(restored) == 2
+        assert restored[0].offset == 33
+        assert restored[0].keys.shape == (1, 2, 33, 4)
+        assert restored[1].keys is None and restored[1].offset == 0
+
+    def test_worker_routes_custom_voice_and_voice_design_to_cached_fast_path(self):
+        from types import SimpleNamespace
+
+        calls: list[dict] = []
+        fallback_called = False
+
+        class _FastCustomVoiceStub:
+            sample_rate = 24000
+            supported_speakers = ["ryan"]
+            config = SimpleNamespace(tts_model_type="custom_voice", tts_model_size="1b7")
+
+            def __init__(self):
+                self._seen: set[tuple] = set()
+
+            def _heylook_generate_custom_voice_cached(self, **kwargs):
+                calls.append(kwargs)
+                key = (kwargs.get("speaker"), kwargs.get("language"), kwargs.get("instruct"))
+                hit = key in self._seen
+                self._seen.add(key)
+
+                def _gen():
+                    yield SimpleNamespace(audio=np.ones((1920,), dtype=np.float32) * 0.1)
+                    yield SimpleNamespace(audio=np.ones((3840,), dtype=np.float32) * 0.1)
+
+                return hit, _gen()
+
+            def generate(self, **kwargs):
+                nonlocal fallback_called
+                fallback_called = True
+                yield SimpleNamespace(audio=np.zeros((1920,), dtype=np.float32))
+
+        stub = _FastCustomVoiceStub()
+        engine = AudioWorkerEngine()
+        engine._models["cv-fast"] = {
+            "model": stub,
+            "model_path": "/virtual/cv-fast",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+
+        # Warmup should exercise _heylook_generate_custom_voice_cached with first_chunk_frames=1.
+        warm_res = engine.load_model("cv-fast", "/virtual/cv-fast", "tts", warm=True)
+        assert warm_res["warmed"] is True
+        assert len(calls) == 1
+        assert calls[0]["first_chunk_frames"] == 1
+        assert calls[0]["speaker"] == "ryan"
+        assert fallback_called is False
+
+        # Streaming requests over UDS should report prefix_miss then prefix_hit.
+        with tempfile.TemporaryDirectory(prefix="heylook-cv-fast-") as td:
+            sock_path = os.path.join(td, "w.sock")
+            srv = _AudioUnixServer(sock_path, engine)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                def _call(req_id: str) -> tuple[list[bytes], dict]:
+                    pcm_chunks: list[bytes] = []
+                    done_meta: dict = {}
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5.0)
+                        s.connect(sock_path)
+                        send_json_sync(s, FRAME_JSON, {
+                            "op": "speech",
+                            "request_id": req_id,
+                            "model_id": "cv-fast",
+                            "model_path": "/virtual/cv-fast",
+                            "text": "Hello mood.",
+                            "speaker": "ryan",
+                            "language": "English",
+                            "instruct": "Warm amused chuckle.",
+                            "response_format": "pcm",
+                            "stream": True,
+                            "streaming_interval": 0.16,
+                        })
+                        ft, pl = recv_frame_sync(s)
+                        assert ft == FRAME_JSON
+                        assert json.loads(pl)["sample_rate"] == 24000
+                        while True:
+                            ft, pl = recv_frame_sync(s)
+                            if ft == FRAME_BYTES:
+                                pcm_chunks.append(pl)
+                            elif ft == FRAME_DONE:
+                                done_meta = json.loads(pl)
+                                break
+                    return pcm_chunks, done_meta
+
+                chunks1, meta1 = _call("req-cv-1")
+                chunks2, meta2 = _call("req-cv-2")
+                assert len(chunks1) == 2 and len(chunks2) == 2
+                assert meta1["voice_cache"] == "prefix_miss"
+                assert meta2["voice_cache"] == "prefix_hit"
+                assert fallback_called is False
+                assert calls[-1]["first_chunk_frames"] == 1
+                assert calls[-1]["instruct"] == "Warm amused chuckle."
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # VoiceDesign also routes to _heylook_generate_custom_voice_cached with speaker=None.
+        vd_calls: list[dict] = []
+
+        class _FastVoiceDesignStub:
+            sample_rate = 24000
+            supported_speakers = []
+            config = SimpleNamespace(tts_model_type="voice_design", tts_model_size="1b7")
+
+            def _heylook_generate_custom_voice_cached(self, **kwargs):
+                vd_calls.append(kwargs)
+
+                def _gen():
+                    yield SimpleNamespace(audio=np.ones((1920,), dtype=np.float32) * 0.1)
+
+                return False, _gen()
+
+            def generate(self, **kwargs):
+                raise AssertionError("fallback generate should not be called")
+
+        engine._models["vd-fast"] = {
+            "model": _FastVoiceDesignStub(),
+            "model_path": "/virtual/vd-fast",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+        vd_warm = engine.load_model("vd-fast", "/virtual/vd-fast", "tts", warm=True)
+        assert vd_warm["warmed"] is True
+        assert len(vd_calls) == 1
+        assert vd_calls[0]["speaker"] is None
+        assert vd_calls[0]["instruct"]
+        assert vd_calls[0]["first_chunk_frames"] == 1

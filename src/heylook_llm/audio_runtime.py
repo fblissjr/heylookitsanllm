@@ -451,8 +451,289 @@ def restore_decoder_streaming_state(decoder: Any, snapshot: dict[str, Any]) -> N
         setattr(mod, attr, val)
 
 
+class TalkerPrefixCache:
+    """Bounded LRU cache of Qwen3-TTS Talker KV prefix states.
+
+    Keyed by ``(mode, speaker, language, instruct)`` so repeated clauses in a
+    multi-clause reply and recurring character moods skip re-prefilling the
+    static ``instruct`` + role + codec prefix on every request.
+    """
+
+    def __init__(self, max_entries: int = 32) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: tuple[Any, ...]) -> Optional[dict[str, Any]]:
+        entry = self._entries.get(key)
+        if entry is not None:
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return entry
+        self.misses += 1
+        return None
+
+    def put(self, key: tuple[Any, ...], value: dict[str, Any]) -> None:
+        self._entries[key] = value
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def make_talker_prefix_key(
+    *,
+    mode: str,
+    speaker: Optional[str],
+    language: Optional[str],
+    instruct: Optional[str],
+) -> tuple[str, str, str, str]:
+    """Build a canonical cache key for a Talker ``(speaker, language, instruct)`` prefix."""
+    return (
+        (mode or "custom_voice").strip().lower(),
+        (speaker or "").strip().lower(),
+        (language or "auto").strip().lower(),
+        (instruct or "").strip(),
+    )
+
+
+def snapshot_talker_kv_cache(cache: list[Any]) -> list[tuple[Any, Any, int]]:
+    """Capture trimmed, immutable ``(keys, values, offset)`` tuples for a Talker KV cache.
+
+    Trimming to exact ``offset`` guarantees that restoring into a fresh ``KVCache``
+    forces copy-on-write reallocation on the first ``update_and_fetch`` so the
+    cached prefix snapshot is never mutated in place.
+    """
+    import mlx.core as mx
+
+    snaps: list[tuple[Any, Any, int]] = []
+    to_eval: list[Any] = []
+    for c in cache:
+        offset = int(getattr(c, "offset", 0))
+        k = getattr(c, "keys", None)
+        v = getattr(c, "values", None)
+        if k is not None and v is not None and offset > 0:
+            k_trim = mx.array(k[..., :offset, :])
+            v_trim = mx.array(v[..., :offset, :])
+            to_eval.append(k_trim)
+            to_eval.append(v_trim)
+            snaps.append((k_trim, v_trim, offset))
+        else:
+            snaps.append((None, None, 0))
+    if to_eval:
+        mx.eval(*to_eval)
+    return snaps
+
+
+def restore_talker_kv_cache(talker: Any, snaps: list[tuple[Any, Any, int]]) -> list[Any]:
+    """Restore a fresh ``talker.make_cache()`` from ``snapshot_talker_kv_cache``."""
+    fresh = talker.make_cache()
+    for c, (k, v, offset) in zip(fresh, snaps):
+        c.keys = k
+        c.values = v
+        c.offset = offset
+    return fresh
+
+
+def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
+    """Build a compiled 15-step Qwen3-TTS code-predictor + embedding-sum runner.
+
+    Fuses all ``num_code_groups - 1`` residual codebook steps, sampling, and
+    next-step ``codec_embed`` summation into a single ``@mx.compile`` graph,
+    eliminating ~15x per-step Python dispatch overhead and 14 duplicate
+    codebook embedding lookups per 80 ms frame. Returns ``None`` cleanly if the
+    upstream ``mlx_audio`` model structure does not match.
+    """
+    try:
+        import mlx.core as mx
+        import mlx.nn as nn
+    except Exception:
+        return None
+
+    talker = getattr(model, "talker", None)
+    cp = getattr(talker, "code_predictor", None)
+    cp_model = getattr(cp, "model", None)
+    layers = getattr(cp_model, "layers", None)
+    rotary = getattr(cp_model, "rotary_emb", None)
+    norm = getattr(cp_model, "norm", None)
+    codec_emb = getattr(cp, "codec_embedding", None)
+    lm_head = getattr(cp, "lm_head", None)
+    cfg = getattr(getattr(model, "config", None), "talker_config", None)
+    if (
+        talker is None
+        or cp is None
+        or cp_model is None
+        or not isinstance(layers, (list, tuple))
+        or not layers
+        or rotary is None
+        or norm is None
+        or not isinstance(codec_emb, (list, tuple))
+        or not isinstance(lm_head, (list, tuple))
+        or cfg is None
+    ):
+        return None
+
+    num_groups = int(getattr(cfg, "num_code_groups", 0) or 0)
+    if num_groups < 2 or len(codec_emb) < num_groups - 1 or len(lm_head) < num_groups - 1:
+        return None
+
+    small_to_mtp = getattr(cp, "small_to_mtp_projection", None)
+    talker_emb = talker.get_input_embeddings()
+    # Verify expected attention & MLP attributes on layer 0 before binding.
+    l0 = layers[0]
+    attn0 = getattr(l0, "self_attn", None)
+    if not all(
+        hasattr(attn0, a)
+        for a in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm", "num_heads", "num_kv_heads", "head_dim", "scale")
+    ) or not all(hasattr(l0, a) for a in ("input_layernorm", "post_attention_layernorm", "mlp")):
+        return None
+
+    compiled_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+    max_variants = 16
+
+    # Pre-compute static RoPE tables for all code-predictor positions (0..num_groups-1).
+    pos_all = mx.arange(num_groups, dtype=mx.int32)[None, :]
+    probe_dtype = talker_emb.weight.dtype
+    if small_to_mtp is not None and hasattr(small_to_mtp, "weight"):
+        probe_dtype = small_to_mtp.weight.dtype
+    cos_all_static, sin_all_static = rotary(mx.zeros((1, 1, 1), dtype=probe_dtype), pos_all)
+    cos_all_static = mx.expand_dims(cos_all_static, axis=1)  # [1, 1, num_groups, head_dim]
+    sin_all_static = mx.expand_dims(sin_all_static, axis=1)
+    mx.eval(cos_all_static, sin_all_static)
+
+    def _inline_rope(q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
+        half = q.shape[-1] // 2
+        q_rot = mx.concatenate([-q[..., half:], q[..., :half]], axis=-1)
+        k_rot = mx.concatenate([-k[..., half:], k[..., :half]], axis=-1)
+        return (q * cos) + (q_rot * sin), (k * cos) + (k_rot * sin)
+
+    def _get_runner(temperature: float, top_k: int, top_p: float) -> Any:
+        greedy = temperature <= 0.0
+        key = (greedy, 0.0 if greedy else round(float(temperature), 6), int(top_k), round(float(top_p), 6))
+        fn = compiled_cache.get(key)
+        if fn is not None:
+            compiled_cache.move_to_end(key)
+            return fn
+
+        eff_temp = float(temperature)
+        eff_top_k = int(top_k)
+        eff_top_p = float(top_p)
+        use_top_p = 0.0 < eff_top_p < 1.0
+
+        def _predict_impl(code_hidden: Any, next_token: Any) -> tuple[Any, Any]:
+            code_0_embed = talker_emb(next_token)
+            codec_embed_sum = code_0_embed
+            code_tokens = [next_token]
+
+            k_bufs: list[Any] = [None] * len(layers)
+            v_bufs: list[Any] = [None] * len(layers)
+            prev_embed = None
+
+            for code_idx in range(num_groups - 1):
+                if code_idx == 0:
+                    code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
+                    cos_step = cos_all_static[:, :, 0:2, :]
+                    sin_step = sin_all_static[:, :, 0:2, :]
+                    attn_mask: Any = "causal"
+                else:
+                    code_input = prev_embed
+                    cos_step = cos_all_static[:, :, code_idx + 1 : code_idx + 2, :]
+                    sin_step = sin_all_static[:, :, code_idx + 1 : code_idx + 2, :]
+                    attn_mask = None
+
+                x = small_to_mtp(code_input) if small_to_mtp is not None else code_input
+                b, s, _ = x.shape
+
+                for li, layer in enumerate(layers):
+                    residual = x
+                    h = layer.input_layernorm(x)
+                    attn = layer.self_attn
+                    q = attn.q_norm(attn.q_proj(h).reshape(b, s, attn.num_heads, attn.head_dim))
+                    k = attn.k_norm(attn.k_proj(h).reshape(b, s, attn.num_kv_heads, attn.head_dim))
+                    v = attn.v_proj(h).reshape(b, s, attn.num_kv_heads, attn.head_dim)
+                    q = mx.transpose(q, (0, 2, 1, 3))
+                    k = mx.transpose(k, (0, 2, 1, 3))
+                    v = mx.transpose(v, (0, 2, 1, 3))
+                    q, k = _inline_rope(q, k, cos_step, sin_step)
+                    if code_idx == 0:
+                        k_bufs[li] = k
+                        v_bufs[li] = v
+                    else:
+                        k_bufs[li] = mx.concatenate([k_bufs[li], k], axis=2)
+                        v_bufs[li] = mx.concatenate([v_bufs[li], v], axis=2)
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k_bufs[li], v_bufs[li], scale=attn.scale, mask=attn_mask
+                    )
+                    out = mx.transpose(out, (0, 2, 1, 3)).reshape(b, s, -1)
+                    x = residual + attn.o_proj(out)
+                    x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+                x = norm(x)
+                step_logits = lm_head[code_idx](x)[:, -1, :]
+
+                if greedy:
+                    next_code = mx.argmax(step_logits, axis=-1, keepdims=True)
+                else:
+                    # Pure-MLX inline sampling (no nested @mx.compile) so
+                    # mx.random.state advances cleanly inside the compiled graph.
+                    sl = step_logits if eff_temp == 1.0 else (step_logits / eff_temp)
+                    if eff_top_k > 0 and eff_top_k < sl.shape[-1]:
+                        mask_idx = mx.argpartition(-sl, kth=eff_top_k - 1, axis=-1)[..., eff_top_k:]
+                        sl = mx.put_along_axis(
+                            sl, mask_idx, mx.array(-float("inf"), sl.dtype), axis=-1
+                        )
+                    if use_top_p:
+                        logprobs = nn.log_softmax(sl, axis=-1)
+                        probs = mx.exp(logprobs)
+                        sorted_indices = mx.argsort(logprobs, axis=-1)
+                        sorted_probs = mx.take_along_axis(probs, sorted_indices, axis=-1)
+                        cumulative_probs = mx.cumsum(sorted_probs, axis=-1)
+                        inverse_indices = mx.put_along_axis(
+                            mx.zeros_like(sorted_indices),
+                            sorted_indices,
+                            mx.arange(sorted_indices.shape[-1], dtype=sorted_indices.dtype),
+                            axis=-1,
+                        )
+                        cumulative_probs = mx.take_along_axis(
+                            cumulative_probs, inverse_indices, axis=-1
+                        )
+                        sl = mx.where(cumulative_probs > 1.0 - eff_top_p, sl, -float("inf"))
+                    next_code = mx.random.categorical(sl)[:, None]
+
+                code_tokens.append(next_code)
+                # Compute codebook embedding once: reused as step (code_idx+1) input and sum.
+                emb_next = codec_emb[code_idx](next_code)
+                codec_embed_sum = codec_embed_sum + emb_next
+                prev_embed = emb_next
+
+            all_codes = mx.concatenate(code_tokens, axis=1)
+            return all_codes, codec_embed_sum
+
+        if greedy:
+            compiled_fn = mx.compile(_predict_impl)
+        else:
+            compiled_fn = mx.compile(_predict_impl, inputs=mx.random.state, outputs=mx.random.state)
+        compiled_cache[key] = compiled_fn
+        while len(compiled_cache) > max_variants:
+            compiled_cache.popitem(last=False)
+        return compiled_fn
+
+    def _run(code_hidden: Any, next_token: Any, *, temperature: float, top_k: int, top_p: float) -> tuple[Any, Any]:
+        return _get_runner(temperature, top_k, top_p)(code_hidden, next_token)
+
+    return _run
+
+
 def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
-    """Attach ``PreparedVoiceCache`` and fast ICL + eager chunk-1 streaming to Qwen3-TTS.
+    """Attach ``PreparedVoiceCache``, ``TalkerPrefixCache``, compiled 15-step
+    code predictor, and eager chunk-1 streaming to Qwen3-TTS (Base, CustomVoice,
+    and VoiceDesign).
 
     Stands down cleanly on non-Qwen3-TTS or mock models.
     """
@@ -472,17 +753,23 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
 
     try:
         import mlx.core as mx
+        from mlx_audio.lm.sample_utils import apply_top_k, categorical_sampling
         from mlx_audio.tts.models.base import GenerationResult
-        from mlx_audio.tts.models.qwen3_tts.qwen3_tts import format_duration
+        from mlx_audio.tts.models.qwen3_tts.qwen3_tts import (
+            _apply_probability_filters,
+            format_duration,
+        )
         from mlx_audio.utils import load_audio
     except Exception as exc:
         logger.warning("[AUDIO-RUNTIME] Qwen3-TTS overlay unavailable: %s", exc)
         return {"applied": False, "reason": str(exc)}
 
     voice_cache = PreparedVoiceCache(max_entries=32)
+    prefix_cache = TalkerPrefixCache(max_entries=32)
     model._heylook_voice_cache = voice_cache
+    model._heylook_prefix_cache = prefix_cache
 
-    # Pre-allocate static suppress_tokens list/array once on the model.
+    # Pre-allocate static suppress_tokens list + GPU index tensor once on the model.
     talker_cfg = getattr(getattr(model, "config", None), "talker_config", None)
     eos_token_id = getattr(talker_cfg, "codec_eos_token_id", None)
     vocab_size = getattr(talker_cfg, "vocab_size", None)
@@ -490,8 +777,420 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         model._heylook_suppress_tokens = [
             i for i in range(vocab_size - 1024, vocab_size) if i != eos_token_id
         ]
+        suppress_idx_gpu = mx.array(model._heylook_suppress_tokens, dtype=mx.int32)[None, :]
+        mx.eval(suppress_idx_gpu)
+        model._heylook_suppress_idx = suppress_idx_gpu
     else:
         model._heylook_suppress_tokens = None
+        model._heylook_suppress_idx = None
+
+    compiled_code_predictor = _build_compiled_code_predictor(model)
+
+    def _sample_talker_token(
+        logits: Any,
+        *,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        repetition_penalty: float,
+        generated_tokens: Optional[list[int]],
+    ) -> Any:
+        step_logits = logits[:, -1, :]
+        suppress_idx = model._heylook_suppress_idx
+        if suppress_idx is not None:
+            step_logits = mx.put_along_axis(
+                step_logits,
+                suppress_idx,
+                mx.array(float("-inf"), step_logits.dtype),
+                axis=-1,
+            )
+        if generated_tokens and repetition_penalty != 1.0:
+            recent = generated_tokens[-64:]
+            unique_tokens = list(set(recent))
+            valid_tokens = [t for t in unique_tokens if t < step_logits.shape[-1]]
+            if valid_tokens:
+                token_ids = mx.array(valid_tokens, dtype=mx.int32)
+                selected = mx.take(step_logits, token_ids, axis=-1)
+                penalized = mx.where(
+                    selected < 0,
+                    selected * repetition_penalty,
+                    selected / repetition_penalty,
+                )
+                step_logits = mx.put_along_axis(step_logits, token_ids[None, :], penalized, axis=-1)
+
+        if temperature <= 0:
+            return mx.argmax(step_logits, axis=-1, keepdims=True)
+        if temperature != 1.0:
+            step_logits = step_logits / temperature
+        if top_k > 0 and top_k < step_logits.shape[-1]:
+            step_logits = apply_top_k(step_logits, top_k)
+        step_logits = _apply_probability_filters(step_logits, top_p, 0.0)
+        return categorical_sampling(step_logits, 1.0)[:, None]
+
+    def _predict_remaining_codes(
+        code_hidden: Any,
+        next_token: Any,
+        code_cache: Any,
+        *,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+    ) -> tuple[Any, Any]:
+        if compiled_code_predictor is not None:
+            return compiled_code_predictor(
+                code_hidden,
+                next_token,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+            )
+
+        cfg = model.config.talker_config
+        code_tokens = [next_token]
+        for c in code_cache:
+            c.keys = None
+            c.values = None
+            c.offset = 0
+        for code_idx in range(cfg.num_code_groups - 1):
+            if code_idx == 0:
+                code_0_embed = model.talker.get_input_embeddings()(next_token)
+                code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
+            else:
+                code_input = model.talker.code_predictor.codec_embedding[code_idx - 1](
+                    code_tokens[-1]
+                )
+            code_logits, code_cache, _ = model.talker.code_predictor(
+                code_input,
+                cache=code_cache,
+                generation_step=code_idx,
+            )
+            next_code = model._sample_token(
+                code_logits,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+            )
+            code_tokens.append(next_code)
+        all_codes = mx.concatenate(code_tokens, axis=1)
+        codec_embed = model.talker.get_input_embeddings()(next_token)
+        for i, code in enumerate(code_tokens[1:]):
+            codec_embed = codec_embed + model.talker.code_predictor.codec_embedding[i](code)
+        return all_codes, codec_embed
+
+    # Lazy static embedding cache (populated on first CustomVoice/VoiceDesign call
+    # after tokenizer is guaranteed loaded).
+    static_embeds_box: dict[str, Any] = {}
+
+    def _get_static_embeds() -> dict[str, Any]:
+        if static_embeds_box:
+            return static_embeds_box
+        cfg = model.config.talker_config
+        tts_tokens = mx.array([[
+            model.config.tts_bos_token_id,
+            model.config.tts_eos_token_id,
+            model.config.tts_pad_token_id,
+        ]])
+        tts_embeds = model.talker.text_projection(model.talker.get_text_embeddings()(tts_tokens))
+        codec_suffix = model.talker.get_input_embeddings()(
+            mx.array([[cfg.codec_pad_id, cfg.codec_bos_id]])
+        )
+        role_ids = mx.array(model.tokenizer.encode("<|im_start|>assistant\n"))[None, :3]
+        role_embed = model.talker.text_projection(model.talker.get_text_embeddings()(role_ids))
+        vals = {
+            "tts_bos": tts_embeds[:, 0:1, :],
+            "tts_eos": tts_embeds[:, 1:2, :],
+            "tts_pad": tts_embeds[:, 2:3, :],
+            "codec_pad": codec_suffix[:, :1, :],
+            "codec_bos": codec_suffix[:, 1:, :],
+            "codec_suffix": codec_suffix,
+            "role_embed": role_embed,
+        }
+        mx.eval(*vals.values())
+        static_embeds_box.update(vals)
+        return static_embeds_box
+
+    def _get_or_prepare_talker_prefix(
+        *,
+        mode: str,
+        speaker: Optional[str],
+        language: str,
+        instruct: Optional[str],
+    ) -> tuple[dict[str, Any], bool]:
+        key = make_talker_prefix_key(
+            mode=mode,
+            speaker=speaker,
+            language=language,
+            instruct=instruct,
+        )
+        cached = prefix_cache.get(key)
+        if cached is not None:
+            return cached, True
+
+        cfg = model.config.talker_config
+        st = _get_static_embeds()
+        tts_bos_embed = st["tts_bos"]
+        tts_pad_embed = st["tts_pad"]
+        codec_embed_suffix = st["codec_suffix"]
+        role_embed = st["role_embed"]
+
+        speaker_embed = None
+        if speaker and speaker.lower() in (cfg.spk_id or {}):
+            spk_ids = mx.array([[cfg.spk_id[speaker.lower()]]])
+            speaker_embed = model.talker.get_input_embeddings()(spk_ids)
+
+        language_id = None
+        if language.lower() != "auto" and cfg.codec_language_id:
+            if language.lower() in cfg.codec_language_id:
+                language_id = cfg.codec_language_id[language.lower()]
+        if (
+            language.lower() in ("chinese", "auto")
+            and speaker
+            and speaker.lower() in (cfg.spk_is_dialect or {})
+            and cfg.spk_is_dialect[speaker.lower()]
+        ):
+            dialect = cfg.spk_is_dialect[speaker.lower()]
+            if dialect in (cfg.codec_language_id or {}):
+                language_id = cfg.codec_language_id[dialect]
+
+        if language_id is None:
+            codec_prefill = [cfg.codec_nothink_id, cfg.codec_think_bos_id, cfg.codec_think_eos_id]
+        else:
+            codec_prefill = [
+                cfg.codec_think_id,
+                cfg.codec_think_bos_id,
+                language_id,
+                cfg.codec_think_eos_id,
+            ]
+
+        codec_embed = model.talker.get_input_embeddings()(mx.array([codec_prefill]))
+        if speaker_embed is not None:
+            speaker_embed = speaker_embed.astype(codec_embed.dtype)
+            codec_embed = mx.concatenate(
+                [codec_embed, speaker_embed.reshape(1, 1, -1), codec_embed_suffix],
+                axis=1,
+            )
+        else:
+            codec_embed = mx.concatenate([codec_embed, codec_embed_suffix], axis=1)
+
+        instruct_embed = None
+        if instruct:
+            instruct_text = f"<|im_start|>user\n{instruct}<|im_end|>\n"
+            instruct_ids = mx.array(model.tokenizer.encode(instruct_text))[None, :]
+            instruct_embed = model.talker.text_projection(
+                model.talker.get_text_embeddings()(instruct_ids)
+            )
+
+        pad_count = codec_embed.shape[1] - 2
+        pad_embeds = mx.broadcast_to(tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1]))
+        combined_embed = mx.concatenate([pad_embeds, tts_bos_embed], axis=1) + codec_embed[:, :-1, :]
+
+        if instruct_embed is not None:
+            prefix_embeds = mx.concatenate([instruct_embed, role_embed, combined_embed], axis=1)
+        else:
+            prefix_embeds = mx.concatenate([role_embed, combined_embed], axis=1)
+
+        p_cache = model.talker.make_cache()
+        model.talker(prefix_embeds, mask="causal", cache=p_cache)
+        kv_snaps = snapshot_talker_kv_cache(p_cache)
+        entry = {
+            "kv_snaps": kv_snaps,
+            "prefix_tokens": int(prefix_embeds.shape[1]),
+        }
+        prefix_cache.put(key, entry)
+        return entry, False
+
+    def _generate_custom_voice_cached(
+        *,
+        text: str,
+        speaker: Optional[str],
+        language: str = "auto",
+        instruct: Optional[str] = None,
+        temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        stream: bool = True,
+        streaming_interval: float = 0.16,
+        first_chunk_frames: int = 1,
+    ) -> tuple[bool, Iterator[Any]]:
+        tts_type = str(getattr(model.config, "tts_model_type", "") or "").lower()
+        tts_size = str(getattr(model.config, "tts_model_size", "") or "").lower()
+        if tts_type == "custom_voice":
+            if not speaker or speaker.lower() not in [s.lower() for s in model.supported_speakers]:
+                raise ValueError(
+                    f"Speaker '{speaker}' not supported. Available: {model.supported_speakers}"
+                )
+            if tts_size == "0b6":
+                instruct = None
+            mode = "custom_voice"
+        elif tts_type == "voice_design":
+            if not instruct:
+                raise ValueError("VoiceDesign model requires 'instruct' to describe the voice")
+            speaker = None
+            mode = "voice_design"
+        else:
+            raise ValueError(f"Unsupported tts_model_type for cached instruct path: {tts_type!r}")
+
+        options = model._resolve_generation_options(
+            temperature, max_tokens, top_k, top_p, repetition_penalty
+        )
+        eff_temp = options["temperature"]
+        eff_max_tokens = options["max_tokens"]
+        eff_top_k = options["top_k"]
+        eff_top_p = options["top_p"]
+        eff_rep = options["repetition_penalty"]
+
+        prepared, hit = _get_or_prepare_talker_prefix(
+            mode=mode,
+            speaker=speaker,
+            language=language,
+            instruct=instruct,
+        )
+
+        def _gen() -> Iterator[Any]:
+            st = _get_static_embeds()
+            tts_eos_embed = st["tts_eos"]
+            tts_pad_embed = st["tts_pad"]
+            codec_pad_embed = st["codec_pad"]
+            codec_bos_embed = st["codec_bos"]
+
+            chat_text = f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+            input_ids = mx.array(model.tokenizer.encode(chat_text))[None, :]
+            text_ids = input_ids[:, 3:-5]
+            text_embed = model.talker.text_projection(model.talker.get_text_embeddings()(text_ids))
+            full_text_embed = mx.concatenate([text_embed, tts_eos_embed], axis=1)
+            suffix_embeds = mx.concatenate(
+                [
+                    full_text_embed + codec_pad_embed,
+                    tts_pad_embed + codec_bos_embed,
+                ],
+                axis=1,
+            )
+
+            cache = restore_talker_kv_cache(model.talker, prepared["kv_snaps"])
+            code_cache = None if compiled_code_predictor is not None else model.talker.code_predictor.make_cache()
+            generated_codes: list[Any] = []
+            generated_token_ids: list[int] = []
+            cfg = model.config.talker_config
+            eos_id = cfg.codec_eos_token_id
+
+            if stream:
+                steady_chunk = max(1, int(streaming_interval * 12.5))
+                next_threshold = max(1, min(first_chunk_frames, steady_chunk))
+                decoded_tokens = 0
+                chunk_start_time = time.time()
+                model.speech_tokenizer.decoder.reset_streaming_state()
+
+            input_embeds = suffix_embeds
+            for step in range(eff_max_tokens):
+                # Explicit causal mask on multi-token suffix prefill over non-empty KV cache.
+                mask_arg = "causal" if (step == 0 and input_embeds.shape[1] > 1) else None
+                logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)
+                next_token = _sample_talker_token(
+                    logits,
+                    temperature=eff_temp,
+                    top_k=eff_top_k,
+                    top_p=eff_top_p,
+                    repetition_penalty=eff_rep,
+                    generated_tokens=(generated_token_ids if generated_token_ids else None),
+                )
+                is_eos = next_token[0, 0] == eos_id
+                all_codes, codec_embed = _predict_remaining_codes(
+                    hidden[:, -1:, :],
+                    next_token,
+                    code_cache,
+                    temperature=eff_temp,
+                    top_k=eff_top_k,
+                    top_p=eff_top_p,
+                )
+                input_embeds = tts_pad_embed + codec_embed
+                mx.eval(input_embeds, is_eos, all_codes)
+
+                if is_eos.item():
+                    break
+
+                generated_token_ids.append(int(next_token[0, 0]))
+                generated_codes.append(all_codes)
+
+                if stream and len(generated_codes) - decoded_tokens >= next_threshold:
+                    new_tokens = len(generated_codes) - decoded_tokens
+                    codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
+                    codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
+                    wav = model.speech_tokenizer.decoder.streaming_step(codes_for_decoder)
+                    audio_chunk = wav.squeeze(1)[0]
+                    mx.eval(audio_chunk)
+
+                    decoded_tokens = len(generated_codes)
+                    next_threshold = steady_chunk
+                    chunk_elapsed = time.time() - chunk_start_time
+                    chunk_dur = audio_chunk.shape[0] / model.sample_rate
+                    chunk_rtf = chunk_dur / chunk_elapsed if chunk_elapsed > 0 else 0
+                    yield GenerationResult(
+                        audio=audio_chunk,
+                        samples=audio_chunk.shape[0],
+                        sample_rate=model.sample_rate,
+                        segment_idx=0,
+                        token_count=new_tokens,
+                        audio_duration=format_duration(chunk_dur),
+                        real_time_factor=chunk_rtf,
+                        prompt={
+                            "tokens": new_tokens,
+                            "tokens-per-sec": new_tokens / chunk_elapsed if chunk_elapsed > 0 else 0,
+                        },
+                        audio_samples={
+                            "samples": audio_chunk.shape[0],
+                            "samples-per-sec": audio_chunk.shape[0] / chunk_elapsed if chunk_elapsed > 0 else 0,
+                        },
+                        processing_time_seconds=chunk_elapsed,
+                        peak_memory_usage=mx.get_peak_memory() / 1e9,
+                        is_streaming_chunk=True,
+                    )
+                    chunk_start_time = time.time()
+
+            if stream and generated_codes and len(generated_codes) > decoded_tokens:
+                new_tokens = len(generated_codes) - decoded_tokens
+                codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
+                codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
+                wav = model.speech_tokenizer.decoder.streaming_step(codes_for_decoder)
+                audio_chunk = wav.squeeze(1)[0]
+                mx.eval(audio_chunk)
+                chunk_elapsed = time.time() - chunk_start_time
+                chunk_dur = audio_chunk.shape[0] / model.sample_rate
+                yield GenerationResult(
+                    audio=audio_chunk,
+                    samples=audio_chunk.shape[0],
+                    sample_rate=model.sample_rate,
+                    segment_idx=0,
+                    token_count=new_tokens,
+                    audio_duration=format_duration(chunk_dur),
+                    real_time_factor=chunk_dur / chunk_elapsed if chunk_elapsed > 0 else 0,
+                    prompt={"tokens": new_tokens, "tokens-per-sec": 0},
+                    audio_samples={"samples": audio_chunk.shape[0], "samples-per-sec": 0},
+                    processing_time_seconds=chunk_elapsed,
+                    peak_memory_usage=mx.get_peak_memory() / 1e9,
+                    is_streaming_chunk=True,
+                    is_final_chunk=True,
+                )
+            elif not stream and generated_codes:
+                codes_all = mx.stack(generated_codes, axis=1)
+                audio = model._decode_chunk(codes_all)
+                dur = audio.shape[0] / model.sample_rate
+                yield GenerationResult(
+                    audio=audio,
+                    samples=audio.shape[0],
+                    sample_rate=model.sample_rate,
+                    segment_idx=0,
+                    token_count=len(generated_codes),
+                    audio_duration=format_duration(dur),
+                    real_time_factor=0.0,
+                    prompt={"tokens": len(generated_codes), "tokens-per-sec": 0},
+                    audio_samples={"samples": audio.shape[0], "samples-per-sec": 0},
+                    processing_time_seconds=0.0,
+                    peak_memory_usage=mx.get_peak_memory() / 1e9,
+                )
+
+        return hit, _gen()
 
     def _get_or_prepare_icl_voice(
         cache_key: tuple[Any, ...],
@@ -672,14 +1371,11 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
             effective_max_tokens = min(eff_max_tokens, min_max_tokens)
 
             cache = model.talker.make_cache()
-            code_cache = model.talker.code_predictor.make_cache()
+            code_cache = None if compiled_code_predictor is not None else model.talker.code_predictor.make_cache()
             generated_codes = []
             generated_token_ids = []
             cfg = model.config.talker_config
             eos_id = cfg.codec_eos_token_id
-            suppress_tokens = model._heylook_suppress_tokens or [
-                i for i in range(cfg.vocab_size - 1024, cfg.vocab_size) if i != eos_id
-            ]
             trailing_idx = 0
 
             if stream:
@@ -696,58 +1392,31 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
 
             for _ in range(effective_max_tokens):
                 logits, hidden = model.talker(input_embeds, cache=cache)
-                next_token = model._sample_token(
+                next_token = _sample_talker_token(
                     logits,
                     temperature=eff_temp,
                     top_k=eff_top_k,
                     top_p=eff_top_p,
                     repetition_penalty=eff_rep,
                     generated_tokens=(generated_token_ids if generated_token_ids else None),
-                    suppress_tokens=suppress_tokens,
                 )
                 is_eos = next_token[0, 0] == eos_id
-                code_tokens = [next_token]
-                code_hidden = hidden[:, -1:, :]
-
-                for c in code_cache:
-                    c.keys = None
-                    c.values = None
-                    c.offset = 0
-
-                for code_idx in range(cfg.num_code_groups - 1):
-                    if code_idx == 0:
-                        code_0_embed = model.talker.get_input_embeddings()(next_token)
-                        code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
-                    else:
-                        code_input = model.talker.code_predictor.codec_embedding[code_idx - 1](
-                            code_tokens[-1]
-                        )
-                    code_logits, code_cache, _ = model.talker.code_predictor(
-                        code_input,
-                        cache=code_cache,
-                        generation_step=code_idx,
-                    )
-                    next_code = model._sample_token(
-                        code_logits,
-                        temperature=eff_temp,
-                        top_k=eff_top_k,
-                        top_p=eff_top_p,
-                    )
-                    code_tokens.append(next_code)
-
-                all_codes = mx.concatenate(code_tokens, axis=1)
+                all_codes, codec_embed = _predict_remaining_codes(
+                    hidden[:, -1:, :],
+                    next_token,
+                    code_cache,
+                    temperature=eff_temp,
+                    top_k=eff_top_k,
+                    top_p=eff_top_p,
+                )
                 if trailing_idx < trailing_text_hidden.shape[1]:
                     text_embed = trailing_text_hidden[:, trailing_idx : trailing_idx + 1, :]
                     trailing_idx += 1
                 else:
                     text_embed = tts_pad_embed
 
-                codec_embed = model.talker.get_input_embeddings()(next_token)
-                for i, code in enumerate(code_tokens[1:]):
-                    codec_embed = codec_embed + model.talker.code_predictor.codec_embedding[i](code)
-
                 input_embeds = text_embed + codec_embed
-                mx.eval(input_embeds, is_eos)
+                mx.eval(input_embeds, is_eos, all_codes)
 
                 if is_eos.item():
                     break
@@ -842,9 +1511,12 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         return hit, _gen()
 
     model._heylook_generate_icl_cached = _generate_icl_cached
+    model._heylook_generate_custom_voice_cached = _generate_custom_voice_cached
     info = {
         "applied": True,
         "voice_cache": True,
+        "prefix_cache": True,
+        "compiled_code_predictor": compiled_code_predictor is not None,
         "suppress_preallocated": model._heylook_suppress_tokens is not None,
     }
     model._heylook_audio_runtime = info
