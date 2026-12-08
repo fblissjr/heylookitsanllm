@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.341] - 2026-12-08
+
+Add `TalkerPrefixCache`, a single-graph compiled 15-step residual code predictor, and eager 1-frame chunk-1 streaming for Qwen3-TTS `CustomVoice` and `VoiceDesign` checkpoints (`src/heylook_llm/audio_runtime.py`, `src/heylook_llm/audio_worker.py`, `docs/wiki/architecture_overview.md`, `tests/unit/test_audio.py`, commit `e3ff7e17`):
+- Added `TalkerPrefixCache` (32-entry LRU keyed by `(mode, speaker, language, instruct)`), trimmed copy-on-write Talker KV snapshots (`snapshot_talker_kv_cache` / `restore_talker_kv_cache` with explicit `mask="causal"` suffix prefill), static embedding caching, and pre-allocated GPU `suppress_idx` tensors so repeated clauses and recurring mood instructs skip re-prefilling the static prefix.
+- Added `_build_compiled_code_predictor()` fusing all 15 residual codebook predictor steps, pre-computed static RoPE tables, inline pure-MLX sampling (so `mx.random.state` advances without nested `@mx.compile` barriers), and single-lookup next-step `codec_embed` summation into one `@mx.compile` Metal graph across `CustomVoice`, `VoiceDesign`, and `Base` ICL.
+- Routed `custom_voice` and `voice_design` synthesis and `warm=True` load-time warmup in `audio_worker.py` through `_heylook_generate_custom_voice_cached(..., first_chunk_frames=1)`, emitting an eager 80 ms chunk-1 before switching to steady-state `streaming_interval` chunks and reporting `voice_cache` (`prefix_hit` / `prefix_miss`) telemetry.
+
 ## [2.0.340] - 2026-12-08
 
 Surface active decoding modifiers (`layer_contrast` / DoLa, `loop_contrast` / LoopCD, `cot_thermostat`, `weight_patch`) and draft-skip reasons in both per-request telemetry and the chat UI (`src/heylook_llm/providers/base.py`, `src/heylook_llm/providers/common/{layer_cd,vlm_engine,b1_runner}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/perf_collector.py`, `src/heylook_llm/schema/responses.py`, `frontend/js/{engine,model-config,pages/chat}.js`, `frontend/css/app.css`):
