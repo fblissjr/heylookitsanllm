@@ -104,6 +104,7 @@ on, and both of these found checks that could not.
   `frontend_v3_spec.md` §4, which stays authoritative for the contract
 - [optimization_log.md](./optimization_log.md) -- cross-session performance findings
 - [steering_lab_guide.md](./steering_lab_guide.md) -- standalone MLX Steering & Mechanistic Lab (`apps/steering-lab/`): non-1D operators (Regime A/B, `IF -> THEN`, `S3`), phase/modality masking, six lab instruments (sweeps, token microscope, Chain Lens, geometry, tangent X-Ray), CLI recipes, and shared access gate
+- [loom.md](./loom.md) -- `/loom` spatial multimodal continuation & branching workbench: 50/50 split, Tree/Canvas/Compare views, inline-flow editor, `Weave`/`Voices`/`Slot` modes, capability-gated Arm Recipe lenses, Visual Stage & reticle pins, `.loom.json`, and shortcuts
 - [optloop_guide.md](./optloop_guide.md) -- optloop-lib benchmark harness
 - [mlx_optimization_plan.md](./mlx_optimization_plan.md) -- MLX engine optimization plan (historical)
 
