@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.343] - 2026-12-08
+
+Add reusable `heylook presets sync` CLI and composable Markdown snippet injection (`src/heylook_llm/preset_sync.py`, `src/heylook_llm/cli.py`, `docs/wiki/architecture_overview.md`, `tests/unit/test_preset_sync.py`):
+- Added `src/heylook_llm/preset_sync.py` and `heylook presets sync <paths...>` supporting `.toml`/`.json` manifests, raw or frontmatter `.md`, `.json`, `.zip`, and directories (`--recursive`), with dry-run default, insert-only `--apply`, opt-in `--overwrite`, `--prefix`, `--only`, `--diff` (both prompt and param diffs), `--check`, offline `--list`, `--orphans`, `--pull`, and `--warm-snapshot <model_id>`.
+- Preserved remote sampler overrides (`loop_contrast`, `layer_contrast`, etc.) by sending prompt-only `PUT /v1/presets/{id}` (`update_preset_prompt`) unless `--sync-params` or `--reset-params` is explicitly passed, and defaulting new presets to sparse `params: {}` (validated against live `SamplerParams`).
+- Added composable `--insert-md` block injection supporting explicit markers (`--insert-marker`), paragraph regex anchors (`--insert-after` / `--insert-before`), positional fallbacks (`--insert-at top|bottom|after-first`), `--insert-strict`, and inline targeted specs (`marker:<TOKEN>=<file>`, `after:<REGEX>=<file>`, `before:<REGEX>=<file>`).
+
 ## [2.0.342] - 2026-12-08
 
 Raise `TalkerPrefixCache` default capacity from `32` to `96` entries in `src/heylook_llm/audio_runtime.py` so multi-persona sessions with per-reply `instruct` mood steering stay cached across persona switches without LRU eviction.

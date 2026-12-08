@@ -122,6 +122,20 @@ class _HttpPresetStore:
             {"system_prompt": rec.system_prompt, "params": rec.params},
         )
 
+    def update_preset_prompt(self, preset_id: str, system_prompt: str | None) -> dict[str, Any]:
+        return self._request(
+            "PUT",
+            f"/v1/presets/{urllib.parse.quote(preset_id, safe='')}",
+            {"system_prompt": system_prompt},
+        )
+
+    def warm_preset_snapshot(self, preset_id: str, model_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/presets/{urllib.parse.quote(preset_id, safe='')}/snapshot",
+            {"model_id": model_id},
+        )
+
     def create_message(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/messages", payload)
 
@@ -164,6 +178,11 @@ class _SQLitePresetStore:
             lambda db, conn: db.update_preset(
                 conn, preset_id, system_prompt=rec.system_prompt, params=rec.params
             )
+        )
+
+    def update_preset_prompt(self, preset_id: str, system_prompt: str | None) -> dict[str, Any]:
+        return self._run(
+            lambda db, conn: db.update_preset(conn, preset_id, system_prompt=system_prompt)
         )
 
 
@@ -592,6 +611,213 @@ def _cmd_presets_import(
     )
 
 
+def _cmd_presets_sync(
+    args: argparse.Namespace,
+    *,
+    store: PresetStore | None,
+    existing_presets: list[dict[str, Any]],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    from heylook_llm.preset_sync import (
+        InsertMode,
+        apply_preset_pull,
+        find_orphan_presets,
+        format_sync_diff,
+        load_sync_entries,
+        parse_insert_rule,
+        plan_preset_pull,
+        plan_preset_sync,
+    )
+
+    anchor_flags = [
+        name
+        for name, val in (
+            ("--insert-marker", args.insert_marker),
+            ("--insert-after", args.insert_after),
+            ("--insert-before", args.insert_before),
+        )
+        if val
+    ]
+    if len(anchor_flags) > 1:
+        print(
+            f"Error: specify at most one of --insert-marker, --insert-after, --insert-before (got {', '.join(anchor_flags)}).",
+            file=err,
+        )
+        return 2
+
+    default_mode: InsertMode = args.insert_at
+    default_pattern: str | None = None
+    if args.insert_marker:
+        default_mode = "marker"
+        default_pattern = args.insert_marker
+    elif args.insert_after:
+        default_mode = "after"
+        default_pattern = args.insert_after
+    elif args.insert_before:
+        default_mode = "before"
+        default_pattern = args.insert_before
+
+    try:
+        insert_rules = [
+            parse_insert_rule(
+                spec,
+                default_mode=default_mode,
+                default_pattern=default_pattern,
+                default_fallback=args.insert_at,
+            )
+            for spec in (args.insert_md or [])
+        ]
+        entries = load_sync_entries(
+            [Path(p) for p in args.paths],
+            prefix=args.prefix,
+            only=args.only or None,
+            insert_rules=insert_rules,
+            insert_strict=bool(args.insert_strict),
+            recursive=bool(args.recursive),
+        )
+    except PresetFormatError as exc:
+        print(f"Error: {exc}", file=err)
+        return 1
+
+    if args.list_only:
+        for e in entries:
+            grp = f" [{e.group}]" if e.group else ""
+            desc = f" -- {e.description}" if e.description else ""
+            p_info = f" (params={len(e.params)})" if e.params else ""
+            print(f"{e.target_name:<28}{grp} {e.source_label}{p_info}{desc}", file=out)
+        return 0
+
+    if store is None:
+        print("Error: preset store not available.", file=err)
+        return 1
+
+    # Pull mode: remote heylook -> local files
+    if args.pull:
+        pull_actions = plan_preset_pull(entries, existing_presets)
+        if args.apply:
+            apply_preset_pull(pull_actions)
+        counts = {"update_local": 0, "unchanged": 0, "missing_remote": 0, "unwritable": 0}
+        mode_label = "PULLED" if args.apply else "PULL DRY-RUN"
+        for pa in pull_actions:
+            counts[pa.action] = counts.get(pa.action, 0) + 1
+            extra = f" ({pa.reason})" if pa.reason else ""
+            print(f"  {pa.action:<14} {pa.entry.target_name:<28} -> {pa.entry.source_label}{extra}", file=out)
+            if args.diff and pa.prompt_diff:
+                for dl in pa.prompt_diff:
+                    print(f"    {dl}", file=out)
+        print(
+            f"\n[{mode_label}] update_local={counts['update_local']} unchanged={counts['unchanged']} "
+            f"missing_remote={counts['missing_remote']} unwritable={counts['unwritable']} total={len(pull_actions)}",
+            file=out,
+        )
+        if args.check and (counts["update_local"] or counts["missing_remote"] or counts["unwritable"]):
+            return 1
+        return 0
+
+    # Push mode: local -> remote heylook
+    actions = plan_preset_sync(
+        entries,
+        existing_presets,
+        overwrite=bool(args.overwrite),
+        sync_params=bool(args.sync_params),
+        reset_params=bool(args.reset_params),
+    )
+
+    warmed_ids: list[tuple[str, str]] = []
+    if args.apply:
+        for act in actions:
+            try:
+                if act.action == "create":
+                    created = store.create_preset(
+                        PresetRecord(
+                            name=act.entry.target_name,
+                            system_prompt=act.new_system_prompt,
+                            params=act.new_params,
+                        )
+                    )
+                    if isinstance(created, dict) and created.get("id"):
+                        act.remote_id = str(created["id"])
+                        warmed_ids.append((act.remote_id, act.entry.target_name))
+                elif act.action == "update" and args.overwrite:
+                    if not act.remote_id:
+                        raise StoreError(f"Cannot update {act.entry.target_name!r}: missing remote id")
+                    if not act.update_params and hasattr(store, "update_preset_prompt"):
+                        store.update_preset_prompt(act.remote_id, act.new_system_prompt)  # type: ignore[attr-defined]
+                    else:
+                        store.update_preset(
+                            act.remote_id,
+                            PresetRecord(
+                                name=act.entry.target_name,
+                                system_prompt=act.new_system_prompt,
+                                params=act.new_params,
+                            ),
+                        )
+                    warmed_ids.append((act.remote_id, act.entry.target_name))
+            except StoreError as exc:
+                print(f"Error syncing {act.entry.target_name!r}: {exc}", file=err)
+                return 1
+
+    counts = {"create": 0, "update": 0, "skip_existing": 0, "unchanged": 0}
+    mode_label = "APPLIED" if args.apply else "DRY-RUN"
+    for act in actions:
+        counts[act.action] = counts.get(act.action, 0) + 1
+        meta_parts: list[str] = []
+        if act.action == "create" and act.new_params:
+            meta_parts.append(f"params={len(act.new_params)}")
+        elif act.update_params and act.param_diffs:
+            meta_parts.append(f"param_diffs={len(act.param_diffs)}")
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        print(f"  {act.action:<13} {act.entry.target_name:<28} <- {act.entry.source_label}{meta_str}", file=out)
+        if args.diff:
+            diff_text = format_sync_diff(act)
+            if diff_text:
+                print(diff_text, file=out)
+
+    if args.apply and args.warm_snapshot and warmed_ids:
+        warm_fn = getattr(store, "warm_preset_snapshot", None)
+        if not callable(warm_fn):
+            print("Warning: --warm-snapshot requires an HTTP heylook server (skipped in SQLite mode).", file=err)
+        else:
+            for pid, pname in warmed_ids:
+                try:
+                    snap = warm_fn(pid, args.warm_snapshot)
+                    print(
+                        f"  snapshot      {pname:<28} -> {snap.get('tokens', '?')} tok ({args.warm_snapshot})",
+                        file=out,
+                    )
+                except StoreError as exc:
+                    print(f"Warning: snapshot warm failed for {pname!r}: {exc}", file=err)
+
+    orphans: list[dict[str, Any]] = []
+    if args.orphans:
+        eff_prefix = (args.prefix or "").strip()
+        if not eff_prefix and entries:
+            # Infer shared prefix from manifest-prefixed entries when --prefix was omitted.
+            sample = entries[0]
+            if sample.target_name != sample.name and sample.target_name.endswith(sample.name):
+                eff_prefix = sample.target_name[: -len(sample.name)]
+        if not eff_prefix:
+            print("Note: --orphans requires --prefix (or a manifest prefix) to scope remote presets.", file=err)
+        else:
+            orphans = find_orphan_presets(entries, existing_presets, prefix=eff_prefix)
+            if orphans:
+                print(f"\nOrphan remote presets matching prefix {eff_prefix!r}:", file=out)
+                for p in orphans:
+                    print(f"  orphan        {p['name']:<28} (id={p.get('id', '?')})", file=out)
+
+    print(
+        f"\n[{mode_label}] create={counts['create']} update={counts['update']} "
+        f"skip_existing={counts['skip_existing']} unchanged={counts['unchanged']} total={len(actions)}",
+        file=out,
+    )
+    if counts["skip_existing"] > 0:
+        print("  (pass --overwrite to update existing remote presets)", file=out)
+    if args.check and (counts["create"] or counts["update"] or counts["skip_existing"] or orphans):
+        return 1
+    return 0
+
+
 def _cmd_presets_assist(
     args: argparse.Namespace,
     store: PresetStore,
@@ -817,6 +1043,103 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("-y", "--yes", action="store_true", help="Apply without interactive confirmation")
     imp.add_argument("--new-only", action="store_true", help="Import only new presets; skip existing names")
     imp.add_argument("--diff", action="store_true", help="Show summary and before/after diffs without writing")
+
+    sync = presets_sub.add_parser(
+        "sync",
+        help="Sync tracked prompt files or a .toml/.json manifest against heylook /v1/presets (insert-only by default)",
+        parents=[conn],
+    )
+    sync.add_argument(
+        "paths",
+        nargs="+",
+        help="Manifest (.toml/.json), preset .md/.json/.zip file(s), or prompt directory",
+    )
+    sync.add_argument("--apply", action="store_true", help="Execute planned writes (default: dry-run)")
+    sync.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow PUT updates to existing remote presets (default: create missing presets only)",
+    )
+    sync.add_argument("--diff", action="store_true", help="Print unified prompt and param diffs")
+    sync.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit 1 if any preset is missing or differs from the server (CI/drift guard)",
+    )
+    sync.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="List resolved local preset entries offline without contacting the server",
+    )
+    sync.add_argument(
+        "--prefix",
+        default=None,
+        help="Optional target preset name prefix (e.g. 'h3app_', 'th_'; overrides manifest prefix)",
+    )
+    sync.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="Filter by preset name or group (repeatable or comma-separated)",
+    )
+    sync.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recurse into subdirectories when syncing a directory path",
+    )
+    sync.add_argument(
+        "--sync-params",
+        action="store_true",
+        help="Also sync params on existing presets (default: PUT updates system_prompt only so remote sampler knobs are preserved)",
+    )
+    sync.add_argument(
+        "--reset-params",
+        action="store_true",
+        help="Reset existing remote presets' params to each local entry's declared params (empty dict if none)",
+    )
+    sync.add_argument(
+        "--orphans",
+        action="store_true",
+        help="List remote presets matching --prefix that are not in the local catalog",
+    )
+    sync.add_argument(
+        "--pull",
+        action="store_true",
+        help="Pull remote system_prompt edits back into local source files (dry-run unless --apply)",
+    )
+    sync.add_argument(
+        "--warm-snapshot",
+        default=None,
+        metavar="MODEL_ID",
+        help="After --apply, call POST /v1/presets/{id}/snapshot for created/updated presets on MODEL_ID",
+    )
+    sync.add_argument(
+        "--insert-md",
+        action="append",
+        default=[],
+        metavar="SPEC_OR_PATH",
+        help=(
+            "Insert a Markdown snippet into synced system prompts (repeatable). "
+            "Pass a plain file path (uses --insert-marker/--insert-after/--insert-before/--insert-at) "
+            "or inline 'marker:<TOKEN>=<file>', 'after:<REGEX>=<file>', 'before:<REGEX>=<file>', "
+            "'top=<file>', 'bottom=<file>', or 'after-first=<file>'"
+        ),
+    )
+    sync.add_argument("--insert-marker", default=None, help="Exact marker token to replace with --insert-md")
+    sync.add_argument("--insert-after", default=None, help="Regex matching the paragraph to insert --insert-md after")
+    sync.add_argument("--insert-before", default=None, help="Regex matching the paragraph to insert --insert-md before")
+    sync.add_argument(
+        "--insert-at",
+        choices=["top", "bottom", "after-first"],
+        default="after-first",
+        help="Default/fallback placement for --insert-md when no marker/regex matches (default: after-first)",
+    )
+    sync.add_argument(
+        "--insert-strict",
+        action="store_true",
+        help="Fail instead of falling back to --insert-at when --insert-marker/--insert-after/--insert-before does not match",
+    )
 
     assist = presets_sub.add_parser(
         "assist",
@@ -1051,6 +1374,9 @@ def main(
         parser.print_help(err_stream)
         return 2
 
+    if args.action == "sync" and getattr(args, "list_only", False):
+        return _cmd_presets_sync(args, store=None, existing_presets=[], out=out_stream, err=err_stream)
+
     try:
         if store is None:
             active_store, current_presets = _open_store(
@@ -1078,6 +1404,14 @@ def main(
             out=out_stream,
             err=err_stream,
             input_fn=input_fn,
+        )
+    if args.action == "sync":
+        return _cmd_presets_sync(
+            args,
+            store=active_store,
+            existing_presets=current_presets,
+            out=out_stream,
+            err=err_stream,
         )
     if args.action == "assist":
         return _cmd_presets_assist(

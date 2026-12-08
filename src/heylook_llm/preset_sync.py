@@ -1,0 +1,818 @@
+# src/heylook_llm/preset_sync.py
+"""Reusable client preset sync engine for `heylook presets sync`.
+
+Zero MLX/torch imports (stdlib + ``preset_io.py``). Syncs tracked system-prompt
+files (raw ``.md``, frontmatter ``.md``, ``.json``, ``.zip``, directories, or
+``.toml``/``.json`` manifests) against a running ``heylookllm`` server or local
+SQLite store.
+
+Design guarantees:
+1. **Insert-only by default**: ``--apply`` creates missing presets (``POST``)
+   and skips existing ones (``skip_existing``) unless ``--overwrite`` is passed.
+2. **Never strips remote sampler keys**: ``PUT`` sends only ``system_prompt``
+   unless ``--sync-params`` or ``--reset-params`` is explicitly passed, so
+   remote sampler overrides (including ``loop_contrast`` / ``layer_contrast``)
+   and ``heylook``'s sparse-preset cascade stay intact.
+3. **Composable Markdown block insertion**: inject one or more reusable ``.md``
+   snippets between paragraphs/sections using explicit markers
+   (``--insert-marker``), regex anchors (``--insert-after`` / ``--insert-before``),
+   positional anchors (``top`` / ``bottom`` / ``after-first``), or inline
+   targeted specs (``after:^## Rules=extra.md``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import difflib
+import json
+from pathlib import Path
+import re
+import tomllib
+from typing import Any, Literal, Sequence
+
+from heylook_llm.preset_io import (
+    ParamDiff,
+    PresetFormatError,
+    PresetRecord,
+    diff_preset,
+    load_presets_from_paths,
+    normalize_params,
+    normalize_prompt,
+    parse_preset_markdown,
+    serialize_preset_json,
+    serialize_preset_markdown,
+)
+
+InsertMode = Literal["marker", "after", "before", "top", "bottom", "after-first"]
+FallbackPosition = Literal["top", "bottom", "after-first"]
+
+_FENCED_TEXT_RE = re.compile(r"```text\s*\n(.*?)```", re.DOTALL)
+_INLINE_SPEC_RE = re.compile(
+    r"^(?P<mode>marker|after|before|top|bottom|after-first)(?::(?P<pattern>[^=]+))?=(?P<path>.+)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class InsertRule:
+    """One Markdown snippet injection rule applied to synced system prompts."""
+
+    mode: InsertMode
+    content: str
+    source_path: str
+    pattern: str | None = None
+    fallback: FallbackPosition = "after-first"
+
+
+@dataclass(frozen=True)
+class SyncPresetEntry:
+    """One local preset entry resolved from a manifest or direct file path."""
+
+    name: str
+    target_name: str
+    system_prompt: str | None
+    params: dict[str, Any] = field(default_factory=dict)
+    group: str = ""
+    description: str = ""
+    source_path: Path | None = None
+    source_label: str = ""
+    source_kind: Literal["raw_md", "frontmatter_md", "json", "zip"] = "raw_md"
+    fenced_block_index: int | None = None
+    has_insert_rules: bool = False
+
+    def to_record(self) -> PresetRecord:
+        return PresetRecord(
+            name=self.target_name,
+            system_prompt=self.system_prompt,
+            params=dict(self.params),
+        )
+
+
+@dataclass
+class SyncAction:
+    """Planned or applied push sync action for one preset."""
+
+    entry: SyncPresetEntry
+    action: Literal["create", "update", "skip_existing", "unchanged"]
+    remote_id: str | None
+    old_system_prompt: str | None
+    new_system_prompt: str | None
+    old_params: dict[str, Any]
+    new_params: dict[str, Any]
+    update_params: bool
+    prompt_changed: bool
+    param_diffs: tuple[ParamDiff, ...] = ()
+    prompt_diff: tuple[str, ...] = ()
+
+
+@dataclass
+class PullAction:
+    """Planned or applied pull action (remote heylook preset -> local file)."""
+
+    entry: SyncPresetEntry
+    action: Literal["update_local", "unchanged", "missing_remote", "unwritable"]
+    reason: str = ""
+    remote_id: str | None = None
+    old_system_prompt: str | None = None
+    new_system_prompt: str | None = None
+    prompt_diff: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Markdown block insertion
+# ---------------------------------------------------------------------------
+
+
+def read_insert_markdown(path: str | Path) -> str:
+    """Read and normalize a Markdown snippet file for prompt injection."""
+    fp = Path(path).expanduser()
+    if not fp.is_file():
+        raise PresetFormatError(f"Insert markdown file not found: {path}")
+    text = fp.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise PresetFormatError(f"Insert markdown file is empty: {path}")
+    return text
+
+
+def parse_insert_rule(
+    spec: str,
+    *,
+    default_mode: InsertMode = "after-first",
+    default_pattern: str | None = None,
+    default_fallback: FallbackPosition = "after-first",
+    base_dir: Path | None = None,
+) -> InsertRule:
+    """Parse one ``--insert-md`` argument into a validated ``InsertRule``.
+
+    Accepts either a plain file path (inheriting ``default_mode`` /
+    ``default_pattern``) or an inline targeted spec:
+      - ``marker:<!-- INSERT -->=snippet.md``
+      - ``after:^## Rules=snippet.md``
+      - ``before:^## Output=snippet.md``
+      - ``top=snippet.md`` / ``bottom=snippet.md`` / ``after-first=snippet.md``
+    """
+    raw = spec.strip()
+    if not raw:
+        raise PresetFormatError("Empty --insert-md specification")
+
+    mode: InsertMode = default_mode
+    pattern: str | None = default_pattern
+    path_str = raw
+
+    m = _INLINE_SPEC_RE.match(raw)
+    if m:
+        parsed_mode = m.group("mode").lower()
+        parsed_pat = m.group("pattern")
+        path_str = m.group("path").strip()
+        if parsed_mode in ("marker", "after", "before"):
+            if not parsed_pat:
+                raise PresetFormatError(
+                    f"--insert-md mode '{parsed_mode}' requires a pattern: '{parsed_mode}:<pattern>=<path>'"
+                )
+            mode = parsed_mode  # type: ignore[assignment]
+            pattern = parsed_pat
+        else:
+            if parsed_pat:
+                raise PresetFormatError(
+                    f"--insert-md mode '{parsed_mode}' does not take a pattern: use '{parsed_mode}=<path>'"
+                )
+            mode = parsed_mode  # type: ignore[assignment]
+            pattern = None
+
+    if mode in ("after", "before") and pattern:
+        try:
+            re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+        except re.error as exc:
+            raise PresetFormatError(f"Invalid regex in --insert-md ({pattern!r}): {exc}") from None
+
+    fp = Path(path_str).expanduser()
+    if not fp.is_absolute() and base_dir is not None and not fp.is_file():
+        candidate = base_dir / fp
+        if candidate.is_file():
+            fp = candidate
+
+    content = read_insert_markdown(fp)
+    return InsertRule(
+        mode=mode,
+        content=content,
+        source_path=str(fp),
+        pattern=pattern,
+        fallback=default_fallback,
+    )
+
+
+def _insert_at_position(paragraphs: list[str], block: str, position: FallbackPosition) -> list[str]:
+    out = list(paragraphs)
+    if position == "top":
+        out.insert(0, block)
+    elif position == "bottom":
+        out.append(block)
+    else:
+        # after-first
+        out.insert(min(1, len(out)), block)
+    return out
+
+
+def apply_insert_rule(
+    system_prompt: str | None,
+    rule: InsertRule,
+    *,
+    strict: bool = False,
+) -> str:
+    """Apply a single ``InsertRule`` to ``system_prompt`` with clean blank-line padding."""
+    block = rule.content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    base = (system_prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not block:
+        return base
+    if not base:
+        if strict and rule.mode in ("marker", "after", "before"):
+            raise PresetFormatError(
+                f"Cannot match insert rule ({rule.mode}: {rule.pattern!r}) against empty prompt"
+            )
+        return block
+
+    if rule.mode == "marker":
+        assert rule.pattern is not None
+        if rule.pattern in base:
+            idx = base.index(rule.pattern)
+            before = base[:idx].rstrip()
+            after = base[idx + len(rule.pattern) :].lstrip()
+            parts = [p for p in (before, block, after) if p]
+            return "\n\n".join(parts)
+        if strict:
+            raise PresetFormatError(
+                f"Insert marker {rule.pattern!r} not found in system prompt (source: {rule.source_path})"
+            )
+        paragraphs = re.split(r"\n{2,}", base)
+        return "\n\n".join(_insert_at_position(paragraphs, block, rule.fallback))
+
+    paragraphs = re.split(r"\n{2,}", base)
+    if rule.mode in ("after", "before"):
+        assert rule.pattern is not None
+        regex = re.compile(rule.pattern, re.IGNORECASE | re.MULTILINE)
+        target_idx = next((i for i, p in enumerate(paragraphs) if regex.search(p)), None)
+        if target_idx is None:
+            if strict:
+                raise PresetFormatError(
+                    f"Insert regex {rule.pattern!r} matched no paragraph (source: {rule.source_path})"
+                )
+            return "\n\n".join(_insert_at_position(paragraphs, block, rule.fallback))
+        insert_at = target_idx + 1 if rule.mode == "after" else target_idx
+        paragraphs.insert(insert_at, block)
+        return "\n\n".join(paragraphs)
+
+    return "\n\n".join(_insert_at_position(paragraphs, block, rule.mode))
+
+
+def apply_insert_rules(
+    system_prompt: str | None,
+    rules: Sequence[InsertRule],
+    *,
+    strict: bool = False,
+) -> str | None:
+    if not rules:
+        return normalize_prompt(system_prompt)
+    result: str | None = system_prompt
+    for rule in rules:
+        result = apply_insert_rule(result, rule, strict=strict)
+    return normalize_prompt(result)
+
+
+# ---------------------------------------------------------------------------
+# Catalog / Manifest loading
+# ---------------------------------------------------------------------------
+
+
+def format_target_name(name: str, prefix: str = "") -> str:
+    """Apply an optional namespace prefix idempotently (never double-prefixes)."""
+    clean_name = name.strip()
+    clean_prefix = prefix.strip()
+    if not clean_prefix:
+        return clean_name
+    if clean_name.lower().startswith(clean_prefix.lower()):
+        return clean_name
+    return f"{clean_prefix}{clean_name}"
+
+
+def _has_yaml_frontmatter(text: str) -> bool:
+    norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return norm.startswith("---\n") and ("\n---\n" in norm[4:] or norm[4:].endswith("\n---"))
+
+
+def _read_fenced_block(raw_text: str, index: int, *, label: str) -> str:
+    blocks = [m.group(1).strip() for m in _FENCED_TEXT_RE.finditer(raw_text)]
+    if index < 0 or index >= len(blocks):
+        raise PresetFormatError(
+            f"{label}: expected ```text block index {index}, found {len(blocks)}"
+        )
+    return blocks[index]
+
+
+def _is_manifest_file(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    if suffix == ".toml":
+        return True
+    if suffix == ".json":
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8").lstrip("\ufeff"))
+        except Exception:
+            return False
+        return isinstance(raw, dict) and isinstance(raw.get("presets"), list) and "name" not in raw
+    return False
+
+
+def _load_manifest_entries(
+    manifest_path: Path,
+    *,
+    cli_prefix: str | None,
+    cli_insert_rules: Sequence[InsertRule],
+    insert_strict: bool,
+) -> list[SyncPresetEntry]:
+    suffix = manifest_path.suffix.lower()
+    base_dir = manifest_path.parent
+    try:
+        if suffix == ".toml":
+            data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            data = json.loads(manifest_path.read_text(encoding="utf-8").lstrip("\ufeff"))
+    except Exception as exc:
+        raise PresetFormatError(f"Failed to parse manifest {manifest_path}: {exc}") from None
+
+    if not isinstance(data, dict) or not isinstance(data.get("presets"), list):
+        raise PresetFormatError(f"Manifest {manifest_path} must define a 'presets' list")
+
+    manifest_prefix = str(data.get("prefix") or "").strip()
+    eff_prefix = manifest_prefix if cli_prefix is None else cli_prefix.strip()
+    default_params = normalize_params(data.get("default_params"), validate=True)
+
+    entries: list[SyncPresetEntry] = []
+    for idx, item in enumerate(data["presets"]):
+        if not isinstance(item, dict):
+            raise PresetFormatError(f"{manifest_path}: presets[{idx}] must be a table/object")
+        raw_name = str(item.get("name") or "").strip()
+        raw_path = str(item.get("path") or "").strip()
+        if not raw_name:
+            raise PresetFormatError(f"{manifest_path}: presets[{idx}] missing non-empty 'name'")
+        if not raw_path:
+            raise PresetFormatError(f"{manifest_path}: presets[{idx}] ({raw_name!r}) missing 'path'")
+
+        fp = Path(raw_path).expanduser()
+        if not fp.is_absolute():
+            fp = (base_dir / fp).resolve()
+        if not fp.is_file():
+            raise PresetFormatError(f"{manifest_path}: prompt file not found for {raw_name!r}: {raw_path}")
+
+        fenced_idx = item.get("fenced_block_index")
+        if fenced_idx is not None:
+            if isinstance(fenced_idx, bool) or not isinstance(fenced_idx, int):
+                raise PresetFormatError(f"{manifest_path}: fenced_block_index for {raw_name!r} must be an integer")
+
+        raw_text = fp.read_text(encoding="utf-8")
+        file_params: dict[str, Any] = {}
+        source_kind: Literal["raw_md", "frontmatter_md", "json", "zip"] = "raw_md"
+        if fenced_idx is not None:
+            prompt_text: str | None = _read_fenced_block(raw_text, fenced_idx, label=str(fp))
+        elif fp.suffix.lower() == ".json":
+            rec = load_presets_from_paths([fp], validate_params=True)[0]
+            prompt_text = rec.system_prompt
+            file_params = dict(rec.params)
+            source_kind = "json"
+        elif _has_yaml_frontmatter(raw_text):
+            rec = parse_preset_markdown(raw_text, fallback_name=raw_name, validate_params=True)
+            prompt_text = rec.system_prompt
+            file_params = dict(rec.params)
+            source_kind = "frontmatter_md"
+        else:
+            prompt_text = normalize_prompt(raw_text.strip())
+            source_kind = "raw_md"
+
+        entry_rules: list[InsertRule] = []
+        raw_entry_inserts = item.get("insert_md")
+        if isinstance(raw_entry_inserts, str) and raw_entry_inserts.strip():
+            entry_rules.append(parse_insert_rule(raw_entry_inserts, base_dir=base_dir))
+        elif isinstance(raw_entry_inserts, list):
+            for spec in raw_entry_inserts:
+                entry_rules.append(parse_insert_rule(str(spec), base_dir=base_dir))
+        all_rules = [*entry_rules, *cli_insert_rules]
+        prompt_text = apply_insert_rules(prompt_text, all_rules, strict=insert_strict)
+
+        explicit_params = normalize_params(item.get("params"), validate=True)
+        merged_params = {**default_params, **file_params, **explicit_params}
+
+        entries.append(
+            SyncPresetEntry(
+                name=raw_name,
+                target_name=format_target_name(raw_name, eff_prefix),
+                system_prompt=prompt_text,
+                params=merged_params,
+                group=str(item.get("group") or "").strip(),
+                description=str(item.get("description") or "").strip(),
+                source_path=fp,
+                source_label=raw_path,
+                source_kind=source_kind,
+                fenced_block_index=fenced_idx,
+                has_insert_rules=bool(all_rules),
+            )
+        )
+    return entries
+
+
+def _load_direct_file_entries(
+    path: Path,
+    *,
+    prefix: str,
+    insert_rules: Sequence[InsertRule],
+    insert_strict: bool,
+    recursive: bool,
+) -> list[SyncPresetEntry]:
+    if not path.exists():
+        raise PresetFormatError(f"Path not found: {path}")
+
+    files: list[Path]
+    if path.is_dir():
+        pattern = "**/*" if recursive else "*"
+        files = sorted(
+            p for p in path.glob(pattern)
+            if p.is_file() and p.suffix.lower() in (".md", ".markdown", ".json")
+        )
+        if not files:
+            raise PresetFormatError(f"No .md or .json preset files found in directory: {path}")
+    else:
+        files = [path]
+
+    entries: list[SyncPresetEntry] = []
+    for f in files:
+        if f.suffix.lower() == ".zip":
+            recs = load_presets_from_paths([f], validate_params=True)
+            for rec in recs:
+                prompt_text = apply_insert_rules(rec.system_prompt, insert_rules, strict=insert_strict)
+                entries.append(
+                    SyncPresetEntry(
+                        name=rec.name,
+                        target_name=format_target_name(rec.name, prefix),
+                        system_prompt=prompt_text,
+                        params=dict(rec.params),
+                        source_path=None,
+                        source_label=f"{f.name}:{rec.name}",
+                        source_kind="zip",
+                        has_insert_rules=bool(insert_rules),
+                    )
+                )
+            continue
+
+        raw_text = f.read_text(encoding="utf-8")
+        is_json = f.suffix.lower() == ".json"
+        has_fm = (not is_json) and _has_yaml_frontmatter(raw_text)
+        rec = load_presets_from_paths([f], validate_params=True)[0]
+        prompt_text = apply_insert_rules(rec.system_prompt, insert_rules, strict=insert_strict)
+        group = f.parent.name if path.is_dir() and f.parent != path else ""
+        entries.append(
+            SyncPresetEntry(
+                name=rec.name,
+                target_name=format_target_name(rec.name, prefix),
+                system_prompt=prompt_text,
+                params=dict(rec.params),
+                group=group,
+                source_path=f.resolve(),
+                source_label=str(f),
+                source_kind="json" if is_json else ("frontmatter_md" if has_fm else "raw_md"),
+                has_insert_rules=bool(insert_rules),
+            )
+        )
+    return entries
+
+
+def load_sync_entries(
+    paths: Sequence[Path],
+    *,
+    prefix: str | None = None,
+    only: Sequence[str] | None = None,
+    insert_rules: Sequence[InsertRule] = (),
+    insert_strict: bool = False,
+    recursive: bool = False,
+) -> list[SyncPresetEntry]:
+    """Load, compose, filter, and deduplicate preset entries for sync."""
+    if not paths:
+        raise PresetFormatError("Provide at least one manifest (.toml/.json), file, or directory")
+
+    entries: list[SyncPresetEntry] = []
+    for raw_p in paths:
+        p = Path(raw_p).expanduser()
+        if not p.exists():
+            raise PresetFormatError(f"Path not found: {p}")
+        if p.is_file() and _is_manifest_file(p):
+            entries.extend(
+                _load_manifest_entries(
+                    p,
+                    cli_prefix=prefix,
+                    cli_insert_rules=insert_rules,
+                    insert_strict=insert_strict,
+                )
+            )
+        else:
+            entries.extend(
+                _load_direct_file_entries(
+                    p,
+                    prefix=(prefix or "").strip(),
+                    insert_rules=insert_rules,
+                    insert_strict=insert_strict,
+                    recursive=recursive,
+                )
+            )
+
+    if only:
+        tokens = {
+            tok.strip().lower()
+            for item in only
+            for tok in item.split(",")
+            if tok.strip()
+        }
+        known = (
+            {e.name.lower() for e in entries}
+            | {e.target_name.lower() for e in entries}
+            | {e.group.lower() for e in entries if e.group}
+        )
+        unknown = sorted(tokens - known)
+        if unknown:
+            raise PresetFormatError(
+                f"Unknown --only selector(s) {unknown}; valid names/groups: {sorted(known)}"
+            )
+        entries = [
+            e
+            for e in entries
+            if e.name.lower() in tokens
+            or e.target_name.lower() in tokens
+            or (e.group and e.group.lower() in tokens)
+        ]
+
+    if not entries:
+        raise PresetFormatError("No preset entries matched")
+
+    seen: dict[str, str] = {}
+    for e in entries:
+        key = e.target_name.lower()
+        if key in seen:
+            raise PresetFormatError(
+                f"Duplicate target preset name {e.target_name!r} ({seen[key]} and {e.source_label})"
+            )
+        seen[key] = e.source_label
+
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Push sync planning, orphan detection, and pull planning
+# ---------------------------------------------------------------------------
+
+
+def find_remote_preset(remote_presets: Sequence[dict[str, Any]], target_name: str) -> dict[str, Any] | None:
+    """Match a remote preset by exact name first, then case-insensitive fallback."""
+    for p in remote_presets:
+        if p.get("name") == target_name:
+            return p
+    low = target_name.lower()
+    for p in remote_presets:
+        if str(p.get("name") or "").lower() == low:
+            return p
+    return None
+
+
+def plan_preset_sync(
+    entries: Sequence[SyncPresetEntry],
+    remote_presets: Sequence[dict[str, Any]],
+    *,
+    overwrite: bool = False,
+    sync_params: bool = False,
+    reset_params: bool = False,
+) -> list[SyncAction]:
+    """Plan idempotent create/update/skip_existing/unchanged actions."""
+    manage_params = bool(sync_params or reset_params)
+    actions: list[SyncAction] = []
+
+    for entry in entries:
+        remote = find_remote_preset(remote_presets, entry.target_name)
+        old_sys = normalize_prompt((remote or {}).get("system_prompt"))
+        old_params = {
+            k: v for k, v in ((remote or {}).get("params") or {}).items() if v is not None
+        }
+
+        new_sys = normalize_prompt(entry.system_prompt)
+        if remote is None:
+            new_params = dict(entry.params)
+        elif reset_params:
+            new_params = dict(entry.params)
+        elif sync_params:
+            new_params = dict(entry.params)
+        else:
+            # Prompt-only sync: leave remote params untouched (omitted from PUT body).
+            new_params = dict(old_params)
+
+        if remote is None:
+            prompt_diff = tuple(
+                difflib.unified_diff(
+                    [],
+                    (new_sys or "").splitlines(),
+                    fromfile=f"remote/{entry.target_name} (new)",
+                    tofile=f"local/{entry.source_label}",
+                    lineterm="",
+                    n=3,
+                )
+            )
+            param_diffs = tuple(
+                ParamDiff(key=k, before=None, after=new_params[k], kind="added")
+                for k in sorted(new_params)
+            )
+            actions.append(
+                SyncAction(
+                    entry=entry,
+                    action="create",
+                    remote_id=None,
+                    old_system_prompt=None,
+                    new_system_prompt=new_sys,
+                    old_params={},
+                    new_params=new_params,
+                    update_params=True,
+                    prompt_changed=new_sys is not None,
+                    param_diffs=param_diffs,
+                    prompt_diff=prompt_diff,
+                )
+            )
+            continue
+
+        probe_rec = PresetRecord(
+            name=entry.target_name,
+            system_prompt=new_sys,
+            params=new_params if manage_params else old_params,
+        )
+        changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
+        if not changed:
+            action: Literal["create", "update", "skip_existing", "unchanged"] = "unchanged"
+        else:
+            action = "update" if overwrite else "skip_existing"
+
+        actions.append(
+            SyncAction(
+                entry=entry,
+                action=action,
+                remote_id=str(remote["id"]) if remote.get("id") else None,
+                old_system_prompt=old_sys,
+                new_system_prompt=new_sys,
+                old_params=old_params,
+                new_params=new_params,
+                update_params=manage_params,
+                prompt_changed=prompt_changed,
+                param_diffs=p_diffs,
+                prompt_diff=prompt_diff,
+            )
+        )
+
+    return actions
+
+
+def format_sync_diff(act: SyncAction) -> str:
+    """Format both param and system_prompt diffs for one SyncAction."""
+    lines: list[str] = []
+    if act.param_diffs:
+        lines.append("  Params:")
+        for d in act.param_diffs:
+            if d.kind == "added":
+                lines.append(f"    + {d.key}: {json.dumps(d.after)}")
+            elif d.kind == "removed":
+                lines.append(f"    - {d.key}: {json.dumps(d.before)}")
+            else:
+                lines.append(f"    - {d.key}: {json.dumps(d.before)}")
+                lines.append(f"    + {d.key}: {json.dumps(d.after)}")
+    if act.prompt_diff:
+        lines.append("  System prompt:")
+        for dl in act.prompt_diff:
+            lines.append(f"    {dl}")
+    return "\n".join(lines)
+
+
+def find_orphan_presets(
+    entries: Sequence[SyncPresetEntry],
+    remote_presets: Sequence[dict[str, Any]],
+    *,
+    prefix: str,
+) -> list[dict[str, Any]]:
+    """Return remote presets matching ``prefix`` that are absent from ``entries``."""
+    clean_prefix = prefix.strip()
+    if not clean_prefix:
+        return []
+    low_prefix = clean_prefix.lower()
+    planned = {e.target_name.lower() for e in entries}
+    return [
+        p
+        for p in remote_presets
+        if str(p.get("name") or "").lower().startswith(low_prefix)
+        and str(p.get("name") or "").lower() not in planned
+    ]
+
+
+def plan_preset_pull(
+    entries: Sequence[SyncPresetEntry],
+    remote_presets: Sequence[dict[str, Any]],
+) -> list[PullAction]:
+    """Plan pulling remote ``system_prompt`` edits back into local source files."""
+    actions: list[PullAction] = []
+    for entry in entries:
+        remote = find_remote_preset(remote_presets, entry.target_name)
+        if remote is None:
+            actions.append(
+                PullAction(entry=entry, action="missing_remote", reason="preset not found on server")
+            )
+            continue
+        if entry.source_path is None or entry.source_kind == "zip":
+            actions.append(
+                PullAction(
+                    entry=entry,
+                    action="unwritable",
+                    reason="archive entries are read-only",
+                    remote_id=str(remote.get("id") or ""),
+                )
+            )
+            continue
+        if entry.fenced_block_index is not None:
+            actions.append(
+                PullAction(
+                    entry=entry,
+                    action="unwritable",
+                    reason="fenced_block_index entries cannot be safely rewritten automatically",
+                    remote_id=str(remote.get("id") or ""),
+                )
+            )
+            continue
+        if entry.has_insert_rules:
+            actions.append(
+                PullAction(
+                    entry=entry,
+                    action="unwritable",
+                    reason="cannot pull back into a prompt composed with --insert-md (would bake snippet into source)",
+                    remote_id=str(remote.get("id") or ""),
+                )
+            )
+            continue
+
+        local_sys = normalize_prompt(entry.system_prompt)
+        remote_sys = normalize_prompt(remote.get("system_prompt"))
+        if local_sys == remote_sys:
+            actions.append(
+                PullAction(
+                    entry=entry,
+                    action="unchanged",
+                    remote_id=str(remote.get("id") or ""),
+                    old_system_prompt=local_sys,
+                    new_system_prompt=remote_sys,
+                )
+            )
+            continue
+
+        diff_lines = tuple(
+            difflib.unified_diff(
+                (local_sys or "").splitlines(),
+                (remote_sys or "").splitlines(),
+                fromfile=f"local/{entry.source_label}",
+                tofile=f"remote/{entry.target_name}",
+                lineterm="",
+                n=3,
+            )
+        )
+        actions.append(
+            PullAction(
+                entry=entry,
+                action="update_local",
+                remote_id=str(remote.get("id") or ""),
+                old_system_prompt=local_sys,
+                new_system_prompt=remote_sys,
+                prompt_diff=diff_lines,
+            )
+        )
+    return actions
+
+
+def apply_preset_pull(actions: Sequence[PullAction]) -> int:
+    """Write ``update_local`` pull actions to disk, preserving each file's native format."""
+    written = 0
+    for act in actions:
+        if act.action != "update_local" or act.entry.source_path is None:
+            continue
+        fp = act.entry.source_path
+        if act.entry.source_kind == "json":
+            rec = PresetRecord(
+                name=act.entry.name,
+                system_prompt=act.new_system_prompt,
+                params=dict(act.entry.params),
+            )
+            fp.write_text(serialize_preset_json(rec), encoding="utf-8")
+        elif act.entry.source_kind == "frontmatter_md":
+            rec = PresetRecord(
+                name=act.entry.name,
+                system_prompt=act.new_system_prompt,
+                params=dict(act.entry.params),
+            )
+            fp.write_text(serialize_preset_markdown(rec), encoding="utf-8")
+        else:
+            body = (act.new_system_prompt or "").rstrip()
+            fp.write_text((body + "\n") if body else "", encoding="utf-8")
+        written += 1
+    return written
