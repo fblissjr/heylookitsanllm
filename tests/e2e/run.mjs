@@ -228,7 +228,7 @@ async function main() {
     await page.waitFor(() => document.getElementById('main').dataset.mounted === 'chat', 'the chat page to finish mounting');
 
     await suite.check('every route mounts with no page error', async () => {
-      for (const name of ['notebook', 'models', 'perf', 'presets', 'embeddings', 'chat']) {
+      for (const name of ['notebook', 'models', 'perf', 'presets', 'embeddings', 'audio', 'chat']) {
         await route(page, name);
         const failed = await page.js(() => document.querySelector('#main > .error-note')?.textContent ?? null);
         assert(!failed, `${name}: ${failed}`);
@@ -1466,6 +1466,202 @@ async function main() {
       assert(result.expanded.whiteSpace === 'normal', `expected wrapped readout when expanded, got ${result.expanded.whiteSpace}`);
       assert(result.expanded.height > result.collapsed.height, 'expanded readout did not reveal wrapped lines');
       assert(result.afterClose.expanded === 'false' && result.afterClose.height <= result.collapsed.height + 1, 'second tap did not collapse readout back to 1 line');
+    });
+
+    await suite.check('audio playground & chat voice mode: prosody sliders, instruct-omit rule, ANE STT, and iPhone layout', async () => {
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      await page.js(() => {
+        const realFetch = window.fetch.bind(window);
+        window.__audioOrigFetch = realFetch;
+        window.__audioCapturedSpeech = [];
+        const mockTts = {
+          id: 'e2e-qwen3-tts-customvoice',
+          provider: 'mlx',
+          capabilities: ['tts', 'tts_streaming', 'voice_cloning', 'tts_instruct', 'tts_prosody'],
+          engine: {
+            runtime: { value: 'mlx-audio' },
+            audio: {
+              kind: 'tts',
+              architecture: 'qwen3_tts',
+              tts_model_type: 'custom_voice',
+              speaker_encoder_source: 'sidecar',
+              sample_rate: 24000,
+              channels: 1,
+              supported_formats: ['pcm', 'wav'],
+              supports_streaming_pcm: true,
+              supports_ref_audio: true,
+              supports_instruct: true,
+              supports_prosody: true,
+              prosody_source: 'sidecar',
+              prosody_axes: ['warm', 'whisper', 'urgent'],
+              builtin_voices: ['aiden', 'serena'],
+              registered_voices: ['clone_narrator'],
+              voices: ['aiden', 'serena', 'clone_narrator'],
+              limits: {
+                max_input_chars: 8192,
+                max_instruct_chars: 512,
+                max_prosody_axes: 16,
+                prosody_weight_min: -2.0,
+                prosody_weight_max: 2.0,
+              },
+            },
+          },
+        };
+        const mockStt = {
+          id: 'e2e-cohere-nano-ane',
+          provider: 'mlx',
+          capabilities: ['stt'],
+          engine: {
+            runtime: { value: 'coreai-ane' },
+            audio: {
+              kind: 'stt',
+              architecture: 'coreai_cohere_asr_v2',
+              compute: 'ane',
+              sample_rate: 16000,
+              channels: 1,
+              supported_formats: ['wav'],
+            },
+          },
+        };
+        window.fetch = async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/v1/models') && (!init?.method || init.method === 'GET')) {
+            const resp = await realFetch(url, init);
+            const data = await resp.json();
+            return new Response(
+              JSON.stringify({ ...data, data: [...(data.data ?? []), mockTts, mockStt] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (u.endsWith('/v1/audio/speech') && init?.method === 'POST') {
+            const body = JSON.parse(init.body);
+            window.__audioCapturedSpeech.push(body);
+            // Minimal valid 44-byte WAV header for Render WAV check
+            const wav = new Uint8Array(48);
+            wav.set([0x52, 0x49, 0x46, 0x46, 40, 0, 0, 0, 0x57, 0x41, 0x56, 0x45], 0);
+            return new Response(wav, {
+              status: 200,
+              headers: {
+                'Content-Type': 'audio/wav',
+                'X-Audio-Sample-Rate': '24000',
+                'X-Audio-Channels': '1',
+                'X-Audio-Voice-Cache': 'prefix_hit',
+                'X-Request-ID': 'e2e-tts-req',
+              },
+            });
+          }
+          return realFetch(url, init);
+        };
+      });
+
+      try {
+        await route(page, 'audio');
+        const audioInfo = await page.js(async () => {
+          const optgroups = [...document.querySelectorAll('#audio-tts-voice optgroup')].map((g) => g.label);
+          const sliders = [...document.querySelectorAll('#audio-prosody-warm, #audio-prosody-whisper, #audio-prosody-urgent')];
+          const instruct = document.getElementById('audio-tts-instruct');
+          instruct.value = 'Cheerful tone';
+          instruct.dispatchEvent(new Event('input', { bubbles: true }));
+
+          // Slide whisper to +1.10 -> instruct-omission hint appears
+          const whisper = document.getElementById('audio-prosody-whisper');
+          whisper.value = '1.1';
+          whisper.dispatchEvent(new Event('input', { bubbles: true }));
+          const noteVisible = !document.querySelector('.audio__note')?.hidden;
+
+          // Enable prosody_end trajectory and set urgent end = 0.85
+          const endToggle = document.getElementById('audio-prosody-end-toggle');
+          endToggle.checked = true;
+          endToggle.dispatchEvent(new Event('change', { bubbles: true }));
+          const endUrgent = document.getElementById('audio-prosody-end-urgent');
+          endUrgent.value = '0.85';
+          endUrgent.dispatchEvent(new Event('input', { bubbles: true }));
+
+          // Click Render WAV and verify strict wire payload + X-Audio-Voice-Cache readout
+          const wavBtn = [...document.querySelectorAll('.audio-page button')]
+            .find((b) => b.textContent.trim() === 'Render WAV');
+          wavBtn.click();
+          await new Promise((r) => setTimeout(r, 80));
+          const telemetry = document.querySelector('.audio__telemetry')?.textContent || '';
+
+          // Built-in speaker collision guard on Named Voices form
+          const nameInput = document.getElementById('audio-voice-name');
+          nameInput.value = 'Serena';
+          document.querySelector('.audio__voice-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+          const builtInGuardInvalid = nameInput.getAttribute('aria-invalid') === 'true';
+
+          // Switch to STT tab and verify ANE badge
+          const sttTab = [...document.querySelectorAll('.audio__tab')].find((b) => b.textContent.trim() === 'Speech-to-Text');
+          sttTab.click();
+          const sttBadges = [...document.querySelectorAll('.audio__pane:not([hidden]) .audio__badge')].map((b) => b.textContent.trim());
+
+          // Switch back to TTS tab for iPhone touch check
+          const ttsTab = [...document.querySelectorAll('.audio__tab')].find((b) => b.textContent.trim() === 'Text-to-Speech');
+          ttsTab.click();
+
+          return {
+            optgroups,
+            sliderCount: sliders.length,
+            noteVisible,
+            telemetry,
+            builtInGuardInvalid,
+            sttBadges,
+            captured: window.__audioCapturedSpeech,
+          };
+        });
+
+        assert(audioInfo.optgroups.join(',') === 'Built-in speakers,Registered voices',
+          `expected separate Built-in/Registered optgroups, got ${JSON.stringify(audioInfo.optgroups)}`);
+        assert(audioInfo.sliderCount === 3, `expected 3 prosody sliders, got ${audioInfo.sliderCount}`);
+        assert(audioInfo.noteVisible, 'expected instruct-omission hint when prosody is active');
+        assert(audioInfo.telemetry.includes('cache: prefix_hit'),
+          `expected X-Audio-Voice-Cache readout, got "${audioInfo.telemetry}"`);
+        assert(audioInfo.builtInGuardInvalid, 'expected built-in speaker collision to mark voice name invalid');
+        assert(audioInfo.sttBadges.includes('ANE'), `expected ANE badge on STT tab, got ${JSON.stringify(audioInfo.sttBadges)}`);
+        assert(audioInfo.captured.length === 1, `expected 1 speech POST, got ${audioInfo.captured.length}`);
+        assert(!('instruct' in audioInfo.captured[0]), `expected instruct omitted when prosody active: ${JSON.stringify(audioInfo.captured[0])}`);
+        assert(audioInfo.captured[0].prosody?.whisper === 1.1 && audioInfo.captured[0].prosody_end?.urgent === 0.85,
+          `unexpected prosody payload: ${JSON.stringify(audioInfo.captured[0])}`);
+
+        // Touch layout check on #/audio (iPhone 17 Pro viewport + 13px root floor)
+        await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
+        await page.js(() => { document.documentElement.style.fontSize = '13px'; });
+        const touchMetrics = await page.js(() => ({
+          vw: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          selectPx: parseFloat(getComputedStyle(document.getElementById('audio-tts-model')).fontSize),
+          textareaPx: parseFloat(getComputedStyle(document.getElementById('audio-tts-text')).fontSize),
+          speakBtnH: document.querySelector('.audio__actions .btn--primary')?.getBoundingClientRect().height ?? 0,
+        }));
+        assert(touchMetrics.scrollWidth <= touchMetrics.vw,
+          `#/audio horizontal overflow on phone: ${touchMetrics.scrollWidth} > ${touchMetrics.vw}`);
+        assert(touchMetrics.selectPx >= 16 && touchMetrics.textareaPx >= 16,
+          `#/audio inputs fell below 16px iOS zoom floor: ${JSON.stringify(touchMetrics)}`);
+        assert(touchMetrics.speakBtnH >= 44, `#/audio primary button < 44px on touch (${touchMetrics.speakBtnH}px)`);
+
+        // Verify Chat Voice Mode controls appear when STT + TTS models are served
+        await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+        await page.js(() => { document.documentElement.style.fontSize = ''; });
+        await route(page, 'chat');
+        const chatVoice = await page.js(() => {
+          const micBtn = document.querySelector('.chat__composer button[aria-label="Dictate message"]');
+          const speakBtns = document.querySelectorAll('.message__speak-btn').length;
+          document.querySelector('.chat__settings-btn')?.click();
+          const hasVoiceDrawer = Boolean(document.querySelector('.chat-voice-panel'));
+          document.querySelector('.drawer__close')?.click();
+          return { micVisible: Boolean(micBtn && !micBtn.hidden), speakBtns, hasVoiceDrawer };
+        });
+        assert(chatVoice.micVisible, 'expected composer Mic button visible when STT model is served');
+        assert(chatVoice.hasVoiceDrawer, 'expected Voice (STT / TTS) section in Chat settings drawer');
+      } finally {
+        await page.js(() => {
+          if (window.__audioOrigFetch) {
+            window.fetch = window.__audioOrigFetch;
+            delete window.__audioOrigFetch;
+          }
+          delete window.__audioCapturedSpeech;
+        });
+      }
     });
 
     await suite.check('/loom spatial workbench mounts 50/50 split, switches views/lenses, and runs live Fork', async () => {

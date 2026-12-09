@@ -26,7 +26,22 @@
 import { createPage } from '../page.js';
 import { createEl, autoGrow, armedConfirm, causeWords, createUnloadGuard, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../utils.js';
 import { STORAGE_KEYS, lsRead, lsWrite } from '../storage.js';
-import { api } from '../api.js';
+import { api, requestId } from '../api.js';
+import {
+  isSttModel,
+  isTtsModel,
+  isAneAudio,
+  pickBestSttModel,
+  pickBestTtsModel,
+  listTtsVoices,
+  buildSpeechPayload,
+  stripMarkdownForSpeech,
+  cancelAudioRequest,
+  transcribeWav,
+  micSupported,
+  startMicRecorder,
+  createPcmStreamPlayer,
+} from '../audio-client.js';
 import { streamGenerate, stopGenerate, endReasoningGenerate } from '../streaming.js';
 import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
@@ -144,6 +159,20 @@ export default createPage({
     const s = ctx.state;
     s.conversations = [];
     s.models = [];
+    s.sttModels = [];
+    s.ttsModels = [];
+    s.voice = {
+      sttModelId: null,
+      ttsModelId: null,
+      ttsVoice: 'default',
+      autoSpeak: false,
+      speakingMsgId: null,
+    };
+    s.ttsPlayer = createPcmStreamPlayer();
+    s.micRecorder = null;
+    s.micTimer = null;
+    s.sttAbort = null;
+    s.sttReqId = null;
     s.activeId = null;
     s.messages = [];
     s.systemPrompt = null;
@@ -222,20 +251,25 @@ export default createPage({
       requestFields: () => readFact(
         (s.adminRows.get(s.modelSelect.value) ?? currentModelRow(ctx))?.engine?.decoding?.request_fields),
       extras: () => {
+        const items = [];
+        const voicePanel = buildChatVoicePanel(ctx);
+        if (voicePanel) items.push(voicePanel);
         const adminRow = s.adminRows.get(s.modelSelect.value);
-        if (!adminRow || adminRow.provider !== 'mlx') return [];
-        const onSaved = (updated, note) => {
-          if (updated?.id) s.adminRows.set(updated.id, updated);
-          showStatus(ctx, note);
-          paintEngineChip(ctx);
-          drawer.requestRebuild({ force: true });
-        };
-        const onError = (msg) => showStatus(ctx, msg, true);
-        return [
-          buildWeightPatchPanel({ model: adminRow, onSaved, onError }),
-          buildCotThermostatPanel({ model: adminRow, onSaved, onError }),
-          buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
-        ].filter(Boolean);
+        if (adminRow && adminRow.provider === 'mlx') {
+          const onSaved = (updated, note) => {
+            if (updated?.id) s.adminRows.set(updated.id, updated);
+            showStatus(ctx, note);
+            paintEngineChip(ctx);
+            drawer.requestRebuild({ force: true });
+          };
+          const onError = (msg) => showStatus(ctx, msg, true);
+          items.push(
+            buildWeightPatchPanel({ model: adminRow, onSaved, onError }),
+            buildCotThermostatPanel({ model: adminRow, onSaved, onError }),
+            buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
+          );
+        }
+        return items.filter(Boolean);
       },
     });
     ctx.onTeardown(unregisterSettings);
@@ -252,6 +286,7 @@ export default createPage({
     });
     ctx.onTeardown(s.paramsBinder);
     ctx.onTeardown(() => clearPendingAttachments(ctx));
+    ctx.onTeardown(() => cleanupChatAudio(ctx));
     registerPageHotkeys(ctx, {
       onSubmit: () => {
         // From the composer, or from no field at all. With focus in another
@@ -262,6 +297,8 @@ export default createPage({
         if (!s.stream && !s.remoteGenerating) send(ctx);
       },
       onEscape: () => {
+        if (s.micRecorder) { cancelChatRecording(ctx); return true; }
+        if (s.ttsPlayer?.isPlaying?.()) { stopChatSpeech(ctx); return true; }
         if (s.stream) { stopStream(ctx); return true; }
         if (s.remoteGenerating) { stopRemote(ctx); return true; }
         if (s.enginePanelEl && !s.enginePanelEl.hidden) { setBarPanelOpen(ctx, false); return true; }
@@ -291,12 +328,17 @@ export default createPage({
     ]);
     if (!ctx.alive) return;
 
-    s.models = (models.data ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    const allModels = models.data ?? [];
+    s.models = allModels.filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.sttModels = allModels.filter(isSttModel);
+    s.ttsModels = allModels.filter(isTtsModel);
+    initChatVoiceModels(ctx);
     s.conversations = convList.conversations ?? [];
     fillModelSelect(ctx);
     s.committedModelId = s.modelSelect.value || null;
     refreshThinkBtn(ctx);
     refreshAttachBtn(ctx);
+    refreshMicBtn(ctx);
     renderConvList(ctx);
     notifyChatActivity(ctx);
     // Residency is a load-cost signal, not a gate -- fetched non-fatally and
@@ -498,6 +540,16 @@ function buildSkeleton(ctx) {
   });
   s.promptBtn.innerHTML = ICON_PROMPT;
   s.promptBtn.addEventListener('click', () => previewNextPrompt(ctx));
+  s.micBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--icon',
+    title: 'Dictate message (speech-to-text)',
+    'aria-label': 'Dictate message',
+    'aria-pressed': 'false',
+    hidden: true,
+  });
+  s.micBtn.innerHTML = ICON_MIC;
+  s.micBtn.addEventListener('click', () => toggleChatMic(ctx));
   s.promptPreviewEl = createEl('div', { class: 'prompt-preview chat__prompt-preview', hidden: true });
   s.attachStrip = createEl('div', { class: 'chat__attach', hidden: true });
   s.sendBtn = createEl('button', {
@@ -641,7 +693,7 @@ function buildSkeleton(ctx) {
     s.switchWarnEl,
     s.attachStrip,
     s.promptPreviewEl,
-    createEl('div', { class: 'chat__composer' }, [s.attachBtn, s.thinkBtn, s.promptBtn, s.fileInput, s.textarea, s.sendBtn]),
+    createEl('div', { class: 'chat__composer' }, [s.attachBtn, s.thinkBtn, s.promptBtn, s.micBtn, s.fileInput, s.textarea, s.sendBtn]),
   ]);
 
   s.threadEl = thread;
@@ -705,6 +757,307 @@ const ICON_SEND =
 const ICON_STOP =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">'
   + '<rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
+const ICON_MIC =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
+  + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<rect x="9" y="2" width="6" height="12" rx="3"/>'
+  + '<path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><path d="M8 22h8"/></svg>';
+
+// ---------------------------------------------------------------------------
+// Chat Voice Mode (capability-gated STT dictation + TTS read-aloud / barge-in)
+// ---------------------------------------------------------------------------
+
+function initChatVoiceModels(ctx) {
+  const s = ctx.state;
+  const bestStt = pickBestSttModel(s.sttModels);
+  s.voice.sttModelId = bestStt?.id ?? null;
+  const bestTts = pickBestTtsModel(s.ttsModels, { preferVoiceCloning: true });
+  s.voice.ttsModelId = bestTts?.id ?? null;
+  if (bestTts) {
+    const { builtin, registered } = listTtsVoices(bestTts);
+    s.voice.ttsVoice = builtin[0] ?? registered[0] ?? 'default';
+  }
+}
+
+function refreshMicBtn(ctx) {
+  const s = ctx.state;
+  if (!s.micBtn) return;
+  const hasStt = Boolean(s.sttModels?.length);
+  s.micBtn.hidden = !hasStt;
+  if (hasStt && !micSupported()) {
+    s.micBtn.disabled = true;
+    s.micBtn.title = 'Dictation requires HTTPS or localhost';
+  } else {
+    s.micBtn.disabled = false;
+    s.micBtn.title = s.micRecorder
+      ? 'Stop recording and transcribe'
+      : `Dictate message (${s.voice.sttModelId || 'STT'})`;
+  }
+}
+
+function syncSpeakButtons(ctx) {
+  const s = ctx.state;
+  const activeKey = s.voice?.speakingMsgId ?? null;
+  for (const btn of s.messagesInner?.querySelectorAll?.('.message__speak-btn') ?? []) {
+    const speaking = activeKey !== null && btn.dataset.msgKey === activeKey;
+    btn.textContent = speaking ? 'Stop' : 'Speak';
+    btn.setAttribute('aria-pressed', String(speaking));
+  }
+}
+
+function stopChatSpeech(ctx) {
+  const s = ctx.state;
+  s.ttsPlayer?.stop({ sendCancel: true });
+  if (s.voice) s.voice.speakingMsgId = null;
+  syncSpeakButtons(ctx);
+}
+
+function cancelChatRecording(ctx) {
+  const s = ctx.state;
+  if (s.micTimer) {
+    clearInterval(s.micTimer);
+    s.micTimer = null;
+  }
+  const rec = s.micRecorder;
+  s.micRecorder = null;
+  rec?.cancel?.();
+  if (s.micBtn) {
+    s.micBtn.setAttribute('aria-pressed', 'false');
+    s.micBtn.classList.remove('btn--recording');
+    refreshMicBtn(ctx);
+  }
+  showStatus(ctx, 'Recording cancelled.');
+}
+
+function cleanupChatAudio(ctx) {
+  const s = ctx.state;
+  s.ttsPlayer?.stop({ sendCancel: true });
+  if (s.micTimer) {
+    clearInterval(s.micTimer);
+    s.micTimer = null;
+  }
+  s.micRecorder?.cancel?.();
+  s.micRecorder = null;
+  s.sttAbort?.abort();
+  if (s.sttReqId) cancelAudioRequest(s.sttReqId);
+  s.sttAbort = null;
+  s.sttReqId = null;
+}
+
+async function toggleChatMic(ctx) {
+  const s = ctx.state;
+  if (!s.voice.sttModelId) return;
+  // Barge-in: starting dictation immediately stops any playing TTS reply.
+  stopChatSpeech(ctx);
+
+  if (s.micRecorder) {
+    if (s.micTimer) {
+      clearInterval(s.micTimer);
+      s.micTimer = null;
+    }
+    const rec = s.micRecorder;
+    s.micRecorder = null;
+    s.micBtn.setAttribute('aria-pressed', 'false');
+    s.micBtn.classList.remove('btn--recording');
+    s.micBtn.disabled = true;
+    showStatus(ctx, 'Transcribing…');
+    try {
+      const out = await rec.stop();
+      if (!ctx.alive) return;
+      const ac = ctx.linkedController();
+      const reqId = requestId();
+      s.sttAbort = ac;
+      s.sttReqId = reqId;
+      try {
+        const res = await transcribeWav({
+          model: s.voice.sttModelId,
+          wavBlob: out.blob,
+          filename: 'chat-dictation.wav',
+          signal: ac.signal,
+          reqId,
+        });
+        if (!ctx.alive) return;
+        const transcript = (res.text || '').trim();
+        if (transcript) {
+          const existing = s.textarea.value;
+          s.textarea.value = existing
+            ? `${existing}${/\s$/.test(existing) ? '' : ' '}${transcript}`
+            : transcript;
+          autoGrow(s.textarea);
+          s.textarea.focus();
+          const ms = res.performance?.latency_ms != null ? ` (${Math.round(res.performance.latency_ms)} ms)` : '';
+          showStatus(ctx, `Transcribed${ms}.`);
+        } else {
+          showStatus(ctx, 'No speech detected.');
+        }
+      } finally {
+        ac.abort();
+        if (s.sttAbort === ac) { s.sttAbort = null; s.sttReqId = null; }
+      }
+    } catch (err) {
+      if (ctx.alive && err.name !== 'AbortError') {
+        showStatus(ctx, `Transcription failed: ${err.message}`, true);
+      }
+    } finally {
+      if (ctx.alive) refreshMicBtn(ctx);
+    }
+    return;
+  }
+
+  try {
+    s.micRecorder = await startMicRecorder({ targetSampleRate: 16000 });
+    if (!ctx.alive) { await s.micRecorder.cancel(); return; }
+    s.micBtn.setAttribute('aria-pressed', 'true');
+    s.micBtn.classList.add('btn--recording');
+    refreshMicBtn(ctx);
+    showStatus(ctx, 'Recording 0.0s… (press Mic again to transcribe, Esc to cancel)');
+    s.micTimer = setInterval(() => {
+      if (ctx.alive && s.micRecorder) {
+        showStatus(ctx, `Recording ${s.micRecorder.elapsedSeconds().toFixed(1)}s… (press Mic to transcribe)`);
+      }
+    }, 150);
+  } catch (err) {
+    if (ctx.alive) showStatus(ctx, `Microphone error: ${err.message}`, true);
+  }
+}
+
+async function speakChatMessage(ctx, msg) {
+  const s = ctx.state;
+  const key = String(msgKey(msg));
+  if (s.voice.speakingMsgId === key && s.ttsPlayer.isPlaying()) {
+    stopChatSpeech(ctx);
+    return;
+  }
+  const row = s.ttsModels.find((m) => m.id === s.voice.ttsModelId) || pickBestTtsModel(s.ttsModels);
+  if (!row) return;
+  const maxChars = row.engine?.audio?.limits?.max_input_chars || 4096;
+  const spoken = stripMarkdownForSpeech(msg.content, Math.min(maxChars, 4096));
+  if (!spoken) return;
+
+  stopChatSpeech(ctx);
+  s.voice.speakingMsgId = key;
+  syncSpeakButtons(ctx);
+  const payload = buildSpeechPayload({
+    model: row.id,
+    modelRow: row,
+    input: spoken,
+    voice: s.voice.ttsVoice || 'default',
+    instruct: row.engine?.audio?.tts_model_type === 'voice_design'
+      ? 'Clear, natural conversational voice.'
+      : null,
+    responseFormat: 'pcm',
+    stream: true,
+  });
+  try {
+    await s.ttsPlayer.speak({
+      payload,
+      signal: ctx.signal,
+      onFirstChunk: ({ firstChunkMs, voiceCache }) => {
+        if (!ctx.alive || s.voice.speakingMsgId !== key) return;
+        const cacheNote = voiceCache && voiceCache !== 'na' ? ` · ${voiceCache}` : '';
+        showStatus(ctx, `Speaking (${Math.round(firstChunkMs)} ms TTFA${cacheNote})…`);
+      },
+    });
+    if (ctx.alive && s.voice.speakingMsgId === key) {
+      s.voice.speakingMsgId = null;
+      syncSpeakButtons(ctx);
+      if (s.statusEl?.textContent?.startsWith('Speaking')) showStatus(ctx, '');
+    }
+  } catch (err) {
+    if (ctx.alive && s.voice.speakingMsgId === key) {
+      s.voice.speakingMsgId = null;
+      syncSpeakButtons(ctx);
+      if (err.name !== 'AbortError') {
+        showStatus(ctx, `Speech failed: ${err.message}`, true);
+      }
+    }
+  }
+}
+
+function buildChatVoicePanel(ctx) {
+  const s = ctx.state;
+  const hasStt = Boolean(s.sttModels?.length);
+  const hasTts = Boolean(s.ttsModels?.length);
+  if (!hasStt && !hasTts) return null;
+
+  const kids = [];
+  if (hasStt) {
+    const sttSel = createEl('select', { class: 'input', id: 'chat-voice-stt' },
+      s.sttModels.map((m) => createEl('option', { value: m.id }, [
+        isAneAudio(m) ? `${m.id} (ANE)` : m.id,
+      ])));
+    sttSel.value = s.voice.sttModelId || s.sttModels[0].id;
+    sttSel.addEventListener('change', () => {
+      s.voice.sttModelId = sttSel.value;
+      refreshMicBtn(ctx);
+    });
+    kids.push(createEl('div', { class: 'audio__field' }, [
+      createEl('label', { for: 'chat-voice-stt', class: 'audio__label' }, ['Dictation model (STT)']),
+      sttSel,
+    ]));
+  }
+  if (hasTts) {
+    const voiceSel = createEl('select', { class: 'input', id: 'chat-voice-speaker' });
+    const populateVoices = (modelId) => {
+      const row = s.ttsModels.find((m) => m.id === modelId);
+      const { builtin, registered } = listTtsVoices(row);
+      voiceSel.replaceChildren();
+      if (builtin.length) {
+        voiceSel.append(createEl('optgroup', { label: 'Built-in speakers' },
+          builtin.map((v) => createEl('option', { value: v }, [v]))));
+      }
+      if (registered.length) {
+        voiceSel.append(createEl('optgroup', { label: 'Registered voices' },
+          registered.map((v) => createEl('option', { value: v }, [v]))));
+      }
+      if (!builtin.length && !registered.length) {
+        voiceSel.append(createEl('option', { value: 'default' }, ['default']));
+      }
+      if ([...voiceSel.options].some((o) => o.value === s.voice.ttsVoice)) {
+        voiceSel.value = s.voice.ttsVoice;
+      } else {
+        s.voice.ttsVoice = voiceSel.options[0]?.value || 'default';
+        voiceSel.value = s.voice.ttsVoice;
+      }
+    };
+    const ttsSel = createEl('select', { class: 'input', id: 'chat-voice-tts' },
+      s.ttsModels.map((m) => createEl('option', { value: m.id }, [m.id])));
+    ttsSel.value = s.voice.ttsModelId || s.ttsModels[0].id;
+    populateVoices(ttsSel.value);
+    ttsSel.addEventListener('change', () => {
+      s.voice.ttsModelId = ttsSel.value;
+      populateVoices(ttsSel.value);
+    });
+    voiceSel.addEventListener('change', () => { s.voice.ttsVoice = voiceSel.value; });
+
+    const autoCheck = createEl('input', {
+      type: 'checkbox',
+      id: 'chat-voice-autospeak',
+      checked: s.voice.autoSpeak,
+    });
+    autoCheck.addEventListener('change', () => { s.voice.autoSpeak = autoCheck.checked; });
+
+    kids.push(
+      createEl('div', { class: 'audio__field' }, [
+        createEl('label', { for: 'chat-voice-tts', class: 'audio__label' }, ['Read-aloud model (TTS)']),
+        ttsSel,
+      ]),
+      createEl('div', { class: 'audio__field' }, [
+        createEl('label', { for: 'chat-voice-speaker', class: 'audio__label' }, ['Voice']),
+        voiceSel,
+      ]),
+      createEl('div', { class: 'audio__check-row' }, [
+        autoCheck,
+        createEl('label', { for: 'chat-voice-autospeak' }, ['Auto-speak completed replies']),
+      ]),
+    );
+  }
+  kids.push(createEl('a', { href: '#/audio', class: 'btn btn--sm' }, ['Open Audio playground']));
+  return createEl('details', { class: 'drawer-section chat-voice-panel' }, [
+    createEl('summary', {}, ['Voice (STT / TTS)']),
+    createEl('div', { class: 'chat-voice-panel__body' }, kids),
+  ]);
+}
 
 // Residency rides the option label (● resident / ○ idle) so the load cost is
 // visible in the act of choosing -- the only moment it can influence the
@@ -1737,6 +2090,8 @@ async function selectConversation(ctx, convId) {
     ? (s.conversations.find((c) => c.id === s.stream.targetConvId)?.title || 'That conversation')
     : null;
   if (s.stream) abortStream(ctx, ABANDON.CONVERSATION);
+  stopChatSpeech(ctx);
+  if (s.micRecorder) cancelChatRecording(ctx);
   // Park the outgoing conversation's composer text and adopt the incoming
   // one's, BEFORE activeId moves -- the draft belongs to the conversation it
   // was typed in, the same rule clearPendingAttachments enforces just below.
@@ -1864,12 +2219,13 @@ function blockFingerprint(b) {
 // row's signature invalidates the whole list the moment residency lands or the
 // model changes -- rebuilding every node, which is the full detach this design
 // exists to avoid.
-function msgSignature(msg, { editing, capsKey, provider, modelNote }) {
+function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false }) {
   return [
     msg.role,
     msg.position,
     editing ? `edit:${provider}` : 'view',
     hasMediaBlocks(msg) ? capsKey : '',
+    msg.role === 'assistant' && ttsAvail ? 'tts' : '',
     // Which model produced the row -- rendered only while the thread MIXES
     // models, so the note string (not the raw stamp) is what the signature
     // carries: rows rebuild exactly when the label appears/disappears.
@@ -1962,7 +2318,8 @@ function renderMessages(ctx) {
       // editingId is null when no editor is open, and no row's id is.
       const editing = s.editingId != null && msg.id === s.editingId;
       const modelNote = mixedModels && msg.model_id ? msg.model_id : '';
-      const sig = msgSignature(msg, { editing, capsKey, provider, modelNote });
+      const ttsAvail = Boolean(s.ttsModels?.length);
+      const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail });
       const cached = prev.get(key);
       let node = cached?.sig === sig ? cached.node : null;
       if (!node) {
@@ -2199,6 +2556,18 @@ function buildActions(ctx, msg) {
     renderMessages(ctx);
   }));
   if (msg.role === 'assistant') {
+    if (msg.content && ctx.state.ttsModels?.length) {
+      const key = String(msgKey(msg));
+      const speaking = ctx.state.voice?.speakingMsgId === key && ctx.state.ttsPlayer?.isPlaying?.();
+      const speakBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost message__speak-btn',
+        'aria-pressed': String(Boolean(speaking)),
+        dataset: { msgKey: key },
+      }, [speaking ? 'Stop' : 'Speak']);
+      speakBtn.addEventListener('click', () => speakChatMessage(ctx, msg));
+      actions.push(speakBtn);
+    }
     actions.push(btn('Regenerate', () => regenerate(ctx, msg)));
   }
   actions.push(armedConfirm(
@@ -3724,6 +4093,8 @@ async function send(ctx) {
   const audio = s.pendingAudio;
   const video = s.pendingVideo ?? [];
   if (!text && !images.length && !audio.length && !video.length) return;
+  stopChatSpeech(ctx);
+  if (s.micRecorder) cancelChatRecording(ctx);
   // Loud, not silent: Enter during a stream (the button already reads Stop)
   // must say why nothing was sent.
   if (refuseWhileStreaming(ctx)) return;
@@ -4387,6 +4758,10 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
     // A clean finish: the numbers are on the message's own stats line now
     // (plan W5), so the status line only clears what the run put there.
     showStatus(ctx, '');
+    if (s.voice?.autoSpeak && s.ttsModels?.length) {
+      const lastAssistant = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.content);
+      if (lastAssistant) speakChatMessage(ctx, lastAssistant);
+    }
   }
 
   // A stream that ended WITHOUT its heylook_saved is not success (spec §4:

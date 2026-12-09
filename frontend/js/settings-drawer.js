@@ -252,7 +252,10 @@ function render() {
 
   if (current?.extras) children.push(...current.extras());
 
-  children.push(createEl('a', { href: '#/embeddings', class: 'btn btn--sm' }, ['Embeddings workbench']));
+  children.push(createEl('div', { class: 'drawer__links' }, [
+    createEl('a', { href: '#/embeddings', class: 'btn btn--sm' }, ['Embeddings workbench']),
+    createEl('a', { href: '#/audio', class: 'btn btn--sm' }, ['Audio playground']),
+  ]));
   if (hasActiveSession()) {
     const logoutBtn = createEl('button', {
       type: 'button',

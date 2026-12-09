@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.360] - 2026-12-09
+
+Add the zero-build Audio Playground (`#/audio`) and capability-gated Chat Voice Mode across `frontend/`, backed by isolated non-evicting `/v1/audio/*` workers (`frontend/js/{audio-client,app,settings-drawer,pages/audio,pages/chat}.js`, `frontend/css/app.css`, `docs/{wiki/frontend_core,frontend_v3_user_guide}.md`, `tests/e2e/{audio-client.test.mjs,run.mjs}`):
+- Added shared `frontend/js/audio-client.js` with pure-JS 16 kHz mono RIFF/WAVE encoding, odd-byte-safe streaming PCM16LE chunk decoding, ANE-preferring STT and dual-capable `CustomVoice` TTS selectors, strict `/v1/audio/speech` payload assembly (automatically omitting `instruct` whenever `prosody` or `prosody_end` is active on non-VoiceDesign models), Web Audio mic capture, and streaming PCM16 playback with `X-Audio-Voice-Cache` header telemetry and `DELETE /v1/requests/{id}` cooperative cancellation.
+- Added the Audio Playground page (`frontend/js/pages/audio.js`, routed at `#/audio` and linked from the desktop sidebar and mobile Settings drawer): **Text-to-Speech** (model badges, non-evicting Warm, split `builtin_voices`/`registered_voices` optgroups, `instruct`, dynamic `prosody_axes` and `prosody_end` trajectory sliders, streaming PCM16 playback with Stop barge-in, WAV render/download, and Named Voices upload/mic-record/delete with built-in name collision validation) and **Speech-to-Text** (ANE badge, mic recorder, WAV upload, cancel, and transcript copy).
+- Added capability-gated **Chat Voice Mode** in `frontend/js/pages/chat.js` (composer STT dictation mic, per-reply assistant `Speak`/`Stop` with barge-in on send/mic/conversation switch, and collapsible `Voice (STT / TTS)` controls + `Auto-speak completed replies` in Chat's Settings drawer; hidden completely when no audio models are served).
+- Added tokenized styles in `frontend/css/app.css` (passing WCAG contrast, storage-guard, and iPhone touch-target / 16 px zoom-floor checks), unit coverage in `tests/e2e/audio-client.test.mjs`, and live Chrome E2E coverage in `tests/e2e/run.mjs`.
+
 ## [2.0.359] - 2026-12-09
 
 Document sublayer `branch` `AlphaEdit` vs. CoT thermostat steering tradeoffs, reproducible sidecar builders, bundled settings-only starter presets, and frontend live steering / decoding-visibility flows across the engineering wiki (`docs/wiki/{providers_architecture,frontend_core}.md`, `docs/wiki/frontend/{chat-model-and-settings,models-and-config}.md`, `docs/project/CURRENT.md`):

@@ -47,6 +47,35 @@ inputs and results exist only in memory and are discarded when leaving the page.
 Loading or switching models uses the normal model residency policy, so it can
 unload a chat model.
 
+## Audio playground & Chat Voice Mode
+
+Open **Audio** in the desktop sidebar, or **Settings → Audio playground** on a
+phone. Audio models run in isolated, non-evicting workers (`mlx-audio` and
+`coreai-ane`), so warming or using them never evicts your resident chat model.
+
+- **Text-to-Speech:** Pick any served TTS model (built-in speakers and
+  registered cloned voices are grouped separately). Models advertising
+  `tts_instruct` show a **Speaking style** field; models advertising
+  `tts_prosody` show dynamic continuous axis sliders and an optional
+  **End-of-utterance trajectory (`prosody_end`)** disclosure. When any prosody
+  slider is non-zero on a non-VoiceDesign model, the text `instruct` field is
+  omitted automatically on the wire so continuous steering does not fight a
+  cached text style. Choose **Speak (stream PCM)** for low-latency Web Audio
+  playback with **Stop** barge-in (`DELETE /v1/requests/{id}`) and
+  `X-Audio-Voice-Cache` readout, or **Render WAV** for an `<audio>` preview and
+  download. Models with `voice_cloning` expose **Named voices** to upload or
+  record a WAV reference clip and manage registered voices.
+- **Speech-to-Text:** Prefers Apple Neural Engine (`ANE`) speech models when
+  present. Record directly from your microphone (encoded as 16 kHz mono WAV in
+  the browser) or upload a `.wav` file, with **Cancel** and one-click copy.
+- **Chat Voice Mode:** Automatically appears in **Chat** only when STT or TTS
+  models are served. A microphone button in the composer dictates straight into
+  the input box (pressing Escape cancels); assistant replies gain a **Speak /
+  Stop** action; and **Settings → Voice (STT / TTS)** selects the STT model,
+  TTS model, speaker, and optional **Auto-speak completed replies**. Sending a
+  message, starting dictation, or switching conversations automatically stops
+  active playback.
+
 ## 1. The one thing to understand first
 
 Almost every "why did it do that?" in this app comes from the same source:
