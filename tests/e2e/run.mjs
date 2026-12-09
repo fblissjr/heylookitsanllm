@@ -1206,6 +1206,39 @@ async function main() {
         });
         assert(warm.status === 'warmed' && warm.prompt_tokens > 0,
           `unexpected /v1/cache/warm response: ${JSON.stringify(warm)}`);
+
+        // Phase 3: budget-aware POST /v1/models/{id}/image-plan and composer budget picker
+        if (activeRow?.capabilities?.includes('vision')) {
+          const planRes = await api('POST', `/v1/models/${encodeURIComponent(MODEL)}/image-plan`, {
+            sizes: [[1280, 960]],
+            max_tokens: 256,
+          });
+          assert(planRes.max_tokens === 256 && Array.isArray(planRes.images?.[0]?.recommended),
+            `unexpected budget image-plan response: ${JSON.stringify(planRes)}`);
+          assert(planRes.images[0].recommended_tokens <= 256,
+            `expected recommended_tokens <= 256, got ${JSON.stringify(planRes)}`);
+
+          // Stage a synthetic PNG via DataTransfer into the composer file input and toggle budget
+          await page.js((b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const file = new File([bytes], 'budget-test.png', { type: 'image/png' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const inp = document.querySelector('.chat__composer input[type="file"]');
+            inp.files = dt.files;
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+          }, PNG_1PX);
+          await page.waitFor(() => Boolean(document.querySelector('.attach-budget input[value="compact"]')),
+            'composer image budget picker');
+          await page.js(() => {
+            document.querySelector('label[for="chat-image-budget-compact"]')?.click();
+          });
+          await page.waitFor(() => Boolean(document.querySelector('.attach-budget input[value="compact"]')?.checked),
+            'compact image budget selected');
+          await page.js(() => document.querySelector('.attach-strip .attach-thumb__remove')?.click());
+          await page.waitFor(() => document.querySelectorAll('.attach-strip .attach-thumb').length === 0,
+            'cleared staged test image');
+        }
       } finally {
         await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
         await api('DELETE', `/v1/presets/${preset.id}`).catch(() => {});

@@ -18,12 +18,112 @@
 // below is therefore a deliberate default, not a derived one -- it is the knob
 // to turn if image detail matters more to you than upload size and prefill.
 
-// Longest edge, in pixels, that a staged image is reduced to. 2048 keeps
-// screenshot text legible and is far above what a fixed-input vision tower
-// consumes, while taking a 12MP phone photo down by roughly an order of
-// magnitude. Raise it if you feed a dynamic-resolution model images whose fine
-// detail is the point.
+// Longest edge, in pixels, that a staged image is reduced to in 'auto' mode.
 export const MAX_EDGE_PX = 2048;
+
+// Token-budget presets shared across Chat composer and system-media staging.
+// Mirror Python's solve_aligned_size_for_budget (providers/common/vision_resize.py)
+// so client-side staging snaps directly to the model's patch grid in one pass.
+export const IMAGE_BUDGET_PRESETS = Object.freeze([
+  Object.freeze({ id: 'compact', label: 'Compact', shortLabel: '~128t', maxTokens: 128, title: 'Compact (~128 vision tokens, patch-aligned)' }),
+  Object.freeze({ id: 'balanced', label: 'Balanced', shortLabel: '~256t', maxTokens: 256, title: 'Balanced (~256 vision tokens, patch-aligned)' }),
+  Object.freeze({ id: 'high', label: 'High', shortLabel: '~512t', maxTokens: 512, title: 'High detail (~512 vision tokens, patch-aligned)' }),
+  Object.freeze({ id: 'auto', label: 'Auto', shortLabel: 'Auto', maxTokens: null, title: 'Original aspect up to 2048 px (model default)' }),
+]);
+
+function unwrapFactInt(entry) {
+  const raw = (entry && typeof entry === 'object' && 'value' in entry) ? entry.value : entry;
+  return Number.isInteger(raw) && raw > 0 ? raw : null;
+}
+
+export function readVisionGeometry(vision) {
+  if (!vision || typeof vision !== 'object') {
+    return { patchAlignPx: 32, minPixels: null, maxPixels: null, maxSoftTokens: null };
+  }
+  return {
+    patchAlignPx: unwrapFactInt(vision.patch_align_px) ?? 32,
+    minPixels: unwrapFactInt(vision.min_pixels),
+    maxPixels: unwrapFactInt(vision.max_pixels),
+    maxSoftTokens: unwrapFactInt(vision.max_soft_tokens),
+  };
+}
+
+export function solveAlignedSizeForBudget(
+  width,
+  height,
+  { maxTokens, patchAlignPx = 32, minPixels = null, maxPixels = null, maxSoftTokens = null } = {},
+) {
+  const align = Math.max(1, Math.trunc(patchAlignPx || 32));
+  const w = Math.max(1, Math.trunc(width));
+  const h = Math.max(1, Math.trunc(height));
+
+  let effTokens = Math.max(1, Math.trunc(maxTokens));
+  if (maxSoftTokens && maxSoftTokens > 0) {
+    effTokens = Math.min(effTokens, Math.trunc(maxSoftTokens));
+  }
+
+  const tokenPx = align * align;
+  let budgetPx = effTokens * tokenPx;
+  if (maxPixels && maxPixels > 0) {
+    budgetPx = Math.min(budgetPx, Math.trunc(maxPixels));
+    effTokens = Math.max(1, Math.min(effTokens, Math.floor(budgetPx / tokenPx)));
+  }
+
+  let minPx = Math.max(tokenPx, Math.trunc(minPixels || 0));
+  if (maxPixels && maxPixels > 0) minPx = Math.min(minPx, Math.trunc(maxPixels));
+  if (budgetPx < minPx) {
+    budgetPx = minPx;
+    effTokens = Math.max(effTokens, Math.ceil(minPx / tokenPx));
+  }
+
+  const srcPx = w * h;
+  let scale = 1.0;
+  if (srcPx > budgetPx) scale = Math.sqrt(budgetPx / srcPx);
+  else if (srcPx < minPx) scale = Math.sqrt(minPx / srcPx);
+
+  let gw = Math.max(1, Math.round((w * scale) / align));
+  let gh = Math.max(1, Math.round((h * scale) / align));
+  const aspect = w / h;
+
+  while (gw * gh > effTokens && (gw > 1 || gh > 1)) {
+    if (gw === 1) {
+      gh -= 1;
+    } else if (gh === 1) {
+      gw -= 1;
+    } else {
+      const errW = Math.abs(((gw - 1) / gh) - aspect);
+      const errH = Math.abs((gw / (gh - 1)) - aspect);
+      if (errW <= errH) gw -= 1;
+      else gh -= 1;
+    }
+  }
+
+  let hardMaxTokens = (maxPixels && maxPixels > 0)
+    ? Math.max(effTokens, Math.floor(maxPixels / tokenPx))
+    : Math.max(effTokens, Math.ceil(minPx / tokenPx) + gw + gh);
+  if (maxSoftTokens && maxSoftTokens > 0) {
+    hardMaxTokens = Math.min(hardMaxTokens, Math.trunc(maxSoftTokens));
+  }
+
+  while (gw * gh * tokenPx < minPx) {
+    let candW = (gw + 1) * gh <= effTokens ? [gw + 1, gh] : null;
+    let candH = gw * (gh + 1) <= effTokens ? [gw, gh + 1] : null;
+    if (!candW && !candH) {
+      candW = (gw + 1) * gh <= hardMaxTokens ? [gw + 1, gh] : null;
+      candH = gw * (gh + 1) <= hardMaxTokens ? [gw, gh + 1] : null;
+    }
+    if (!candW && !candH) break;
+    if (candW && candH) {
+      const errW = Math.abs((candW[0] / candW[1]) - aspect);
+      const errH = Math.abs((candH[0] / candH[1]) - aspect);
+      [gw, gh] = errW <= errH ? candW : candH;
+    } else {
+      [gw, gh] = candW || candH;
+    }
+  }
+
+  return [gw * align, gh * align];
+}
 
 // JPEG quality for re-encoded photos. 0.85 is the usual "no visible loss at
 // normal viewing" point and roughly halves the bytes versus 0.95.
@@ -85,20 +185,34 @@ function toBlob(canvas, type, quality) {
 // Never throws: any failure to decode or encode returns the original file. A
 // downscale bug must not be able to lose the user's picture, and an image this
 // path cannot read may still be one the model can.
-export async function prepareImage(file) {
+export async function prepareImage(file, { budgetTokens = null, vision = null } = {}) {
   let bitmap = null;
   try {
     bitmap = await decode(file);
     const w = bitmapWidth(bitmap);
     const h = bitmapHeight(bitmap);
     if (!w || !h) return { blob: file, mediaType: file.type, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, resized: false };
-    const longest = Math.max(w, h);
-    if (longest <= MAX_EDGE_PX) {
-      return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
+
+    let outW = w;
+    let outH = h;
+    let explicitBudget = false;
+    if (Number.isInteger(budgetTokens) && budgetTokens > 0) {
+      explicitBudget = true;
+      const geom = readVisionGeometry(vision);
+      [outW, outH] = solveAlignedSizeForBudget(w, h, { maxTokens: budgetTokens, ...geom });
+      if (outW === w && outH === h) {
+        return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
+      }
+    } else {
+      const longest = Math.max(w, h);
+      if (longest <= MAX_EDGE_PX) {
+        return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
+      }
+      const scale = MAX_EDGE_PX / longest;
+      outW = Math.max(1, Math.round(w * scale));
+      outH = Math.max(1, Math.round(h * scale));
     }
-    const scale = MAX_EDGE_PX / longest;
-    const outW = Math.max(1, Math.round(w * scale));
-    const outH = Math.max(1, Math.round(h * scale));
+
     const canvas = typeof OffscreenCanvas === 'function'
       ? new OffscreenCanvas(outW, outH)
       : Object.assign(document.createElement('canvas'), { width: outW, height: outH });
@@ -108,9 +222,10 @@ export async function prepareImage(file) {
     cx.drawImage(bitmap, 0, 0, outW, outH);
     const type = keepsPng(file.type) ? 'image/png' : 'image/jpeg';
     const blob = await toBlob(canvas, type, JPEG_QUALITY);
-    // A "downscale" that produced MORE bytes than it started with is a loss on
-    // both counts. Keep whichever is smaller.
-    if (!blob || blob.size >= file.size) {
+    // In auto mode, a "downscale" that produced MORE bytes than it started with
+    // is a loss on both counts. Under an explicit token budget, keep the solved
+    // pixel dimensions so the model's vision token count actually shrinks.
+    if (!blob || (!explicitBudget && blob.size >= file.size)) {
       return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
     }
     return { blob, mediaType: type, width: outW, height: outH, sourceWidth: w, sourceHeight: h, resized: true };

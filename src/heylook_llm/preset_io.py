@@ -82,13 +82,17 @@ class PresetRecord:
     name: str
     system_prompt: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
+    system_media: tuple[dict[str, Any], ...] | None = None
 
     def to_export_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "system_prompt": self.system_prompt,
             "params": dict(self.params),
         }
+        if self.system_media:
+            out["system_media"] = list(self.system_media)
+        return out
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,7 @@ class ImportItem:
     param_diffs: tuple[ParamDiff, ...] = ()
     prompt_diff: tuple[str, ...] = ()
     prompt_changed: bool = False
+    media_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,6 +163,40 @@ def normalize_params(value: Any, *, validate: bool = True) -> dict[str, Any]:
         raise PresetFormatError(f"Invalid preset params: {msgs}") from None
 
 
+def normalize_system_media(value: Any) -> tuple[dict[str, Any], ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise PresetFormatError("Preset 'system_media' must be a list of image blocks")
+    out: list[dict[str, Any]] = []
+    for block in value:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            raise PresetFormatError("Preset 'system_media' entries must be image blocks")
+        src = block.get("source")
+        if not isinstance(src, dict):
+            raise PresetFormatError("Preset system_media image block requires a 'source' object")
+        stype = src.get("type")
+        if stype == "base64":
+            mt = src.get("media_type")
+            data = src.get("data")
+            if not (isinstance(mt, str) and mt and isinstance(data, str) and data):
+                raise PresetFormatError("base64 system_media image requires 'media_type' and non-empty 'data'")
+            out.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}})
+        elif stype == "url":
+            url = src.get("url")
+            if not (isinstance(url, str) and url):
+                raise PresetFormatError("url system_media image requires a non-empty 'url'")
+            clean_src: dict[str, Any] = {"type": "url", "url": url}
+            if isinstance(src.get("media_type"), str) and src["media_type"]:
+                clean_src["media_type"] = src["media_type"]
+            if isinstance(src.get("media_id"), str) and src["media_id"]:
+                clean_src["media_id"] = src["media_id"]
+            out.append({"type": "image", "source": clean_src})
+        else:
+            raise PresetFormatError("system_media image source 'type' must be 'base64' or 'url'")
+    return tuple(out)
+
+
 def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> PresetRecord:
     if not isinstance(raw, dict):
         raise PresetFormatError("Preset entry must be a JSON object")
@@ -166,7 +205,8 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
         raise PresetFormatError("Preset 'name' must be a non-empty string")
     prompt = normalize_prompt(raw.get("system_prompt"))
     params = normalize_params(raw.get("params"), validate=validate_params)
-    return PresetRecord(name=name.strip(), system_prompt=prompt, params=params)
+    media = normalize_system_media(raw.get("system_media")) if "system_media" in raw else None
+    return PresetRecord(name=name.strip(), system_prompt=prompt, params=params, system_media=media)
 
 
 def slugify_preset_name(name: str) -> str:
@@ -851,6 +891,28 @@ def _param_values_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
+def _media_fingerprint(blocks: Any) -> list[str]:
+    import base64
+    import hashlib
+
+    out: list[str] = []
+    for b in (blocks or []):
+        src = b.get("source") if isinstance(b, dict) else None
+        if not isinstance(src, dict):
+            continue
+        if isinstance(src.get("media_id"), str) and src["media_id"]:
+            out.append(f"sha256:{src['media_id']}")
+        elif src.get("type") == "base64" and isinstance(src.get("data"), str):
+            try:
+                digest = hashlib.sha256(base64.b64decode(src["data"])).hexdigest()
+                out.append(f"sha256:{digest}")
+            except Exception:
+                out.append(f"b64:{len(src['data'])}")
+        elif src.get("type") == "url" and isinstance(src.get("url"), str):
+            out.append(f"url:{src['url']}")
+    return out
+
+
 def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool, tuple[ParamDiff, ...], bool, tuple[str, ...]]:
     """Compute param and system_prompt diffs between stored and incoming presets."""
     old_params = {k: v for k, v in (existing.get("params") or {}).items() if v is not None}
@@ -885,7 +947,11 @@ def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool,
             )
         )
 
-    changed = bool(param_diffs or prompt_changed)
+    media_changed = (
+        incoming.system_media is not None
+        and _media_fingerprint(existing.get("system_media")) != _media_fingerprint(incoming.system_media)
+    )
+    changed = bool(param_diffs or prompt_changed or media_changed)
     return changed, tuple(param_diffs), prompt_changed, tuple(prompt_diff)
 
 
@@ -898,6 +964,10 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
             items.append(ImportItem(incoming=rec, existing=None, changed=True))
         else:
             changed, p_diffs, prompt_changed, prompt_diff = diff_preset(cur, rec)
+            media_changed = (
+                rec.system_media is not None
+                and _media_fingerprint(cur.get("system_media")) != _media_fingerprint(rec.system_media)
+            )
             items.append(
                 ImportItem(
                     incoming=rec,
@@ -906,6 +976,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                     param_diffs=p_diffs,
                     prompt_diff=prompt_diff,
                     prompt_changed=prompt_changed,
+                    media_changed=media_changed,
                 )
             )
     return ImportPlan(items=tuple(items))
@@ -933,6 +1004,11 @@ def format_item_diff(item: ImportItem) -> str:
         lines.append("System prompt:")
         for dl in item.prompt_diff:
             lines.append(f"  {dl}")
+
+    if item.media_changed:
+        old_n = len((item.existing or {}).get("system_media") or [])
+        new_n = len(item.incoming.system_media or ())
+        lines.append(f"System media: {old_n} image(s) -> {new_n} image(s)")
 
     return "\n".join(lines)
 

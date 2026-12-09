@@ -34,7 +34,7 @@ pre-flight. Bare ``/load`` never touches the gate.
 import logging
 import time
 
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -56,6 +56,13 @@ class ImagePlanRequest(BaseModel):
     sizes: List[List[int]] = Field(
         description="Image sizes as [width, height] pixel pairs, the size each image "
                     "will be SENT at (after any client-side resize).")
+    max_tokens: Optional[int] = Field(
+        default=None,
+        ge=16,
+        le=16384,
+        description="Optional per-image vision token budget. When set, each planned row "
+                    "adds `recommended` ([width, height], snapped to the model's patch "
+                    "grid) and `recommended_tokens` verified through the loaded engine.")
 
 
 @model_ops_router.post(
@@ -83,7 +90,10 @@ def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
             f"{model_id} is not loaded -- load it to plan image sizes; planning "
             "never loads a model"))
     try:
-        return {"model_id": model_id, **planner.plan(provider, body.sizes)}
+        return {
+            "model_id": model_id,
+            **planner.plan(provider, body.sizes, max_tokens=body.max_tokens),
+        }
     except InvalidGenerationRequest as e:
         raise HTTPException(status_code=400, detail=str(e))
 

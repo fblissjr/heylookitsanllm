@@ -7,11 +7,18 @@ Derived from the engine itself, never from a copy of its resize rules:
   `prepare_inputs` heylook's vision path calls, on a synthetic image of each
   size. `tokens` is what the image adds to the prompt (placeholders plus any
   start/end markers); `target` is the size the processor resized to, where
-  it says (a Qwen grid, or a 4-D pixel tensor).
+  it says (a Qwen grid, Gemma 4 position ids, or a 4-D pixel tensor).
 - gguf: the running llama-server's own counter
   (`/v1/chat/completions/input_tokens`, which runs no vision encode), an
   image request minus the same request without it. llama.cpp does not say
   what size it resized to, so `target` is null.
+
+Optional ``max_tokens`` budget solving (Phase 3): when ``max_tokens`` is given,
+each row also computes a patch-aligned, aspect-preserving ``recommended`` size
+using the model's derived vision geometry (``patch_align_px``, ``min_pixels``,
+``max_pixels``, ``max_soft_tokens``) and verifies its exact token cost on the
+loaded engine (backing off once if wrapper/delimiter tokens push it past
+``max_tokens``).
 
 Resident only, like the prompt preview: planning must never load a model.
 The plan's replica-and-rule-name design (a hand copy of each family's resize
@@ -24,9 +31,11 @@ import base64
 import io
 import json
 import urllib.request
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from .providers.base import InvalidGenerationRequest
+from .providers.common.vision_resize import solve_aligned_size_for_budget
 
 # A bound on one call, reasoned: planning is interactive (staging an image),
 # and each size runs the processor once.
@@ -52,15 +61,170 @@ def _check(sizes: list) -> list[tuple[int, int]]:
     return out
 
 
-def plan(provider: Any, sizes: list) -> dict:
-    """{engine, images: [{size, tokens, target}], source}."""
-    sizes = _check(sizes)
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _provider_vision_geometry(provider: Any) -> dict[str, int | None]:
+    """Read patch-grid geometry from the loaded provider's files/processor."""
+    geom: dict[str, int | None] = {
+        "patch_align_px": None,
+        "min_pixels": None,
+        "max_pixels": None,
+        "max_soft_tokens": None,
+    }
+    cfg = getattr(provider, "config", None) or {}
     if getattr(provider, "provider_name", "") == "gguf":
-        return _plan_gguf(provider, sizes)
-    return _plan_mlx(provider, sizes)
+        mmproj = cfg.get("mmproj_path")
+        if mmproj:
+            try:
+                from . import gguf_metadata
+
+                raw = gguf_metadata.vision_geometry(Path(str(mmproj)).expanduser())
+                geom["patch_align_px"] = _pos_int(raw.get("patch_align_px"))
+                geom["min_pixels"] = _pos_int(raw.get("min_pixels"))
+                geom["max_pixels"] = _pos_int(raw.get("max_pixels"))
+            except Exception:
+                pass
+        return geom
+
+    # MLX: prefer static describe over model_path, falling back to live image_processor attrs.
+    if cfg.get("model_path"):
+        try:
+            from .providers import mlx_describe
+
+            vision = mlx_describe._vision(getattr(provider, "model_id", ""), cfg)
+            if isinstance(vision, dict):
+                for key in ("patch_align_px", "min_pixels", "max_pixels", "max_soft_tokens"):
+                    fact = vision.get(key)
+                    val = getattr(fact, "value", fact) if fact is not None else None
+                    geom[key] = _pos_int(val)
+        except Exception:
+            pass
+
+    proc = getattr(provider, "processor", None)
+    ip = getattr(proc, "image_processor", None)
+    if ip is not None:
+        if geom["patch_align_px"] is None:
+            ps = _pos_int(getattr(ip, "patch_size", None))
+            merge = (
+                _pos_int(getattr(ip, "merge_size", None))
+                or _pos_int(getattr(ip, "spatial_merge_size", None))
+                or _pos_int(getattr(ip, "pooling_kernel_size", None))
+                or 1
+            )
+            if ps is not None:
+                geom["patch_align_px"] = ps * merge
+        if geom["min_pixels"] is None:
+            geom["min_pixels"] = _pos_int(getattr(ip, "min_pixels", None))
+        if geom["max_pixels"] is None:
+            geom["max_pixels"] = _pos_int(getattr(ip, "max_pixels", None))
+        if geom["max_soft_tokens"] is None:
+            geom["max_soft_tokens"] = _pos_int(getattr(ip, "max_soft_tokens", None))
+        size = getattr(ip, "size", None)
+        if isinstance(size, dict):
+            if geom["min_pixels"] is None:
+                se = _pos_int(size.get("shortest_edge"))
+                if se is not None and se >= 4096:
+                    geom["min_pixels"] = se
+            if geom["max_pixels"] is None:
+                le = _pos_int(size.get("longest_edge"))
+                if le is not None and le >= 4096:
+                    geom["max_pixels"] = le
+    return geom
 
 
-def _plan_mlx(provider, sizes) -> dict:
+def _recommend_for_budget(
+    w: int,
+    h: int,
+    *,
+    max_tokens: int,
+    geom: dict[str, int | None],
+    price_fn: Callable[[int, int], tuple[int, list[int] | None]],
+    cache: dict[tuple[int, int], tuple[int, list[int] | None]],
+) -> tuple[list[int], int] | None:
+    """Solve a patch-aligned size under ``max_tokens`` and verify via ``price_fn``."""
+    align = geom.get("patch_align_px")
+    if not align:
+        return None
+
+    def _priced(cw: int, ch: int) -> tuple[int, list[int] | None]:
+        key = (cw, ch)
+        if key not in cache:
+            cache[key] = price_fn(cw, ch)
+        return cache[key]
+
+    rw, rh = solve_aligned_size_for_budget(
+        w,
+        h,
+        max_tokens=max_tokens,
+        patch_align_px=align,
+        min_pixels=geom.get("min_pixels"),
+        max_pixels=geom.get("max_pixels"),
+        max_soft_tokens=geom.get("max_soft_tokens"),
+    )
+    tokens, _ = _priced(rw, rh)
+    # Delimiter/framing tokens (e.g. <|vision_start|> + <|vision_end|>) can push
+    # an exact-grid solve 1..4 tokens above max_tokens; re-solve once with that
+    # exact overhead subtracted so recommended_tokens <= max_tokens whenever feasible.
+    if tokens > max_tokens:
+        overhead = tokens - (rw // align) * (rh // align)
+        if overhead > 0 and max_tokens - overhead >= 1:
+            rw2, rh2 = solve_aligned_size_for_budget(
+                w,
+                h,
+                max_tokens=max_tokens - overhead,
+                patch_align_px=align,
+                min_pixels=geom.get("min_pixels"),
+                max_pixels=geom.get("max_pixels"),
+                max_soft_tokens=geom.get("max_soft_tokens"),
+            )
+            if (rw2, rh2) != (rw, rh):
+                tokens2, _ = _priced(rw2, rh2)
+                if tokens2 <= tokens:
+                    rw, rh, tokens = rw2, rh2, tokens2
+    return [rw, rh], tokens
+
+
+def plan(provider: Any, sizes: list, *, max_tokens: int | None = None) -> dict:
+    """{engine, images: [{size, tokens, target, recommended?, recommended_tokens?}], source}."""
+    sizes = _check(sizes)
+    if max_tokens is not None:
+        max_tokens = int(max_tokens)
+        if max_tokens < 16 or max_tokens > 16384:
+            raise InvalidGenerationRequest("max_tokens must be between 16 and 16384")
+    if getattr(provider, "provider_name", "") == "gguf":
+        return _plan_gguf(provider, sizes, max_tokens=max_tokens)
+    return _plan_mlx(provider, sizes, max_tokens=max_tokens)
+
+
+def _extract_mlx_target(out: dict, patch: int | None) -> list[int] | None:
+    grid = out.get("image_grid_thw")
+    if grid is not None and patch:
+        _, gh, gw = [int(x) for x in grid.tolist()[0]]
+        return [gw * int(patch), gh * int(patch)]
+    pos = out.get("image_position_ids")
+    if pos is not None and patch:
+        try:
+            coords = pos.tolist()
+            if coords and isinstance(coords[0], list):
+                pts = coords[0]
+                valid = [p for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2 and p[0] >= 0 and p[1] >= 0]
+                if valid:
+                    max_x = max(int(p[0]) for p in valid)
+                    max_y = max(int(p[1]) for p in valid)
+                    return [(max_x + 1) * int(patch), (max_y + 1) * int(patch)]
+        except Exception:
+            pass
+    pixels = out.get("pixel_values")
+    if pixels is not None and getattr(pixels, "ndim", 0) == 4:
+        return [int(pixels.shape[-1]), int(pixels.shape[-2])]
+    return None
+
+
+def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
     if not getattr(provider, "is_vlm", False):
         raise InvalidGenerationRequest(f"{provider.model_id} is served as text; it takes no images")
     import mlx.core as mx
@@ -74,6 +238,7 @@ def _plan_mlx(provider, sizes) -> dict:
     token_id = getattr(config, "image_token_id", None) or getattr(config, "image_token_index", None)
     messages = [{"role": "user", "content": "x"}]
     patch = getattr(getattr(processor, "image_processor", None), "patch_size", None)
+    geom = _provider_vision_geometry(provider) if max_tokens is not None else {}
 
     def work():
         # On a pinned MLX thread in the generation stream: prepare_inputs
@@ -84,20 +249,28 @@ def _plan_mlx(provider, sizes) -> dict:
             base = vlm_prepare_inputs(processor, prompts=text_prompt)["input_ids"].shape[-1]
             prompt = vlm_apply_chat_template(processor, config, messages, num_images=1,
                                              enable_thinking=False)
+            cache: dict[tuple[int, int], tuple[int, list[int] | None]] = {}
+
+            def price_one(pw: int, ph: int) -> tuple[int, list[int] | None]:
+                key = (pw, ph)
+                if key not in cache:
+                    out = vlm_prepare_inputs(processor, images=[_synthetic(pw, ph)], prompts=prompt,
+                                             image_token_index=token_id)
+                    n = int(out["input_ids"].shape[-1])
+                    cache[key] = (n - base, _extract_mlx_target(out, patch))
+                return cache[key]
+
             rows = []
             for w, h in sizes:
-                out = vlm_prepare_inputs(processor, images=[_synthetic(w, h)], prompts=prompt,
-                                         image_token_index=token_id)
-                n = int(out["input_ids"].shape[-1])
-                target = None
-                grid = out.get("image_grid_thw")
-                pixels = out.get("pixel_values")
-                if grid is not None and patch:
-                    _, gh, gw = [int(x) for x in grid.tolist()[0]]
-                    target = [gw * int(patch), gh * int(patch)]
-                elif pixels is not None and pixels.ndim == 4:
-                    target = [int(pixels.shape[-1]), int(pixels.shape[-2])]
-                rows.append({"size": [w, h], "tokens": n - base, "target": target})
+                tokens, target = price_one(w, h)
+                row: dict[str, Any] = {"size": [w, h], "tokens": tokens, "target": target}
+                if max_tokens is not None:
+                    rec = _recommend_for_budget(
+                        w, h, max_tokens=max_tokens, geom=geom, price_fn=price_one, cache=cache,
+                    )
+                    if rec is not None:
+                        row["recommended"], row["recommended_tokens"] = rec
+                rows.append(row)
             return rows
 
     executor = _executor_pool.acquire()
@@ -105,16 +278,23 @@ def _plan_mlx(provider, sizes) -> dict:
         rows = executor.submit(work).result()
     finally:
         _executor_pool.release(executor)
-    return {"engine": "mlx-vlm", "images": rows,
-            "source": "the loaded model's own processor (prepare_inputs), per size"}
+    out: dict[str, Any] = {
+        "engine": "mlx-vlm",
+        "images": rows,
+        "source": "the loaded model's own processor (prepare_inputs), per size",
+    }
+    if max_tokens is not None:
+        out["max_tokens"] = max_tokens
+    return out
 
 
-def _plan_gguf(provider, sizes) -> dict:
+def _plan_gguf(provider, sizes, *, max_tokens: int | None = None) -> dict:
     if not (provider.config.get("mmproj_path") or getattr(provider, "is_vlm", False)):
         raise InvalidGenerationRequest(f"{provider.model_id} is served with no projector; it takes no images")
     base_url = getattr(provider, "_base_url", None)
     if not base_url:
         raise InvalidGenerationRequest(f"{provider.model_id} has no running llama-server")
+    geom = _provider_vision_geometry(provider) if max_tokens is not None else {}
 
     def count(content) -> int:
         body = json.dumps({"messages": [{"role": "user", "content": content}]}).encode()
@@ -124,12 +304,34 @@ def _plan_gguf(provider, sizes) -> dict:
             return int(json.loads(resp.read())["input_tokens"])
 
     base = count([{"type": "text", "text": "x"}])
+    cache: dict[tuple[int, int], tuple[int, list[int] | None]] = {}
+
+    def price_one(pw: int, ph: int) -> tuple[int, list[int] | None]:
+        key = (pw, ph)
+        if key not in cache:
+            buf = io.BytesIO()
+            _synthetic(pw, ph).save(buf, format="PNG")
+            url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+            n = count([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "x"}])
+            cache[key] = (n - base, None)
+        return cache[key]
+
     rows = []
     for w, h in sizes:
-        buf = io.BytesIO()
-        _synthetic(w, h).save(buf, format="PNG")
-        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-        n = count([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "x"}])
-        rows.append({"size": [w, h], "tokens": n - base, "target": None})
-    return {"engine": "llama.cpp", "images": rows,
-            "source": "the running llama-server's own token count (no vision encode)"}
+        tokens, target = price_one(w, h)
+        row: dict[str, Any] = {"size": [w, h], "tokens": tokens, "target": target}
+        if max_tokens is not None:
+            rec = _recommend_for_budget(
+                w, h, max_tokens=max_tokens, geom=geom, price_fn=price_one, cache=cache,
+            )
+            if rec is not None:
+                row["recommended"], row["recommended_tokens"] = rec
+        rows.append(row)
+    out: dict[str, Any] = {
+        "engine": "llama.cpp",
+        "images": rows,
+        "source": "the running llama-server's own token count (no vision encode)",
+    }
+    if max_tokens is not None:
+        out["max_tokens"] = max_tokens
+    return out

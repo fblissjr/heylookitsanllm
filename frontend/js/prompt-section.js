@@ -48,7 +48,10 @@ export function systemMediaPreviewSrc(block) {
   return '';
 }
 
-export async function filesToSystemMediaBlocks(files, { existingCount = 0, onStatus } = {}) {
+export async function filesToSystemMediaBlocks(
+  files,
+  { existingCount = 0, onStatus, budgetTokens = null, vision = null } = {},
+) {
   const remaining = Math.max(0, MAX_SYSTEM_IMAGES - existingCount);
   if (remaining === 0) {
     onStatus?.(`System prompt can hold at most ${MAX_SYSTEM_IMAGES} images.`, true);
@@ -65,7 +68,7 @@ export async function filesToSystemMediaBlocks(files, { existingCount = 0, onSta
   }
   const blocks = [];
   for (const file of limited) {
-    const prepped = await prepareImage(file);
+    const prepped = await prepareImage(file, { budgetTokens, vision });
     const data = await blobToBase64(prepped.blob);
     blocks.push({
       type: 'image',
@@ -189,6 +192,8 @@ export function createPromptSection(ctx, adapter) {
       const added = await filesToSystemMediaBlocks(files, {
         existingCount: existing.length,
         onStatus: adapter.onStatus,
+        budgetTokens: adapter.getImageBudget ? adapter.getImageBudget() : null,
+        vision: adapter.getVision ? adapter.getVision() : null,
       });
       if (!ctx.alive || adapter.owner() !== builtFor || !added.length) return;
       adapter.setMedia([...existing, ...added], builtFor);

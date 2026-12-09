@@ -35,6 +35,7 @@ import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatB
 import { PARAM_META } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 import { filesToSystemMediaBlocks, systemMediaPreviewSrc } from '../prompt-section.js';
+import { blobToBase64 } from '../image-prep.js';
 import {
   buildPresetsZip,
   parsePresetInputs,
@@ -765,15 +766,57 @@ function triggerDownload(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function hasUnresolvedSystemMedia(preset) {
+  return (preset.system_media ?? []).some((b) => b?.source?.type === 'url' && b.source.url);
+}
+
+async function resolvePresetForJsonExport(preset) {
+  const media = preset.system_media ?? [];
+  if (!media.length) return preset;
+  const resolved = [];
+  for (const block of media) {
+    const src = block?.source;
+    if (src?.type === 'base64' && src.data) {
+      resolved.push(block);
+    } else if (src?.type === 'url' && src.url) {
+      const resp = await fetch(src.url);
+      if (!resp.ok) throw new Error(`could not fetch system image (${resp.status})`);
+      const blob = await resp.blob();
+      const data = await blobToBase64(blob);
+      resolved.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: src.media_type || blob.type || 'image/jpeg',
+          data,
+        },
+      });
+    }
+  }
+  return { ...preset, system_media: resolved };
+}
+
 function exportSingle(ctx, preset, format) {
   const slug = slugifyPresetName(preset.name);
   if (format === 'md') {
+    const note = preset.system_media?.length
+      ? ' (system images require JSON export).'
+      : '.';
     triggerDownload(`${slug}.md`, serializePresetMarkdown(preset), 'text/markdown;charset=utf-8');
-    status(ctx, `Exported "${preset.name}" as ${slug}.md.`);
+    status(ctx, `Exported "${preset.name}" as ${slug}.md${note}`);
     return;
   }
-  triggerDownload(`${slug}.json`, serializePresetJson(preset), 'application/json;charset=utf-8');
-  status(ctx, `Exported "${preset.name}" as ${slug}.json.`);
+  const emit = (portable) => {
+    triggerDownload(`${slug}.json`, serializePresetJson(portable), 'application/json;charset=utf-8');
+    status(ctx, `Exported "${preset.name}" as ${slug}.json.`);
+  };
+  if (!hasUnresolvedSystemMedia(preset)) {
+    try { emit(preset); } catch (err) { status(ctx, `Export failed: ${err.message}`, true); }
+    return;
+  }
+  resolvePresetForJsonExport(preset)
+    .then(emit)
+    .catch((err) => status(ctx, `Export failed: ${err.message}`, true));
 }
 
 function exportAllJson(ctx) {
@@ -783,13 +826,18 @@ function exportAllJson(ctx) {
     exportSingle(ctx, presets[0], 'json');
     return;
   }
-  try {
-    const zipBytes = buildPresetsZip(presets, 'json');
+  const emit = (portable) => {
+    const zipBytes = buildPresetsZip(portable, 'json');
     triggerDownload('heylook-presets-json.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
     status(ctx, `Exported ${presets.length} JSON files in heylook-presets-json.zip.`);
-  } catch (err) {
-    status(ctx, `Export failed: ${err.message}`, true);
+  };
+  if (!presets.some(hasUnresolvedSystemMedia)) {
+    try { emit(presets); } catch (err) { status(ctx, `Export failed: ${err.message}`, true); }
+    return;
   }
+  Promise.all(presets.map(resolvePresetForJsonExport))
+    .then(emit)
+    .catch((err) => status(ctx, `Export failed: ${err.message}`, true));
 }
 
 function exportAllMarkdown(ctx) {
@@ -1073,7 +1121,23 @@ function buildDiffBlock(item) {
 
   if (!item.changed) {
     children.push(createEl('div', { class: 'muted small' }, ['No differences from the stored preset.']));
-    return createEl('section', { class: 'preset-diff' }, children);
+    if (item.mediaChanged) {
+    const oldN = item.existing?.system_media?.length ?? 0;
+    const newN = item.incoming.system_media?.length ?? 0;
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['System media']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [
+          `- ${oldN} image${oldN === 1 ? '' : 's'}`,
+        ]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [
+          `+ ${newN} image${newN === 1 ? '' : 's'}`,
+        ]),
+      ]),
+    );
+  }
+
+  return createEl('section', { class: 'preset-diff' }, children);
   }
 
   if (item.paramDiffs.length) {
@@ -1123,6 +1187,22 @@ function buildDiffBlock(item) {
     children.push(
       createEl('div', { class: 'preset-diff__label small muted' }, [label]),
       createEl('div', { class: 'preset-diff__code' }, lines),
+    );
+  }
+
+  if (item.mediaChanged) {
+    const oldN = item.existing?.system_media?.length ?? 0;
+    const newN = item.incoming.system_media?.length ?? 0;
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['System media']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [
+          `- ${oldN} image${oldN === 1 ? '' : 's'}`,
+        ]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [
+          `+ ${newN} image${newN === 1 ? '' : 's'}`,
+        ]),
+      ]),
     );
   }
 
@@ -1459,6 +1539,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           name: item.incoming.name,
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
+          ...(item.incoming.system_media !== undefined
+            ? { system_media: item.incoming.system_media }
+            : {}),
         });
         createdPresets.push(createdRow);
         created += 1;
@@ -1481,6 +1564,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
         const savedRow = await api.updatePreset(item.existing.id, {
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
+          ...(item.incoming.system_media !== undefined
+            ? { system_media: item.incoming.system_media }
+            : {}),
         });
         updatedPresets.push(savedRow);
         updated += 1;

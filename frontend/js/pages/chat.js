@@ -30,7 +30,7 @@ import { api } from '../api.js';
 import { streamGenerate, stopGenerate, endReasoningGenerate } from '../streaming.js';
 import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
-import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX } from '../image-prep.js';
+import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX, IMAGE_BUDGET_PRESETS } from '../image-prep.js';
 import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
 import { buildCotThermostatPanel, buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
@@ -148,6 +148,7 @@ export default createPage({
     s.messages = [];
     s.systemPrompt = null;
     s.systemMedia = [];
+    s.imageBudget = 'auto';  // in-memory token-budget preset ('compact'|'balanced'|'high'|'auto')
     s.appliedPresetId = null;  // which preset this conversation is running
     s.stream = null;      // { controller, targetConvId, content, thinking, els, retries }
     s.editingId = null;
@@ -1012,6 +1013,11 @@ function switchWarnings(ctx, to) {
     (n, m) => n + (m.content_blocks?.filter((b) => b.type === type).length ?? 0), 0);
   const images = count('image');
   const audio = count('audio');
+  const sysImages = s.systemMedia?.length ?? 0;
+  if (sysImages && !caps.includes('system_media')) {
+    lines.push(`This conversation has ${sysImages} system prompt image${sysImages === 1 ? '' : 's'}. `
+      + 'They will be dropped from every request to this model — its template does not support system media.');
+  }
   if (images && !caps.includes('vision')) {
     lines.push(`This conversation has ${images} image${images === 1 ? '' : 's'}. `
       + 'They will be dropped from every request to this model — it cannot read them.');
@@ -1353,6 +1359,8 @@ function buildPromptSection(ctx) {
     getMedia: () => s.systemMedia,
     setMedia: (blocks, id) => setSystemMedia(ctx, blocks, id),
     canAttachMedia: () => currentCaps(ctx).includes('system_media'),
+    getVision: () => currentVisionGeometry(ctx),
+    getImageBudget: () => currentBudgetTokens(ctx),
     onStatus: (text, isError) => showStatus(ctx, text, isError),
     onEdit: () => s.presetBar.updateProvenance(), // prompt edits move the provenance line live
     label: 'System prompt for this conversation',
@@ -3027,10 +3035,15 @@ const ATTACH_KINDS = {
     mime: 'image/', cap: 'vision', stateKey: 'pendingImages', max: MAX_ATTACH_IMAGES,
     label: 'image',
     // `original` is kept (a File or Blob reference, not a decoded copy) so
-    // "fit to model" resamples once, from the source, never from the capped
-    // copy (plan W4).
-    prepare: async (f) => {
-      const { blob, mediaType, resized, width, height, sourceWidth, sourceHeight } = await prepareImage(f);
+    // "fit to model" and token-budget presets resample once, from the source,
+    // never from an already-capped copy (plan W4 / Phase 3).
+    prepare: async (f, ctx) => {
+      const budgetTokens = ctx ? currentBudgetTokens(ctx) : null;
+      const vision = ctx ? currentVisionGeometry(ctx) : null;
+      const { blob, mediaType, resized, width, height, sourceWidth, sourceHeight } = await prepareImage(
+        f,
+        { budgetTokens, vision },
+      );
       return { blob, previewUrl: URL.createObjectURL(blob), mediaType, resized, sourceBytes: f.size,
                original: f, width, height, sourceWidth, sourceHeight };
     },
@@ -3211,7 +3224,7 @@ async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
   }
   const pendingAtStart = target.list(kind);
   const reads = await Promise.all([...files]
-    .map((f) => kind.prepare(f).catch(() => null)));  /* unreadable file -- skip */
+    .map((f) => kind.prepare(f, ctx).catch(() => null)));  /* unreadable file -- skip */
   if (!ctx.alive) {
     for (const r of reads) {
       if (r?.previewUrl) URL.revokeObjectURL(r.previewUrl);
@@ -3418,10 +3431,83 @@ function renderMediaStrip(host, media, onChange, onFit = null) {
   host.replaceChildren(...imageThumbs, ...audioChips);
 }
 
+function currentVisionGeometry(ctx) {
+  const s = ctx.state;
+  const id = s.modelSelect?.value;
+  if (!id) return null;
+  return s.adminRows?.get(id)?.engine?.vision
+    ?? s.models?.find((m) => m.id === id)?.engine?.vision
+    ?? null;
+}
+
+function currentBudgetTokens(ctx) {
+  const id = ctx.state.imageBudget ?? 'auto';
+  return IMAGE_BUDGET_PRESETS.find((p) => p.id === id)?.maxTokens ?? null;
+}
+
+async function applyImageBudget(ctx, budgetId) {
+  const s = ctx.state;
+  if (s.imageBudget === budgetId) return;
+  s.imageBudget = budgetId;
+  const imgs = s.pendingImages ?? [];
+  if (!imgs.length) return;
+  const budgetTokens = currentBudgetTokens(ctx);
+  const vision = currentVisionGeometry(ctx);
+  for (const img of imgs) {
+    if (!img.original) continue;
+    const out = await prepareImage(img.original, { budgetTokens, vision });
+    if (!ctx.alive || !s.pendingImages.includes(img)) return;
+    if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
+    Object.assign(img, {
+      blob: out.blob,
+      mediaType: out.mediaType,
+      width: out.width,
+      height: out.height,
+      previewUrl: URL.createObjectURL(out.blob),
+      resized: out.resized,
+    });
+  }
+  renderAttachStrip(ctx);
+  await priceStagedImages(ctx);
+}
+
+function buildAttachBudgetPicker(ctx) {
+  const activeId = ctx.state.imageBudget ?? 'auto';
+  const groupName = 'chat-image-budget';
+  const items = [];
+  for (const preset of IMAGE_BUDGET_PRESETS) {
+    const inputId = `${groupName}-${preset.id}`;
+    const radio = createEl('input', {
+      type: 'radio',
+      id: inputId,
+      name: groupName,
+      value: preset.id,
+      class: 'sr-only attach-budget__input',
+      checked: preset.id === activeId,
+    });
+    radio.addEventListener('change', () => {
+      if (radio.checked) applyImageBudget(ctx, preset.id);
+    });
+    const label = createEl('label', {
+      for: inputId,
+      class: 'attach-budget__opt',
+      title: preset.title,
+    }, [preset.shortLabel]);
+    items.push(radio, label);
+  }
+  return createEl('fieldset', { class: 'attach-budget' }, [
+    createEl('legend', { class: 'sr-only' }, ['Image detail budget']),
+    ...items,
+  ]);
+}
+
 function renderAttachStrip(ctx) {
   const s = ctx.state;
   renderMediaStrip(s.attachStrip, { image: s.pendingImages, audio: s.pendingAudio },
     () => renderAttachStrip(ctx), (img) => fitStagedImage(ctx, img));
+  if (s.pendingImages?.length) {
+    s.attachStrip.append(buildAttachBudgetPicker(ctx));
+  }
 }
 
 // Stored shape is Messages-style content blocks (what the server persists);

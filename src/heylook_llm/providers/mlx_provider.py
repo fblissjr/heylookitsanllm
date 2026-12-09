@@ -1545,6 +1545,10 @@ class MLXProvider(BaseProvider):
             # Diffusion detection must happen after load: the trait lives on
             # the loaded model's config, and the predicate is mlx-vlm's own so
             # heylook's routing can't drift from the engine's.
+            if self.is_vlm and self.processor is not None:
+                from .common.vision_resize import bind_zero_resample_fast_path
+                bind_zero_resample_fast_path(self.processor)
+
             self.is_diffusion = self._detect_diffusion()
             if self.is_diffusion:
                 logging.info(

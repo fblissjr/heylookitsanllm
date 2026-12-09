@@ -27,6 +27,10 @@ import {
   runPresetAssist,
   toolCapableModels,
 } from '../../frontend/js/preset-assist.js';
+import {
+  readVisionGeometry,
+  solveAlignedSizeForBudget,
+} from '../../frontend/js/image-prep.js';
 
 // Helper to craft arbitrary (including adversarial) ZIP archives in tests.
 function makeRawZip(entries) {
@@ -522,4 +526,46 @@ test('createSseMessageAssembler reconstructs thinking, text, and tool_use blocks
     { type: 'tool_use', id: 'tu_9', name: 'get_preset', input: { name: 'Alpha' } },
   ]);
   assert.deepEqual(seen, ['thinking', 'tool_start', 'tool_json', 'tool_json']);
+});
+
+test('preset JSON round-trips system_media and markdown import preserves existing media', () => {
+  const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const preset = {
+    name: 'Visual Persona',
+    system_prompt: 'You have an avatar.',
+    params: { temperature: 0.7 },
+    system_media: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } }],
+  };
+  const jsonText = serializePresetJson(preset);
+  const parsed = parsePresetJson(jsonText);
+  assert.deepEqual(parsed.system_media, preset.system_media);
+
+  assert.equal(serializePresetJson({ name: 'Plain', system_prompt: 'Hi', params: {} }).includes('system_media'), false);
+
+  const md = parsePresetMarkdown('---\nname: Visual Persona\nparams:\n  temperature: 0.7\n---\n\nYou have an avatar.\n');
+  const diffMd = diffPreset(preset, md);
+  assert.equal(diffMd.changed, false);
+  assert.equal(diffMd.mediaChanged, false);
+
+  const diffChanged = diffPreset(preset, { ...preset, system_media: [] });
+  assert.equal(diffChanged.changed, true);
+  assert.equal(diffChanged.mediaChanged, true);
+});
+
+test('solveAlignedSizeForBudget matches Python patch-grid solver', () => {
+  const qwen4 = readVisionGeometry({
+    patch_align_px: { value: 32, provenance: 'derived' },
+    min_pixels: { value: 65536, provenance: 'derived' },
+    max_pixels: { value: 16777216, provenance: 'derived' },
+    max_soft_tokens: { value: null, provenance: 'not_applicable' },
+  });
+  assert.deepEqual(solveAlignedSizeForBudget(1280, 960, { maxTokens: 256, ...qwen4 }), [576, 448]);
+  assert.deepEqual(solveAlignedSizeForBudget(1920, 1080, { maxTokens: 256, ...qwen4 }), [672, 384]);
+  assert.deepEqual(solveAlignedSizeForBudget(384, 288, { maxTokens: 512, ...qwen4 }), [384, 288]);
+  const floor = solveAlignedSizeForBudget(1280, 960, { maxTokens: 32, ...qwen4 });
+  assert.ok(floor[0] * floor[1] >= 65536 && floor[0] % 32 === 0 && floor[1] % 32 === 0);
+
+  const gemma4 = readVisionGeometry({ patch_align_px: 48, max_soft_tokens: 280 });
+  const g = solveAlignedSizeForBudget(1024, 1024, { maxTokens: 512, ...gemma4 });
+  assert.ok(g[0] % 48 === 0 && g[1] % 48 === 0 && (g[0] / 48) * (g[1] / 48) <= 280);
 });

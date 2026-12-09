@@ -93,6 +93,7 @@ export default createPage({
       getMedia: () => s.systemMedia,
       setMedia: (blocks, id) => setSystemMedia(ctx, blocks, id),
       canAttachMedia: () => notebookCaps(ctx).includes('system_media'),
+      getVision: () => ctx.state.models.find((m) => m.id === ctx.state.modelSelect?.value)?.engine?.vision ?? null,
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       onEdit: () => s.presetBar.updateProvenance(), // prompt edits move the provenance line live
       label: 'System prompt for this notebook',

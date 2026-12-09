@@ -56,6 +56,40 @@ export function normalizeParams(value) {
   return out;
 }
 
+export function normalizeSystemMedia(value) {
+  if (value === null || value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("Preset 'system_media' must be an array of image blocks");
+  }
+  const out = [];
+  for (const block of value) {
+    if (!block || typeof block !== 'object' || block.type !== 'image') {
+      throw new Error("Preset 'system_media' entries must be image blocks");
+    }
+    const src = block.source;
+    if (!src || typeof src !== 'object') {
+      throw new Error("Preset system_media image block requires a 'source' object");
+    }
+    if (src.type === 'base64') {
+      if (typeof src.media_type !== 'string' || !src.media_type || typeof src.data !== 'string' || !src.data) {
+        throw new Error("base64 system_media image requires 'media_type' and non-empty 'data'");
+      }
+      out.push({ type: 'image', source: { type: 'base64', media_type: src.media_type, data: src.data } });
+    } else if (src.type === 'url') {
+      if (typeof src.url !== 'string' || !src.url) {
+        throw new Error("url system_media image requires a non-empty 'url'");
+      }
+      const cleanSrc = { type: 'url', url: src.url };
+      if (typeof src.media_type === 'string' && src.media_type) cleanSrc.media_type = src.media_type;
+      if (typeof src.media_id === 'string' && src.media_id) cleanSrc.media_id = src.media_id;
+      out.push({ type: 'image', source: cleanSrc });
+    } else {
+      throw new Error("system_media image source 'type' must be 'base64' or 'url'");
+    }
+  }
+  return out;
+}
+
 export function normalizePreset(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Preset entry must be an object');
@@ -63,11 +97,16 @@ export function normalizePreset(raw) {
   if (typeof raw.name !== 'string' || !raw.name.trim()) {
     throw new Error("Preset 'name' must be a non-empty string");
   }
-  return {
+  const out = {
     name: raw.name.trim(),
     system_prompt: normalizePrompt(raw.system_prompt ?? null),
     params: normalizeParams(raw.params ?? {}),
   };
+  if (Object.prototype.hasOwnProperty.call(raw, 'system_media') && raw.system_media !== undefined) {
+    const media = normalizeSystemMedia(raw.system_media);
+    if (media !== undefined) out.system_media = media;
+  }
+  return out;
 }
 
 export function slugifyPresetName(name) {
@@ -119,6 +158,7 @@ export function uniqueMarkdownFilenames(presets) {
 
 export function serializePresetJson(preset) {
   const rec = normalizePreset(preset);
+  if (!rec.system_media?.length) delete rec.system_media;
   return `${JSON.stringify(rec, null, 2)}\n`;
 }
 
@@ -426,6 +466,16 @@ export function unifiedLineDiff(oldText, newText, context = 3) {
   return out;
 }
 
+function mediaKey(blocks) {
+  return (blocks ?? []).map((b) => {
+    const src = b?.source ?? {};
+    if (src.media_id) return `id:${src.media_id}`;
+    if (src.type === 'base64' && src.data) return `b64:${src.media_type ?? ''}:${src.data.length}:${src.data.slice(0, 24)}:${src.data.slice(-24)}`;
+    if (src.type === 'url' && src.url) return `url:${src.url}`;
+    return '';
+  }).join('|');
+}
+
 export function diffPreset(existing, incoming) {
   const oldParams = normalizeParams(existing.params ?? {});
   const newParams = normalizeParams(incoming.params ?? {});
@@ -448,12 +498,15 @@ export function diffPreset(existing, incoming) {
   const newPrompt = normalizePrompt(incoming.system_prompt ?? null);
   const promptChanged = oldPrompt !== newPrompt;
   const promptDiff = promptChanged ? unifiedLineDiff(oldPrompt || '', newPrompt || '') : [];
+  const mediaChanged = incoming.system_media !== undefined
+    && mediaKey(existing.system_media) !== mediaKey(incoming.system_media);
 
   return {
-    changed: paramDiffs.length > 0 || promptChanged,
+    changed: paramDiffs.length > 0 || promptChanged || mediaChanged,
     paramDiffs,
     promptChanged,
     promptDiff,
+    mediaChanged,
   };
 }
 
@@ -469,6 +522,7 @@ export function planImport(incomingList, existingPresets) {
         paramDiffs: [],
         promptChanged: false,
         promptDiff: [],
+        mediaChanged: false,
       };
     }
     const diff = diffPreset(existing, incoming);
