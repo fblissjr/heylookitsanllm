@@ -71,6 +71,14 @@ class CacheInfo(BaseModel):
                     "probable_evicted (gguf). probable_* is inferred by heylook, "
                     "not reported by the engine")
     reason: Optional[str] = Field(default=None, description="Why, as a sentence, when known")
+    vision_cached_images: Optional[int] = Field(
+        default=None,
+        description="Number of request images that skipped the vision tower via per-image feature cache or restored KV prefix",
+    )
+    vision_total_images: Optional[int] = Field(
+        default=None,
+        description="Total images in this request when per-image vision caching ran",
+    )
 
 
 class SpeculativeInfo(BaseModel):

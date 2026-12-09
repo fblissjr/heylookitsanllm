@@ -36,11 +36,14 @@ Rules the W10 spike established (internal/claude/w10/spike_results.md):
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from dataclasses import dataclass
+import hashlib
 import inspect
 import logging
 import os
 import time
-from typing import Any, Generator, Iterable, Optional
+from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 
 import mlx.core as mx
 
@@ -223,10 +226,129 @@ _MEDIA_TOKEN_ID_ATTRS = (
     "audio_token_id",
     "audio_token_index",
 )
+_IMAGE_TOKEN_ID_ATTRS = ("image_token_id", "image_token_index")
+_START_MEDIA_DELIM_ATTRS = ("vision_start_token_id", "boi_token_id", "image_start_token_id")
+_END_MEDIA_DELIM_ATTRS = ("vision_end_token_id", "eoi_token_id", "image_end_token_id")
 
 
 def _is_mock_or_none(obj: Any) -> bool:
     return obj is None or "unittest.mock" in type(obj).__module__
+
+
+def _collect_token_id_attrs(
+    model: Any, processor: Any, attrs: tuple[str, ...]
+) -> set[int]:
+    lm = None if _is_mock_or_none(model) else getattr(model, "language_model", None)
+    model_cfg = None if _is_mock_or_none(model) else getattr(model, "config", None)
+    lm_cfg = None if _is_mock_or_none(lm) else getattr(lm, "config", None)
+    ids: set[int] = set()
+    for holder in (model_cfg, lm_cfg, processor):
+        if _is_mock_or_none(holder):
+            continue
+        for attr in attrs:
+            val = getattr(holder, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                ids.add(val)
+    return ids
+
+
+def image_token_ids(model: Any, processor: Any = None) -> set[int]:
+    """Image placeholder token IDs across outer VLM, inner LM, and processor."""
+    return _collect_token_id_attrs(model, processor, _IMAGE_TOKEN_ID_ATTRS)
+
+
+def media_delimiter_token_ids(
+    model: Any, processor: Any = None
+) -> tuple[set[int], set[int]]:
+    """Return ``(start_delims, end_delims)`` surrounding image spans."""
+    return (
+        _collect_token_id_attrs(model, processor, _START_MEDIA_DELIM_ATTRS),
+        _collect_token_id_attrs(model, processor, _END_MEDIA_DELIM_ATTRS),
+    )
+
+
+def find_media_spans(
+    token_ids: Sequence[int], media_ids: Iterable[int]
+) -> tuple[tuple[int, int], ...]:
+    """Return contiguous media placeholder spans as half-open ``(start, end)`` ranges."""
+    id_set = {int(t) for t in media_ids}
+    if not id_set:
+        return ()
+    spans: list[tuple[int, int]] = []
+    start: Optional[int] = None
+    for idx, tok in enumerate(token_ids):
+        if int(tok) in id_set:
+            if start is None:
+                start = idx
+        elif start is not None:
+            spans.append((start, idx))
+            start = None
+    if start is not None:
+        spans.append((start, len(token_ids)))
+    return tuple(spans)
+
+
+def adjust_prefix_outside_media_spans(
+    desired_prefix_len: int,
+    spans: Sequence[tuple[int, int]],
+    *,
+    max_prefix_tokens: int,
+) -> int:
+    """Keep ``desired_prefix_len`` unless it splits inside a media span.
+
+    When ``s < m < e``, advances to ``e`` (or falls back to ``s`` if ``e``
+    exceeds ``max_prefix_tokens``). Unlike ``adjust_prefix_to_text_suffix_boundary``,
+    this allows checkpoints BEFORE later images so prefix-scoped APC can reuse
+    system prompts and earlier pinned images when a new webcam frame arrives.
+    """
+    m = int(desired_prefix_len)
+    if m <= 0 or max_prefix_tokens <= 0:
+        return 0
+    for s, e in spans:
+        if s < m < e:
+            if e <= max_prefix_tokens:
+                m = e
+            elif s > 0:
+                m = s
+            else:
+                return 0
+            break
+    return m if 0 < m <= max_prefix_tokens else 0
+
+
+def media_span_boundaries(
+    prompt_list: Sequence[int],
+    spans: Sequence[tuple[int, int]],
+    start_delims: set[int],
+    end_delims: set[int],
+    *,
+    max_prefix_tokens: int,
+) -> list[int]:
+    """Candidate checkpoint lengths right before and after image spans.
+
+    Placing a checkpoint right BEFORE a span's opening delimiter (e.g.
+    ``<|vision_start|>``) lets recurrent models (DeltaNet) restore cleanly when
+    a later turn strips or replaces that image; placing one right AFTER the
+    closing delimiter caches pinned reference images (like a Turn-0 avatar).
+    """
+    if not spans or max_prefix_tokens <= 0:
+        return []
+    selected = spans if len(spans) <= 4 else (spans[0], spans[-1])
+    out: list[int] = []
+    seen: set[int] = set()
+    n = len(prompt_list)
+    for s, e in selected:
+        pre = s - 1 if (s > 0 and int(prompt_list[s - 1]) in start_delims) else s
+        post = e + 1 if (e < n and int(prompt_list[e]) in end_delims) else e
+        for cand in (pre, post):
+            if (
+                0 < cand <= max_prefix_tokens
+                and cand not in seen
+                and not any(sp_s < cand < sp_e for sp_s, sp_e in spans)
+            ):
+                seen.add(cand)
+                out.append(cand)
+    return out
 
 
 def multimodal_token_ids(model: Any, processor: Any = None) -> set[int]:
@@ -379,6 +501,252 @@ def semantic_hash(raw_inputs: dict, model, processor) -> int:
         model=model.language_model, processor=processor)
 
 
+def _fold_media_salt(parent_salt: int, item_hash: int) -> int:
+    digest = hashlib.sha256(
+        f"heylook_prefix_media_v1:{int(parent_salt)}:{int(item_hash)}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "little", signed=True)
+
+
+def _extract_per_image_hashes(
+    raw_inputs: dict[str, Any],
+    spans: Sequence[tuple[int, int]],
+    per_image_keys: Optional[Sequence[str]] = None,
+) -> Optional[tuple[int, ...]]:
+    """Derive one stable 64-bit content hash per image span in prompt order."""
+    n_images = len(spans)
+    if n_images <= 0:
+        return ()
+    pixel_values = raw_inputs.get("pixel_values")
+    if pixel_values is None:
+        return None
+    from mlx_vlm import apc as _apc
+
+    # Layout 1: Qwen3.5 / Qwen4 / Qwen3VL (patch rows partitioned by image_grid_thw).
+    image_grid_thw = raw_inputs.get("image_grid_thw")
+    if isinstance(image_grid_thw, mx.array) and isinstance(pixel_values, mx.array):
+        if image_grid_thw.ndim == 2 and int(image_grid_thw.shape[0]) == n_images and int(image_grid_thw.shape[1]) == 3:
+            grid_rows = [[int(x) for x in row] for row in image_grid_thw.tolist()]
+            patch_counts = [t * h * w for t, h, w in grid_rows]
+            if sum(patch_counts) == int(pixel_values.shape[0]) and all(p > 0 for p in patch_counts):
+                hashes: list[int] = []
+                off = 0
+                for (t, h, w), p in zip(grid_rows, patch_counts):
+                    pv_hash = _apc.hash_image_payload(pixel_values=pixel_values[off : off + p])
+                    grid_digest = int.from_bytes(
+                        hashlib.sha256(f"{t}x{h}x{w}".encode("ascii")).digest()[:8],
+                        "little",
+                        signed=True,
+                    )
+                    hashes.append(_fold_media_salt(pv_hash, grid_digest))
+                    off += p
+                return tuple(hashes)
+
+    # Layout 2: List/tuple of per-image pixel arrays (e.g. Gemma 4 variable-size list).
+    image_pos = raw_inputs.get("image_position_ids")
+    if isinstance(pixel_values, (list, tuple)) and len(pixel_values) == n_images:
+        pos_list = (
+            image_pos
+            if isinstance(image_pos, (list, tuple)) and len(image_pos) == n_images
+            else None
+        )
+        hashes = []
+        for idx, pv_i in enumerate(pixel_values):
+            h_i = _apc.hash_image_payload(pixel_values=pv_i)
+            if pos_list is not None and pos_list[idx] is not None:
+                h_i = _fold_media_salt(h_i, _apc.hash_image_payload(pixel_values=pos_list[idx]))
+            hashes.append(h_i)
+        return tuple(hashes)
+
+    # Layout 3: Batched array [N_images, ...] (Gemma 4 padded 3D patches or 4D images).
+    if isinstance(pixel_values, mx.array) and pixel_values.ndim >= 3 and int(pixel_values.shape[0]) == n_images:
+        has_pos = (
+            isinstance(image_pos, mx.array)
+            and image_pos.ndim == 3
+            and int(image_pos.shape[0]) == n_images
+            and pixel_values.ndim == 3
+            and int(image_pos.shape[1]) == int(pixel_values.shape[1])
+        )
+        hashes = []
+        for idx in range(n_images):
+            pv_i = pixel_values[idx]
+            pos_i = image_pos[idx] if has_pos else None
+            if pos_i is not None:
+                # Trim trailing -1 batch padding so an image hashes identically
+                # whether sent alone or alongside a larger image in the same batch.
+                valid = int(mx.sum(mx.all(pos_i != -1, axis=-1)).item())
+                if 0 < valid < int(pos_i.shape[0]):
+                    pv_i = pv_i[:valid, :]
+                    pos_i = pos_i[:valid, :]
+            h_i = _apc.hash_image_payload(pixel_values=pv_i)
+            if pos_i is not None:
+                h_i = _fold_media_salt(h_i, _apc.hash_image_payload(pixel_values=pos_i))
+            hashes.append(h_i)
+        return tuple(hashes)
+
+    # Layout 4: Fallback to per-image PIL content keys + span token length.
+    if per_image_keys is not None and len(per_image_keys) == n_images:
+        hashes = []
+        for key_i, (s, e) in zip(per_image_keys, spans):
+            digest = hashlib.sha256(f"{key_i}:{e - s}".encode("utf-8")).digest()
+            hashes.append(int.from_bytes(digest[:8], "little", signed=True))
+        return tuple(hashes)
+
+    return None
+
+
+@dataclass(frozen=True)
+class PrefixMediaSalt:
+    """Prefix-scoped APC media salt for ``PrefixCacheStore`` and ``b1_runner``.
+
+    Maps any prefix length ``m`` to the cumulative salt of ONLY the media spans
+    that end at or before ``m``. Callable so it plugs straight into
+    ``PrefixCacheStore.lookup_full(..., extra_hash_fn=salt_plan)`` with O(1)
+    hash-set and length-range pruning.
+    """
+
+    base_salt: int
+    spans: tuple[tuple[int, int], ...]
+    chain_hashes: tuple[int, ...]
+    per_image_hashes: tuple[int, ...]
+    fallback_salt: Optional[int] = None
+
+    @property
+    def allows_media_suffix(self) -> bool:
+        return self.fallback_salt is None
+
+    @property
+    def full_salt(self) -> int:
+        if self.fallback_salt is not None:
+            return self.fallback_salt
+        return self.chain_hashes[-1]
+
+    @property
+    def valid_hashes(self) -> frozenset[int]:
+        if self.fallback_salt is not None:
+            return frozenset((self.fallback_salt,))
+        return frozenset(self.chain_hashes)
+
+    def salt_for_len(self, prefix_len: int) -> int:
+        if self.fallback_salt is not None:
+            return self.fallback_salt
+        if not self.spans:
+            return self.chain_hashes[0]
+        ends = tuple(e for _, e in self.spans)
+        count = bisect_right(ends, int(prefix_len))
+        return self.chain_hashes[count]
+
+    def __call__(self, prefix_len: int) -> int:
+        return self.salt_for_len(prefix_len)
+
+    def is_valid_boundary(self, prefix_len: int) -> bool:
+        m = int(prefix_len)
+        return not any(s < m < e for s, e in self.spans)
+
+    def length_range_for_hash(
+        self, entry_hash: int
+    ) -> Optional[tuple[int, Optional[int]]]:
+        """Inclusive ``(min_len, max_len_or_none)`` where ``salt_for_len(m) == entry_hash``."""
+        if self.fallback_salt is not None:
+            return (0, None) if entry_hash == self.fallback_salt else None
+        if not self.spans:
+            return (0, None) if entry_hash == self.chain_hashes[0] else None
+        lo_best: Optional[int] = None
+        hi_best: Optional[int] = None
+        unbounded = False
+        n_spans = len(self.spans)
+        for idx, h in enumerate(self.chain_hashes):
+            if h != entry_hash:
+                continue
+            seg_lo = 0 if idx == 0 else self.spans[idx - 1][1]
+            seg_hi = None if idx == n_spans else self.spans[idx][0]
+            lo_best = seg_lo if lo_best is None else min(lo_best, seg_lo)
+            if seg_hi is None:
+                unbounded = True
+            elif not unbounded:
+                hi_best = seg_hi if hi_best is None else max(hi_best, seg_hi)
+        if lo_best is None:
+            return None
+        return (lo_best, None if unbounded else hi_best)
+
+
+def build_prefix_media_salt(
+    prompt_list: Sequence[int],
+    raw_inputs: dict[str, Any],
+    model: Any,
+    processor: Any,
+    *,
+    media_ids: Optional[set[int]] = None,
+    per_image_keys: Optional[Sequence[str]] = None,
+    salt_mixer: Optional[Callable[[int], int]] = None,
+) -> PrefixMediaSalt:
+    """Build a prefix-scoped media salt plan for ``prompt_list`` and ``raw_inputs``.
+
+    Text-only prefixes (lengths before the first image) use the exact same salt
+    as a text-only request, so an image turn reuses text-only system/history
+    checkpoints and preset snapshots. Falls back fail-closed to the legacy
+    whole-request salt for unsplit media (video/audio or misaligned layouts).
+    """
+    mix = salt_mixer if salt_mixer is not None else (lambda h: h)
+    has_non_image_media = any(
+        raw_inputs.get(k) is not None
+        for k in ("pixel_values_videos", "input_features", "audio_features")
+    )
+    if has_non_image_media:
+        legacy = int(mix(semantic_hash(raw_inputs, model, processor)))
+        all_spans = find_media_spans(prompt_list, media_ids or ())
+        return PrefixMediaSalt(
+            base_salt=legacy,
+            spans=all_spans,
+            chain_hashes=(legacy,),
+            per_image_hashes=(),
+            fallback_salt=legacy,
+        )
+
+    if raw_inputs.get("pixel_values") is None:
+        base = int(mix(semantic_hash(raw_inputs, model, processor)))
+        return PrefixMediaSalt(
+            base_salt=base,
+            spans=(),
+            chain_hashes=(base,),
+            per_image_hashes=(),
+        )
+
+    img_ids = image_token_ids(model, processor)
+    if not img_ids and media_ids:
+        img_ids = set(media_ids)
+    spans = find_media_spans(prompt_list, img_ids)
+    per_img_hashes = _extract_per_image_hashes(
+        raw_inputs, spans, per_image_keys=per_image_keys
+    )
+    if spans and per_img_hashes is not None and len(per_img_hashes) == len(spans):
+        base_raw = {
+            k: v
+            for k, v in raw_inputs.items()
+            if k not in ("pixel_values", "pixel_values_videos", "input_features", "audio_features")
+        }
+        raw_base = semantic_hash(base_raw, model, processor)
+        raw_chain = [raw_base]
+        for ih in per_img_hashes:
+            raw_chain.append(_fold_media_salt(raw_chain[-1], ih))
+        mixed_chain = tuple(int(mix(h)) for h in raw_chain)
+        return PrefixMediaSalt(
+            base_salt=mixed_chain[0],
+            spans=spans,
+            chain_hashes=mixed_chain,
+            per_image_hashes=per_img_hashes,
+        )
+
+    legacy = int(mix(semantic_hash(raw_inputs, model, processor)))
+    return PrefixMediaSalt(
+        base_salt=legacy,
+        spans=spans,
+        chain_hashes=(legacy,),
+        per_image_hashes=(),
+        fallback_salt=legacy,
+    )
+
+
 # memory_evictions APC had reported as of each manager's last request, so a
 # request can tell evictions since then from ones already accounted for.
 _MEMORY_EVICTIONS_SEEN: dict = {}
@@ -421,7 +789,9 @@ def apc_memory_pressure(apc_manager) -> Optional[str]:
 
 def cache_report(prompt_tokens: int, cached_tokens: Optional[int], *,
                  cold: bool = False, has_media: bool = False,
-                 memory: Optional[str] = None) -> Optional[CacheReport]:
+                 memory: Optional[str] = None,
+                 vision_cached_images: Optional[int] = None,
+                 vision_total_images: Optional[int] = None) -> Optional[CacheReport]:
     """The request's CacheReport from APC's cached count (whole-prompt
     normalized like every engine). None when APC reported nothing.
 
@@ -430,28 +800,32 @@ def cache_report(prompt_tokens: int, cached_tokens: Optional[int], *,
     because it is also why the cache is cold or has lost the matching
     prefix), ``cold`` (the model's prefix
     cache held nothing when the request started), or ``new_image_set`` (the
-    request carries images and no stored prefix has its image set -- APC
-    keys a request's images as ONE hash, so a turn that adds an image starts
-    over; an accepted gap, internal/claude/w10/apc_new_image_turns.md)."""
+    request carries images and no stored prefix matched before or including
+    those images)."""
     if cached_tokens is None:
         return None
     cached = max(0, min(int(cached_tokens), prompt_tokens))
+    vis_kw = (
+        {"vision_cached_images": vision_cached_images, "vision_total_images": vision_total_images}
+        if vision_total_images is not None
+        else {}
+    )
     if cached:
-        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=cached, outcome="reused")
+        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=cached, outcome="reused", **vis_kw)
     if memory:
         return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                           cause="memory", reason=memory)
+                           cause="memory", reason=memory, **vis_kw)
     if cold:
         return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                           cause="cold", reason="this model's prefix cache was empty")
+                           cause="cold", reason="this model's prefix cache was empty", **vis_kw)
     if has_media:
         return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
                            cause="new_image_set",
-                           reason=("no stored prefix has this request's image set: the "
-                                   "prefix cache keys a request's images as one hash, so "
-                                   "a turn that adds an image starts over"))
+                           reason=("no stored prefix matched before or including this "
+                                   "request's images"),
+                           **vis_kw)
     return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                       reason="no stored prefix matched this prompt")
+                       reason="no stored prefix matched this prompt", **vis_kw)
 
 
 def prefill_progress(prompt_batch, prompt_tokens: int) -> Optional[tuple[int, int]]:
@@ -831,9 +1205,35 @@ def generate(
         has_media = raw_inputs.get("pixel_values") is not None
         if bg.apc is not None:
             bg.apc.prepare_prefill(n, prefill_step_size=bg.prefill_step_size)
+        clean_embed_extras = dict(embed_extras or {})
+        per_image_keys = clean_embed_extras.pop("_per_image_keys", None)
+        vision_cached_images: Optional[int] = None
+        vision_total_images: Optional[int] = None
+        if (
+            has_media
+            and per_image_keys
+            and "cached_image_features" not in clean_embed_extras
+            and clean_embed_extras.get("vision_cache") is not None
+        ):
+            from .vision_feature_cache import prepare_per_image_vision_features
+
+            img_spans = find_media_spans(
+                prompt_list, image_token_ids(model, processor) or multimodal_token_ids(model, processor)
+            )
+            assembled_vis, vis_hits, vis_total = prepare_per_image_vision_features(
+                model,
+                raw_inputs,
+                vision_cache=clean_embed_extras.get("vision_cache"),
+                per_image_keys=per_image_keys,
+                image_spans=img_spans,
+            )
+            if assembled_vis is not None:
+                clean_embed_extras["cached_image_features"] = assembled_vis
+                vision_cached_images = vis_hits
+                vision_total_images = vis_total
         embed = model.get_input_embeddings(
             input_ids, raw_inputs.get("pixel_values"),
-            mask=raw_inputs.get("attention_mask"), **data, **(embed_extras or {}))
+            mask=raw_inputs.get("attention_mask"), **data, **clean_embed_extras)
         gen_kwargs = {**data, **{k: v for k, v in embed.to_dict().items() if v is not None}}
         if apc_manager is not None:
             salt = _cot_thermostat.mix_thermostat_salt(
@@ -873,8 +1273,11 @@ def generate(
                     cached = int(getattr(pr, "cached_tokens", 0) or 0)
                     memory = (apc_memory_pressure(apc_manager)
                               if apc_manager is not None else None)
-                    cache_rep = cache_report(n, cached, cold=cold, has_media=has_media,
-                                             memory=memory)
+                    cache_rep = cache_report(
+                        n, cached, cold=cold, has_media=has_media, memory=memory,
+                        vision_cached_images=vision_cached_images,
+                        vision_total_images=vision_total_images,
+                    )
                     prefill_done_at = time.perf_counter()
                     if ct_session is not None:
                         ct_session.phase = "decode"

@@ -35,13 +35,15 @@ class CacheReport:
     outcome: str
     reason: Optional[str] = None
     cause: Optional[str] = None
+    vision_cached_images: Optional[int] = None
+    vision_total_images: Optional[int] = None
 
     @property
     def processed_tokens(self) -> int:
         return max(0, self.prompt_tokens - self.cached_tokens)
 
     def to_wire(self) -> dict:
-        return {
+        out = {
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
             "processed_tokens": self.processed_tokens,
@@ -49,6 +51,10 @@ class CacheReport:
             "cause": self.cause,
             "reason": self.reason,
         }
+        if self.vision_total_images is not None:
+            out["vision_cached_images"] = self.vision_cached_images
+            out["vision_total_images"] = self.vision_total_images
+        return out
 
 
 @dataclass(slots=True, frozen=True)

@@ -237,10 +237,49 @@ def gemma4_make_masks(self, h, cache, mm_token_type_ids=None):
                 window = self.window_size if lt == "sliding_attention" else None
                 m = create_causal_mask(n, window_size=window)
             if use_bidirectional_vision and isinstance(m, mx.array):
-                m = self._apply_blockwise_bidirectional_overlay(m, mm_token_type_ids)
+                m = _apply_bidirectional_vision_overlay(self, m, mm_token_type_ids)
             mask[lt] = m
         masks.append(mask[lt])
     return masks
+
+
+def _apply_bidirectional_vision_overlay(text_model, base_mask, mm_token_type_ids):
+    """Apply Gemma 4's blockwise bidirectional vision overlay, including when
+    ``cache.offset > 0`` (prefix-restored or chunked image-suffix prefill).
+
+    Upstream ``_apply_blockwise_bidirectional_overlay`` returns ``base_mask``
+    unchanged whenever ``k_len != q_len``; for non-splitting chunks the new
+    chunk's ``q_len`` tokens occupy the trailing ``q_len`` key columns, so
+    left-padding the ``(q_len, q_len)`` block mask with ``k_len - q_len`` false
+    columns preserves exact intra-image bidirectional attention.
+    """
+    import mlx.core as mx
+
+    if mm_token_type_ids is None:
+        return base_mask
+    q_len = int(mm_token_type_ids.shape[1])
+    if int(base_mask.shape[-2]) != q_len:
+        return base_mask
+    k_len = int(base_mask.shape[-1])
+    if k_len == q_len:
+        return text_model._apply_blockwise_bidirectional_overlay(
+            base_mask, mm_token_type_ids
+        )
+    if k_len < q_len or not hasattr(text_model, "_block_sequence_ids_for_mask"):
+        return base_mask
+    block_ids = text_model._block_sequence_ids_for_mask(mm_token_type_ids)
+    q_blocks = mx.expand_dims(block_ids, -1)
+    k_blocks = mx.expand_dims(block_ids, -2)
+    same_block = (q_blocks != -1) & (q_blocks == k_blocks)
+    pad_cols = mx.zeros(
+        (int(same_block.shape[0]), q_len, k_len - q_len), dtype=mx.bool_
+    )
+    full_overlay = mx.concatenate([pad_cols, same_block], axis=-1)
+    if base_mask.ndim == 4:
+        full_overlay = mx.expand_dims(full_overlay, 1)
+    elif base_mask.ndim == 2:
+        full_overlay = full_overlay[0]
+    return base_mask | full_overlay
 
 
 def bind_text_masks(model) -> bool:

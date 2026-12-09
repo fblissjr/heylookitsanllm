@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.346] - 2026-12-09
+
+Add prefix-scoped APC media hashing, image-bearing suffix restore, and per-image `VisionFeatureCache` on the MLX B=1 path (`src/heylook_llm/providers/common/{prefix_cache,vlm_engine,b1_runner,vision_feature_cache,gemma4_vision}.py`, `src/heylook_llm/providers/{mlx_provider,base}.py`, `src/heylook_llm/schema/responses.py`, `.claude/rules/mlx.md`, `docs/wiki/performance_optimizations.md`, `docs/frontend_v3_spec.md`, `tests/unit/test_prefix_scoped_media_cache.py`):
+- Added `PrefixMediaSalt` and `build_prefix_media_salt` in `vlm_engine.py` plus `extra_hash_fn` / `boundary_is_valid` support on `PrefixCacheStore` (`lookup_full`, `lookup`, `touch`), keying every prefix length `m` by the cumulative hash of only the image spans ending `<= m` (0 images matches the text-only salt, with padding-invariant per-image hashing on Gemma 4 and grid-aware per-image hashing on Qwen3.5 / Qwen4). Non-image media (`pixel_values_videos`, `audio_features`, `input_features`) fails closed to the legacy whole-request salt.
+- Relaxed `suffix_is_text_only` in `b1_runner.py` when prefix-scoped hashing applies so turns adding or swapping images restore earlier text and pinned-image prefixes without splitting media spans (`adjust_prefix_outside_media_spans`), added pre-/post-delimiter media span boundaries (`media_span_boundaries`) for exact recurrent-model restore on image swaps, computed exact prefix-scoped mRoPE deltas on intermediate checkpoints (`_rope_deltas_for_prefix`), and added offset-aware bidirectional vision mask overlay (`_apply_bidirectional_vision_overlay`) in `gemma4_vision.py` when `cache.offset > 0`.
+- Added per-image `VisionFeatureCache` assembly (`per_image_content_keys`, `prepare_per_image_vision_features`) for Qwen3.5 / Qwen4 (non-deepstack) and Gemma 4 (`encode_image`), caching projected features per image and skipping the vision tower completely for images already covered by a restored KV prefix, and surfaced optional `vision_cached_images` / `vision_total_images` on `CacheReport` and `CacheInfo` (`performance.cache`).
+
 ## [2.0.345] - 2026-12-08
 
 Raise `UVICORN_TIMEOUT_KEEP_ALIVE` from `65` s to `130` s (`src/heylook_llm/server.py`, `tests/unit/test_startup_banner.py`) so `uvicorn` holds idle upstream sockets longer than Caddy's 2-minute (`120` s) default `reverse_proxy` keep-alive timeout.

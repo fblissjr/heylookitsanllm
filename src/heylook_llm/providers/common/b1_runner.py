@@ -312,6 +312,34 @@ def _extract_rope_deltas(lm: Any, prompt_kwargs: dict[str, Any]) -> Optional[mx.
     return None
 
 
+def _rope_deltas_for_prefix(
+    lm: Any,
+    prompt_kwargs: dict[str, Any],
+    prefix_len: int,
+    full_len: int,
+) -> Optional[mx.array]:
+    """Return exact mRoPE ``rope_deltas`` for ``prompt[:prefix_len]``.
+
+    When an intermediate checkpoint precedes a later image in the same request,
+    storing the full prompt's ``rope_deltas`` would corrupt a later text-only
+    continuation that restores that earlier checkpoint. Deriving the delta from
+    ``position_ids[:, :, :prefix_len]`` keeps every checkpoint self-consistent.
+    """
+    if prefix_len >= full_len:
+        return _extract_rope_deltas(lm, prompt_kwargs)
+    pos_ids = (prompt_kwargs or {}).get("position_ids")
+    if (
+        isinstance(pos_ids, mx.array)
+        and pos_ids.ndim == 3
+        and int(pos_ids.shape[-1]) >= prefix_len > 0
+    ):
+        rd_ref = _extract_rope_deltas(lm, prompt_kwargs)
+        dtype = rd_ref.dtype if isinstance(rd_ref, mx.array) else pos_ids.dtype
+        max_pos = mx.max(pos_ids[:, :, : int(prefix_len)])
+        return (max_pos + 1 - int(prefix_len)).astype(dtype).reshape(1, 1)
+    return _extract_rope_deltas(lm, prompt_kwargs)
+
+
 def _plan_chunk_stops(
     *,
     cached: int,
@@ -354,10 +382,17 @@ def _plan_chunk_stops(
         if step_size is not None and step_size > 0 and (total_len - cached) > step_size:
             pos = cached + step_size
             while pos < total_len:
-                stops.add(pos)
-                if pos == total_len - 1 and (adjust_fn is None or adjust_fn(pos) == pos):
-                    snap_stops.add(pos)
-                pos += step_size
+                step_pos = pos
+                if adjust_fn is not None:
+                    adj = adjust_fn(pos)
+                    if cached < adj < total_len:
+                        step_pos = adj
+                stops.add(step_pos)
+                if step_pos == total_len - 1 and (
+                    adjust_fn is None or adjust_fn(step_pos) == step_pos
+                ):
+                    snap_stops.add(step_pos)
+                pos = max(pos, step_pos) + step_size
         return sorted(stops), snap_stops
 
     snap_stops: set[int] = set()
@@ -373,8 +408,13 @@ def _plan_chunk_stops(
     stops = set(snap_stops)
     pos = cached + step_size
     while pos < total_len:
-        stops.add(pos)
-        pos += step_size
+        step_pos = pos
+        if adjust_fn is not None:
+            adj = adjust_fn(pos)
+            if cached < adj < total_len:
+                step_pos = adj
+        stops.add(step_pos)
+        pos = max(pos, step_pos) + step_size
 
     span = total_len - cached
     stride = _INTERIOR_STRIDE_TOKENS
@@ -560,7 +600,11 @@ def generate_b1(
         detok = make_streaming_detokenizer(processor)
 
     boundaries = _ve.shared_prefix_len(prompt_list, shared_prefixes)
-    salt = None
+    salt_plan: Optional[_ve.PrefixMediaSalt] = None
+    clean_embed_extras = dict(embed_extras or {})
+    per_image_keys = clean_embed_extras.pop("_per_image_keys", None)
+    vision_cached_images: Optional[int] = None
+    vision_total_images: Optional[int] = None
     aborted = False
     finish = None
     generated = 0
@@ -618,14 +662,40 @@ def generate_b1(
             restored_drafter_layers = None
             restored_drafter_last_hidden = None
             if b1_cache is not None:
-                salt = _ve.semantic_hash(raw_inputs, model, processor)
-                salt = _cot_thermostat.mix_thermostat_salt(
-                    salt, cot_thermostat, ct_session
+                salt_plan = _ve.build_prefix_media_salt(
+                    prompt_list,
+                    raw_inputs,
+                    model,
+                    processor,
+                    media_ids=media_ids,
+                    per_image_keys=per_image_keys,
+                    salt_mixer=lambda h: _cot_thermostat.mix_thermostat_salt(
+                        h, cot_thermostat, ct_session
+                    ),
                 )
+                if salt_plan.allows_media_suffix and salt_plan.spans:
+                    start_delims, end_delims = _ve.media_delimiter_token_ids(
+                        model, processor
+                    )
+                    span_bounds = _ve.media_span_boundaries(
+                        prompt_list,
+                        salt_plan.spans,
+                        start_delims,
+                        end_delims,
+                        max_prefix_tokens=n - 1,
+                    )
+                    if span_bounds:
+                        boundaries = sorted(set(boundaries) | set(span_bounds))
                 lookup_res = b1_cache.lookup_full(
                     prompt_list,
-                    extra_hash=salt,
-                    suffix_is_text_only=suffix_is_text,
+                    extra_hash=salt_plan.full_salt,
+                    extra_hash_fn=salt_plan if salt_plan.allows_media_suffix else None,
+                    suffix_is_text_only=(
+                        None if salt_plan.allows_media_suffix else suffix_is_text
+                    ),
+                    boundary_is_valid=(
+                        salt_plan.is_valid_boundary if salt_plan.spans else None
+                    ),
                     use_buffered_rotating=use_buf_rot,
                     buffer_size=buf_size,
                 )
@@ -691,12 +761,54 @@ def generate_b1(
                 gen_kwargs = {"rope_deltas": rd}
 
             if suffix_embeds is None:
+                vis_cache = clean_embed_extras.get("vision_cache")
+                if (
+                    raw_inputs.get("pixel_values") is not None
+                    and vis_cache is not None
+                    and "cached_image_features" not in clean_embed_extras
+                ):
+                    from .vision_feature_cache import prepare_per_image_vision_features
+
+                    img_spans = (
+                        salt_plan.spans
+                        if (salt_plan is not None and salt_plan.spans)
+                        else _ve.find_media_spans(
+                            prompt_list,
+                            _ve.image_token_ids(model, processor) or media_ids,
+                        )
+                    )
+                    resolved_keys = per_image_keys
+                    if (
+                        not resolved_keys
+                        and salt_plan is not None
+                        and salt_plan.per_image_hashes
+                    ):
+                        resolved_keys = tuple(
+                            f"px:{h & ((1 << 64) - 1):016x}"
+                            for h in salt_plan.per_image_hashes
+                        )
+                    if resolved_keys:
+                        assembled_vis, vis_hits, vis_total = (
+                            prepare_per_image_vision_features(
+                                model,
+                                raw_inputs,
+                                vision_cache=vis_cache,
+                                per_image_keys=resolved_keys,
+                                cached_prefix_len=cached,
+                                image_spans=img_spans,
+                            )
+                        )
+                        if assembled_vis is not None:
+                            clean_embed_extras["cached_image_features"] = assembled_vis
+                            vision_cached_images = vis_hits
+                            vision_total_images = vis_total
+
                 embed = model.get_input_embeddings(
                     input_ids,
                     raw_inputs.get("pixel_values"),
                     mask=raw_inputs.get("attention_mask"),
                     **data,
-                    **(embed_extras or {}),
+                    **clean_embed_extras,
                 )
                 gen_kwargs = {
                     **data,
@@ -763,7 +875,15 @@ def generate_b1(
             )
 
             adjust_fn = None
-            if media_ids:
+            if (
+                salt_plan is not None
+                and salt_plan.allows_media_suffix
+                and salt_plan.spans
+            ):
+                adjust_fn = lambda m: _ve.adjust_prefix_outside_media_spans(
+                    m, salt_plan.spans, max_prefix_tokens=n - 1
+                )
+            elif media_ids:
                 from mlx_vlm.apc import adjust_prefix_to_text_suffix_boundary
 
                 adjust_fn = lambda m: adjust_prefix_to_text_suffix_boundary(
@@ -828,9 +948,13 @@ def generate_b1(
                     b1_cache.store(
                         prompt_list[:stop_pos],
                         prompt_cache,
-                        extra_hash=salt or 0,
+                        extra_hash=(
+                            salt_plan.salt_for_len(stop_pos)
+                            if salt_plan is not None
+                            else 0
+                        ),
                         trim_tail=0,
-                        rope_deltas=_extract_rope_deltas(lm, gen_kwargs),
+                        rope_deltas=_rope_deltas_for_prefix(lm, gen_kwargs, stop_pos, n),
                         **snap_drafter_kw,
                     )
                 else:
@@ -879,9 +1003,11 @@ def generate_b1(
                 b1_cache.store(
                     prompt_list[: n - 1],
                     prompt_cache,
-                    extra_hash=salt or 0,
+                    extra_hash=(
+                        salt_plan.salt_for_len(n - 1) if salt_plan is not None else 0
+                    ),
                     trim_tail=0,
-                    rope_deltas=_extract_rope_deltas(lm, gen_kwargs),
+                    rope_deltas=_rope_deltas_for_prefix(lm, gen_kwargs, n - 1, n),
                     **pre_drafter_kw,
                 )
                 last_kw = _slice_prompt_kwargs(
@@ -941,7 +1067,9 @@ def generate_b1(
                 b1_cache.store(
                     prompt_list,
                     prompt_cache,
-                    extra_hash=salt or 0,
+                    extra_hash=(
+                        salt_plan.salt_for_len(n) if salt_plan is not None else 0
+                    ),
                     trim_tail=0,
                     rope_deltas=rope_deltas,
                     **prompt_drafter_kw,
@@ -956,7 +1084,13 @@ def generate_b1(
                 else None
             )
             cache_rep = _ve.cache_report(
-                n, cached, cold=cold, has_media=has_media, memory=memory
+                n,
+                cached,
+                cold=cold,
+                has_media=has_media,
+                memory=memory,
+                vision_cached_images=vision_cached_images,
+                vision_total_images=vision_total_images,
             )
 
             def _emit_chunk(tok: Optional[int], *, is_last: bool, is_first: bool, fin: Optional[str]) -> GenerationChunk:
@@ -1207,8 +1341,8 @@ def generate_b1(
     finally:
         ct_ctx.__exit__(None, None, None)
         if b1_cache is not None:
-            if salt is not None and boundaries:
-                b1_cache.touch(prompt_list, boundaries, extra_hash=salt)
+            if salt_plan is not None and boundaries:
+                b1_cache.touch(prompt_list, boundaries, extra_hash_fn=salt_plan)
             with mx.stream(_generation_stream()):
                 drafter_post_kw = (
                     spec_session.drafter_cache_for_store(len(cache_tokens))
@@ -1223,6 +1357,7 @@ def generate_b1(
                 if drafter_post_kw.get("drafter_last_hidden") is not None:
                     post_eval_extras.append(drafter_post_kw["drafter_last_hidden"])
 
+                full_salt = salt_plan.full_salt if salt_plan is not None else 0
                 if not has_recurrent and prompt_cache:
                     cur_off = _uniform_cache_offset(prompt_cache)
                     if cur_off is not None and cur_off >= n:
@@ -1238,7 +1373,7 @@ def generate_b1(
                         b1_cache.store(
                             prompt_list,
                             prompt_cache,
-                            extra_hash=salt or 0,
+                            extra_hash=full_salt,
                             trim_tail=0,
                             cache_trim_tail=cur_off - n,
                             rope_deltas=rope_deltas,
@@ -1249,7 +1384,7 @@ def generate_b1(
                             b1_cache.store(
                                 cache_tokens,
                                 prompt_cache,
-                                extra_hash=salt or 0,
+                                extra_hash=full_salt,
                                 trim_tail=0,
                                 cache_trim_tail=0,
                                 rope_deltas=rope_deltas,
@@ -1268,7 +1403,7 @@ def generate_b1(
                     b1_cache.store(
                         cache_tokens,
                         prompt_cache,
-                        extra_hash=salt or 0,
+                        extra_hash=full_salt,
                         trim_tail=0,
                         rope_deltas=rope_deltas,
                         **drafter_post_kw,

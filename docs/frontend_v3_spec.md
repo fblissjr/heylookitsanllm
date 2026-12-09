@@ -354,11 +354,10 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   count), from the provider's `CacheReport` through
   `perf_collector.usage_counts`. `performance.cache` =
   `{prompt_tokens, cached_tokens, processed_tokens, outcome:"reused"|"miss"|
-  "ineligible", cause, reason}`. `cause` (v2.0.80) is the machine-readable why,
+  "ineligible", cause, reason, vision_cached_images?, vision_total_images?}`. `vision_cached_images` and `vision_total_images` (v2.0.346, omitted on text-only turns) report how many request images skipped the vision tower via per-image `VisionFeatureCache` or restored KV prefix coverage. `cause` (v2.0.80) is the machine-readable why,
   null when none is known: `memory | cold | new_image_set` on an MLX miss (v2.0.87, the mlx-vlm
   engine: `memory` (v2.0.116) = the prefix cache is holding back for lack of memory headroom,
-  because something else holds the memory; the prefix cache was empty, or no stored prefix
-  has this request's image set -- its images are keyed as one hash; MLX no longer reports
+  because something else holds the memory; `cold` = the prefix cache was empty; `new_image_set` = no stored prefix matched before or including this request's images -- on `b1_runner` (v2.0.346), prefix-scoped media hashing reuses earlier text and pinned-image prefixes even when later turns add or swap images; MLX no longer reports
   `ineligible`), or
   `cold | no_common_prefix | probable_template_diverged |
   probable_budget_skipped | probable_evicted` (gguf, from heylook's cache witness;

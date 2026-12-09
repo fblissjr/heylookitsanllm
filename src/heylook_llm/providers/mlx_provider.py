@@ -30,7 +30,11 @@ from .common.vlm_inputs import (
 from .common.generation_core import continuation_detokenizer, detokenizer_source
 from .common import mlx_vlm_patches, vlm_engine
 from .common.batch_vision import BatchVisionProcessor
-from .common.vision_feature_cache import VisionFeatureCache, image_content_key
+from .common.vision_feature_cache import (
+    VisionFeatureCache,
+    image_content_key,
+    per_image_content_keys,
+)
 from .common.loader_routing import resolve_serves_vision, read_model_type
 from .common.generation_gate import GenerationGate, GenerationCancelled, get_process_gate
 from .common.template_info import (
@@ -846,8 +850,12 @@ class VLMVisionStrategy:
         # cache does so itself (census 2026-09-25, sharp_edges).
         embed_extras = {}
         if pixel_values is not None and images:
-            embed_extras = {"vision_cache": self._vision_cache,
-                            "_image_key": image_content_key(images)}
+            per_keys = per_image_content_keys(images)
+            embed_extras = {
+                "vision_cache": self._vision_cache,
+                "_image_key": "|".join(per_keys),
+                "_per_image_keys": per_keys,
+            }
 
         prompt_token_count = int(input_ids.shape[1])
         if self.context_length and prompt_token_count > self.context_length:

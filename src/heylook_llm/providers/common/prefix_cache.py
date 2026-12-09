@@ -1149,13 +1149,16 @@ class PrefixCacheStore:
         boundaries: Sequence[int],
         *,
         extra_hash: int = 0,
+        extra_hash_fn: Optional[Callable[[int], int]] = None,
     ) -> None:
         if not boundaries:
             return
         token_tuple = tuple(int(t) for t in token_ids)
         with self._lock:
             for n in boundaries:
-                key = (extra_hash, token_tuple[: int(n)])
+                prefix_len = int(n)
+                h = int(extra_hash_fn(prefix_len)) if extra_hash_fn is not None else extra_hash
+                key = (h, token_tuple[:prefix_len])
                 if key in self._entries:
                     self._entries.move_to_end(key)
 
@@ -1203,9 +1206,11 @@ class PrefixCacheStore:
         token_ids: Sequence[int],
         *,
         extra_hash: int = 0,
+        extra_hash_fn: Optional[Callable[[int], int]] = None,
         max_prefix_tokens: Optional[int] = None,
         min_prefix_tokens: int = 0,
         suffix_is_text_only: Optional[Callable[[int], bool]] = None,
+        boundary_is_valid: Optional[Callable[[int], bool]] = None,
         use_buffered_rotating: bool = False,
         buffer_size: int = 64,
     ) -> CacheLookupResult:
@@ -1217,35 +1222,76 @@ class PrefixCacheStore:
         if max_len <= max(0, int(min_prefix_tokens)):
             return CacheLookupResult(None, 0, None, None)
 
+        valid_hashes = (
+            getattr(extra_hash_fn, "valid_hashes", None)
+            if extra_hash_fn is not None
+            else None
+        )
+        hash_bounds = (
+            getattr(extra_hash_fn, "length_range_for_hash", None)
+            if extra_hash_fn is not None
+            else None
+        )
+
+        def _boundary_ok(cand_len: int) -> bool:
+            if suffix_is_text_only is not None and not suffix_is_text_only(cand_len):
+                return False
+            if boundary_is_valid is not None and not boundary_is_valid(cand_len):
+                return False
+            return True
+
         with self._lock:
             best_key: Optional[tuple[int, tuple[int, ...]]] = None
             best_entry: Optional[_CacheEntry] = None
             best_len = max(0, int(min_prefix_tokens))
 
             for key, entry in self._entries.items():
-                if entry.extra_hash != extra_hash:
-                    continue
+                if extra_hash_fn is None:
+                    if entry.extra_hash != extra_hash:
+                        continue
+                    entry_max = max_len
+                    entry_min = entry.min_match_len
+                else:
+                    if valid_hashes is not None and entry.extra_hash not in valid_hashes:
+                        continue
+                    entry_max = max_len
+                    entry_min = entry.min_match_len
+                    if callable(hash_bounds):
+                        bounds = hash_bounds(entry.extra_hash)
+                        if bounds is None:
+                            continue
+                        lo, hi = bounds
+                        if hi is not None:
+                            entry_max = min(entry_max, int(hi))
+                        entry_min = max(entry_min, int(lo))
+                        if entry_max <= best_len or entry_max < entry_min:
+                            continue
+
                 stored = entry.token_ids
                 if entry.min_match_len < len(stored):
-                    cand = _longest_common_prefix(token_tuple, stored, max_len)
-                    if cand < entry.min_match_len or cand <= best_len:
+                    cand = _longest_common_prefix(token_tuple, stored, entry_max)
+                    if cand < entry_min or cand <= best_len:
                         continue
-                    if suffix_is_text_only is not None:
-                        while (
-                            cand >= entry.min_match_len
-                            and cand > best_len
-                            and not suffix_is_text_only(cand)
+                    while cand >= entry_min and cand > best_len:
+                        if _boundary_ok(cand) and (
+                            extra_hash_fn is None
+                            or entry.extra_hash == int(extra_hash_fn(cand))
                         ):
-                            cand -= 1
-                    if cand < entry.min_match_len or cand <= best_len:
+                            break
+                        cand -= 1
+                    if cand < entry_min or cand <= best_len:
                         continue
                 else:
                     cand = len(stored)
-                    if cand <= best_len or cand > max_len:
+                    if cand <= best_len or cand > entry_max or cand < entry_min:
+                        continue
+                    if extra_hash_fn is not None and entry.extra_hash != int(
+                        extra_hash_fn(cand)
+                    ):
+                        continue
+                    if not _boundary_ok(cand):
                         continue
                     if token_tuple[:cand] != stored:
-                        continue
-                    if suffix_is_text_only is not None and not suffix_is_text_only(cand):
                         continue
                 best_key = key
                 best_entry = entry
@@ -1310,18 +1356,22 @@ class PrefixCacheStore:
         token_ids: Sequence[int],
         *,
         extra_hash: int = 0,
+        extra_hash_fn: Optional[Callable[[int], int]] = None,
         max_prefix_tokens: Optional[int] = None,
         min_prefix_tokens: int = 0,
         suffix_is_text_only: Optional[Callable[[int], bool]] = None,
+        boundary_is_valid: Optional[Callable[[int], bool]] = None,
         use_buffered_rotating: bool = False,
         buffer_size: int = 64,
     ) -> tuple[Optional[list[Any]], int, Optional[mx.array]]:
         res = self.lookup_full(
             token_ids,
             extra_hash=extra_hash,
+            extra_hash_fn=extra_hash_fn,
             max_prefix_tokens=max_prefix_tokens,
             min_prefix_tokens=min_prefix_tokens,
             suffix_is_text_only=suffix_is_text_only,
+            boundary_is_valid=boundary_is_valid,
             use_buffered_rotating=use_buffered_rotating,
             buffer_size=buffer_size,
         )
