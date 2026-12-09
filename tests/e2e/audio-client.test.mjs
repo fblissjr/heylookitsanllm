@@ -14,6 +14,7 @@ import {
   stripMarkdownForSpeech,
   encodeMonoWav,
   decodePcm16Chunk,
+  createPcmStreamPlayer,
 } from '../../frontend/js/audio-client.js';
 
 const ANE_COHERE_STT = {
@@ -295,4 +296,78 @@ test('stripMarkdownForSpeech cleans formatting and code blocks for natural read-
   assert.ok(out.includes('link'));
   assert.ok(out.includes('code snippet omitted'));
   assert.ok(out.includes('item one'));
+});
+
+test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/speak until dispose', async () => {
+  let created = 0;
+  let resumed = 0;
+  let closed = 0;
+  let silentStarts = 0;
+  const mockCtx = {
+    state: 'suspended',
+    currentTime: 0,
+    destination: {},
+    async resume() { resumed += 1; this.state = 'running'; },
+    close() { closed += 1; this.state = 'closed'; },
+    createBuffer(ch, len, sr) {
+      return {
+        duration: len / sr,
+        copyToChannel() {},
+      };
+    },
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null,
+        connect() {},
+        start() {
+          if (this.buffer?.duration && this.buffer.duration < 0.001) silentStarts += 1;
+          queueMicrotask(() => this.onended?.());
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('/v1/requests/')) return new Response(null, { status: 200 });
+    assert.equal(init.method, 'POST');
+    const pcm = new Uint8Array(48); // 24 samples = 1 ms
+    return new Response(pcm, {
+      status: 200,
+      headers: {
+        'Content-Type': 'audio/pcm',
+        'X-Audio-Sample-Rate': '24000',
+        'X-Audio-Channels': '1',
+        'X-Audio-Voice-Cache': 'prefix_hit',
+      },
+    });
+  };
+
+  try {
+    const player = createPcmStreamPlayer({
+      audioContextFactory: () => { created += 1; return mockCtx; },
+    });
+    assert.equal(player.unlock(), true);
+    assert.equal(created, 1);
+    assert.equal(resumed, 1);
+    assert.equal(silentStarts, 1);
+
+    const r1 = await player.speak({ payload: { model: 'tts', input: 'one' } });
+    assert.equal(r1.voiceCache, 'prefix_hit');
+    assert.equal(created, 1);
+    assert.equal(closed, 0, 'normal finish must keep unlocked AudioContext alive for iOS Auto-speak');
+
+    player.stop();
+    const r2 = await player.speak({ payload: { model: 'tts', input: 'two' } });
+    assert.equal(r2.voiceCache, 'prefix_hit');
+    assert.equal(created, 1);
+    assert.equal(closed, 0);
+
+    player.dispose();
+    assert.equal(closed, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

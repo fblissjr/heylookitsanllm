@@ -478,8 +478,44 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
 // Streaming 24 kHz PCM16LE player with instant cooperative barge-in stop
 // ---------------------------------------------------------------------------
 
-export function createPcmStreamPlayer() {
-  let active = null; // { reqId, abort, audioCtx, sources, stopped }
+export function createPcmStreamPlayer({ audioContextFactory } = {}) {
+  let active = null; // { reqId, abort, sources, stopped }
+  let sharedCtx = null;
+
+  function ensureAudioContext() {
+    if (sharedCtx && sharedCtx.state !== 'closed') return sharedCtx;
+    const make = audioContextFactory ?? (() => {
+      const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      return AudioCtx ? new AudioCtx() : null;
+    });
+    sharedCtx = make();
+    return sharedCtx;
+  }
+
+  /**
+   * Call synchronously inside a user gesture (Send, Mic, Auto-speak toggle,
+   * Speak button) so iOS Safari unlocks Web Audio playback for replies that
+   * finish streaming asynchronously seconds later.
+   */
+  function unlock() {
+    try {
+      const ctx = ensureAudioContext();
+      if (!ctx) return false;
+      if (ctx.state === 'suspended') {
+        ctx.resume?.().catch?.(() => {});
+      }
+      if (typeof ctx.createBuffer === 'function' && typeof ctx.createBufferSource === 'function') {
+        const silent = ctx.createBuffer(1, 1, 24000);
+        const src = ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(ctx.destination);
+        src.start(0);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function stop({ sendCancel = true } = {}) {
     if (!active) return;
@@ -491,11 +527,17 @@ export function createPcmStreamPlayer() {
       try { src.stop(); } catch { /* ignore */ }
     }
     cur.sources.clear();
-    if (cur.audioCtx) {
-      try { cur.audioCtx.close(); } catch { /* ignore */ }
-    }
     if (sendCancel && cur.reqId) {
       cancelAudioRequest(cur.reqId);
+    }
+  }
+
+  function dispose() {
+    stop({ sendCancel: true });
+    if (sharedCtx) {
+      const ctx = sharedCtx;
+      sharedCtx = null;
+      try { ctx.close?.(); } catch { /* ignore */ }
     }
   }
 
@@ -520,13 +562,12 @@ export function createPcmStreamPlayer() {
       signal.addEventListener('abort', onOuterAbort, { once: true });
     }
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const audioCtx = AudioCtx ? new AudioCtx() : null;
+    const audioCtx = ensureAudioContext();
     if (audioCtx?.state === 'suspended') {
       try { await audioCtx.resume(); } catch { /* ignore */ }
     }
 
-    const run = { reqId, abort, audioCtx, sources: new Set(), stopped: false };
+    const run = { reqId, abort, sources: new Set(), stopped: false };
     active = run;
 
     const startedAt = performance.now();
@@ -640,16 +681,15 @@ export function createPcmStreamPlayer() {
           try { src.stop(); } catch { /* ignore */ }
         }
         run.sources.clear();
-        if (run.audioCtx) {
-          try { run.audioCtx.close(); } catch { /* ignore */ }
-        }
       }
     }
   }
 
   return {
+    unlock,
     speak,
     stop,
+    dispose,
     isPlaying() { return active !== null; },
   };
 }

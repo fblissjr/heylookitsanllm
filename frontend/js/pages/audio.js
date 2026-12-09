@@ -90,7 +90,7 @@ export default createPage({
     };
 
     ctx.onTeardown(() => {
-      s.player?.stop({ sendCancel: true });
+      s.player?.dispose?.();
       if (s.recTimer) clearInterval(s.recTimer);
       s.recorder?.cancel?.();
       if (s.voiceRecTimer) clearInterval(s.voiceRecTimer);
@@ -561,6 +561,7 @@ export default createPage({
     }
 
     ttsSpeakBtn.addEventListener('click', async () => {
+      s.player.unlock();
       let payload;
       try {
         payload = buildCurrentSpeechPayload({ stream: true, responseFormat: 'pcm' });

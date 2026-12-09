@@ -504,7 +504,9 @@ On models advertising `"system_media"` (`engine.vision.supports_system_media == 
 ### Knobs
 
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
-`repetition_context_size`, `presence_penalty`, `loop_contrast`, `layer_contrast`, `seed`,
+`repetition_context_size`, `presence_penalty`, `loop_contrast` (disables
+speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
+`<think>` spans, disables speculative drafting while active), `seed`,
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that

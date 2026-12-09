@@ -831,7 +831,7 @@ function cancelChatRecording(ctx) {
 
 function cleanupChatAudio(ctx) {
   const s = ctx.state;
-  s.ttsPlayer?.stop({ sendCancel: true });
+  s.ttsPlayer?.dispose?.();
   if (s.micTimer) {
     clearInterval(s.micTimer);
     s.micTimer = null;
@@ -847,8 +847,10 @@ function cleanupChatAudio(ctx) {
 async function toggleChatMic(ctx) {
   const s = ctx.state;
   if (!s.voice.sttModelId) return;
-  // Barge-in: starting dictation immediately stops any playing TTS reply.
+  // Barge-in: starting dictation stops active TTS, and unlocks Web Audio on
+  // iOS Safari while inside the tap gesture if auto-speak is enabled.
   stopChatSpeech(ctx);
+  if (s.voice.autoSpeak && s.ttsModels?.length) s.ttsPlayer?.unlock?.();
 
   if (s.micRecorder) {
     if (s.micTimer) {
@@ -930,6 +932,7 @@ async function speakChatMessage(ctx, msg) {
   }
   const row = s.ttsModels.find((m) => m.id === s.voice.ttsModelId) || pickBestTtsModel(s.ttsModels);
   if (!row) return;
+  s.ttsPlayer?.unlock?.();
   const maxChars = row.engine?.audio?.limits?.max_input_chars || 4096;
   const spoken = stripMarkdownForSpeech(msg.content, Math.min(maxChars, 4096));
   if (!spoken) return;
@@ -1035,7 +1038,10 @@ function buildChatVoicePanel(ctx) {
       id: 'chat-voice-autospeak',
       checked: s.voice.autoSpeak,
     });
-    autoCheck.addEventListener('change', () => { s.voice.autoSpeak = autoCheck.checked; });
+    autoCheck.addEventListener('change', () => {
+      s.voice.autoSpeak = autoCheck.checked;
+      if (autoCheck.checked) s.ttsPlayer?.unlock?.();
+    });
 
     kids.push(
       createEl('div', { class: 'audio__field' }, [
@@ -4094,6 +4100,7 @@ async function send(ctx) {
   const video = s.pendingVideo ?? [];
   if (!text && !images.length && !audio.length && !video.length) return;
   stopChatSpeech(ctx);
+  if (s.voice?.autoSpeak && s.ttsModels?.length) s.ttsPlayer?.unlock?.();
   if (s.micRecorder) cancelChatRecording(ctx);
   // Loud, not silent: Enter during a stream (the button already reads Stop)
   // must say why nothing was sent.

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.361] - 2026-12-09
+
+Unlock and reuse a single `AudioContext` inside `createPcmStreamPlayer()` so iOS Safari plays `Auto-speak completed replies` reliably after asynchronous LLM turns, and note `loop_contrast`/`layer_contrast` speculative-drafting behavior inline in `docs/api_integration.md` (`frontend/js/{audio-client,pages/audio,pages/chat}.js`, `tests/e2e/audio-client.test.mjs`, `docs/api_integration.md`):
+- Refactored `createPcmStreamPlayer()` (`frontend/js/audio-client.js`) to keep one lazy `AudioContext` across `unlock()` -> `speak()` -> `stop()` cycles (closing only on `dispose()` during page teardown) and wired synchronous `unlock()` calls on Send, Mic, Speak, and the `Auto-speak` toggle in `chat.js` and `audio.js`.
+- Added unit coverage in `tests/e2e/audio-client.test.mjs` verifying `AudioContext` reuse across repeated turns and clean closure on `dispose()`.
+- Noted inline in `docs/api_integration.md` that `loop_contrast` and `layer_contrast` disable speculative drafting while active (`layer_contrast` passes through inside `<think>` spans).
+
 ## [2.0.360] - 2026-12-09
 
 Add the zero-build Audio Playground (`#/audio`) and capability-gated Chat Voice Mode across `frontend/`, backed by isolated non-evicting `/v1/audio/*` workers (`frontend/js/{audio-client,app,settings-drawer,pages/audio,pages/chat}.js`, `frontend/css/app.css`, `docs/{wiki/frontend_core,frontend_v3_user_guide}.md`, `tests/e2e/{audio-client.test.mjs,run.mjs}`):
