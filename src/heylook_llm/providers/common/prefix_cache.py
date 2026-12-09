@@ -1351,6 +1351,34 @@ class PrefixCacheStore:
                 drafter_last_hidden=drafter_last_hidden,
             )
 
+    def has_exact(
+        self,
+        token_ids: Sequence[int],
+        *,
+        extra_hash: int = 0,
+    ) -> bool:
+        """True if ``token_ids`` (with ``extra_hash``) is already resident as an
+        exact entry or as a prefix of a trimmable non-recurrent entry, touching
+        its LRU recency. Used by `POST /v1/cache/warm` to skip redundant prefill."""
+        token_tuple = tuple(int(t) for t in token_ids)
+        n = len(token_tuple)
+        if n <= 0:
+            return False
+        eh = int(extra_hash)
+        key = (eh, token_tuple)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return True
+            for cand_key, entry in self._entries.items():
+                if entry.extra_hash != eh:
+                    continue
+                if entry.min_match_len < len(entry.token_ids) and len(entry.token_ids) >= n:
+                    if entry.token_ids[:n] == token_tuple:
+                        self._entries.move_to_end(cand_key)
+                        return True
+            return False
+
     def lookup(
         self,
         token_ids: Sequence[int],

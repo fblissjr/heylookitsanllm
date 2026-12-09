@@ -254,6 +254,10 @@ class ToolResultBlock(BaseModel):
     is_error: Optional[bool] = Field(default=None)
 
 
+# Union of block types allowed in a top-level `system` list (Anthropic Messages
+# shape extended with native system-prompt images on supporting VLMs).
+SystemContentBlock = Union[TextBlock, ImageBlock]
+
 # Union of all block types that can appear in a message. ThinkingBlock and
 # ToolUseBlock are included so Anthropic clients can replay assistant turns
 # verbatim in multi-turn and tool-calling loops.

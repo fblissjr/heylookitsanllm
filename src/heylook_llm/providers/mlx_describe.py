@@ -9,6 +9,7 @@ MLXProvider.describe_observed().
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +18,7 @@ from heylook_llm.providers.contract import (
     ContextFacts,
     EngineDescription,
     Fact,
+    build_vision_contract,
     prefix_stable_fact,
     StaticInputs,
     TemplateFacts,
@@ -144,7 +146,15 @@ def static_inputs(model_id: str, cfg: dict, written: bool,
     from heylook_llm.providers.common.template_info import TEMPLATE_INPUT_FILES
 
     d = _model_dir(cfg)
-    files = [str(d / name) for name in TEMPLATE_INPUT_FILES + ("config.json",)]
+    files = [
+        str(d / name)
+        for name in TEMPLATE_INPUT_FILES + (
+            "config.json",
+            "preprocessor_config.json",
+            "processor_config.json",
+            "video_preprocessor_config.json",
+        )
+    ]
     source = cfg.get("chat_template_source")
     if isinstance(source, str) and ("/" in source or source.startswith("~")):
         files.append(str(Path(source).expanduser()))
@@ -206,6 +216,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         template=_template(model_id, cfg),
         settings=settings,
         thinking=_thinking(model_id, cfg),
+        vision=_vision(model_id, cfg, config_obj),
         decoding={
             "mode": Fact(provenance="unknown",
                          source="decided at load: mlx-vlm's own diffusion check on the loaded model"),
@@ -263,6 +274,121 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
         t = Fact(value=None, provenance=prov, source="no drafter")
     return {"drafter": d, "type": t,
             "in_force": Fact(provenance="unknown", source="not loaded")}
+
+
+def _read_json_dict(path: Path) -> dict:
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pos_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
+    """Derived vision geometry and multimodal capabilities for vision-served MLX models."""
+    from heylook_llm import chat_template_files
+    from heylook_llm.config import MLXModelConfig
+    from heylook_llm.providers.common.loader_routing import serves_vision_for_config
+
+    resolved = config_obj.model_dump() if hasattr(config_obj, "model_dump") else dict(cfg)
+    if resolved.get("modalities") is None and resolved.get("model_path"):
+        try:
+            resolved = MLXModelConfig(**resolved).model_dump()
+        except Exception:
+            return None
+    if not serves_vision_for_config("mlx", resolved):
+        return None
+
+    d = _model_dir(cfg)
+    model_cfg = _read_json_dict(d / "config.json")
+    vision_cfg = model_cfg.get("vision_config") if isinstance(model_cfg.get("vision_config"), dict) else {}
+    preproc = _read_json_dict(d / "preprocessor_config.json")
+    proc_cfg = _read_json_dict(d / "processor_config.json")
+    img_proc = proc_cfg.get("image_processor") if isinstance(proc_cfg.get("image_processor"), dict) else {}
+    vid_preproc = _read_json_dict(d / "video_preprocessor_config.json")
+    vid_proc = proc_cfg.get("video_processor") if isinstance(proc_cfg.get("video_processor"), dict) else {}
+
+    def _first_int(*sources_and_keys) -> Optional[int]:
+        for src, key in sources_and_keys:
+            val = _pos_int(src.get(key))
+            if val is not None:
+                return val
+        return None
+
+    patch_size = _first_int(
+        (preproc, "patch_size"),
+        (img_proc, "patch_size"),
+        (vision_cfg, "patch_size"),
+    )
+    merge_factor = _first_int(
+        (preproc, "merge_size"),
+        (preproc, "spatial_merge_size"),
+        (preproc, "pooling_kernel_size"),
+        (img_proc, "merge_size"),
+        (img_proc, "spatial_merge_size"),
+        (img_proc, "pooling_kernel_size"),
+        (vision_cfg, "spatial_merge_size"),
+        (vision_cfg, "merge_size"),
+        (vision_cfg, "pooling_kernel_size"),
+    )
+    patch_align_px = (patch_size * (merge_factor or 1)) if patch_size is not None else None
+
+    min_pixels = _first_int((preproc, "min_pixels"), (img_proc, "min_pixels"))
+    max_pixels = _first_int((preproc, "max_pixels"), (img_proc, "max_pixels"))
+    size = preproc.get("size") if isinstance(preproc.get("size"), dict) else (
+        img_proc.get("size") if isinstance(img_proc.get("size"), dict) else {}
+    )
+    # Qwen2VL/Qwen3VL/Qwen4 image processors store pixel-area bounds under
+    # size.shortest_edge / size.longest_edge (>= 4096); shorter scalar edge
+    # sizes (e.g. 224) are 1-D side lengths rather than pixel areas.
+    if min_pixels is None:
+        short_edge = _pos_int(size.get("shortest_edge"))
+        if short_edge is not None and short_edge >= 4096:
+            min_pixels = short_edge
+    if max_pixels is None:
+        long_edge = _pos_int(size.get("longest_edge"))
+        if long_edge is not None and long_edge >= 4096:
+            max_pixels = long_edge
+
+    native_grid_px = None
+    num_pos = _pos_int(vision_cfg.get("num_position_embeddings"))
+    if num_pos is not None and patch_size is not None:
+        side = math.isqrt(num_pos)
+        if side * side == num_pos:
+            native_grid_px = side * patch_size
+
+    temporal_patch_size = _first_int(
+        (vid_preproc, "temporal_patch_size"),
+        (vid_proc, "temporal_patch_size"),
+        (preproc, "temporal_patch_size"),
+        (vision_cfg, "temporal_patch_size"),
+    )
+    max_soft_tokens = _first_int(
+        (img_proc, "max_soft_tokens"),
+        (preproc, "max_soft_tokens"),
+        (vision_cfg, "default_output_length"),
+    )
+
+    view = chat_template_files.view(model_id, "mlx", cfg)
+    supports_sys_media = chat_template_files.template_supports_system_media(view.template)
+    return build_vision_contract(
+        supports_system_media=supports_sys_media,
+        supports_video=False,
+        patch_align_px=patch_align_px,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        native_grid_px=native_grid_px,
+        temporal_patch_size=temporal_patch_size,
+        max_soft_tokens=max_soft_tokens,
+    )
 
 
 def _thinking(model_id: str, cfg: dict):

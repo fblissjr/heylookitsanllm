@@ -52,6 +52,15 @@ INTERNAL_ONLY = {
         "works."
     ),
     "response_schema": "the normalized form of Messages' `response_format`",
+    "warm_only": (
+        "prefill-only prefix cache warm flag (0 generated tokens), set exclusively by "
+        "POST /v1/cache/warm (CacheWarmRequest -> warm_to_chat_request); never exposed on /v1/messages"
+    ),
+    "open_final_user_turn": (
+        "POST /v1/cache/warm flag (CacheWarmRequest.open_final_user_turn) that leaves the "
+        "trailing user turn open before its closer so recurrent/DeltaNet caches checkpoint "
+        "right after media or prefix text"
+    ),
 }
 
 MESSAGES_ONLY = {

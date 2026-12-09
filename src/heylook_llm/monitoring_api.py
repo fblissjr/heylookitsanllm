@@ -162,12 +162,22 @@ async def get_capabilities(request: Request):
         # there is no server-side resize anywhere any more.
         "messages": {
             "endpoint": "/v1/messages",
-            "description": "Anthropic Messages-conformant wire: top-level system, "
+            "description": "Anthropic Messages-conformant wire: top-level system "
+                           "(string or text+image blocks on models with system_media), "
                            "typed content blocks with nested `source`, Anthropic "
                            "stop_reason vocabulary. No server-side resize -- "
                            "clients downscale before sending.",
             "supports_base64": True,
+            "supports_system_media": True,
             "server_side_image_resize": False,
+        },
+        "cache_warm": {
+            "endpoint": "/v1/cache/warm",
+            "description": "Prefill-only prefix cache warm supporting system-only "
+                           "warm (`messages: []`), open trailing user turns "
+                           "(`open_final_user_turn: true`), and `DELETE /v1/requests/{id}` cancellation.",
+            "supports_open_final_user_turn": True,
+            "supports_system_only": True,
         },
     }
     has_mlx_audio = audio_runtime_available()

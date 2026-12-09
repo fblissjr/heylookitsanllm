@@ -10,7 +10,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from heylook_llm import db
 from heylook_llm.db import get_db as _get_db
@@ -56,6 +56,7 @@ class ConversationCreate(BaseModel):
     title: str = "New Conversation"
     model_id: str | None = None
     system_prompt: str | None = None
+    system_media: list[dict] | None = Field(default=None)
     params: SamplerParams = {}  # per-conversation sampler settings (temperature, top_p, ...)
     # A new document can START as a preset (v3's new-conversation inheritance)
     # -- that is an explicit apply at birth, so it stamps. Same contract as
@@ -67,6 +68,7 @@ class ConversationUpdate(BaseModel):
     title: str | None = None
     model_id: str | None = None
     system_prompt: str | None = None
+    system_media: list[dict] | None = Field(default=None)
     params: SamplerParams | None = None
     # Which preset this conversation is running. EXPLICIT stamps only (an
     # Apply or a Save writes it); a document whose state merely happens to
@@ -125,11 +127,14 @@ async def list_conversations(request: Request):
 )
 async def create_conversation(request: Request, body: ConversationCreate):
     conn = _get_db(request)
-    conv = await db.create_conversation(
-        conn, title=body.title, model_id=body.model_id,
-        system_prompt=body.system_prompt, params=body.params,
-        applied_preset_id=body.applied_preset_id,
-    )
+    try:
+        conv = await db.create_conversation(
+            conn, title=body.title, model_id=body.model_id,
+            system_prompt=body.system_prompt, system_media=body.system_media,
+            params=body.params, applied_preset_id=body.applied_preset_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return conv
 
 
@@ -161,7 +166,10 @@ async def update_conversation(conv_id: str, request: Request, body: Conversation
               if k in db.UPDATABLE_CONVERSATION_FIELDS}
     if not kwargs:
         raise HTTPException(status_code=400, detail="No fields to update")
-    conv = await db.update_conversation(conn, conv_id, **kwargs)
+    try:
+        conv = await db.update_conversation(conn, conv_id, **kwargs)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv
@@ -270,6 +278,25 @@ async def delete_message(conv_id: str, msg_id: str, request: Request):
     return {"deleted": 1, "id": msg_id}
 
 
+def serve_media_blob_response(blob: tuple[str, bytes] | None) -> Response:
+    """Serve one stored media blob with immutable + nosniff + sandbox headers."""
+    if blob is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    media_type, data = blob
+    lowered = (media_type or "").split(";", 1)[0].strip().lower()
+    if "svg" in lowered or "xml" in lowered or "html" in lowered:
+        media_type = "application/octet-stream"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
+
+
 @conversation_router.get(
     "/{conv_id}/media/{media_id}",
     summary="Get Media Blob",
@@ -281,23 +308,15 @@ async def delete_message(conv_id: str, msg_id: str, request: Request):
 async def get_media(conv_id: str, media_id: str, request: Request):
     conn = _get_db(request)
     blob = await db.get_media_blob(conn, conv_id, media_id)
-    if blob is None:
-        raise HTTPException(status_code=404, detail="Media not found")
-    media_type, data = blob
-    # Defense in depth for any previously stored SVG/XML/HTML blob: never serve
-    # scriptable types inline on the app's origin, and sandbox direct loads.
-    lowered = (media_type or "").split(";", 1)[0].strip().lower()
-    if "svg" in lowered or "xml" in lowered or "html" in lowered:
-        media_type = "application/octet-stream"
-    # private (conversation media must not park in shared caches), nosniff
-    # (the type is caller-derived; never let the browser second-guess it into
-    # something scriptable), immutable (content-addressed -- safe forever).
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={
-            "Cache-Control": "private, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-        },
-    )
+    return serve_media_blob_response(blob)
+
+
+@conversation_router.get(
+    "/{conv_id}/system-media/{media_id}",
+    summary="Get Conversation System Media Blob",
+    description="Serve one system-prompt media blob attached to this conversation.",
+)
+async def get_system_media(conv_id: str, media_id: str, request: Request):
+    conn = _get_db(request)
+    blob = await db.get_system_media_blob(conn, "conversation", conv_id, media_id)
+    return serve_media_blob_response(blob)

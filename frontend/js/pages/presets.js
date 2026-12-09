@@ -34,6 +34,7 @@ import { api } from '../api.js';
 import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../utils.js';
 import { PARAM_META } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
+import { filesToSystemMediaBlocks, systemMediaPreviewSrc } from '../prompt-section.js';
 import {
   buildPresetsZip,
   parsePresetInputs,
@@ -243,7 +244,7 @@ async function load(ctx) {
 // what a preset holds, in words
 // ---------------------------------------------------------------------------
 
-const carriesPrompt = (p) => Boolean(p.system_prompt);
+const carriesPrompt = (p) => Boolean(p.system_prompt || p.system_media?.length);
 
 function knobText(key, value) {
   const meta = PARAM_META[key];
@@ -360,14 +361,24 @@ function buildCard(ctx, preset) {
 }
 
 function buildReadout(ctx, preset) {
+  const media = preset.system_media ?? [];
   const nodes = [
     createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(preset.params)]),
-    carriesPrompt(preset)
+    preset.system_prompt
       ? createEl('div', { class: 'preset-card__prompt' }, [preset.system_prompt])
-      : createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, [
-        'Carries no system prompt. Applying it changes the settings and leaves the prompt as it is.',
-      ]),
-  ];
+      : (!media.length
+        ? createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, [
+          'Carries no system prompt. Applying it changes the settings and leaves the prompt as it is.',
+        ])
+        : null),
+    media.length
+      ? createEl('div', { class: 'sysprompt__thumbs preset-card__media' }, media.map((b, i) => (
+        createEl('div', { class: 'sysprompt__thumb' }, [
+          createEl('img', { src: systemMediaPreviewSrc(b), alt: `Preset system image ${i + 1}`, decoding: 'async' }),
+        ])
+      )))
+      : null,
+  ].filter(Boolean);
   if (carriesPrompt(preset)) {
     const s = ctx.state;
     const snaps = s.snapshotsByPreset?.get(preset.id) ?? [];
@@ -481,6 +492,9 @@ function knobControl(key, meta, value, id) {
 function buildEditor(ctx, preset) {
   const openedAt = preset.updated_at;
   const stored = preset.system_prompt || null;
+  const storedMedia = [...(preset.system_media ?? [])];
+  let draftMedia = [...storedMedia];
+  let mediaDirty = false;
 
   const promptId = `preset-prompt-${preset.id}`;
   const prompt = createEl('textarea', {
@@ -490,6 +504,51 @@ function buildEditor(ctx, preset) {
   prompt.addEventListener('input', () => autoGrow(prompt, 480));
   queueMicrotask(() => autoGrow(prompt, 480));
   const promptValue = () => prompt.value.trim() || null;
+
+  const mediaInput = createEl('input', {
+    type: 'file', accept: 'image/*', multiple: true, hidden: true,
+    'aria-label': `Attach system image to ${preset.name}`,
+  });
+  const mediaThumbs = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
+  const paintEditorMedia = () => {
+    mediaThumbs.hidden = draftMedia.length === 0;
+    mediaThumbs.replaceChildren(...draftMedia.map((block, idx) => {
+      const rmBtn = createEl('button', {
+        type: 'button',
+        class: 'sysprompt__thumb-rm',
+        'aria-label': `Remove system image ${idx + 1}`,
+        title: 'Remove image',
+      }, ['×']);
+      rmBtn.addEventListener('click', () => {
+        draftMedia = draftMedia.filter((_, i) => i !== idx);
+        mediaDirty = true;
+        paintEditorMedia();
+      });
+      return createEl('div', { class: 'sysprompt__thumb' }, [
+        createEl('img', { src: systemMediaPreviewSrc(block), alt: `System image ${idx + 1}`, decoding: 'async' }),
+        rmBtn,
+      ]);
+    }));
+  };
+  paintEditorMedia();
+  mediaInput.addEventListener('change', async () => {
+    const files = [...(mediaInput.files ?? [])];
+    mediaInput.value = '';
+    if (!files.length) return;
+    const added = await filesToSystemMediaBlocks(files, {
+      existingCount: draftMedia.length,
+      onStatus: (text, isError) => status(ctx, text, isError),
+    });
+    if (!ctx.alive || !added.length) return;
+    draftMedia = [...draftMedia, ...added];
+    mediaDirty = true;
+    paintEditorMedia();
+  });
+  const addMediaBtn = createEl('button', {
+    type: 'button', class: 'btn btn--sm btn--ghost',
+    title: 'Attach reference image(s) to this preset',
+  }, ['+ System image']);
+  addMediaBtn.addEventListener('click', () => mediaInput.click());
 
   const readers = {};
   const touched = new Set();
@@ -523,7 +582,12 @@ function buildEditor(ctx, preset) {
 
   const saveBtn = armedConfirm(
     createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Save']),
-    () => save(ctx, preset, { openedAt, system_prompt: promptValue(), params: paramsValue() }),
+    () => save(ctx, preset, {
+      openedAt,
+      system_prompt: promptValue(),
+      ...(mediaDirty ? { system_media: draftMedia } : {}),
+      params: paramsValue(),
+    }),
     'Remove prompt?',
     // The one write here that can cost typed work with nothing on screen to
     // show for it: emptying a prompt the preset stores.
@@ -531,7 +595,7 @@ function buildEditor(ctx, preset) {
     () => JSON.stringify([preset.id, promptValue()]),
   );
   prompt.addEventListener('input', () => saveBtn.disarm());
-  const isDirty = () => promptValue() !== stored || touched.size > 0;
+  const isDirty = () => promptValue() !== stored || mediaDirty || touched.size > 0;
   setEditing(ctx, preset.id, true, isDirty);
   const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
   // Read the latest preset row from state so a "changed elsewhere" refusal
@@ -544,6 +608,11 @@ function buildEditor(ctx, preset) {
   return createEl('div', { class: 'preset-edit' }, [
     createEl('label', { for: promptId }, ['System prompt']),
     prompt,
+    createEl('div', { class: 'sysprompt__media' }, [
+      mediaThumbs,
+      createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn]),
+      mediaInput,
+    ]),
     createEl('div', { class: 'muted small' }, [
       'Empty means this preset carries no prompt: applying it leaves a prompt as it is.',
     ]),
@@ -556,7 +625,7 @@ function buildEditor(ctx, preset) {
   ]);
 }
 
-async function save(ctx, preset, { openedAt, system_prompt, params }) {
+async function save(ctx, preset, { openedAt, system_prompt, system_media, params }) {
   try {
     // Re-read FIRST: the write keeps no history, so it must not land on a row
     // that changed after this editor opened on it.
@@ -578,7 +647,9 @@ async function save(ctx, preset, { openedAt, system_prompt, params }) {
     }
     // No `name`: PUT patches only the fields it is given, and re-sending a
     // cached name would revert a rename made on another device.
-    const saved = await api.updatePreset(preset.id, { system_prompt, params });
+    const body = { system_prompt, params };
+    if (system_media !== undefined) body.system_media = system_media;
+    const saved = await api.updatePreset(preset.id, body);
     if (!ctx.alive) return;
     replaceCard(ctx, saved);
     status(ctx, `Preset "${saved.name}" saved.`);
@@ -646,6 +717,7 @@ async function duplicate(ctx, preset) {
     const created = await api.createPreset({
       name: copyName(source.name, new Set(fresh.map((p) => p.name))),
       system_prompt: source.system_prompt ?? null,
+      ...(source.system_media?.length ? { system_media: source.system_media } : {}),
       params: { ...(source.params ?? {}) },
     });
     if (!ctx.alive) return;

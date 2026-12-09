@@ -31,8 +31,13 @@ from heylook_llm.schema.converters import (
     from_openai_response_dict,
     to_chat_request,
     to_stop_reason,
+    warm_to_chat_request,
 )
-from heylook_llm.schema.messages import MessageCreateRequest
+from heylook_llm.schema.messages import (
+    CacheWarmRequest,
+    CacheWarmResponse,
+    MessageCreateRequest,
+)
 from heylook_llm.schema.responses import MessageResponse
 from heylook_llm.perf_collector import (
     ChunkTelemetry,
@@ -413,6 +418,124 @@ def _refuse_unoffered_depth(router, chat_request) -> None:
 
 
 @messages_router.post(
+    "/cache/warm",
+    summary="Warm Prompt Prefix Cache",
+    description=(
+        "Prefill a prompt prefix into the loaded model's in-memory prefix cache "
+        "without generating tokens. Supports system-only warm (`messages: []` with "
+        "`system`), open trailing user turns (`open_final_user_turn: true`, "
+        "checkpointing right after `<|vision_end|>` or user prefix text so "
+        "recurrent/DeltaNet caches overlap visual prefill with parallel STT), "
+        "and cooperative cancellation via `X-Request-ID` + `DELETE /v1/requests/{id}`."
+    ),
+    response_model=CacheWarmResponse,
+)
+async def warm_cache(request: Request, warm_request: CacheWarmRequest):
+    request_id = resolve_request_id(
+        request.headers.get("x-request-id"), prefix="warm"
+    )
+    abort_event = AbortEvent()
+    with track_request(request_id, abort_event):
+        return await _warm_cache(request, warm_request, request_id, abort_event)
+
+
+async def _warm_cache(
+    request: Request,
+    warm_request: CacheWarmRequest,
+    request_id: str,
+    abort_event: AbortEvent,
+):
+    router = request.app.state.router_instance
+    started = time.perf_counter()
+
+    if not warm_request.messages and not warm_request.system:
+        raise HTTPException(
+            status_code=400,
+            detail="Nothing to warm: provide `system` or at least one message.",
+        )
+    if warm_request.open_final_user_turn and (
+        not warm_request.messages or warm_request.messages[-1].role != "user"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="`open_final_user_turn=true` requires `messages` to end with a `user` message.",
+        )
+
+    try:
+        chat_request = warm_to_chat_request(warm_request)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    _refuse_unoffered_depth(router, chat_request)
+
+    provider = None
+    try:
+        provider = await asyncio.to_thread(router.get_provider, chat_request.model)
+        provider.check_capacity()
+        generator = await asyncio.to_thread(
+            provider.create_chat_completion, chat_request, abort_event
+        )
+    except RuntimeError as e:
+        if isinstance(e, ModelBusyError):
+            return model_busy_response(e, provider)
+        raise HTTPException(status_code=500, detail=str(e))
+    except (ModelNotFound, InvalidGenerationRequest) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logging.error(f"[CACHE WARM] Provider error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    telemetry = ChunkTelemetry()
+
+    def consume():
+        with closing(generator):
+            for chunk in generator:
+                telemetry.absorb(chunk)
+
+    from heylook_llm.streaming_utils import run_on_pinned_worker
+
+    try:
+        await run_on_pinned_worker(consume, abort_event=abort_event)
+    except InvalidGenerationRequest as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except GenerationFailed as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    cache_rep = telemetry.cache
+    prompt_tokens = int(getattr(cache_rep, "prompt_tokens", None) or telemetry.prompt_tokens or 0)
+    cached_tokens = int(getattr(cache_rep, "cached_tokens", 0) or 0)
+    processed_tokens = (
+        int(cache_rep.processed_tokens)
+        if cache_rep is not None
+        else max(0, prompt_tokens - cached_tokens)
+    )
+    outcome = (
+        cache_rep.outcome
+        if cache_rep is not None
+        else ("reused" if cached_tokens > 0 else "cold")
+    )
+    resp = CacheWarmResponse(
+        status="aborted" if abort_event.is_set() else "warmed",
+        model=chat_request.model or getattr(provider, "model_id", "unknown"),
+        request_id=request_id,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        processed_tokens=processed_tokens,
+        outcome=outcome,
+        vision_cached_images=getattr(cache_rep, "vision_cached_images", None),
+        vision_total_images=getattr(cache_rep, "vision_total_images", None),
+        elapsed_ms=elapsed_ms,
+        open_final_user_turn=bool(warm_request.open_final_user_turn),
+    )
+    return Response(
+        content=resp.model_dump_json(),
+        media_type="application/json",
+        headers={"X-Request-ID": request_id},
+    )
+
+
+@messages_router.post(
     "/messages",
     summary="Create a Message",
     description="""
@@ -489,12 +612,15 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
         logging.error(f"[MESSAGES] Provider error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
-    # Detect images in messages for perf tracking
+    # Detect images in messages or system blocks for perf tracking
     had_images = any(
         isinstance(block, ImageBlock)
         for msg in msg_request.messages
         if isinstance(msg.content, list)
         for block in msg.content
+    ) or (
+        isinstance(msg_request.system, list)
+        and any(isinstance(block, ImageBlock) for block in msg_request.system)
     )
 
     perf_ctx = {

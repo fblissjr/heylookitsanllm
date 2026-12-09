@@ -538,6 +538,118 @@ def block_system_content_warning(body: Optional[str]) -> Optional[str]:
     return None
 
 
+def _slice_between(rendered: str, start_marker: str, end_marker: str) -> Optional[str]:
+    a = rendered.find(start_marker)
+    if a < 0:
+        return None
+    b = rendered.find(end_marker, a + len(start_marker))
+    if b < 0:
+        return None
+    return rendered[a + len(start_marker):b]
+
+
+@lru_cache(maxsize=64)
+def template_supports_system_media(body: Optional[str]) -> bool:
+    """Whether ``body`` natively renders ``{"type": "image"}`` blocks inside a
+    ``system`` message using the same media marker it emits for a ``user`` turn.
+
+    Probed at runtime against the model's own Jinja rather than hardcoded by
+    family. Comparing against the template's own user-turn image marker guards
+    against false positives like templates that emit an extra separator space
+    for unknown block types in ``system`` (e.g. Gemma 4) or raise on system
+    images (e.g. Qwen3.5).
+    """
+    env = _engine_environment()
+    if env is None or not body:
+        return False
+    try:
+        template = env.from_string(body)
+        render_kw = dict(
+            add_generation_prompt=True,
+            bos_token="",
+            eos_token="",
+            enable_thinking=False,
+        )
+        # Step 1: learn the template's own user-turn image placeholder.
+        u_img = template.render(
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "USR_A"},
+                    {"type": "image"},
+                    {"type": "text", "text": "USR_B"},
+                ],
+            }],
+            **render_kw,
+        )
+        u_txt = template.render(
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "USR_A"},
+                    {"type": "text", "text": "USR_B"},
+                ],
+            }],
+            **render_kw,
+        )
+        if "{'type':" in u_img or '{"type":' in u_img:
+            return False
+        u_img_mid = _slice_between(u_img, "USR_A", "USR_B")
+        u_txt_mid = _slice_between(u_txt, "USR_A", "USR_B")
+        if u_img_mid is None or u_txt_mid is None:
+            return False
+        user_marker = u_img_mid.strip()
+        if not user_marker or user_marker == u_txt_mid.strip():
+            return False
+
+        # Step 2: verify the system turn emits that same marker in place
+        # strictly before the user turn, with no raw dict repr leakage.
+        s_img = template.render(
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "SYS_A"},
+                        {"type": "image"},
+                        {"type": "text", "text": "SYS_B"},
+                    ],
+                },
+                {"role": "user", "content": "USR_M"},
+            ],
+            **render_kw,
+        )
+        s_txt = template.render(
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "SYS_A"},
+                        {"type": "text", "text": "SYS_B"},
+                    ],
+                },
+                {"role": "user", "content": "USR_M"},
+            ],
+            **render_kw,
+        )
+    except Exception:
+        return False
+
+    if "{'type':" in s_img or '{"type":' in s_img:
+        return False
+    a = s_img.find("SYS_A")
+    b = s_img.find("SYS_B", a + 5) if a >= 0 else -1
+    u = s_img.find("USR_M", b + 5) if b >= 0 else -1
+    if a < 0 or b < 0 or u < 0:
+        return False
+    s_img_mid = s_img[a + 5:b]
+    s_txt_mid = _slice_between(s_txt, "SYS_A", "SYS_B")
+    if s_txt_mid is None:
+        return False
+    if not s_img_mid.strip() or s_img_mid.strip() == s_txt_mid.strip():
+        return False
+    return user_marker in s_img_mid
+
+
 
 @lru_cache(maxsize=64)
 def prefix_stability(body: Optional[str]) -> tuple[Optional[bool], str]:

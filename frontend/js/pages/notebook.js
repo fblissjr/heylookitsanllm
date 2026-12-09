@@ -19,6 +19,7 @@ import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
 import { createDocumentWriter } from '../document-writer.js';
+import { blobToBase64 } from '../image-prep.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 import { lsRead, lsWrite, STORAGE_KEYS } from '../storage.js';
 
@@ -40,6 +41,7 @@ export default createPage({
     s.title = '';
     s.content = '';
     s.systemPrompt = '';
+    s.systemMedia = [];
     s.appliedPresetId = null;
     s.modelId = '';
     s.dirty = false;
@@ -61,6 +63,8 @@ export default createPage({
       noun: 'notebook',
       getPrompt: () => s.systemPrompt || null,
       setPrompt: (v) => setSystemPrompt(ctx, v),
+      getMedia: () => s.systemMedia,
+      setMedia: (blocks) => setSystemMedia(ctx, blocks),
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       docId: () => s.activeId,
       onIndicator: (info) => paintPresetChip(s.presetChip, info),
@@ -86,6 +90,10 @@ export default createPage({
         if (!s.activeId) writeDraftPrompt(s.systemPrompt);
       },
       persist: (v, id, opts) => putSystemPrompt(ctx, id, v, opts),
+      getMedia: () => s.systemMedia,
+      setMedia: (blocks, id) => setSystemMedia(ctx, blocks, id),
+      canAttachMedia: () => notebookCaps(ctx).includes('system_media'),
+      onStatus: (text, isError) => showStatus(ctx, text, isError),
       onEdit: () => s.presetBar.updateProvenance(), // prompt edits move the provenance line live
       label: 'System prompt for this notebook',
     });
@@ -112,7 +120,10 @@ export default createPage({
         (m) => m.id === ctx.state.modelSelect.value)?.sampler_sources ?? null,
       samplers: 'enabled',
       scope: () => documentScopeNote('notebook', Boolean(s.activeId)),
-      sections: () => [s.presetBar.buildSection(), s.promptSection.element],
+      sections: () => {
+        s.promptSection.refreshMedia?.();
+        return [s.presetBar.buildSection(), s.promptSection.element];
+      },
       onOpen: s.presetBar.onDrawerOpen,
     });
     ctx.onTeardown(unregisterSettings);
@@ -327,6 +338,29 @@ function putSystemPrompt(ctx, docId, value, opts) {
   return ctx.state.docWriter.putSystemPrompt(docId, value, opts);
 }
 
+function putSystemMedia(ctx, docId, blocks) {
+  const s = ctx.state;
+  return s.docWriter.putSystemMedia(docId, blocks).then((saved) => {
+    if (ctx.alive && saved && s.activeId === docId) {
+      s.systemMedia = saved.system_media ?? [];
+      s.promptSection.refreshMedia?.();
+      s.presetBar.updateProvenance();
+    }
+    return saved;
+  });
+}
+
+function setSystemMedia(ctx, blocks, ownerId = ctx.state.activeId) {
+  const s = ctx.state;
+  const next = Array.isArray(blocks) ? blocks : [];
+  if (ownerId === s.activeId) {
+    s.systemMedia = next;
+    s.promptSection.refreshMedia?.();
+  }
+  if (!ownerId) return;
+  putSystemMedia(ctx, ownerId, next);
+}
+
 // GENUINELY duplicated with chat.js (both written in the same commit, not
 // drifted). The WRITE is already shared -- document-writer.js owns
 // setAppliedPreset(docId, presetId); what is copied here is the state adapter
@@ -416,6 +450,9 @@ async function newNotebook(ctx) {
     const nb = await api.createNotebook({
       title: 'Untitled', content: '',
       system_prompt: (draft ? s.systemPrompt : preset?.system_prompt) || undefined,
+      system_media: (draft ? s.systemMedia : preset?.system_media)?.length
+        ? (draft ? s.systemMedia : preset.system_media)
+        : undefined,
       params: draft ? snapshotSettings() : { ...(preset?.params ?? {}) },
       applied_preset_id: (draft ? s.appliedPresetId : preset?.id) || undefined,
     });
@@ -451,6 +488,7 @@ async function deleteNotebook(ctx, id) {
     s.title = '';
     s.content = '';
     s.systemPrompt = '';
+    s.systemMedia = [];
     s.modelId = '';
     if (s.notebooks.length) await selectNotebook(ctx, s.notebooks[0].id);
     else {
@@ -491,6 +529,7 @@ async function selectNotebook(ctx, id) {
     s.title = nb.title ?? '';
     s.content = nb.content ?? '';
     s.systemPrompt = nb.system_prompt ?? '';
+    s.systemMedia = nb.system_media ?? [];
     s.appliedPresetId = nb.applied_preset_id ?? null;
     s.modelId = nb.model_id ?? '';
     // sampler panel <- this notebook (silent, no re-PUT)
@@ -514,6 +553,7 @@ async function selectNotebook(ctx, id) {
       s.activeId = null;
       s.appliedPresetId = null;
       s.systemPrompt = '';
+      s.systemMedia = [];
       hydrateDocParams(null);
       s.promptSection.setValue('');
       renderEditor(ctx);
@@ -561,7 +601,43 @@ async function doSave(ctx, { keepalive = false } = {}) {
 // generate-at-cursor
 // ---------------------------------------------------------------------------
 
-function startGenerate(ctx) {
+async function resolveNotebookSystemPayload(ctx, signal) {
+  const s = ctx.state;
+  const media = s.systemMedia ?? [];
+  if (!media.length) return s.systemPrompt || undefined;
+  if (!notebookCaps(ctx).includes('system_media')) {
+    showStatus(ctx, 'Selected model does not support system images — generating with text prompt only.');
+    return s.systemPrompt || undefined;
+  }
+  const blocks = [];
+  if (s.systemPrompt) blocks.push({ type: 'text', text: s.systemPrompt });
+  for (const b of media) {
+    const src = b?.source;
+    if (!src) continue;
+    if (src.type === 'base64' && src.data) {
+      blocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: src.media_type || 'image/jpeg', data: src.data },
+      });
+    } else if (src.type === 'url' && src.url) {
+      if (src.url.startsWith('/v1/')) {
+        const res = await fetch(src.url, { signal });
+        if (!res.ok) throw new Error(`Could not load system image (${res.status})`);
+        const blob = await res.blob();
+        const data = await blobToBase64(blob);
+        blocks.push({
+          type: 'image',
+          source: { type: 'base64', media_type: blob.type || src.media_type || 'image/jpeg', data },
+        });
+      } else {
+        blocks.push({ type: 'image', source: { type: 'url', url: src.url } });
+      }
+    }
+  }
+  return blocks.length ? blocks : undefined;
+}
+
+async function startGenerate(ctx) {
   const s = ctx.state;
   if (s.gen || !s.activeId) return;
   if (!s.modelSelect.value) {
@@ -584,11 +660,20 @@ function startGenerate(ctx) {
   s.contentTextarea.readOnly = true;
   showStatus(ctx, '');
 
+  let systemPayload;
+  try {
+    systemPayload = await resolveNotebookSystemPayload(ctx, controller.signal);
+  } catch (err) {
+    if (ctx.alive && s.gen === gen) handleGenerateError(ctx, gen, err);
+    return;
+  }
+  if (!ctx.alive || s.gen !== gen) return;
+
   // Phase 3b wire: /v1/messages -- system rides as the top-level `system`
   // parameter (Messages has no system role in the messages array).
   streamMessages({
     model: s.modelSelect.value,
-    system: s.systemPrompt || undefined,
+    system: systemPayload,
     messages: [{ role: 'user', content: head.trim() ? head : 'Continue writing.' }],
     ...messagesParams(notebookModel(ctx)),
   }, {
@@ -731,6 +816,7 @@ async function refreshAfterResume(ctx) {
         s.title = '';
         s.content = '';
         s.systemPrompt = '';
+        s.systemMedia = [];
         s.appliedPresetId = null;
         s.notebooks = list.notebooks;
         hydrateDocParams(null);
@@ -763,6 +849,7 @@ async function refreshAfterResume(ctx) {
           }
           if (!typingPrompt) {
             s.systemPrompt = nb.system_prompt ?? '';
+            s.systemMedia = nb.system_media ?? [];
             s.promptSection.setValue(s.systemPrompt);
           }
           s.appliedPresetId = nb.applied_preset_id ?? null;

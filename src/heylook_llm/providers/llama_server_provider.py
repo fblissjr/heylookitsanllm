@@ -1900,6 +1900,38 @@ class LlamaServerProvider(BaseProvider):
                 "set it to 0."
             )
 
+        if any(
+            m.role == "system"
+            and isinstance(m.content, list)
+            and any(getattr(p, "type", None) == "image_url" for p in m.content)
+            for m in request.messages
+        ):
+            if not self.config.get("mmproj_path"):
+                raise InvalidGenerationRequest(
+                    f"Model '{self.model_id}' is served with no projector (mmproj) and cannot process images."
+                )
+            loaded_tmpl = getattr(self, "loaded_chat_template", None)
+            if loaded_tmpl:
+                from ..chat_template_files import template_supports_system_media
+                if not template_supports_system_media(loaded_tmpl):
+                    raise InvalidGenerationRequest(
+                        f"Model '{self.model_id}' does not support media in system prompts: "
+                        f"its chat template does not render image blocks in `system` turns "
+                        f"(check `capabilities` for `system_media` or "
+                        f"`engine.vision.supports_system_media`)."
+                    )
+
+        if request.warm_only and (
+            request.open_final_user_turn
+            or not request.messages
+            or request.messages[-1].role != "user"
+        ):
+            raise InvalidGenerationRequest(
+                f"Model '{self.model_id}' is served by gguf (llama-server): "
+                "POST /v1/cache/warm with open_final_user_turn=true or empty/non-user "
+                "trailing messages is currently supported on MLX models only."
+            )
+
         payload = {
             "model": self.model_id,
             "messages": [self._wire_message(m) for m in request.messages],
@@ -1910,7 +1942,11 @@ class LlamaServerProvider(BaseProvider):
             # _stream_chunks and AbortEvent.set_prefill_progress.
             "return_progress": True,
             # llama-server's n_predict default is -1 = UNLIMITED; never omit.
-            "max_tokens": int(merged.get("max_tokens") or GLOBAL_SAMPLER_FLOOR["max_tokens"]),
+            "max_tokens": (
+                0
+                if request.warm_only
+                else int(merged.get("max_tokens") or GLOBAL_SAMPLER_FLOOR["max_tokens"])
+            ),
         }
         for src, dst in _PAYLOAD_KEY_MAP:
             value = merged.get(src)

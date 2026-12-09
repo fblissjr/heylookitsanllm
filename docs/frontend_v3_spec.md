@@ -367,7 +367,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,
-  reasoning_effort?, stream?}`. `system` is TOP-LEVEL (no system role in the array); `thinking`
+  reasoning_effort?, stream?}`. `system` is TOP-LEVEL (no system role in the array) and accepts either a plain string or an ordered list of `{type:"text", text}` and `{type:"image", source:{...}}` blocks (`v2.0.347`, preserving exact interleaved text/image order). `system` image blocks require the `"system_media"` capability (`engine.vision.supports_system_media == true`, runtime-probed from the active chat template on both MLX and GGUF); sending system images to a model whose template does not render structured system media is a loud **400** before streaming. `thinking`
   is the Messages spelling of `enable_thinking` (same tri-state — v3 derives
   the rename in `messagesParams()`, settings.js, never a second bag). It also
   takes Anthropic's object form `{type?: "enabled"|"disabled", budget_tokens?}`
@@ -444,17 +444,20 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   write (append, edit, delete, truncate, generate commit) bumps it, not only
   metadata PUTs. Clients may skip re-fetching the body when it is unchanged
   (v3's resume sync does, v1.79.3).
-- `POST /` (201) `{title,model_id?,system_prompt?,params?,applied_preset_id?}` → full conv incl `messages:[]`.
+- **Prefill-only cache warm (`POST /v1/cache/warm`, added v2.0.347):**
+  `{model, system?, messages?:[], thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{model, prompt_tokens, cached_tokens, processed_tokens, cache_outcome, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on diffusion models or unsupported GGUF open-turn/empty-message shapes.
+- `POST /` (201) `{title,model_id?,system_prompt?,system_media?,params?,applied_preset_id?}` → full conv incl `messages:[]` and `system_media:[]`.
   `applied_preset_id` at create (added v1.59.0) is the new-document preset
   inheritance: the document explicitly STARTS as that preset, which counts as
   an apply under the stamp rules below.
-- `GET /{id}` → conv **with** `messages:[{id,role,content,thinking,position,stats,...}]` ordered by position.
+- `GET /{id}` → conv **with** `messages:[{id,role,content,thinking,position,stats,...}]` ordered by position and `system_media:[{type:"image",source:{type:"url",url:"/v1/conversations/{id}/system-media/{media_id}",media_type,media_id}}]`.
   `stats` (v2.0.82, plan W5) is null or, on an assistant row the generate route wrote, what that
   generation measured: `heylook_saved.timing`'s fields plus `output_tokens`, with `cache.reason`
   dropped (counts, rates and enum tokens only; `message_stats` table, additive). Every route that
   returns a stored row carries it; a continuation replaces it with the latest run's.
-- `PUT /{id}` `{title?,model_id?,system_prompt?,params?,applied_preset_id?}` (only set fields patched; empty→400) → updated conv
+- `PUT /{id}` `{title?,model_id?,system_prompt?,system_media?,params?,applied_preset_id?}` (only set fields patched; empty→400) → updated conv
   **without messages** (asymmetric — keep your in-memory messages, don't trust PUT to return them).
+- `GET /{id}/system-media/{media_id}` (v2.0.347) → immutable stored system-image bytes (`Cache-Control: immutable`), resolved back to inline bytes by `/generate` and `/prompt` (or disclosed in `dropped_media.images` when the target model lacks `"system_media"`). Cross-owner `/v1/(conversations|notebooks|presets)/<id>/system-media/<sha>` URLs copy blobs on write so applying a preset or cloning a conversation stays self-contained.
 - `POST /{id}/clone` (201) `{title?}` → full cloned conv incl messages and cloned media blobs.
 - `DELETE /{id}` → `{status:"deleted",id}`.
 - `POST /{id}/messages` (201) `{role,content,thinking?}` → message.
@@ -639,21 +642,22 @@ truncate→stream→persist sequences):**
   model has the `thinking_budget` capability and hides it as soon as assistant
   content begins streaming.
 
-**Notebooks** (prefix `/v1/notebooks`, no auth): `GET /` list **omits content**; `GET /{id}` full;
-`POST /` `{title,content,system_prompt?,model_id?,params?,applied_preset_id?}` (`applied_preset_id`
+**Notebooks** (prefix `/v1/notebooks`, no auth): `GET /` list **omits content** (includes `system_media`); `GET /{id}` full (with `system_media`);
+`POST /` `{title,content,system_prompt?,system_media?,model_id?,params?,applied_preset_id?}` (`applied_preset_id`
 at create: same v1.59.0 inheritance contract as conversations); `PUT /{id}` partial (incl content,
-`params`, `applied_preset_id`); `DELETE /{id}`.
+`system_media`, `params`, `applied_preset_id`); `GET /{id}/system-media/{media_id}` (v2.0.347); `DELETE /{id}`.
 
-**Presets** (prefix `/v1/presets`, no auth; added v1.34.22): saved bundles of system prompt + sampler
+**Presets** (prefix `/v1/presets`, no auth; added v1.34.22): saved bundles of system prompt + optional `system_media` (v2.0.347) + sampler
 params, LM-Studio-style. UI-authored and expanded **client-side** (apply = copy `system_prompt` onto the
-conversation + copy `params` into the settings panel). The ONLY named-bundle system since v2.0.30
+conversation + copy non-empty `system_media` + copy `params` into the settings panel). The ONLY named-bundle system since v2.0.30
 removed the server's TOML sampler registry; a request naming `sampler` or `preset` is a 422.
 Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDeleted`).
-- `GET /` → `{presets:[{id,name,system_prompt,params,created_at,updated_at}], total}` ordered by name.
-- `POST /` (201) `{name, system_prompt?, params?:{}}` → preset. Names unique → 409; blank name → 400.
-- `PUT /{id}` `{name?,system_prompt?,params?}` (only set fields patched; `system_prompt:null` clears;
-  empty→400; rename collision→409; changing `system_prompt` auto-deletes any cached prefix snapshot for `{id}`) → updated preset.
-- `DELETE /{id}` → `{status:"deleted",id}` (also deletes any cached prefix snapshots for `{id}`).
+- `GET /` → `{presets:[{id,name,system_prompt,system_media,params,created_at,updated_at}], total}` ordered by name.
+- `POST /` (201) `{name, system_prompt?, system_media?:[], params?:{}}` → preset. Names unique → 409; blank name → 400.
+- `PUT /{id}` `{name?,system_prompt?,system_media?,params?}` (only set fields patched — omitting `system_media` preserves existing media, `[]` clears it; `system_prompt:null` clears;
+  empty→400; rename collision→409; changing `system_prompt` or `system_media` auto-deletes any cached prefix snapshot for `{id}`) → updated preset.
+- `GET /{id}/system-media/{media_id}` (v2.0.347) → immutable stored preset system-image bytes.
+- `DELETE /{id}` → `{status:"deleted",id}` (also deletes any cached prefix snapshots and system media for `{id}`).
 - **Preset prefix snapshots (MLX, v2.0.296):**
   - `GET /snapshots` → `{snapshots:[{preset_id,model_id,filename,tokens,layers,file_bytes,prompt_sha256,backend,cartridge,source_tokens,compression_ratio}]}` (reads safetensors headers only; `cartridge: true` plus `source_tokens` / `compression_ratio` when compiled via `heylook cartridge build`).
   - `POST /{id}/snapshot` body `{model_id}` → prefills only `{id}`'s `system_prompt` on the currently loaded MLX `model_id` (400 if no prompt or non-MLX; 409 if not loaded) and saves a managed `heylook_prefix_snapshot_v1` file under `data/prefix_snapshots/`.
@@ -829,6 +833,7 @@ cache, thinking, speculative, decoding, image, steering}`.
   `thinking_budget` capability). gguf is `null` = unknown: llama-server finds the thinking
   end tags per request with its own chat parser and exposes no static answer, so the
   panel's budget row says the cap may not be enforced.
+- `vision` (v2.0.347): derived vision capability and patch-grid geometry on served vision models (null elsewhere): `{supports_system_media, supports_video, patch_align_px, min_pixels, max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens}`. Derived statically from MLX preprocessor/config files or GGUF `mmproj` `clip.vision.*` keys plus the runtime template probe (`template_supports_system_media`), matching the `"system_media"` entry in `capabilities`.
 - `image`, `steering` are explicit nulls until W4 and W14 report them.
 - No absolute path appears anywhere in `engine` (LAN clients read `/v1/models`); paths
   are basenames. The admin row's `config` still carries full paths.
@@ -1088,7 +1093,7 @@ counts only requests whose engine sent a cache report (in-memory ring buffer, lo
 named-sampler registry, for scripted clients — until v2.0.30 removed that system;
 `/v1/presets` (saved user prompt+sampler bundles) is the surviving named-bundle
 system and is what v3's preset bar uses. `server_version` reports the real package
-version.
+version; `messages.supports_system_media` and `endpoints.cache_warm` advertise Phase 2 native system-media and cache-warming routes (`v2.0.347`).
 **J-space** — REMOVED v1.79.75. The `/v1/jspace/*` routes and the page are gone;
 the design docs are in `docs/archive/`.
 

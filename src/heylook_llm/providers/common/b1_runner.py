@@ -686,6 +686,42 @@ def generate_b1(
                     )
                     if span_bounds:
                         boundaries = sorted(set(boundaries) | set(span_bounds))
+                if max_tokens <= 0 and b1_cache.has_exact(
+                    prompt_list, extra_hash=salt_plan.full_salt
+                ):
+                    vis_total = (
+                        len(salt_plan.spans)
+                        if (has_media and salt_plan.spans)
+                        else (len(per_image_keys) if (has_media and per_image_keys) else None)
+                    )
+                    memory = (
+                        _ve.apc_memory_pressure(apc_manager)
+                        if apc_manager is not None
+                        else None
+                    )
+                    cache_rep = _ve.cache_report(
+                        n,
+                        n,
+                        cold=False,
+                        has_media=has_media,
+                        memory=memory,
+                        vision_cached_images=vis_total,
+                        vision_total_images=vis_total,
+                    )
+                    yield GenerationChunk(
+                        text="",
+                        token=None,
+                        finish_reason="length",
+                        prompt_tokens=n,
+                        generation_tokens=0,
+                        prompt_tps=0.0,
+                        generation_tps=0.0,
+                        peak_memory=mx.get_peak_memory() / 1e9,
+                        cache=cache_rep,
+                        decoding=decoding_rep,
+                    )
+                    return
+
                 lookup_res = b1_cache.lookup_full(
                     prompt_list,
                     extra_hash=salt_plan.full_salt,
@@ -1040,23 +1076,27 @@ def generate_b1(
                     if out_hidden:
                         draft_prefiller.feed_chunk(final_ids, out_hidden[-1])
 
-            raw_logits = (
-                prefill_out.logits if hasattr(prefill_out, "logits") else prefill_out
-            )
-            logits = raw_logits[:, -1, :]
-            first_y = _sample_next_token(
-                logits,
-                sampler,
-                greedy=eff_greedy,
-                active_processors=[] if drafting else active,
-                context_tokens=prompt_list,
-                position=0,
-            )
             rope_deltas = _extract_rope_deltas(lm, gen_kwargs)
-            mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
-            first_tok = int(first_y.item())
-            if ct_session is not None:
-                ct_session.finish_prefill(first_tok)
+            if max_tokens <= 0:
+                mx.eval([c.state for c in prompt_cache], *_prefiller_eval_extras())
+                first_tok = None
+            else:
+                raw_logits = (
+                    prefill_out.logits if hasattr(prefill_out, "logits") else prefill_out
+                )
+                logits = raw_logits[:, -1, :]
+                first_y = _sample_next_token(
+                    logits,
+                    sampler,
+                    greedy=eff_greedy,
+                    active_processors=[] if drafting else active,
+                    context_tokens=prompt_list,
+                    position=0,
+                )
+                mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
+                first_tok = int(first_y.item())
+                if ct_session is not None:
+                    ct_session.finish_prefill(first_tok)
 
             if b1_cache is not None and has_recurrent:
                 prompt_drafter_kw = (

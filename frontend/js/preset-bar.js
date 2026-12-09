@@ -99,7 +99,7 @@ const countWord = (n) => COUNT_WORDS[n] ?? String(n);
 // A preset holds what the panel showed when it was saved (owner, 2026-09-27):
 // saving on one model and applying on another removes what the second cannot
 // use, named on the status line, rather than keeping it silently unused.
-export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, onIndicator, getStamp, setStamp,
+export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator, getStamp, setStamp,
                                        model = () => null, noun = 'document' }) {
   let presets = [];
   let provEl = null;  // latest built section's provenance line; detached writes are harmless
@@ -142,6 +142,10 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
   // and provenance ignores the prompt for such a preset because it makes no
   // claim about it.
   const presetPrompt = (p) => p?.system_prompt || null;
+  const presetMedia = (p) => (Array.isArray(p?.system_media) && p.system_media.length ? p.system_media : []);
+  const mediaSig = (blocks) => JSON.stringify((blocks ?? []).map((b) => (
+    b?.source?.media_id || b?.source?.url || (b?.source?.data ? `b64:${b.source.data.slice(0, 32)}:${b.source.data.length}` : '')
+  )));
 
   // The preset a NEW document should start from when one is created FROM an
   // open document (owner decision 2026-08-11: the preset is the unit of
@@ -209,9 +213,12 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
   // rather than being restated here.
   function driftParts(preset) {
     const incoming = presetPrompt(preset);
+    const incomingMedia = presetMedia(preset);
+    const curMedia = getMedia ? (getMedia() ?? []) : [];
     const fields = samplerDrift(preset);
     return {
       prompt: Boolean(incoming && incoming !== (getPrompt() ?? null)),
+      media: Boolean(incomingMedia.length && mediaSig(incomingMedia) !== mediaSig(curMedia)),
       // Which knobs, by their panel labels.
       fields: fields.map((k) => PARAM_META[k].label.toLowerCase()),
     };
@@ -225,14 +232,15 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
   function provenance() {
     const preset = stamped();
     if (!preset) return null;
-    const { prompt, fields } = driftParts(preset);
+    const { prompt, media, fields } = driftParts(preset);
     return {
       id: preset.id,
       name: preset.name,
-      carriesPrompt: Boolean(presetPrompt(preset)),
+      carriesPrompt: Boolean(presetPrompt(preset) || presetMedia(preset).length),
       prompt,
+      media,
       fields,
-      modified: prompt || fields.length > 0,
+      modified: prompt || media || fields.length > 0,
     };
   }
 
@@ -248,6 +256,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
     }
     const what = [];
     if (p.prompt) what.push('prompt');
+    if (p.media) what.push('system images');
     if (p.fields.length) {
       what.push(`${countWord(p.fields.length)} ${p.fields.length === 1 ? 'knob' : 'knobs'} (${p.fields.join(', ')})`);
     }
@@ -326,6 +335,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
     // Override box: carry the prompt when the preset has one, otherwise
     // leave whatever the document (or the model's own default) uses.
     const incoming = presetPrompt(preset);
+    const incomingMedia = presetMedia(preset);
     if (incoming) {
       setPrompt(incoming);
       const activeModelId = model()?.id;
@@ -335,10 +345,13 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
         api.loadPresetSnapshot(preset.id, { model_id: activeModelId }).catch(() => {});
       }
     }
+    if (incomingMedia.length && setMedia) {
+      setMedia(incomingMedia);
+    }
     // A draft (no document yet) is stamped too: the page carries it into
     // the document the first send creates.
     setStamp?.(preset.id);
-    reportStatus((incoming
+    reportStatus(((incoming || incomingMedia.length)
       ? `Preset "${preset.name}" applied.`
       : `Preset "${preset.name}" applied. It carries no system prompt, so this one is unchanged.`)
       + (removed ? ` ${removed}` : ''));
@@ -376,7 +389,10 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
         return false;
       }
       const saved = await api.createPreset({
-        name, system_prompt: getPrompt(), params: samplerParams(model()),
+        name,
+        system_prompt: getPrompt(),
+        ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
+        params: samplerParams(model()),
       });
       if (!ctx.alive) return false;
       presets.unshift(saved);
@@ -431,7 +447,9 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
       // cached name reverts a rename made on another device.
       const prompt = getPrompt() ?? null;
       const saved = await api.updatePreset(target.id, {
-        system_prompt: prompt, params: samplerParams(model()),
+        system_prompt: prompt,
+        ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
+        params: samplerParams(model()),
       });
       if (!ctx.alive) return;
       presets[presets.indexOf(target)] = saved;
@@ -454,10 +472,11 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
   // object applied, so what was read is what lands.
   function buildOption(preset, current) {
     const carries = presetPrompt(preset);
+    const carriesMedia = presetMedia(preset);
     const applyBtn = armedConfirm(
       createEl('button', {
         type: 'button', class: 'btn btn--sm',
-        title: carries ? 'Copy this preset here (prompt + settings)' : 'Copy this preset\'s settings here',
+        title: (carries || carriesMedia.length) ? 'Copy this preset here (prompt + settings)' : 'Copy this preset\'s settings here',
         'aria-label': `Apply preset ${preset.name}`,
       }, ['Apply']),
       () => apply(preset),
@@ -473,7 +492,12 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
     // 2026-10-05). Only the one preset this document came from carries the
     // "applied here" tag, in the chosen-item fill.
     const marks = [];
-    if (!carries) marks.push(createEl('span', { class: 'preset-option__mark' }, ['settings only']));
+    if (!carries && !carriesMedia.length) marks.push(createEl('span', { class: 'preset-option__mark' }, ['settings only']));
+    if (carriesMedia.length) {
+      marks.push(createEl('span', { class: 'preset-option__mark' }, [
+        `${carriesMedia.length} ${carriesMedia.length === 1 ? 'image' : 'images'}`,
+      ]));
+    }
     if (current?.id === preset.id) {
       marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' },
         [current.modified ? 'applied here, modified since' : 'applied here']));
@@ -559,7 +583,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, onStatus, docId, on
       // Destination, payload and the stored row being replaced: the prompt is
       // edited in another drawer section this one gets no events from, and a
       // list refresh can move the row. Any of them moving voids the arm.
-      () => JSON.stringify([getStamp?.() ?? null, getPrompt() ?? null, snapshotSettings(),
+      () => JSON.stringify([getStamp?.() ?? null, getPrompt() ?? null, mediaSig(getMedia?.() ?? []), snapshotSettings(),
         presets.find((p) => p.id === built.id)?.updated_at ?? null]),
     ) : null;
     syncUpdate = updateBtn ? () => {

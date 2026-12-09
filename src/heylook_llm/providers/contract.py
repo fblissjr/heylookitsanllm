@@ -80,6 +80,30 @@ class TemplateFacts(BaseModel):
                     "not applicable on MLX).")
 
 
+def build_vision_contract(
+    *,
+    supports_system_media: bool,
+    supports_video: bool = False,
+    patch_align_px: Optional[int] = None,
+    min_pixels: Optional[int] = None,
+    max_pixels: Optional[int] = None,
+    native_grid_px: Optional[int] = None,
+    temporal_patch_size: Optional[int] = None,
+    max_soft_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Uniform ``engine.vision`` payload shared by MLX and GGUF describers."""
+    return {
+        "supports_system_media": bool(supports_system_media),
+        "supports_video": bool(supports_video),
+        "patch_align_px": patch_align_px,
+        "min_pixels": min_pixels,
+        "max_pixels": max_pixels,
+        "native_grid_px": native_grid_px,
+        "temporal_patch_size": temporal_patch_size,
+        "max_soft_tokens": max_soft_tokens,
+    }
+
+
 def prefix_stable_fact(body: Optional[str]) -> "Fact[bool]":
     """The lint's answer as a Fact, the same way on every engine."""
     from ..chat_template_files import prefix_stability
@@ -129,6 +153,12 @@ class EngineDescription(BaseModel):
                     "template to judge.")
     image: Optional[Dict[str, Any]] = Field(
         default=None, description="Image geometry (plan W4). Null until reported.")
+    vision: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Derived vision tower geometry and multimodal wire capabilities "
+                    "(supports_system_media, supports_video, patch_align_px, min_pixels, "
+                    "max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens). "
+                    "Null for text-only models.")
     decoding: Optional[Dict[str, Fact]] = Field(
         default=None,
         description="How the model generates: `mode` (autoregressive, or "

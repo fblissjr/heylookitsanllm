@@ -1152,10 +1152,11 @@ def generate(
 
     data = {k: v for k, v in raw_inputs.items()
             if k not in ("input_ids", "pixel_values", "attention_mask")}
+    warm_only = max_tokens <= 0
     bg_kwargs: dict[str, Any] = {
         "sampler": sampler, "compute_logprobs": False,
         "apc_manager": apc_manager, "greedy_sampling": greedy,
-        "max_tokens": max_tokens,
+        "max_tokens": 1 if warm_only else max_tokens,
     }
     if prefill_step_size:
         bg_kwargs["prefill_step_size"] = prefill_step_size
@@ -1243,7 +1244,7 @@ def generate(
             )
             gen_kwargs["_apc_semantic_hash"] = salt
         insert_processors = [[]] if mtp_gen_tokens is not None else [active]
-        (uid,) = bg.insert([prompt_list], max_tokens=max_tokens, prompt_kwargs=[gen_kwargs],
+        (uid,) = bg.insert([prompt_list], max_tokens=1 if warm_only else max_tokens, prompt_kwargs=[gen_kwargs],
                            logits_processors=insert_processors,
                            thinking_budget_criteria=[thinking_budget])
 
@@ -1281,6 +1282,21 @@ def generate(
                     prefill_done_at = time.perf_counter()
                     if ct_session is not None:
                         ct_session.phase = "decode"
+            if warm_only and prefill_done_at is not None:
+                bg.remove(uid)
+                yield GenerationChunk(
+                    text="",
+                    token=None,
+                    finish_reason="length",
+                    prompt_tokens=n,
+                    generation_tokens=0,
+                    prompt_tps=(n - cached) / max(prefill_done_at - started, 1e-9),
+                    generation_tps=0.0,
+                    peak_memory=mx.get_peak_memory() / 1e9,
+                    cache=cache_rep,
+                    decoding=decoding_rep,
+                )
+                return
             if prefill_done_at is None and report_progress is not None:
                 progress = prefill_progress(getattr(bg, "_prompt_batch", None), n)
                 if progress is not None and progress != last_progress:

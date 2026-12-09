@@ -33,8 +33,51 @@
 //             that keeps one for the mount (notebook) never calls it
 
 import { createEl, autoGrow, debounce, armedConfirm } from './utils.js';
+import { prepareImage, blobToBase64 } from './image-prep.js';
 
 const normalize = (raw) => raw.trim() || null;
+const MAX_SYSTEM_IMAGES = 6;
+
+export function systemMediaPreviewSrc(block) {
+  const src = block?.source;
+  if (!src) return '';
+  if (src.type === 'url' && src.url) return src.url;
+  if (src.type === 'base64' && src.data) {
+    return `data:${src.media_type || 'image/jpeg'};base64,${src.data}`;
+  }
+  return '';
+}
+
+export async function filesToSystemMediaBlocks(files, { existingCount = 0, onStatus } = {}) {
+  const remaining = Math.max(0, MAX_SYSTEM_IMAGES - existingCount);
+  if (remaining === 0) {
+    onStatus?.(`System prompt can hold at most ${MAX_SYSTEM_IMAGES} images.`, true);
+    return [];
+  }
+  const picked = [...files].filter((f) => f && (!f.type || f.type.startsWith('image/')));
+  if (!picked.length) {
+    onStatus?.('Only image files can be attached to the system prompt.', true);
+    return [];
+  }
+  const limited = picked.slice(0, remaining);
+  if (picked.length > remaining) {
+    onStatus?.(`Attached ${remaining} of ${picked.length} images (max ${MAX_SYSTEM_IMAGES}).`);
+  }
+  const blocks = [];
+  for (const file of limited) {
+    const prepped = await prepareImage(file);
+    const data = await blobToBase64(prepped.blob);
+    blocks.push({
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: prepped.mediaType || file.type || 'image/jpeg',
+        data,
+      },
+    });
+  }
+  return blocks;
+}
 
 export function createPromptSection(ctx, adapter) {
   const labelText = adapter.label ?? 'System prompt for this document';
@@ -82,6 +125,96 @@ export function createPromptSection(ctx, adapter) {
   }
   input.addEventListener('input', edited);
 
+  // ---- Optional system-prompt image strip (shared by Chat and Notebook) ----
+  const hasMediaAdapter = typeof adapter.getMedia === 'function' && typeof adapter.setMedia === 'function';
+  let mediaEl = null;
+  let thumbsEl = null;
+  let mediaNoteEl = null;
+  let addMediaBtn = null;
+  let mediaFileInput = null;
+
+  function renderMedia() {
+    if (!hasMediaAdapter || !mediaEl) return;
+    const blocks = adapter.getMedia() ?? [];
+    const canAttach = adapter.canAttachMedia ? Boolean(adapter.canAttachMedia()) : true;
+    mediaEl.hidden = !canAttach && blocks.length === 0;
+    addMediaBtn.hidden = !canAttach;
+    addMediaBtn.disabled = blocks.length >= MAX_SYSTEM_IMAGES;
+
+    thumbsEl.hidden = blocks.length === 0;
+    thumbsEl.replaceChildren(...blocks.map((block, idx) => {
+      const rmBtn = createEl('button', {
+        type: 'button',
+        class: 'sysprompt__thumb-rm',
+        'aria-label': `Remove system image ${idx + 1}`,
+        title: 'Remove image',
+      }, ['×']);
+      rmBtn.addEventListener('click', () => {
+        if (adapter.owner() !== builtFor) return;
+        const next = (adapter.getMedia() ?? []).filter((_, i) => i !== idx);
+        adapter.setMedia(next, builtFor);
+        renderMedia();
+        adapter.onEdit?.();
+      });
+      return createEl('div', { class: 'sysprompt__thumb' }, [
+        createEl('img', {
+          src: systemMediaPreviewSrc(block),
+          alt: `System prompt image ${idx + 1}`,
+          decoding: 'async',
+        }),
+        rmBtn,
+      ]);
+    }));
+
+    const unsupported = blocks.length > 0 && !canAttach;
+    mediaNoteEl.hidden = !unsupported;
+    mediaNoteEl.textContent = unsupported
+      ? 'Selected model does not support system images — these attachments will be omitted until you switch to a supporting model.'
+      : '';
+  }
+
+  if (hasMediaAdapter) {
+    mediaFileInput = createEl('input', {
+      type: 'file',
+      accept: 'image/*',
+      multiple: true,
+      hidden: true,
+      'aria-label': 'Attach image to system prompt',
+    });
+    mediaFileInput.addEventListener('change', async () => {
+      const files = [...(mediaFileInput.files ?? [])];
+      mediaFileInput.value = '';
+      if (!files.length || adapter.owner() !== builtFor) return;
+      const existing = adapter.getMedia() ?? [];
+      const added = await filesToSystemMediaBlocks(files, {
+        existingCount: existing.length,
+        onStatus: adapter.onStatus,
+      });
+      if (!ctx.alive || adapter.owner() !== builtFor || !added.length) return;
+      adapter.setMedia([...existing, ...added], builtFor);
+      renderMedia();
+      adapter.onEdit?.();
+    });
+    addMediaBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost sysprompt__add-media',
+      title: 'Attach reference image(s) to the system prompt (sent with every turn and cached)',
+    }, ['+ System image']);
+    addMediaBtn.addEventListener('click', () => mediaFileInput.click());
+    thumbsEl = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
+    mediaNoteEl = createEl('div', {
+      class: 'sysprompt__media-note muted small',
+      role: 'status',
+      hidden: true,
+    });
+    mediaEl = createEl('div', { class: 'sysprompt__media', hidden: true }, [
+      thumbsEl,
+      mediaNoteEl,
+      mediaFileInput,
+    ]);
+    renderMedia();
+  }
+
   // Clear, in one tap and one confirm (owner, 2026-09-26): select-all-delete
   // in a box that can hold tens of thousands of characters was the only way
   // to say "no system prompt". Armed, because the text is typed work. It
@@ -118,11 +251,13 @@ export function createPromptSection(ctx, adapter) {
   // looking at" overwrote a preset with the document's prompt (2026-08-28).
   // A preset's own prompt is shown in the Apply picker and on the Presets
   // page; nothing in the drawer overwrites one any more.
+  const actionChildren = [addMediaBtn, clearBtn].filter(Boolean);
   const element = createEl('details', { class: 'sysprompt', open: true }, [
     createEl('summary', {}, [adapter.label ?? 'System prompt for this document']),
     input,
-    createEl('div', { class: 'sysprompt__actions' }, [clearBtn]),
-  ]);
+    mediaEl,
+    createEl('div', { class: 'sysprompt__actions' }, actionChildren),
+  ].filter(Boolean));
 
   function setValue(value) {
     input.value = value ?? '';
@@ -133,6 +268,11 @@ export function createPromptSection(ctx, adapter) {
     builtFor = adapter.owner();
     // an external sync must not be followed by a stale write racing behind it
     schedulePersist.cancel();
+    renderMedia();
+  }
+
+  function refreshMedia() {
+    renderMedia();
   }
 
   // Returns the pending persist's promise (undefined when nothing is
@@ -174,5 +314,5 @@ export function createPromptSection(ctx, adapter) {
     offTeardown();
   }
 
-  return { element, setValue, flush, cancel, release };
+  return { element, setValue, refreshMedia, flush, cancel, release };
 }

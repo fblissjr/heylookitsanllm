@@ -24,6 +24,7 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -47,13 +48,14 @@ _SCHEMA_VERSION = 7
 # and the UPDATE silently drop it -- the repo's named defect class, on the
 # widest table in the store. One name, two consumers.
 UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
-    {"title", "model_id", "system_prompt", "params", "applied_preset_id"}
+    {"title", "model_id", "system_prompt", "system_media", "params", "applied_preset_id"}
 )
 
 _UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
-_UPDATABLE_NOTEBOOK_FIELDS: frozenset[str] = frozenset(
-    {"title", "content", "system_prompt", "model_id", "params", "applied_preset_id"}
+UPDATABLE_NOTEBOOK_FIELDS: frozenset[str] = frozenset(
+    {"title", "content", "system_prompt", "system_media", "model_id", "params", "applied_preset_id"}
 )
+_UPDATABLE_NOTEBOOK_FIELDS = UPDATABLE_NOTEBOOK_FIELDS
 
 
 def _updatable(fields: dict, allowed: frozenset[str]) -> dict:
@@ -141,6 +143,21 @@ CREATE TABLE IF NOT EXISTS message_stats (
     stats           TEXT NOT NULL,
     created_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS system_media (
+    owner_kind TEXT NOT NULL,
+    owner_id   TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    media_id   TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    url        TEXT,
+    data       BLOB,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_kind, owner_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_media_blob
+    ON system_media(owner_kind, owner_id, media_id);
 
 CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
@@ -322,6 +339,246 @@ async def get_media_blobs(db: Store, conv_id: str, media_ids: list[str]) -> dict
     return await db.run(op)
 
 
+# ---------------------------------------------------------------------------
+# System-prompt media (additive table, shared by conversations/notebooks/presets)
+# ---------------------------------------------------------------------------
+
+_SYSTEM_MEDIA_OWNER_ROUTES = {
+    "conversation": "conversations",
+    "notebook": "notebooks",
+    "preset": "presets",
+}
+_SYSTEM_MEDIA_ROUTE_OWNERS = {v: k for k, v in _SYSTEM_MEDIA_OWNER_ROUTES.items()}
+_SYSTEM_MEDIA_URL_RE = re.compile(
+    r"^/v1/(conversations|notebooks|presets)/([^/]+)/system-media/([^/?#]+)$"
+)
+
+
+def _safe_image_media_type(raw_type: str | None) -> str:
+    cleaned = (raw_type or "").split(";", 1)[0].strip().lower()
+    if not cleaned.startswith("image/") or "svg" in cleaned or "xml" in cleaned:
+        return "application/octet-stream"
+    return cleaned
+
+
+def normalize_system_media(blocks: list[dict] | None) -> list[dict]:
+    """Validate and normalize a list of system-prompt image blocks.
+
+    Accepts both Anthropic nested ``{"type":"image","source":{...}}`` and flat
+    ``{"type":"image","source_type":...}`` spellings; always returns normalized
+    nested-source dicts.
+    """
+    if blocks is None:
+        return []
+    if not isinstance(blocks, list):
+        raise ValueError("system_media must be a list of image blocks")
+    out: list[dict] = []
+    for raw in blocks:
+        if not isinstance(raw, dict):
+            raise ValueError("Each system_media entry must be an object")
+        btype = raw.get("type", "image")
+        if btype != "image":
+            raise ValueError(f"system_media only supports 'image' blocks (got {btype!r})")
+        src = raw.get("source")
+        if not isinstance(src, dict):
+            src = {
+                "type": raw.get("source_type"),
+                "media_type": raw.get("media_type"),
+                "data": raw.get("data"),
+                "url": raw.get("url"),
+            }
+        else:
+            src = dict(src)
+        stype = src.get("type")
+        if stype == "base64":
+            if not (isinstance(src.get("media_type"), str) and isinstance(src.get("data"), str) and src["data"]):
+                raise ValueError("base64 system_media block requires 'media_type' and non-empty 'data'")
+            out.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": src["media_type"],
+                    "data": src["data"],
+                },
+            })
+        elif stype == "url":
+            if not (isinstance(src.get("url"), str) and src["url"]):
+                raise ValueError("url system_media block requires a non-empty 'url'")
+            norm_src: dict[str, Any] = {"type": "url", "url": src["url"]}
+            if isinstance(src.get("media_type"), str) and src["media_type"]:
+                norm_src["media_type"] = src["media_type"]
+            if isinstance(src.get("media_id"), str) and src["media_id"]:
+                norm_src["media_id"] = src["media_id"]
+            out.append({"type": "image", "source": norm_src})
+        else:
+            raise ValueError("system_media source 'type' must be 'base64' or 'url'")
+    return out
+
+
+def _system_media_url(owner_kind: str, owner_id: str, media_id: str) -> str:
+    route = _SYSTEM_MEDIA_OWNER_ROUTES[owner_kind]
+    return f"/v1/{route}/{owner_id}/system-media/{media_id}"
+
+
+def _format_system_media_row(owner_kind: str, owner_id: str, row) -> dict:
+    media_id, media_type, url, has_data = row
+    if has_data:
+        return {
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": _system_media_url(owner_kind, owner_id, media_id),
+                "media_type": media_type,
+                "media_id": media_id,
+            },
+        }
+    src: dict[str, Any] = {"type": "url", "url": url or ""}
+    if media_type and media_type != "application/octet-stream":
+        src["media_type"] = media_type
+    return {"type": "image", "source": src}
+
+
+def _read_system_media(conn, owner_kind: str, owner_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT media_id, media_type, url, (data IS NOT NULL) "
+        "FROM system_media WHERE owner_kind = ? AND owner_id = ? ORDER BY position",
+        (owner_kind, owner_id),
+    ).fetchall()
+    return [_format_system_media_row(owner_kind, owner_id, r) for r in rows]
+
+
+def _read_system_media_map(conn, owner_kind: str, owner_ids: list[str]) -> dict[str, list[dict]]:
+    if not owner_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in owner_ids)
+    rows = conn.execute(
+        f"SELECT owner_id, media_id, media_type, url, (data IS NOT NULL) "
+        f"FROM system_media WHERE owner_kind = ? AND owner_id IN ({placeholders}) "
+        f"ORDER BY owner_id, position",
+        (owner_kind, *owner_ids),
+    ).fetchall()
+    out: dict[str, list[dict]] = {oid: [] for oid in owner_ids}
+    for owner_id, media_id, media_type, url, has_data in rows:
+        out.setdefault(owner_id, []).append(
+            _format_system_media_row(owner_kind, owner_id, (media_id, media_type, url, has_data))
+        )
+    return out
+
+
+def _write_system_media(
+    conn,
+    owner_kind: str,
+    owner_id: str,
+    blocks: list[dict],
+    now: str,
+) -> list[dict]:
+    """Replace all system_media rows for ``(owner_kind, owner_id)``.
+
+    Snapshot any existing blobs belonging to this owner BEFORE deleting rows so
+    round-tripping its own URLs keeps their bytes, and allow cross-owner copy
+    from our own ``/v1/{kind}/{id}/system-media/{media_id}`` URLs (e.g. applying
+    a preset with system media to a conversation, or saving a conversation as a
+    preset) so each owner holds an independent copy.
+    """
+    existing_own: dict[str, tuple[str, bytes]] = {}
+    for mid, mtype, blob in conn.execute(
+        "SELECT media_id, media_type, data FROM system_media "
+        "WHERE owner_kind = ? AND owner_id = ? AND data IS NOT NULL",
+        (owner_kind, owner_id),
+    ).fetchall():
+        existing_own[mid] = (mtype, bytes(blob))
+
+    resolved_rows: list[tuple[int, str, str, str | None, bytes | None]] = []
+    for pos, b in enumerate(blocks):
+        src = b["source"]
+        if src["type"] == "base64":
+            try:
+                raw = base64.b64decode(src["data"])
+            except Exception:
+                raise ValueError("system_media image block carries invalid base64 data")
+            media_id = hashlib.sha256(raw).hexdigest()
+            media_type = _safe_image_media_type(src.get("media_type"))
+            resolved_rows.append((pos, media_id, media_type, None, raw))
+        else:
+            url = src["url"]
+            blob_entry: tuple[str, bytes] | None = None
+            m = _SYSTEM_MEDIA_URL_RE.match(url)
+            if m:
+                src_kind = _SYSTEM_MEDIA_ROUTE_OWNERS[m.group(1)]
+                src_owner, src_mid = m.group(2), m.group(3)
+                if src_kind == owner_kind and src_owner == owner_id and src_mid in existing_own:
+                    blob_entry = existing_own[src_mid]
+                else:
+                    row = conn.execute(
+                        "SELECT media_type, data FROM system_media "
+                        "WHERE owner_kind = ? AND owner_id = ? AND media_id = ? AND data IS NOT NULL "
+                        "LIMIT 1",
+                        (src_kind, src_owner, src_mid),
+                    ).fetchone()
+                    if row is not None:
+                        blob_entry = (row[0], bytes(row[1]))
+            elif src.get("media_id") and src["media_id"] in existing_own:
+                blob_entry = existing_own[src["media_id"]]
+
+            if blob_entry is not None:
+                mtype, raw = blob_entry
+                media_id = hashlib.sha256(raw).hexdigest()
+                resolved_rows.append((pos, media_id, mtype, None, raw))
+            elif m or src.get("media_id"):
+                raise ValueError(
+                    f"Referenced system_media blob not found: {src.get('media_id') or url}"
+                )
+            else:
+                media_id = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                media_type = _safe_image_media_type(src.get("media_type")) if src.get("media_type") else "application/octet-stream"
+                resolved_rows.append((pos, media_id, media_type, url, None))
+
+    conn.execute(
+        "DELETE FROM system_media WHERE owner_kind = ? AND owner_id = ?",
+        (owner_kind, owner_id),
+    )
+    for pos, media_id, media_type, url, raw in resolved_rows:
+        conn.execute(
+            "INSERT INTO system_media (owner_kind, owner_id, position, media_id, media_type, url, data, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (owner_kind, owner_id, pos, media_id, media_type, url, raw, now),
+        )
+    return _read_system_media(conn, owner_kind, owner_id)
+
+
+async def get_system_media_blob(
+    db: Store, owner_kind: str, owner_id: str, media_id: str
+) -> tuple[str, bytes] | None:
+    """Return (media_type, bytes) for one system-media blob, or None."""
+    def op(conn):
+        row = conn.execute(
+            "SELECT media_type, data FROM system_media "
+            "WHERE owner_kind = ? AND owner_id = ? AND media_id = ? AND data IS NOT NULL "
+            "LIMIT 1",
+            (owner_kind, owner_id, media_id),
+        ).fetchone()
+        return (row[0], bytes(row[1])) if row else None
+    return await db.run(op)
+
+
+async def get_system_media_blobs(
+    db: Store, owner_kind: str, owner_id: str, media_ids: list[str]
+) -> dict[str, tuple[str, bytes]]:
+    """Batch fetch system-media blobs for wire assembly: id -> (media_type, bytes)."""
+    if not media_ids:
+        return {}
+    def op(conn):
+        placeholders = ", ".join("?" for _ in media_ids)
+        rows = conn.execute(
+            f"SELECT media_id, media_type, data FROM system_media "
+            f"WHERE owner_kind = ? AND owner_id = ? AND media_id IN ({placeholders}) "
+            f"AND data IS NOT NULL",
+            (owner_kind, owner_id, *media_ids),
+        ).fetchall()
+        return {r[0]: (r[1], bytes(r[2])) for r in rows}
+    return await db.run(op)
+
+
 async def set_message_stats(db: Store, conv_id: str, message_id: str, stats: dict) -> None:
     """Keep one assistant message's generation stats (replacing any earlier
     run's: a continuation's latest run is the one described)."""
@@ -497,6 +754,7 @@ async def clear_all_data(db: Store) -> dict:
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM message_stats")
         conn.execute("DELETE FROM media_blobs")
+        conn.execute("DELETE FROM system_media WHERE owner_kind != 'preset'")
         conn.execute("DELETE FROM conversations")
         conn.execute("DELETE FROM notebooks")
         return {"conversations_deleted": conv_count, "notebooks_deleted": nb_count}
@@ -588,6 +846,7 @@ async def get_conversation(db: Store, conv_id: str) -> dict | None:
         if row is None:
             return None
         conv = _conv_row_to_dict(row)
+        conv["system_media"] = _read_system_media(conn, "conversation", conv_id)
         msgs = conn.execute(
             f"SELECT {_MSG_READ_COLS} FROM messages WHERE conversation_id = ? ORDER BY position",
             (conv_id,),
@@ -603,6 +862,7 @@ async def create_conversation(
     title: str = "New Conversation",
     model_id: str | None = None,
     system_prompt: str | None = None,
+    system_media: list[dict] | None = None,
     params: dict | None = None,
     applied_preset_id: str | None = None,
 ) -> dict:
@@ -617,18 +877,21 @@ async def create_conversation(
     now = _now_iso()
     params = params or {}
     params_json = _encode_params(params)
+    norm_media = normalize_system_media(system_media)
     def op(conn):
         conn.execute(
             "INSERT INTO conversations (id, title, model_id, system_prompt, params, applied_preset_id, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (conv_id, title, model_id, system_prompt, params_json, applied_preset_id, now, now),
         )
-    await db.run(op)
+        return _write_system_media(conn, "conversation", conv_id, norm_media, now) if norm_media else []
+    stored_media = await db.run(op)
     return {
         "id": conv_id,
         "title": title,
         "model_id": model_id,
         "system_prompt": system_prompt,
+        "system_media": stored_media,
         "params": params,
         "applied_preset_id": applied_preset_id,
         "created_at": now,
@@ -640,25 +903,21 @@ async def create_conversation(
 async def update_conversation(
     db: Store,
     conv_id: str,
-    **fields: str | None,
+    **fields: Any,
 ) -> dict | None:
     """Update mutable conversation fields. Returns updated conversation or None.
 
     Pass only the fields to change. Supports explicit ``None`` to clear nullable
-    columns (model_id, system_prompt). Allowed fields: title, model_id,
-    system_prompt, params (a JSON object of per-conversation sampler settings),
-    applied_preset_id (which preset this conversation is running; explicit
-    stamp only -- see the preset-bar provenance note in the v3 spec).
+    columns (model_id, system_prompt, system_media). Allowed fields: title,
+    model_id, system_prompt, system_media, params, applied_preset_id.
     """
-    # NOT routed through _updatable(): this one returns None on an empty
-    # payload where the other three raise, and the route maps None to 404.
-    # Only the SET is shared; the contract stays as it was.
     updates = {k: v for k, v in fields.items() if k in UPDATABLE_CONVERSATION_FIELDS}
     if not updates:
         return None
 
-    # params is stored as a JSON blob -- validate/encode for SQL, keep the decoded
-    # dict for the returned object.
+    has_media_update = "system_media" in updates
+    norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
+
     sql_updates = dict(updates)
     if "params" in sql_updates:
         sql_updates["params"] = _encode_params(sql_updates["params"])
@@ -671,12 +930,21 @@ async def update_conversation(
         if row is None:
             return None
         existing = _conv_row_to_dict(row)
-        set_clause = ", ".join(f"{k}=?" for k in sql_updates)
-        values = list(sql_updates.values()) + [now, conv_id]
-        conn.execute(
-            f"UPDATE conversations SET {set_clause}, updated_at=? WHERE id=?", values
-        )
-        existing.update(**updates, updated_at=now)  # `updates` has the DECODED params
+        if sql_updates:
+            set_clause = ", ".join(f"{k}=?" for k in sql_updates)
+            values = list(sql_updates.values()) + [now, conv_id]
+            conn.execute(
+                f"UPDATE conversations SET {set_clause}, updated_at=? WHERE id=?", values
+            )
+        else:
+            conn.execute(
+                "UPDATE conversations SET updated_at=? WHERE id=?", (now, conv_id)
+            )
+        if has_media_update:
+            stored_media = _write_system_media(conn, "conversation", conv_id, norm_media or [], now)
+        else:
+            stored_media = _read_system_media(conn, "conversation", conv_id)
+        existing.update(**updates, system_media=stored_media, updated_at=now)
         return existing
     return await db.run(op)
 
@@ -695,6 +963,10 @@ async def delete_conversation(db: Store, conv_id: str) -> bool:
         conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
         conn.execute("DELETE FROM message_stats WHERE conversation_id = ?", (conv_id,))
         conn.execute("DELETE FROM media_blobs WHERE conversation_id = ?", (conv_id,))
+        conn.execute(
+            "DELETE FROM system_media WHERE owner_kind = 'conversation' AND owner_id = ?",
+            (conv_id,),
+        )
         conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
         return True
     return await db.run(op)
@@ -743,6 +1015,13 @@ async def clone_conversation(
             "SELECT ?, id, media_type, data, ? FROM media_blobs WHERE conversation_id = ?",
             (new_conv_id, now, conv_id),
         )
+        conn.execute(
+            "INSERT INTO system_media (owner_kind, owner_id, position, media_id, media_type, url, data, created_at) "
+            "SELECT 'conversation', ?, position, media_id, media_type, url, data, ? "
+            "FROM system_media WHERE owner_kind = 'conversation' AND owner_id = ?",
+            (new_conv_id, now, conv_id),
+        )
+        cloned_sys_media = _read_system_media(conn, "conversation", new_conv_id)
 
         src_msgs = conn.execute(
             f"SELECT {_MSG_COLS} FROM messages WHERE conversation_id = ? ORDER BY position",
@@ -809,6 +1088,7 @@ async def clone_conversation(
             "title": cloned_title,
             "model_id": src_conv["model_id"],
             "system_prompt": src_conv["system_prompt"],
+            "system_media": cloned_sys_media,
             "params": src_conv["params"],
             "applied_preset_id": src_conv["applied_preset_id"],
             "created_at": now,
@@ -1115,7 +1395,11 @@ async def get_notebook(db: Store, notebook_id: str) -> dict | None:
         row = conn.execute(
             f"SELECT {_NB_COLS} FROM notebooks WHERE id = ?", (notebook_id,)
         ).fetchone()
-        return _decode_params(dict(zip(_NB_NAMES, row))) if row else None
+        if not row:
+            return None
+        nb = _decode_params(dict(zip(_NB_NAMES, row)))
+        nb["system_media"] = _read_system_media(conn, "notebook", notebook_id)
+        return nb
     return await db.run(op)
 
 
@@ -1125,6 +1409,7 @@ async def create_notebook(
     title: str = "Untitled",
     content: str = "",
     system_prompt: str | None = None,
+    system_media: list[dict] | None = None,
     model_id: str | None = None,
     params: dict | None = None,
     applied_preset_id: str | None = None,
@@ -1137,16 +1422,19 @@ async def create_notebook(
     now = _now_iso()
     params = params or {}
     params_json = _encode_params(params)
+    norm_media = normalize_system_media(system_media)
     def op(conn):
         conn.execute(
             "INSERT INTO notebooks (id, title, content, system_prompt, model_id, params, applied_preset_id, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (nb_id, title, content, system_prompt, model_id, params_json, applied_preset_id, now, now),
         )
-    await db.run(op)
+        return _write_system_media(conn, "notebook", nb_id, norm_media, now) if norm_media else []
+    stored_media = await db.run(op)
     return {
         "id": nb_id, "title": title, "content": content,
-        "system_prompt": system_prompt, "model_id": model_id, "params": params,
+        "system_prompt": system_prompt, "system_media": stored_media,
+        "model_id": model_id, "params": params,
         "applied_preset_id": applied_preset_id, "created_at": now, "updated_at": now,
     }
 
@@ -1154,13 +1442,15 @@ async def create_notebook(
 async def update_notebook(
     db: Store,
     notebook_id: str,
-    **fields: str | None,
+    **fields: Any,
 ) -> dict | None:
     """Update notebook fields. Returns updated notebook or None if not found.
 
-    Allowed fields include ``params`` (per-notebook sampler settings, a JSON
-    object -- same shape + shared encode/decode as conversations)."""
-    updates = _updatable(fields, _UPDATABLE_NOTEBOOK_FIELDS)
+    Allowed fields include ``params`` and ``system_media``."""
+    updates = _updatable(fields, UPDATABLE_NOTEBOOK_FIELDS)
+
+    has_media_update = "system_media" in updates
+    norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
 
     sql_updates = dict(updates)
     if "params" in sql_updates:
@@ -1174,10 +1464,17 @@ async def update_notebook(
         if row is None:
             return None
         existing = _decode_params(dict(zip(_NB_NAMES, row)))
-        set_clause = ", ".join(f"{k}=?" for k in sql_updates)
-        values = list(sql_updates.values()) + [now, notebook_id]
-        conn.execute(f"UPDATE notebooks SET {set_clause}, updated_at=? WHERE id=?", values)
-        existing.update(**updates, updated_at=now)  # `updates` has the DECODED params
+        if sql_updates:
+            set_clause = ", ".join(f"{k}=?" for k in sql_updates)
+            values = list(sql_updates.values()) + [now, notebook_id]
+            conn.execute(f"UPDATE notebooks SET {set_clause}, updated_at=? WHERE id=?", values)
+        else:
+            conn.execute("UPDATE notebooks SET updated_at=? WHERE id=?", (now, notebook_id))
+        if has_media_update:
+            stored_media = _write_system_media(conn, "notebook", notebook_id, norm_media or [], now)
+        else:
+            stored_media = _read_system_media(conn, "notebook", notebook_id)
+        existing.update(**updates, system_media=stored_media, updated_at=now)
         return existing
     return await db.run(op)
 
@@ -1189,6 +1486,10 @@ async def delete_notebook(db: Store, notebook_id: str) -> bool:
             "SELECT 1 FROM notebooks WHERE id = ?", (notebook_id,)
         ).fetchone() is not None
         if exists:
+            conn.execute(
+                "DELETE FROM system_media WHERE owner_kind = 'notebook' AND owner_id = ?",
+                (notebook_id,),
+            )
             conn.execute("DELETE FROM notebooks WHERE id = ?", (notebook_id,))
         return exists
     return await db.run(op)
@@ -1211,7 +1512,7 @@ class PresetNameTaken(ValueError):
 
 _PRESET_NAMES = ["id", "name", "system_prompt", "params", "created_at", "updated_at"]
 _PRESET_COLS = ", ".join(_PRESET_NAMES)
-_UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({"name", "system_prompt", "params"})
+_UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({"name", "system_prompt", "system_media", "params"})
 
 
 def _validate_preset_fields(fields: dict) -> dict:
@@ -1251,7 +1552,11 @@ async def list_presets(db: Store) -> list[dict]:
         rows = conn.execute(
             f"SELECT {_PRESET_COLS} FROM presets ORDER BY name"
         ).fetchall()
-        return [_preset_row_to_dict(r) for r in rows]
+        presets = [_preset_row_to_dict(r) for r in rows]
+        media_map = _read_system_media_map(conn, "preset", [p["id"] for p in presets])
+        for p in presets:
+            p["system_media"] = media_map.get(p["id"], [])
+        return presets
     return await db.run(op)
 
 
@@ -1260,10 +1565,12 @@ async def create_preset(
     *,
     name: str,
     system_prompt: str | None = None,
+    system_media: list[dict] | None = None,
     params: dict | None = None,
 ) -> dict:
     """Create a preset. Raises PresetNameTaken if the name is in use."""
     fields = _validate_preset_fields({"name": name, "params": params or {}})
+    norm_media = normalize_system_media(system_media)
     preset_id = new_id()
     now = _now_iso()
 
@@ -1276,11 +1583,13 @@ async def create_preset(
             (preset_id, fields["name"], system_prompt,
              orjson.dumps(fields["params"]).decode(), now, now),
         )
-    await db.run(op)
+        return _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
+    stored_media = await db.run(op)
     return {
         "id": preset_id,
         "name": fields["name"],
         "system_prompt": system_prompt,
+        "system_media": stored_media,
         "params": fields["params"],
         "created_at": now,
         "updated_at": now,
@@ -1290,9 +1599,13 @@ async def create_preset(
 async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
     """Update preset fields. Returns the updated preset, or None if not found.
 
-    Raises ValueError on no/invalid fields, PresetNameTaken on a name collision.
+    Omitting ``system_media`` preserves existing preset media; passing ``[]`` or
+    ``None`` clears it. Raises ValueError on no/invalid fields, PresetNameTaken
+    on a name collision.
     """
     updates = _updatable(fields, _UPDATABLE_PRESET_FIELDS)
+    has_media_update = "system_media" in updates
+    norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
     updates = _validate_preset_fields(updates)
     if "params" in updates:
         updates["params"] = orjson.dumps(updates["params"]).decode()
@@ -1306,12 +1619,21 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
             return None
         if "name" in updates and _preset_name_taken(conn, updates["name"], exclude_id=preset_id):
             raise PresetNameTaken(f"Preset name already exists: {updates['name']}")
-        set_clause = ", ".join(f"{k}=?" for k in updates)
-        values = list(updates.values()) + [now, preset_id]
-        conn.execute(f"UPDATE presets SET {set_clause}, updated_at=? WHERE id=?", values)
+        if updates:
+            set_clause = ", ".join(f"{k}=?" for k in updates)
+            values = list(updates.values()) + [now, preset_id]
+            conn.execute(f"UPDATE presets SET {set_clause}, updated_at=? WHERE id=?", values)
+        else:
+            conn.execute("UPDATE presets SET updated_at=? WHERE id=?", (now, preset_id))
+        if has_media_update:
+            stored_media = _write_system_media(conn, "preset", preset_id, norm_media or [], now)
+        else:
+            stored_media = _read_system_media(conn, "preset", preset_id)
         existing = dict(zip(_PRESET_NAMES, row))
         existing.update(**updates, updated_at=now)
-        return _preset_row_to_dict([existing[k] for k in _PRESET_NAMES])
+        out = _preset_row_to_dict([existing[k] for k in _PRESET_NAMES])
+        out["system_media"] = stored_media
+        return out
     return await db.run(op)
 
 
@@ -1322,6 +1644,10 @@ async def delete_preset(db: Store, preset_id: str) -> bool:
             "SELECT 1 FROM presets WHERE id = ?", (preset_id,)
         ).fetchone() is not None
         if exists:
+            conn.execute(
+                "DELETE FROM system_media WHERE owner_kind = 'preset' AND owner_id = ?",
+                (preset_id,),
+            )
             conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
         return exists
     return await db.run(op)

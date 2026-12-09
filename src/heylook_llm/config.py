@@ -159,6 +159,17 @@ class ChatRequest(BaseModel):
                     "continued). true = continue any role's final message (user-role "
                     "is MLX-only); false = never continue."
     )
+    warm_only: bool = Field(
+        default=False,
+        description="Internal flag set by POST /v1/cache/warm: run prefill and "
+                    "populate prefix caches with zero generated tokens.",
+    )
+    open_final_user_turn: bool = Field(
+        default=False,
+        description="When warm_only=True, omit the closing delimiter of the "
+                    "trailing user turn so recurrent caches checkpoint right "
+                    "after the user's media or prefix text.",
+    )
 
     @field_validator('messages', mode='before')
     @classmethod
@@ -171,6 +182,8 @@ class ChatRequest(BaseModel):
         """Whether this request continues its final message (see
         ``continue_final_message``). The ONE resolution of flag-vs-convention;
         providers and the parser selection must all ask here, never re-derive."""
+        if self.warm_only:
+            return False
         if self.continue_final_message is not None:
             return self.continue_final_message
         return bool(self.messages) and self.messages[-1].role == 'assistant'

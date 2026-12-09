@@ -94,7 +94,7 @@ def content_for_template(parts: list):
     return " ".join(b["text"] for b in blocks)
 
 
-def system_prefix_tokens(system_text: str, render, tokenize) -> list[int] | None:
+def system_prefix_tokens(system_content: str | list, render, tokenize) -> list[int] | None:
     """The tokens every conversation that opens with this system message
     starts with, as the template in force renders them.
 
@@ -105,7 +105,7 @@ def system_prefix_tokens(system_text: str, render, tokenize) -> list[int] | None
     snapshots there, so a new conversation with the same system prompt
     restores it (``vlm_engine.install_capture_policy``). None when the two
     renders share nothing."""
-    renders = [render([{"role": "system", "content": system_text},
+    renders = [render([{"role": "system", "content": system_content},
                        {"role": "user", "content": word}]) for word in ("a", "b")]
     a, b = (tokenize(r) for r in renders)
     n = 0
@@ -165,6 +165,64 @@ def continue_from_generation_prompt(prompt, messages, render_generation_prompt):
     return prompt
 
 
+_WARM_SENTINEL_A = "XQZ_WARM_SENTINEL_A"
+_WARM_SENTINEL_B = "KPV_WARM_SENTINEL_B"
+
+
+def _common_prefix_seq(a, b):
+    n = min(len(a), len(b))
+    cut = next((i for i in range(n) if a[i] != b[i]), n)
+    return a[:cut]
+
+
+def _append_sentinel_to_user_msg(msg: dict, sentinel: str) -> dict:
+    out = dict(msg)
+    content = out.get("content")
+    if isinstance(content, list):
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        if blocks and isinstance(blocks[-1], dict) and blocks[-1].get("type") == "text":
+            blocks[-1] = {**blocks[-1], "text": (blocks[-1].get("text") or "") + sentinel}
+        else:
+            blocks.append({"type": "text", "text": sentinel})
+        out["content"] = blocks
+    else:
+        out["content"] = (str(content) if content is not None else "") + sentinel
+    return out
+
+
+def render_warm_prompt(
+    messages: list[dict],
+    render_fn,
+    *,
+    open_final_user_turn: bool = False,
+):
+    """Render an exact cache-warm prefix using a two-sentinel common-prefix diff.
+
+    Handles all three `POST /v1/cache/warm` shapes without relying on HF
+    `continue_final_message` (which fails on image-only user turns and on
+    `Qwen4VLProcessor`):
+    - `open_final_user_turn=True`: leaves the trailing `user` turn open right
+      after `<|vision_end|>` (or trailing user text) before `<|im_end|>\\n`.
+    - `open_final_user_turn=False` with empty/non-user trailing message
+      (e.g. system-only `[system]` or `[system, user, assistant]`): renders
+      up to the start of the next `user` turn (`<|im_start|>user\\n`), even on
+      templates (Qwen3.5) that raise when no user message is present.
+    - `open_final_user_turn=False` with a trailing `user` message: renders
+      normally with the generation prompt.
+    """
+    if open_final_user_turn:
+        if not messages or messages[-1].get("role") != "user":
+            raise ValueError("open_final_user_turn requires a trailing user message")
+        msgs_a = [*messages[:-1], _append_sentinel_to_user_msg(messages[-1], _WARM_SENTINEL_A)]
+        msgs_b = [*messages[:-1], _append_sentinel_to_user_msg(messages[-1], _WARM_SENTINEL_B)]
+        return _common_prefix_seq(render_fn(msgs_a), render_fn(msgs_b))
+    if not messages or messages[-1].get("role") != "user":
+        msgs_a = [*messages, {"role": "user", "content": _WARM_SENTINEL_A}]
+        msgs_b = [*messages, {"role": "user", "content": _WARM_SENTINEL_B}]
+        return _common_prefix_seq(render_fn(msgs_a), render_fn(msgs_b))
+    return render_fn(messages)
+
+
 def prepare_vlm_inputs_parallel(
     messages: List,
     processor,
@@ -177,6 +235,8 @@ def prepare_vlm_inputs_parallel(
     continue_final_message: bool = False,
     tools=None,
     tool_choice=None,
+    warm_only: bool = False,
+    open_final_user_turn: bool = False,
 ) -> Tuple[List[Image.Image], str, bool, List[str]]:
     """Prepare VLM inputs with parallel image loading.
 
@@ -276,21 +336,34 @@ def prepare_vlm_inputs_parallel(
 
     # vlm_apply_chat_template performs the enable_thinking None-guard itself
     template_extra = {"tools": active_tools} if active_tools else {}
-    formatted_prompt = vlm_apply_chat_template_fn(
-        processor, config, safe_messages, num_images=len(images),
-        enable_thinking=enable_thinking,
-        depth=depth,
-        continue_final_message=continue_final_message,
-        **template_extra,
-    )
-    if continue_final_message:
-        # The final message is an assistant turn (no media), so the image
-        # count is the same without it.
-        formatted_prompt = continue_from_generation_prompt(
-            formatted_prompt, safe_messages,
+    if warm_only:
+        formatted_prompt = render_warm_prompt(
+            safe_messages,
             lambda msgs: vlm_apply_chat_template_fn(
                 processor, config, msgs, num_images=len(images),
-                enable_thinking=enable_thinking, depth=depth,
-                continue_final_message=False, **template_extra))
+                enable_thinking=enable_thinking,
+                depth=depth,
+                continue_final_message=False,
+                **template_extra,
+            ),
+            open_final_user_turn=open_final_user_turn,
+        )
+    else:
+        formatted_prompt = vlm_apply_chat_template_fn(
+            processor, config, safe_messages, num_images=len(images),
+            enable_thinking=enable_thinking,
+            depth=depth,
+            continue_final_message=continue_final_message,
+            **template_extra,
+        )
+        if continue_final_message:
+            # The final message is an assistant turn (no media), so the image
+            # count is the same without it.
+            formatted_prompt = continue_from_generation_prompt(
+                formatted_prompt, safe_messages,
+                lambda msgs: vlm_apply_chat_template_fn(
+                    processor, config, msgs, num_images=len(images),
+                    enable_thinking=enable_thinking, depth=depth,
+                    continue_final_message=False, **template_extra))
 
     return images, formatted_prompt, has_images, image_urls

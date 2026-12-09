@@ -407,17 +407,42 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
     """
     num_images = num_images or 0
 
-    # Step 1: let mlx-vlm insert image tokens into the messages structure
-    formatted_messages = mlx_vlm_apply_chat_template(
-        processor, config, messages, num_images=num_images, return_messages=True
+    def _is_media(item) -> bool:
+        return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
+
+    # Bypass mlx-vlm's user-only media relocator when a `system` message
+    # already carries explicit media markers (guarded upstream by
+    # template_supports_system_media). mlx_vlm_apply_chat_template only counts
+    # markers on role=="user" and would move system images onto the last user
+    # message. When explicit markers already account for every image, hand the
+    # structured messages directly to the model's own Jinja template.
+    has_system_media = any(
+        m.get("role") == "system"
+        and isinstance(m.get("content"), list)
+        and any(_is_media(item) for item in m["content"])
+        for m in messages
     )
-    # mlx-vlm rebuilds every message as role + content only, so any other key
-    # the template reads -- `reasoning_content` above all -- was dropped on
-    # this path, silently: gemma-4's continued turn lost its thought and the
-    # model was asked to extend a reply with no thought channel, which
-    # degenerates. Carry the rest of each message across (one output message
-    # per input, same order).
-    formatted_messages = carry_message_extras(messages, formatted_messages)
+    explicit_images = sum(
+        1
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for item in m["content"]
+        if _is_media(item)
+    )
+    if has_system_media and explicit_images == num_images:
+        formatted_messages = [dict(m) for m in messages]
+    else:
+        # Step 1: let mlx-vlm insert image tokens into the messages structure
+        formatted_messages = mlx_vlm_apply_chat_template(
+            processor, config, messages, num_images=num_images, return_messages=True
+        )
+        # mlx-vlm rebuilds every message as role + content only, so any other key
+        # the template reads -- `reasoning_content` above all -- was dropped on
+        # this path, silently: gemma-4's continued turn lost its thought and the
+        # model was asked to extend a reply with no thought channel, which
+        # degenerates. Carry the rest of each message across (one output message
+        # per input, same order).
+        formatted_messages = carry_message_extras(messages, formatted_messages)
 
     tokenizer = getattr(processor, "tokenizer", processor)
 
@@ -438,9 +463,6 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
     # every message into list form, and a list of one text item renders with
     # template artifacts (gemma-4 puts a space after each item, so a system
     # prompt became "Be brief. <turn|>") that the plain text never had.
-    def _is_media(item) -> bool:
-        return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
-
     for msg in formatted_messages:
         content = msg.get("content")
         if isinstance(content, list) and not any(_is_media(i) for i in content):
@@ -526,6 +548,19 @@ class UnifiedTextStrategy:
         messages_for_template, active_tools = prepare_tool_choice_policy(
             messages_for_template, request.tools, request.tool_choice
         )
+        if request.warm_only:
+            from .common.vlm_inputs import render_warm_prompt
+
+            return render_warm_prompt(
+                messages_for_template,
+                lambda msgs: self._render_template(
+                    msgs, tokenizer, processor, model, effective_request,
+                    continuing=False,
+                    resume_thinking=None,
+                    tools=active_tools,
+                ),
+                open_final_user_turn=request.open_final_user_turn,
+            )
         prompt = self._render_template(
             messages_for_template, tokenizer, processor, model, effective_request,
             continuing=request.is_continuation() and resume is None,
@@ -669,30 +704,58 @@ class UnifiedTextStrategy:
             prompt = _append_thinking_resume(prompt, resume_thinking, self.template_info)
         return prompt
 
-def _system_prefixes(cache: dict, request: ChatRequest, key: tuple, render, processor) -> list[list[int]]:
+def _system_prefixes(
+    cache: dict,
+    request: ChatRequest,
+    key: tuple,
+    render,
+    processor,
+    *,
+    system_images: list | None = None,
+    system_image_keys: tuple[str, ...] = (),
+    image_token_index: int | None = None,
+) -> list[list[int]]:
     """``[tokens]`` a new conversation opening with this request's system
     message would share (``vlm_inputs.system_prefix_tokens``), or ``[]``.
-    ``cache`` maps (system text, ``key``) to the answer: the template and
-    tokenizer are fixed per loaded model, so each system prompt is derived
-    once per thinking setting, not per request."""
+    ``cache`` maps (system signature, ``key``) to the answer: the template and
+    tokenizer are fixed per loaded model, so each system prompt (including any
+    native system images) is derived once per thinking setting, not per request."""
     messages = request.messages
     if not messages or messages[0].role != "system":
         return []
     content = messages[0].content
-    text = content if isinstance(content, str) else " ".join(
-        getattr(p, "text", "") for p in content if getattr(p, "type", None) == "text")
-    ck = (text, key)
+    if system_images:
+        from .common.vlm_inputs import content_for_template
+        sys_content = content_for_template(content)
+        sig = (
+            tuple((b.get("type"), b.get("text")) for b in sys_content)
+            if isinstance(sys_content, list)
+            else sys_content
+        )
+        ck = (sig, system_image_keys, key)
+    else:
+        sys_content = content if isinstance(content, str) else " ".join(
+            getattr(p, "text", "") for p in content if getattr(p, "type", None) == "text")
+        ck = (sys_content, key)
     if ck not in cache:
         from .common.vlm_inputs import system_prefix_tokens
 
         def tokenize(prompt):
             if not isinstance(prompt, str):
                 return list(prompt)
-            ids = vlm_prepare_inputs(processor, prompts=prompt)["input_ids"]
+            if system_images:
+                ids = vlm_prepare_inputs(
+                    processor,
+                    images=system_images,
+                    prompts=prompt,
+                    image_token_index=image_token_index,
+                )["input_ids"]
+            else:
+                ids = vlm_prepare_inputs(processor, prompts=prompt)["input_ids"]
             return ids.reshape(-1).tolist()
 
         try:
-            cache[ck] = system_prefix_tokens(text, render, tokenize)
+            cache[ck] = system_prefix_tokens(sys_content, render, tokenize)
         except Exception as e:  # noqa: BLE001 - a template that refuses the probe shape
             # A reuse hint, not the request: the prompt renders on its own
             # path. Logged once per system prompt (the None is cached), and the
@@ -721,26 +784,21 @@ def _has_audio_parts(messages) -> bool:
     return False
 
 
-def _non_user_image_roles(messages) -> list[str]:
-    """Roles other than ``user`` that carry an image part, in order.
+def _non_user_image_roles(messages, *, allow_system: bool = False) -> list[str]:
+    """Roles not permitted to carry an image part, in order.
 
-    mlx-vlm can only render an image marker on a USER turn: the role is gated
-    three times over in its ``prompt_utils`` -- media on a non-user message is
-    not counted (``_content_media_count`` is skipped for system/assistant/tool),
-    the surplus is reallocated to the last user turn, and the per-message
-    formatter itself tests ``role == "user"`` before emitting a marker. So an
-    image attached to an assistant turn does not fail there; it MOVES, and the
-    model is told the picture arrived in the user's latest message.
-
-    That silent relocation is the reason this refuses instead of proceeding.
-    llama-server has no such gate (it rewrites an image part into a positional
-    media marker wherever it sits, whatever the role), so the same conversation
-    is servable by a gguf model -- which is what the error says.
+    mlx-vlm's ``prompt_utils`` only allocates media on ``user`` turns, so
+    ``assistant`` and ``tool`` images would be silently relocated to the last
+    user message. ``system`` images are permitted strictly when
+    ``allow_system=True`` (runtime-probed ``supports_system_media``), in which
+    case ``vlm_apply_chat_template`` bypasses mlx-vlm's relocator and hands
+    structured blocks directly to the model's own Jinja template.
     """
+    allowed = {"user", "system"} if allow_system else {"user"}
     roles = []
     for message in messages:
         role = getattr(message, 'role', None)
-        if role == 'user':
+        if role in allowed:
             continue
         content = message.content
         if not isinstance(content, list):
@@ -815,6 +873,8 @@ class VLMVisionStrategy:
             continue_final_message=request.is_continuation() and resume is None,
             tools=request.tools,
             tool_choice=request.tool_choice,
+            warm_only=request.warm_only,
+            open_final_user_turn=request.open_final_user_turn,
         )
         if resume is not None:
             formatted_prompt = _append_thinking_resume(formatted_prompt, resume, self.template_info)
@@ -870,13 +930,32 @@ class VLMVisionStrategy:
         raw = {**inputs, "input_ids": input_ids}
         enable_thinking = _resolve_enable_thinking(effective_request)
         reasoning_effort = effective_request.get("reasoning_effort")
+        n_sys_images = 0
+        if (
+            request.messages
+            and request.messages[0].role == "system"
+            and isinstance(request.messages[0].content, list)
+        ):
+            n_sys_images = sum(
+                1 for p in request.messages[0].content if getattr(p, "type", None) == "image_url"
+            )
+        sys_images = images[:n_sys_images] if n_sys_images and images else None
+        sys_img_keys = (
+            tuple(embed_extras.get("_per_image_keys", ())[:n_sys_images])
+            if n_sys_images
+            else ()
+        )
         shared = _system_prefixes(
             self._system_prefixes, request, (enable_thinking, reasoning_effort),
             lambda msgs: vlm_apply_chat_template(
-                processor, model.config, msgs, num_images=0,
+                processor, model.config, msgs, num_images=n_sys_images,
                 enable_thinking=enable_thinking, depth=depth,
                 model_id=self.model_id),
-            processor)
+            processor,
+            system_images=sys_images,
+            system_image_keys=sys_img_keys,
+            image_token_index=image_token_index,
+        )
         yield from vlm_engine.generate(
             model=model, processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),
@@ -916,7 +995,9 @@ class VLMVisionStrategy:
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
                                      enable_thinking=None, depth=None,
                                      continue_final_message: bool = False,
-                                     tools=None, tool_choice=None) -> Tuple[List[Image.Image], str, bool, List[str]]:
+                                     tools=None, tool_choice=None,
+                                     warm_only: bool = False,
+                                     open_final_user_turn: bool = False) -> Tuple[List[Image.Image], str, bool, List[str]]:
         """Prepare VLM inputs with parallel image loading. Delegates to standalone function."""
         from .common.vlm_inputs import prepare_vlm_inputs_parallel
         return prepare_vlm_inputs_parallel(
@@ -925,6 +1006,8 @@ class VLMVisionStrategy:
             depth=depth, template_info=self.template_info,
             continue_final_message=continue_final_message,
             tools=tools, tool_choice=tool_choice,
+            warm_only=warm_only,
+            open_final_user_turn=open_final_user_turn,
         )
 
 
@@ -1751,6 +1834,18 @@ class MLXProvider(BaseProvider):
             self._strategies['diffusion'] = DiffusionStrategy(
                 model_config=self.config, template_info=getattr(self, "_template_info", None))
 
+    def _supports_system_media(self) -> bool:
+        if not self.is_vlm:
+            return False
+        info = getattr(self, "_template_info", None)
+        if info is not None:
+            return bool(getattr(info, "supports_system_media", False))
+        body = getattr(self, "loaded_chat_template", None)
+        if body:
+            from ..chat_template_files import template_supports_system_media
+            return template_supports_system_media(body)
+        return False
+
     def _detect_images_optimized(self, messages: List) -> bool:
         """Single-pass scan for images with early termination."""
         for msg in messages:
@@ -1820,6 +1915,9 @@ class MLXProvider(BaseProvider):
         for key in MLX_RUNTIME_DEFAULT_FIELDS:
             if key not in merged_config and key in self.config:
                 merged_config[key] = self.config[key]
+
+        if request.warm_only:
+            merged_config["max_tokens"] = 0
 
         return merged_config
 
@@ -1926,16 +2024,23 @@ class MLXProvider(BaseProvider):
                             f"skipped at load). Use a gguf model for audio."
                         )
 
-                    non_user_image_roles = _non_user_image_roles(request.messages)
+                    non_user_image_roles = _non_user_image_roles(
+                        request.messages, allow_system=self._supports_system_media()
+                    )
                     if non_user_image_roles:
+                        if set(non_user_image_roles) == {"system"}:
+                            raise InvalidGenerationRequest(
+                                f"Model '{self.model_id}' does not support media in system prompts: "
+                                f"its chat template does not render image blocks in `system` turns "
+                                f"(check `capabilities` for `system_media` or "
+                                f"`engine.vision.supports_system_media`)."
+                            )
                         raise InvalidGenerationRequest(
                             f"Model '{self.model_id}' is served by the MLX provider, "
-                            f"which can only place an image on a user turn -- an image "
-                            f"on a "
+                            f"which cannot place an image on a "
                             f"{', '.join(sorted(set(non_user_image_roles)))} message "
-                            f"would be silently moved to the latest user message and "
-                            f"described to the model as if it had arrived there. Use a "
-                            f"gguf model to put an image on that turn."
+                            f"(the image would be silently moved to the latest user message). "
+                            f"Use a gguf model or place the image on a user turn."
                         )
 
                     # A denoising engine has no turn to leave open at all.
@@ -1943,6 +2048,12 @@ class MLXProvider(BaseProvider):
                     # history continues fine: VLMVisionStrategy leaves the
                     # final turn open through the same template kwarg the
                     # text path uses.)
+                    if request.warm_only and self.is_diffusion:
+                        raise InvalidGenerationRequest(
+                            "POST /v1/cache/warm is not supported on diffusion models -- "
+                            "denoising models do not keep an autoregressive KV prefix cache."
+                        )
+
                     if request.is_continuation() and self.is_diffusion:
                         raise InvalidGenerationRequest(
                             "continue_final_message is not supported on "

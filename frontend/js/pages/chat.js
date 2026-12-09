@@ -147,6 +147,7 @@ export default createPage({
     s.activeId = null;
     s.messages = [];
     s.systemPrompt = null;
+    s.systemMedia = [];
     s.appliedPresetId = null;  // which preset this conversation is running
     s.stream = null;      // { controller, targetConvId, content, thinking, els, retries }
     s.editingId = null;
@@ -168,6 +169,8 @@ export default createPage({
       noun: 'conversation',
       getPrompt: () => s.systemPrompt,
       setPrompt: (v) => setSystemPrompt(ctx, v),
+      getMedia: () => s.systemMedia,
+      setMedia: (blocks) => setSystemMedia(ctx, blocks),
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       docId: () => s.activeId,
       // One funnel for both chips: the bar calls this from syncIndicator
@@ -893,6 +896,9 @@ function paintReadout(ctx) {
     } else {
       parts.push(cache.outcome === 'miss' ? 'cache miss' : 'cache not used');
     }
+    if (cache.vision_total_images != null && cache.vision_total_images > 0) {
+      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}`);
+    }
   } else {
     const reuse = readFact(engine?.cache?.reuse_class)
       ?? readFact(engine?.cache?.reuse_mode)
@@ -1263,6 +1269,31 @@ function putSystemPrompt(ctx, docId, value, opts) {
   return ctx.state.docWriter.putSystemPrompt(docId, value, opts);
 }
 
+function putSystemMedia(ctx, docId, blocks) {
+  const s = ctx.state;
+  return s.docWriter.putSystemMedia(docId, blocks).then((saved) => {
+    if (ctx.alive && saved && s.activeId === docId) {
+      s.systemMedia = saved.system_media ?? [];
+      s.promptSection?.refreshMedia?.();
+      paintSysPromptChip(ctx);
+      s.presetBar.updateProvenance();
+    }
+    return saved;
+  });
+}
+
+function setSystemMedia(ctx, blocks, ownerId = ctx.state.activeId) {
+  const s = ctx.state;
+  const next = Array.isArray(blocks) ? blocks : [];
+  if (ownerId === s.activeId) {
+    s.systemMedia = next;
+    s.promptSection?.refreshMedia?.();
+    paintSysPromptChip(ctx);
+  }
+  if (!ownerId) return;
+  putSystemMedia(ctx, ownerId, next);
+}
+
 // GENUINELY duplicated with notebook.js (both written in the same commit, not
 // drifted). The WRITE is already shared -- document-writer.js owns
 // setAppliedPreset(docId, presetId); what is copied here is the state adapter
@@ -1319,6 +1350,10 @@ function buildPromptSection(ctx) {
       if (!s.activeId) writeDraftPrompt(v);
     },
     persist: (v, id, opts) => putSystemPrompt(ctx, id, v, opts),
+    getMedia: () => s.systemMedia,
+    setMedia: (blocks, id) => setSystemMedia(ctx, blocks, id),
+    canAttachMedia: () => currentCaps(ctx).includes('system_media'),
+    onStatus: (text, isError) => showStatus(ctx, text, isError),
     onEdit: () => s.presetBar.updateProvenance(), // prompt edits move the provenance line live
     label: 'System prompt for this conversation',
   });
@@ -1362,14 +1397,17 @@ function paintSysPromptChip(ctx) {
   const chip = s.sysPromptChip;
   if (!chip) return;
   const { prompt, presetName, modified } = s.presetBar.promptState();
+  const mediaCount = s.systemMedia?.length ?? 0;
 
   let label;
-  if (!prompt) label = 'No system prompt';
+  if (!prompt && !mediaCount) label = 'No system prompt';
+  else if (!prompt) label = `System media: ${mediaCount} ${mediaCount === 1 ? 'image' : 'images'}`;
   else if (!presetName) label = 'System prompt: custom';
   else label = `System prompt: ${presetName}${modified ? ' (modified)' : ''}`;
+  if (prompt && mediaCount) label += ` (+${mediaCount} img)`;
 
   chip.textContent = label;
-  chip.classList.toggle('chat__sysprompt-chip--empty', !prompt);
+  chip.classList.toggle('chat__sysprompt-chip--empty', !prompt && !mediaCount);
   chip.classList.toggle('chat__sysprompt-chip--modified', Boolean(modified));
   // The full text belongs in the tooltip/accessible name, not the bar -- but
   // an unbounded prompt would make an unreadable tooltip, so cap the preview
@@ -1512,6 +1550,9 @@ async function newConversation(ctx) {
       title: 'New conversation',
       model_id: s.modelSelect.value || undefined,
       system_prompt: (draft ? s.systemPrompt : preset?.system_prompt) || undefined,
+      system_media: (draft ? s.systemMedia : preset?.system_media)?.length
+        ? (draft ? s.systemMedia : preset.system_media)
+        : undefined,
       params: draft ? snapshotSettings() : { ...(preset?.params ?? {}) },
       applied_preset_id: (draft ? s.appliedPresetId : preset?.id) || undefined,
     });
@@ -1587,6 +1628,7 @@ async function deleteConversation(ctx, convId) {
     s.activeId = null;
     s.messages = [];
     s.systemPrompt = null;
+    s.systemMedia = [];
     if (s.conversations.length) await selectConversation(ctx, s.conversations[0].id);
     else {
       // The drawer is the next conversation now: nothing of the deleted one
@@ -1960,6 +2002,9 @@ function formatStats(stats) {
     } else {
       const label = cache.outcome === 'miss' ? 'cache miss' : 'cache not used';
       parts.push(`${label}${why ? `: ${why}` : ''}`);
+    }
+    if (cache.vision_total_images != null && cache.vision_total_images > 0) {
+      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}`);
     }
   }
   // Two different rates (accepted out of drafted, out of emitted); the
@@ -2597,7 +2642,10 @@ function mergeServerRows(ctx, serverRows) {
 // typed -- the box holds the only state newer than the store).
 function adoptConversationMeta(ctx, conv, { keepPrompt = false } = {}) {
   const s = ctx.state;
-  if (!keepPrompt) s.systemPrompt = conv.system_prompt ?? null;
+  if (!keepPrompt) {
+    s.systemPrompt = conv.system_prompt ?? null;
+    s.systemMedia = conv.system_media ?? [];
+  }
   s.appliedPresetId = conv.applied_preset_id ?? null;
   // sampler panel <- this conversation (silent, no re-PUT)
   const lostParams = unrepresentableNote(hydrateDocParams(conv), 'conversation');
@@ -3561,12 +3609,14 @@ async function send(ctx) {
         title,
         model_id: s.modelSelect.value || undefined,
         system_prompt: s.systemPrompt || undefined,
+        system_media: s.systemMedia?.length ? s.systemMedia : undefined,
         params: snapshotSettings(),
         applied_preset_id: s.appliedPresetId || undefined,
       });
       if (!ctx.alive) return;
       writeDraftPrompt(null); // adopted by the conversation this send created
       s.appliedPresetId = conv.applied_preset_id ?? null;
+      s.systemMedia = conv.system_media ?? [];
       s.conversations.unshift(conv);
       s.activeId = conv.id;
       home = conv.id;

@@ -146,6 +146,10 @@ class ModelTemplateInfo:
     # reconstructed into content instead; any other family gets nothing,
     # because tags it never emits are noise (v1.79.63).
     reads_reasoning_content: bool = False
+    # Runtime-probed from the active template (chat_template_files.template_supports_system_media):
+    # True only when the template natively emits its own image marker inside a
+    # system message. Gated at /v1/models and MLXProvider's non-user media guard.
+    supports_system_media: bool = False
 
 
 # Signal patterns learned from real model templates (not hardcoded
@@ -331,8 +335,13 @@ def read_template_info(
     )
     reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(template))
 
+    supports_system_media = False
     if template:
-        from heylook_llm.chat_template_files import block_system_content_warning
+        from heylook_llm.chat_template_files import (
+            block_system_content_warning,
+            template_supports_system_media,
+        )
+        supports_system_media = template_supports_system_media(template)
         block_warn = block_system_content_warning(template)
         if block_warn:
             logging.warning(
@@ -353,6 +362,7 @@ def read_template_info(
         supports_enable_thinking=supports_enable_thinking,
         prefills_thinking=prefills_thinking,
         reads_reasoning_content=reads_reasoning_content,
+        supports_system_media=supports_system_media,
     )
 
 

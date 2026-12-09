@@ -26,7 +26,7 @@ from heylook_llm.schema.content_blocks import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from heylook_llm.schema.messages import MessageCreateRequest
+from heylook_llm.schema.messages import CacheWarmRequest, MessageCreateRequest
 from heylook_llm.schema.responses import (
     MessageResponse,
     PerformanceInfo,
@@ -48,27 +48,53 @@ def thinking_switch(thinking) -> Optional[bool]:
     return None if thinking.type is None else thinking.type == "enabled"
 
 
-def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
-    """Convert a new-format MessageCreateRequest to the existing ChatRequest.
+def _image_block_to_part(block: ImageBlock) -> Optional[Dict]:
+    """Convert an ImageBlock (flat or normalized from nested source) into an
+    OpenAI-wire image_url content part, or None if it carries neither data nor url."""
+    if block.source_type == "base64" and block.data:
+        url = f"data:{block.media_type};base64,{block.data}"
+    elif block.url:
+        url = block.url
+    else:
+        return None
+    return {
+        "type": "image_url",
+        "image_url": {"url": url},
+    }
 
-    This is the key bridge: the provider layer only speaks ChatRequest,
-    so we translate before handing off to the router.
-    """
+
+def _system_to_chat_message(system) -> Optional[ChatMessage]:
+    """Convert top-level `system` (str or list[TextBlock | ImageBlock]) to a
+    system ChatMessage, preserving exact block order when images are present."""
+    if not system:
+        return None
+    if isinstance(system, str):
+        return ChatMessage(role="system", content=system)
+    parts: List[Dict] = []
+    has_image = False
+    for block in system:
+        if isinstance(block, TextBlock):
+            if block.text:
+                parts.append({"type": "text", "text": block.text})
+        elif isinstance(block, ImageBlock):
+            img_part = _image_block_to_part(block)
+            if img_part is not None:
+                parts.append(img_part)
+                has_image = True
+    if not parts:
+        return None
+    if not has_image:
+        return ChatMessage(role="system", content="\n".join(p["text"] for p in parts))
+    return ChatMessage(role="system", content=parts)
+
+
+def _convert_messages_list(messages) -> List[ChatMessage]:
+    """Convert Messages-wire Message objects into internal ChatMessage objects."""
     chat_messages: List[ChatMessage] = []
-
-    # Inject system prompt as a system message (OpenAI format)
-    if request.system:
-        chat_messages.append(ChatMessage(role="system", content=request.system))
-
-    # Convert each Message to ChatMessage
-    for msg in request.messages:
+    for msg in messages:
         if isinstance(msg.content, str):
             chat_messages.append(ChatMessage(role=msg.role, content=msg.content))
         else:
-            # Convert content blocks to OpenAI content_parts, tool_calls, and
-            # tool-role result messages. Thinking blocks leave the content list
-            # for ChatMessage.thinking so providers hand them to the template
-            # as reasoning.
             content_parts = []
             thinking_parts: List[str] = []
             tool_calls: List[Dict] = []
@@ -103,19 +129,10 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
                 elif isinstance(block, TextBlock):
                     content_parts.append({"type": "text", "text": block.text})
                 elif isinstance(block, ImageBlock):
-                    if block.source_type == "base64" and block.data:
-                        url = f"data:{block.media_type};base64,{block.data}"
-                    elif block.url:
-                        url = block.url
-                    else:
-                        continue
-                    content_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": url},
-                    })
+                    img_part = _image_block_to_part(block)
+                    if img_part is not None:
+                        content_parts.append(img_part)
                 elif isinstance(block, AudioBlock):
-                    # OpenAI wire shape: RAW base64 in input_audio.data (a
-                    # data: URI here is rejected downstream), or a URL.
                     input_audio: dict = {}
                     if block.source_type == "base64" and block.data:
                         input_audio["data"] = block.data
@@ -135,9 +152,6 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
                 if content_parts:
                     chat_messages.append(ChatMessage(role=msg.role, content=content_parts))
             else:
-                # Plain assistant text + tool_calls: keep content as "" if empty
-                # when tool_calls are present so Jinja templates don't iterate an
-                # empty list.
                 msg_content = content_parts if content_parts else ("" if tool_calls else content_parts)
                 chat_messages.append(ChatMessage(
                     role=msg.role,
@@ -145,6 +159,22 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
                     thinking=("".join(thinking_parts) or None) if msg.role == "assistant" else None,
                     tool_calls=(tool_calls or None) if msg.role == "assistant" else None,
                 ))
+    return chat_messages
+
+
+def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
+    """Convert a new-format MessageCreateRequest to the existing ChatRequest.
+
+    This is the key bridge: the provider layer only speaks ChatRequest,
+    so we translate before handing off to the router.
+    """
+    chat_messages: List[ChatMessage] = []
+
+    sys_msg = _system_to_chat_message(request.system)
+    if sys_msg is not None:
+        chat_messages.append(sys_msg)
+
+    chat_messages.extend(_convert_messages_list(request.messages))
 
     return ChatRequest(
         model=request.model,
@@ -167,6 +197,27 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         response_schema=request.response_schema(),
         tools=anthropic_tools_to_openai(request.tools),
         tool_choice=anthropic_tool_choice_to_openai(request.tool_choice),
+    )
+
+
+def warm_to_chat_request(request: CacheWarmRequest) -> ChatRequest:
+    """Convert a CacheWarmRequest to an internal warm-only ChatRequest."""
+    chat_messages: List[ChatMessage] = []
+    sys_msg = _system_to_chat_message(request.system)
+    if sys_msg is not None:
+        chat_messages.append(sys_msg)
+    chat_messages.extend(_convert_messages_list(request.messages))
+    return ChatRequest(
+        model=request.model,
+        messages=chat_messages,
+        stream=False,
+        enable_thinking=thinking_switch(request.thinking),
+        thinking_budget_tokens=getattr(request.thinking, "budget_tokens", None),
+        reasoning_effort=request.reasoning_effort,
+        tools=anthropic_tools_to_openai(request.tools),
+        tool_choice=anthropic_tool_choice_to_openai(request.tool_choice),
+        warm_only=True,
+        open_final_user_turn=bool(request.open_final_user_turn),
     )
 
 

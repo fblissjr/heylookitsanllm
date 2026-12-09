@@ -1661,11 +1661,20 @@ before and after, only the marker's turn moves.
 
 The role gate is upstream and triple-layered (`_content_media_count` skips
 non-user, the surplus reallocates, and `_format_list_with_image` re-tests
-`role == "user"`), so an assistant-turn image does not error there; it moves,
-silently. `_non_user_image_roles` in mlx_provider refuses it instead, naming
-gguf, whose server rewrites an image part into a positional media marker at
-any role. Owner decision 2026-09-07: not forking mlx-vlm for this.
-Assistant-turn media is gguf-only, and that is the answer, not a backlog item.
+`role == "user"`), so an assistant-turn or system-turn image does not error
+there; it moves, silently. `_non_user_image_roles` in `mlx_provider` refuses
+unsupported non-user roles instead. Owner decision 2026-09-07 (still in force):
+never fork `mlx-vlm` for this, and assistant-turn media remains gguf-only.
+Owner decision 2026-12-09 (v2.0.347): `system`-turn media IS allowed on MLX
+(and gated identically on gguf) strictly when `chat_template_files.template_supports_system_media`
+proves the active chat template renders structured `{"type":"image"}` blocks
+inside `role == "system"` (e.g. Qwen4's chat template, whereas Qwen3.5 and
+Gemma 4 treat system content as text-only). When `has_system_media` is true and
+every image has an explicit marker, `vlm_apply_chat_template` calls
+`tokenizer.apply_chat_template` directly instead of `mlx_vlm`'s user-only
+relocator; templates that fail the probe refuse system images loudly with HTTP
+`400` and never advertise `"system_media"` in `capabilities` or
+`engine.vision.supports_system_media`.
 
 The images themselves had to arrive in that same order, and until 2026-09-24
 they did not: `BatchVisionProcessor.load_images_parallel` sorted its results by

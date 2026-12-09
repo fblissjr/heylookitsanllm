@@ -176,6 +176,28 @@ def template_supports_tools(model_path: str) -> bool:
     return _template_supports_tools(model_path, _template_stamp(model_path))
 
 
+def template_supports_system_media_for_mlx(model_path: str, source: str | None = None) -> bool:
+    """Whether an MLX model's resolved chat template renders system-turn media."""
+    if not model_path:
+        return False
+    try:
+        from heylook_llm.providers.common.template_info import cached_template_info
+        return cached_template_info(Path(model_path), source).supports_system_media
+    except Exception:
+        return False
+
+
+def gguf_system_media_capable(model_config) -> bool:
+    """Whether a GGUF model's in-force chat template renders system-turn media."""
+    try:
+        from heylook_llm import chat_template_files
+        cfg = config_dict(model_config.config)
+        body = chat_template_files.view(model_config.id, "gguf", cfg).template
+        return chat_template_files.template_supports_system_media(body)
+    except Exception:
+        return False
+
+
 def gguf_tools_capable(model_config) -> bool:
     """Whether a GGUF model's in-force chat template supports tool calling."""
     try:
@@ -260,6 +282,11 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         # declares -- the provider's own image guard reads the same answer.
         if _mlx_serves_vision(model_config, serves_vision):
             capabilities.append("vision")
+            if getattr(config, "model_path", None) and template_supports_system_media_for_mlx(
+                str(config.model_path),
+                getattr(config, "chat_template_source", None),
+            ):
+                capabilities.append("system_media")
 
         # Thinking capability is DERIVED: the enable_thinking default-on
         # flag, else the model's own chat template (enable_thinking
@@ -313,6 +340,8 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         projector = bool(getattr(config, "mmproj_path", None))
         if projector:
             capabilities.append("vision")
+            if gguf_system_media_capable(model_config):
+                capabilities.append("system_media")
         if _has_depth(model_config):
             capabilities.append("reasoning_effort")
         if projector and "audio" in modalities:

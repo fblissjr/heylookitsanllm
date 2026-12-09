@@ -383,14 +383,46 @@ def _wire_content(blocks: list[dict], caps: list[str], dropped: dict,
     return parts if parts else "\n".join(text_parts)
 
 
+def _system_media_ids_for_wire(conv: dict, caps: list[str]) -> list[str]:
+    """System-media blob ids needed on the wire (only when model supports system_media)."""
+    if "system_media" not in caps:
+        return []
+    ids = []
+    for b in conv.get("system_media") or []:
+        src = b.get("source") or {}
+        if b.get("type") == "image" and src.get("media_id"):
+            ids.append(src["media_id"])
+    return list(dict.fromkeys(ids))
+
+
 def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
                         model_id: str, overrides: dict, *, continuing: bool,
                         dropped: dict, media: dict[str, tuple[str, bytes]],
-                        thinking: dict | None = None) -> ChatRequest:
-    """The store IS the request: system prompt + sampler bag + rows."""
+                        thinking: dict | None = None,
+                        system_media_blobs: dict[str, tuple[str, bytes]] | None = None) -> ChatRequest:
+    """The store IS the request: system prompt + system media + sampler bag + rows."""
     messages: list[ChatMessage] = []
-    if conv.get("system_prompt"):
-        messages.append(ChatMessage(role="system", content=conv["system_prompt"]))
+    sys_prompt = conv.get("system_prompt")
+    sys_media = conv.get("system_media") or []
+    if sys_media:
+        if "system_media" in caps:
+            sys_blocks: list[dict] = []
+            if sys_prompt:
+                sys_blocks.append({"type": "text", "text": sys_prompt})
+            sys_blocks.extend(sys_media)
+            messages.append(ChatMessage(
+                role="system",
+                content=cast(
+                    "str | list",
+                    _wire_content(sys_blocks, caps, dropped, system_media_blobs or {}),
+                ),
+            ))
+        else:
+            dropped["images"] += sum(1 for b in sys_media if b.get("type") == "image")
+            if sys_prompt:
+                messages.append(ChatMessage(role="system", content=sys_prompt))
+    elif sys_prompt:
+        messages.append(ChatMessage(role="system", content=sys_prompt))
     for row in rows:
         # cast: pydantic validates the dict parts into ContentPart at
         # construction (same shape converters.to_chat_request builds).
@@ -584,11 +616,14 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         # in-band error mid-stream. Cap-excluded media never fetches.
         media = await db.get_media_blobs(
             conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
+        sys_media_blobs = await db.get_system_media_blobs(
+            conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
         try:
             chat_request = _build_chat_request(
                 conv, prompt_rows, caps, model_id, body.overrides,
                 continuing=continue_row is not None, dropped=dropped, media=media,
-                thinking=thinking_controls(model_config))
+                thinking=thinking_controls(model_config),
+                system_media_blobs=sys_media_blobs)
         except ValidationError as e:
             # A stored or override value outside ChatRequest's bounds (the
             # panel's number boxes hint at a range but do not clamp). Caught
@@ -625,7 +660,7 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 # One speller for all three endpoints -- see busy_response.py.
                 return model_busy_response(e, provider)
             raise HTTPException(status_code=500, detail=str(e))
-        except ModelNotFound as e:
+        except (ModelNotFound, InvalidGenerationRequest) as e:
             raise HTTPException(status_code=400, detail=str(e))
         except HTTPException:
             raise
@@ -640,7 +675,8 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                     "provider_get_ms": provider_get_ms,
                     "had_images": any(
                         b.get("type") == "image"
-                        for r in prompt_rows for b in (r.get("content_blocks") or []))}
+                        for r in prompt_rows for b in (r.get("content_blocks") or []))
+                    or bool("system_media" in caps and conv.get("system_media"))}
 
         # The stream generator's finally owns the _ACTIVE release -- but a
         # generator that is CANCELLED before its first step runs no code at
@@ -785,11 +821,14 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
 
     dropped = {"images": 0, "audio": 0}
     media = await db.get_media_blobs(conn, conv_id, _media_ids_for_wire(prompt_rows, caps))
+    sys_media_blobs = await db.get_system_media_blobs(
+        conn, "conversation", conv_id, _system_media_ids_for_wire(conv, caps))
     try:
         chat_request = _build_chat_request(
             conv, prompt_rows, caps, model_id, body.overrides,
             continuing=continue_row is not None, dropped=dropped, media=media,
-            thinking=thinking_controls(model_config))
+            thinking=thinking_controls(model_config),
+            system_media_blobs=sys_media_blobs)
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
 

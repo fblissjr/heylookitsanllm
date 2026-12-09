@@ -10,7 +10,11 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 
 from heylook_llm.config import ThinkingDepth
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES
-from heylook_llm.schema.content_blocks import InputContentBlock, TextBlock
+from heylook_llm.schema.content_blocks import (
+    InputContentBlock,
+    SystemContentBlock,
+    TextBlock,
+)
 
 
 class Message(BaseModel):
@@ -110,8 +114,13 @@ class MessageCreateRequest(BaseModel):
         description="Model ID. Required in practice: a request naming no model is a 400 listing the ids.",
     )
     messages: List[Message]
-    system: Optional[str] = Field(
-        default=None, description="System prompt. Kept out of messages array for clarity."
+    system: Optional[Union[str, List[SystemContentBlock]]] = Field(
+        default=None,
+        description=(
+            "System prompt: plain string, or a list of text and image blocks "
+            "(preserving block order). Image blocks require a model advertising "
+            "`system_media` in `capabilities` / `engine.vision.supports_system_media`."
+        ),
     )
     response_format: Optional[ResponseFormat] = Field(
         default=None,
@@ -328,3 +337,71 @@ class MessageCreateRequest(BaseModel):
         if not v:
             raise ValueError("Messages list cannot be empty")
         return v
+
+
+class CacheWarmRequest(BaseModel):
+    """Request body for POST /v1/cache/warm (prefill-only prefix cache warm)."""
+
+    model: Optional[str] = Field(
+        default=None,
+        description="Model ID to warm. Required.",
+    )
+    messages: List[Message] = Field(
+        default_factory=list,
+        description=(
+            "Conversation turns to warm. May be empty (`[]`) when `system` is "
+            "provided to warm `[system + system_media]` once before turn 1."
+        ),
+    )
+    system: Optional[Union[str, List[SystemContentBlock]]] = Field(
+        default=None,
+        description="System prompt (plain string or text/image content blocks).",
+    )
+    thinking: Optional[Union[bool, ThinkingConfig]] = Field(
+        default=None,
+        description="Thinking switch matching the subsequent `/v1/messages` request.",
+    )
+    reasoning_effort: Optional[ThinkingDepth] = Field(
+        default=None,
+        description="Thinking depth matching the subsequent `/v1/messages` request.",
+    )
+    tools: Optional[List[ToolDefinition]] = Field(
+        default=None,
+        description="Tool declarations matching the subsequent `/v1/messages` request.",
+    )
+    tool_choice: Optional[ToolChoice] = Field(
+        default=None,
+        description="Tool choice policy matching the subsequent `/v1/messages` request.",
+    )
+    open_final_user_turn: bool = Field(
+        default=False,
+        description=(
+            "Leave the trailing `user` message open (omitting its turn closer "
+            "and generation prompt) so recurrent/DeltaNet caches checkpoint "
+            "right after user media or prefix text."
+        ),
+    )
+
+
+class CacheWarmResponse(BaseModel):
+    """Response body for POST /v1/cache/warm."""
+
+    status: Literal["warmed", "aborted"] = Field(
+        description="Whether prefill completed (`warmed`) or was cancelled (`aborted`)."
+    )
+    model: str = Field(description="Model ID warmed.")
+    request_id: str = Field(description="Tracked request ID (same as `X-Request-ID`).")
+    prompt_tokens: int = Field(default=0, description="Total tokens in the warmed prefix.")
+    cached_tokens: int = Field(default=0, description="Tokens already resident before this warm call.")
+    processed_tokens: int = Field(default=0, description="New tokens prefilled by this call.")
+    outcome: str = Field(default="cold", description="Cache outcome before this warm call (`reused`, `miss`, `cold`).")
+    vision_cached_images: Optional[int] = Field(
+        default=None, description="Images whose ViT features were reused or skipped."
+    )
+    vision_total_images: Optional[int] = Field(
+        default=None, description="Total images in the warmed prompt."
+    )
+    elapsed_ms: float = Field(default=0.0, description="Wall-clock warm duration in milliseconds.")
+    open_final_user_turn: bool = Field(
+        default=False, description="Whether the final user turn was left open."
+    )

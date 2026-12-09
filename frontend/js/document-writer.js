@@ -30,6 +30,16 @@ export function createDocumentWriter({ update, onError }) {
       return chain;
     },
 
+    putSystemMedia(docId, blocks) {
+      const put = () => update(docId, { system_media: blocks });
+      const next = (chain ?? Promise.resolve()).then(put);
+      chain = next.catch((err) => {
+        onError(`System image save failed: ${err.message}`);
+        return null;
+      });
+      return chain;
+    },
+
     // Stamp which preset this document is RUNNING. Deliberately not chained
     // with the prompt: it is a different column and a slow prompt PUT should
     // not delay it.

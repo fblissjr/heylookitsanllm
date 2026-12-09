@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from heylook_llm import db, preset_snapshots
+from heylook_llm.conversation_api import serve_media_blob_response
 from heylook_llm.db import get_db as _get_db
 from heylook_llm.schema.sampler_params import SamplerParams
 
@@ -50,12 +51,20 @@ _PARAMS_DOC = (
 class PresetCreate(BaseModel):
     name: str
     system_prompt: str | None = None
+    system_media: list[dict] | None = Field(
+        default=None,
+        description="Optional list of system-prompt image blocks stored with the preset.",
+    )
     params: SamplerParams = Field(default_factory=dict, description=_PARAMS_DOC)
 
 
 class PresetUpdate(BaseModel):
     name: str | None = None
     system_prompt: str | None = None
+    system_media: list[dict] | None = Field(
+        default=None,
+        description="Replace preset system media when provided (`[]` clears). Omitting preserves existing media.",
+    )
     params: SamplerParams | None = Field(default=None, description=_PARAMS_DOC)
 
 
@@ -67,6 +76,10 @@ class Preset(BaseModel):
         default=None,
         description="Null or empty means the preset carries no prompt: applying it "
                     "leaves the document's prompt alone rather than blanking it.",
+    )
+    system_media: list[dict] = Field(
+        default_factory=list,
+        description="Optional system-prompt image blocks attached to this preset.",
     )
     params: dict = Field(default_factory=dict, description=_PARAMS_DOC)
     created_at: str = Field(description="ISO-8601 UTC timestamp")
@@ -162,7 +175,11 @@ async def create_preset(request: Request, body: PresetCreate):
     conn = _get_db(request)
     try:
         return await db.create_preset(
-            conn, name=body.name, system_prompt=body.system_prompt, params=body.params
+            conn,
+            name=body.name,
+            system_prompt=body.system_prompt,
+            system_media=body.system_media,
+            params=body.params,
         )
     except db.PresetNameTaken as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -191,9 +208,20 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
         raise HTTPException(status_code=400, detail=str(e))
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset not found")
-    if "system_prompt" in kwargs:
+    if "system_prompt" in kwargs or "system_media" in kwargs:
         await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
     return preset
+
+
+@preset_router.get(
+    "/{preset_id}/system-media/{media_id}",
+    summary="Get Preset System Media Blob",
+    description="Serve one system-prompt media blob attached to this preset.",
+)
+async def get_preset_system_media(preset_id: str, media_id: str, request: Request):
+    conn = _get_db(request)
+    blob = await db.get_system_media_blob(conn, "preset", preset_id, media_id)
+    return serve_media_blob_response(blob)
 
 
 @preset_router.post(

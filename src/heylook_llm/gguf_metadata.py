@@ -207,6 +207,34 @@ def vision_projector_type(mmproj: Path) -> Optional[str]:
     return meta.get(_PROJ_TYPE_KEY) or meta.get(_VISION_PROJ_TYPE_KEY)
 
 
+_VISION_GEOMETRY_KEYS = {
+    "clip.vision.patch_size",
+    "clip.vision.spatial_merge_size",
+    "clip.vision.image_min_pixels",
+    "clip.vision.image_max_pixels",
+    "clip.vision.image_size",
+}
+
+
+def vision_geometry(mmproj: Path) -> dict[str, Optional[int]]:
+    """Patch alignment and pixel bounds from a GGUF mmproj header."""
+    meta = safe_read_metadata(mmproj, _VISION_GEOMETRY_KEYS)
+
+    def _pos_int(key: str) -> Optional[int]:
+        v = meta.get(key)
+        return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+    patch = _pos_int("clip.vision.patch_size")
+    merge = _pos_int("clip.vision.spatial_merge_size")
+    patch_align_px = (patch * (merge or 1)) if patch else None
+    return {
+        "patch_align_px": patch_align_px,
+        "min_pixels": _pos_int("clip.vision.image_min_pixels"),
+        "max_pixels": _pos_int("clip.vision.image_max_pixels"),
+        "native_grid_px": _pos_int("clip.vision.image_size"),
+    }
+
+
 _CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
 
 

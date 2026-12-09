@@ -1131,6 +1131,87 @@ async function main() {
     // small iOS Text Size shrinks it. Holds two CSS rules, both of which only
     // WebKit acts on: fields stay at or above the size under which iOS zooms
     // on focus, and nothing in the chat scroll chain is left to scroll anchoring.
+    // Phase 2: system_media UI (preset card thumbnail + chat drawer strip +
+    // unsupported-model disclosure + remove) and POST /v1/cache/warm live check.
+    await suite.check('system media UI strip, preset thumbnail, and /v1/cache/warm', async () => {
+      const imgBlock = {
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: PNG_1PX },
+      };
+      const preset = await api('POST', '/v1/presets', {
+        name: 'E2E System Media Preset',
+        system_prompt: 'Describe your avatar.',
+        system_media: [imgBlock],
+        params: { temperature: 0.5 },
+      });
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'E2E System Media Chat',
+        model_id: MODEL,
+        system_prompt: 'Describe your avatar.',
+        system_media: preset.system_media,
+      });
+      try {
+        // Sparse-PATCH omitting system_media preserves preset image
+        const patched = await api('PUT', `/v1/presets/${preset.id}`, {
+          system_prompt: 'Describe your avatar concisely.',
+        });
+        assert(patched.system_media?.length === 1, 'PUT /v1/presets omitting system_media dropped it');
+
+        // Presets page renders the thumbnail
+        await route(page, 'presets');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E System Media Preset"] .preset-card__media img')),
+          'preset card system_media thumbnail');
+
+        // Chat drawer shows the thumbnail and disclosure when selected model lacks system_media
+        await route(page, 'chat');
+        await selectConv(page, conv);
+        await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.sysprompt__thumb img')),
+          'chat drawer system_media thumbnail');
+        const uiState = await page.js(() => {
+          const note = document.querySelector('.sysprompt__media-note');
+          const chip = document.querySelector('.chat__sysprompt-chip')?.textContent ?? '';
+          return {
+            thumbCount: document.querySelectorAll('.sysprompt__thumb').length,
+            noteVisible: Boolean(note && !note.hidden),
+            noteText: note?.textContent ?? '',
+            chip,
+          };
+        });
+        assert(uiState.thumbCount === 1, `expected 1 system thumb, got ${uiState.thumbCount}`);
+        assert(uiState.chip.includes('+1 img'), `expected chip to mention +1 img, got ${uiState.chip}`);
+        const models = (await api('GET', '/v1/models')).data ?? [];
+        const activeRow = models.find((m) => m.id === MODEL);
+        if (!activeRow?.capabilities?.includes('system_media')) {
+          assert(uiState.noteVisible && uiState.noteText.includes('does not support system images'),
+            `expected unsupported disclosure note, got ${JSON.stringify(uiState)}`);
+        }
+
+        // Remove thumbnail from drawer and confirm server clears system_media
+        await page.js(() => document.querySelector('.sysprompt__thumb-rm')?.click());
+        await page.waitFor(() => document.querySelectorAll('.sysprompt__thumb').length === 0,
+          'removed system_media thumbnail');
+        await sleep(150);
+        const after = await api('GET', `/v1/conversations/${conv.id}`);
+        assert((after.system_media ?? []).length === 0, 'removing thumb did not persist empty system_media');
+        await page.press('Escape');
+
+        // Live POST /v1/cache/warm system-only warm on the resident model
+        const warm = await api('POST', '/v1/cache/warm', {
+          model: MODEL,
+          system: 'Be concise.',
+          messages: [],
+          thinking: { type: 'disabled' },
+          open_final_user_turn: false,
+        });
+        assert(warm.status === 'warmed' && warm.prompt_tokens > 0,
+          `unexpected /v1/cache/warm response: ${JSON.stringify(warm)}`);
+      } finally {
+        await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
+        await api('DELETE', `/v1/presets/${preset.id}`).catch(() => {});
+      }
+    });
+
     await suite.check('touch: fields clear the zoom floor and the chat chain opts out of anchoring', async () => {
       await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
       await page.reload();

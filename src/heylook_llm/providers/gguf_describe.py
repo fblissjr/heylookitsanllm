@@ -18,6 +18,7 @@ from heylook_llm.providers.contract import (
     ContextFacts,
     EngineDescription,
     Fact,
+    build_vision_contract,
     prefix_stable_fact,
     Setting,
     StaticInputs,
@@ -247,6 +248,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         template=_template(model_id, cfg),
         settings=settings,
         thinking=_thinking(model_id, cfg),
+        vision=_vision(model_id, cfg),
         speculative=_speculative(cfg, derived, written),
         decoding={
             "mode": Fact(value="autoregressive", provenance="derived",
@@ -254,6 +256,26 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
             "request_fields": Fact(provenance="derived",
                                    source="every sampler field reaches llama-server"),
         },
+    )
+
+
+def _vision(model_id: str, cfg: dict):
+    """Derived vision geometry and system-media capability for GGUF models with mmproj."""
+    mmproj = cfg.get("mmproj_path")
+    if not mmproj:
+        return None
+    from heylook_llm import chat_template_files, gguf_metadata
+
+    geom = gguf_metadata.vision_geometry(Path(str(mmproj)).expanduser())
+    view = chat_template_files.view(model_id, "gguf", cfg)
+    supports_sys_media = chat_template_files.template_supports_system_media(view.template)
+    return build_vision_contract(
+        supports_system_media=supports_sys_media,
+        supports_video=False,
+        patch_align_px=geom["patch_align_px"],
+        min_pixels=geom["min_pixels"],
+        max_pixels=geom["max_pixels"],
+        native_grid_px=geom["native_grid_px"],
     )
 
 
