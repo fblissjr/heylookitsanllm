@@ -274,6 +274,50 @@ async def create_transcription(
     )
 
 
+def _normalize_request_prosody(
+    raw_map: Optional[dict[str, float | int]],
+    *,
+    info: dict,
+    model_id: str,
+    field_name: str,
+) -> Optional[dict[str, float]]:
+    """Validate and canonicalize ``prosody`` / ``prosody_end`` against ``info['prosody_axes']``.
+
+    Returns ``None`` when ``raw_map is None`` (field omitted) and ``{}`` when
+    an explicit empty or all-zero dict was supplied (preserving neutral
+    trajectory endpoints like ``prosody={"stern": 0.9}, prosody_end={}``).
+    """
+    if raw_map is None:
+        return None
+    if not info.get("supports_prosody"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Model {model_id!r} does not support prosody axis steering",
+        )
+    offered_axes = list(info.get("prosody_axes") or [])
+    axis_map = {a.lower(): a for a in offered_axes}
+    normalized: dict[str, float] = {}
+    for raw_axis, raw_weight in raw_map.items():
+        canonical = axis_map.get(raw_axis.strip().lower())
+        if canonical is None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Unknown {field_name} axis {raw_axis!r} on {model_id!r}. "
+                    f"Available prosody_axes: {offered_axes}"
+                ),
+            )
+        if canonical in normalized:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Duplicate {field_name} axis {canonical!r} in request",
+            )
+        fw = float(raw_weight)
+        if abs(fw) > 1e-6:
+            normalized[canonical] = fw
+    return normalized
+
+
 @audio_api_router.post(
     "/speech",
     summary="Synthesize Speech (TTS)",
@@ -311,33 +355,27 @@ async def create_speech(body: SpeechRequest, request: Request):
             status_code=422,
             detail=f"Model {body.model!r} does not support instruct style cues",
         )
+    norm_prosody_start = _normalize_request_prosody(
+        body.prosody, info=info, model_id=body.model, field_name="prosody"
+    )
+    norm_prosody_end = _normalize_request_prosody(
+        body.prosody_end, info=info, model_id=body.model, field_name="prosody_end"
+    )
     effective_prosody: Optional[dict[str, float]] = None
-    if body.prosody is not None:
-        if not info.get("supports_prosody"):
-            raise HTTPException(
-                status_code=422,
-                detail=f"Model {body.model!r} does not support prosody axis steering",
-            )
-        offered_axes = list(info.get("prosody_axes") or [])
-        axis_map = {a.lower(): a for a in offered_axes}
-        normalized_prosody: dict[str, float] = {}
-        for raw_axis, raw_weight in body.prosody.items():
-            canonical = axis_map.get(raw_axis.strip().lower())
-            if canonical is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Unknown prosody axis {raw_axis!r} on {body.model!r}. Available prosody_axes: {offered_axes}",
-                )
-            if canonical in normalized_prosody:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Duplicate prosody axis {canonical!r} in request",
-                )
-            fw = float(raw_weight)
-            if abs(fw) > 1e-6:
-                normalized_prosody[canonical] = fw
-        if normalized_prosody:
-            effective_prosody = normalized_prosody
+    effective_prosody_end: Optional[dict[str, float]] = None
+    if norm_prosody_end is None:
+        effective_prosody = norm_prosody_start or None
+    else:
+        start_dict = norm_prosody_start or {}
+        if not start_dict and not norm_prosody_end:
+            effective_prosody = None
+            effective_prosody_end = None
+        elif norm_prosody_end == start_dict:
+            effective_prosody = start_dict or None
+            effective_prosody_end = None
+        else:
+            effective_prosody = start_dict
+            effective_prosody_end = norm_prosody_end
     if info.get("tts_model_type") == "voice_design" and not body.instruct:
         raise HTTPException(
             status_code=422,
@@ -419,6 +457,7 @@ async def create_speech(body: SpeechRequest, request: Request):
             ref_text=effective_ref_text,
             instruct=body.instruct.strip() if body.instruct is not None else None,
             prosody=effective_prosody,
+            prosody_end=effective_prosody_end,
             response_format=body.response_format,
             stream=body.stream,
             streaming_interval=effective_interval,
@@ -463,9 +502,11 @@ async def create_speech(body: SpeechRequest, request: Request):
 
     sample_rate = int(header.get("sample_rate") or info.get("sample_rate") or 24000)
     channels = int(header.get("channels") or info.get("channels") or 1)
+    voice_cache_hdr = str(header.get("voice_cache") or "na")
     base_headers = {
         "X-Audio-Sample-Rate": str(sample_rate),
         "X-Audio-Channels": str(channels),
+        "X-Audio-Voice-Cache": voice_cache_hdr,
         "X-Request-ID": request_id,
     }
 

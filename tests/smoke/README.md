@@ -178,3 +178,24 @@ singleton, dimensions and normalized finite output using synthetic media and
 ffmpeg. This is transport and encoder coverage; it is not a retrieval-quality
 benchmark or publisher-reference certification. `--output` saves the full result
 locally for comparison; keep those outputs in `internal/`.
+
+## Native audio operation
+
+Chat generation arm selection also excludes `engine.audio` (`mlx-audio` and
+`coreai-ane` STT/TTS) models so they never appear as unclassified chat holes.
+Exercise the isolated audio worker and CoreAI ANE speech paths explicitly with
+`--arm audio`:
+
+```bash
+uv run python tests/smoke/run.py --server http://127.0.0.1:8991 --arm audio
+uv run python tests/smoke/run.py --server http://127.0.0.1:8991 \
+    --arm audio --model audio=<tts_or_stt_id>
+```
+
+It checks `/v1/capabilities` audio discovery, multipart WAV transcription on
+`POST /v1/audio/transcriptions`, `POST /v1/models/{id}/load?warm=true`,
+built-in speaker reservation (`422`) and temporary named voice lifecycle on
+`POST`/`DELETE /v1/audio/voices`, streaming headerless PCM16 and non-streaming
+RIFF/WAVE synthesis on `POST /v1/audio/speech`, cold-to-warm
+`X-Audio-Voice-Cache` transitions, and intra-clause `prosody` -> `prosody_end`
+trajectories preserving `prefix_hit` when a prosody pack is present.

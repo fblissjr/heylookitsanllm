@@ -83,6 +83,29 @@ class AudioRefSource(BaseModel):
         return self
 
 
+def _validate_prosody_mapping(
+    mapping: dict[str, StrictFloat | StrictInt],
+    field_name: str,
+) -> None:
+    if len(mapping) > MAX_PROSODY_AXES:
+        raise ValueError(f"{field_name} supports at most {MAX_PROSODY_AXES} axes per request")
+    for k, v in mapping.items():
+        if (
+            not isinstance(k, str)
+            or len(k) > MAX_PROSODY_AXIS_NAME_CHARS
+            or not _PROSODY_AXIS_RE.match(k)
+        ):
+            raise ValueError(f"Invalid {field_name} axis name: {k!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"{field_name} weight for {k!r} must be a finite number")
+        fv = float(v)
+        if fv < PROSODY_WEIGHT_MIN or fv > PROSODY_WEIGHT_MAX:
+            raise ValueError(
+                f"{field_name} weight for {k!r} must be between "
+                f"{PROSODY_WEIGHT_MIN} and {PROSODY_WEIGHT_MAX}"
+            )
+
+
 class SpeechRequest(BaseModel):
     """JSON body for POST /v1/audio/speech (strict extra='forbid')."""
 
@@ -97,6 +120,7 @@ class SpeechRequest(BaseModel):
     ref_text: Optional[str] = Field(default=None, max_length=MAX_REF_TEXT_CHARS)
     instruct: Optional[str] = Field(default=None, max_length=MAX_INSTRUCT_CHARS)
     prosody: Optional[dict[str, StrictFloat | StrictInt]] = Field(default=None)
+    prosody_end: Optional[dict[str, StrictFloat | StrictInt]] = Field(default=None)
     language: Optional[str] = Field(default=None, max_length=64)
     temperature: Optional[float] = Field(default=None, ge=0.05, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
@@ -119,23 +143,9 @@ class SpeechRequest(BaseModel):
         if self.instruct is not None and not self.instruct.strip():
             raise ValueError("instruct must not be blank when provided")
         if self.prosody is not None:
-            if len(self.prosody) > MAX_PROSODY_AXES:
-                raise ValueError(f"prosody supports at most {MAX_PROSODY_AXES} axes per request")
-            for k, v in self.prosody.items():
-                if (
-                    not isinstance(k, str)
-                    or len(k) > MAX_PROSODY_AXIS_NAME_CHARS
-                    or not _PROSODY_AXIS_RE.match(k)
-                ):
-                    raise ValueError(f"Invalid prosody axis name: {k!r}")
-                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-                    raise ValueError(f"Prosody weight for {k!r} must be a finite number")
-                fv = float(v)
-                if fv < PROSODY_WEIGHT_MIN or fv > PROSODY_WEIGHT_MAX:
-                    raise ValueError(
-                        f"Prosody weight for {k!r} must be between "
-                        f"{PROSODY_WEIGHT_MIN} and {PROSODY_WEIGHT_MAX}"
-                    )
+            _validate_prosody_mapping(self.prosody, "prosody")
+        if self.prosody_end is not None:
+            _validate_prosody_mapping(self.prosody_end, "prosody_end")
         if self.language is not None and not self.language.strip():
             raise ValueError("language must not be blank when provided")
         return self

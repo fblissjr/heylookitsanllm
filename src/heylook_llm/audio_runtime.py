@@ -1034,8 +1034,54 @@ def _compile_prosody_layer_deltas(
     return out
 
 
+def _compile_prosody_trajectory_deltas(
+    pack: Optional[dict[str, Any]],
+    prosody: Optional[dict[str, float]],
+    prosody_end: Optional[dict[str, float]],
+    *,
+    target_dtype: Any,
+    stacked_with_instruct: bool = False,
+) -> tuple[dict[int, Any], Optional[dict[int, Any]]]:
+    """Compile constant or ``prosody -> prosody_end`` endpoint deltas on matching layers.
+
+    Both endpoints pass independently through ``_compile_prosody_layer_deltas``'s
+    smooth ``tanh`` L2 ball of radius ``tau_l``, so by convexity every linear blend
+    ``(1 - alpha) * start_l + alpha * end_l`` (`alpha in [0, 1]`) stays bounded by
+    ``tau_l`` with zero per-step norm recomputation.
+    """
+    start_deltas = _compile_prosody_layer_deltas(
+        pack,
+        prosody,
+        target_dtype=target_dtype,
+        stacked_with_instruct=stacked_with_instruct,
+    )
+    if prosody_end is None:
+        return start_deltas, None
+
+    end_deltas = _compile_prosody_layer_deltas(
+        pack,
+        prosody_end,
+        target_dtype=target_dtype,
+        stacked_with_instruct=stacked_with_instruct,
+    )
+    if not start_deltas and not end_deltas:
+        return {}, None
+
+    import mlx.core as mx
+
+    all_layers = sorted(set(start_deltas.keys()) | set(end_deltas.keys()))
+    sample = next(iter(start_deltas.values() if start_deltas else end_deltas.values()))
+    zero = mx.zeros_like(sample)
+    mx.eval(zero)
+    full_start = {li: start_deltas.get(li, zero) for li in all_layers}
+    full_end = {li: end_deltas.get(li, zero) for li in all_layers}
+    return full_start, full_end
+
+
 class _ProsodySteerState:
-    """Flat-top cubic text-horizon envelope (`g = g0 / (1 + (step / horizon)^3)`)."""
+    """Flat-top cubic text-horizon envelope (`g = g0 / (1 + (step / horizon)^3)`)
+    plus linear trajectory progress ``alpha = clip(step / horizon, 0.0, 1.0)``.
+    """
 
     __slots__ = ("decode_steps", "horizon", "start_gain")
 
@@ -1050,24 +1096,37 @@ class _ProsodySteerState:
         self.start_gain: float = float(start_gain)
         self.horizon: float = max(9.0, float(frames_per_text_token) * max(3, int(n_text_tokens)))
 
-    def gain(self, seq_len: int, is_first_steered_layer: bool) -> float:
+    def step_envelope(self, seq_len: int, is_first_steered_layer: bool) -> tuple[float, float]:
         if seq_len > 1:
-            return 1.0
+            return 1.0, 0.0
         step_idx = self.decode_steps
         if is_first_steered_layer:
             self.decode_steps += 1
         u = step_idx / self.horizon
-        return self.start_gain / (1.0 + (u * u * u))
+        alpha = 1.0 if u >= 1.0 else (0.0 if u <= 0.0 else u)
+        return self.start_gain / (1.0 + (u * u * u)), alpha
+
+    def gain(self, seq_len: int, is_first_steered_layer: bool) -> float:
+        g, _ = self.step_envelope(seq_len, is_first_steered_layer)
+        return g
 
 
 class _ProsodySteeredLayer:
     """Ephemeral single-step wrapper applied around ``talker(...)`` (never held across ``yield``)."""
 
-    __slots__ = ("_inner", "_delta", "_state", "_is_first")
+    __slots__ = ("_inner", "_delta", "_end_delta", "_state", "_is_first")
 
-    def __init__(self, inner: Any, delta: Any, state: _ProsodySteerState, is_first: bool) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        delta: Any,
+        state: _ProsodySteerState,
+        is_first: bool,
+        end_delta: Optional[Any] = None,
+    ) -> None:
         self._inner = inner
         self._delta = delta
+        self._end_delta = end_delta
         self._state = state
         self._is_first = is_first
 
@@ -1084,14 +1143,33 @@ class _ProsodySteeredLayer:
         import mlx.core as mx
 
         out = self._inner(x, position_embeddings, mask, cache)
-        g = self._state.gain(int(out.shape[1]), self._is_first)
+        g, alpha = self._state.step_envelope(int(out.shape[1]), self._is_first)
+        if self._end_delta is None:
+            if out.shape[1] > 2:
+                # Full steering on lexical tokens + codec_bos onset; damp tts_eos [-2:-1] to keep EOS crisp.
+                lex_part = out[:, :-2, :] + self._delta
+                eos_part = out[:, -2:-1, :] + (self._delta * mx.array(0.25, dtype=out.dtype))
+                bos_part = out[:, -1:, :] + self._delta
+                return mx.concatenate([lex_part, eos_part, bos_part], axis=1)
+            return out + (self._delta * mx.array(g, dtype=out.dtype))
+
         if out.shape[1] > 2:
-            # Full steering on lexical tokens + codec_bos onset; damp tts_eos [-2:-1] to keep EOS crisp.
-            lex_part = out[:, :-2, :] + self._delta
-            eos_part = out[:, -2:-1, :] + (self._delta * mx.array(0.25, dtype=out.dtype))
+            n_lex = int(out.shape[1]) - 2
+            if n_lex <= 1:
+                half = mx.array(0.5, dtype=out.dtype)
+                lex_delta = (self._delta * half) + (self._end_delta * half)
+            else:
+                alpha_lex = mx.linspace(0.0, 1.0, n_lex, dtype=out.dtype).reshape(1, n_lex, 1)
+                one = mx.array(1.0, dtype=out.dtype)
+                lex_delta = ((one - alpha_lex) * self._delta) + (alpha_lex * self._end_delta)
+            lex_part = out[:, :-2, :] + lex_delta
+            eos_part = out[:, -2:-1, :] + (self._end_delta * mx.array(0.25, dtype=out.dtype))
             bos_part = out[:, -1:, :] + self._delta
             return mx.concatenate([lex_part, eos_part, bos_part], axis=1)
-        return out + (self._delta * mx.array(g, dtype=out.dtype))
+
+        w_start = mx.array((1.0 - alpha) * g, dtype=out.dtype)
+        w_end = mx.array(alpha * g, dtype=out.dtype)
+        return out + (self._delta * w_start) + (self._end_delta * w_end)
 
 
 @contextmanager
@@ -1099,6 +1177,7 @@ def _talker_prosody_step(
     talker_model: Any,
     layer_deltas: dict[int, Any],
     state: _ProsodySteerState,
+    end_deltas: Optional[dict[int, Any]] = None,
 ) -> Iterator[None]:
     """Patch steered Talker layers strictly for one synchronous forward step."""
     layers = talker_model.layers
@@ -1106,7 +1185,13 @@ def _talker_prosody_step(
     first_id = sorted_ids[0]
     orig = {li: layers[li] for li in sorted_ids}
     for li in sorted_ids:
-        layers[li] = _ProsodySteeredLayer(orig[li], layer_deltas[li], state, li == first_id)
+        layers[li] = _ProsodySteeredLayer(
+            orig[li],
+            layer_deltas[li],
+            state,
+            li == first_id,
+            end_delta=(end_deltas.get(li) if end_deltas is not None else None),
+        )
     try:
         yield
     finally:
@@ -1456,6 +1541,7 @@ def bind_qwen3_tts_runtime(
         language: str = "auto",
         instruct: Optional[str] = None,
         prosody: Optional[dict[str, float]] = None,
+        prosody_end: Optional[dict[str, float]] = None,
         temperature: Optional[float] = None,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
@@ -1471,10 +1557,11 @@ def bind_qwen3_tts_runtime(
         voice_token: Optional[str] = None
         ref_path_meta: Optional[str] = None
 
+        has_prosody_req = bool(prosody) or bool(prosody_end)
         if tts_type == "custom_voice":
             if tts_size == "0b6":
                 instruct = None
-            if prosody and model._heylook_prosody_pack is None:
+            if has_prosody_req and model._heylook_prosody_pack is None:
                 raise ValueError("Model does not have a prosody steering pack loaded")
             if ref_audio_src is not None:
                 speaker = None
@@ -1492,7 +1579,7 @@ def bind_qwen3_tts_runtime(
         elif tts_type == "voice_design":
             if not instruct:
                 raise ValueError("VoiceDesign model requires 'instruct' to describe the voice")
-            if prosody and model._heylook_prosody_pack is None:
+            if has_prosody_req and model._heylook_prosody_pack is None:
                 raise ValueError("Model does not have a prosody steering pack loaded")
             speaker = None
             mode = "voice_design"
@@ -1508,9 +1595,10 @@ def bind_qwen3_tts_runtime(
         eff_top_p = options["top_p"]
         eff_rep = options["repetition_penalty"]
 
-        active_prosody_deltas = _compile_prosody_layer_deltas(
+        active_prosody_deltas, active_prosody_end_deltas = _compile_prosody_trajectory_deltas(
             model._heylook_prosody_pack,
             prosody,
+            prosody_end,
             target_dtype=model.talker.get_input_embeddings().weight.dtype,
             stacked_with_instruct=bool(instruct),
         )
@@ -1573,7 +1661,12 @@ def bind_qwen3_tts_runtime(
                 # Explicit causal mask on multi-token suffix prefill over non-empty KV cache.
                 mask_arg = "causal" if (step == 0 and input_embeds.shape[1] > 1) else None
                 if active_prosody_deltas and prosody_state is not None:
-                    with _talker_prosody_step(model.talker.model, active_prosody_deltas, prosody_state):
+                    with _talker_prosody_step(
+                        model.talker.model,
+                        active_prosody_deltas,
+                        prosody_state,
+                        end_deltas=active_prosody_end_deltas,
+                    ):
                         logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)
                 else:
                     logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)

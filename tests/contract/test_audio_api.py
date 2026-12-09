@@ -47,6 +47,7 @@ class _StubAudioRouter:
         self.block_after_first_chunk = False
         self.first_chunk_emitted = threading.Event()
         self.release_stream = threading.Event()
+        self.next_voice_cache: str = "na"
 
     def get_loaded_model_ids(self) -> set[str]:
         return set(self.loaded)
@@ -147,7 +148,8 @@ class _StubAudioRouter:
                     "memory_mb": 3400.0,
                 })
 
-        return {"sample_rate": 24000, "channels": 1}, _gen()
+        voice_cache = self.next_voice_cache
+        return {"sample_rate": 24000, "channels": 1, "voice_cache": voice_cache}, _gen()
 
 
 @pytest.fixture
@@ -290,6 +292,7 @@ def test_speech_streaming_pcm_headerless_and_default_voice(audio_env):
     assert res.headers["content-type"].startswith("audio/pcm")
     assert res.headers["x-audio-sample-rate"] == "24000"
     assert res.headers["x-audio-channels"] == "1"
+    assert res.headers["x-audio-voice-cache"] == "na"
     assert res.headers["x-request-id"] == "th-tts-stream-1"
     assert not res.content.startswith(b"RIFF")
     assert b"RIFF" not in res.content
@@ -790,7 +793,8 @@ def test_speech_prosody_contract_and_validation(audio_env):
     assert cv_row["engine"]["audio"]["limits"]["prosody_weight_min"] == -2.0
     assert cv_row["engine"]["audio"]["limits"]["prosody_weight_max"] == 2.0
 
-    # 2. Valid prosody normalizes case-insensitively and drops zero entries.
+    # 2. Valid prosody normalizes case-insensitively, drops zero entries, and stamps X-Audio-Voice-Cache.
+    stub_audio.next_voice_cache = "prefix_hit"
     r_ok = client.post(
         "/v1/audio/speech",
         json={
@@ -803,7 +807,72 @@ def test_speech_prosody_contract_and_validation(audio_env):
         },
     )
     assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.headers["x-audio-voice-cache"] == "prefix_hit"
     assert stub_audio.last_speech_kwargs["prosody"] == {"warm": 0.7, "whisper": 0.9}
+    assert stub_audio.last_speech_kwargs["prosody_end"] is None
+
+    # 2b. Intra-clause prosody_end trajectories: A->B, A->neutral ({}), neutral->B, and A==A collapse.
+    r_traj = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Wait, keep your voice down right now.",
+            "voice": "Ryan",
+            "prosody": {"Urgent": 0.85},
+            "prosody_end": {"Whisper": 0.95, "warm": 0.0},
+            "response_format": "wav",
+            "stream": False,
+        },
+    )
+    assert r_traj.status_code == 200, r_traj.text
+    assert r_traj.headers["x-audio-voice-cache"] == "prefix_hit"
+    assert stub_audio.last_speech_kwargs["prosody"] == {"urgent": 0.85}
+    assert stub_audio.last_speech_kwargs["prosody_end"] == {"whisper": 0.95}
+
+    # Decay back to neutral: prosody_end={} or all-zero preserves explicit {} endpoint!
+    r_decay = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Hey! Okay, never mind.",
+            "voice": "Ryan",
+            "prosody": {"urgent": 0.9},
+            "prosody_end": {"urgent": 0.0},
+        },
+    )
+    assert r_decay.status_code == 200, r_decay.text
+    assert stub_audio.last_speech_kwargs["prosody"] == {"urgent": 0.9}
+    assert stub_audio.last_speech_kwargs["prosody_end"] == {}
+
+    # Ramp from neutral: prosody omitted, prosody_end non-empty -> prosody={}, prosody_end={...}
+    r_ramp = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Everything seems fine, wait what is that...",
+            "voice": "Ryan",
+            "prosody_end": {"whisper": 0.9},
+        },
+    )
+    assert r_ramp.status_code == 200, r_ramp.text
+    assert stub_audio.last_speech_kwargs["prosody"] == {}
+    assert stub_audio.last_speech_kwargs["prosody_end"] == {"whisper": 0.9}
+
+    # Identical endpoints collapse cleanly to constant prosody (prosody_end=None).
+    r_same = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Steady tone.",
+            "voice": "Ryan",
+            "prosody": {"warm": 0.6},
+            "prosody_end": {"Warm": 0.6},
+        },
+    )
+    assert r_same.status_code == 200, r_same.text
+    assert stub_audio.last_speech_kwargs["prosody"] == {"warm": 0.6}
+    assert stub_audio.last_speech_kwargs["prosody_end"] is None
+    stub_audio.next_voice_cache = "na"
 
     # 3. Base model without prosody pack rejects prosody with 422.
     r_base = client.post(
@@ -839,3 +908,15 @@ def test_speech_prosody_contract_and_validation(audio_env):
             },
         )
         assert r_bad.status_code == 422, (bad_prosody, r_bad.text)
+        r_bad_end = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                "input": "Hello.",
+                "voice": "Ryan",
+                "prosody_end": bad_prosody,
+                "response_format": "pcm",
+                "stream": True,
+            },
+        )
+        assert r_bad_end.status_code == 422, (bad_prosody, r_bad_end.text)

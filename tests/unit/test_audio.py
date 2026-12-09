@@ -22,6 +22,7 @@ from heylook_llm.audio_models import (
 from heylook_llm.audio_worker import (
     FRAME_BYTES,
     FRAME_DONE,
+    FRAME_ERROR,
     FRAME_JSON,
     AudioWorkerEngine,
     _AudioUnixServer,
@@ -888,45 +889,79 @@ class TestQwen3TTSFastPath:
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             try:
-                def _call(req_id: str) -> tuple[list[bytes], dict]:
-                    pcm_chunks: list[bytes] = []
-                    done_meta: dict = {}
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                        s.settimeout(5.0)
-                        s.connect(sock_path)
-                        send_json_sync(s, FRAME_JSON, {
-                            "op": "speech",
-                            "request_id": req_id,
-                            "model_id": "cv-fast",
-                            "model_path": "/virtual/cv-fast",
-                            "text": "Hello mood.",
-                            "speaker": "ryan",
-                            "language": "English",
-                            "instruct": "Warm amused chuckle.",
-                            "response_format": "pcm",
-                            "stream": True,
-                            "streaming_interval": 0.16,
-                        })
-                        ft, pl = recv_frame_sync(s)
-                        assert ft == FRAME_JSON
-                        assert json.loads(pl)["sample_rate"] == 24000
-                        while True:
+                    def _call(req_id: str, stream_flag: bool = True) -> tuple[list[bytes], dict, dict]:
+                        pcm_chunks: list[bytes] = []
+                        hdr_meta: dict = {}
+                        done_meta: dict = {}
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(5.0)
+                            s.connect(sock_path)
+                            send_json_sync(s, FRAME_JSON, {
+                                "op": "speech",
+                                "request_id": req_id,
+                                "model_id": "cv-fast",
+                                "model_path": "/virtual/cv-fast",
+                                "text": "Hello mood.",
+                                "speaker": "ryan",
+                                "language": "English",
+                                "instruct": "Warm amused chuckle.",
+                                "response_format": "pcm",
+                                "stream": stream_flag,
+                                "streaming_interval": 0.16,
+                            })
                             ft, pl = recv_frame_sync(s)
-                            if ft == FRAME_BYTES:
-                                pcm_chunks.append(pl)
-                            elif ft == FRAME_DONE:
-                                done_meta = json.loads(pl)
-                                break
-                    return pcm_chunks, done_meta
+                            assert ft == FRAME_JSON
+                            hdr_meta = json.loads(pl)
+                            assert hdr_meta["sample_rate"] == 24000
+                            while True:
+                                ft, pl = recv_frame_sync(s)
+                                if ft == FRAME_BYTES:
+                                    pcm_chunks.append(pl)
+                                elif ft == FRAME_DONE:
+                                    done_meta = json.loads(pl)
+                                    break
+                        return pcm_chunks, hdr_meta, done_meta
 
-                chunks1, meta1 = _call("req-cv-1")
-                chunks2, meta2 = _call("req-cv-2")
-                assert len(chunks1) == 2 and len(chunks2) == 2
-                assert meta1["voice_cache"] == "prefix_miss"
-                assert meta2["voice_cache"] == "prefix_hit"
-                assert fallback_called is False
-                assert calls[-1]["first_chunk_frames"] == 1
-                assert calls[-1]["instruct"] == "Warm amused chuckle."
+                    chunks1, hdr1, meta1 = _call("req-cv-1", stream_flag=True)
+                    chunks2, hdr2, meta2 = _call("req-cv-2", stream_flag=True)
+                    chunks3, hdr3, meta3 = _call("req-cv-3", stream_flag=False)
+                    assert len(chunks1) == 2 and len(chunks2) == 2 and len(chunks3) == 1
+                    assert hdr1["voice_cache"] == "prefix_miss"
+                    assert meta1["voice_cache"] == "prefix_miss"
+                    assert hdr2["voice_cache"] == "prefix_hit"
+                    assert meta2["voice_cache"] == "prefix_hit"
+                    assert hdr3["voice_cache"] == "prefix_hit"
+                    assert meta3["voice_cache"] == "prefix_hit"
+                    assert fallback_called is False
+                    assert calls[-1]["first_chunk_frames"] == 1
+                    assert calls[-1]["instruct"] == "Warm amused chuckle."
+
+                    # Synchronous ValueError before first chunk emits FRAME_ERROR (422), not FRAME_JSON.
+                    orig_fn = stub._heylook_generate_custom_voice_cached
+                    stub._heylook_generate_custom_voice_cached = lambda **kw: (_ for _ in ()).throw(
+                        ValueError("Unknown prosody axis 'bogus'")
+                    )
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(5.0)
+                            s.connect(sock_path)
+                            send_json_sync(s, FRAME_JSON, {
+                                "op": "speech",
+                                "request_id": "req-cv-err",
+                                "model_id": "cv-fast",
+                                "model_path": "/virtual/cv-fast",
+                                "text": "Hello mood.",
+                                "speaker": "ryan",
+                                "response_format": "pcm",
+                                "stream": True,
+                            })
+                            err_ft, err_pl = recv_frame_sync(s)
+                            assert err_ft == FRAME_ERROR
+                            err_obj = json.loads(err_pl)
+                            assert err_obj["status"] == 422
+                            assert "bogus" in err_obj["detail"]
+                    finally:
+                        stub._heylook_generate_custom_voice_cached = orig_fn
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -1372,3 +1407,113 @@ class TestQwen3TTSFastPath:
         assert "talker.model.norm.weight" not in sc_hdr
         s0, s1 = sc_hdr["speaker_encoder.fc.weight"]["data_offsets"]
         assert sc_raw[8 + sc_hlen + s0 : 8 + sc_hlen + s1] == spk_bytes
+
+    def test_prosody_trajectory_interpolation_and_convex_l2_ball_bound(self, tmp_path):
+        from types import SimpleNamespace
+        import mlx.core as mx
+        from heylook_llm.audio_runtime import (
+            _ProsodySteerState,
+            _compile_prosody_trajectory_deltas,
+            _load_safetensors_prosody_pack,
+            _talker_prosody_step,
+        )
+
+        axes = ["warm", "whisper", "stern"]
+        layers = [8, 14]
+        dim = 64
+        k, l_cnt = len(axes), len(layers)
+        # Construct orthogonal canonical unit vectors for exact geometric assertions.
+        uv_f32 = np.zeros((k, l_cnt, dim), dtype=np.float32)
+        for ai in range(k):
+            uv_f32[ai, :, ai] = 1.0
+        ls_f32 = np.full((k, l_cnt), 0.50, dtype=np.float32)
+        mn_f32 = np.full((l_cnt,), 20.0, dtype=np.float32)
+        li_i32 = np.array(layers, dtype=np.int32)
+
+        pack_dir = tmp_path / "pack"
+        pack_dir.mkdir()
+        blobs = [
+            ("unit_vectors", "F32", [k, l_cnt, dim], uv_f32.tobytes()),
+            ("layer_scales", "F32", [k, l_cnt], ls_f32.tobytes()),
+            ("layer_median_norms", "F32", [l_cnt], mn_f32.tobytes()),
+            ("layer_indices", "I32", [l_cnt], li_i32.tobytes()),
+        ]
+        hdr: dict[str, object] = {"__metadata__": {"axes": ",".join(axes)}}
+        payload = bytearray()
+        for name, dt, shape, raw in blobs:
+            s = len(payload)
+            payload.extend(raw)
+            hdr[name] = {"dtype": dt, "shape": shape, "data_offsets": [s, len(payload)]}
+        hb = json.dumps(hdr).encode("utf-8")
+        weights_path = pack_dir / "model.safetensors"
+        weights_path.write_bytes(len(hb).to_bytes(8, "little") + hb + bytes(payload))
+        pack_cfg = {"axes": axes, "steer_layers": layers, "max_total_rel_norm": 0.032}
+        pack = _load_safetensors_prosody_pack(str(weights_path), pack_cfg, axes, source="sidecar")
+
+        # 1. Warm -> Whisper trajectory: verify suffix prefill ramp + AR decode trajectory + L2 cap.
+        start_d, end_d = _compile_prosody_trajectory_deltas(
+            pack,
+            {"warm": 1.8},
+            {"whisper": 1.8},
+            target_dtype=mx.float32,
+            stacked_with_instruct=False,
+        )
+        assert end_d is not None
+        assert set(start_d.keys()) == {8, 14} and set(end_d.keys()) == {8, 14}
+
+        class _ZeroLayer:
+            def __call__(self, x, pos, mask=None, cache=None):
+                return x
+
+        talker_model = SimpleNamespace(layers=[_ZeroLayer() for _ in range(16)])
+        # n_text_tokens=3, frames_per_text_token=3.0 -> horizon=9.0 frames
+        state = _ProsodySteerState(n_text_tokens=3, start_gain=0.90, frames_per_text_token=3.0)
+        assert state.horizon == pytest.approx(9.0)
+
+        s_vec = np.asarray(start_d[8])[0, 0]
+        e_vec = np.asarray(end_d[8])[0, 0]
+        cap = 0.032 * 20.0
+
+        # Prefill: 5 lexical tokens + tts_eos + codec_bos = 7 positions.
+        with _talker_prosody_step(talker_model, start_d, state, end_deltas=end_d):
+            prefill_out = talker_model.layers[8](mx.zeros((1, 7, dim)), None)
+            talker_model.layers[14](mx.zeros((1, 7, dim)), None)
+            mx.eval(prefill_out)
+        pf = np.asarray(prefill_out)[0]
+        np.testing.assert_allclose(pf[0], s_vec, atol=1e-5)
+        np.testing.assert_allclose(pf[2], 0.5 * s_vec + 0.5 * e_vec, atol=1e-5)
+        np.testing.assert_allclose(pf[4], e_vec, atol=1e-5)
+        np.testing.assert_allclose(pf[-2], 0.25 * e_vec, atol=1e-5)  # tts_eos damped end
+        np.testing.assert_allclose(pf[-1], s_vec, atol=1e-5)  # codec_bos matches frame-0 onset
+        assert state.decode_steps == 0
+
+        # AR decode steps 0..12: alpha progresses 0 -> 1 across horizon=9 and stays inside L2 ball.
+        ar_vectors = []
+        for _ in range(13):
+            with _talker_prosody_step(talker_model, start_d, state, end_deltas=end_d):
+                step_out = talker_model.layers[8](mx.zeros((1, 1, dim)), None)
+                talker_model.layers[14](mx.zeros((1, 1, dim)), None)
+                mx.eval(step_out)
+            vec = np.asarray(step_out)[0, 0]
+            assert float(np.linalg.norm(vec)) <= cap + 1e-4
+            ar_vectors.append(vec)
+
+        np.testing.assert_allclose(ar_vectors[0], 0.90 * s_vec, atol=1e-5)
+        # At step 9 (u = 1.0): alpha = 1.0, g = 0.90 / (1 + 1^3) = 0.45 -> pure whisper!
+        np.testing.assert_allclose(ar_vectors[9], 0.45 * e_vec, atol=1e-5)
+        assert ar_vectors[9][0] == pytest.approx(0.0, abs=1e-6)  # warm decayed to 0
+
+        # 2. Neutral -> Whisper ({} -> {"whisper": 1.0}) and Stern -> Neutral ({"stern": 1.0} -> {})
+        s_n2w, e_n2w = _compile_prosody_trajectory_deltas(
+            pack, {}, {"whisper": 1.0}, target_dtype=mx.float32
+        )
+        assert e_n2w is not None
+        assert float(np.linalg.norm(np.asarray(s_n2w[8]))) == pytest.approx(0.0)
+        assert float(np.linalg.norm(np.asarray(e_n2w[8]))) > 0.0
+
+        s_s2n, e_s2n = _compile_prosody_trajectory_deltas(
+            pack, {"stern": 1.0}, {}, target_dtype=mx.float32
+        )
+        assert e_s2n is not None
+        assert float(np.linalg.norm(np.asarray(s_s2n[8]))) > 0.0
+        assert float(np.linalg.norm(np.asarray(e_s2n[8]))) == pytest.approx(0.0)

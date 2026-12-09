@@ -135,8 +135,10 @@ def classify(server: str, *, get_json=None) -> Coverage:
 
     cov = Coverage()
     for entry in (models.get("data") or []):
-        # These arms exercise generation. Embeddings have their own live probe.
-        if (entry.get("engine") or {}).get("embedding"):
+        # These arms exercise generation. Embeddings and native audio (STT/TTS)
+        # have their own live smoke paths.
+        eng = entry.get("engine") or {}
+        if eng.get("embedding") or eng.get("audio"):
             continue
         mid = entry["id"]
         caps = set(entry.get("capabilities") or [])

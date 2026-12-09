@@ -1121,9 +1121,11 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
 
 - `stream: true` (default) requires `response_format: "pcm"` and returns raw
   containerless signed 16-bit little-endian mono PCM (`Content-Type: audio/pcm`,
-  headers `X-Audio-Sample-Rate`, `X-Audio-Channels`, `X-Request-ID`,
+  headers `X-Audio-Sample-Rate`, `X-Audio-Channels`, `X-Audio-Voice-Cache`
+  (`"prefix_hit" | "prefix_miss" | "hit" | "miss" | "na"`), `X-Request-ID`,
   `Cache-Control: no-store`, `X-Accel-Buffering: no`). Set `stream: false` for
-  `response_format: "wav"` (`audio/wav`).
+  `response_format: "wav"` (`audio/wav`, carrying the same `X-Audio-*` and
+  `X-Request-ID` headers).
 - **Voices & cloning**: pass a built-in speaker or registered server voice in
   `voice` (read `engine.audio.voices`), or pass inline `ref_audio`
   (`{"type": "base64", "media_type": "audio/wav", "data": "..."}` or
@@ -1141,18 +1143,22 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
   clauses and `instruct` mood changes (so one resident `CustomVoice` model
   serves both built-in and emotionally steered cloned voices without `Base`
   model swaps or neutral/emotional ICL cadence jumps).
-- **Style, continuous prosody & sampling knobs**: `instruct` (up to 512 chars)
-  is gated on `tts_instruct` (`422` if unsupported; required on `voice_design`
-  models). `prosody` (`{"warm": 0.7, "whisper": 0.9}`, weights in `-2.0..2.0`
-  for axes listed in `engine.audio.prosody_axes`) is gated on `tts_prosody`
+- **Style, continuous prosody, intra-clause trajectories & sampling knobs**:
+  `instruct` (up to 512 chars) is gated on `tts_instruct` (`422` if unsupported;
+  required on `voice_design` models). `prosody` (`{"warm": 0.7, "whisper": 0.9}`,
+  weights in `-2.0..2.0` for axes listed in `engine.audio.prosody_axes`) and
+  optional `prosody_end` (`{"whisper": 1.0}`, or `{}` to decay back to neutral
+  across the clause; omitting `prosody` while setting `prosody_end` ramps from
+  neutral into `prosody_end`) are gated on `tts_prosody`
   (`engine.audio.supports_prosody`, resolved from `<model_dir>/prosody_axes/model.safetensors`
   or a dimension-matched sibling checkpoint; `422` on unknown axes or
-  unsupported models) and steers mid-layer Talker residuals post-prefix so
-  per-clause mood transitions and multi-axis blends keep `TalkerPrefixCache`
-  warm without `instruct` prefix misses (auto-damping when stacked with
-  non-empty `instruct`). Optional bounded `language`, `temperature`
-  (`0.05..2.0`), `top_p` (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and
-  `streaming_interval` (`0.08..2.0` s).
+  unsupported models) and steer mid-layer Talker residuals post-prefix so
+  per-clause mood transitions, multi-axis blends, and intra-clause arcs keep
+  `TalkerPrefixCache` warm (`X-Audio-Voice-Cache: prefix_hit`) without
+  `instruct` prefix misses (auto-damping when stacked with non-empty `instruct`).
+  Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
+  (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and `streaming_interval`
+  (`0.08..2.0` s).
 - **Barge-in cancellation**: closing the stream or calling
   `DELETE /v1/requests/{id}` stops synthesis between codec frames.
 

@@ -73,3 +73,16 @@ def test_embedding_models_are_not_generation_smoke_candidates():
         models=[{'id': 'embed', 'engine': {'embedding': {'modalities': ['text']}}}],
         admin_models=[_row('embed', 'llama.cpp')]))
     assert not cov.by_engine and not cov.unclassified
+
+
+def test_audio_models_are_not_generation_smoke_candidates():
+    cov = classify('x', get_json=_server(
+        models=[
+            {'id': 'stt-ane', 'capabilities': ['stt'], 'engine': {'audio': {'kind': 'stt'}}},
+            {'id': 'tts-cv', 'capabilities': ['tts'], 'engine': {'audio': {'kind': 'tts'}}},
+        ],
+        admin_models=[
+            _row('stt-ane', 'coreai-ane'),
+            _row('tts-cv', 'mlx-audio'),
+        ]))
+    assert not cov.by_engine and not cov.unclassified

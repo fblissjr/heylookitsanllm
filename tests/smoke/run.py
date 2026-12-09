@@ -27,6 +27,7 @@
 #   uv run python tests/smoke/run.py --server http://127.0.0.1:8000
 #   uv run python tests/smoke/run.py --server ... --contract-only   # no model loads
 #   uv run python tests/smoke/run.py --server ... --arm gguf        # one arm
+#   uv run python tests/smoke/run.py --server ... --arm audio       # native STT + streaming TTS
 #   uv run python tests/smoke/run.py --server ... --model mlx-text=Qwen3.5-0.8B-MLX-8bit
 from __future__ import annotations
 
@@ -53,6 +54,8 @@ from typing import Any
 # (mlx_mock, sse).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from helpers.engines import ARMS, auth_headers, classify, format_coverage, model_size_gb, pick_models  # noqa: E402
+
+SMOKE_ARMS = (*ARMS, "audio")
 
 GREEN, RED, YELLOW, DIM, RESET = "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[2m", "\x1b[0m"
 
@@ -1079,14 +1082,423 @@ def arm_checks(server, r, arm, model_id, load_timeout):
 
 
 # ---------------------------------------------------------------------------
+# opt-in native audio arm (--arm audio: STT + streaming TTS + prosody)
+# ---------------------------------------------------------------------------
+
+def _voice_reference_wav(seconds: float = 1.4, rate: int = 24000) -> bytes:
+    """Synthetic speech-band harmonic WAV so ECAPA-TDNN sees non-degenerate voiced energy."""
+    import math
+    import wave
+
+    n = int(rate * seconds)
+    frames = bytearray()
+    for i in range(n):
+        t = i / float(rate)
+        env = 0.55 + 0.35 * math.sin(2.0 * math.pi * 3.0 * t)
+        f0 = 145.0 + 12.0 * math.sin(2.0 * math.pi * 1.5 * t)
+        s = env * (
+            0.55 * math.sin(2.0 * math.pi * f0 * t)
+            + 0.28 * math.sin(2.0 * math.pi * 2.0 * f0 * t)
+            + 0.14 * math.sin(2.0 * math.pi * 3.0 * f0 * t)
+        )
+        frames.extend(struct.pack("<h", max(-30000, min(30000, int(18000.0 * s)))))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def _multipart_form(
+    fields: dict[str, str],
+    files: dict[str, tuple[str, bytes, str]],
+) -> tuple[bytes, str]:
+    boundary = f"----heylooksmoke{int(time.time() * 1000)}"
+    body = bytearray()
+    for k, v in fields.items():
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode())
+        body.extend(str(v).encode("utf-8"))
+        body.extend(b"\r\n")
+    for field_name, (filename, payload, mime) in files.items():
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode()
+        )
+        body.extend(f"Content-Type: {mime}\r\n\r\n".encode())
+        body.extend(payload)
+        body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode())
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def _call_with_headers(
+    server: str,
+    method: str,
+    path: str,
+    *,
+    json_body: Any = None,
+    raw_data: bytes | None = None,
+    content_type: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    timeout: int = 120,
+) -> tuple[int, dict[str, str], bytes]:
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        ctype = "application/json"
+    else:
+        data = raw_data
+        ctype = content_type
+    hdrs = dict(auth_headers())
+    if ctype:
+        hdrs["Content-Type"] = ctype
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(f"{server}{path}", data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_hdrs, resp.read()
+    except urllib.error.HTTPError as e:
+        resp_hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+        return e.code, resp_hdrs, e.read()
+
+
+def audio_arm_checks(server: str, r: Report, pinned_ids: list[str], load_timeout: int) -> None:
+    """Live STT + streaming TTS + voice-cache header + prosody trajectory smoke checks."""
+    import math
+
+    print(f"\n{DIM}-- arm: audio (native STT + streaming TTS) ---------------{RESET}")
+    st_m, models_body = call(server, "GET", "/v1/models")
+    if not r.check("audio: GET /v1/models -> 200", st_m == 200 and isinstance(models_body, dict),
+                   f"got {st_m}: {models_body}"):
+        return
+
+    all_rows = list(models_body.get("data") or [])
+    audio_rows = [m for m in all_rows if (m.get("engine") or {}).get("audio")]
+    if not audio_rows:
+        r.skip("audio: whole arm", "no audio models served on this server")
+        return
+
+    by_id = {m["id"]: m for m in audio_rows}
+    pinned_stt: str | None = None
+    pinned_tts: str | None = None
+    for pid in pinned_ids:
+        if pid not in by_id:
+            r.fail("audio: pinned --model audio=ID exists",
+                   f"{pid!r} is not a served audio model (have {sorted(by_id)})")
+            return
+        pkind = ((by_id[pid].get("engine") or {}).get("audio") or {}).get("kind")
+        if pkind == "stt":
+            pinned_stt = pid
+        elif pkind == "tts":
+            pinned_tts = pid
+
+    st_adm, adm_body = call(server, "GET", "/v1/admin/models")
+    resident_ids: set[str] = set()
+    if st_adm == 200 and isinstance(adm_body, dict):
+        resident_ids = {
+            m["id"] for m in (adm_body.get("models") or []) if isinstance(m, dict) and m.get("loaded")
+        }
+
+    stt_rows = [m for m in audio_rows if ((m.get("engine") or {}).get("audio") or {}).get("kind") == "stt"]
+    tts_rows = [m for m in audio_rows if ((m.get("engine") or {}).get("audio") or {}).get("kind") == "tts"]
+
+    st_cap, caps_body = call(server, "GET", "/v1/capabilities")
+    endpoints = _dict(_dict(caps_body).get("endpoints"))
+    if stt_rows:
+        r.check("audio: /v1/capabilities lists audio_transcriptions",
+                st_cap == 200 and "audio_transcriptions" in endpoints,
+                f"got {st_cap}: { sorted(endpoints) }")
+    if tts_rows:
+        r.check("audio: /v1/capabilities lists audio_speech",
+                st_cap == 200 and "audio_speech" in endpoints,
+                f"got {st_cap}: { sorted(endpoints) }")
+
+    # -- STT check -----------------------------------------------------------
+    if not stt_rows:
+        r.skip("audio: stt transcription", "no STT model served")
+    else:
+        if pinned_stt:
+            stt_id = pinned_stt
+        else:
+            def _stt_rank(row: dict) -> tuple[int, int, str]:
+                mid = row["id"]
+                rt = (((row.get("engine") or {}).get("runtime") or {}).get("value")) or ""
+                return (
+                    0 if mid in resident_ids else 1,
+                    0 if rt == "coreai-ane" else 1,
+                    mid,
+                )
+            stt_id = sorted(stt_rows, key=_stt_rank)[0]["id"]
+
+        print(f"  {DIM}stt model: {stt_id}{RESET}")
+        stt_req_id = f"smoke-stt-{int(time.time())}"
+        mp_body, mp_ct = _multipart_form(
+            {"model": stt_id, "language": "en"},
+            {"file": ("smoke.wav", _wav(freq_hz=440, seconds=0.8, rate=16000), "audio/wav")},
+        )
+        st_tr, tr_hdrs, tr_raw = _call_with_headers(
+            server,
+            "POST",
+            "/v1/audio/transcriptions",
+            raw_data=mp_body,
+            content_type=mp_ct,
+            extra_headers={"X-Request-ID": stt_req_id},
+            timeout=load_timeout,
+        )
+        try:
+            tr_json = json.loads(tr_raw) if tr_raw else {}
+        except Exception:
+            tr_json = {}
+        perf = _dict(tr_json.get("performance"))
+        r.check(
+            f"audio: STT transcription ({stt_id}) -> 200 + performance envelope",
+            st_tr == 200
+            and tr_hdrs.get("x-request-id") == stt_req_id
+            and isinstance(tr_json.get("text"), str)
+            and isinstance(tr_json.get("duration_s"), (int, float))
+            and math.isfinite(float(tr_json.get("duration_s", 0.0)))
+            and float(tr_json.get("duration_s", 0.0)) > 0.0
+            and perf.get("model") == stt_id
+            and isinstance(perf.get("latency_ms"), (int, float))
+            and math.isfinite(float(perf.get("latency_ms", -1.0))),
+            f"status={st_tr} hdr_req={tr_hdrs.get('x-request-id')!r} body={tr_raw[:240]!r}",
+        )
+
+    # -- TTS + voice cache + prosody_end trajectory checks -------------------
+    if not tts_rows:
+        r.skip("audio: tts synthesis", "no TTS model served")
+        return
+
+    if pinned_tts:
+        tts_row = by_id[pinned_tts]
+    else:
+        def _tts_rank(row: dict) -> tuple[int, int, int, str]:
+            aud = (row.get("engine") or {}).get("audio") or {}
+            has_clone = bool(aud.get("supports_ref_audio"))
+            has_prosody = bool(aud.get("supports_prosody"))
+            return (
+                0 if (has_clone and has_prosody) else (1 if has_clone else 2),
+                0 if row["id"] in resident_ids else 1,
+                0 if bool(aud.get("supports_instruct")) else 1,
+                row["id"],
+            )
+        tts_row = sorted(tts_rows, key=_tts_rank)[0]
+
+    tts_id = tts_row["id"]
+    tts_aud = (tts_row.get("engine") or {}).get("audio") or {}
+    print(f"  {DIM}tts model: {tts_id}{RESET}")
+
+    load_path = f"/v1/models/{urllib.parse.quote(tts_id, safe='/')}/load?warm=true"
+    st_ld, ld_body = call(server, "POST", load_path, timeout=load_timeout)
+    if not r.check(
+        f"audio: TTS load?warm=true ({tts_id}) -> 200",
+        st_ld == 200 and _dict(ld_body).get("status") == "loaded",
+        f"got {st_ld}: {ld_body}",
+    ):
+        return
+
+    builtin_voices = list(tts_aud.get("builtin_voices") or [])
+    supports_ref = bool(tts_aud.get("supports_ref_audio"))
+    supports_prosody = bool(tts_aud.get("supports_prosody"))
+    prosody_axes = list(tts_aud.get("prosody_axes") or [])
+
+    if supports_ref:
+        ref_wav = _voice_reference_wav(seconds=1.4, rate=24000)
+        if builtin_voices:
+            bad_body, bad_ct = _multipart_form(
+                {"model": tts_id, "name": builtin_voices[0].lower()},
+                {"file": ("reserved.wav", ref_wav, "audio/wav")},
+            )
+            st_resv, _, resv_raw = _call_with_headers(
+                server, "POST", "/v1/audio/voices", raw_data=bad_body, content_type=bad_ct, timeout=60
+            )
+            r.check(
+                "audio: built-in speaker name is reserved against overwrite (422)",
+                st_resv == 422,
+                f"got {st_resv}: {resv_raw[:200]!r}",
+            )
+
+        smoke_voice = f"smoke_voice_{int(time.time())}"
+        reg_body, reg_ct = _multipart_form(
+            {"model": tts_id, "name": smoke_voice, "ref_text": "One two three check."},
+            {"file": (f"{smoke_voice}.wav", ref_wav, "audio/wav")},
+        )
+        st_reg, _, reg_raw = _call_with_headers(
+            server, "POST", "/v1/audio/voices", raw_data=reg_body, content_type=reg_ct, timeout=60
+        )
+        if not r.check(
+            "audio: register temporary named voice -> 201",
+            st_reg == 201,
+            f"got {st_reg}: {reg_raw[:200]!r}",
+        ):
+            return
+
+        del_path = (
+            f"/v1/audio/voices/{urllib.parse.quote(tts_id, safe='')}/"
+            f"{urllib.parse.quote(smoke_voice, safe='')}"
+        )
+        try:
+            _, refreshed_models = call(server, "GET", "/v1/models")
+            refreshed_row = next(
+                (m for m in (_dict(refreshed_models).get("data") or []) if m.get("id") == tts_id),
+                {},
+            )
+            refreshed_aud = _dict(_dict(refreshed_row).get("engine")).get("audio") or {}
+            reg_list = list(refreshed_aud.get("registered_voices") or [])
+            merged_list = list(refreshed_aud.get("voices") or [])
+            r.check(
+                "audio: registered voice appears in registered_voices without displacing default",
+                smoke_voice in reg_list
+                and smoke_voice in merged_list
+                and (not builtin_voices or (merged_list and merged_list[0] == builtin_voices[0])),
+                f"registered={reg_list} voices[:3]={merged_list[:3]}",
+            )
+
+            # Clause 1: cold voice cache -> X-Audio-Voice-Cache in ("prefix_miss", "miss")
+            st_c1, h_c1, pcm_c1 = _call_with_headers(
+                server,
+                "POST",
+                "/v1/audio/speech",
+                json_body={
+                    "model": tts_id,
+                    "input": "Wait right here.",
+                    "voice": smoke_voice,
+                    "response_format": "pcm",
+                    "stream": True,
+                },
+                timeout=120,
+            )
+            vc1 = h_c1.get("x-audio-voice-cache")
+            r.check(
+                "audio: streaming PCM clause 1 -> headerless PCM16 + cold X-Audio-Voice-Cache",
+                st_c1 == 200
+                and len(pcm_c1) > 0
+                and len(pcm_c1) % 2 == 0
+                and not pcm_c1.startswith(b"RIFF")
+                and vc1 in ("prefix_miss", "miss"),
+                f"status={st_c1} bytes={len(pcm_c1)} cache={vc1!r}",
+            )
+
+            # Clause 2: warm voice cache -> X-Audio-Voice-Cache in ("prefix_hit", "hit")
+            st_c2, h_c2, pcm_c2 = _call_with_headers(
+                server,
+                "POST",
+                "/v1/audio/speech",
+                json_body={
+                    "model": tts_id,
+                    "input": "All clear now.",
+                    "voice": smoke_voice,
+                    "response_format": "pcm",
+                    "stream": True,
+                },
+                timeout=120,
+            )
+            vc2 = h_c2.get("x-audio-voice-cache")
+            r.check(
+                "audio: streaming PCM clause 2 -> warm X-Audio-Voice-Cache hit",
+                st_c2 == 200
+                and len(pcm_c2) > 0
+                and len(pcm_c2) % 2 == 0
+                and vc2 in ("prefix_hit", "hit"),
+                f"status={st_c2} bytes={len(pcm_c2)} cache={vc2!r}",
+            )
+
+            # Clause 3: intra-clause prosody -> prosody_end trajectory preserves prefix_hit
+            if supports_prosody and len(prosody_axes) >= 2:
+                ax0, ax1 = prosody_axes[0], prosody_axes[1]
+                st_c3, h_c3, pcm_c3 = _call_with_headers(
+                    server,
+                    "POST",
+                    "/v1/audio/speech",
+                    json_body={
+                        "model": tts_id,
+                        "input": "Wait, listen closely now.",
+                        "voice": smoke_voice,
+                        "instruct": None,
+                        "prosody": {ax0: 0.75},
+                        "prosody_end": {ax1: 0.85},
+                        "response_format": "pcm",
+                        "stream": True,
+                    },
+                    timeout=120,
+                )
+                vc3 = h_c3.get("x-audio-voice-cache")
+                r.check(
+                    f"audio: prosody ({ax0}) -> prosody_end ({ax1}) trajectory preserves prefix_hit",
+                    st_c3 == 200
+                    and len(pcm_c3) > 0
+                    and len(pcm_c3) % 2 == 0
+                    and vc3 == "prefix_hit",
+                    f"status={st_c3} bytes={len(pcm_c3)} cache={vc3!r}",
+                )
+            else:
+                r.skip("audio: prosody_end trajectory", "selected TTS model has no prosody_axes pack")
+
+            # Non-streaming WAV check
+            st_wav, h_wav, wav_bytes = _call_with_headers(
+                server,
+                "POST",
+                "/v1/audio/speech",
+                json_body={
+                    "model": tts_id,
+                    "input": "Short check.",
+                    "voice": smoke_voice,
+                    "response_format": "wav",
+                    "stream": False,
+                },
+                timeout=120,
+            )
+            r.check(
+                "audio: non-streaming WAV -> RIFF header + warm X-Audio-Voice-Cache",
+                st_wav == 200
+                and len(wav_bytes) > 44
+                and wav_bytes[:4] == b"RIFF"
+                and wav_bytes[8:12] == b"WAVE"
+                and h_wav.get("x-audio-voice-cache") in ("prefix_hit", "hit"),
+                f"status={st_wav} bytes={len(wav_bytes)} cache={h_wav.get('x-audio-voice-cache')!r}",
+            )
+        finally:
+            st_del, _ = call(server, "DELETE", del_path, timeout=30)
+            r.check("audio: delete temporary voice -> 200", st_del == 200, f"got {st_del}")
+            st_del2, _ = call(server, "DELETE", del_path, timeout=30)
+            r.check("audio: repeat delete temporary voice -> 404", st_del2 == 404, f"got {st_del2}")
+    else:
+        st_d1, h_d1, pcm_d1 = _call_with_headers(
+            server,
+            "POST",
+            "/v1/audio/speech",
+            json_body={
+                "model": tts_id,
+                "input": "Quick synthesis check.",
+                "voice": "default",
+                "response_format": "pcm",
+                "stream": True,
+            },
+            timeout=120,
+        )
+        r.check(
+            "audio: default-voice streaming PCM -> 200 + X-Audio-Voice-Cache header",
+            st_d1 == 200
+            and len(pcm_d1) > 0
+            and len(pcm_d1) % 2 == 0
+            and bool(h_d1.get("x-audio-voice-cache")),
+            f"status={st_d1} bytes={len(pcm_d1)} cache={h_d1.get('x-audio-voice-cache')!r}",
+        )
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--server", required=True, help="a RUNNING heylookllm (this never spawns one)")
-    ap.add_argument("--arm", action="append", choices=ARMS,
-                    help="engine arm to run; repeatable. Default: all that have a model.")
+    ap.add_argument("--arm", action="append", choices=SMOKE_ARMS,
+                    help="engine arm to run; repeatable. Default: all chat generation arms (pass --arm audio for STT/TTS).")
     ap.add_argument("--model", action="append", default=[], metavar="ARM=ID",
-                    help="pin an arm's model, e.g. --model gguf=google_gemma-4-E4B-it-qat-q4_0-gguf")
+                    help="pin an arm's model, e.g. --model gguf=google_gemma-4-E4B-it-qat-q4_0-gguf or --model audio=ID")
     ap.add_argument("--contract-only", action="store_true",
                     help="skip every model load; run only the store/contract half (seconds)")
     ap.add_argument("--load-timeout", type=int, default=900)
@@ -1105,27 +1517,35 @@ def main():
 
     if not args.contract_only:
         overrides = {}
+        audio_overrides: list[str] = []
         for kv in args.model:
             if "=" not in kv:
                 raise SystemExit(f"--model wants ARM=ID, got {kv!r}")
             arm, mid = kv.split("=", 1)
-            if arm not in ARMS:
-                raise SystemExit(f"--model: unknown arm {arm!r} (choose from {', '.join(ARMS)})")
-            overrides[arm] = mid
-        cov = classify(server)
+            if arm not in SMOKE_ARMS:
+                raise SystemExit(f"--model: unknown arm {arm!r} (choose from {', '.join(SMOKE_ARMS)})")
+            if arm == "audio":
+                audio_overrides.append(mid)
+            else:
+                overrides[arm] = mid
         wanted = args.arm or list(ARMS)
-        chosen = pick_models(server, cov.by_engine, overrides, wanted, cov.resident)
-        # Said BEFORE the arms run, not after: the point of the paragraph is to
-        # tell you what this run is about to be evidence FOR, and a summary you
-        # read after ten minutes of loads has already let you assume.
-        print(f"\n{DIM}-- engine coverage ---------------------------------------{RESET}")
-        print(format_coverage(cov, spanned=[a for a in ARMS if a in chosen],
-                              narrowed=bool(args.arm or args.model)))
-        for arm in wanted:
-            if arm not in chosen:
-                r.skip(f"{arm}: whole arm", "no model of this arm is served")
-                continue
-            arm_checks(server, r, arm, chosen[arm], args.load_timeout)
+        chat_wanted = [a for a in wanted if a in ARMS]
+        if chat_wanted:
+            cov = classify(server)
+            chosen = pick_models(server, cov.by_engine, overrides, chat_wanted, cov.resident)
+            # Said BEFORE the arms run, not after: the point of the paragraph is to
+            # tell you what this run is about to be evidence FOR, and a summary you
+            # read after ten minutes of loads has already let you assume.
+            print(f"\n{DIM}-- engine coverage ---------------------------------------{RESET}")
+            print(format_coverage(cov, spanned=[a for a in ARMS if a in chosen],
+                                  narrowed=bool(args.arm or args.model)))
+            for arm in chat_wanted:
+                if arm not in chosen:
+                    r.skip(f"{arm}: whole arm", "no model of this arm is served")
+                    continue
+                arm_checks(server, r, arm, chosen[arm], args.load_timeout)
+        if "audio" in wanted:
+            audio_arm_checks(server, r, audio_overrides, args.load_timeout)
 
     total = r.passed + len(r.failed)
     print(f"\n{'-' * 58}")

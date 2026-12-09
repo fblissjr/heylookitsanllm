@@ -568,6 +568,7 @@ class AudioWorkerEngine:
         ref_text: Optional[str],
         instruct: Optional[str],
         prosody: Optional[dict[str, float]] = None,
+        prosody_end: Optional[dict[str, float]] = None,
         response_format: str = "pcm",
         stream: bool = True,
         streaming_interval: float = 0.16,
@@ -708,6 +709,7 @@ class AudioWorkerEngine:
                                     "language": language or "auto",
                                     "instruct": instruct,
                                     "prosody": prosody,
+                                    "prosody_end": prosody_end,
                                     "temperature": temperature,
                                     "top_p": top_p,
                                     "repetition_penalty": repetition_penalty,
@@ -734,14 +736,15 @@ class AudioWorkerEngine:
 
                         with suppress_per_call_clear_cache():
                             if stream and response_format == "pcm":
-                                # Send stream header frame first so the parent can
-                                # populate X-Audio-Sample-Rate / X-Audio-Channels.
-                                send_json_sync(sock, FRAME_JSON, {
-                                    "sample_rate": sample_rate,
-                                    "channels": 1,
-                                })
+                                # Open generator first so voice/prefix cache state and any
+                                # synchronous validation errors resolve before HTTP 200 headers flush.
                                 gen = _open_gen()
                                 try:
+                                    send_json_sync(sock, FRAME_JSON, {
+                                        "sample_rate": sample_rate,
+                                        "channels": 1,
+                                        "voice_cache": voice_cache_state,
+                                    })
                                     for res in gen:
                                         if cancel_ev.is_set():
                                             cancelled = True
@@ -866,6 +869,7 @@ class AudioWorkerEngine:
                         send_json_sync(sock, FRAME_JSON, {
                             "sample_rate": sample_rate,
                             "channels": 1,
+                            "voice_cache": voice_cache_state,
                         })
                         send_frame_sync(sock, FRAME_BYTES, out_bytes)
                         send_json_sync(sock, FRAME_DONE, {
@@ -986,6 +990,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     ref_text=req.get("ref_text"),
                     instruct=req.get("instruct"),
                     prosody=req.get("prosody"),
+                    prosody_end=req.get("prosody_end"),
                     response_format=str(req.get("response_format") or "pcm"),
                     stream=bool(req.get("stream", True)),
                     streaming_interval=float(req.get("streaming_interval", 0.16)),
