@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.359] - 2026-12-09
+
+Document sublayer `branch` `AlphaEdit` vs. CoT thermostat steering tradeoffs, reproducible sidecar builders, bundled settings-only starter presets, and frontend live steering / decoding-visibility flows across the engineering wiki (`docs/wiki/{providers_architecture,frontend_core}.md`, `docs/wiki/frontend/{chat-model-and-settings,models-and-config}.md`, `docs/project/CURRENT.md`):
+- Updated `docs/wiki/providers_architecture.md` (§1.2 `GenerationChunk` `decoding` field and §4 weight-patch / sidecar guidance) explaining why sublayer `branch` `AlphaEdit` weight patches outperform post-layer residual thermostats on multi-stream Hyper-Connection + hybrid recurrent GDN/QSA models and linking [`scripts/build_qwen4_alphaedit_patch.py`](./scripts/build_qwen4_alphaedit_patch.py) and [`scripts/build_tts_prosody_pack.py`](./scripts/build_tts_prosody_pack.py).
+- Added §3.5 (*Decoding Modifiers & Live Model Steering*) and `--bundled` settings-only preset sync documentation to `docs/wiki/frontend_core.md`, and updated the Chat and Models flow maps (`docs/wiki/frontend/{chat-model-and-settings,models-and-config}.md`) to cover `buildWeightPatchPanel`, `buildCotThermostatPanel`, `buildPrefixSnapshotPanel`, `.chat__decoding-chip` (`activeDecodingSummary`), and per-reply `formatDecodingStats` audit stamps.
+
 ## [2.0.358] - 2026-12-09
 
 Add `X-Audio-Voice-Cache` response telemetry and intra-clause `prosody_end` trajectories on `POST /v1/audio/speech`, plus a live `--arm audio` smoke suite and engine-classifier audio exclusion (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/{audio_api,audio_router,audio_runtime,audio_worker}.py`, `tests/helpers/engines.py`, `tests/smoke/{run.py,README.md}`, `docs/{frontend_v3_spec,api_integration,project/CURRENT}.md`, `docs/wiki/providers_architecture.md`, `tests/unit/{test_audio,test_engine_classifier}.py`, `tests/contract/test_audio_api.py`):
