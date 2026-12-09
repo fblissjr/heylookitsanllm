@@ -7,7 +7,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from .schema.embeddings import request_limits
+from .schema.embeddings import MAX_VIDEO_WINDOWS, request_limits
 
 EMBEDDING_GEMMA2 = {"mlx": "embedding_gemma2", "gguf": "gemma-embedding2"}
 # Published Matryoshka training contract, not inferred from the hidden width.
@@ -224,7 +224,13 @@ def _video_windows(provider, root, modalities, *, is_ane: bool = False, ane_max_
         video_soft_tokens = int(video.get("max_soft_tokens") or 140)
         ane_budget = max(1, (ane_max_tokens - 64) // max(1, video_soft_tokens + 2))
         effective_frames = min(max_frames, ane_budget)
-    return {"max_seconds": effective_frames / fps, "sampling": ["fps", "content"], "default_sampling": "fps"}
+    return {
+        "max_seconds": effective_frames / fps,
+        "sampling": ["fps", "content"],
+        "default_sampling": "fps",
+        "supports_stride": True,
+        "max_windows": MAX_VIDEO_WINDOWS,
+    }
 
 
 def gguf_embedding_profile(config):

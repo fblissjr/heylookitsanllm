@@ -260,3 +260,115 @@ def test_content_picker_keeps_anchors_and_finds_a_brief_event():
     short_win = plan(short_times, 3.0, 32.0, "content", 1.0, 32, short_frames)
     assert len(short_win) == 1 and len(short_win[0][2]) == 3
     assert any(1.25 <= short_times[s] < 1.75 for s in short_win[0][2])
+
+    # Overlapping stride (32s window, 16s stride over 64s -> 3 windows, zero redundant [48, 64) tail)
+    # captures a boundary-straddling event at 31.8..32.3s inside the middle (16..48s) window.
+    from heylook_llm.providers.video_windows import embed_windows, window_ranges
+    from types import SimpleNamespace
+
+    assert window_ranges(64.0, 32.0, 16.0) == [(0.0, 32.0), (16.0, 48.0), (32.0, 64.0)]
+    assert window_ranges(50.0, 32.0, 16.0) == [(0.0, 32.0), (16.0, 48.0), (32.0, 50.0)]
+    assert window_ranges(10.5, 32.0, 16.0) == [(0.0, 10.5)]
+
+    b_frames = np.zeros((len(times), 16, 16, 3), dtype=np.uint8)
+    b_frames[(times >= 31.75) & (times <= 32.25)] = 255
+    overlap = plan(times, 64.0, 32.0, "content", 1.0, 32, b_frames, stride=16.0)
+    assert [(w[0], w[1]) for w in overlap] == [(0.0, 32.0), (16.0, 48.0), (32.0, 64.0)]
+    mid_times = [times[s] for s in overlap[1][2]]
+    assert any(31.75 <= t <= 32.25 for t in mid_times)
+
+    # Strict VideoWindows validation rejects non-positive and boolean stride values.
+    for bad in ({"stride": 0}, {"stride": -4.0}, {"stride": True}, {"seconds": True}):
+        with pytest.raises(ValidationError):
+            VideoWindows(**bad)
+
+    # Runaway tiny stride (> MAX_VIDEO_WINDOWS) fails closed before running model forwards.
+    fake_vp = SimpleNamespace(
+        fps=1.0,
+        max_frames=32,
+        _decode_video=lambda path, sampler: (
+            np.zeros((1, 8, 8, 3), dtype=np.uint8),
+            SimpleNamespace(duration=600.0, fps=30.0, total_num_frames=18000),
+        ),
+    )
+    fake_proc = SimpleNamespace(
+        video_processor=fake_vp,
+        apply_chat_template=lambda msgs, **kw: "<vid>",
+    )
+    fake_provider = SimpleNamespace(processor=fake_proc, context_length=8192)
+    with pytest.raises(ValueError, match="max_windows"):
+        embed_windows(
+            fake_provider,
+            "",
+            {"path": "/tmp/v.mp4", "windows": {"seconds": 32.0, "stride": 1.0, "sampling": "fps"}},
+            lambda: None,
+            lambda n: RuntimeError(n),
+            lambda inp: (_ for _ in ()).throw(AssertionError("forward must not run when max_windows exceeded")),
+        )
+
+
+def test_embedding_gemma2_tf5_processor_shim_builds_processor_without_global_mutation(tmp_path):
+    pytest.importorskip("mlx_vlm")
+    from types import SimpleNamespace
+    from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+    from heylook_llm.providers.mlx_embeddings import _load_embedding_gemma2_tf5
+    from mlx_vlm.models.embedding_gemma2.image_processing_embedding_gemma2 import (
+        EmbeddingGemma2ImageProcessor,
+    )
+    from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
+        EmbeddingGemma2Processor,
+    )
+    from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+        EmbeddingGemma2VideoProcessor,
+    )
+
+    class _StubTok(PreTrainedTokenizerBase):
+        image_token_id = 10
+        boi_token = "<boi>"
+        eoi_token = "<eoi>"
+        image_token = "<img>"
+        audio_token_id = 11
+        audio_token = "<aud>"
+        boa_token = "<boa>"
+        eoa_token = "<eoa>"
+
+        def __init__(self):
+            self.chat_template = "{{ messages }}"
+
+        def add_special_tokens(self, d, **kw):
+            return 1
+
+        def convert_tokens_to_ids(self, s):
+            return 12
+
+    attached = []
+    fake_model = SimpleNamespace(attach_processor=lambda p: attached.append(p))
+    before_dict_keys = set(EmbeddingGemma2Processor.__dict__.keys())
+
+    with (
+        patch("mlx_vlm.utils.get_model_path", return_value=tmp_path),
+        patch("mlx_vlm.utils.load_model", return_value=fake_model),
+        patch.object(
+            EmbeddingGemma2Processor,
+            "get_processor_dict",
+            return_value=({"image_seq_length": 280, "audio_seq_length": 280, "audio_ms_per_token": 40}, {}),
+        ),
+        patch.object(
+            EmbeddingGemma2Processor,
+            "_get_arguments_from_pretrained",
+            return_value=[
+                Gemma4AudioFeatureExtractor(),
+                EmbeddingGemma2ImageProcessor(),
+                _StubTok(),
+                EmbeddingGemma2VideoProcessor(),
+            ],
+        ),
+    ):
+        model, proc = _load_embedding_gemma2_tf5(str(tmp_path))
+
+    assert model is fake_model
+    assert isinstance(proc, EmbeddingGemma2Processor)
+    assert proc.chat_template == "{{ messages }}"
+    assert attached == [proc]
+    assert set(EmbeddingGemma2Processor.__dict__.keys()) == before_dict_keys

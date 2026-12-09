@@ -1044,14 +1044,20 @@ image, audio and video blocks. A list of items is a batch of independent vectors
 Media sources are HTTP(S) URLs or base64 (`data` instead of `url`). Video embeds
 visual frames; include a separate audio block for its soundtrack.
 
-To search inside a long video, add `"windows": {}` to its block (MLX models only;
-check `engine.embedding.video_windows`). The row keeps its whole-video `embedding`
-and adds `windows: [{start, end, frame_times, embedding}]`, one vector per window
-of at most 32 s for EmbeddingGemma 2. Rank windows against a query to find the
-moment, and seek to its `start`. Frames inside a window are chosen at the model's
-fixed rate (`"fps"`) by default; pass `"sampling": "content"` to keep evenly spaced
-anchors plus the frames that differ most from them within the window's frame budget,
-which catches brief moments a fixed 1 fps grid steps over.
+To search inside a long video, add `"windows": {}` (or e.g.
+`"windows": {"seconds": 32, "stride": 16, "sampling": "content"}` for overlapping
+sliding windows) to its block (MLX and CoreAI ANE models; check
+`engine.embedding.video_windows` for `max_seconds`, `supports_stride`, and `max_windows`).
+The row keeps its whole-video `embedding` and adds
+`windows: [{start, end, frame_times, embedding}]`, one vector per window of at most
+`max_seconds` (32 s on MLX EmbeddingGemma 2; clamped to the compiled text bucket on
+CoreAI ANE) advancing by `stride` seconds (`stride` defaults to `seconds` and stops once a
+window reaches the clip end without a redundant truncated tail; exceeding `max_windows`
+answers `400`). Rank windows against a query to find the moment, and seek to its `start`.
+Frames inside a window are chosen at the model's fixed rate (`"fps"`) by default; pass
+`"sampling": "content"` to keep evenly spaced anchors plus the frames that differ most
+from them within the window's frame budget, which catches brief moments a fixed 1 fps grid
+steps over.
 A windowed item holds only that video. A video block is capped at 256 MiB (image
 and audio blocks at 32 MiB; 256 MiB of media per request), so a very long or
 high-bitrate video may need re-encoding before upload.
@@ -1100,9 +1106,26 @@ Multipart form upload (`file` RIFF/WAVE up to 32 MiB, `model`, optional
   "text": "...",
   "language": "en",
   "duration_s": 2.14,
-  "performance": { "latency_ms": 180.0, "rtf": 0.084, "model": "<id>" }
+  "performance": { "latency_ms": 180.0, "rtf": 0.084, "model": "<id>" },
+  "acoustics": {
+    "rms_db": -22.4,
+    "peak_db": -4.1,
+    "voiced_s": 1.62,
+    "voiced_ratio": 0.76,
+    "pause_ratio": 0.24,
+    "f0_median_hz": 178.5,
+    "f0_iqr_st": 3.2,
+    "hf_lf_db": -9.8,
+    "words_per_sec": 3.09
+  }
 }
 ```
+
+`acoustics` reports stateless physical measurements extracted directly from the
+uploaded WAV in parallel across both MLX and CoreAI ANE STT (with zero session
+or speaker state; callers compare against their own rolling per-caller baseline
+if desired). On silent or unvoiced speech (such as pure whispers),
+`f0_median_hz` and `f0_iqr_st` are `null`.
 
 Echoes `X-Request-ID`; `DELETE /v1/requests/{id}` cancels in-flight MLX and
 CoreAI ANE transcriptions (`409`/`499`). Unknown model is `404`; non-STT model

@@ -16,8 +16,11 @@ are mlx-vlm internals; tests/contract/test_mlxvlm_surface.py pins them.
 """
 import copy
 import logging
+import math
 
 import numpy as np
+
+from heylook_llm.schema.embeddings import MAX_VIDEO_WINDOWS
 
 CONTENT_CANDIDATE_FPS = 4.0   # candidate rate for content sampling (results_v3: picks 0.5 s events)
 SUPPRESSION_RADIUS = 1        # candidates around a chosen frame that cannot also be chosen
@@ -51,11 +54,33 @@ def pick_content(frames, times, lo, hi, max_frames, fps=1.0):
     return sorted(int(idx[j]) for j in chosen)
 
 
-def plan(times, duration, seconds, sampling, fps, max_frames, frames=None):
-    """[(start, end, positions)] for consecutive windows; empty windows are skipped."""
-    out = []
-    for lo in np.arange(0.0, duration, seconds):
+def window_ranges(duration: float, seconds: float, stride: float | None = None) -> list[tuple[float, float]]:
+    """[(start, end)] across ``duration``; stops once a window reaches ``duration``."""
+    eff_stride = seconds if stride is None else stride
+    if not (
+        duration > 0
+        and seconds > 0
+        and eff_stride > 0
+        and math.isfinite(duration)
+        and math.isfinite(seconds)
+        and math.isfinite(eff_stride)
+    ):
+        return []
+    ranges: list[tuple[float, float]] = []
+    lo = 0.0
+    while lo < duration - 1e-6:
         hi = min(lo + seconds, duration)
+        ranges.append((float(lo), float(hi)))
+        if hi >= duration - 1e-6:
+            break
+        lo += eff_stride
+    return ranges
+
+
+def plan(times, duration, seconds, sampling, fps, max_frames, frames=None, stride=None):
+    """[(start, end, positions)] for planned windows; empty windows are skipped."""
+    out = []
+    for lo, hi in window_ranges(float(duration), float(seconds), float(stride) if stride is not None else None):
         sel = (pick_content(frames, times, lo, hi, max_frames, fps=fps) if sampling == "content"
                else pick_fps(times, lo, hi, fps, max_frames))
         sel = [s for s in sel if lo <= times[s] < hi] or sel
@@ -70,7 +95,9 @@ def embed_windows(provider, prompt, part, check_cancel, too_long, forward):
     vp = proc.video_processor
     fps, max_frames = float(vp.fps), int(vp.max_frames)
     options = part["windows"]
-    seconds = options.get("seconds") or max_frames / fps
+    seconds = float(options.get("seconds") or (max_frames / fps))
+    raw_stride = options.get("stride")
+    stride = float(raw_stride) if raw_stride is not None else None
     sampling = options.get("sampling") or "fps"
     rate = CONTENT_CANDIDATE_FPS if sampling == "content" else fps
 
@@ -80,6 +107,12 @@ def embed_windows(provider, prompt, part, check_cancel, too_long, forward):
     # Metadata first (one frame), then one window's frames at a time: memory is
     # bounded by a window's candidates, never by the length of the video.
     _, metadata = decode([0])
+    ranges = window_ranges(float(metadata.duration), seconds, stride)
+    if len(ranges) > MAX_VIDEO_WINDOWS:
+        raise ValueError(
+            f"video windows count ({len(ranges)}) exceeds max_windows ({MAX_VIDEO_WINDOWS}); "
+            "increase windows.stride or windows.seconds"
+        )
     step = max(1, int(round(metadata.fps / rate)))
     candidates = np.arange(0, metadata.total_num_frames, step)
     candidate_times = candidates / metadata.fps
@@ -87,9 +120,8 @@ def embed_windows(provider, prompt, part, check_cancel, too_long, forward):
         {"role": "user", "content": [{"type": "video"}]}]
     text = proc.apply_chat_template(messages, tokenize=False)      # the template's own rendering
     windows, tokens = [], 0
-    for lo in np.arange(0.0, metadata.duration, seconds):
+    for lo, hi in ranges:
         check_cancel()
-        hi = min(lo + seconds, metadata.duration)
         in_window = candidates[(candidate_times >= lo) & (candidate_times < hi)]
         if not len(in_window):
             continue

@@ -396,7 +396,34 @@ def test_transcriptions_wire_contract_and_validation(audio_env):
     assert body["duration_s"] == 0.25
     assert set(body["performance"]) == {"latency_ms", "rtf", "model"}
     assert body["performance"]["model"] == "parakeet-tdt-0.6b-v3"
+    assert set(body["acoustics"]) == {
+        "rms_db",
+        "peak_db",
+        "voiced_s",
+        "voiced_ratio",
+        "pause_ratio",
+        "f0_median_hz",
+        "f0_iqr_st",
+        "hf_lf_db",
+        "words_per_sec",
+    }
+    assert body["acoustics"]["f0_median_hz"] == pytest.approx(440.0, abs=8.0)
+    assert body["acoustics"]["words_per_sec"] > 0.0
     assert llm_calls == []
+
+    # Silent WAV returns null f0_median_hz / f0_iqr_st (never fabricated 0.0 Hz)
+    silent_wav = encode_wav_bytes(np.zeros((4000,), dtype=np.float32), 16000)
+    res_sil = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("silence.wav", silent_wav, "audio/wav")},
+        data={"model": "parakeet-tdt-0.6b-v3"},
+    )
+    assert res_sil.status_code == 200, res_sil.text
+    ac_sil = res_sil.json()["acoustics"]
+    assert ac_sil["pause_ratio"] == 1.0
+    assert ac_sil["voiced_ratio"] == 0.0
+    assert ac_sil["f0_median_hz"] is None
+    assert ac_sil["f0_iqr_st"] is None
 
     # Non-WAV bytes rejected with 422
     bad = client.post(

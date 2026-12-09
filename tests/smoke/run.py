@@ -1254,8 +1254,9 @@ def audio_arm_checks(server: str, r: Report, pinned_ids: list[str], load_timeout
         except Exception:
             tr_json = {}
         perf = _dict(tr_json.get("performance"))
+        acoustics = _dict(tr_json.get("acoustics"))
         r.check(
-            f"audio: STT transcription ({stt_id}) -> 200 + performance envelope",
+            f"audio: STT transcription ({stt_id}) -> 200 + performance & acoustics envelope",
             st_tr == 200
             and tr_hdrs.get("x-request-id") == stt_req_id
             and isinstance(tr_json.get("text"), str)
@@ -1264,7 +1265,10 @@ def audio_arm_checks(server: str, r: Report, pinned_ids: list[str], load_timeout
             and float(tr_json.get("duration_s", 0.0)) > 0.0
             and perf.get("model") == stt_id
             and isinstance(perf.get("latency_ms"), (int, float))
-            and math.isfinite(float(perf.get("latency_ms", -1.0))),
+            and math.isfinite(float(perf.get("latency_ms", -1.0)))
+            and isinstance(acoustics.get("rms_db"), (int, float))
+            and math.isfinite(float(acoustics.get("rms_db", 0.0)))
+            and isinstance(acoustics.get("pause_ratio"), (int, float)),
             f"status={st_tr} hdr_req={tr_hdrs.get('x-request-id')!r} body={tr_raw[:240]!r}",
         )
 

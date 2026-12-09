@@ -42,13 +42,17 @@ and run as padded forwards, chunked so rows times the longest row stays within
 one context; each row's own length comes from its attention mask, so token
 counts and the context refusal match a single-item request. Items with media
 run one forward each, after trailing patch slots that no image or frame uses are
-cut from the processor's padded grid (the tower masks them anyway). At load, heylook binds its
-own row gather in place of the Gemma 4 vision tower's one-hot position lookup on
-that model instance (bit-identical; a contract test pins it to the upstream method). A video block that asks for
-`windows` also gets one vector per consecutive window (`providers/video_windows.py`):
-heylook passes its own frame sampler to mlx-vlm's decoder, picks frames per window
-(the model's own fixed `fps` rate by default, or `"content"` mode's 1 fps anchors
-plus outlier frames up to a duration-scaled `min(max_frames, max(2, ceil((hi - lo) * fps)))`
+cut from the processor's padded grid (the tower masks them anyway). At load, `providers/mlx_embeddings.py`
+routes `EmbeddingGemma2Processor` through its own `get_processor_dict` / `_get_arguments_from_pretrained`
+construction when `transformers >= 5.0` replaces that hook with `_resolve_subprocessors` (standing down
+automatically once upstream `mlx-vlm` defines `from_pretrained` or `_resolve_subprocessors`, with zero
+global class mutation), and binds heylook's row gather in place of the Gemma 4 vision tower's one-hot
+position lookup on that model instance (bit-identical; a contract test pins it to the upstream method). A video block that asks for
+`windows` also gets one vector per consecutive or sliding window (`providers/video_windows.py`, with parity in CoreAI ANE):
+`stride` defaults to `seconds` (stopping once a window reaches the clip end without a redundant truncated tail,
+and refusing requests whose window count exceeds `engine.embedding.video_windows.max_windows`); heylook passes
+its own frame sampler to mlx-vlm's decoder, picks frames per window (the model's own fixed `fps` rate by default,
+or `"content"` mode's 1 fps anchors plus outlier frames up to a duration-scaled `min(max_frames, max(2, ceil((hi - lo) * fps)))`
 budget), and feeds the decoded frames back with upstream sampling off; the whole-video vector
 stays upstream's. llama-server samples video itself, so gguf refuses windows. GGUF launches its existing llama-server process
 in embedding mode with mean pooling and a non-causal batch covering the context;

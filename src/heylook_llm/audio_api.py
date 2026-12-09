@@ -22,6 +22,7 @@ from typing import Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
+from .audio_acoustics import analyze_wav_acoustics, finalize_acoustics_with_transcript
 from .audio_models import (
     DEFAULT_TTS_STREAMING_INTERVAL_S,
     DEFAULT_VOICE_ALIASES,
@@ -46,6 +47,7 @@ from .schema.audio import (
     MAX_STT_AUDIO_BYTES,
     AudioRefSource,
     SpeechRequest,
+    TranscriptionAcoustics,
     TranscriptionPerformance,
     TranscriptionResponse,
     VoiceDeleteResponse,
@@ -168,12 +170,15 @@ async def create_transcription(
     )
     try:
         with track_request(request_id, abort):
-            result = await stt_router.transcribe(
-                request_id=request_id,
-                model_id=model,
-                model_path=model_path,
-                wav_bytes=raw,
-                language=(language.strip() or None) if isinstance(language, str) else None,
+            result, raw_acoustics = await asyncio.gather(
+                stt_router.transcribe(
+                    request_id=request_id,
+                    model_id=model,
+                    model_path=model_path,
+                    wav_bytes=raw,
+                    language=(language.strip() or None) if isinstance(language, str) else None,
+                ),
+                asyncio.to_thread(analyze_wav_acoustics, raw),
             )
     except AudioWorkerError as exc:
         err_ms = (time.perf_counter() - started) * 1000.0
@@ -257,14 +262,25 @@ async def create_transcription(
         },
     )
 
+    transcript_text = str(result.get("text", ""))
+    final_acoustics = finalize_acoustics_with_transcript(
+        raw_acoustics,
+        transcript_text=transcript_text,
+        duration_s=duration_s,
+    )
     body = TranscriptionResponse(
-        text=str(result.get("text", "")),
+        text=transcript_text,
         language=str(result.get("language", language or "en")),
         duration_s=duration_s,
         performance=TranscriptionPerformance(
             latency_ms=latency_ms,
             rtf=rtf,
             model=model,
+        ),
+        acoustics=(
+            TranscriptionAcoustics(**final_acoustics)
+            if final_acoustics is not None
+            else None
         ),
     )
     return Response(

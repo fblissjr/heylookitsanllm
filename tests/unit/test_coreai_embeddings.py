@@ -133,6 +133,8 @@ def test_embedding_info_distinguishes_standalone_ane_vs_mlx_checkpoint(tmp_path:
     assert ane_info["max_input_tokens"] == ANE_GEMMA2_CONTEXT
     assert ane_info["modalities"] == ["text", "image", "video", "audio"]
     assert ane_info["video_windows"]["max_seconds"] == 6.0
+    assert ane_info["video_windows"]["supports_stride"] is True
+    assert ane_info["video_windows"]["max_windows"] == 256
     assert "Retrieval-query" in ane_info["prompts"]
     assert "Classification" in ane_info["prompts"]
 
@@ -143,6 +145,8 @@ def test_embedding_info_distinguishes_standalone_ane_vs_mlx_checkpoint(tmp_path:
     assert "compute" not in mlx_info
     assert mlx_info["max_input_tokens"] == GEMMA2_CONTEXT
     assert mlx_info["video_windows"]["max_seconds"] == 32.0
+    assert mlx_info["video_windows"]["supports_stride"] is True
+    assert mlx_info["video_windows"]["max_windows"] == 256
 
     # Fixed-shape [1, 512, 513] metadata.json derives max_input_tokens=512 and 3.0s windows.
     (ane_dir / "coreml" / "EmbeddingGemma2TextANE.mlmodelc" / "metadata.json").write_text(

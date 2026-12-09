@@ -1517,3 +1517,83 @@ class TestQwen3TTSFastPath:
         assert e_s2n is not None
         assert float(np.linalg.norm(np.asarray(s_s2n[8]))) > 0.0
         assert float(np.linalg.norm(np.asarray(e_s2n[8]))) == pytest.approx(0.0)
+
+
+class TestTranscriptionAcoustics:
+    def test_stateless_wav_acoustics_across_silence_voiced_whisper_sweep_and_pauses(self):
+        from heylook_llm.audio_acoustics import (
+            analyze_wav_acoustics,
+            finalize_acoustics_with_transcript,
+        )
+
+        sr = 16000
+        dur = 1.0
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+        # 1. Pure silence -> pause_ratio=1.0, voiced_ratio=0.0, null F0 & spectral tilt.
+        silent_wav = encode_wav_bytes(np.zeros_like(t), sr)
+        ac_sil = analyze_wav_acoustics(silent_wav, transcript_text="")
+        assert ac_sil is not None
+        assert ac_sil["rms_db"] == -100.0
+        assert ac_sil["peak_db"] == -100.0
+        assert ac_sil["voiced_s"] == 0.0
+        assert ac_sil["voiced_ratio"] == 0.0
+        assert ac_sil["pause_ratio"] == 1.0
+        assert ac_sil["f0_median_hz"] is None
+        assert ac_sil["f0_iqr_st"] is None
+        assert ac_sil["hf_lf_db"] is None
+        assert ac_sil["words_per_sec"] == 0.0
+
+        # 2. Steady 180 Hz voiced harmonic signal -> accurate F0, tight IQR, negative hf_lf_db.
+        f0_true = 180.0
+        voiced_sig = (
+            0.45 * np.sin(2.0 * np.pi * f0_true * t)
+            + 0.22 * np.sin(2.0 * np.pi * 2.0 * f0_true * t)
+            + 0.10 * np.sin(2.0 * np.pi * 3.0 * f0_true * t)
+        ).astype(np.float32)
+        ac_v = analyze_wav_acoustics(encode_wav_bytes(voiced_sig, sr), transcript_text="hello world today")
+        assert ac_v is not None
+        assert ac_v["pause_ratio"] < 0.05
+        assert ac_v["voiced_ratio"] > 0.90
+        assert ac_v["voiced_s"] > 0.85
+        assert ac_v["f0_median_hz"] == pytest.approx(f0_true, abs=2.5)
+        assert ac_v["f0_iqr_st"] is not None and ac_v["f0_iqr_st"] < 0.25
+        assert ac_v["hf_lf_db"] is not None and ac_v["hf_lf_db"] < -15.0
+        assert ac_v["words_per_sec"] == pytest.approx(3.0, rel=0.15)
+
+        # 3. Unvoiced high-frequency breathy whisper (band-limited 2.8..5.8 kHz noise):
+        #    active speech (low pause_ratio), zero voicing (f0=None), positive hf_lf_db!
+        rng = np.random.default_rng(42)
+        noise = rng.standard_normal(t.size)
+        spec = np.fft.rfft(noise)
+        freqs = np.fft.rfftfreq(t.size, d=1.0 / sr)
+        spec[(freqs < 2800.0) | (freqs > 5800.0)] = 0.0
+        whisper_sig = np.fft.irfft(spec, n=t.size).astype(np.float32)
+        whisper_sig = 0.25 * (whisper_sig / max(float(np.max(np.abs(whisper_sig))), 1e-6))
+        ac_w = analyze_wav_acoustics(encode_wav_bytes(whisper_sig, sr), transcript_text="keep quiet")
+        assert ac_w is not None
+        assert ac_w["pause_ratio"] < 0.15
+        assert ac_w["voiced_ratio"] < 0.10
+        assert ac_w["f0_median_hz"] is None
+        assert ac_w["f0_iqr_st"] is None
+        assert ac_w["hf_lf_db"] is not None and ac_w["hf_lf_db"] > 10.0
+
+        # 4. Expressive pitch sweep (140 Hz -> 260 Hz) -> non-trivial semitone IQR (> 3 st).
+        phase = 2.0 * np.pi * (140.0 * t + 0.5 * (260.0 - 140.0) * (t * t) / dur)
+        sweep_sig = (0.4 * np.sin(phase) + 0.15 * np.sin(2.0 * phase)).astype(np.float32)
+        ac_sw = analyze_wav_acoustics(encode_wav_bytes(sweep_sig, sr))
+        assert ac_sw is not None
+        assert ac_sw["f0_median_hz"] is not None and 175.0 <= ac_sw["f0_median_hz"] <= 225.0
+        assert ac_sw["f0_iqr_st"] is not None and ac_sw["f0_iqr_st"] > 3.0
+
+        # 5. Utterance with 50% middle pause + 48 kHz upload decimation + finalize helper.
+        sr_hi = 48000
+        t_hi = np.linspace(0.0, 1.2, int(sr_hi * 1.2), endpoint=False, dtype=np.float32)
+        paused = (0.4 * np.sin(2.0 * np.pi * 200.0 * t_hi)).astype(np.float32)
+        paused[(t_hi >= 0.3) & (t_hi < 0.9)] = 0.0
+        ac_p = analyze_wav_acoustics(encode_wav_bytes(paused, sr_hi))
+        fin_p = finalize_acoustics_with_transcript(ac_p, transcript_text="wait right here", duration_s=1.2)
+        assert fin_p is not None
+        assert 0.35 <= fin_p["pause_ratio"] <= 0.65
+        assert fin_p["f0_median_hz"] == pytest.approx(200.0, abs=3.0)
+        assert fin_p["words_per_sec"] > 3.0

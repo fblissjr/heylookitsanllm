@@ -1,9 +1,10 @@
 """One embedding item is one vector, including when it contains mixed media."""
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 MAX_ITEMS = 16
+MAX_VIDEO_WINDOWS = 256
 MAX_MEDIA_BYTES = 32 * 1024 * 1024            # image and audio blocks
 MAX_VIDEO_BYTES = 256 * 1024 * 1024           # video blocks: windowing decodes one window at a time (v2.0.235)
 MAX_REQUEST_MEDIA_BYTES = 256 * 1024 * 1024
@@ -50,16 +51,20 @@ class EmbeddingText(BaseModel):
 
 
 class VideoWindows(BaseModel):
-    """Opt-in: also embed a video as consecutive windows, one vector each.
+    """Opt-in: also embed a video as windows across time, one vector each.
 
     ``seconds`` omitted means the longest window the model trained on (the
     engine reports it as ``engine.embedding.video_windows.max_seconds``).
+    ``stride`` omitted defaults to ``seconds`` (non-overlapping consecutive
+    windows); setting ``stride < seconds`` produces overlapping windows (for
+    example ``seconds=32, stride=16``) up to ``max_windows``.
     ``sampling`` picks frames inside a window: ``fps`` (the default) takes
     frames at the model's own rate; ``content`` keeps evenly spaced anchors
     plus the frames that differ most from them within the window's frame budget.
     """
     model_config = ConfigDict(extra="forbid")
-    seconds: float | None = Field(default=None, gt=0)
+    seconds: StrictFloat | StrictInt | None = Field(default=None, gt=0)
+    stride: StrictFloat | StrictInt | None = Field(default=None, gt=0)
     sampling: Literal["content", "fps"] = "fps"
 
 

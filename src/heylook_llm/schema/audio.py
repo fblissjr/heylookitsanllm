@@ -157,11 +157,24 @@ class TranscriptionPerformance(BaseModel):
     model: str
 
 
+class TranscriptionAcoustics(BaseModel):
+    rms_db: float
+    peak_db: float
+    voiced_s: float
+    voiced_ratio: float
+    pause_ratio: float
+    f0_median_hz: Optional[float] = Field(default=None)
+    f0_iqr_st: Optional[float] = Field(default=None)
+    hf_lf_db: Optional[float] = Field(default=None)
+    words_per_sec: Optional[float] = Field(default=None)
+
+
 class TranscriptionResponse(BaseModel):
     text: str
     language: str
     duration_s: float
     performance: TranscriptionPerformance
+    acoustics: Optional[TranscriptionAcoustics] = Field(default=None)
 
 
 class VoiceRegisterResponse(BaseModel):
