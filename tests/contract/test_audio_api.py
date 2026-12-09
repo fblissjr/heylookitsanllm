@@ -632,3 +632,115 @@ def test_voices_refuses_symlinks(audio_env, tmp_path):
     r_del = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/sneaky")
     assert r_del.status_code == 400
     assert outside.is_file()
+
+
+def test_custom_voice_with_base_donor_supports_voice_registry_instruct_and_builtin_guard(audio_env):
+    client, stub_audio, fake_llm_router, _ = audio_env
+    base_dir = Path(
+        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-Base-bf16").config.model_path
+    )
+    cv_dir = Path(
+        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16").config.model_path
+    )
+
+    # Wire matching 2048-dim speaker_encoder metadata on Base + CustomVoice so donor discovery activates.
+    (base_dir / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_tts",
+        "tts_model_type": "base",
+        "sample_rate": 24000,
+        "speaker_encoder_config": {"enc_dim": 2048, "sample_rate": 24000},
+        "talker_config": {"hidden_size": 2048, "spk_id": {}},
+    }))
+    (base_dir / "model.safetensors").write_bytes(b"stub")
+    (base_dir / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"speaker_encoder.fc.weight": "model.safetensors"},
+    }))
+    (cv_dir / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_tts",
+        "tts_model_type": "custom_voice",
+        "tts_model_size": "1b7",
+        "sample_rate": 24000,
+        "talker_config": {"hidden_size": 2048, "spk_id": {"Vivian": [0], "Ryan": [1]}},
+    }))
+
+    # 1. GET /v1/models now advertises BOTH voice_cloning and tts_instruct on CustomVoice!
+    rows = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    cv_row = rows["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"]
+    assert cv_row["capabilities"] == ["tts", "tts_streaming", "voice_cloning", "tts_instruct"]
+    assert cv_row["engine"]["audio"]["supports_ref_audio"] is True
+    assert cv_row["engine"]["audio"]["supports_instruct"] is True
+    assert cv_row["engine"]["audio"]["speaker_encoder_source"] == "sibling_base"
+
+    wav = _make_wav(duration_s=0.4, sr=24000)
+
+    # 2. Built-in speaker names cannot be overwritten or deleted (case-insensitive).
+    for reserved in ("Ryan", "ryan", "VIVIAN"):
+        r_bad = client.post(
+            "/v1/audio/voices",
+            files={"file": ("r.wav", wav, "audio/wav")},
+            data={"model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", "name": reserved},
+        )
+        assert r_bad.status_code == 422, r_bad.text
+        assert "reserved by a built-in speaker" in r_bad.json()["detail"]
+
+    r_del_builtin = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16/ryan")
+    assert r_del_builtin.status_code == 422
+    assert "built-in speaker" in r_del_builtin.json()["detail"]
+
+    # 3. Register custom voice on CustomVoice -> merges into engine.audio.voices without hijacking 'default'.
+    r_reg = client.post(
+        "/v1/audio/voices",
+        files={"file": ("dirk.wav", wav, "audio/wav")},
+        data={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "name": "dirk_vd_e7c3db",
+            "ref_text": "Ohhh hey there!",
+        },
+    )
+    assert r_reg.status_code == 201, r_reg.text
+
+    rows_after = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    cv_audio = rows_after["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"]["engine"]["audio"]
+    assert cv_audio["voices"] == [
+        "Ryan",
+        "Vivian",
+        "dirk_vd_e7c3db",
+    ]
+    assert cv_audio["builtin_voices"] == ["Ryan", "Vivian"]
+    assert cv_audio["registered_voices"] == ["dirk_vd_e7c3db"]
+
+    # 4. Synthesize with cloned voice + instruct on CustomVoice -> forwards ref_audio_path + instruct!
+    r_speak = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Wait, don't open that door yet.",
+            "voice": "dirk_vd_e7c3db",
+            "instruct": "Speak in a hushed conspiratorial whisper.",
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert r_speak.status_code == 200, r_speak.text
+    assert stub_audio.last_speech_kwargs["speaker"] is None
+    assert stub_audio.last_speech_kwargs["ref_audio_path"].endswith("dirk_vd_e7c3db.wav")
+    assert stub_audio.last_speech_kwargs["instruct"] == "Speak in a hushed conspiratorial whisper."
+
+    # 5. Built-in default speaker still resolves cleanly alongside registered custom voices.
+    r_def = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Built-in default check.",
+            "voice": "default",
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert r_def.status_code == 200, r_def.text
+    assert stub_audio.last_speech_kwargs["speaker"] == "Ryan"
+    assert stub_audio.last_speech_kwargs["ref_audio_path"] is None
+
+    # 6. Delete custom voice succeeds cleanly.
+    r_del = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16/dirk_vd_e7c3db")
+    assert r_del.status_code == 200, r_del.text

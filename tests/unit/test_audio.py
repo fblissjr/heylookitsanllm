@@ -962,3 +962,190 @@ class TestQwen3TTSFastPath:
         assert vd_calls[0]["speaker"] is None
         assert vd_calls[0]["instruct"]
         assert vd_calls[0]["first_chunk_frames"] == 1
+
+    def test_custom_voice_donor_discovery_and_dim_guard(self, tmp_path):
+        from heylook_llm.audio_models import resolve_qwen3_speaker_encoder_source
+
+        audio_root = tmp_path / "audio"
+        cv = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            tts_model_type="custom_voice",
+            speakers=["Vivian", "Ryan"],
+        )
+        cv_cfg = json.loads((cv / "config.json").read_text())
+        cv_cfg["talker_config"]["hidden_size"] = 2048
+        (cv / "config.json").write_text(json.dumps(cv_cfg))
+
+        # 1. No sibling Base and no sidecar -> supports_ref_audio is False.
+        assert resolve_qwen3_speaker_encoder_source(cv) is None
+        cinfo0 = audio_info("mlx", {"model_path": str(cv)})
+        assert cinfo0 is not None and cinfo0["supports_ref_audio"] is False
+
+        # 2. Mismatched 0.6B Base (enc_dim=1024 vs hidden_size=2048) is rejected.
+        base_0b6 = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-0.6B-Base-bf16",
+            tts_model_type="base",
+        )
+        b0_cfg = json.loads((base_0b6 / "config.json").read_text())
+        b0_cfg["speaker_encoder_config"] = {"enc_dim": 1024, "sample_rate": 24000}
+        (base_0b6 / "config.json").write_text(json.dumps(b0_cfg))
+        (base_0b6 / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"speaker_encoder.fc.weight": "model.safetensors"}})
+        )
+        assert resolve_qwen3_speaker_encoder_source(cv) is None
+
+        # 3. Matching 1.7B Base (enc_dim=2048) unlocks voice_cloning + tts_instruct on CustomVoice.
+        base_1b7 = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            tts_model_type="base",
+        )
+        b1_cfg = json.loads((base_1b7 / "config.json").read_text())
+        b1_cfg["speaker_encoder_config"] = {"enc_dim": 2048, "sample_rate": 24000}
+        (base_1b7 / "config.json").write_text(json.dumps(b1_cfg))
+        (base_1b7 / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"speaker_encoder.fc.weight": "model.safetensors"}})
+        )
+
+        donor = resolve_qwen3_speaker_encoder_source(cv)
+        assert donor is not None
+        assert donor["source"] == "sibling_base"
+        cinfo1 = audio_info("mlx", {"model_path": str(cv)})
+        assert cinfo1 is not None
+        assert cinfo1["supports_ref_audio"] is True
+        assert cinfo1["supports_instruct"] is True
+        assert cinfo1["speaker_encoder_source"] == "sibling_base"
+        assert str(tmp_path) not in json.dumps(cinfo1)
+        assert audio_capabilities(cinfo1) == [
+            "tts",
+            "tts_streaming",
+            "voice_cloning",
+            "tts_instruct",
+        ]
+
+        # 4. Sidecar <cv>/speaker_encoder/model.safetensors takes precedence and stays hidden from ModelImporter.
+        sc_dir = cv / "speaker_encoder"
+        sc_dir.mkdir()
+        sc_meta = json.dumps({
+            "speaker_encoder.fc.weight": {"dtype": "BF16", "shape": [2, 1, 2], "data_offsets": [0, 8]}
+        }).encode("utf-8")
+        (sc_dir / "model.safetensors").write_bytes(
+            len(sc_meta).to_bytes(8, "little") + sc_meta + (b"\x00" * 8)
+        )
+        (sc_dir / "config.json").write_text(json.dumps({"enc_dim": 2048, "sample_rate": 24000}))
+        donor_sc = resolve_qwen3_speaker_encoder_source(cv)
+        assert donor_sc is not None and donor_sc["source"] == "sidecar"
+        imported_ids = sorted(e["id"] for e in ModelImporter().scan_directory(str(audio_root)))
+        assert "speaker_encoder" not in imported_ids
+
+    def test_custom_voice_clone_keeps_consistent_xvector_path_and_invalidates_all_caches(self, tmp_path):
+        from types import SimpleNamespace
+        from heylook_llm.audio_runtime import (
+            PreparedVoiceCache,
+            TalkerPrefixCache,
+            make_speaker_embed_key,
+        )
+
+        ref_wav = tmp_path / "dirk.wav"
+        ref_wav.write_bytes(_make_wav_bytes(0.1, 24000))
+
+        custom_calls: list[dict] = []
+        icl_called = False
+
+        class _GraftedCustomVoiceStub:
+            sample_rate = 24000
+            supported_speakers = ["ryan"]
+            speaker_encoder = object()
+            config = SimpleNamespace(tts_model_type="custom_voice", tts_model_size="1b7")
+
+            def __init__(self):
+                self._heylook_voice_cache = PreparedVoiceCache(max_entries=8)
+                self._heylook_speaker_embed_cache = PreparedVoiceCache(max_entries=8)
+                self._heylook_prefix_cache = TalkerPrefixCache(max_entries=8)
+
+            def _heylook_generate_icl_cached(self, **kwargs):
+                nonlocal icl_called
+                icl_called = True
+                raise AssertionError("CustomVoice must not flip to ICL when instruct is None")
+
+            def _heylook_generate_custom_voice_cached(self, **kwargs):
+                custom_calls.append(kwargs)
+                skey = kwargs.get("speaker_cache_key")
+                assert skey is not None
+                if self._heylook_speaker_embed_cache.get(skey) is None:
+                    self._heylook_speaker_embed_cache.put(
+                        skey, {"speaker_embed": "vec", "ref_audio_path": str(ref_wav.resolve())}
+                    )
+                pkey = ("custom_voice_clone", repr(skey), kwargs.get("language"), kwargs.get("instruct") or "")
+                hit = self._heylook_prefix_cache.get(pkey) is not None
+                if not hit:
+                    self._heylook_prefix_cache.put(
+                        pkey, {"kv_snaps": [], "ref_audio_path": str(ref_wav.resolve())}
+                    )
+
+                def _gen():
+                    yield SimpleNamespace(audio=np.ones((1920,), dtype=np.float32) * 0.1)
+
+                return hit, _gen()
+
+        stub = _GraftedCustomVoiceStub()
+        engine = AudioWorkerEngine()
+        engine._models["cv-clone"] = {
+            "model": stub,
+            "model_path": "/virtual/cv-clone",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="heylook-cv-clone-") as td:
+            sock_path = os.path.join(td, "w.sock")
+            srv = _AudioUnixServer(sock_path, engine)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                def _speak(req_id: str, instruct: str | None) -> dict:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5.0)
+                        s.connect(sock_path)
+                        send_json_sync(s, FRAME_JSON, {
+                            "op": "speech",
+                            "request_id": req_id,
+                            "model_id": "cv-clone",
+                            "model_path": "/virtual/cv-clone",
+                            "text": "Wait here.",
+                            "speaker": None,
+                            "ref_audio_path": str(ref_wav),
+                            "ref_text": "Stored VoiceDesign transcript.",
+                            "instruct": instruct,
+                            "response_format": "pcm",
+                            "stream": True,
+                            "streaming_interval": 0.16,
+                        })
+                        assert recv_frame_sync(s)[0] == FRAME_JSON
+                        while True:
+                            ft, pl = recv_frame_sync(s)
+                            if ft == FRAME_DONE:
+                                return json.loads(pl)
+
+                # Turn 1: [neutral] (instruct=None, ref_text present) -> MUST stay on x-vector custom_fast!
+                m1 = _speak("c1", None)
+                # Turn 1 clause 2: [neutral] -> prefix_hit!
+                m2 = _speak("c2", None)
+                # Turn 2: [whisper] (instruct set) -> x-vector custom_fast (prefix_miss for new mood)
+                m3 = _speak("c3", "Speak in a hushed whisper.")
+                assert icl_called is False
+                assert len(custom_calls) == 3
+                assert m1["voice_cache"] == "prefix_miss"
+                assert m2["voice_cache"] == "prefix_hit"
+                assert m3["voice_cache"] == "prefix_miss"
+                assert len(stub._heylook_speaker_embed_cache) == 1
+                assert len(stub._heylook_prefix_cache) == 2
+
+                # Invalidate voice clears both SpeakerEmbedCache and TalkerPrefixCache entries for ref_wav!
+                removed = engine.invalidate_voice("cv-clone", str(ref_wav))
+                assert removed == 3
+                assert len(stub._heylook_speaker_embed_cache) == 0
+                assert len(stub._heylook_prefix_cache) == 0
+                assert make_speaker_embed_key(ref_audio_path=str(ref_wav), ref_audio_sha256=None) is not None
+            finally:
+                srv.shutdown()
+                srv.server_close()

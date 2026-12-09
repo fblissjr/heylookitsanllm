@@ -249,15 +249,17 @@ class AudioWorkerEngine:
             return False
 
     def invalidate_voice(self, model_id: str, ref_audio_path: str) -> int:
-        """Drop any cached voice tensors for ``ref_audio_path`` on ``model_id``."""
+        """Drop any cached voice/prefix tensors for ``ref_audio_path`` on ``model_id``."""
         with self._state_lock:
             entry = self._models.get(model_id)
         if entry is None:
             return 0
-        vcache = getattr(entry.get("model"), "_heylook_voice_cache", None)
-        if vcache is None or not hasattr(vcache, "invalidate_path"):
-            return 0
-        removed = int(vcache.invalidate_path(ref_audio_path))
+        model = entry.get("model")
+        removed = 0
+        for attr in ("_heylook_voice_cache", "_heylook_speaker_embed_cache", "_heylook_prefix_cache"):
+            cache = getattr(model, attr, None)
+            if cache is not None and hasattr(cache, "invalidate_path"):
+                removed += int(cache.invalidate_path(ref_audio_path))
         logging.info(
             "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
             model_id, ref_audio_path, removed,
@@ -319,7 +321,7 @@ class AudioWorkerEngine:
             model = tts_load(model_path)
             sample_rate = int(getattr(model, "sample_rate", 24000) or 24000)
             try:
-                bind_qwen3_tts_runtime(model)
+                bind_qwen3_tts_runtime(model, model_path=model_path)
             except Exception:
                 logging.warning("[AUDIO-WORKER] Qwen3-TTS runtime overlay failed; using stock", exc_info=True)
         else:
@@ -404,13 +406,13 @@ class AudioWorkerEngine:
                             finally:
                                 if hasattr(gen, "close"):
                                     gen.close()
-                            # For Base voice-cloning checkpoints, also pre-compile
-                            # speaker_encoder and speech_tokenizer.encode Metal kernels.
-                            if tts_type == "base" or (not speakers and getattr(model, "speaker_encoder", None) is not None):
-                                sr = entry["sample_rate"]
-                                spk_enc = getattr(model, "speaker_encoder", None)
-                                if spk_enc is not None and callable(getattr(model, "extract_speaker_embedding", None)):
-                                    mx.eval(model.extract_speaker_embedding(mx.zeros((sr // 2,), dtype=mx.float32)))
+                            # Pre-compile speaker_encoder whenever present (both Base and
+                            # grafted CustomVoice), and speech_tokenizer.encode on Base ICL.
+                            sr = entry["sample_rate"]
+                            spk_enc = getattr(model, "speaker_encoder", None)
+                            if spk_enc is not None and callable(getattr(model, "extract_speaker_embedding", None)):
+                                mx.eval(model.extract_speaker_embedding(mx.zeros((sr // 2,), dtype=mx.float32)))
+                            if tts_type == "base" or (not speakers and spk_enc is not None):
                                 st = getattr(model, "speech_tokenizer", None)
                                 if st is not None and getattr(st, "has_encoder", False):
                                     mx.eval(st.encode(mx.zeros((1, 1, sr // 2), dtype=mx.float32)))
@@ -621,6 +623,7 @@ class AudioWorkerEngine:
                         sample_rate = entry["sample_rate"]
 
                         from heylook_llm.audio_runtime import (
+                            make_speaker_embed_key,
                             make_voice_cache_key,
                             suppress_per_call_clear_cache,
                         )
@@ -647,25 +650,30 @@ class AudioWorkerEngine:
                         if repetition_penalty is not None:
                             gen_kwargs["repetition_penalty"] = float(repetition_penalty)
 
-                        # Use cached PreparedVoice + eager 1-frame chunk-1 path when
-                        # Base ICL cloning is bound, or cached TalkerPrefixCache +
-                        # compiled 15-step code predictor on CustomVoice / VoiceDesign.
+                        # Use cached PreparedVoice + eager 1-frame chunk-1 path on Base
+                        # ICL checkpoints, and consistent x-vector (A1a) + TalkerPrefixCache
+                        # + compiled 15-step code predictor on CustomVoice / VoiceDesign
+                        # (even when CustomVoice uses a cloned ref_audio with empty instruct).
                         voice_cache_state = "na"
+                        tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
                         icl_fast = getattr(model, "_heylook_generate_icl_cached", None)
                         use_cached_icl = (
-                            callable(icl_fast)
+                            tts_type not in ("custom_voice", "voice_design")
+                            and callable(icl_fast)
                             and effective_ref_path is not None
                             and ref_text is not None
                             and speaker is None
                             and instruct is None
                         )
                         custom_fast = getattr(model, "_heylook_generate_custom_voice_cached", None)
-                        tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
                         use_cached_custom = (
                             not use_cached_icl
                             and callable(custom_fast)
-                            and effective_ref_path is None
                             and tts_type in ("custom_voice", "voice_design")
+                            and (
+                                effective_ref_path is None
+                                or getattr(model, "speaker_encoder", None) is not None
+                            )
                         )
 
                         def _open_gen():
@@ -693,18 +701,25 @@ class AudioWorkerEngine:
                                     voice_cache_state = "hit" if hit else "miss"
                                     return g
                             if use_cached_custom:
-                                hit, g = custom_fast(
-                                    text=text,
-                                    speaker=speaker,
-                                    language=language or "auto",
-                                    instruct=instruct,
-                                    temperature=temperature,
-                                    top_p=top_p,
-                                    repetition_penalty=repetition_penalty,
-                                    stream=stream,
-                                    streaming_interval=float(streaming_interval),
-                                    first_chunk_frames=1,
-                                )
+                                custom_kwargs: dict[str, Any] = {
+                                    "text": text,
+                                    "speaker": speaker,
+                                    "language": language or "auto",
+                                    "instruct": instruct,
+                                    "temperature": temperature,
+                                    "top_p": top_p,
+                                    "repetition_penalty": repetition_penalty,
+                                    "stream": stream,
+                                    "streaming_interval": float(streaming_interval),
+                                    "first_chunk_frames": 1,
+                                }
+                                if effective_ref_path is not None:
+                                    custom_kwargs["ref_audio_src"] = effective_ref_path
+                                    custom_kwargs["speaker_cache_key"] = make_speaker_embed_key(
+                                        ref_audio_path=ref_audio_path,
+                                        ref_audio_sha256=ref_sha256,
+                                    )
+                                hit, g = custom_fast(**custom_kwargs)
                                 voice_cache_state = "prefix_hit" if hit else "prefix_miss"
                                 return g
                             return model.generate(**gen_kwargs)

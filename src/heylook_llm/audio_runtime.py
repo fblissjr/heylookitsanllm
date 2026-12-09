@@ -12,8 +12,12 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+import hashlib
+import json
 import logging
 import os
+from pathlib import Path
+import struct
 import time
 import types
 from typing import Any, Iterator, Optional
@@ -351,6 +355,23 @@ def make_voice_cache_key(
     return None
 
 
+def make_speaker_embed_key(
+    *,
+    ref_audio_path: Optional[str],
+    ref_audio_sha256: Optional[str],
+) -> Optional[tuple[Any, ...]]:
+    """Build a transcript-independent cache key for an x-vector speaker embedding."""
+    if ref_audio_path:
+        try:
+            st = os.stat(ref_audio_path)
+            return ("file", os.path.abspath(ref_audio_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return ("file", os.path.abspath(ref_audio_path), 0, 0)
+    if ref_audio_sha256:
+        return ("sha256", ref_audio_sha256)
+    return None
+
+
 class PreparedVoiceCache:
     """Bounded LRU cache holding pre-computed voice-cloning tensors & vocoder state."""
 
@@ -479,6 +500,16 @@ class TalkerPrefixCache:
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
+
+    def invalidate_path(self, ref_audio_path: str) -> int:
+        """Evict any cached Talker prefix states derived from ``ref_audio_path``."""
+        target = os.path.abspath(ref_audio_path)
+        removed = 0
+        for key, val in list(self._entries.items()):
+            if isinstance(val, dict) and val.get("ref_audio_path") == target:
+                self._entries.pop(key, None)
+                removed += 1
+        return removed
 
     def clear(self) -> None:
         self._entries.clear()
@@ -730,10 +761,140 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
     return _run
 
 
-def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
+def _load_safetensors_speaker_encoder_tensors(shard_paths: list[str]) -> dict[str, Any]:
+    """Read only ``speaker_encoder.*`` slices from safetensors shard(s) into MLX arrays.
+
+    Seeks directly via the 8-byte safetensors header so grafting from a 3.85 GB
+    sibling ``Base`` checkpoint reads only ~23 MB of ECAPA-TDNN weights off disk.
+    """
+    import mlx.core as mx
+    import numpy as np
+
+    tensors: dict[str, Any] = {}
+    for shard in shard_paths:
+        with open(shard, "rb") as f:
+            header_len = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(header_len))
+            base_offset = 8 + header_len
+            has_prefixed = any(k.startswith("speaker_encoder.") for k in header if k != "__metadata__")
+            for key, meta in header.items():
+                if key == "__metadata__":
+                    continue
+                if has_prefixed and not key.startswith("speaker_encoder."):
+                    continue
+                norm_key = key if key.startswith("speaker_encoder.") else f"speaker_encoder.{key}"
+                start, end = meta["data_offsets"]
+                dtype_name = str(meta["dtype"]).upper()
+                shape = tuple(int(d) for d in meta["shape"])
+                f.seek(base_offset + int(start))
+                raw = f.read(int(end) - int(start))
+                if dtype_name == "BF16":
+                    arr_u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape)
+                    tensors[norm_key] = mx.array(arr_u16).view(mx.bfloat16)
+                elif dtype_name == "F16":
+                    arr_f16 = np.frombuffer(raw, dtype=np.float16).reshape(shape)
+                    tensors[norm_key] = mx.array(arr_f16)
+                elif dtype_name == "F32":
+                    arr_f32 = np.frombuffer(raw, dtype=np.float32).reshape(shape)
+                    tensors[norm_key] = mx.array(arr_f32)
+                else:
+                    raise ValueError(f"Unsupported speaker_encoder tensor dtype {dtype_name!r} for {key}")
+    return tensors
+
+
+def _maybe_graft_custom_voice_speaker_encoder(
+    model: Any,
+    model_path: Optional[str],
+) -> dict[str, Any]:
+    """Attach ECAPA-TDNN ``speaker_encoder`` onto a ``CustomVoice`` checkpoint when available."""
+    tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
+    if tts_type != "custom_voice":
+        return {"grafted": False}
+    if getattr(model, "speaker_encoder", None) is not None:
+        return {"grafted": False, "source": "bundled"}
+
+    eff_path = model_path or getattr(getattr(model, "config", None), "model_path", None)
+    if not eff_path:
+        return {"grafted": False, "reason": "no_model_path"}
+
+    from heylook_llm.audio_models import resolve_qwen3_speaker_encoder_source
+
+    donor = resolve_qwen3_speaker_encoder_source(Path(str(eff_path)).expanduser())
+    if donor is None:
+        return {"grafted": False, "reason": "no_donor"}
+
+    try:
+        import mlx.core as mx
+        from mlx_audio.tts.models.qwen3_tts.config import (
+            Qwen3TTSSpeakerEncoderConfig,
+            filter_dict_for_dataclass,
+        )
+        from mlx_audio.tts.models.qwen3_tts.speaker_encoder import Qwen3TTSSpeakerEncoder
+
+        cfg_kwargs = filter_dict_for_dataclass(
+            Qwen3TTSSpeakerEncoderConfig,
+            dict(donor.get("speaker_encoder_config") or {}),
+        )
+        spk_cfg = Qwen3TTSSpeakerEncoderConfig(**cfg_kwargs)
+        spk_enc = Qwen3TTSSpeakerEncoder(spk_cfg)
+        raw_weights = _load_safetensors_speaker_encoder_tensors(list(donor["shard_paths"]))
+        if not raw_weights:
+            return {"grafted": False, "reason": "empty_donor_weights"}
+        sanitized = Qwen3TTSSpeakerEncoder.sanitize(raw_weights)
+        spk_enc.load_weights(list(sanitized.items()), strict=True)
+        mx.eval(spk_enc.parameters())
+        spk_enc.eval()
+        model.speaker_encoder = spk_enc
+        return {
+            "grafted": True,
+            "source": donor["source"],
+            "tensors": len(sanitized),
+            "enc_dim": int(spk_cfg.enc_dim),
+        }
+    except Exception as exc:
+        logger.warning(
+            "[AUDIO-RUNTIME] CustomVoice speaker_encoder graft skipped: %s",
+            exc,
+            exc_info=True,
+        )
+        return {"grafted": False, "reason": str(exc)}
+
+
+def _derive_target_speaker_norm(model: Any) -> Optional[float]:
+    """Derive mean L2 norm of built-in ``CustomVoice`` speaker rows from ``codec_embedding``."""
+    try:
+        import mlx.core as mx
+
+        cfg = getattr(getattr(model, "config", None), "talker_config", None)
+        spk_map = getattr(cfg, "spk_id", None)
+        if not isinstance(spk_map, dict) or not spk_map:
+            return None
+        row_ids: list[int] = []
+        for val in spk_map.values():
+            if isinstance(val, (list, tuple)) and val:
+                row_ids.append(int(val[0]))
+            elif isinstance(val, int):
+                row_ids.append(int(val))
+        if not row_ids:
+            return None
+        emb_mod = model.talker.get_input_embeddings()
+        rows = emb_mod(mx.array(row_ids, dtype=mx.int32)).astype(mx.float32)
+        norms = mx.linalg.norm(rows, axis=-1)
+        mean_norm = float(mx.mean(norms).item())
+        return mean_norm if mean_norm > 0.0 else None
+    except Exception:
+        logger.debug("[AUDIO-RUNTIME] Could not derive target speaker norm", exc_info=True)
+        return None
+
+
+def bind_qwen3_tts_runtime(
+    model: Any,
+    *,
+    model_path: Optional[str] = None,
+) -> dict[str, Any]:
     """Attach ``PreparedVoiceCache``, ``TalkerPrefixCache``, compiled 15-step
-    code predictor, and eager chunk-1 streaming to Qwen3-TTS (Base, CustomVoice,
-    and VoiceDesign).
+    code predictor, eager chunk-1 streaming, and ``CustomVoice`` 1-DoF
+    shell-normalized ``speaker_encoder`` cloning to Qwen3-TTS.
 
     Stands down cleanly on non-Qwen3-TTS or mock models.
     """
@@ -765,9 +926,15 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         return {"applied": False, "reason": str(exc)}
 
     voice_cache = PreparedVoiceCache(max_entries=32)
+    speaker_embed_cache = PreparedVoiceCache(max_entries=64)
     prefix_cache = TalkerPrefixCache(max_entries=96)
     model._heylook_voice_cache = voice_cache
+    model._heylook_speaker_embed_cache = speaker_embed_cache
     model._heylook_prefix_cache = prefix_cache
+
+    graft_info = _maybe_graft_custom_voice_speaker_encoder(model, model_path)
+    target_speaker_norm = _derive_target_speaker_norm(model)
+    model._heylook_target_speaker_norm = target_speaker_norm
 
     # Pre-allocate static suppress_tokens list + GPU index tensor once on the model.
     talker_cfg = getattr(getattr(model, "config", None), "talker_config", None)
@@ -909,22 +1076,68 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         static_embeds_box.update(vals)
         return static_embeds_box
 
+    def _get_or_prepare_custom_voice_speaker_embed(
+        *,
+        ref_audio_src: Any,
+        speaker_cache_key: Optional[tuple[Any, ...]],
+    ) -> tuple[Any, str, Optional[str], bool]:
+        """Extract and 1-DoF shell-normalize (``A1a``) a speaker vector for ``CustomVoice``."""
+        if getattr(model, "speaker_encoder", None) is None:
+            raise ValueError("CustomVoice speaker_encoder is not available for voice cloning")
+
+        ref_path_meta: Optional[str] = None
+        if speaker_cache_key and len(speaker_cache_key) >= 2 and speaker_cache_key[0] == "file":
+            ref_path_meta = str(speaker_cache_key[1])
+
+        if speaker_cache_key is not None:
+            digest = hashlib.sha256(repr(speaker_cache_key).encode("utf-8")).hexdigest()[:24]
+            voice_token = f"clone:{digest}"
+            cached_spk = speaker_embed_cache.get(speaker_cache_key)
+            if cached_spk is not None:
+                return cached_spk["speaker_embed"], voice_token, ref_path_meta, True
+        else:
+            voice_token = ""
+
+        ref_audio_mx = load_audio(ref_audio_src, sample_rate=model.sample_rate)
+        raw_emb = model.extract_speaker_embedding(ref_audio_mx).astype(mx.float32)
+        if target_speaker_norm is not None and target_speaker_norm > 0.0:
+            raw_norm = mx.linalg.norm(raw_emb, axis=-1, keepdims=True)
+            scaled_emb = raw_emb * (float(target_speaker_norm) / mx.maximum(raw_norm, 1e-6))
+        else:
+            scaled_emb = raw_emb
+        target_dtype = model.talker.get_input_embeddings().weight.dtype
+        spk_emb = scaled_emb.astype(target_dtype)
+        mx.eval(spk_emb)
+
+        if speaker_cache_key is not None:
+            speaker_embed_cache.put(
+                speaker_cache_key,
+                {"speaker_embed": spk_emb, "ref_audio_path": ref_path_meta},
+            )
+        return spk_emb, voice_token, ref_path_meta, False
+
     def _get_or_prepare_talker_prefix(
         *,
         mode: str,
         speaker: Optional[str],
         language: str,
         instruct: Optional[str],
+        custom_speaker_embed: Optional[Any] = None,
+        voice_cache_token: Optional[str] = None,
+        ref_audio_path_meta: Optional[str] = None,
     ) -> tuple[dict[str, Any], bool]:
+        key_speaker = voice_cache_token if voice_cache_token else speaker
+        use_cache = not (custom_speaker_embed is not None and not voice_cache_token)
         key = make_talker_prefix_key(
             mode=mode,
-            speaker=speaker,
+            speaker=key_speaker,
             language=language,
             instruct=instruct,
         )
-        cached = prefix_cache.get(key)
-        if cached is not None:
-            return cached, True
+        if use_cache:
+            cached = prefix_cache.get(key)
+            if cached is not None:
+                return cached, True
 
         cfg = model.config.talker_config
         st = _get_static_embeds()
@@ -933,9 +1146,11 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         codec_embed_suffix = st["codec_suffix"]
         role_embed = st["role_embed"]
 
-        speaker_embed = None
-        if speaker and speaker.lower() in (cfg.spk_id or {}):
-            spk_ids = mx.array([[cfg.spk_id[speaker.lower()]]])
+        speaker_embed = custom_speaker_embed
+        if speaker_embed is None and speaker and speaker.lower() in (cfg.spk_id or {}):
+            raw_spk_id = cfg.spk_id[speaker.lower()]
+            spk_id_int = int(raw_spk_id[0]) if isinstance(raw_spk_id, (list, tuple)) else int(raw_spk_id)
+            spk_ids = mx.array([[spk_id_int]])
             speaker_embed = model.talker.get_input_embeddings()(spk_ids)
 
         language_id = None
@@ -944,6 +1159,7 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
                 language_id = cfg.codec_language_id[language.lower()]
         if (
             language.lower() in ("chinese", "auto")
+            and custom_speaker_embed is None
             and speaker
             and speaker.lower() in (cfg.spk_is_dialect or {})
             and cfg.spk_is_dialect[speaker.lower()]
@@ -992,17 +1208,22 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
         p_cache = model.talker.make_cache()
         model.talker(prefix_embeds, mask="causal", cache=p_cache)
         kv_snaps = snapshot_talker_kv_cache(p_cache)
-        entry = {
+        entry: dict[str, Any] = {
             "kv_snaps": kv_snaps,
             "prefix_tokens": int(prefix_embeds.shape[1]),
         }
-        prefix_cache.put(key, entry)
+        if ref_audio_path_meta is not None:
+            entry["ref_audio_path"] = ref_audio_path_meta
+        if use_cache:
+            prefix_cache.put(key, entry)
         return entry, False
 
     def _generate_custom_voice_cached(
         *,
         text: str,
-        speaker: Optional[str],
+        speaker: Optional[str] = None,
+        ref_audio_src: Optional[Any] = None,
+        speaker_cache_key: Optional[tuple[Any, ...]] = None,
         language: str = "auto",
         instruct: Optional[str] = None,
         temperature: Optional[float] = None,
@@ -1016,14 +1237,26 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
     ) -> tuple[bool, Iterator[Any]]:
         tts_type = str(getattr(model.config, "tts_model_type", "") or "").lower()
         tts_size = str(getattr(model.config, "tts_model_size", "") or "").lower()
+        custom_spk_emb = None
+        voice_token: Optional[str] = None
+        ref_path_meta: Optional[str] = None
+
         if tts_type == "custom_voice":
-            if not speaker or speaker.lower() not in [s.lower() for s in model.supported_speakers]:
-                raise ValueError(
-                    f"Speaker '{speaker}' not supported. Available: {model.supported_speakers}"
-                )
             if tts_size == "0b6":
                 instruct = None
-            mode = "custom_voice"
+            if ref_audio_src is not None:
+                speaker = None
+                mode = "custom_voice_clone"
+                custom_spk_emb, voice_token, ref_path_meta, _ = _get_or_prepare_custom_voice_speaker_embed(
+                    ref_audio_src=ref_audio_src,
+                    speaker_cache_key=speaker_cache_key,
+                )
+            else:
+                if not speaker or speaker.lower() not in [s.lower() for s in model.supported_speakers]:
+                    raise ValueError(
+                        f"Speaker '{speaker}' not supported. Available: {model.supported_speakers}"
+                    )
+                mode = "custom_voice"
         elif tts_type == "voice_design":
             if not instruct:
                 raise ValueError("VoiceDesign model requires 'instruct' to describe the voice")
@@ -1046,6 +1279,9 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
             speaker=speaker,
             language=language,
             instruct=instruct,
+            custom_speaker_embed=custom_spk_emb,
+            voice_cache_token=voice_token,
+            ref_audio_path_meta=ref_path_meta,
         )
 
         def _gen() -> Iterator[Any]:
@@ -1485,11 +1721,12 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
                 )
             elif not stream and generated_codes:
                 codes_all = mx.stack(generated_codes, axis=1)
-                codes_for_decoder = mx.transpose(codes_all, (0, 2, 1))
-                full_codes = mx.concatenate([ref_codes, codes_for_decoder], axis=2)
+                # speech_tokenizer.encode returns [B, Q, T_ref]; decode expects [B, T_total, Q].
+                ref_codes_btq = mx.transpose(ref_codes, (0, 2, 1))
+                full_codes = mx.concatenate([ref_codes_btq, codes_all], axis=1)
                 full_wav, _ = model.speech_tokenizer.decode(full_codes)
-                ref_len = ref_codes.shape[2]
-                total_len = full_codes.shape[2]
+                ref_len = ref_codes_btq.shape[1]
+                total_len = full_codes.shape[1]
                 cut = int(ref_len / max(total_len, 1) * full_wav.shape[-1])
                 audio = full_wav[0, cut:]
                 mx.eval(audio)
@@ -1515,9 +1752,13 @@ def bind_qwen3_tts_runtime(model: Any) -> dict[str, Any]:
     info = {
         "applied": True,
         "voice_cache": True,
+        "speaker_embed_cache": True,
         "prefix_cache": True,
         "compiled_code_predictor": compiled_code_predictor is not None,
         "suppress_preallocated": model._heylook_suppress_tokens is not None,
+        "speaker_encoder_grafted": bool(graft_info.get("grafted")),
+        "speaker_encoder_source": graft_info.get("source"),
+        "target_speaker_norm": round(target_speaker_norm, 4) if target_speaker_norm else None,
     }
     model._heylook_audio_runtime = info
     logger.info("[AUDIO-RUNTIME] Qwen3-TTS overlay bound: %s", info)

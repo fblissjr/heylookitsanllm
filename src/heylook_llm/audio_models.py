@@ -213,6 +213,143 @@ def _qwen3_builtin_speakers(cfg: dict) -> list[str]:
     return []
 
 
+def qwen3_builtin_speakers(model_dir: Path) -> list[str]:
+    """Return sorted built-in speaker names declared in ``<model_dir>/config.json``."""
+    return _qwen3_builtin_speakers(_read_json(model_dir / "config.json"))
+
+
+def _safetensors_has_prefix(path: Path, prefix: str) -> bool:
+    """Inspect only the 8-byte + JSON safetensors header for keys matching ``prefix``."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(8)
+            if len(head) < 8:
+                return False
+            header_len = int.from_bytes(head, "little", signed=False)
+            if header_len <= 0 or header_len > 32 * 1024 * 1024:
+                return False
+            meta = json.loads(f.read(header_len).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return False
+    return isinstance(meta, dict) and any(
+        isinstance(k, str) and k.startswith(prefix) for k in meta.keys()
+    )
+
+
+def _donor_speaker_encoder_shards(
+    donor_dir: Path,
+    donor_cfg: dict,
+    *,
+    required_enc_dim: int,
+) -> Optional[tuple[list[str], dict[str, Any]]]:
+    """Locate safetensors shard(s) holding ``speaker_encoder.*`` in ``donor_dir``."""
+    spk_cfg = donor_cfg.get("speaker_encoder_config")
+    if not isinstance(spk_cfg, dict):
+        return None
+    enc_dim = int(spk_cfg.get("enc_dim") or 0)
+    if required_enc_dim > 0 and enc_dim != required_enc_dim:
+        return None
+
+    index_data = _read_json(donor_dir / "model.safetensors.index.json")
+    weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+    if isinstance(weight_map, dict):
+        shards = sorted({
+            str(shard_name)
+            for key, shard_name in weight_map.items()
+            if str(key).startswith("speaker_encoder.") and shard_name
+        })
+        if shards and all((donor_dir / s).is_file() for s in shards):
+            return [str(donor_dir / s) for s in shards], spk_cfg
+
+    single = donor_dir / "model.safetensors"
+    if single.is_file() and _safetensors_has_prefix(single, "speaker_encoder."):
+        return [str(single)], spk_cfg
+    return None
+
+
+def resolve_qwen3_speaker_encoder_source(
+    model_dir: Path,
+    cfg: Optional[dict] = None,
+) -> Optional[dict[str, Any]]:
+    """Resolve ``speaker_encoder`` weights for a Qwen3-TTS checkpoint (no MLX imports).
+
+    Checks in deterministic order:
+    1. ``bundled``: ``speaker_encoder_config`` and ``speaker_encoder.*`` weights in ``model_dir``.
+    2. ``sidecar``: ``<model_dir>/speaker_encoder/model.safetensors`` (+ optional ``config.json``).
+    3. ``sibling_base``: a sibling Qwen3-TTS ``base`` checkpoint in ``model_dir.parent`` whose
+       ``speaker_encoder_config.enc_dim`` matches ``talker_config.hidden_size``.
+    """
+    eff_cfg = cfg if isinstance(cfg, dict) else _read_json(model_dir / "config.json")
+    if not _is_qwen3_tts_config(eff_cfg):
+        return None
+
+    talker_cfg = eff_cfg.get("talker_config") if isinstance(eff_cfg.get("talker_config"), dict) else {}
+    required_dim = int(talker_cfg.get("hidden_size") or 0)
+
+    bundled = _donor_speaker_encoder_shards(model_dir, eff_cfg, required_enc_dim=required_dim)
+    if bundled is not None:
+        shards, spk_cfg = bundled
+        return {
+            "source": "bundled",
+            "shard_paths": shards,
+            "speaker_encoder_config": spk_cfg,
+        }
+
+    sidecar_weights = model_dir / "speaker_encoder" / "model.safetensors"
+    has_sidecar = sidecar_weights.is_file() and _safetensors_has_prefix(
+        sidecar_weights, "speaker_encoder."
+    )
+    if has_sidecar:
+        sc_cfg = _read_json(model_dir / "speaker_encoder" / "config.json")
+        if not sc_cfg:
+            sc_cfg = {
+                "enc_dim": required_dim or 2048,
+                "sample_rate": int(eff_cfg.get("sample_rate") or 24000),
+            }
+        sc_dim = int(sc_cfg.get("enc_dim") or 0)
+        if required_dim <= 0 or sc_dim == required_dim:
+            return {
+                "source": "sidecar",
+                "shard_paths": [str(sidecar_weights)],
+                "speaker_encoder_config": sc_cfg,
+            }
+
+    parent = model_dir.parent
+    try:
+        siblings = sorted(parent.iterdir(), key=lambda p: p.name.lower()) if parent.is_dir() else []
+    except OSError:
+        siblings = []
+    try:
+        resolved_self = model_dir.resolve()
+    except OSError:
+        resolved_self = model_dir
+
+    for sib in siblings:
+        if not sib.is_dir():
+            continue
+        try:
+            if sib.resolve() == resolved_self:
+                continue
+        except OSError:
+            if sib == model_dir:
+                continue
+        sib_cfg = _read_json(sib / "config.json")
+        if not _is_qwen3_tts_config(sib_cfg):
+            continue
+        if str(sib_cfg.get("tts_model_type") or "").lower() != "base":
+            continue
+        donor = _donor_speaker_encoder_shards(sib, sib_cfg, required_enc_dim=required_dim)
+        if donor is not None:
+            shards, spk_cfg = donor
+            return {
+                "source": "sibling_base",
+                "shard_paths": shards,
+                "speaker_encoder_config": spk_cfg,
+            }
+
+    return None
+
+
 def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
     """Return public ``engine.audio`` metadata for an STT or TTS checkpoint, or None.
 
@@ -285,22 +422,30 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
         sample_rate = int(cfg.get("sample_rate") or 24000)
         builtin_speakers = _qwen3_builtin_speakers(cfg)
         file_voices = discover_named_voices(root)
-        # Preserve deterministic voice list: server-side named voices + built-in speakers.
+        registered_voices = list(file_voices.keys())
+        # Preserve deterministic voice list: built-in speakers first (so
+        # voices[0] stays the checkpoint's default built-in speaker), followed
+        # by server-side named voices.
         seen: set[str] = set()
         voices: list[str] = []
-        for v in [*file_voices.keys(), *builtin_speakers]:
+        for v in [*builtin_speakers, *registered_voices]:
             key = v.lower()
             if key not in seen:
                 seen.add(key)
                 voices.append(v)
-        supports_ref_audio = tts_model_type == "base"
+        spk_donor = (
+            resolve_qwen3_speaker_encoder_source(root, cfg)
+            if tts_model_type == "custom_voice"
+            else None
+        )
+        supports_ref_audio = tts_model_type == "base" or spk_donor is not None
         # Matches mlx_audio qwen3_tts: VoiceDesign and >=1.7B CustomVoice
         # honour `instruct`; Base and 0.6B checkpoints do not.
         supports_instruct = (
             tts_model_type == "voice_design"
             or (tts_model_type == "custom_voice" and tts_model_size != "0b6")
         )
-        return {
+        out_info: dict[str, Any] = {
             "kind": "tts",
             "architecture": "qwen3_tts",
             "tts_model_type": tts_model_type,
@@ -311,9 +456,14 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supports_ref_audio": supports_ref_audio,
             "supports_instruct": supports_instruct,
             "voices": voices,
+            "builtin_voices": builtin_speakers,
+            "registered_voices": registered_voices,
             "limits": tts_limits(),
             "provenance": "model_files_and_architecture_contract",
         }
+        if spk_donor is not None:
+            out_info["speaker_encoder_source"] = spk_donor["source"]
+        return out_info
 
     return None
 

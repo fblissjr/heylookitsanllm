@@ -28,6 +28,7 @@ from .audio_models import (
     audio_info,
     audio_runtime_available,
     is_coreai_audio,
+    qwen3_builtin_speakers,
     resolve_tts_voice,
     validate_voice_name,
 )
@@ -733,6 +734,12 @@ async def register_voice(
     duration_s = round(float(samples.size) / float(sample_rate), 4)
 
     model_dir = Path(str(cfg["model_path"])).expanduser()
+    builtin_ci = {s.lower() for s in qwen3_builtin_speakers(model_dir)}
+    if clean_name.lower() in builtin_ci:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Voice name {clean_name!r} is reserved by a built-in speaker on {model!r}",
+        )
     voices_dir, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
 
     existed = wav_path.is_file()
@@ -801,6 +808,12 @@ async def delete_voice(model: str, name: str, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     model_dir = Path(str(cfg["model_path"])).expanduser()
+    builtin_ci = {s.lower() for s in qwen3_builtin_speakers(model_dir)}
+    if clean_name.lower() in builtin_ci:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Cannot delete built-in speaker {clean_name!r} on {model!r}",
+        )
     _, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
     if not wav_path.is_file():
         raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found on {model!r}")

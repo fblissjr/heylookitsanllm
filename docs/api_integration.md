@@ -1130,7 +1130,17 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
   `{"type": "url", "url": "https://..."}`, up to 16 MiB — raw local server
   paths are never accepted and return `422`) with optional `ref_text` on
   `voice_cloning` models. Do not combine an explicit non-default `voice` with
-  `ref_audio` (`422`).
+  `ref_audio` (`422`). `Qwen3-TTS` `CustomVoice` (`>=1.7B`) checkpoints paired
+  with a `speaker_encoder` donor (`bundled`, `<model_dir>/speaker_encoder/model.safetensors`,
+  or a dimension-matched sibling `Base` checkpoint; reported in
+  `engine.audio.speaker_encoder_source`) advertise both `voice_cloning` and
+  `tts_instruct`, merge registered `<model_dir>/voices/` after built-in
+  speakers in `engine.audio.voices` (with separate `builtin_voices` and
+  `registered_voices` lists), and run cloned voices consistently through
+  shell-normalized `x_vector_only` speaker embeddings cached per voice across
+  clauses and `instruct` mood changes (so one resident `CustomVoice` model
+  serves both built-in and emotionally steered cloned voices without `Base`
+  model swaps or neutral/emotional ICL cadence jumps).
 - **Style & sampling knobs**: `instruct` (up to 512 chars) is gated on
   `tts_instruct` (`422` if unsupported; required on `voice_design` models).
   Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
@@ -1146,10 +1156,13 @@ never re-send base64 audio:
 
 - `POST /v1/audio/voices` (`multipart/form-data`: `model`, `name` matching
   `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` RIFF/WAVE up to 16 MiB, optional
-  `ref_text`, `overwrite` default `true`). Returns `201` (new) or `200`
-  (overwritten), `409` if `overwrite=false` and the voice exists.
-- `DELETE /v1/audio/voices/{model}/{name}` removes the voice and immediately
-  invalidates cached voice tensors in the audio worker.
+  `ref_text`, `overwrite` default `true`). Rejects names colliding
+  case-insensitively with built-in checkpoint speakers (`422`). Returns `201`
+  (new) or `200` (overwritten), `409` if `overwrite=false` and the voice exists.
+- `DELETE /v1/audio/voices/{model}/{name}` rejects built-in speaker names
+  (`422`), removes the voice files, and immediately invalidates cached ICL,
+  speaker-embedding, and Talker prefix tensors for that voice in the audio
+  worker.
 
 ## Where this still differs from Anthropic's Messages API
 
