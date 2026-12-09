@@ -25,9 +25,10 @@ except ImportError:
 
 
 # Uvicorn defaults to 5 s keep-alive, which tears down idle reverse-proxy and
-# LAN client sockets between conversational turns and risks upstream 502 close
-# races behind 60 s reverse-proxy idle timers.
-UVICORN_TIMEOUT_KEEP_ALIVE = 65
+# LAN client sockets between conversational turns. Exceed Caddy's 2 m (120 s)
+# default reverse_proxy upstream keep-alive idle timer so the proxy closes
+# idle sockets first rather than racing an upstream close.
+UVICORN_TIMEOUT_KEEP_ALIVE = 130
 
 
 def get_api_endpoints(app_instance):

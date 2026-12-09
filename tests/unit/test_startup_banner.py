@@ -54,6 +54,6 @@ class TestUvicornServerConfig:
 
         from heylook_llm import server
 
-        assert server.UVICORN_TIMEOUT_KEEP_ALIVE > 60
+        assert server.UVICORN_TIMEOUT_KEEP_ALIVE > 120
         src = inspect.getsource(server.main)
         assert "timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE" in src

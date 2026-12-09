@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.345] - 2026-12-08
+
+Raise `UVICORN_TIMEOUT_KEEP_ALIVE` from `65` s to `130` s (`src/heylook_llm/server.py`, `tests/unit/test_startup_banner.py`) so `uvicorn` holds idle upstream sockets longer than Caddy's 2-minute (`120` s) default `reverse_proxy` keep-alive timeout.
+
 ## [2.0.344] - 2026-12-08
 
 Raise uvicorn's HTTP keep-alive timeout from the 5 s default to 65 s (`src/heylook_llm/server.py`, `tests/unit/test_startup_banner.py`):
