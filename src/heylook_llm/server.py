@@ -24,6 +24,12 @@ except ImportError:
     HAS_UVLOOP = False
 
 
+# Uvicorn defaults to 5 s keep-alive, which tears down idle reverse-proxy and
+# LAN client sockets between conversational turns and risks upstream 502 close
+# races behind 60 s reverse-proxy idle timers.
+UVICORN_TIMEOUT_KEEP_ALIVE = 65
+
+
 def get_api_endpoints(app_instance):
     """Every ``/v1`` path this app serves, from the OpenAPI schema.
 
@@ -396,6 +402,7 @@ def main():
         log_level=args.log_level.lower(),
         proxy_headers=False,
         timeout_graceful_shutdown=5,
+        timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE,
     )
 
 

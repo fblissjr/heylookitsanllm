@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.344] - 2026-12-08
+
+Raise uvicorn's HTTP keep-alive timeout from the 5 s default to 65 s (`src/heylook_llm/server.py`, `tests/unit/test_startup_banner.py`):
+- Added `UVICORN_TIMEOUT_KEEP_ALIVE = 65` and passed `timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE` to `uvicorn.run()` in `src/heylook_llm/server.py` so idle reverse-proxy and LAN client HTTP/1.1 keep-alive connections stay warm across multi-second conversational turns (and avoid 5 s upstream close races behind 60 s reverse-proxy idle timers).
+
 ## [2.0.343] - 2026-12-08
 
 Add reusable `heylook presets sync` CLI and composable Markdown snippet injection (`src/heylook_llm/preset_sync.py`, `src/heylook_llm/cli.py`, `docs/wiki/architecture_overview.md`, `tests/unit/test_preset_sync.py`):

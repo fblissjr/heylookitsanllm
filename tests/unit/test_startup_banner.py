@@ -45,3 +45,15 @@ class TestEndpointDiscovery:
             "/v1/models",
         } <= published
         assert set(get_api_endpoints(app)) == published
+
+
+@pytest.mark.unit
+class TestUvicornServerConfig:
+    def test_keep_alive_exceeds_default_proxy_idle_window(self):
+        import inspect
+
+        from heylook_llm import server
+
+        assert server.UVICORN_TIMEOUT_KEEP_ALIVE > 60
+        src = inspect.getsource(server.main)
+        assert "timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE" in src
