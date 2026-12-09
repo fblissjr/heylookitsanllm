@@ -175,6 +175,120 @@ def test_weight_patch_handle_live_rescale_and_stock_restore(tmp_path):
     assert float(mx.max(mx.abs(actual_zero.astype(mx.float32) - orig_w.astype(mx.float32))).item()) == 0.0
 
 
+def test_weight_patch_opt_in_affine_quantized_roundtrip_and_exact_restore(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    if not mx.metal.is_available():
+        pytest.skip("Metal not available")
+    from heylook_llm.providers.common.weight_patch import (
+        WEIGHT_PATCH_FORMAT,
+        prepare_weight_patch,
+    )
+
+    mx.random.seed(7)
+    # Use a real mlx.nn.QuantizedLinear (which subclasses mlx.nn.Module -> dict!)
+    qlinear = nn.Linear(64, 16, bias=False)
+    qlinear.weight = mx.random.normal((16, 64)).astype(mx.bfloat16)
+    qlinear = qlinear.to_quantized(group_size=64, bits=8, mode="affine")
+    wq0, sq0, bq0 = qlinear.weight, qlinear.scales, qlinear.biases
+    mx.eval(wq0, sq0, bq0)
+    assert isinstance(qlinear, dict)  # guard against mlx.nn.Module dict-subclass regression
+
+    class _Outer(nn.Module):
+        def __init__(self, proj):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="qwen4_moe")
+            self.language_model = SimpleNamespace(
+                config=SimpleNamespace(model_type="qwen4_moe_text"),
+                model=SimpleNamespace(
+                    layers=[SimpleNamespace(self_attn=SimpleNamespace(o_proj=proj))]
+                ),
+            )
+
+    model = _Outer(qlinear)
+
+    A = mx.ones((16, 2), dtype=mx.bfloat16) * 0.25
+    B = mx.ones((2, 64), dtype=mx.bfloat16) * -0.5
+
+    # 1. Without allow_quantized="true", quantized linear is still refused
+    no_opt_in = tmp_path / "no_opt_in.safetensors"
+    mx.save_safetensors(
+        str(no_opt_in),
+        {
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_a": A,
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_b": B,
+        },
+        metadata={"format": WEIGHT_PATCH_FORMAT, "base_model_type": "qwen4_moe"},
+    )
+    with pytest.raises(ValueError, match="quantized"):
+        prepare_weight_patch(model, no_opt_in)
+
+    # 2. Wrong dequantized shape (e.g. packed uint32 width 16 instead of full 64) is refused
+    bad_shape = tmp_path / "bad_qshape.safetensors"
+    mx.save_safetensors(
+        str(bad_shape),
+        {
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_a": A,
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_b": mx.ones((2, 16), dtype=mx.bfloat16),
+        },
+        metadata={
+            "format": WEIGHT_PATCH_FORMAT,
+            "base_model_type": "qwen4_moe",
+            "allow_quantized": "true",
+        },
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        prepare_weight_patch(model, bad_shape)
+
+    # 3. Valid opt-in 8-bit affine low-rank patch applies, rescales without compounding, and restores bit-exact stock
+    ok_patch = tmp_path / "qwen4_q8.safetensors"
+    mx.save_safetensors(
+        str(ok_patch),
+        {
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_a": A,
+            "language_model.model.layers.0.self_attn.o_proj.weight.__delta_b": B,
+        },
+        metadata={
+            "format": WEIGHT_PATCH_FORMAT,
+            "base_model_type": "qwen4_moe",
+            "allow_quantized": "true",
+        },
+    )
+    handle = prepare_weight_patch(model, ok_patch, scale=1.0)
+    assert handle.report.applied_tensors == 1
+    assert handle.report.low_rank_tensors == 1
+    assert handle.report.quantized_tensors == 1
+    assert qlinear.weight.dtype == mx.uint32
+
+    base_deq = mx.dequantize(wq0, sq0, bq0, group_size=64, bits=8, mode="affine").astype(mx.float32)
+    delta_fp = A.astype(mx.float32) @ B.astype(mx.float32)
+    exp_w1, exp_s1, exp_b1 = mx.quantize((base_deq + delta_fp).astype(mx.bfloat16), group_size=64, bits=8, mode="affine")
+    mx.eval(exp_w1, exp_s1, exp_b1)
+    assert bool(mx.array_equal(qlinear.weight, exp_w1).item())
+    assert bool(mx.array_equal(qlinear.scales, exp_s1).item())
+    assert bool(mx.array_equal(qlinear.biases, exp_b1).item())
+
+    # Rescale to 0.5 relative to original base weights (no double-quantize drift!)
+    rep_half = handle.set_scale(0.5)
+    assert rep_half.quantized_tensors == 1
+    exp_wh, exp_sh, exp_bh = mx.quantize((base_deq + 0.5 * delta_fp).astype(mx.bfloat16), group_size=64, bits=8, mode="affine")
+    mx.eval(exp_wh, exp_sh, exp_bh)
+    assert bool(mx.array_equal(qlinear.weight, exp_wh).item())
+
+    # Rescale to 0.0 -> restores exact original uint32 weight, scales, and biases references
+    rep_zero = handle.set_scale(0.0)
+    assert rep_zero.applied_tensors == 0 and rep_zero.quantized_tensors == 0
+    assert qlinear.weight is wq0
+    assert qlinear.scales is sq0
+    assert qlinear.biases is bq0
+    assert bool(mx.array_equal(qlinear.weight, wq0).item())
+
+    # Non-affine mode is refused even with allow_quantized="true"
+    qlinear.mode = "mxfp4"
+    with pytest.raises(ValueError, match="unsupported quantized"):
+        prepare_weight_patch(model, ok_patch)
+
+
 def test_weight_patch_config_fields_effect_classes():
     from heylook_llm.config import (
         EFFECT_APPLIES_LIVE,

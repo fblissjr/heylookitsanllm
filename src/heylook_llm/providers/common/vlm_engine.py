@@ -1290,20 +1290,37 @@ def generate(
     from . import cot_thermostat as _cot_thermostat
     from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
+    ct_session: Any = None
     bg_lm = _loop_cd.wrap_language_model(
         model.language_model, strength=loop_contrast, processor=processor
     )
     bg_lm = _layer_cd.wrap_language_model(
-        bg_lm, strength=layer_contrast, processor=processor
+        bg_lm,
+        strength=layer_contrast,
+        processor=processor,
+        in_thinking_fn=lambda: bool(
+            ct_session is not None
+            and ct_session.in_thinking
+            and (
+                thinking_budget is None
+                or bool(getattr(thinking_budget, "in_thinking", True))
+            )
+        ),
     )
     bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
     detok = None
     salt, boundaries = None, []
-    ct_ctx = (
-        cot_thermostat.session_from_criteria(thinking_budget or end_thinking_criteria)
-        if cot_thermostat is not None
-        else nullcontext(None)
-    )
+    phase_criteria = thinking_budget or end_thinking_criteria
+    if cot_thermostat is not None:
+        ct_ctx = cot_thermostat.session_from_criteria(phase_criteria)
+    elif (
+        phase_criteria is not None
+        and layer_contrast is not None
+        and float(layer_contrast) > 0.0
+    ):
+        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
+    else:
+        ct_ctx = nullcontext(None)
     ct_session = ct_ctx.__enter__()
     decoding_rep = build_decoding_report(
         model=model,

@@ -124,6 +124,25 @@ class CotThermostatSession:
             self.observe_token(tok)
 
 
+def make_phase_session(criteria: Any, *, scale: float = 0.0) -> CotThermostatSession:
+    """Build a standalone per-request thinking phase tracker from ``criteria``."""
+    if criteria is None:
+        return CotThermostatSession(
+            enabled=False,
+            starts_inside_thinking=False,
+            think_open_id=None,
+            think_close_id=None,
+            scale=scale,
+        )
+    return CotThermostatSession(
+        enabled=bool(getattr(criteria, "enable_thinking", True)),
+        starts_inside_thinking=bool(getattr(criteria, "in_thinking", False)),
+        think_open_id=getattr(criteria, "thinking_start_token_id", None),
+        think_close_id=getattr(criteria, "thinking_end_token_id", None),
+        scale=scale,
+    )
+
+
 def mix_thermostat_salt(
     salt: Optional[int],
     handle: Optional["CotThermostatHandle"],
@@ -634,6 +653,7 @@ __all__ = [
     "CotThermostatReport",
     "CotThermostatSession",
     "install_qwen4_batch_invariant_hook",
+    "make_phase_session",
     "mix_thermostat_salt",
     "prepare_cot_thermostat",
 ]

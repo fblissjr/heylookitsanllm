@@ -506,3 +506,100 @@ class TestLayerContrastRuntimeMLX:
         expected = [softcap * math.tanh((v * 100.0) / softcap) for v in (0.3, -0.6, 0.0, 1.0)]
         for got, exp in zip(projected[0, 0].tolist(), expected):
             assert abs(got - exp) < 1e-4
+
+    def test_in_thinking_gating_bypasses_dola_during_cot_and_activates_after_close(self):
+        mx = self._require_mlx()
+        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.providers.common.cot_thermostat import make_phase_session
+        from heylook_llm.providers.common.layer_cd import wrap_language_model
+
+        events = []
+        raw_logits = mx.array([[[1.8, 2.0, 0.1, 0.1]]], dtype=mx.float32)
+        premature_hidden = mx.array([[[0.1, 3.0, 0.1, 0.1]]], dtype=mx.float32)
+
+        class Qwen4PhaseInner:
+            layers = [object()] * 8
+
+            def __call__(self, inputs, cache=None, capture_layer_ids=None, hidden_sink=None, **kwargs):
+                events.append(("model_capture", capture_layer_ids))
+                if hidden_sink is not None and capture_layer_ids:
+                    hidden_sink.append(premature_hidden)
+                return raw_logits
+
+        class Qwen4PhaseLM:
+            config = SimpleNamespace(num_hidden_layers=8, vocab_size=4)
+            model = Qwen4PhaseInner()
+
+            @staticmethod
+            def lm_head(h):
+                return h
+
+            def _supports_batch_invariant_decode(self):
+                return True
+
+            def _batch_invariant_decode(self, inputs, cache=None):
+                events.append(("batch_invariant_fast", None))
+                return LanguageModelOutput(logits=raw_logits, hidden_states=None)
+
+            def __call__(self, inputs=None, cache=None, capture_layer_ids=None, **kwargs):
+                if inputs is not None and inputs.shape[1] == 1 and self._supports_batch_invariant_decode():
+                    return self._batch_invariant_decode(inputs, cache=cache)
+                sink = [] if capture_layer_ids is not None else None
+                out = self.model(inputs, cache=cache, capture_layer_ids=capture_layer_ids, hidden_sink=sink)
+                return LanguageModelOutput(logits=self.lm_head(out), hidden_states=sink)
+
+        lm = Qwen4PhaseLM()
+        think_close_id = 248069
+        criteria = SimpleNamespace(
+            enable_thinking=True,
+            in_thinking=True,
+            thinking_start_token_id=248068,
+            thinking_end_token_id=think_close_id,
+        )
+        phase = make_phase_session(criteria)
+        proxy = wrap_language_model(
+            lm,
+            strength=1.0,
+            alpha=0.05,
+            exempt_token_ids=(),
+            in_thinking_fn=lambda: phase.in_thinking,
+        )
+
+        inp = mx.array([[42]], dtype=mx.int32)
+
+        # 1. Inside `<think>`: bypasses DoLa completely, preserves fast _batch_invariant_decode
+        out_think = proxy(inp)
+        mx.eval(out_think.logits)
+        assert events[-1] == ("batch_invariant_fast", None)
+        assert out_think.logits[0, 0].tolist() == pytest.approx([1.8, 2.0, 0.1, 0.1], abs=1e-5)
+
+        # 2. Regular `<think>` token keeps DoLa bypassed
+        phase.finish_prefill(101)
+        assert phase.in_thinking is True
+        out_think2 = proxy(inp)
+        mx.eval(out_think2.logits)
+        assert events[-1] == ("batch_invariant_fast", None)
+
+        # 3. `</think>` committed -> flips in_thinking False -> very next step runs DoLa contrast!
+        phase.observe_token(think_close_id)
+        assert phase.in_thinking is False
+        out_ans = proxy(inp)
+        mx.eval(out_ans.logits)
+        assert events[-1] == ("model_capture", [5])
+        ans_vals = out_ans.logits[0, 0].tolist()
+        # Premature layer favored token 1 (3.0 vs 0.1), so DoLa flips winner to token 0!
+        assert ans_vals[0] > ans_vals[1]
+
+        # 4. Thinking disabled (criteria=None, e.g. Qwen4 prefilled `<think></think>`): DoLa active at step 0
+        phase_off = make_phase_session(None)
+        assert phase_off.in_thinking is False
+        proxy_off = wrap_language_model(
+            lm,
+            strength=1.0,
+            alpha=0.05,
+            exempt_token_ids=(),
+            in_thinking_fn=lambda: phase_off.in_thinking,
+        )
+        out_off = proxy_off(inp)
+        mx.eval(out_off.logits)
+        assert events[-1] == ("model_capture", [5])

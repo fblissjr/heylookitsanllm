@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -330,6 +330,7 @@ def forward_layer_contrast(
     ref_layer: int | None = None,
     exempt_token_ids: Iterable[int] | None = None,
     _exempt_mask: Any = None,
+    in_thinking: bool = False,
     skip_logits: bool = False,
     return_hidden: bool = False,
     return_shared_kv: bool = False,
@@ -337,7 +338,14 @@ def forward_layer_contrast(
     speculative_verify: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Single transformer forward with final-layer vs premature-layer DoLa contrast."""
+    """Single transformer forward with final-layer vs premature-layer DoLa contrast.
+
+    When ``in_thinking`` is True (model is inside an open ``<think>...</think>``
+    or channel reasoning span), DoLa is an exact zero-overhead passthrough so
+    internal chain-of-thought reasoning stays unperturbed and fast single-token
+    decode paths (e.g. ``_batch_invariant_decode``) run natively until thinking
+    closes.
+    """
     ref_tensor = inputs_embeds if inputs_embeds is not None else inputs
     batch_size = (
         int(ref_tensor.shape[0])
@@ -346,7 +354,8 @@ def forward_layer_contrast(
     )
     logits_to_keep = kwargs.get("logits_to_keep")
     if (
-        skip_logits
+        in_thinking
+        or skip_logits
         or kwargs.get("n_to_process") is not None
         or (isinstance(logits_to_keep, int) and logits_to_keep > 1)
         or batch_size > 1
@@ -418,11 +427,13 @@ class _LayerContrastProxy:
         alpha: float = DEFAULT_LAYER_CONTRAST_ALPHA,
         ref_layer: int | None = None,
         exempt_token_ids: Iterable[int] | None = None,
+        in_thinking_fn: Callable[[], bool] | None = None,
     ):
         self._lm = lm
         self._strength = float(strength)
         self._alpha = float(alpha)
         self._ref_layer = ref_layer
+        self._in_thinking_fn = in_thinking_fn
         self._exempt_token_ids: frozenset[int] = (
             frozenset(int(t) for t in exempt_token_ids)
             if exempt_token_ids is not None
@@ -457,13 +468,16 @@ class _LayerContrastProxy:
         speculative_verify: bool = False,
         **kwargs: Any,
     ) -> Any:
-        cfg = getattr(self._lm, "config", None) or getattr(self._lm, "args", None)
-        vocab = getattr(cfg, "unpadded_vocab_size", None) or getattr(cfg, "vocab_size", None)
-        exempt_mask = (
-            self._get_exempt_mask(int(vocab))
-            if isinstance(vocab, int) and vocab > 0 and self._exempt_token_ids
-            else None
-        )
+        in_thinking = bool(self._in_thinking_fn()) if self._in_thinking_fn is not None else False
+        exempt_mask = None
+        if not in_thinking:
+            cfg = getattr(self._lm, "config", None) or getattr(self._lm, "args", None)
+            vocab = getattr(cfg, "unpadded_vocab_size", None) or getattr(cfg, "vocab_size", None)
+            exempt_mask = (
+                self._get_exempt_mask(int(vocab))
+                if isinstance(vocab, int) and vocab > 0 and self._exempt_token_ids
+                else None
+            )
         return forward_layer_contrast(
             self._lm,
             inputs=inputs,
@@ -474,6 +488,7 @@ class _LayerContrastProxy:
             ref_layer=self._ref_layer,
             exempt_token_ids=self._exempt_token_ids,
             _exempt_mask=exempt_mask,
+            in_thinking=in_thinking,
             skip_logits=skip_logits,
             return_hidden=return_hidden,
             return_shared_kv=return_shared_kv,
@@ -491,6 +506,7 @@ def wrap_language_model(
     ref_layer: int | None = None,
     processor: Any = None,
     exempt_token_ids: Iterable[int] | None = None,
+    in_thinking_fn: Callable[[], bool] | None = None,
 ) -> Any:
     """Return a non-mutating DoLa layer-contrast proxy when ``strength > 0``, else ``lm`` unchanged."""
     if strength is None or float(strength) <= 0.0:
@@ -506,4 +522,5 @@ def wrap_language_model(
         alpha=alpha,
         ref_layer=ref_layer,
         exempt_token_ids=exempt,
+        in_thinking_fn=in_thinking_fn,
     )

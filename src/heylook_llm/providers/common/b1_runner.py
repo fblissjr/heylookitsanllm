@@ -562,11 +562,15 @@ def generate_b1(
         )
 
     lm = model.language_model
+    ct_session: Any = None
     decode_lm = _loop_cd.wrap_language_model(
         lm, strength=loop_contrast, processor=processor
     )
     decode_lm = _layer_cd.wrap_language_model(
-        decode_lm, strength=layer_contrast, processor=processor
+        decode_lm,
+        strength=layer_contrast,
+        processor=processor,
+        in_thinking_fn=lambda: bool(ct_session is not None and ct_session.in_thinking),
     )
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
@@ -642,11 +646,17 @@ def generate_b1(
     draft_prefiller: Optional[StatefulDrafterPrefiller] = None
     spec_session: Optional[SpeculativeSession] = None
 
-    ct_ctx = (
-        cot_thermostat.session_from_criteria(thinking_budget or end_thinking_criteria)
-        if cot_thermostat is not None
-        else nullcontext(None)
-    )
+    phase_criteria = thinking_budget or end_thinking_criteria
+    if cot_thermostat is not None:
+        ct_ctx = cot_thermostat.session_from_criteria(phase_criteria)
+    elif (
+        phase_criteria is not None
+        and layer_contrast is not None
+        and float(layer_contrast) > 0.0
+    ):
+        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
+    else:
+        ct_ctx = nullcontext(None)
     ct_session = ct_ctx.__enter__()
     decoding_rep = _ve.build_decoding_report(
         model=model,

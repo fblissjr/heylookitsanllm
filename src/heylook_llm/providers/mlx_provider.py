@@ -1383,15 +1383,29 @@ class MLXProvider(BaseProvider):
             )
         wp = getattr(self, "_weight_patch_report", None)
         if wp is not None:
+            q_count = int(getattr(wp, "quantized_tensors", 0) or 0)
+            if wp.applied_tensors <= 0:
+                wp_source = f"validated {wp.filename} with scale=0 (weights unchanged)"
+            elif q_count == 0:
+                wp_source = (
+                    f"applied {wp.applied_tensors} floating-point weight delta(s) "
+                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
+                )
+            elif q_count == wp.applied_tensors:
+                wp_source = (
+                    f"applied {wp.applied_tensors} quantized affine weight delta(s) "
+                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
+                )
+            else:
+                wp_source = (
+                    f"applied {wp.applied_tensors} weight delta(s) "
+                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense; "
+                    f"{q_count} quantized affine) at load time"
+                )
             decoding["weight_patch"] = Fact(
                 value=f"{wp.filename} (x{wp.scale:g})",
                 provenance="observed",
-                source=(
-                    f"applied {wp.applied_tensors} floating-point weight delta(s) "
-                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
-                    if wp.applied_tensors > 0
-                    else f"validated {wp.filename} with scale=0 (weights unchanged)"
-                ),
+                source=wp_source,
             )
         ct = getattr(self, "_cot_thermostat_report", None)
         if ct is not None:
