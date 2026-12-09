@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.355] - 2026-12-09
+
+Add `scripts/build_tts_prosody_pack.py` CLI for standalone `Qwen3-TTS` `CustomVoice` packaging (`--status`, bit-exact `--extract-speaker-encoder` sidecar slicing, `--sync-voices`, and reproducible Metal `--build-prosody-pack` extraction) (`scripts/build_tts_prosody_pack.py`, `scripts/README.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`):
+- Added `scripts/build_tts_prosody_pack.py` resolving either a checkpoint path or a served `heylook.toml` model ID, slicing bit-exact `speaker_encoder.*` tensors via safetensors header offsets into `<model_dir>/speaker_encoder/{model.safetensors,config.json}` with zero MLX imports so `CustomVoice` checkpoints stay self-contained without a sibling `Base` directory, syncing `.wav`/`.txt` voices across checkpoints while guarding built-in speaker names, and reproducibly building speaker-orthogonalized mid-layer `prosody_axes/{model.safetensors,config.json}` packs on Metal.
+- Added offline unit coverage in `tests/unit/test_audio.py` verifying bit-exact `speaker_encoder` slice extraction, donor `Base` removal resilience (`speaker_encoder_source: "sidecar"`), built-in voice collision skipping on `--sync-voices`, and zero-path-leak status reporting.
+
 ## [2.0.354] - 2026-12-09
 
 Eliminate the Apple Silicon idle-Metal TTFT cliff on MLX conversations via bounded post-activity `MetalKeepAlive`, and optimize Qwen4 / media-prefix warm-suffix prefills in `b1_runner`, `qwen3_5_runtime`, and `prefix_cache` (`src/heylook_llm/providers/common/{metal_keep_alive,generation_gate,b1_runner,qwen3_5_runtime,prefix_cache}.py`, `src/heylook_llm/providers/{mlx_provider,mlx_describe}.py`, `docs/wiki/performance_optimizations.md`, `docs/architecture/sharp_edges.md`, `tests/unit/{test_metal_keep_alive,test_qwen3_5_runtime,test_prefix_scoped_media_cache,test_qsa_prefix_cache}.py`):

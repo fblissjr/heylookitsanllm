@@ -1290,3 +1290,85 @@ class TestQwen3TTSFastPath:
                 assert abs(n_eos - 0.25 * n_lex) < 1e-3
                 raise RuntimeError("boom")
         assert fake_talker_model.layers == orig_layers
+
+    def test_build_tts_prosody_pack_cli_sidecar_extraction_and_voice_sync(self, tmp_path):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "build_tts_prosody_pack",
+            Path(__file__).resolve().parents[2] / "scripts" / "build_tts_prosody_pack.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        audio_root = tmp_path / "audio"
+        cv = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            tts_model_type="custom_voice",
+            speakers=["Ryan", "Vivian"],
+        )
+        cv_cfg = json.loads((cv / "config.json").read_text())
+        cv_cfg["talker_config"]["hidden_size"] = 2048
+        (cv / "config.json").write_text(json.dumps(cv_cfg))
+
+        base = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            tts_model_type="base",
+        )
+        base_cfg = json.loads((base / "config.json").read_text())
+        base_cfg["speaker_encoder_config"] = {"enc_dim": 2048, "sample_rate": 24000}
+        (base / "config.json").write_text(json.dumps(base_cfg))
+
+        # Build a multi-tensor donor safetensors shard mixing talker.* and speaker_encoder.* slices.
+        spk_bytes = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        talker_bytes = b"\xaa" * 32
+        donor_header = {
+            "talker.model.norm.weight": {"dtype": "BF16", "shape": [16], "data_offsets": [0, 32]},
+            "speaker_encoder.fc.weight": {"dtype": "BF16", "shape": [2, 1, 2], "data_offsets": [32, 40]},
+        }
+        dh_raw = json.dumps(donor_header).encode("utf-8")
+        (base / "model.safetensors").write_bytes(
+            len(dh_raw).to_bytes(8, "little") + dh_raw + talker_bytes + spk_bytes
+        )
+
+        # Populate donor voices (including one colliding with built-in "ryan").
+        b_voices = base / "voices"
+        b_voices.mkdir()
+        (b_voices / "dirk_vd_1.wav").write_bytes(_make_wav_bytes(0.1, 24000))
+        (b_voices / "dirk_vd_1.txt").write_text("Hello from Dirk.")
+        (b_voices / "ryan.wav").write_bytes(_make_wav_bytes(0.1, 24000))
+
+        # 1. Extract bit-exact speaker_encoder sidecar and verify Base can be deleted afterward!
+        ext_res = mod.extract_speaker_encoder_sidecar(cv)
+        assert ext_res["status"] == "extracted"
+        assert ext_res["tensors"] == 1
+
+        # Second call without overwrite is idempotent.
+        ext_again = mod.extract_speaker_encoder_sidecar(cv, overwrite=False)
+        assert ext_again["status"] == "already_present"
+
+        # Sync voices: copies dirk_vd_1 (+ .txt) and skips colliding "ryan".
+        sync_res = mod.sync_named_voices(cv)
+        assert sync_res["copied"] == ["dirk_vd_1"]
+        assert sync_res["skipped_builtin"] == ["ryan"]
+        assert (cv / "voices" / "dirk_vd_1.txt").read_text() == "Hello from Dirk."
+
+        # Remove donor Base completely -> CustomVoice remains self-contained via sidecar!
+        import shutil
+
+        shutil.rmtree(base)
+        status = mod.inspect_tts_pack_status(cv)
+        assert status["supports_ref_audio"] is True
+        assert status["speaker_encoder_source"] == "sidecar"
+        assert status["builtin_voices"] == ["Ryan", "Vivian"]
+        assert status["registered_voices"] == ["dirk_vd_1"]
+        assert str(tmp_path) not in json.dumps(status)
+
+        # Verify bit-exact slice content inside <cv>/speaker_encoder/model.safetensors.
+        sc_raw = (cv / "speaker_encoder" / "model.safetensors").read_bytes()
+        sc_hlen = int.from_bytes(sc_raw[:8], "little")
+        sc_hdr = json.loads(sc_raw[8 : 8 + sc_hlen])
+        assert "talker.model.norm.weight" not in sc_hdr
+        s0, s1 = sc_hdr["speaker_encoder.fc.weight"]["data_offsets"]
+        assert sc_raw[8 + sc_hlen + s0 : 8 + sc_hlen + s1] == spk_bytes
