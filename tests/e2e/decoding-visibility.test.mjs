@@ -90,6 +90,7 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
   });
   assert.deepEqual(all.labels, ['DoLa x1', 'CoT thermo x1', 'weight patch x0.5']);
   assert.equal(all.focusSelector, '#set-layer_contrast');
+  assert.match(all.details[0], /bypasses thinking/);
 
   // CoT thermostat hidden when thinking is off
   const noThink = activeDecodingSummary({

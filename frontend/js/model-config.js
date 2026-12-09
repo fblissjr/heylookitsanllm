@@ -740,8 +740,8 @@ function buildFitMeter({ model, overrides, onGate }) {
 
 // Live zero-reload dial for an MLX model's weight_patch_path sidecar.
 // Changing weight_patch_scale (EFFECT_APPLIES_LIVE) rescales the patched
-// floating-point tensors in place (< 5 ms, 0 = stock weights) and clears
-// stale prefix cache entries without reloading the base checkpoint.
+// floating-point or opt-in affine-quantized tensors in place (0 = stock weights)
+// and clears stale prefix cache entries without reloading the base checkpoint.
 export function buildWeightPatchPanel({ model, onSaved, onError }) {
   if (model.provider !== 'mlx') return null;
   const rawPath = model.config?.weight_patch_path || null;
@@ -762,7 +762,7 @@ export function buildWeightPatchPanel({ model, onSaved, onError }) {
     type: 'number',
     min: '0',
     max: '4',
-    step: '0.1',
+    step: '0.05',
     value: String(currentScale),
     'aria-label': 'Weight patch scale',
     style: 'width:5.5rem',
@@ -804,6 +804,7 @@ export function buildWeightPatchPanel({ model, onSaved, onError }) {
     [0, 'Off (0)'],
     [0.5, '0.5'],
     [1, '1.0'],
+    [1.15, '1.15'],
   ].map(([val, label]) => {
     const b = createEl('button', {
       class: `btn btn--sm${Number(currentScale) === val ? ' btn--primary' : ''}`,
@@ -889,6 +890,7 @@ export function buildCotThermostatPanel({ model, onSaved, onError }) {
     [0, 'Off (0)'],
     [0.5, '0.5'],
     [1, '1.0'],
+    [1.15, '1.15'],
   ].map(([val, label]) => {
     const b = createEl('button', {
       class: `btn btn--sm${Number(currentScale) === val ? ' btn--primary' : ''}`,

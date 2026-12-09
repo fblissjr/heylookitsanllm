@@ -380,7 +380,11 @@ export function activeDecodingSummary({
   const lc = Number(params?.layer_contrast);
   if (capSet.has('layer_contrast') && Number.isFinite(lc) && lc > 0) {
     labels.push(`DoLa x${fmtScale(lc)}`);
-    details.push(`Layer contrast (DoLa) x${fmtScale(lc)} — contrasts final vs premature layer logits (disables speculative drafting).`);
+    details.push(
+      thinkingActive
+        ? `Layer contrast (DoLa) x${fmtScale(lc)} — bypasses thinking, contrasts final vs premature layer logits on visible text (disables speculative drafting).`
+        : `Layer contrast (DoLa) x${fmtScale(lc)} — contrasts final vs premature layer logits (disables speculative drafting).`,
+    );
     if (!focusSelector) focusSelector = '#set-layer_contrast';
   }
   const loopC = Number(params?.loop_contrast);

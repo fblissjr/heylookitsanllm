@@ -386,3 +386,48 @@ class TestPresetSyncCLI:
         (tmp_path / "b.md").write_text("---\nname: a\n---\n\nPrompt B", encoding="utf-8")
         with pytest.raises(PresetFormatError, match="Duplicate target preset name"):
             load_sync_entries([tmp_path / "a.md", tmp_path / "b.md"])
+
+    def test_bundled_presets_are_strictly_settings_only_and_sync_cleanly(self, tmp_path: Path):
+        from heylook_llm.data.presets import bundled_presets_dir
+
+        bdir = bundled_presets_dir()
+        entries = load_sync_entries([bdir])
+        assert len(entries) >= 13
+        names = {e.target_name for e in entries}
+        assert {
+            "normal",
+            "fast-direct",
+            "precise-code",
+            "creative-dola",
+            "creative-plotted-noir",
+            "creative-razor-voice",
+            "creative-storyteller-fast",
+            "loom-multiverse-weird",
+        }.issubset(names)
+        # Repo privacy guard: bundled presets must NEVER carry extracted system prompts.
+        for e in entries:
+            assert e.system_prompt is None, f"Bundled preset {e.target_name!r} must not carry a system_prompt"
+            assert e.params, f"Bundled preset {e.target_name!r} must declare sampler params"
+
+        db_path = tmp_path / "fresh.db"
+        out = io.StringIO()
+        rc = cli.main(
+            ["presets", "sync", "--bundled", "--db", str(db_path), "--apply"],
+            out=out,
+            err=io.StringIO(),
+        )
+        assert rc == 0
+        sql_store = cli._SQLitePresetStore(db_path)
+        saved = sql_store.list_presets()
+        assert {r["name"] for r in saved} == names
+
+        # --pull into --bundled is refused cleanly
+        err = io.StringIO()
+        rc_pull = cli.main(
+            ["presets", "sync", "--bundled", "--pull", "--db", str(db_path)],
+            out=io.StringIO(),
+            err=err,
+        )
+        assert rc_pull == 2
+        assert "read-only --bundled" in err.getvalue()
+

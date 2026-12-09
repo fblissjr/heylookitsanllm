@@ -583,6 +583,16 @@ def _run_preset_review_and_apply(
         print("Please enter d, a, n, or c.", file=out)
 
 
+def _resolve_preset_input_paths(args: argparse.Namespace) -> list[Path]:
+    paths: list[Path] = []
+    if getattr(args, "bundled", False):
+        from heylook_llm.data.presets import bundled_presets_dir
+
+        paths.append(bundled_presets_dir())
+    paths.extend(Path(p) for p in (getattr(args, "paths", None) or []))
+    return paths
+
+
 def _cmd_presets_import(
     args: argparse.Namespace,
     store: PresetStore,
@@ -592,8 +602,12 @@ def _cmd_presets_import(
     err: TextIO,
     input_fn: Callable[[str], str] | None = None,
 ) -> int:
+    input_paths = _resolve_preset_input_paths(args)
+    if not input_paths:
+        print("Error: provide one or more preset paths, or pass --bundled.", file=err)
+        return 2
     try:
-        incoming = load_presets_from_paths([Path(p) for p in args.paths], validate_params=True)
+        incoming = load_presets_from_paths(input_paths, validate_params=True)
     except PresetFormatError as exc:
         print(f"Error: {exc}", file=err)
         return 1
@@ -658,6 +672,14 @@ def _cmd_presets_sync(
         default_mode = "before"
         default_pattern = args.insert_before
 
+    input_paths = _resolve_preset_input_paths(args)
+    if not input_paths:
+        print("Error: provide one or more preset paths, or pass --bundled.", file=err)
+        return 2
+    if getattr(args, "bundled", False) and getattr(args, "pull", False):
+        print("Error: --pull cannot write back into read-only --bundled package presets.", file=err)
+        return 2
+
     try:
         insert_rules = [
             parse_insert_rule(
@@ -669,7 +691,7 @@ def _cmd_presets_sync(
             for spec in (args.insert_md or [])
         ]
         entries = load_sync_entries(
-            [Path(p) for p in args.paths],
+            input_paths,
             prefix=args.prefix,
             only=args.only or None,
             insert_rules=insert_rules,
@@ -1036,23 +1058,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     imp = presets_sub.add_parser(
         "import",
-        help="Import one or more presets from .json, .md, .zip archive(s), or a directory",
+        help="Import one or more presets from .json, .md, .zip archive(s), a directory, or --bundled",
         parents=[conn],
     )
-    imp.add_argument("paths", nargs="+", help="Preset .json/.md/.zip file(s) or directory")
+    imp.add_argument("paths", nargs="*", help="Preset .json/.md/.zip file(s) or directory")
+    imp.add_argument(
+        "--bundled",
+        action="store_true",
+        help="Include bundled settings-only starter presets (heylook_llm.data.presets)",
+    )
     imp.add_argument("-y", "--yes", action="store_true", help="Apply without interactive confirmation")
     imp.add_argument("--new-only", action="store_true", help="Import only new presets; skip existing names")
     imp.add_argument("--diff", action="store_true", help="Show summary and before/after diffs without writing")
 
     sync = presets_sub.add_parser(
         "sync",
-        help="Sync tracked prompt files or a .toml/.json manifest against heylook /v1/presets (insert-only by default)",
+        help="Sync tracked prompt files, a .toml/.json manifest, or --bundled presets against heylook /v1/presets (insert-only by default)",
         parents=[conn],
     )
     sync.add_argument(
         "paths",
-        nargs="+",
+        nargs="*",
         help="Manifest (.toml/.json), preset .md/.json/.zip file(s), or prompt directory",
+    )
+    sync.add_argument(
+        "--bundled",
+        action="store_true",
+        help="Include bundled settings-only starter presets (heylook_llm.data.presets)",
     )
     sync.add_argument("--apply", action="store_true", help="Execute planned writes (default: dry-run)")
     sync.add_argument(
@@ -1372,6 +1404,13 @@ def main(
 
     if args.group != "presets":
         parser.print_help(err_stream)
+        return 2
+
+    if args.action in ("import", "sync") and not _resolve_preset_input_paths(args):
+        print("Error: provide one or more preset paths, or pass --bundled.", file=err_stream)
+        return 2
+    if args.action == "sync" and getattr(args, "bundled", False) and getattr(args, "pull", False):
+        print("Error: --pull cannot write back into read-only --bundled package presets.", file=err_stream)
         return 2
 
     if args.action == "sync" and getattr(args, "list_only", False):

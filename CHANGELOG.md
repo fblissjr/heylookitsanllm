@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.357] - 2026-12-09
+
+Add tracked `scripts/build_qwen4_alphaedit_patch.py` CLI for regenerating `Qwen4` `AlphaEdit` weight-patch sidecars, bundle settings-only starter presets under `heylook_llm.data.presets` (`heylook presets sync|import --bundled`), and polish frontend weight-patch / `<think>`-gated DoLa controls (`scripts/build_qwen4_alphaedit_patch.py`, `scripts/README.md`, `src/heylook_llm/data/presets/*.md`, `src/heylook_llm/cli.py`, `pyproject.toml`, `frontend/js/{model-config,engine}.js`, `docs/project/CURRENT.md`, `tests/unit/{test_build_qwen4_alphaedit_patch,test_preset_sync}.py`, `tests/e2e/decoding-visibility.test.mjs`):
+- Added `scripts/build_qwen4_alphaedit_patch.py` resolving either a checkpoint directory or a served `heylook.toml` model ID, supporting zero-MLX `--status` header/sidecar inspection, deterministic Metal `--build` of `<model_dir>/qwen4_alphaedit_v1.safetensors` (`L12..L39` QSA `o_proj` + GDN `out_proj` + `shared_expert.down_proj`, rank-4 regularized $K_0$-null-space projection across `low` and `high` effort, `allow_quantized = "true"`), comment-preserving `--write-sidecar` (`reasoning_effort = "low"`, `weight_patch_path`, `weight_patch_scale = 1.0`), `--clean-legacy` removal of retired `qwen4_cot_thermostat_v1.safetensors`, and `--sync-siblings` mirroring across compatible `qwen4_moe` MLX checkpoints.
+- Bundled 13 strictly settings-only (`system_prompt = None`) sampler, DoLa, and thinking starter presets in `src/heylook_llm/data/presets/` (`pyproject.toml` package-data) and added `--bundled` to `heylook presets sync` and `heylook presets import` (insert-only by default, read-only against `--pull`), enforced by a unit-test guard rejecting any `system_prompt` in bundled package presets.
+- Added a `1.15` quick-scale button and `0.05` stepper to `buildWeightPatchPanel` (`frontend/js/model-config.js`) and updated `activeDecodingSummary` (`frontend/js/engine.js`) to describe DoLa's `<think>` bypass when thinking is active.
+
 ## [2.0.356] - 2026-12-09
 
 Support opt-in 2-D affine-quantized `QuantizedLinear` targets in `weight_patch.py` and gate DoLa `layer_contrast` (`layer_cd.py`) to an exact passthrough inside `<think>...</think>` reasoning spans (`src/heylook_llm/providers/common/{weight_patch,layer_cd,cot_thermostat,b1_runner,vlm_engine}.py`, `src/heylook_llm/providers/mlx_provider.py`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/{test_weight_patch,test_layer_cd}.py`):
