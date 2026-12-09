@@ -1,10 +1,11 @@
-"""Supervised non-evicting CoreAI ANE worker router for Apple Neural Engine STT.
+"""Supervised non-evicting CoreAI ANE worker router for Apple Neural Engine STT and embeddings.
 
 Supervises one dedicated ``heylook-coreai-worker`` subprocess (built from the
 Swift CoreAI CLI) over loopback HTTP on an ephemeral ``127.0.0.1`` port. Lives
 outside ``ModelRouter``'s single-resident-model LLM LRU cache and outside the
-LLM ``GenerationGate``, so ANE speech transcription runs concurrently with GPU
-LLM streaming with zero Metal contention and zero LLM eviction.
+LLM ``GenerationGate``, so ANE speech transcription and multimodal embeddings
+run concurrently with GPU LLM streaming with zero Metal contention and zero
+LLM eviction.
 
 Mirrors ``AudioRouter`` and ``LlamaServerProvider`` process-group supervision:
 - ``start_new_session=True`` so shutdown/reaping kills the whole child group.
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_COREAI_WORKER_BIN = "~/.heylook/bin/heylook-coreai-worker"
 COREAI_WORKER_BIN_ENV = "HEYLOOK_COREAI_WORKER_BIN"
+COREAI_WORKER_MAX_LOADED_MODELS = 4
 _MAX_CANCELLED_IDS = 256
 
 _ACTIVE_COREAI_PROCS: set[subprocess.Popen] = set()
@@ -123,11 +125,39 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def collect_coreai_models_from_config(app_config: Any) -> dict[str, str]:
+    """Derive ``{model_id: resolved_model_path}`` for all CoreAI ANE models in ``app_config``.
+
+    Includes both CoreAI ANE STT bundles and standalone CoreML ANE embedding
+    bundles so the worker's ``worker.toml`` knows every ANE model up front and
+    loading a second ANE model never restarts the worker or evicts the first.
+    """
+    from heylook_llm.audio_models import audio_info, is_coreai_audio
+    from heylook_llm.capabilities import config_dict
+    from heylook_llm.embedding_models import embedding_info, is_coreai_embedding
+
+    models = getattr(app_config, "models", None) or ()
+    out: dict[str, str] = {}
+    for mc in models:
+        cfg = config_dict(mc.config)
+        mpath = cfg.get("model_path")
+        if not mpath:
+            continue
+        ainfo = audio_info(mc.provider, cfg)
+        if is_coreai_audio(ainfo):
+            out[mc.id] = str(Path(str(mpath)).expanduser().resolve())
+            continue
+        einfo = embedding_info(mc.provider, cfg)
+        if is_coreai_embedding(einfo):
+            out[mc.id] = str(Path(str(mpath)).expanduser().resolve())
+    return out
+
+
 def _write_worker_toml(work_dir: str, models: dict[str, str]) -> str:
     """Write a minimal isolated ``worker.toml`` for the CoreAI child process."""
     lines = [
         'host = "127.0.0.1"',
-        "max_loaded_models = 2",
+        f"max_loaded_models = {COREAI_WORKER_MAX_LOADED_MODELS}",
         "",
     ]
     for mid, mpath in sorted(models.items()):
@@ -155,7 +185,7 @@ def _proc_rss_mb(pid: int) -> float:
 
 
 class CoreAIRouter:
-    """Supervises the isolated CoreAI ANE child worker and routes STT calls."""
+    """Supervises the isolated CoreAI ANE child worker and routes STT and embedding calls."""
 
     def __init__(
         self,
@@ -171,10 +201,26 @@ class CoreAIRouter:
         self._port: Optional[int] = None
         self._work_dir: Optional[str] = None
         self._registered_models: dict[str, str] = {}
+        self._active_worker_models: dict[str, str] = {}
         self._loaded_models: dict[str, dict[str, Any]] = {}
         self._requests_active: dict[str, int] = {}
         self._active_conns: dict[str, http.client.HTTPConnection] = {}
         self._cancelled_requests: OrderedDict[str, None] = OrderedDict()
+
+    def sync_registered_models(self, models: dict[str, str]) -> None:
+        """Pre-register known CoreAI ANE models without disturbing a running worker.
+
+        All known CoreAI models are written into ``worker.toml`` on the next
+        worker start so STT and ANE embeddings coexist in the same process
+        without triggering a restart/eviction when the second model is first used.
+        """
+        resolved = {
+            str(mid): str(Path(str(mpath)).expanduser().resolve())
+            for mid, mpath in (models or {}).items()
+            if mid and mpath
+        }
+        with self._lock:
+            self._registered_models.update(resolved)
 
     @property
     def is_running(self) -> bool:
@@ -217,7 +263,7 @@ class CoreAIRouter:
                 self._proc is not None
                 and self._proc.poll() is None
                 and self._port is not None
-                and self._registered_models.get(model_id) == resolved_path
+                and self._active_worker_models.get(model_id) == resolved_path
             ):
                 return f"http://127.0.0.1:{self._port}"
 
@@ -230,7 +276,8 @@ class CoreAIRouter:
 
             work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
             os.chmod(work_dir, 0o700)
-            toml_path = _write_worker_toml(work_dir, self._registered_models)
+            worker_models = dict(self._registered_models)
+            toml_path = _write_worker_toml(work_dir, worker_models)
             stderr_path = os.path.join(work_dir, "worker.stderr.log")
             port = _pick_free_port()
             env = self._build_worker_env(work_dir, toml_path)
@@ -253,6 +300,7 @@ class CoreAIRouter:
             self._proc = proc
             self._port = port
             self._work_dir = work_dir
+            self._active_worker_models = worker_models
 
             base_url = f"http://127.0.0.1:{port}"
             deadline = time.monotonic() + self._ready_timeout_s
@@ -303,12 +351,14 @@ class CoreAIRouter:
                 _ACTIVE_COREAI_PROCS.discard(self._proc)
             self._proc = None
         self._loaded_models.clear()
+        self._active_worker_models.clear()
         self._cleanup_work_dir_locked()
 
     def _terminate_locked(self) -> None:
         proc = self._proc
         self._proc = None
         self._loaded_models.clear()
+        self._active_worker_models.clear()
         try:
             if proc is not None:
                 with _ACTIVE_COREAI_PROCS_LOCK:
@@ -379,7 +429,7 @@ class CoreAIRouter:
             with self._inflight_lock:
                 if request_id in self._cancelled_requests:
                     conn.close()
-                    raise AudioWorkerError(499, f"CoreAI transcription request {request_id} cancelled")
+                    raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
                 self._active_conns[request_id] = conn
 
         try:
@@ -417,7 +467,7 @@ class CoreAIRouter:
                     was_cancelled = request_id in self._cancelled_requests
                 if was_cancelled:
                     raise AudioWorkerError(
-                        499, f"CoreAI transcription request {request_id} cancelled"
+                        499, f"CoreAI request {request_id} cancelled"
                     ) from exc
             raise AudioWorkerError(503, f"CoreAI worker request failed: {exc}") from exc
         finally:
@@ -512,6 +562,29 @@ class CoreAIRouter:
     ) -> dict[str, Any]:
         base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
         encoded_id = urllib.parse.quote(model_id, safe="")
+        if kind == "embedding":
+            warm_flag = "true" if warm else "false"
+            resp = await asyncio.to_thread(
+                self._http_json,
+                "POST",
+                f"{base_url}/v1/models/{encoded_id}/load?warm={warm_flag}",
+                None,
+                timeout_s=180.0,
+            )
+            result: dict[str, Any] = {"status": "loaded", "model_id": model_id}
+            if warm:
+                if "warmed" in resp:
+                    result["warmed"] = bool(resp["warmed"])
+                else:
+                    result["warmed"] = True
+                if resp.get("warm_ms") is not None:
+                    result["warm_ms"] = int(resp["warm_ms"])
+                if resp.get("warm_error"):
+                    result["warm_error"] = str(resp["warm_error"])[:500]
+            with self._lock:
+                self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
+            return result
+
         await asyncio.to_thread(
             self._http_json,
             "POST",
@@ -519,7 +592,7 @@ class CoreAIRouter:
             None,
             timeout_s=120.0,
         )
-        result: dict[str, Any] = {"status": "loaded", "model_id": model_id}
+        result = {"status": "loaded", "model_id": model_id}
         if warm:
             t0 = time.perf_counter()
             try:
@@ -544,6 +617,42 @@ class CoreAIRouter:
         with self._lock:
             self._loaded_models[model_id] = {"kind": kind, "compute": "ane"}
         return result
+
+    async def embed(
+        self,
+        *,
+        request_id: str,
+        model_id: str,
+        model_path: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Forward ``POST /v1/embeddings`` to the non-evicting CoreAI ANE worker."""
+        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
+        with self._inflight_lock:
+            self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
+            self._cancelled_requests.pop(request_id, None)
+
+        try:
+            resp = await asyncio.to_thread(
+                self._http_json,
+                "POST",
+                f"{base_url}/v1/embeddings",
+                payload,
+                timeout_s=300.0,
+                request_id=request_id,
+            )
+        finally:
+            with self._inflight_lock:
+                cur = self._requests_active.get(model_id, 1) - 1
+                if cur <= 0:
+                    self._requests_active.pop(model_id, None)
+                else:
+                    self._requests_active[model_id] = cur
+                self._cancelled_requests.pop(request_id, None)
+
+        with self._lock:
+            self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
+        return resp
 
     async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
         base_url: Optional[str] = None

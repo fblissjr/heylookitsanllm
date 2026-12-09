@@ -732,6 +732,12 @@ class ModelRouter:
             self.app_config = self._load_config(self.config_path)
             self.max_loaded_models = self.app_config.max_loaded_models
             self._refresh_per_request_defaults()
+            coreai_router = getattr(self, "coreai_router", None)
+            if coreai_router is not None:
+                from heylook_llm.coreai_router import collect_coreai_models_from_config
+                coreai_router.sync_registered_models(
+                    collect_coreai_models_from_config(self.app_config)
+                )
             if self.warm_model_facts_on_load:
                 self.warm_model_facts()
             logging.info(f"Model configuration reloaded from {self.config_path}")

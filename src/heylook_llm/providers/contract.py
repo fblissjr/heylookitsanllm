@@ -431,16 +431,36 @@ def describe(model_config: Any, router: Any = None) -> EngineDescription:
             settings={},
             audio=audio,
         )
-    from heylook_llm.embedding_models import embedding_info, gguf_embedding_profile
+    from heylook_llm.embedding_models import embedding_info, gguf_embedding_profile, is_coreai_embedding
     embedding = embedding_info(model_config.provider, cfg)
     if embedding:
-        live = router.get_loaded_models().get(model_config.id) if router is not None else None
+        coreai = is_coreai_embedding(embedding)
+        live = (
+            router.get_loaded_models().get(model_config.id)
+            if (router is not None and not coreai)
+            else None
+        )
         context = embedding["max_input_tokens"]
         if model_config.provider == "gguf":
             profile = gguf_embedding_profile(cfg)
             context = profile["ctx_size"]
             embedding = {**embedding, "load_profile": profile}
         na = Fact(provenance="not_applicable", source="embedding operation")
+        if coreai:
+            return EngineDescription(
+                runtime=Fact(
+                    value="coreai-ane",
+                    provenance="derived",
+                    source="isolated CoreAI ANE subprocess worker",
+                ),
+                context=ContextFacts(
+                    length=Fact(value=context, provenance="derived", source="embedding context limit"),
+                    running=na,
+                ),
+                template=TemplateFacts(origin=na, path=na, sha256=na, running_sha256=na, caps=na),
+                settings={},
+                embedding=embedding,
+            )
         return EngineDescription(
             runtime=Fact(value="mlx-vlm" if model_config.provider == "mlx" else "llama.cpp",
                          provenance="derived", source="provider"),

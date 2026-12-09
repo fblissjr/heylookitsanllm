@@ -182,8 +182,13 @@ async def get_capabilities(request: Request):
         },
     }
     has_mlx_audio = audio_runtime_available()
-    has_coreai_stt = coreai_runtime_available()
-    if has_mlx_audio or has_coreai_stt:
+    has_coreai = coreai_runtime_available()
+    endpoints["embeddings"] = {
+        "endpoint": "/v1/embeddings",
+        "description": "Multimodal embeddings over MLX, GGUF, or an isolated non-evicting CoreAI ANE worker.",
+        "supports_coreai_ane": has_coreai,
+    }
+    if has_mlx_audio or has_coreai:
         endpoints["audio_transcriptions"] = {
             "endpoint": "/v1/audio/transcriptions",
             "description": "Multipart WAV speech-to-text in an isolated non-evicting MLX or CoreAI ANE worker.",

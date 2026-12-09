@@ -31,6 +31,7 @@ conservative figure refuses loads that then run with zero swap traffic.
 from __future__ import annotations
 
 import glob as _glob
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -232,6 +233,37 @@ def is_mlx_config(config: dict) -> bool:
     return not str(config.get("model_path") or "").lower().endswith(".gguf")
 
 
+def _coreml_weight_files(root: Path) -> list[Path]:
+    """Weight files inside standalone CoreML / CoreAI bundles (no safetensors/gguf).
+
+    Walks with ``followlinks=True`` (cycle-guarded by device/inode) so
+    zero-duplication symlinked ANE bundles size truthfully.
+    """
+    files: list[Path] = []
+    seen_dirs: set[tuple[int, int]] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        cur = Path(dirpath)
+        try:
+            st = cur.stat()
+            key = (st.st_dev, st.st_ino)
+            if key in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(key)
+        except OSError:
+            dirnames[:] = []
+            continue
+        in_compiled = any(
+            part.endswith((".mlmodelc", ".aimodel")) for part in cur.parts
+        )
+        for fname in filenames:
+            if in_compiled or fname == "embed_tokens_fp16.bin":
+                files.append(cur / fname)
+        # Skip raw .mlpackage duplicates when sizing compiled ANE bundles.
+        dirnames[:] = [d for d in dirnames if not d.endswith(".mlpackage")]
+    return files
+
+
 def largest_alloc_gb(config: dict) -> float:
     """Upper bound on the LARGEST SINGLE allocation this model needs, in GiB.
 
@@ -253,6 +285,8 @@ def largest_alloc_gb(config: dict) -> float:
     if primary.is_dir():
         candidates += [f for pattern in ("*.safetensors", "*.gguf")
                        for f in primary.rglob(pattern)]
+        if not candidates:
+            candidates += _coreml_weight_files(primary)
     elif primary.is_file():
         candidates += _shard_set_members(primary)
     for key in ("mmproj_path", "draft_model_path"):
@@ -334,6 +368,12 @@ def size_config_gb(config: dict) -> tuple[float, list[str]]:
             for pattern in ("*.safetensors", "*.gguf")
             for f in primary.rglob(pattern)
         )
+        if primary_bytes == 0:
+            for f in _coreml_weight_files(primary):
+                try:
+                    primary_bytes += f.stat().st_size
+                except OSError:
+                    continue
     elif primary.is_file():
         primary_bytes = _shard_set_bytes(primary)
         if _SHARD_RE.search(primary.name):
@@ -381,6 +421,12 @@ def worker_weight_gb(config: dict) -> float:
             for pattern in ("*.safetensors", "*.gguf")
             for f in primary.rglob(pattern)
         )
+        if primary_bytes == 0:
+            for f in _coreml_weight_files(primary):
+                try:
+                    primary_bytes += f.stat().st_size
+                except OSError:
+                    continue
     elif primary.is_file():
         primary_bytes = _shard_set_bytes(primary)
     else:

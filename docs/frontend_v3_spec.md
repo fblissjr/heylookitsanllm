@@ -222,7 +222,7 @@ run in an isolated, non-evicting child worker subprocess (`audio_worker.py` supe
 - `POST /v1/audio/voices` & `DELETE /v1/audio/voices/{model}/{name}`: named voice registry for voice-cloning checkpoints (`supports_ref_audio`). `POST` accepts `multipart/form-data` (`model`, `name` matching `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` RIFF/WAVE, optional `ref_text`, `overwrite=true`), writes `<model_dir>/voices/<name>.wav` (+ `.txt`) atomically, invalidates cached `PreparedVoice` tensors in `audio_worker`, and returns `201` (or `200` on overwrite; `409` if exists and `overwrite=false`) `{model, name, bytes, duration_s, sample_rate, has_ref_text, sha256}`. `DELETE` removes the voice files, evicts the cache, and returns `200 {deleted: true, model, name}` (`404` if missing).
 - **Cancellation, auth, logging & discovery**: all audio routes sit behind `AccessGateMiddleware` and `HostCheckMiddleware` (inference API key, not `HEYLOOK_ADMIN_TOKEN`), register `X-Request-ID` in `request_registry` so `DELETE /v1/requests/{id}` sends an out-of-band cancel over a separate UDS connection (plus disconnect checks between streamed PCM chunks), inherit parent `--log-level` / `--file-log-level` in `audio_worker` (silent on disk when `--file-log-level` is unset), report STT/TTS timings and worker RSS under `audio` in `GET /v1/performance/profile/{time_range}` without affecting LLM TPS trends, appear in `GET /v1/models` with `capabilities` containing `"stt"` or `"tts"` (`"tts_streaming"`, `"voice_cloning"`, `"tts_instruct"` as supported; never `"chat"`) and `engine.audio`, and are advertised under `endpoints.audio_transcriptions` (when either `mlx-audio` or the CoreAI ANE worker is installed) and `endpoints.audio_speech` (when `mlx-audio` is installed) in `GET /v1/capabilities`. `POST /v1/models/{id}/load?warm=true&warm_vision=true` routes audio models to the isolated audio worker without touching the LLM LRU, and on VLM checkpoints optionally runs a 1-token synthetic-image pass (`warmed_vision`, `warm_vision_ms`) to pre-compile vision Metal kernels (safe no-op on non-VLMs).
 
-**Embeddings** `POST /v1/embeddings`: non-streaming, shared by `mlx` and `gguf`.
+**Embeddings** `POST /v1/embeddings`: non-streaming, shared by `mlx`, `gguf`, and isolated non-evicting `coreai-ane` bundles.
 The JSON body has `model`, `input` and optional `dimensions` only. `input` is a
 string, a list of strings, or a list of items `{content: [...], prompt_name?: str}`.
 An item's ordered content contains `{type: "text", text}` or
@@ -231,21 +231,34 @@ HTTP(S) media uses `source: {type: "url", media_type, url}`. Each item yields on
 joint vector. Multiple items stay independent and ordered. No role/chat template
 or generation parameters are accepted. Video uses visual frames; its soundtrack
 requires a separate audio block. A video block may add `windows: {seconds?, sampling?}`
-(MLX only; gguf answers 400): the row then also carries `windows: [{start, end,
+(MLX and CoreAI ANE only; gguf answers 400): the row then also carries `windows: [{start, end,
 frame_times, embedding}]`, one vector per consecutive window of at most `seconds`
 (default and maximum `engine.embedding.video_windows.max_seconds`, the checkpoint's
-`max_frames / fps`). `sampling` is `fps` (default: the model's own rate) or
+`max_frames / fps`, clamped to the compiled text sequence bucket on CoreAI ANE). `sampling` is `fps` (default: the model's own rate) or
 `content` (evenly spaced anchors plus the frames least like them, from 4 fps
 candidates, scaled to the window's frame budget). The
 row's own `embedding` is unchanged by windows. An item with windows must hold only
 that video block (422 otherwise); windows on a non-video block is a 422.
+
+Standalone CoreML Apple Neural Engine (`EmbeddingGemma 2`) bundles — directories carrying
+`config.json` (`model_type: "embedding_gemma2"`), `tokenizer.json`, compiled
+`EmbeddingGemma2TextANE` `.mlmodelc`/`.mlpackage` assets and `embed_tokens_fp16.bin`,
+with no root `*.safetensors` weights — are auto-discovered alongside MLX GPU checkpoints,
+advertise `engine.runtime.value == "coreai-ane"` and `engine.embedding.compute == "ane"`
+(with `modalities` gated to compiled `.mlmodelc` towers and `max_input_tokens` derived from
+the compiled text tower's `metadata.json`), and route through `CoreAIRouter`
+(`heylook-coreai-worker`, co-resident with CoreAI ANE STT) completely outside
+`ModelRouter`'s LLM LRU cache and `GenerationGate`. `POST /v1/models/{id}/load?warm=true`
+preloads and warms the ANE embedding towers without evicting the resident LLM, and
+`DELETE /v1/requests/{id}` aborts in-flight ANE embedding calls (`409` on cancellation).
 
 Discover support in `engine.embedding`: `modalities`, `dimensions`,
 `native_dimensions`, `max_input_tokens`, `prompts`, `normalization`, `video_audio`,
 `video_windows` (`{max_seconds, sampling, default_sampling}` or null), `limits`
 (`{items, blocks_per_item, text_chars, media_bytes: {image, audio, video},
 request_media_bytes}`, the limits below, built from the schema the server enforces;
-clients read caps from here rather than copying them) and `provenance`. GGUF also reports its `load_profile`. These are checkpoint and
+clients read caps from here rather than copying them), optional `compute` (`"ane"` on
+CoreAI ANE bundles), and `provenance`. GGUF also reports its `load_profile`. These are checkpoint and
 architecture facts; codecs must be installed for media decoding. The prompt map
 comes from the checkpoint's `config_sentence_transformers.json`. An omitted
 `prompt_name` adds no prefix. A selected prompt is applied once before content.

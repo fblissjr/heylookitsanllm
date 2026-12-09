@@ -158,6 +158,7 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
         from heylook_llm.audio_router import AudioRouter, AudioWorkerError
         from heylook_llm.capabilities import config_dict
         from heylook_llm.coreai_router import CoreAIRouter
+        from heylook_llm.embedding_models import embedding_info, is_coreai_embedding
 
         cfg = config_dict(mc.config)
         ainfo = audio_info(mc.provider, cfg)
@@ -177,6 +178,22 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
                     model_id=model_id,
                     model_path=str(Path(str(cfg["model_path"])).expanduser()),
                     kind=ainfo["kind"],
+                    warm=warm,
+                )
+            except AudioWorkerError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+        einfo = embedding_info(mc.provider, cfg)
+        if is_coreai_embedding(einfo):
+            worker_router = getattr(router, "coreai_router", None)
+            if worker_router is None:
+                worker_router = CoreAIRouter()
+                router.coreai_router = worker_router
+            try:
+                return await worker_router.load_model(
+                    model_id=model_id,
+                    model_path=str(Path(str(cfg["model_path"])).expanduser()),
+                    kind="embedding",
                     warm=warm,
                 )
             except AudioWorkerError as exc:

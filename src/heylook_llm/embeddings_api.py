@@ -3,9 +3,11 @@ import asyncio
 import logging
 import time
 
+from pathlib import Path
+
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from .embedding_models import embedding_info
+from .embedding_models import embedding_info, is_coreai_embedding
 from .capabilities import config_dict
 from .providers.abort import AbortEvent
 from .providers.base import InvalidGenerationRequest
@@ -23,7 +25,8 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
     config = router.app_config.get_model_config(body.model)
     if config is None:
         raise HTTPException(status_code=404, detail="Unknown embedding model")
-    info = embedding_info(config.provider, config_dict(config.config))
+    cfg = config_dict(config.config)
+    info = embedding_info(config.provider, cfg)
     if info is None:
         raise HTTPException(status_code=400, detail="Model does not support embeddings")
     if body.dimensions is not None and body.dimensions not in info["dimensions"]:
@@ -37,15 +40,72 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         if windows:
             offered = info.get("video_windows")
             if not offered:
-                raise HTTPException(status_code=400, detail=f"input[{index}]: video windows run on MLX embedding models only")
+                raise HTTPException(status_code=400, detail=f"input[{index}]: video windows run on MLX/CoreAI embedding models only")
             if windows[0].seconds is not None and windows[0].seconds > offered["max_seconds"]:
                 raise HTTPException(status_code=400, detail=f"input[{index}]: windows.seconds exceeds {offered['max_seconds']}")
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="emb")
     response.headers["X-Request-ID"] = request_id
     abort = AbortEvent()
-    executor = _executor_pool.acquire()
     started = time.perf_counter()
+
+    # CoreAI ANE embeddings run in the isolated, non-evicting CoreAIRouter
+    # subprocess -- never touching ModelRouter's LRU cache or GenerationGate.
+    if is_coreai_embedding(info):
+        from .audio_router import AudioWorkerError
+        from .coreai_router import CoreAIRouter
+
+        coreai_router = (
+            getattr(request.app.state, "coreai_router", None)
+            or getattr(router, "coreai_router", None)
+        )
+        if coreai_router is None:
+            coreai_router = CoreAIRouter()
+            request.app.state.coreai_router = coreai_router
+            router.coreai_router = coreai_router
+        abort.set_abort_callback(lambda: coreai_router.cancel_request_sync(request_id))
+        model_path = str(Path(str(cfg["model_path"])).expanduser())
+        payload = body.model_dump(exclude_none=True)
+        try:
+            with track_request(request_id, abort):
+                raw = await coreai_router.embed(
+                    request_id=request_id,
+                    model_id=body.model,
+                    model_path=model_path,
+                    payload=payload,
+                )
+        except AudioWorkerError as exc:
+            status = 409 if exc.status_code == 499 else exc.status_code
+            raise HTTPException(status_code=status, detail=exc.detail) from exc
+        except asyncio.CancelledError:
+            abort.set()
+            raise
+
+        result = EmbeddingResult.model_validate(raw)
+        result.request_id = request_id
+        result.elapsed_ms = (time.perf_counter() - started) * 1000
+        logging.debug(
+            "embeddings %s (coreai-ane): model=%s items=%d dims=%d tokens=%s elapsed=%.1fms",
+            request_id, body.model, len(body.input), result.dimensions,
+            result.input_tokens, result.elapsed_ms,
+        )
+        from .observability import record_event
+        record_event(
+            "embedding",
+            tier="metrics",
+            min_level="minimal",
+            source="embeddings",
+            fields={
+                "model": body.model,
+                "items": len(body.input),
+                "dimensions": result.dimensions,
+                "elapsed_ms": result.elapsed_ms,
+                "compute": "ane",
+            },
+        )
+        return result
+
+    executor = _executor_pool.acquire()
 
     def work():
         with track_request(request_id, abort):

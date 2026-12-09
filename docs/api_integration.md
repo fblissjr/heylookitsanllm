@@ -1002,7 +1002,23 @@ fields itself (the server never applies a preset to a request).
 
 `POST /v1/embeddings` is the separate, non-streaming embedding operation.
 Discover models with `engine.embedding` in `GET /v1/models` (§1); do not offer
-those models in a chat selector, which filters on the `chat` capability. Both `mlx` and `gguf` use the same request schema.
+those models in a chat selector, which filters on the `chat` capability. All
+three runtimes (`mlx-vlm`, `llama.cpp`, and non-evicting `coreai-ane`) use the
+same request schema.
+
+- **Non-evicting Apple Neural Engine embeddings (`engine.runtime.value == "coreai-ane"`,
+  `engine.embedding.compute == "ane"`):** Standalone CoreML ANE `EmbeddingGemma 2`
+  bundles (compiled `.mlmodelc` towers + `embed_tokens_fp16.bin`, with no root
+  `*.safetensors`) run inside the isolated `CoreAIRouter` (`heylook-coreai-worker`)
+  alongside CoreAI ANE STT — completely outside `ModelRouter`'s LRU cache and
+  `GenerationGate`. Clients that want background multimodal embeddings concurrent
+  with GPU LLM streaming should filter `GET /v1/models` on
+  `engine.runtime.value == "coreai-ane"` and `engine.embedding.compute == "ane"`.
+  Preload and warm the ANE towers without evicting the active LLM via
+  `POST /v1/models/{id}/load?warm=true`; cancel an in-flight call immediately via
+  `DELETE /v1/requests/{id}` (HTTP `409`). Check `engine.embedding.max_input_tokens`
+  (derived from the compiled text tower's `metadata.json`) and
+  `engine.embedding.modalities` (derived from the compiled `.mlmodelc` towers on disk).
 
 ```json
 {
@@ -1058,10 +1074,12 @@ without entering the LLM LRU cache or the process-wide LLM generation gate:
   (`parakeet`, `nemotron_asr`, `cohere_asr` / `cohere_asr_v2`) and streaming
   TTS (`qwen3_tts`).
 - **CoreAI / CoreML ANE worker (`CoreAIRouter`, `engine.runtime.value == "coreai-ane"`,
-  `engine.audio.compute == "ane"`)**: runs compiled Apple Neural Engine
-  `speech_recognizer` `.aimodel` and `.mlmodelc` bundles (`coreai_parakeet`,
-  `coreai_whisper`, `coreai_cohere_asr_v2`) via `heylook-coreai-worker`,
-  keeping STT completely off the Metal GPU while an LLM is streaming.
+  `engine.audio.compute == "ane"` or `engine.embedding.compute == "ane"`):** runs
+  compiled Apple Neural Engine `speech_recognizer` `.aimodel`/`.mlmodelc` bundles
+  (`coreai_parakeet`, `coreai_whisper`, `coreai_cohere_asr_v2`) and standalone
+  CoreML ANE `EmbeddingGemma 2` bundles co-resident in `heylook-coreai-worker`,
+  keeping both STT and multimodal embeddings completely off the Metal GPU while an
+  LLM is streaming.
 
 Check `GET /v1/capabilities` for `endpoints.audio_transcriptions` and
 `endpoints.audio_speech`, and discover models on `GET /v1/models` by

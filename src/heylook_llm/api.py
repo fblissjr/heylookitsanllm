@@ -77,10 +77,11 @@ async def lifespan(app: FastAPI):
         )
     router.audio_router = app.state.audio_router
 
-    from heylook_llm.coreai_router import CoreAIRouter
+    from heylook_llm.coreai_router import CoreAIRouter, collect_coreai_models_from_config
     if getattr(app.state, "coreai_router", None) is None:
         app.state.coreai_router = CoreAIRouter()
     router.coreai_router = app.state.coreai_router
+    router.coreai_router.sync_registered_models(collect_coreai_models_from_config(router.app_config))
 
     from heylook_llm.memory import MemoryManager
     memory_manager = MemoryManager(router=router, app_config=router.app_config)

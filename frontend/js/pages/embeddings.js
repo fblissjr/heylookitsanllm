@@ -25,7 +25,8 @@ function download(value, filename = "embeddings.json") {
 const signed = (n) => (n == null ? "–" : `${n < 0 ? "−" : "+"}${Math.abs(n).toFixed(3)}`);
 const fmtSec = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const fmtSpan = (r) => (r.start != null && r.end != null ? ` [${fmtSec(r.start)}–${fmtSec(r.end)}]` : "");
-const isMlx = (m) => m.engine?.runtime?.value === "mlx-vlm" || m.provider === "mlx" || Boolean(m.engine?.embedding?.video_windows);
+const isAne = (m) => m?.engine?.runtime?.value === "coreai-ane" || m?.engine?.embedding?.compute === "ane";
+const isMlx = (m) => m?.engine?.runtime?.value === "mlx-vlm" || m?.provider === "mlx" || Boolean(m?.engine?.embedding?.video_windows);
 
 export default createPage({
   async setup(ctx) {
@@ -467,10 +468,12 @@ export default createPage({
     // ---- Mode 1: Compare workbench -----------------------------------------
 
     function refreshModel() {
-      const info = selected()?.engine.embedding;
+      const m = selected();
+      const info = m?.engine.embedding;
       dimensions.replaceChildren(...(info?.dimensions ?? []).map((n) => el("option", { value: n }, [String(n)])));
       if (info) dimensions.value = info.native_dimensions;
-      note.textContent = info ? `Inputs: ${info.modalities.join(", ")}. Each item must fit ${info.max_input_tokens.toLocaleString()} tokens including media. ${Object.keys(info.prompts).length ? "Task prompts come from the checkpoint." : "This checkpoint has no named prompt catalog; task instructions can be entered as text."}` : "";
+      const runtimeLead = isAne(m) ? "Apple Neural Engine (non-evicting). " : "";
+      note.textContent = info ? `${runtimeLead}Inputs: ${info.modalities.join(", ")}. Each item must fit ${info.max_input_tokens.toLocaleString()} tokens including media. ${Object.keys(info.prompts).length ? "Task prompts come from the checkpoint." : "This checkpoint has no named prompt catalog; task instructions can be entered as text."}` : "";
       for (const item of s.items) { prompts(item.prompt, item.prompt.value); item.paint?.(); }
       prompts(labQueryPrompt, "query");
       prompts(labDocPrompt, "document");

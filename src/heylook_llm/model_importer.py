@@ -105,6 +105,15 @@ class ModelImporter:
                 # speech_tokenizer/ with its own config.json + safetensors) and
                 # voices/ directories; never descend into them as separate models.
                 dirs.clear()
+            elif self._is_coreai_embedding_checkpoint(root_path):
+                logging.info(f"Found CoreAI ANE embedding model in: {rel_path}")
+                model = self._create_mlx_entry(root_path, config_data, is_audio=True)
+                if model:
+                    models.append(model)
+                    logging.info(f"Added CoreAI ANE embedding model: {model['id']}")
+                # CoreML ANE bundles contain nested coreml/*.mlmodelc and 1_Pooling/
+                # subdirectories; never descend into them as separate models.
+                dirs.clear()
             elif self._is_gguf_model(root_path):
                 logging.info(f"Found GGUF model in: {rel_path}")
                 model = self._create_gguf_entry(root_path)
@@ -272,6 +281,11 @@ class ModelImporter:
         """True for supported mlx-audio STT/TTS checkpoints (e.g. Parakeet, Qwen3-TTS)."""
         from .audio_models import audio_info
         return audio_info("mlx", {"model_path": str(path)}) is not None
+
+    def _is_coreai_embedding_checkpoint(self, path: Path) -> bool:
+        """True for standalone CoreML ANE EmbeddingGemma 2 bundles."""
+        from .embedding_models import is_coreai_embedding_dir
+        return is_coreai_embedding_dir(path)
 
     def _is_decision_checkpoint(self, config_data: Optional[dict]) -> bool:
         """LiquidAI d1 decision checkpoints (D1Model).
