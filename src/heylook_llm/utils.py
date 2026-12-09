@@ -14,6 +14,7 @@ from typing import Dict, Any, Optional
 from dataclasses import dataclass
 
 MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_REMOTE_VIDEO_BYTES = 64 * 1024 * 1024
 _MAX_REMOTE_IMAGE_REDIRECTS = 3
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
@@ -83,7 +84,13 @@ def _validate_remote_image_url(url: str) -> str:
     return url
 
 
-def _download_remote_image_bytes(source_str: str) -> bytes:
+def _download_remote_media_bytes(
+    source_str: str,
+    *,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+    label: str = "image",
+    timeout: int = 10,
+) -> bytes:
     headers = {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
     }
@@ -93,13 +100,13 @@ def _download_remote_image_bytes(source_str: str) -> bytes:
             current_url,
             headers=headers,
             stream=True,
-            timeout=10,
+            timeout=timeout,
             allow_redirects=False,
         ) as response:
             if response.status_code in _REDIRECT_STATUSES:
                 location = response.headers.get("Location") or response.headers.get("location")
                 if not location:
-                    raise ValueError(f"Image URL redirect ({response.status_code}) missing Location header")
+                    raise ValueError(f"{label.capitalize()} URL redirect ({response.status_code}) missing Location header")
                 current_url = _validate_remote_image_url(urllib.parse.urljoin(current_url, location))
                 continue
 
@@ -110,9 +117,9 @@ def _download_remote_image_bytes(source_str: str) -> bytes:
                     declared = int(raw_len.strip())
                 except ValueError:
                     declared = 0
-                if declared > MAX_REMOTE_IMAGE_BYTES:
+                if declared > max_bytes:
                     raise ValueError(
-                        f"Remote image exceeds {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+                        f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
                     )
 
             buf = bytearray()
@@ -120,13 +127,19 @@ def _download_remote_image_bytes(source_str: str) -> bytes:
                 if not chunk:
                     continue
                 buf.extend(chunk)
-                if len(buf) > MAX_REMOTE_IMAGE_BYTES:
+                if len(buf) > max_bytes:
                     raise ValueError(
-                        f"Remote image exceeds {MAX_REMOTE_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+                        f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
                     )
             return bytes(buf)
 
-    raise ValueError(f"Remote image exceeded maximum redirect limit ({_MAX_REMOTE_IMAGE_REDIRECTS})")
+    raise ValueError(f"Remote {label} exceeded maximum redirect limit ({_MAX_REMOTE_IMAGE_REDIRECTS})")
+
+
+def _download_remote_image_bytes(source_str: str) -> bytes:
+    return _download_remote_media_bytes(
+        source_str, max_bytes=MAX_REMOTE_IMAGE_BYTES, label="image", timeout=10
+    )
 
 
 def load_image(source_str: str) -> Image.Image:

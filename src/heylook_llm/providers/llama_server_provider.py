@@ -1901,6 +1901,16 @@ class LlamaServerProvider(BaseProvider):
             )
 
         if any(
+            isinstance(m.content, list)
+            and any(getattr(p, "type", None) == "input_video" for p in m.content)
+            for m in request.messages
+        ):
+            raise InvalidGenerationRequest(
+                f"Model '{self.model_id}' is served by gguf (llama-server), which does not "
+                "support video blocks on /v1/messages. Send image frames or use a video-capable MLX model."
+            )
+
+        if any(
             m.role == "system"
             and isinstance(m.content, list)
             and any(getattr(p, "type", None) == "image_url" for p in m.content)

@@ -259,3 +259,50 @@ def serves_vision_for_config(provider: str, config: dict) -> Optional[bool]:
         )
     return resolve_serves_vision(
         config, lambda: read_model_type(config.get("model_path", "") or ""))
+
+
+# MLX VLM families whose mlx-vlm models + processors support video inputs
+# (`pixel_values_videos` / `video_grid_thw`) on POST /v1/messages.
+MLX_VIDEO_CHAT_MODEL_TYPES: frozenset[str] = frozenset({
+    "qwen4",
+    "qwen4_exp",
+    "qwen4_moe",
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen3_vl",
+    "qwen3_vl_moe",
+    "qwen2_5_vl",
+    "qwen2_vl",
+})
+
+
+def serves_video_for_config(provider: str, config: dict) -> bool:
+    """Whether a chat model serves native ``type: "video"`` blocks on ``/v1/messages``.
+
+    Derived from the same vision resolver + checkpoint video processor config
+    so ``/v1/models`` (`capabilities` + `engine.vision.supports_video`) and
+    ``MLXProvider``'s runtime video guard always agree by construction.
+    """
+    if provider != "mlx":
+        return False
+    if not serves_vision_for_config(provider, config):
+        return False
+    model_path = config.get("model_path")
+    if not model_path:
+        return False
+    mt = read_model_type(str(model_path))
+    if not mt or mt.lower() not in MLX_VIDEO_CHAT_MODEL_TYPES:
+        return False
+    d = Path(str(model_path)).expanduser()
+    if (d / "video_preprocessor_config.json").is_file():
+        return True
+    proc_path = d / "processor_config.json"
+    if proc_path.is_file():
+        try:
+            import json
+            raw = json.loads(proc_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("video_processor"), dict):
+                return True
+        except Exception:
+            pass
+    return False

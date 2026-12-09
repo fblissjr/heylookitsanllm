@@ -302,7 +302,7 @@ class PromptPreviewResponse(BaseModel):
 # hand-copied second spelling drifted once already in review: a type added to
 # one and not the other means a blob is never prefetched and blob_b64 raises
 # "store corruption" for a blob that exists.
-_MEDIA_CAPS = {"image": "vision", "audio": "audio"}
+_MEDIA_CAPS = {"image": "vision", "audio": "audio", "video": "video"}
 
 
 def _media_ids_for_wire(rows: list[dict], caps: list[str]) -> list[str]:
@@ -376,6 +376,36 @@ def _wire_content(blocks: list[dict], caps: list[str], dropped: dict,
                 if "/" in media_type:
                     input_audio["format"] = media_type.split("/", 1)[1]
             parts.append({"type": "input_audio", "input_audio": input_audio})
+        elif btype == "video":
+            if _MEDIA_CAPS["video"] not in caps:
+                dropped["video"] = dropped.get("video", 0) + 1
+                continue
+            src = b.get("source") or {}
+            if src.get("type") == "url" and src.get("media_id"):
+                media_type, b64 = blob_b64(src)
+                input_video: dict = {"data": b64, "media_type": media_type}
+            elif src.get("type") == "url":
+                input_video = {"url": src.get("url")}
+                if src.get("media_type"):
+                    input_video["media_type"] = src.get("media_type")
+            elif src.get("type") == "frames":
+                frame_urls: list[str] = []
+                for frame in src.get("frames") or []:
+                    if not isinstance(frame, dict):
+                        continue
+                    if frame.get("url"):
+                        frame_urls.append(frame["url"])
+                    elif frame.get("data"):
+                        mt = frame.get("media_type") or "image/jpeg"
+                        frame_urls.append(f"data:{mt};base64,{frame['data']}")
+                input_video = {"frames": frame_urls}
+            else:
+                input_video = {"data": src.get("data")}
+                if src.get("media_type"):
+                    input_video["media_type"] = src.get("media_type")
+            if src.get("fps") is not None:
+                input_video["fps"] = src["fps"]
+            parts.append({"type": "input_video", "input_video": input_video})
         # unknown block types are not wire-able; skipped
     has_media = any(p.get("type") != "text" for p in parts)
     if not has_media:
@@ -674,7 +704,7 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         perf_ctx = {"request_start_time": request_start_time,
                     "provider_get_ms": provider_get_ms,
                     "had_images": any(
-                        b.get("type") == "image"
+                        b.get("type") in ("image", "video")
                         for r in prompt_rows for b in (r.get("content_blocks") or []))
                     or bool("system_media" in caps and conv.get("system_media"))}
 
@@ -853,7 +883,9 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
                     unrendered["images"] += 1
                 elif ptype == "input_audio":
                     unrendered["audio"] += 1
-    if not (unrendered["images"] or unrendered["audio"]):
+                elif ptype == "input_video":
+                    unrendered["video"] = unrendered.get("video", 0) + 1
+    if not (unrendered["images"] or unrendered["audio"] or unrendered.get("video")):
         unrendered = {}
     try:
         prompt = await asyncio.to_thread(provider.render_prompt, chat_request)

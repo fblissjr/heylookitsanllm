@@ -354,7 +354,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   count), from the provider's `CacheReport` through
   `perf_collector.usage_counts`. `performance.cache` =
   `{prompt_tokens, cached_tokens, processed_tokens, outcome:"reused"|"miss"|
-  "ineligible", cause, reason, vision_cached_images?, vision_total_images?}`. `vision_cached_images` and `vision_total_images` (v2.0.346, omitted on text-only turns) report how many request images skipped the vision tower via per-image `VisionFeatureCache` or restored KV prefix coverage. `cause` (v2.0.80) is the machine-readable why,
+  "ineligible", cause, reason, vision_cached_images?, vision_total_images?}`. `vision_cached_images` and `vision_total_images` (v2.0.346, extended to mixed image+video requests in v2.0.349, omitted on text-only turns) report how many request images/videos skipped the vision tower via per-item `VisionFeatureCache` or restored KV prefix coverage. `cause` (v2.0.80) is the machine-readable why,
   null when none is known: `memory | cold | new_image_set` on an MLX miss (v2.0.87, the mlx-vlm
   engine: `memory` (v2.0.116) = the prefix cache is holding back for lack of memory headroom,
   because something else holds the memory; `cold` = the prefix cache was empty; `new_image_set` = no stored prefix matched before or including this request's images -- on `b1_runner` (v2.0.346), prefix-scoped media hashing reuses earlier text and pinned-image prefixes even when later turns add or swap images; MLX no longer reports
@@ -367,7 +367,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,
-  reasoning_effort?, stream?}`. `system` is TOP-LEVEL (no system role in the array) and accepts either a plain string or an ordered list of `{type:"text", text}` and `{type:"image", source:{...}}` blocks (`v2.0.347`, preserving exact interleaved text/image order). `system` image blocks require the `"system_media"` capability (`engine.vision.supports_system_media == true`, runtime-probed from the active chat template on both MLX and GGUF); sending system images to a model whose template does not render structured system media is a loud **400** before streaming. `thinking`
+  reasoning_effort?, stream?}`. `system` is TOP-LEVEL (no system role in the array) and accepts either a plain string or an ordered list of `{type:"text", text}` and `{type:"image", source:{...}}` blocks (`v2.0.347`, preserving exact interleaved text/image order). `system` image blocks require the `"system_media"` capability (`engine.vision.supports_system_media == true`, runtime-probed from the active chat template on both MLX and GGUF); sending system images to a model whose template does not render structured system media is a loud **400** before streaming. User messages also accept `video` content blocks (`v2.0.349`, gated on the `"video"` capability / `engine.vision.supports_video == true` on video-capable MLX VLMs): `{type:"video", source:{type:"frames", frames:[{media_type:"image/...", data:"<b64>"} | {url:"..."}], fps?:2.0}}` (zero-MP4 frame bursts, 1..64 frames, aligned cleanly to `temporal_patch_size`), `{type:"video", source:{type:"base64", media_type:"video/...", data:"<b64>", fps?}}`, or `{type:"video", source:{type:"url", url:"https://...", media_type?, fps?}}` (SSRF-validated, bounded to 64 MiB). Non-user video turns, unsupported MLX models, and GGUF models fail loudly with HTTP **400**. `thinking`
   is the Messages spelling of `enable_thinking` (same tri-state — v3 derives
   the rename in `messagesParams()`, settings.js, never a second bag). It also
   takes Anthropic's object form `{type?: "enabled"|"disabled", budget_tokens?}`
@@ -1094,8 +1094,7 @@ counts only requests whose engine sent a cache report (in-memory ring buffer, lo
 **Capabilities** `GET /v1/capabilities`. Carried a `samplers` block — the bundled
 named-sampler registry, for scripted clients — until v2.0.30 removed that system;
 `/v1/presets` (saved user prompt+sampler bundles) is the surviving named-bundle
-system and is what v3's preset bar uses. `server_version` reports the real package
-version; `messages.supports_system_media` and `endpoints.cache_warm` advertise Phase 2 native system-media and cache-warming routes (`v2.0.347`).
+system and is what v3's preset bar uses. `server_version` reports the real package version; `endpoints.messages.supports_system_media`, `endpoints.messages.supports_video`, and `endpoints.cache_warm` advertise native system-media, video, and cache-warming routes (`v2.0.347`/`v2.0.349`).
 **J-space** — REMOVED v1.79.75. The `/v1/jspace/*` routes and the page are gone;
 the design docs are in `docs/archive/`.
 

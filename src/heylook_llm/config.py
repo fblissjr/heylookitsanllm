@@ -44,7 +44,29 @@ class AudioContentPart(BaseModel):
     type: Literal["input_audio"]
     input_audio: InputAudio
 
-ContentPart = Union[TextContentPart, ImageContentPart, AudioContentPart]
+class InputVideo(BaseModel):
+    """Internal video payload carrying either zero-MP4 frame data URIs,
+    raw base64 video bytes, or a video URL/data URI, plus optional fps."""
+    frames: Optional[List[str]] = Field(default=None)
+    data: Optional[str] = Field(default=None)
+    url: Optional[str] = Field(default=None)
+    media_type: Optional[str] = Field(default=None)
+    fps: Optional[float] = Field(default=None, gt=0.0, le=60.0)
+
+    @model_validator(mode="after")
+    def require_one_source(self):
+        n = int(bool(self.frames)) + int(bool(self.data)) + int(bool(self.url))
+        if n != 1:
+            raise ValueError("input_video requires exactly one of 'frames', 'data', or 'url'")
+        return self
+
+class VideoContentPart(BaseModel):
+    """Video input block (Phase 4). Served by video-capable MLX VLMs
+    (capabilities includes 'video'); non-video MLX and GGUF models refuse with 400."""
+    type: Literal["input_video"]
+    input_video: InputVideo
+
+ContentPart = Union[TextContentPart, ImageContentPart, AudioContentPart, VideoContentPart]
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]

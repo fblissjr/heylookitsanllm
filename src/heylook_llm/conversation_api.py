@@ -278,22 +278,66 @@ async def delete_message(conv_id: str, msg_id: str, request: Request):
     return {"deleted": 1, "id": msg_id}
 
 
-def serve_media_blob_response(blob: tuple[str, bytes] | None) -> Response:
-    """Serve one stored media blob with immutable + nosniff + sandbox headers."""
+def serve_media_blob_response(
+    blob: tuple[str, bytes] | None,
+    range_header: str | None = None,
+) -> Response:
+    """Serve one stored media blob with immutable + nosniff + sandbox headers.
+
+    Supports single-range ``bytes=start-end`` requests (206 Partial Content) so
+    browsers (especially Safari/WebKit) can scrub ``<video>`` and ``<audio>``
+    blobs served from SQLite.
+    """
     if blob is None:
         raise HTTPException(status_code=404, detail="Media not found")
     media_type, data = blob
     lowered = (media_type or "").split(";", 1)[0].strip().lower()
     if "svg" in lowered or "xml" in lowered or "html" in lowered:
         media_type = "application/octet-stream"
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    }
+    total = len(data)
+    if range_header and range_header.strip().lower().startswith("bytes=") and total > 0:
+        spec = range_header.strip()[6:].split(",", 1)[0].strip()
+        if "-" in spec:
+            start_s, end_s = spec.split("-", 1)
+            try:
+                if start_s == "":
+                    suffix = int(end_s)
+                    if suffix <= 0:
+                        raise ValueError("non-positive suffix")
+                    start = max(0, total - suffix)
+                    end = total - 1
+                else:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else total - 1
+                if start < 0 or start >= total or end < start:
+                    return Response(
+                        status_code=416,
+                        headers={**headers, "Content-Range": f"bytes */{total}"},
+                    )
+                end = min(end, total - 1)
+                chunk = data[start : end + 1]
+                return Response(
+                    content=chunk,
+                    status_code=206,
+                    media_type=media_type,
+                    headers={
+                        **headers,
+                        "Content-Range": f"bytes {start}-{end}/{total}",
+                        "Content-Length": str(len(chunk)),
+                    },
+                )
+            except ValueError:
+                pass
     return Response(
         content=data,
         media_type=media_type,
-        headers={
-            "Cache-Control": "private, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-        },
+        headers=headers,
     )
 
 
@@ -308,7 +352,7 @@ def serve_media_blob_response(blob: tuple[str, bytes] | None) -> Response:
 async def get_media(conv_id: str, media_id: str, request: Request):
     conn = _get_db(request)
     blob = await db.get_media_blob(conn, conv_id, media_id)
-    return serve_media_blob_response(blob)
+    return serve_media_blob_response(blob, range_header=request.headers.get("range"))
 
 
 @conversation_router.get(

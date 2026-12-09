@@ -308,8 +308,7 @@ def test_pinned_avatar_turn0_reused_across_swapped_webcam_frames_and_skips_vit(w
             shared_prefixes=[sys_toks],
         )
     )
-    assert len(vit_calls) == 1
-    assert len(vit_calls[0]) == 2  # both images encoded on cold turn 1
+    assert sum(len(c) for c in vit_calls) == 2  # both images encoded on cold turn 1 (1 per miss for batch invariance)
 
     # Turn 2: cam1 stripped, new text + cam2 appended.
     lm_calls.clear()

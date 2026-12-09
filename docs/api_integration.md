@@ -497,8 +497,9 @@ on the client side is the direct control. There is no server-side budget
 field — `vision_tokens` existed until v2.0.64 and was removed after it was
 measured to do nothing on Qwen-family models (mlx-vlm drops the processor
 kwarg it mapped to). Sending it is a 422 since v2.0.178 (it was silently
-accepted before). `POST /v1/models/{id}/image-plan` answers what an image of
-a given size costs a resident model, which is how to pick the cap.
+accepted before). `POST /v1/models/{id}/image-plan` answers what an image of a given size costs a resident model, and accepts an optional `max_tokens` (`16..16384`, v2.0.348) to solve patch-aligned target dimensions (`recommended`, `recommended_tokens`) against `engine.vision` geometry (`patch_align_px`, `min_pixels`, `max_pixels`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
+
+On models advertising `"system_media"` (`engine.vision.supports_system_media == true`, v2.0.347), top-level `system` also accepts an ordered list of `{type: "text", text}` and `{type: "image", source: {...}}` blocks. On MLX VLMs advertising `"video"` (`engine.vision.supports_video == true`, v2.0.349), user messages accept `{type: "video", source: {type: "frames", frames: [...], fps?: 2.0}}` (zero-MP4 frame bursts, 1..64 frames), `base64`, or SSRF-checked `url` clips (<= 64 MiB). `POST /v1/cache/warm` (v2.0.347) prefills `[system + system_media]` (`messages: []`) or an open trailing user turn (`open_final_user_turn: true`, images or videos) without generating tokens, honoring `X-Request-ID` / `DELETE /v1/requests/{id}` cancellation.
 
 ### Knobs
 
@@ -924,8 +925,9 @@ sets no token); everything else is open.
 | `GET /v1/models` | Served models, capabilities, the `engine` object (§1) |
 | `GET /v1/capabilities` | Server version, optimizations, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
-| `POST /v1/models/{id}/image-plan` | Tokens and resize target per image size, resident models only (§3, spec §4 "Image plan") |
-| `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
+| `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
+| `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size, resident models only (§3, spec §4 "Image plan") |
+| `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/cache/warm`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
 | `POST /v1/requests/{request_id}/reasoning-end` | Close the open thinking block early, by `X-Request-ID` (§6) |
 | `POST /v1/embeddings` | One pooled vector per input item, embedding models only (§10) |
 | `POST /v1/audio/transcriptions` | Multipart WAV speech-to-text on an isolated MLX or CoreAI ANE worker (§11) |

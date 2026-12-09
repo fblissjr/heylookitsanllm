@@ -446,6 +446,7 @@ function buildSkeleton(ctx) {
   // or limit fix lands once and can't be half-applied to one of them).
   s.pendingImages = [];
   s.pendingAudio = [];
+  s.pendingVideo = [];
   s.fileInput = createEl('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
   s.fileInput.addEventListener('change', () => {
     addFiles(ctx, s.fileInput.files);
@@ -1013,6 +1014,7 @@ function switchWarnings(ctx, to) {
     (n, m) => n + (m.content_blocks?.filter((b) => b.type === type).length ?? 0), 0);
   const images = count('image');
   const audio = count('audio');
+  const video = count('video');
   const sysImages = s.systemMedia?.length ?? 0;
   if (sysImages && !caps.includes('system_media')) {
     lines.push(`This conversation has ${sysImages} system prompt image${sysImages === 1 ? '' : 's'}. `
@@ -1025,6 +1027,10 @@ function switchWarnings(ctx, to) {
   if (audio && !caps.includes('audio')) {
     lines.push(`This conversation has ${audio} audio clip${audio === 1 ? '' : 's'}. `
       + 'They will be dropped from every request to this model — it cannot hear them.');
+  }
+  if (video && !caps.includes('video')) {
+    lines.push(`This conversation has ${video} video clip${video === 1 ? '' : 's'}. `
+      + 'They will be dropped from every request to this model — it cannot watch them.');
   }
   // Settings the target cannot use are not a warning: they are removed on
   // commit and named then (commitModelSwitch), which destroys nothing the
@@ -1229,15 +1235,23 @@ function closePromptPreview(ctx) {
 // descriptive `modalities` field -- caps are what the server will actually
 // serve). Hidden for text-only models; the picker accepts exactly what the
 // model takes. Runs everywhere refreshThinkBtn runs.
+function formatList(items) {
+  if (items.length <= 1) return items[0] ?? '';
+  if (items.length === 2) return `${items[0]} or ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`;
+}
+
 function refreshAttachBtn(ctx) {
   const s = ctx.state;
   const caps = currentCaps(ctx);
   const vision = caps.includes('vision');
   const audio = caps.includes('audio');
-  s.attachBtn.hidden = !(vision || audio);
-  s.fileInput.accept = [vision && 'image/*', audio && 'audio/*'].filter(Boolean).join(',');
-  const label = vision && audio ? 'Attach images or audio'
-    : audio ? 'Attach audio' : 'Attach images';
+  const video = caps.includes('video');
+  s.attachBtn.hidden = !(vision || audio || video);
+  s.fileInput.accept = [vision && 'image/*', audio && 'audio/*', video && 'video/*']
+    .filter(Boolean).join(',');
+  const names = [vision && 'images', audio && 'audio', video && 'video'].filter(Boolean);
+  const label = names.length ? `Attach ${formatList(names)}` : 'Attach media';
   s.attachBtn.title = label;
   s.attachBtn.setAttribute('aria-label', label);
   // The drop overlay's text (CSS reads it via content: attr()). It names what
@@ -1245,10 +1259,9 @@ function refreshAttachBtn(ctx) {
   // "drop images" over a model that can't read them would be a lie the user
   // only discovers after dropping.
   if (s.threadEl) {
-    s.threadEl.dataset.dropLabel = vision && audio ? 'Drop images or audio to attach'
-      : audio ? 'Drop audio to attach'
-        : vision ? 'Drop images to attach'
-          : 'This model takes text only';
+    s.threadEl.dataset.dropLabel = names.length
+      ? `Drop ${formatList(names)} to attach`
+      : 'This model takes text only';
   }
 }
 
@@ -1838,9 +1851,11 @@ function msgKey(msg) {
 function blockFingerprint(b) {
   const src = b.source;
   if (!src) return b.type; // text block: no source to identify
-  return src.type === 'url'
-    ? `${b.type}:${src.url}`
-    : `${b.type}:${src.media_type}:${src.data?.length ?? 0}`;
+  if (src.type === 'url') return `${b.type}:${src.url}`;
+  if (src.type === 'frames') {
+    return `${b.type}:frames:${src.frames?.length ?? 0}:${src.fps ?? ''}`;
+  }
+  return `${b.type}:${src.media_type}:${src.data?.length ?? 0}`;
 }
 
 // Model-dependent chrome is scoped to the rows that actually carry it: caps
@@ -2065,6 +2080,28 @@ function buildMessageEl(ctx, msg, modelNote = '') {
           'aria-label': 'attached audio',
         }))));
   }
+  if (hasBlocks(msg, 'video')) {
+    bubbleChildren.push(createEl('div', { class: 'message-video-list' },
+      msg.content_blocks
+        .filter((b) => b.type === 'video')
+        .map((b) => {
+          if (b.source?.type === 'frames') {
+            const count = b.source.frames?.length ?? 0;
+            const fps = b.source.fps ? ` @ ${b.source.fps} fps` : '';
+            return createEl('div', { class: 'message-video-frames muted small' }, [
+              `Video burst (${count} frame${count === 1 ? '' : 's'}${fps})`,
+            ]);
+          }
+          return createEl('video', {
+            class: 'message-video',
+            controls: true,
+            playsInline: true,
+            preload: 'metadata',
+            src: blockSourceUrl(b),
+            'aria-label': 'attached video',
+          });
+        })));
+  }
   bubbleChildren.push(content);
   const bubble = createEl('div', { class: 'message-bubble' }, bubbleChildren);
   const children = [];
@@ -2089,11 +2126,15 @@ function buildMessageEl(ctx, msg, modelNote = '') {
   const dropped = [];
   const imgCount = msg.content_blocks?.filter((b) => b.type === 'image').length ?? 0;
   const audCount = msg.content_blocks?.filter((b) => b.type === 'audio').length ?? 0;
+  const vidCount = msg.content_blocks?.filter((b) => b.type === 'video').length ?? 0;
   if (imgCount && !caps.includes('vision')) {
     dropped.push(`${imgCount} image${imgCount === 1 ? '' : 's'}`);
   }
   if (audCount && !caps.includes('audio')) {
     dropped.push(`${audCount} audio clip${audCount === 1 ? '' : 's'}`);
+  }
+  if (vidCount && !caps.includes('video')) {
+    dropped.push(`${vidCount} video clip${vidCount === 1 ? '' : 's'}`);
   }
   if (dropped.length) {
     children.push(createEl('div', { class: 'message-drop-note muted small' },
@@ -2199,7 +2240,7 @@ function buildEditEl(ctx, msg) {
   // withheld from any row carrying media at all.
   const keptOf = (type) => (msg.content_blocks ?? [])
     .filter((b) => b.type === type).map((b) => ({ kept: b }));
-  const editMedia = { image: keptOf('image'), audio: keptOf('audio') };
+  const editMedia = { image: keptOf('image'), audio: keptOf('audio'), video: keptOf('video') };
   const editStrip = createEl('div', { class: 'chat__attach message-edit__attach', hidden: true });
   // Dirty is tracked rather than diffed: a removed-then-re-added attachment
   // and a re-ordered one both have to count, and comparing rebuilt blocks
@@ -2216,7 +2257,8 @@ function buildEditEl(ctx, msg) {
   repaintEditStrip();  // initial paint must NOT dirty the row
   // Read at call time, never captured: the strip is still mutable while the
   // editor is open, and Save and Preview must agree about what is on the row.
-  const hasEditMedia = () => Boolean(editMedia.image.length || editMedia.audio.length);
+  const hasEditMedia = () => Boolean(
+    editMedia.image.length || editMedia.audio.length || editMedia.video.length);
   // Media on a NON-USER turn renders only on gguf: mlx-vlm places markers on
   // user turns only and would silently move the image to the latest user
   // message. Withhold the control rather than refuse after the click (the
@@ -2225,19 +2267,22 @@ function buildEditEl(ctx, msg) {
   const mediaRoleOk = msg.role === 'user' || currentProvider(ctx) !== 'mlx';
   const editVision = editCaps.includes('vision') && mediaRoleOk;
   const editAudio = editCaps.includes('audio') && mediaRoleOk;
+  const editVideo = editCaps.includes('video') && msg.role === 'user';
   let editFileInput = null;
   let editAttachBtn = null;
-  if (editVision || editAudio) {
+  if (editVision || editAudio || editVideo) {
     editFileInput = createEl('input', {
       type: 'file', multiple: true, hidden: true,
-      accept: [editVision && 'image/*', editAudio && 'audio/*'].filter(Boolean).join(','),
+      accept: [editVision && 'image/*', editAudio && 'audio/*', editVideo && 'video/*']
+        .filter(Boolean).join(','),
     });
     editFileInput.addEventListener('change', () => {
       addFiles(ctx, editFileInput.files, editTarget);
       editFileInput.value = '';  // re-picking the same file must re-fire change
     });
-    const attachLabel = editVision && editAudio ? 'Attach images or audio'
-      : editAudio ? 'Attach audio' : 'Attach images';
+    const editNames = [editVision && 'images', editAudio && 'audio', editVideo && 'video']
+      .filter(Boolean);
+    const attachLabel = `Attach ${formatList(editNames)}`;
     editAttachBtn = createEl('button', {
       class: 'btn btn--sm btn--ghost', title: attachLabel, 'aria-label': attachLabel,
     }, ['Attach']);
@@ -2248,7 +2293,7 @@ function buildEditEl(ctx, msg) {
     // Staged-but-unsaved blobs die with the editor; a kept entry owns no
     // object URL (it renders from the store's url source), so only the new
     // ones are revoked.
-    for (const list of [editMedia.image, editMedia.audio]) {
+    for (const list of [editMedia.image, editMedia.audio, editMedia.video]) {
       for (const e of list) {
         if (e.previewUrl) {
           URL.revokeObjectURL(e.previewUrl);
@@ -2297,7 +2342,8 @@ function buildEditEl(ctx, msg) {
       // "remove the image" means.
       if (next !== msg.content || mediaDirty) {
         changes.content = hasEditMedia()
-          ? await editedContentBlocks(msg.content_blocks, next, editMedia.image, editMedia.audio)
+          ? await editedContentBlocks(
+            msg.content_blocks, next, editMedia.image, editMedia.audio, editMedia.video)
           : next;
       }
       // empty = clear: the PUT sends null so the row's thinking column clears
@@ -2390,7 +2436,7 @@ function buildEditEl(ctx, msg) {
           message_id: msg.id,
           content: hasEditMedia()
             ? await editedContentBlocks(msg.content_blocks, textarea.value,
-              editMedia.image, editMedia.audio)
+              editMedia.image, editMedia.audio, editMedia.video)
             : textarea.value,
         };
         if (thinkArea) edits.thinking = thinkArea.value || null;
@@ -3018,6 +3064,8 @@ const MAX_ATTACH_IMAGES = 8;
 // A UI cap only: the server sets no audio count or length limit (llama.cpp's
 // audio projector decides what a clip costs). Keeps the strip readable.
 const MAX_ATTACH_AUDIO = 2;
+const MAX_ATTACH_VIDEO = 2;
+const MAX_ATTACH_VIDEO_BYTES = 32 * 1024 * 1024;
 
 
 // Picker dispatch: the input's accept list is capability-driven, but a
@@ -3055,6 +3103,19 @@ const ATTACH_KINDS = {
     // Audio is passed through: there is no cheap, lossless equivalent of a
     // resolution cap, and the 30s/clip server-side limit already bounds it.
     prepare: async (f) => ({ blob: f, previewUrl: URL.createObjectURL(f), mediaType: f.type, name: f.name }),
+  },
+  video: {
+    key: 'video',
+    mime: 'video/', cap: 'video', stateKey: 'pendingVideo', max: MAX_ATTACH_VIDEO,
+    maxBytes: MAX_ATTACH_VIDEO_BYTES,
+    label: 'video clip',
+    prepare: async (f) => ({
+      blob: f,
+      previewUrl: URL.createObjectURL(f),
+      mediaType: f.type || 'video/mp4',
+      name: f.name,
+      sizeBytes: f.size,
+    }),
   },
 };
 
@@ -3222,8 +3283,18 @@ async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
       + `a gguf model can attach one to ${article} ${target.role} message.`, true);
     return;
   }
+  let accepted = [...files];
+  if (kind.maxBytes) {
+    const oversized = accepted.filter((f) => f.size > kind.maxBytes);
+    if (oversized.length) {
+      const limitMb = Math.round(kind.maxBytes / (1024 * 1024));
+      showStatus(ctx, `${kind.label[0].toUpperCase()}${kind.label.slice(1)} exceeds ${limitMb} MB limit.`, true);
+      accepted = accepted.filter((f) => f.size <= kind.maxBytes);
+      if (!accepted.length) return;
+    }
+  }
   const pendingAtStart = target.list(kind);
-  const reads = await Promise.all([...files]
+  const reads = await Promise.all(accepted
     .map((f) => kind.prepare(f, ctx).catch(() => null)));  /* unreadable file -- skip */
   if (!ctx.alive) {
     for (const r of reads) {
@@ -3343,8 +3414,12 @@ function clearPendingAttachments(ctx) {
   for (const clip of ctx.state.pendingAudio ?? []) {
     if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl);
   }
+  for (const clip of ctx.state.pendingVideo ?? []) {
+    if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl);
+  }
   ctx.state.pendingImages = [];
   ctx.state.pendingAudio = [];
+  ctx.state.pendingVideo = [];
   renderAttachStrip(ctx);
 }
 
@@ -3387,7 +3462,8 @@ function thumbFit(img, onFit) {
 // a remove button under the user's finger (and dropped keyboard focus).
 function paintStagedPlans(ctx) {
   const s = ctx.state;
-  const thumbs = [...s.attachStrip.querySelectorAll(':scope > .attach-thumb:not(.attach-thumb--audio)')];
+  const thumbs = [...s.attachStrip.querySelectorAll(
+    ':scope > .attach-thumb:not(.attach-thumb--audio):not(.attach-thumb--video)')];
   if (thumbs.length !== s.pendingImages.length) {
     renderAttachStrip(ctx);
     return;
@@ -3416,7 +3492,8 @@ function renderMediaStrip(host, media, onChange, onFit = null) {
     if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
     onChange();
   };
-  host.hidden = !media.image.length && !media.audio.length;
+  const videos = media.video ?? [];
+  host.hidden = !media.image.length && !media.audio.length && !videos.length;
   const imageThumbs = media.image.map((img, i) => createEl('div', { class: 'attach-thumb' }, [
     createEl('img', { src: src(img), alt: '', decoding: 'async' }),
     removeBtn(`Remove image ${i + 1}`, () => drop(media.image, i)),
@@ -3428,7 +3505,17 @@ function renderMediaStrip(host, media, onChange, onFit = null) {
       [clip.name || 'audio']),
     removeBtn(`Remove audio ${clip.name || i + 1}`, () => drop(media.audio, i)),
   ]));
-  host.replaceChildren(...imageThumbs, ...audioChips);
+  const videoChips = videos.map((clip, i) => {
+    const sizeLabel = clip.sizeBytes ? ` (${(clip.sizeBytes / (1024 * 1024)).toFixed(1)} MB)` : '';
+    const name = clip.name || (clip.kept?.source?.type === 'frames'
+      ? `video (${clip.kept.source.frames?.length ?? 0} frames)` : 'video');
+    return createEl('div', { class: 'attach-thumb attach-thumb--video' }, [
+      createEl('span', { class: 'attach-thumb__video-name', title: `${name}${sizeLabel}` },
+        [`${name}${sizeLabel}`]),
+      removeBtn(`Remove video ${clip.name || i + 1}`, () => drop(videos, i)),
+    ]);
+  });
+  host.replaceChildren(...imageThumbs, ...audioChips, ...videoChips);
 }
 
 function currentVisionGeometry(ctx) {
@@ -3503,8 +3590,12 @@ function buildAttachBudgetPicker(ctx) {
 
 function renderAttachStrip(ctx) {
   const s = ctx.state;
-  renderMediaStrip(s.attachStrip, { image: s.pendingImages, audio: s.pendingAudio },
-    () => renderAttachStrip(ctx), (img) => fitStagedImage(ctx, img));
+  renderMediaStrip(
+    s.attachStrip,
+    { image: s.pendingImages, audio: s.pendingAudio, video: s.pendingVideo },
+    () => renderAttachStrip(ctx),
+    (img) => fitStagedImage(ctx, img),
+  );
   if (s.pendingImages?.length) {
     s.attachStrip.append(buildAttachBudgetPicker(ctx));
   }
@@ -3519,7 +3610,7 @@ function hasBlocks(msg, type) {
 }
 
 function hasMediaBlocks(msg) {
-  return hasBlocks(msg, 'image') || hasBlocks(msg, 'audio');
+  return hasBlocks(msg, 'image') || hasBlocks(msg, 'audio') || hasBlocks(msg, 'video');
 }
 
 // One place that knows how a media block becomes a renderable URL. RENDER
@@ -3552,7 +3643,7 @@ const encodeMediaEntry = (entry, type) => (entry.kept
 
 // A NEW message: media first, then the text. This is the composer's own
 // convention and there is no prior order to respect.
-async function buildContentBlocks(text, images, audio) {
+async function buildContentBlocks(text, images, audio, video = []) {
   // In PARALLEL: eight staged photos read one after another put eight full
   // FileReader round trips in series at exactly the moment the user is waiting
   // on the send. Promise.all costs the slowest read instead of their sum;
@@ -3560,6 +3651,7 @@ async function buildContentBlocks(text, images, audio) {
   const blocks = await Promise.all([
     ...images.map((img) => encodeMediaEntry(img, 'image')),
     ...audio.map((clip) => encodeMediaEntry(clip, 'audio')),
+    ...video.map((clip) => encodeMediaEntry(clip, 'video')),
   ]);
   if (text) blocks.push({ type: 'text', text });
   return blocks;
@@ -3581,10 +3673,11 @@ async function buildContentBlocks(text, images, audio) {
 // EXPORTED so the browser check can run it on row objects that were replaced
 // under an open editor, which is the case the fingerprint match exists for and
 // one the page cannot be driven into without a second model.
-export async function editedContentBlocks(original, text, images, audio) {
+export async function editedContentBlocks(original, text, images, audio, video = []) {
   const entries = [
     ...images.map((e) => [e, 'image']),
     ...audio.map((e) => [e, 'audio']),
+    ...video.map((e) => [e, 'video']),
   ];
   // Kept media is matched by what it is, never by which object holds it. The
   // editor's entries can outlive the row objects they were built from: a
@@ -3629,7 +3722,8 @@ async function send(ctx) {
   const text = s.textarea.value.trim();
   const images = s.pendingImages;
   const audio = s.pendingAudio;
-  if (!text && !images.length && !audio.length) return;
+  const video = s.pendingVideo ?? [];
+  if (!text && !images.length && !audio.length && !video.length) return;
   // Loud, not silent: Enter during a stream (the button already reads Stop)
   // must say why nothing was sent.
   if (refuseWhileStreaming(ctx)) return;
@@ -3661,13 +3755,18 @@ async function send(ctx) {
     showStatus(ctx, 'This model does not take audio -- remove it or switch models.', true);
     return;
   }
+  if (video.length && !caps.includes('video')) {
+    showStatus(ctx, 'This model does not take video -- remove it or switch models.', true);
+    return;
+  }
 
-  const title = (text || (audio.length ? 'Audio message' : 'Image message')).slice(0, 50);
+  const title = (text || (video.length ? 'Video message' : audio.length ? 'Audio message' : 'Image message')).slice(0, 50);
   s.textarea.value = '';
   s.composerDrafts.delete(s.activeId);  // sent: no longer an unsent draft
   autoGrow(s.textarea);
   s.pendingImages = [];
   s.pendingAudio = [];
+  s.pendingVideo = [];
   renderAttachStrip(ctx);
   showStatus(ctx, '');
   closePromptPreview(ctx); // it described the draft that is now being sent
@@ -3675,15 +3774,19 @@ async function send(ctx) {
   // until the first send creates one. s.activeId cannot stand in for it there,
   // because the user can open another conversation while the POST is in flight.
   let home = s.activeId ?? null;
+  const revokeAll = () => {
+    for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
+    for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+    for (const clip of video) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+  };
 
   try {
     // Inside the try: encoding is real work that can fail, and the restore
     // path below is exactly what a failure here needs.
-    const content = (images.length || audio.length)
-      ? await buildContentBlocks(text, images, audio) : text;
+    const content = (images.length || audio.length || video.length)
+      ? await buildContentBlocks(text, images, audio, video) : text;
     if (!ctx.alive) {
-      for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
-      for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+      revokeAll();
       return;
     }
     if (!s.activeId) {
@@ -3747,8 +3850,7 @@ async function send(ctx) {
     // generation concern can interfere.)
     const convId = s.activeId; // anchor: a switch mid-POST must not leak into another conv
     const msg = await api.addMessage(convId, { role: 'user', content });
-    for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
-    for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+    revokeAll();
     if (!ctx.alive) return;
     if (s.activeId !== convId) {
       // Saved to its own conversation, and a reselect fetches it. But no reply
@@ -3767,8 +3869,7 @@ async function send(ctx) {
     startStream(ctx, { mode: 'append' });
   } catch (err) {
     if (!ctx.alive) {
-      for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
-      for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+      revokeAll();
       return;
     }
     if ((s.activeId ?? null) !== home) {
@@ -3779,10 +3880,9 @@ async function send(ctx) {
       // draft instead; staged attachments belong to the conversation they were
       // picked in (clearPendingAttachments), so they are dropped, and said so.
       if (text) s.composerDrafts.set(home ?? NO_DOC, text);
-      for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
-      for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+      revokeAll();
       const kept = text ? ' Its text is back in that conversation\'s draft.' : '';
-      const lost = (images.length || audio.length) ? ' Its attachments were not kept.' : '';
+      const lost = (images.length || audio.length || video.length) ? ' Its attachments were not kept.' : '';
       showStatus(ctx, `Send failed in the conversation you left: ${err.message}.${kept}${lost}`, true);
       return;
     }
@@ -3802,6 +3902,7 @@ async function send(ctx) {
     };
     s.pendingImages = mergeMedia(images, s.pendingImages, MAX_ATTACH_IMAGES);
     s.pendingAudio = mergeMedia(audio, s.pendingAudio, MAX_ATTACH_AUDIO);
+    s.pendingVideo = mergeMedia(video, s.pendingVideo ?? [], MAX_ATTACH_VIDEO);
     renderAttachStrip(ctx);
     showStatus(ctx, `Send failed: ${err.message}`, true);
   }

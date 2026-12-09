@@ -60,38 +60,41 @@ def _reconstruct_thinking(msg_dict: dict) -> dict:
 
 
 def content_for_template(parts: list):
-    """Content for ONE message, in the shape mlx-vlm allocates media from.
+    """Content for ONE message, in the shape mlx-vlm / Jinja templates expect.
 
-    A message carrying images travels as BLOCK-form content with one bare
-    ``{"type": "image"}`` marker per image in the order the message's parts
-    were sent, because mlx-vlm's ``apply_chat_template`` attributes media PER
-    MESSAGE by counting explicit markers (``_content_media_count``), keeps
-    explicit markers where they sit in the content list (since mlx-vlm
-    990a0287 / #2362), and dumps only what it CANNOT attribute onto the last
-    user turn. Handing it a flattened string plus a bare ``num_images=`` total
-    -- what this function did until v2.0.15 -- attributed nothing, so EVERY
-    image in a conversation rendered its marker on the final user message: an
-    image attached in turn 1 was presented to the model as if it had arrived
-    in the latest turn, and two images from different turns arrived adjacent,
-    in load order.
-
-    The marker is BARE on purpose: a multi-MB data URI never enters the
-    template call, and mlx-vlm builds the per-model marker shape itself.
+    A message carrying images or videos travels as BLOCK-form content with one
+    bare ``{"type": "image"}`` / ``{"type": "video"}`` marker per media item in
+    the exact order the message's parts were sent.
 
     Text-only messages keep travelling as a plain string, so a conversation
-    with no images renders byte-identically to before this change.
+    with no media renders byte-identically to before this change.
     """
     blocks = []
-    has_image = False
+    has_media = False
     for part in parts:
         if part.type == "image_url":
             blocks.append({"type": "image"})
-            has_image = True
+            has_media = True
+        elif part.type == "input_video":
+            blocks.append({"type": "video"})
+            has_media = True
         elif part.type == "text" and part.text:
             blocks.append({"type": "text", "text": part.text})
-    if has_image:
+    if has_media:
         return blocks
     return " ".join(b["text"] for b in blocks)
+
+
+def extract_video_parts(messages: List) -> list:
+    """Collect ``InputVideo`` payloads from messages in exact marker order."""
+    videos = []
+    for msg in messages:
+        content = getattr(msg, "content", None)
+        if isinstance(content, list):
+            for part in content:
+                if getattr(part, "type", None) == "input_video" and getattr(part, "input_video", None) is not None:
+                    videos.append(part.input_video)
+    return videos
 
 
 def system_prefix_tokens(system_content: str | list, render, tokenize) -> list[int] | None:
@@ -335,7 +338,10 @@ def prepare_vlm_inputs_parallel(
     safe_messages, active_tools = prepare_tool_choice_policy(safe_messages, tools, tool_choice)
 
     # vlm_apply_chat_template performs the enable_thinking None-guard itself
+    num_videos = len(extract_video_parts(messages))
     template_extra = {"tools": active_tools} if active_tools else {}
+    if num_videos > 0:
+        template_extra["num_videos"] = num_videos
     if warm_only:
         formatted_prompt = render_warm_prompt(
             safe_messages,

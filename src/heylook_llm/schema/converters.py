@@ -25,6 +25,7 @@ from heylook_llm.schema.content_blocks import (
     ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
+    VideoBlock,
 )
 from heylook_llm.schema.messages import CacheWarmRequest, MessageCreateRequest
 from heylook_llm.schema.responses import (
@@ -61,6 +62,28 @@ def _image_block_to_part(block: ImageBlock) -> Optional[Dict]:
         "type": "image_url",
         "image_url": {"url": url},
     }
+
+
+def _video_block_to_part(block: VideoBlock) -> Optional[Dict]:
+    """Convert a VideoBlock (frames, base64, or url) to an internal input_video part."""
+    payload: Dict = {}
+    if block.source_type == "frames" and block.frames:
+        payload["frames"] = [
+            f"data:{frame.media_type};base64,{frame.data}" for frame in block.frames
+        ]
+    elif block.source_type == "base64" and block.data:
+        payload["data"] = block.data
+        if block.media_type:
+            payload["media_type"] = block.media_type
+    elif block.url:
+        payload["url"] = block.url
+        if block.media_type:
+            payload["media_type"] = block.media_type
+    else:
+        return None
+    if block.fps is not None:
+        payload["fps"] = float(block.fps)
+    return {"type": "input_video", "input_video": payload}
 
 
 def _system_to_chat_message(system) -> Optional[ChatMessage]:
@@ -132,6 +155,10 @@ def _convert_messages_list(messages) -> List[ChatMessage]:
                     img_part = _image_block_to_part(block)
                     if img_part is not None:
                         content_parts.append(img_part)
+                elif isinstance(block, VideoBlock):
+                    vid_part = _video_block_to_part(block)
+                    if vid_part is not None:
+                        content_parts.append(vid_part)
                 elif isinstance(block, AudioBlock):
                     input_audio: dict = {}
                     if block.source_type == "base64" and block.data:

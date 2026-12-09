@@ -4,7 +4,7 @@
 # Input blocks (user->model) and output blocks (model->user) are distinct unions
 # because certain block types only appear in one direction.
 
-from typing import Any, Literal, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -202,6 +202,136 @@ class AudioBlock(BaseModel):
     _require = model_validator(mode="after")(_require_source_type)
 
 
+class VideoFrame(BaseModel):
+    """One still frame inside a zero-MP4 ``type="video"`` frame burst."""
+    media_type: str = Field(
+        default="image/jpeg",
+        description="MIME type of this frame, e.g. 'image/jpeg' or 'image/png'.",
+    )
+    data: str = Field(
+        description="Raw base64-encoded image bytes (no 'data:' URI prefix)."
+    )
+
+    @model_validator(mode="after")
+    def _validate_frame(self) -> "VideoFrame":
+        if not self.data or not self.data.strip():
+            raise ValueError("VideoFrame requires non-empty base64 'data'")
+        mt = (self.media_type or "").split(";", 1)[0].strip().lower()
+        if not mt.startswith("image/"):
+            raise ValueError(f"VideoFrame 'media_type' must be an image/* MIME type, got {self.media_type!r}")
+        return self
+
+
+class VideoSource(BaseModel):
+    """Nested media source for a ``type="video"`` block on ``/v1/messages``.
+
+    Supports three forms:
+    - ``type="frames"``: zero-MP4 list of base64 image frames + optional ``fps``.
+    - ``type="base64"``: base64-encoded video file (mp4/webm/mov) + ``media_type``.
+    - ``type="url"``: remote http(s) URL or ``data:video/...`` URI.
+    """
+    type: Literal["frames", "base64", "url"]
+    frames: Optional[List[VideoFrame]] = Field(
+        default=None,
+        description="Ordered video frames when type='frames' (1..64 frames).",
+    )
+    fps: Optional[float] = Field(
+        default=None, gt=0.0, le=60.0,
+        description="Frame rate in frames per second (defaults to the model's video processor fps).",
+    )
+    media_type: Optional[str] = Field(
+        default=None, description="Video MIME type, e.g. 'video/mp4' (for base64/url)."
+    )
+    data: Optional[str] = Field(
+        default=None, description="Raw base64-encoded video bytes (when type='base64')."
+    )
+    url: Optional[str] = Field(
+        default=None, description="Video URL or data URI (when type='url')."
+    )
+
+
+def _flatten_video_source(values: Any) -> Any:
+    if not isinstance(values, dict):
+        return values
+    source = values.get("source")
+    if not isinstance(source, dict):
+        return values
+    declared = values.get("source_type")
+    nested_type = source.get("type")
+    if declared is not None and declared != nested_type:
+        return values
+    values = {k: v for k, v in values.items() if k != "source"}
+    if declared is None:
+        values["source_type"] = nested_type
+    for key in ("frames", "fps", "media_type", "data", "url"):
+        if source.get(key) is not None and values.get(key) is None:
+            values[key] = source[key]
+    return values
+
+
+class VideoBlock(BaseModel):
+    """Video content block for video-capable vision models (Phase 4).
+
+    Accepts Anthropic-style nested ``source`` (preferred) or flat fields::
+
+        {"type": "video", "source": {"type": "frames", "frames": [{"media_type": "image/jpeg", "data": "..."}, ...], "fps": 2.0}}
+        {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "...", "fps": 2.0}}
+        {"type": "video", "source": {"type": "url", "url": "https://...", "fps": 2.0}}
+    """
+    type: Literal["video"] = "video"
+    source_type: Optional[Literal["frames", "base64", "url"]] = Field(
+        default=None,
+        description="How the video is provided ('frames', 'base64', or 'url'). "
+                    "Derived from nested `source.type` when provided.",
+    )
+    frames: Optional[List[VideoFrame]] = Field(
+        default=None,
+        description="Ordered still frames (when source_type='frames'; 1..64 frames).",
+    )
+    fps: Optional[float] = Field(
+        default=None, gt=0.0, le=60.0,
+        description="Frame rate in fps (defaults to the model's video processor fps).",
+    )
+    media_type: Optional[str] = Field(
+        default=None, description="Video MIME type, e.g. 'video/mp4'."
+    )
+    data: Optional[str] = Field(
+        default=None, description="Raw base64-encoded video bytes (when source_type='base64')."
+    )
+    url: Optional[str] = Field(
+        default=None, description="Video URL or data URI (when source_type='url')."
+    )
+    source: Optional[VideoSource] = Field(
+        default=None,
+        description="Nested video source object. Flattened onto the fields above before validation.",
+    )
+
+    _flatten = model_validator(mode="before")(_flatten_video_source)
+
+    @model_validator(mode="after")
+    def _validate_video_payload(self) -> "VideoBlock":
+        if self.source_type is None:
+            raise ValueError(
+                "VideoBlock requires `source_type`, or a `source` object carrying `type`"
+            )
+        if self.source_type == "frames":
+            if not self.frames:
+                raise ValueError("VideoBlock with source_type='frames' requires at least 1 frame")
+            if len(self.frames) > 64:
+                raise ValueError("VideoBlock with source_type='frames' supports at most 64 frames")
+        elif self.source_type == "base64":
+            if not self.data:
+                raise ValueError("VideoBlock with source_type='base64' requires non-empty `data`")
+            if self.media_type:
+                mt = self.media_type.split(";", 1)[0].strip().lower()
+                if not mt.startswith("video/"):
+                    raise ValueError(f"VideoBlock 'media_type' must be video/*, got {self.media_type!r}")
+        elif self.source_type == "url":
+            if not self.url:
+                raise ValueError("VideoBlock with source_type='url' requires non-empty `url`")
+        return self
+
+
 class ThinkingBlock(BaseModel):
     """Model reasoning/thinking content (Qwen3 <think> blocks).
 
@@ -262,7 +392,7 @@ SystemContentBlock = Union[TextBlock, ImageBlock]
 # ToolUseBlock are included so Anthropic clients can replay assistant turns
 # verbatim in multi-turn and tool-calling loops.
 InputContentBlock = Union[
-    TextBlock, ImageBlock, AudioBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock
+    TextBlock, ImageBlock, AudioBlock, VideoBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock
 ]
 
 

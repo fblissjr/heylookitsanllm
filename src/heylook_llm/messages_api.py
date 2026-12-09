@@ -47,7 +47,7 @@ from heylook_llm.perf_collector import (
     headline_tps,
     usage_counts,
 )
-from heylook_llm.schema.content_blocks import ImageBlock
+from heylook_llm.schema.content_blocks import ImageBlock, VideoBlock
 from heylook_llm.tool_calling import openai_tool_call_to_anthropic
 from heylook_llm.reasoning_parser import (
     merge_presplit_thinking,
@@ -612,9 +612,9 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
         logging.error(f"[MESSAGES] Provider error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
-    # Detect images in messages or system blocks for perf tracking
+    # Detect images/videos in messages or system blocks for perf tracking
     had_images = any(
-        isinstance(block, ImageBlock)
+        isinstance(block, (ImageBlock, VideoBlock))
         for msg in msg_request.messages
         if isinstance(msg.content, list)
         for block in msg.content

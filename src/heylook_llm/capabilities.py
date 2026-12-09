@@ -287,6 +287,9 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
                 getattr(config, "chat_template_source", None),
             ):
                 capabilities.append("system_media")
+            from heylook_llm.providers.common.loader_routing import serves_video_for_config
+            if serves_video_for_config("mlx", config_dict(config)):
+                capabilities.append("video")
 
         # Thinking capability is DERIVED: the enable_thinking default-on
         # flag, else the model's own chat template (enable_thinking

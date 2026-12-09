@@ -205,6 +205,33 @@ def normalize_blocks(content) -> list[dict]:
                     raise ValueError("url image source requires a non-empty 'url'")
             else:
                 raise ValueError("Image source 'type' must be 'base64' or 'url'")
+        elif b["type"] == "video":
+            src = b.get("source")
+            if not isinstance(src, dict):
+                raise ValueError("Video block requires a 'source' object")
+            stype = src.get("type")
+            if stype == "base64":
+                if not (isinstance(src.get("media_type"), str) and isinstance(src.get("data"), str) and src["data"]):
+                    raise ValueError("base64 video source requires 'media_type' and non-empty 'data'")
+            elif stype == "url":
+                if not (isinstance(src.get("url"), str) and src["url"]):
+                    raise ValueError("url video source requires a non-empty 'url'")
+            elif stype == "frames":
+                frames = src.get("frames")
+                if not isinstance(frames, list) or not frames:
+                    raise ValueError("frames video source requires a non-empty 'frames' list")
+                for frame in frames:
+                    if not isinstance(frame, dict):
+                        raise ValueError("Each video frame must be an object")
+                    has_data = isinstance(frame.get("data"), str) and bool(frame["data"])
+                    has_url = isinstance(frame.get("url"), str) and bool(frame["url"])
+                    if not (has_data or has_url):
+                        raise ValueError("Each video frame requires non-empty 'data' or 'url'")
+            else:
+                raise ValueError("Video source 'type' must be 'base64', 'url', or 'frames'")
+            fps = src.get("fps")
+            if fps is not None and (not isinstance(fps, (int, float)) or isinstance(fps, bool) or fps <= 0):
+                raise ValueError("Video source 'fps' must be a positive number")
         # unknown block types pass through untouched -- forward-compatible with
         # future Messages block types; flatten treats them as non-text.
         blocks.append(b)
@@ -241,7 +268,7 @@ def _externalize_media(conn, conv_id: str, blocks: list[dict], now: str) -> list
     out = []
     for b in blocks:
         src = b.get("source")
-        if b.get("type") not in ("image", "audio") or not isinstance(src, dict):
+        if b.get("type") not in ("image", "audio", "video") or not isinstance(src, dict):
             out.append(b)
             continue
         if src.get("type") == "base64" and src.get("data"):
@@ -271,12 +298,15 @@ def _externalize_media(conn, conv_id: str, blocks: list[dict], now: str) -> list
                 (conv_id, media_id, media_type, raw, now),
             )
             b = dict(b)
-            b["source"] = {
+            new_src = {
                 "type": "url",
                 "url": f"/v1/conversations/{conv_id}/media/{media_id}",
                 "media_type": src.get("media_type"),
                 "media_id": media_id,
             }
+            if b["type"] == "video" and src.get("fps") is not None:
+                new_src["fps"] = src["fps"]
+            b["source"] = new_src
         elif src.get("type") == "url" and src.get("media_id"):
             exists = conn.execute(
                 "SELECT 1 FROM media_blobs WHERE conversation_id = ? AND id = ?",

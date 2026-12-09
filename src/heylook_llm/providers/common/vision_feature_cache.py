@@ -230,52 +230,69 @@ def prepare_per_image_vision_features(
     raw_inputs: dict[str, Any],
     *,
     vision_cache: Optional[VisionFeatureCache],
-    per_image_keys: Sequence[str],
+    per_image_keys: Sequence[str] = (),
+    per_video_keys: Sequence[str] = (),
     cached_prefix_len: int = 0,
     image_spans: Sequence[tuple[int, int]] = (),
+    video_spans: Sequence[tuple[int, int]] = (),
 ) -> tuple[Optional[mx.array], int, int]:
-    """Assemble ``cached_image_features`` per image, skipping cached/prefix ViT work.
+    """Assemble ``cached_image_features`` per image/video, skipping cached/prefix ViT work.
 
-    Returns ``(features_or_none, cached_or_skipped_count, total_images)``.
+    Returns ``(features_or_none, cached_or_skipped_count, total_items)``.
     Stands down cleanly (returning ``(None, 0, total)``) for any model family
     or tensor layout it cannot verify, letting upstream ``get_input_embeddings``
-    run unchanged.
+    run unchanged. On Qwen3.5 / Qwen4 (non-deepstack), handles images-only,
+    videos-only, and mixed image+video requests in exact left-to-right prompt
+    order so pinned avatar images and live video bursts coexist cleanly.
     """
-    total = len(per_image_keys)
     pixel_values = raw_inputs.get("pixel_values")
+    pixel_values_videos = raw_inputs.get("pixel_values_videos")
+    total_images = len(per_image_keys) if pixel_values is not None else 0
+    total_videos = len(per_video_keys) if pixel_values_videos is not None else 0
+    total = total_images + total_videos
     if (
-        pixel_values is None
+        (pixel_values is None and pixel_values_videos is None)
         or total == 0
         or vision_cache is None
         or not _model_accepts_cached_image_features(model)
     ):
         return None, 0, total
 
-    # Stand down when mixed non-image media tensors are present so we never
-    # interfere with combined video/audio embedding paths.
+    # Stand down when audio tensors are present so we never interfere with
+    # combined audio embedding paths.
     if any(
         raw_inputs.get(k) is not None
-        for k in ("pixel_values_videos", "audio_features", "input_features")
+        for k in ("audio_features", "input_features")
     ):
         return None, 0, total
 
-    spans_aligned = len(image_spans) == total
     image_grid_thw = raw_inputs.get("image_grid_thw")
+    video_grid_thw = raw_inputs.get("video_grid_thw")
 
-    # Path A: Qwen3.5 / Qwen4 / Qwen4Exp (patch rows partitioned by image_grid_thw).
-    if isinstance(image_grid_thw, mx.array):
-        return _prepare_qwen_per_image_features(
+    # Path A: Qwen3.5 / Qwen4 / Qwen4Exp (images, videos, or mixed image+video).
+    has_qwen_img = pixel_values is not None and isinstance(image_grid_thw, mx.array)
+    has_qwen_vid = pixel_values_videos is not None and isinstance(video_grid_thw, mx.array)
+    if (
+        (has_qwen_img or pixel_values is None)
+        and (has_qwen_vid or pixel_values_videos is None)
+        and (has_qwen_img or has_qwen_vid)
+    ):
+        return _prepare_qwen_per_media_features(
             model,
-            pixel_values,
-            image_grid_thw,
+            pixel_values if has_qwen_img else None,
+            image_grid_thw if has_qwen_img else None,
+            pixel_values_videos if has_qwen_vid else None,
+            video_grid_thw if has_qwen_vid else None,
             vision_cache=vision_cache,
-            per_image_keys=per_image_keys,
+            per_image_keys=per_image_keys if has_qwen_img else (),
+            per_video_keys=per_video_keys if has_qwen_vid else (),
             cached_prefix_len=cached_prefix_len,
-            image_spans=image_spans if spans_aligned else (),
+            image_spans=image_spans if (has_qwen_img and len(image_spans) == total_images) else (),
+            video_spans=video_spans if (has_qwen_vid and len(video_spans) == total_videos) else (),
         )
 
-    # Path B: Gemma 4 (per-image encode_image with optional image_position_ids).
-    if callable(getattr(model, "encode_image", None)):
+    # Path B: Gemma 4 (per-image encode_image with optional image_position_ids; images only).
+    if pixel_values is not None and pixel_values_videos is None and callable(getattr(model, "encode_image", None)):
         return _prepare_gemma4_per_image_features(
             model,
             pixel_values,
@@ -283,30 +300,31 @@ def prepare_per_image_vision_features(
             vision_cache=vision_cache,
             per_image_keys=per_image_keys,
             cached_prefix_len=cached_prefix_len,
-            image_spans=image_spans if spans_aligned else (),
+            image_spans=image_spans if len(image_spans) == total_images else (),
         )
 
     return None, 0, total
 
 
-def _prepare_qwen_per_image_features(
+def _prepare_qwen_per_media_features(
     model: Any,
-    pixel_values: Any,
-    image_grid_thw: mx.array,
+    pixel_values: Optional[mx.array],
+    image_grid_thw: Optional[mx.array],
+    pixel_values_videos: Optional[mx.array],
+    video_grid_thw: Optional[mx.array],
     *,
     vision_cache: VisionFeatureCache,
     per_image_keys: Sequence[str],
+    per_video_keys: Sequence[str],
     cached_prefix_len: int,
     image_spans: Sequence[tuple[int, int]],
+    video_spans: Sequence[tuple[int, int]],
 ) -> tuple[Optional[mx.array], int, int]:
-    total = len(per_image_keys)
-    if (
-        not isinstance(pixel_values, mx.array)
-        or image_grid_thw.ndim != 2
-        or int(image_grid_thw.shape[0]) != total
-        or int(image_grid_thw.shape[1]) != 3
-    ):
-        return None, 0, total
+    n_images = len(per_image_keys) if pixel_values is not None else 0
+    n_videos = len(per_video_keys) if pixel_values_videos is not None else 0
+    total = n_images + n_videos
+    if total == 0:
+        return None, 0, 0
 
     vision_tower = getattr(model, "vision_tower", None)
     if not callable(vision_tower):
@@ -333,90 +351,141 @@ def _prepare_qwen_per_image_features(
         or 2
     )
     merge_sq = merge_size * merge_size
-    grid_rows = [[int(x) for x in row] for row in image_grid_thw.tolist()]
-    patch_counts = [t * h * w for t, h, w in grid_rows]
-    if sum(patch_counts) != int(pixel_values.shape[0]) or any(
-        p <= 0 or (p % merge_sq) != 0 for p in patch_counts
-    ):
+
+    # Build normalized list of (sort_pos, entry_key, pv_slice, thw_row, tok_cnt, span_or_none)
+    # in exact left-to-right prompt order. For mixed image+video requests, spans MUST be
+    # aligned so we interleave image and video features in exact input_ids order.
+    if n_images > 0 and n_videos > 0 and (len(image_spans) != n_images or len(video_spans) != n_videos):
         return None, 0, total
 
-    token_counts = [p // merge_sq for p in patch_counts]
-    if image_spans and any(
-        (e - s) != tok_cnt for (s, e), tok_cnt in zip(image_spans, token_counts)
-    ):
-        return None, 0, total
+    items: list[tuple[int, str, mx.array, list[int], int, Optional[tuple[int, int]]]] = []
+    grid_dtype = None
 
-    patch_offsets = []
-    cur = 0
-    for p in patch_counts:
-        patch_offsets.append((cur, cur + p))
-        cur += p
+    if n_images > 0:
+        if (
+            not isinstance(pixel_values, mx.array)
+            or not isinstance(image_grid_thw, mx.array)
+            or image_grid_thw.ndim != 2
+            or int(image_grid_thw.shape[0]) != n_images
+            or int(image_grid_thw.shape[1]) != 3
+        ):
+            return None, 0, total
+        grid_dtype = image_grid_thw.dtype
+        img_grid_rows = [[int(x) for x in row] for row in image_grid_thw.tolist()]
+        img_patch_counts = [t * h * w for t, h, w in img_grid_rows]
+        if sum(img_patch_counts) != int(pixel_values.shape[0]) or any(
+            p <= 0 or (p % merge_sq) != 0 for p in img_patch_counts
+        ):
+            return None, 0, total
+        img_tok_counts = [p // merge_sq for p in img_patch_counts]
+        if image_spans and any(
+            (e - s) != tok_cnt for (s, e), tok_cnt in zip(image_spans, img_tok_counts)
+        ):
+            return None, 0, total
+        cur = 0
+        for idx in range(n_images):
+            t, h, w = img_grid_rows[idx]
+            p = img_patch_counts[idx]
+            sp = image_spans[idx] if image_spans else None
+            sort_pos = sp[0] if sp is not None else idx
+            items.append((
+                sort_pos,
+                f"qwen_img:{per_image_keys[idx]}:{t}x{h}x{w}",
+                pixel_values[cur : cur + p],
+                [t, h, w],
+                img_tok_counts[idx],
+                sp,
+            ))
+            cur += p
+
+    if n_videos > 0:
+        if (
+            not isinstance(pixel_values_videos, mx.array)
+            or not isinstance(video_grid_thw, mx.array)
+            or video_grid_thw.ndim != 2
+            or int(video_grid_thw.shape[0]) != n_videos
+            or int(video_grid_thw.shape[1]) != 3
+        ):
+            return None, 0, total
+        if grid_dtype is None:
+            grid_dtype = video_grid_thw.dtype
+        vid_grid_rows = [[int(x) for x in row] for row in video_grid_thw.tolist()]
+        vid_patch_counts = [t * h * w for t, h, w in vid_grid_rows]
+        if sum(vid_patch_counts) != int(pixel_values_videos.shape[0]) or any(
+            p <= 0 or (p % merge_sq) != 0 for p in vid_patch_counts
+        ):
+            return None, 0, total
+        vid_tok_counts = [p // merge_sq for p in vid_patch_counts]
+        cur = 0
+        for idx in range(n_videos):
+            t, h, w = vid_grid_rows[idx]
+            p = vid_patch_counts[idx]
+            sp = video_spans[idx] if video_spans else None
+            sort_pos = sp[0] if sp is not None else (n_images + idx)
+            items.append((
+                sort_pos,
+                f"qwen_vid:{per_video_keys[idx]}:{t}x{h}x{w}",
+                pixel_values_videos[cur : cur + p],
+                [t, h, w],
+                vid_tok_counts[idx],
+                sp,
+            ))
+            cur += p
+
+    # Interleave images and videos in exact left-to-right prompt order.
+    items.sort(key=lambda entry: entry[0])
 
     hidden_dim_hint = _infer_lm_hidden_size(model)
     results: list[Optional[mx.array]] = [None] * total
     miss_indices: list[int] = []
     skipped_indices: list[int] = []
-    entry_keys: list[str] = []
     hits = 0
 
-    for idx in range(total):
-        t, h, w = grid_rows[idx]
-        entry_key = f"qwen_img:{per_image_keys[idx]}:{t}x{h}x{w}"
-        entry_keys.append(entry_key)
+    for idx, (_pos, entry_key, _pv, _thw, tok_cnt, sp) in enumerate(items):
         cached_feat = vision_cache.get(entry_key)
         if (
             isinstance(cached_feat, mx.array)
             and cached_feat.ndim == 2
-            and int(cached_feat.shape[0]) == token_counts[idx]
+            and int(cached_feat.shape[0]) == tok_cnt
         ):
             results[idx] = cached_feat
             hits += 1
         elif (
             cached_prefix_len > 0
-            and image_spans
-            and image_spans[idx][1] <= cached_prefix_len
+            and sp is not None
+            and sp[1] <= cached_prefix_len
             and hidden_dim_hint is not None
         ):
-            # Tokens for this image fall entirely inside the restored KV prefix
-            # and are sliced off before prefill; skip running the vision tower.
+            # Tokens for this image/video fall entirely inside the restored KV
+            # prefix and are sliced off before prefill; skip the vision tower.
             skipped_indices.append(idx)
             hits += 1
         else:
             miss_indices.append(idx)
 
-    if miss_indices:
-        miss_slices = [
-            pixel_values[patch_offsets[i][0] : patch_offsets[i][1]]
-            for i in miss_indices
-        ]
-        miss_pixels = (
-            miss_slices[0]
-            if len(miss_slices) == 1
-            else mx.concatenate(miss_slices, axis=0)
-        ).astype(proj_dtype)
-        miss_grid = mx.array(
-            [grid_rows[i] for i in miss_indices], dtype=image_grid_thw.dtype
-        )
+    # Encode each missed image/video individually so every VisionFeatureCache
+    # entry is batch-invariant: an item's BF16 ViT features are bit-for-bit
+    # identical whether first encoded alone (e.g. system warm) or alongside
+    # other images/videos in a cold multi-media prompt.
+    for i in miss_indices:
+        miss_pixels = items[i][2].astype(proj_dtype)
+        miss_grid = mx.array([items[i][3]], dtype=grid_dtype)
         out = vision_tower(miss_pixels, miss_grid)
         hidden = out[0] if isinstance(out, tuple) else out
         mx.eval(hidden)
-        expected_miss_tokens = sum(token_counts[i] for i in miss_indices)
-        if not isinstance(hidden, mx.array) or hidden.ndim != 2 or int(hidden.shape[0]) != expected_miss_tokens:
+        cnt = items[i][4]
+        if not isinstance(hidden, mx.array) or hidden.ndim != 2 or int(hidden.shape[0]) != cnt:
             return None, 0, total
-        off = 0
-        for i in miss_indices:
-            cnt = token_counts[i]
-            feat_i = mx.contiguous(hidden[off : off + cnt])
-            vision_cache.put(entry_keys[i], feat_i)
-            results[i] = feat_i
-            off += cnt
+        feat_i = mx.contiguous(hidden)
+        vision_cache.put(items[i][1], feat_i)
+        results[i] = feat_i
 
     if skipped_indices:
         ref = next((r for r in results if r is not None), None)
         hidden_dim = int(ref.shape[-1]) if ref is not None else int(hidden_dim_hint)
         feat_dtype = ref.dtype if ref is not None else proj_dtype
         for i in skipped_indices:
-            results[i] = mx.zeros((token_counts[i], hidden_dim), dtype=feat_dtype)
+            results[i] = mx.zeros((items[i][4], hidden_dim), dtype=feat_dtype)
 
     assembled = (
         results[0] if len(results) == 1 else mx.concatenate(results, axis=0)

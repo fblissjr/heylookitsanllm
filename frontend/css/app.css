@@ -1330,6 +1330,47 @@ h1, h2, h3 { text-wrap: balance; }
   display: block;
 }
 
+/* -- video attachments (chips in the strip, players in bubbles) --------- */
+
+.attach-thumb--video {
+  display: flex;
+  align-items: center;
+  height: 56px;
+  max-width: 210px;
+  padding: 0 0.6rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
+}
+.attach-thumb__video-name {
+  font-size: 0.8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.message-video-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+.message-video {
+  max-width: min(320px, 100%);
+  max-height: 240px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: block;
+}
+.message-video-frames {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--surface);
+}
+
 /* Capsule composer (Phase 4 step 4): one shared rounded border around two
    rows -- the textarea field across the top row, and the tool buttons plus
    the Send icon button along the bottom row. */

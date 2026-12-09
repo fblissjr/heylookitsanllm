@@ -169,6 +169,7 @@ async def get_capabilities(request: Request):
                            "clients downscale before sending.",
             "supports_base64": True,
             "supports_system_media": True,
+            "supports_video": True,
             "server_side_image_resize": False,
         },
         "cache_warm": {

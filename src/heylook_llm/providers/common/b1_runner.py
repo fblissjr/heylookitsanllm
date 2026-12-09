@@ -603,6 +603,7 @@ def generate_b1(
     salt_plan: Optional[_ve.PrefixMediaSalt] = None
     clean_embed_extras = dict(embed_extras or {})
     per_image_keys = clean_embed_extras.pop("_per_image_keys", None)
+    per_video_keys = clean_embed_extras.pop("_per_video_keys", None)
     vision_cached_images: Optional[int] = None
     vision_total_images: Optional[int] = None
     aborted = False
@@ -669,6 +670,7 @@ def generate_b1(
                     processor,
                     media_ids=media_ids,
                     per_image_keys=per_image_keys,
+                    per_video_keys=per_video_keys,
                     salt_mixer=lambda h: _cot_thermostat.mix_thermostat_salt(
                         h, cot_thermostat, ct_session
                     ),
@@ -798,40 +800,64 @@ def generate_b1(
 
             if suffix_embeds is None:
                 vis_cache = clean_embed_extras.get("vision_cache")
+                has_pv_img = raw_inputs.get("pixel_values") is not None
+                has_pv_vid = raw_inputs.get("pixel_values_videos") is not None
                 if (
-                    raw_inputs.get("pixel_values") is not None
+                    (has_pv_img or has_pv_vid)
                     and vis_cache is not None
                     and "cached_image_features" not in clean_embed_extras
                 ):
                     from .vision_feature_cache import prepare_per_image_vision_features
 
                     img_spans = (
-                        salt_plan.spans
-                        if (salt_plan is not None and salt_plan.spans)
-                        else _ve.find_media_spans(
+                        _ve.find_media_spans(
                             prompt_list,
                             _ve.image_token_ids(model, processor) or media_ids,
                         )
+                        if has_pv_img
+                        else ()
                     )
-                    resolved_keys = per_image_keys
+                    vid_spans = (
+                        _ve.find_logical_video_spans(
+                            prompt_list,
+                            _ve.video_token_ids(model, processor),
+                            raw_inputs.get("video_grid_thw"),
+                        )
+                        or ()
+                        if has_pv_vid
+                        else ()
+                    )
+                    resolved_img_keys = per_image_keys
                     if (
-                        not resolved_keys
+                        has_pv_img
+                        and not resolved_img_keys
+                        and not has_pv_vid
                         and salt_plan is not None
                         and salt_plan.per_image_hashes
                     ):
-                        resolved_keys = tuple(
+                        resolved_img_keys = tuple(
                             f"px:{h & ((1 << 64) - 1):016x}"
                             for h in salt_plan.per_image_hashes
                         )
-                    if resolved_keys:
+                    resolved_vid_keys = per_video_keys
+                    if has_pv_vid and not resolved_vid_keys and vid_spans:
+                        vid_hashes = _ve._extract_per_video_hashes(raw_inputs, vid_spans)
+                        if vid_hashes:
+                            resolved_vid_keys = tuple(
+                                f"vpx:{h & ((1 << 64) - 1):016x}"
+                                for h in vid_hashes
+                            )
+                    if resolved_img_keys or resolved_vid_keys:
                         assembled_vis, vis_hits, vis_total = (
                             prepare_per_image_vision_features(
                                 model,
                                 raw_inputs,
                                 vision_cache=vis_cache,
-                                per_image_keys=resolved_keys,
+                                per_image_keys=resolved_img_keys or (),
+                                per_video_keys=resolved_vid_keys or (),
                                 cached_prefix_len=cached,
                                 image_spans=img_spans,
+                                video_spans=vid_spans,
                             )
                         )
                         if assembled_vis is not None:

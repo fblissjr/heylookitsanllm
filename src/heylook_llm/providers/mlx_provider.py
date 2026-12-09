@@ -35,7 +35,11 @@ from .common.vision_feature_cache import (
     image_content_key,
     per_image_content_keys,
 )
-from .common.loader_routing import resolve_serves_vision, read_model_type
+from .common.loader_routing import (
+    read_model_type,
+    resolve_serves_vision,
+    serves_video_for_config,
+)
 from .common.generation_gate import GenerationGate, GenerationCancelled, get_process_gate
 from .common.template_info import (
     install_chat_template,
@@ -383,12 +387,13 @@ def _apply_chat_template(tokenizer, messages, *, enable_thinking, depth,
 
 def vlm_apply_chat_template(processor, config, messages, num_images=None, enable_thinking=None,
                             depth=None,
-                            continue_final_message=False, model_id=None, tools=None):
+                            continue_final_message=False, model_id=None, tools=None,
+                            num_videos=None):
     """
     Apply chat template using mlx-vlm's prompt_utils.
 
-    Uses mlx-vlm to build messages with image markers, then renders them
-    through the tokenizer's own template so the template draws the image
+    Uses mlx-vlm to build messages with image/video markers, then renders them
+    through the tokenizer's own template so the template draws the media
     markup. Only a template that cannot render list content (mistral3,
     pixtral) gets it flattened to strings first.
 
@@ -401,21 +406,30 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
             (template default applies); a bool is forwarded to the template.
             Transformers passes extra kwargs through as template variables, so
             models without the variable ignore it.
+        num_videos: Number of videos to add tokens for
 
     Returns:
-        str: Formatted prompt string with proper image tokens
+        str: Formatted prompt string with proper media tokens
     """
     num_images = num_images or 0
+    num_videos = num_videos or 0
+
+    def _is_image(item) -> bool:
+        return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
+
+    def _is_video(item) -> bool:
+        return isinstance(item, dict) and item.get("type") in ("video", "video_url", "input_video")
 
     def _is_media(item) -> bool:
-        return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
+        return _is_image(item) or _is_video(item)
 
     # Bypass mlx-vlm's user-only media relocator when a `system` message
     # already carries explicit media markers (guarded upstream by
-    # template_supports_system_media). mlx_vlm_apply_chat_template only counts
-    # markers on role=="user" and would move system images onto the last user
-    # message. When explicit markers already account for every image, hand the
-    # structured messages directly to the model's own Jinja template.
+    # template_supports_system_media) OR when explicit video blocks are already
+    # positioned in the messages. mlx_vlm_apply_chat_template only counts
+    # markers on role=="user" and would move system media onto the last user
+    # message. When explicit markers already account for every image and video,
+    # hand the structured messages directly to the model's own Jinja template.
     has_system_media = any(
         m.get("role") == "system"
         and isinstance(m.get("content"), list)
@@ -427,14 +441,28 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
         for m in messages
         if isinstance(m.get("content"), list)
         for item in m["content"]
-        if _is_media(item)
+        if _is_image(item)
     )
-    if has_system_media and explicit_images == num_images:
+    explicit_videos = sum(
+        1
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for item in m["content"]
+        if _is_video(item)
+    )
+    if (
+        (has_system_media or explicit_videos > 0)
+        and explicit_images == num_images
+        and explicit_videos == num_videos
+    ):
         formatted_messages = [dict(m) for m in messages]
     else:
-        # Step 1: let mlx-vlm insert image tokens into the messages structure
+        # Step 1: let mlx-vlm insert image/video tokens into the messages structure
+        mlx_vlm_kwargs = {"num_images": num_images, "return_messages": True}
+        if num_videos > 0:
+            mlx_vlm_kwargs["num_videos"] = num_videos
         formatted_messages = mlx_vlm_apply_chat_template(
-            processor, config, messages, num_images=num_images, return_messages=True
+            processor, config, messages, **mlx_vlm_kwargs
         )
         # mlx-vlm rebuilds every message as role + content only, so any other key
         # the template reads -- `reasoning_content` above all -- was dropped on
@@ -480,6 +508,8 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
 
     image_token = getattr(processor, "image_token",
                           getattr(tokenizer, "image_token", "<image>"))
+    video_token = getattr(processor, "video_token",
+                          getattr(tokenizer, "video_token", "<video>"))
     for msg in formatted_messages:
         content = msg.get("content")
         if isinstance(content, list):
@@ -493,6 +523,8 @@ def vlm_apply_chat_template(processor, config, messages, num_images=None, enable
                             parts.append(text)
                     elif item_type in ("image", "image_url", "input_image"):
                         parts.append(image_token)
+                    elif item_type in ("video", "video_url", "input_video"):
+                        parts.append(video_token)
                 elif isinstance(item, str):
                     parts.append(item)
             msg["content"] = " ".join(parts).strip() if parts else ""
@@ -784,6 +816,34 @@ def _has_audio_parts(messages) -> bool:
     return False
 
 
+def _has_video_parts(messages) -> bool:
+    """True if any message carries an input_video content part."""
+    for message in messages:
+        content = message.content
+        if isinstance(content, list):
+            for part in content:
+                if getattr(part, 'type', None) == 'input_video':
+                    return True
+    return False
+
+
+def _non_user_video_roles(messages) -> list[str]:
+    """Roles other than ``user`` carrying an input_video content part."""
+    roles = []
+    for message in messages:
+        role = getattr(message, 'role', None)
+        if role == 'user':
+            continue
+        content = message.content
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if getattr(part, 'type', None) == 'input_video':
+                roles.append(str(role))
+                break
+    return roles
+
+
 def _non_user_image_roles(messages, *, allow_system: bool = False) -> list[str]:
     """Roles not permitted to carry an image part, in order.
 
@@ -865,8 +925,9 @@ class VLMVisionStrategy:
         # already refused media anywhere but a user turn.
         resume = _thinking_resume(request)
         depth = _depth_kwargs(effective_request, self.template_info)
+        source_messages = request.messages[:-1] if resume is not None else request.messages
         images, formatted_prompt, _, _ = self._prepare_vlm_inputs_parallel(
-            request.messages[:-1] if resume is not None else request.messages,
+            source_messages,
             processor, model.config,
             enable_thinking=True if resume is not None else _resolve_enable_thinking(effective_request),
             depth=depth,
@@ -879,27 +940,46 @@ class VLMVisionStrategy:
         if resume is not None:
             formatted_prompt = _append_thinking_resume(formatted_prompt, resume, self.template_info)
 
+        from .common.vlm_inputs import extract_video_parts
+        from .common.video_input import prepare_video_inputs
+
+        video_parts = extract_video_parts(source_messages)
         num_images = len(images) if images else 0
+        num_videos = len(video_parts)
         model_type = getattr(model.config, 'model_type', 'unknown')
-        logging.info(f"[VLM VISION] Processing {num_images} image(s) | Model: {model_type}")
+        if num_videos:
+            logging.info(
+                f"[VLM VISION] Processing {num_images} image(s), {num_videos} video(s) | Model: {model_type}"
+            )
+        else:
+            logging.info(f"[VLM VISION] Processing {num_images} image(s) | Model: {model_type}")
 
         # Tokenize and prepare pixel values via mlx_vlm.utils.prepare_inputs.
-        # This handles image_grid_thw for Qwen models automatically.
+        # This handles image_grid_thw and video_grid_thw for Qwen models automatically.
         image_token_index = getattr(model.config, 'image_token_index', None)
-        inputs = vlm_prepare_inputs(
-            processor,
-            images=images if images else None,
-            prompts=formatted_prompt,
-            image_token_index=image_token_index,
-        )
+        per_video_keys: list[str] = []
+        with prepare_video_inputs(video_parts, self._batch_vision_processor) as prepared_videos:
+            prep_kwargs: dict = {
+                "images": images if images else None,
+                "prompts": formatted_prompt,
+                "image_token_index": image_token_index,
+            }
+            if prepared_videos:
+                prep_kwargs["videos"] = [pv.value for pv in prepared_videos]
+                fps_list = [pv.fps for pv in prepared_videos]
+                if any(f is not None for f in fps_list):
+                    prep_kwargs["fps"] = fps_list
+                per_video_keys = [pv.content_key for pv in prepared_videos]
+            inputs = vlm_prepare_inputs(processor, **prep_kwargs)
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
+        pixel_values_videos = inputs.get("pixel_values_videos")
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
 
         # Vision feature caching, the way mlx-vlm's own server does it: the
-        # model is handed the cache and the request's image key, and looks
+        # model is handed the cache and the request's image/video keys, and looks
         # up and stores its own tower output (qwen3_5, gemma4, deepseek_v4
         # and others read these; a model that reads neither ignores them).
         # They reach the EMBEDDING step only (embed_extras), never the
@@ -909,13 +989,19 @@ class VLMVisionStrategy:
         # minimax_m3_vl the wrong arguments; every such model that reads the
         # cache does so itself (census 2026-09-25, sharp_edges).
         embed_extras = {}
-        if pixel_values is not None and images:
-            per_keys = per_image_content_keys(images)
+        has_pv_img = pixel_values is not None and bool(images)
+        has_pv_vid = pixel_values_videos is not None and bool(per_video_keys)
+        if has_pv_img or has_pv_vid:
+            per_keys = per_image_content_keys(images) if has_pv_img else []
+            all_keys = list(per_keys) + list(per_video_keys if has_pv_vid else ())
             embed_extras = {
                 "vision_cache": self._vision_cache,
-                "_image_key": "|".join(per_keys),
-                "_per_image_keys": per_keys,
+                "_image_key": "|".join(all_keys),
             }
+            if has_pv_img:
+                embed_extras["_per_image_keys"] = per_keys
+            if has_pv_vid:
+                embed_extras["_per_video_keys"] = list(per_video_keys)
 
         prompt_token_count = int(input_ids.shape[1])
         if self.context_length and prompt_token_count > self.context_length:
@@ -1850,6 +1936,13 @@ class MLXProvider(BaseProvider):
             return template_supports_system_media(body)
         return False
 
+    def _serves_video(self) -> bool:
+        if not self.is_vlm or self.is_diffusion:
+            return False
+        if not serves_video_for_config("mlx", self.config):
+            return False
+        return getattr(self.processor, "video_processor", None) is not None
+
     def _detect_images_optimized(self, messages: List) -> bool:
         """Single-pass scan for images with early termination."""
         for msg in messages:
@@ -2014,12 +2107,28 @@ class MLXProvider(BaseProvider):
 
                 try:
                     has_images = self._detect_images_optimized(request.messages)
+                    has_videos = _has_video_parts(request.messages)
 
                     if not self.is_vlm and has_images:
                         raise InvalidGenerationRequest(
                             f"Model '{self.model_id}' is text-only and cannot process images. "
                             f"Please use a vision model for image inputs."
                         )
+
+                    if has_videos and not self._serves_video():
+                        raise InvalidGenerationRequest(
+                            f"Model '{self.model_id}' does not support video inputs on /v1/messages "
+                            f"(requires a video-capable MLX VLM whose processor exposes video_processor; "
+                            f"check `capabilities` for `video` or `engine.vision.supports_video`)."
+                        )
+
+                    if has_videos:
+                        non_user_video_roles = _non_user_video_roles(request.messages)
+                        if non_user_video_roles:
+                            raise InvalidGenerationRequest(
+                                f"Model '{self.model_id}' only supports video inputs on `user` messages "
+                                f"(got video on {', '.join(sorted(set(non_user_video_roles)))})."
+                            )
 
                     if _has_audio_parts(request.messages):
                         raise InvalidGenerationRequest(
@@ -2118,9 +2227,11 @@ class MLXProvider(BaseProvider):
                     if self.is_diffusion:
                         strategy = self._strategies['diffusion']
                         logging.info(f"[MLX STRATEGY] Diffusion path (images={has_images}) | Model: {self.model_id}")
-                    elif self.is_vlm and has_images:
+                    elif self.is_vlm and (has_images or has_videos):
                         strategy = self._strategies['vision']
-                        logging.info(f"[MLX STRATEGY] Vision path | Model: {self.model_id}")
+                        logging.info(
+                            f"[MLX STRATEGY] Vision path (images={has_images}, videos={has_videos}) | Model: {self.model_id}"
+                        )
                     else:
                         strategy = self._strategies['text']
                         logging.info(f"[MLX STRATEGY] Text path (vlm={self.is_vlm}) | Model: {self.model_id}")

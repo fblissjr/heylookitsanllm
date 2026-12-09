@@ -227,6 +227,7 @@ _MEDIA_TOKEN_ID_ATTRS = (
     "audio_token_index",
 )
 _IMAGE_TOKEN_ID_ATTRS = ("image_token_id", "image_token_index")
+_VIDEO_TOKEN_ID_ATTRS = ("video_token_id", "video_token_index")
 _START_MEDIA_DELIM_ATTRS = ("vision_start_token_id", "boi_token_id", "image_start_token_id")
 _END_MEDIA_DELIM_ATTRS = ("vision_end_token_id", "eoi_token_id", "image_end_token_id")
 
@@ -255,6 +256,44 @@ def _collect_token_id_attrs(
 def image_token_ids(model: Any, processor: Any = None) -> set[int]:
     """Image placeholder token IDs across outer VLM, inner LM, and processor."""
     return _collect_token_id_attrs(model, processor, _IMAGE_TOKEN_ID_ATTRS)
+
+
+def video_token_ids(model: Any, processor: Any = None) -> set[int]:
+    """Video placeholder token IDs across outer VLM, inner LM, and processor."""
+    return _collect_token_id_attrs(model, processor, _VIDEO_TOKEN_ID_ATTRS)
+
+
+def find_logical_video_spans(
+    token_ids: Sequence[int],
+    video_ids: Iterable[int],
+    video_grid_thw: Any,
+) -> Optional[tuple[tuple[int, int], ...]]:
+    """Group per-temporal-chunk video placeholder runs into one logical span per video.
+
+    Qwen3-VL / Qwen4 emit ``grid_t`` separate ``<t.t seconds><|vision_start|><|video_pad|>...<|vision_end|>``
+    groups per video; grouping those ``grid_t`` runs into ``(first_start, last_end)``
+    keeps one logical span per video aligned with ``video_grid_thw`` and prevents
+    prefix-cache checkpoints from splitting inside a multi-group video.
+    """
+    if not isinstance(video_grid_thw, mx.array) or video_grid_thw.ndim != 2 or int(video_grid_thw.shape[1]) != 3:
+        return None
+    grid_rows = [[int(x) for x in row] for row in video_grid_thw.tolist()]
+    if not grid_rows or any(t <= 0 or h <= 0 or w <= 0 for t, h, w in grid_rows):
+        return None
+    raw_spans = find_media_spans(token_ids, video_ids)
+    if not raw_spans:
+        return None
+    if len(raw_spans) == len(grid_rows):
+        return raw_spans
+    total_t = sum(t for t, _, _ in grid_rows)
+    if len(raw_spans) == total_t:
+        logical: list[tuple[int, int]] = []
+        off = 0
+        for t, _, _ in grid_rows:
+            logical.append((raw_spans[off][0], raw_spans[off + t - 1][1]))
+            off += t
+        return tuple(logical)
+    return None
 
 
 def media_delimiter_token_ids(
@@ -595,6 +634,53 @@ def _extract_per_image_hashes(
     return None
 
 
+def _extract_per_video_hashes(
+    raw_inputs: dict[str, Any],
+    spans: Sequence[tuple[int, int]],
+    per_video_keys: Optional[Sequence[str]] = None,
+) -> Optional[tuple[int, ...]]:
+    """Derive one stable 64-bit content hash per logical video span in prompt order."""
+    n_videos = len(spans)
+    if n_videos <= 0:
+        return ()
+    pv_videos = raw_inputs.get("pixel_values_videos")
+    video_grid_thw = raw_inputs.get("video_grid_thw")
+    if pv_videos is None:
+        return None
+    from mlx_vlm import apc as _apc
+
+    if (
+        isinstance(video_grid_thw, mx.array)
+        and isinstance(pv_videos, mx.array)
+        and video_grid_thw.ndim == 2
+        and int(video_grid_thw.shape[0]) == n_videos
+        and int(video_grid_thw.shape[1]) == 3
+    ):
+        grid_rows = [[int(x) for x in row] for row in video_grid_thw.tolist()]
+        patch_counts = [t * h * w for t, h, w in grid_rows]
+        if sum(patch_counts) == int(pv_videos.shape[0]) and all(p > 0 for p in patch_counts):
+            hashes: list[int] = []
+            off = 0
+            for (t, h, w), p in zip(grid_rows, patch_counts):
+                pv_hash = _apc.hash_image_payload(pixel_values=pv_videos[off : off + p])
+                grid_digest = int.from_bytes(
+                    hashlib.sha256(f"vid:{t}x{h}x{w}".encode("ascii")).digest()[:8],
+                    "little",
+                    signed=True,
+                )
+                hashes.append(_fold_media_salt(pv_hash, grid_digest))
+                off += p
+            return tuple(hashes)
+
+    if per_video_keys is not None and len(per_video_keys) == n_videos:
+        hashes = []
+        for key_i, (s, e) in zip(per_video_keys, spans):
+            digest = hashlib.sha256(f"vid:{key_i}:{e - s}".encode("utf-8")).digest()
+            hashes.append(int.from_bytes(digest[:8], "little", signed=True))
+        return tuple(hashes)
+    return None
+
+
 @dataclass(frozen=True)
 class PrefixMediaSalt:
     """Prefix-scoped APC media salt for ``PrefixCacheStore`` and ``b1_runner``.
@@ -678,21 +764,22 @@ def build_prefix_media_salt(
     *,
     media_ids: Optional[set[int]] = None,
     per_image_keys: Optional[Sequence[str]] = None,
+    per_video_keys: Optional[Sequence[str]] = None,
     salt_mixer: Optional[Callable[[int], int]] = None,
 ) -> PrefixMediaSalt:
     """Build a prefix-scoped media salt plan for ``prompt_list`` and ``raw_inputs``.
 
-    Text-only prefixes (lengths before the first image) use the exact same salt
-    as a text-only request, so an image turn reuses text-only system/history
-    checkpoints and preset snapshots. Falls back fail-closed to the legacy
-    whole-request salt for unsplit media (video/audio or misaligned layouts).
+    Text-only prefixes (lengths before the first image/video) use the exact same
+    salt as a text-only request, so an image or video turn reuses text-only and
+    pinned-image system/history checkpoints. Falls back fail-closed to the
+    legacy whole-request salt for unsplit media (audio or misaligned layouts).
     """
     mix = salt_mixer if salt_mixer is not None else (lambda h: h)
-    has_non_image_media = any(
+    has_audio_media = any(
         raw_inputs.get(k) is not None
-        for k in ("pixel_values_videos", "input_features", "audio_features")
+        for k in ("input_features", "audio_features")
     )
-    if has_non_image_media:
+    if has_audio_media:
         legacy = int(mix(semantic_hash(raw_inputs, model, processor)))
         all_spans = find_media_spans(prompt_list, media_ids or ())
         return PrefixMediaSalt(
@@ -703,7 +790,9 @@ def build_prefix_media_salt(
             fallback_salt=legacy,
         )
 
-    if raw_inputs.get("pixel_values") is None:
+    has_images = raw_inputs.get("pixel_values") is not None
+    has_videos = raw_inputs.get("pixel_values_videos") is not None
+    if not has_images and not has_videos:
         base = int(mix(semantic_hash(raw_inputs, model, processor)))
         return PrefixMediaSalt(
             base_salt=base,
@@ -712,14 +801,41 @@ def build_prefix_media_salt(
             per_image_hashes=(),
         )
 
-    img_ids = image_token_ids(model, processor)
-    if not img_ids and media_ids:
-        img_ids = set(media_ids)
-    spans = find_media_spans(prompt_list, img_ids)
-    per_img_hashes = _extract_per_image_hashes(
-        raw_inputs, spans, per_image_keys=per_image_keys
-    )
-    if spans and per_img_hashes is not None and len(per_img_hashes) == len(spans):
+    combined: list[tuple[tuple[int, int], int]] = []
+    aligned = True
+
+    if has_images:
+        img_ids = image_token_ids(model, processor)
+        if not img_ids and media_ids and not has_videos:
+            img_ids = set(media_ids)
+        img_spans = find_media_spans(prompt_list, img_ids)
+        per_img_hashes = _extract_per_image_hashes(
+            raw_inputs, img_spans, per_image_keys=per_image_keys
+        )
+        if img_spans and per_img_hashes is not None and len(per_img_hashes) == len(img_spans):
+            combined.extend(zip(img_spans, per_img_hashes))
+        else:
+            aligned = False
+
+    if aligned and has_videos:
+        vid_ids = video_token_ids(model, processor)
+        vid_spans = find_logical_video_spans(
+            prompt_list, vid_ids, raw_inputs.get("video_grid_thw")
+        )
+        per_vid_hashes = (
+            _extract_per_video_hashes(raw_inputs, vid_spans, per_video_keys=per_video_keys)
+            if vid_spans
+            else None
+        )
+        if vid_spans and per_vid_hashes is not None and len(per_vid_hashes) == len(vid_spans):
+            combined.extend(zip(vid_spans, per_vid_hashes))
+        else:
+            aligned = False
+
+    if aligned and combined:
+        combined.sort(key=lambda pair: pair[0][0])
+        ordered_spans = tuple(sp for sp, _ in combined)
+        ordered_hashes = tuple(h for _, h in combined)
         base_raw = {
             k: v
             for k, v in raw_inputs.items()
@@ -727,20 +843,21 @@ def build_prefix_media_salt(
         }
         raw_base = semantic_hash(base_raw, model, processor)
         raw_chain = [raw_base]
-        for ih in per_img_hashes:
-            raw_chain.append(_fold_media_salt(raw_chain[-1], ih))
+        for mh in ordered_hashes:
+            raw_chain.append(_fold_media_salt(raw_chain[-1], mh))
         mixed_chain = tuple(int(mix(h)) for h in raw_chain)
         return PrefixMediaSalt(
             base_salt=mixed_chain[0],
-            spans=spans,
+            spans=ordered_spans,
             chain_hashes=mixed_chain,
-            per_image_hashes=per_img_hashes,
+            per_image_hashes=ordered_hashes,
         )
 
     legacy = int(mix(semantic_hash(raw_inputs, model, processor)))
+    fallback_spans = find_media_spans(prompt_list, media_ids or ())
     return PrefixMediaSalt(
         base_salt=legacy,
-        spans=spans,
+        spans=fallback_spans,
         chain_hashes=(legacy,),
         per_image_hashes=(),
         fallback_salt=legacy,
@@ -1208,25 +1325,43 @@ def generate(
             bg.apc.prepare_prefill(n, prefill_step_size=bg.prefill_step_size)
         clean_embed_extras = dict(embed_extras or {})
         per_image_keys = clean_embed_extras.pop("_per_image_keys", None)
+        per_video_keys = clean_embed_extras.pop("_per_video_keys", None)
         vision_cached_images: Optional[int] = None
         vision_total_images: Optional[int] = None
         if (
             has_media
-            and per_image_keys
+            and (per_image_keys or per_video_keys)
             and "cached_image_features" not in clean_embed_extras
             and clean_embed_extras.get("vision_cache") is not None
         ):
             from .vision_feature_cache import prepare_per_image_vision_features
 
-            img_spans = find_media_spans(
-                prompt_list, image_token_ids(model, processor) or multimodal_token_ids(model, processor)
+            img_spans = (
+                find_media_spans(
+                    prompt_list,
+                    image_token_ids(model, processor) or multimodal_token_ids(model, processor),
+                )
+                if raw_inputs.get("pixel_values") is not None
+                else ()
+            )
+            vid_spans = (
+                find_logical_video_spans(
+                    prompt_list,
+                    video_token_ids(model, processor),
+                    raw_inputs.get("video_grid_thw"),
+                )
+                or ()
+                if raw_inputs.get("pixel_values_videos") is not None
+                else ()
             )
             assembled_vis, vis_hits, vis_total = prepare_per_image_vision_features(
                 model,
                 raw_inputs,
                 vision_cache=clean_embed_extras.get("vision_cache"),
-                per_image_keys=per_image_keys,
+                per_image_keys=per_image_keys or (),
+                per_video_keys=per_video_keys or (),
                 image_spans=img_spans,
+                video_spans=vid_spans,
             )
             if assembled_vis is not None:
                 clean_embed_extras["cached_image_features"] = assembled_vis

@@ -296,7 +296,10 @@ def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
     """Derived vision geometry and multimodal capabilities for vision-served MLX models."""
     from heylook_llm import chat_template_files
     from heylook_llm.config import MLXModelConfig
-    from heylook_llm.providers.common.loader_routing import serves_vision_for_config
+    from heylook_llm.providers.common.loader_routing import (
+        serves_video_for_config,
+        serves_vision_for_config,
+    )
 
     resolved = config_obj.model_dump() if hasattr(config_obj, "model_dump") else dict(cfg)
     if resolved.get("modalities") is None and resolved.get("model_path"):
@@ -381,7 +384,7 @@ def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
     supports_sys_media = chat_template_files.template_supports_system_media(view.template)
     return build_vision_contract(
         supports_system_media=supports_sys_media,
-        supports_video=False,
+        supports_video=serves_video_for_config("mlx", resolved),
         patch_align_px=patch_align_px,
         min_pixels=min_pixels,
         max_pixels=max_pixels,

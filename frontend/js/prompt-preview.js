@@ -67,6 +67,7 @@ export function paintPromptPreview(host, body, onClose) {
   const missing = [
     un.images ? `${un.images} image${un.images === 1 ? '' : 's'}` : null,
     un.audio ? `${un.audio} audio clip${un.audio === 1 ? '' : 's'}` : null,
+    un.video ? `${un.video} video clip${un.video === 1 ? '' : 's'}` : null,
   ].filter(Boolean);
   if (missing.length) {
     children.push(createEl('div', { class: 'prompt-preview__note muted small', role: 'note' }, [
@@ -79,6 +80,7 @@ export function paintPromptPreview(host, body, onClose) {
   const lost = [
     dropped.images ? `${dropped.images} image${dropped.images === 1 ? '' : 's'}` : null,
     dropped.audio ? `${dropped.audio} audio clip${dropped.audio === 1 ? '' : 's'}` : null,
+    dropped.video ? `${dropped.video} video clip${dropped.video === 1 ? '' : 's'}` : null,
   ].filter(Boolean);
   if (lost.length) {
     children.push(createEl('div', { class: 'prompt-preview__note muted small', role: 'note' }, [

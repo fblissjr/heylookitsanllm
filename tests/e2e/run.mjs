@@ -1053,6 +1053,55 @@ async function main() {
       assert(JSON.stringify(row).includes('what is this, edited'), 'the edited text was not saved');
     });
 
+    await suite.check('video blocks persist in media_blobs, serve HTTP Range, and render <video> in Chat', async () => {
+      const capsRes = await api('GET', '/v1/capabilities');
+      assert(capsRes?.endpoints?.messages?.supports_video === true,
+        `expected endpoints.messages.supports_video=true, got ${JSON.stringify(capsRes?.endpoints?.messages)}`);
+
+      const vidConv = await api('POST', '/v1/conversations', { title: 'video e2e', model_id: MODEL });
+      const fakeMp4 = Buffer.from('00000018667479706d70343200000000', 'hex').toString('base64');
+      const added = await api('POST', `/v1/conversations/${vidConv.id}/messages`, {
+        role: 'user',
+        content: [
+          { type: 'video', source: { type: 'base64', media_type: 'video/mp4', data: fakeMp4, fps: 2.0 } },
+          { type: 'text', text: 'check clip' },
+        ],
+      });
+      const vidBlock = (added.content_blocks ?? []).find((b) => b.type === 'video');
+      assert(vidBlock?.source?.type === 'url' && vidBlock.source.media_id,
+        `expected externalized video blob url, got ${JSON.stringify(vidBlock)}`);
+
+      const rangeResp = await fetch(`${base}${vidBlock.source.url}`, {
+        headers: { Range: 'bytes=0-3' },
+      });
+      assert(rangeResp.status === 206, `expected 206 Partial Content for video Range, got ${rangeResp.status}`);
+      assert(rangeResp.headers.get('accept-ranges') === 'bytes', 'expected Accept-Ranges: bytes');
+      assert(rangeResp.headers.get('content-range')?.startsWith('bytes 0-3/'),
+        `unexpected Content-Range: ${rangeResp.headers.get('content-range')}`);
+
+      // Verify Chat renders <video class="message-video"> and editedContentBlocks keeps video blocks intact
+      await route(page, 'perf');
+      await route(page, 'chat');
+      await selectConv(page, vidConv);
+      await page.waitFor(() => Boolean(document.querySelector('.message-video')), 'rendered <video> block in Chat');
+      const domVid = await page.js(async () => {
+        const v = document.querySelector('.message-video');
+        const { editedContentBlocks } = await import('/js/pages/chat.js');
+        const vb = { type: 'video', source: { type: 'url', url: '/v1/media/v1' } };
+        const kept = await editedContentBlocks([{ type: 'text', text: 'a' }, vb], 'b', [], [], [{ kept: vb }]);
+        return {
+          tag: v?.tagName,
+          controls: Boolean(v?.controls),
+          keptTypes: kept.map((x) => x.type),
+        };
+      });
+      assert(domVid.tag === 'VIDEO' && domVid.controls, `expected <video controls>, got ${JSON.stringify(domVid)}`);
+      assert(domVid.keptTypes.join(',') === 'text,video', `video block lost on edit: ${JSON.stringify(domVid.keptTypes)}`);
+      await api('DELETE', `/v1/conversations/${vidConv.id}`);
+      await route(page, 'perf');
+      await route(page, 'chat');
+    });
+
     await suite.check('decoding visibility: DoLa top-bar chip, drawer jump, and per-reply footer stamp', async () => {
       await chooseModel(page, MODEL);
       await selectConv(page, convB);
