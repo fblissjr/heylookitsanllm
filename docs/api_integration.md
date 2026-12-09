@@ -1084,7 +1084,7 @@ without entering the LLM LRU cache or the process-wide LLM generation gate:
 Check `GET /v1/capabilities` for `endpoints.audio_transcriptions` and
 `endpoints.audio_speech`, and discover models on `GET /v1/models` by
 `engine.audio` and `capabilities` (`stt`, or `tts` plus `tts_streaming`,
-`voice_cloning`, `tts_instruct` — never `chat`). Preload and warm any audio
+`voice_cloning`, `tts_instruct`, `tts_prosody` — never `chat`). Preload and warm any audio
 model without evicting the active LLM via `POST /v1/models/{id}/load?warm=true`.
 
 ### Speech-to-text: `POST /v1/audio/transcriptions`
@@ -1141,11 +1141,18 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
   clauses and `instruct` mood changes (so one resident `CustomVoice` model
   serves both built-in and emotionally steered cloned voices without `Base`
   model swaps or neutral/emotional ICL cadence jumps).
-- **Style & sampling knobs**: `instruct` (up to 512 chars) is gated on
-  `tts_instruct` (`422` if unsupported; required on `voice_design` models).
-  Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
-  (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and `streaming_interval`
-  (`0.08..2.0` s).
+- **Style, continuous prosody & sampling knobs**: `instruct` (up to 512 chars)
+  is gated on `tts_instruct` (`422` if unsupported; required on `voice_design`
+  models). `prosody` (`{"warm": 0.7, "whisper": 0.9}`, weights in `-2.0..2.0`
+  for axes listed in `engine.audio.prosody_axes`) is gated on `tts_prosody`
+  (`engine.audio.supports_prosody`, resolved from `<model_dir>/prosody_axes/model.safetensors`
+  or a dimension-matched sibling checkpoint; `422` on unknown axes or
+  unsupported models) and steers mid-layer Talker residuals post-prefix so
+  per-clause mood transitions and multi-axis blends keep `TalkerPrefixCache`
+  warm without `instruct` prefix misses (auto-damping when stacked with
+  non-empty `instruct`). Optional bounded `language`, `temperature`
+  (`0.05..2.0`), `top_p` (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and
+  `streaming_interval` (`0.08..2.0` s).
 - **Barge-in cancellation**: closing the stream or calling
   `DELETE /v1/requests/{id}` stops synthesis between codec frames.
 

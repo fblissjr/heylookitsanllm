@@ -744,3 +744,98 @@ def test_custom_voice_with_base_donor_supports_voice_registry_instruct_and_built
     # 6. Delete custom voice succeeds cleanly.
     r_del = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16/dirk_vd_e7c3db")
     assert r_del.status_code == 200, r_del.text
+
+
+def test_speech_prosody_contract_and_validation(audio_env):
+    client, stub_audio, fake_llm_router, _ = audio_env
+
+    cv_dir = Path(
+        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16").config.model_path
+    )
+    pack_dir = cv_dir / "prosody_axes"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+
+    axes = ["warm", "whisper", "urgent"]
+    k, l_cnt, dim = len(axes), 2, 2048
+    blobs = [
+        ("unit_vectors", "BF16", [k, l_cnt, dim], np.zeros((k, l_cnt, dim), dtype=np.uint16).tobytes()),
+        ("layer_scales", "F32", [k, l_cnt], np.ones((k, l_cnt), dtype=np.float32).tobytes()),
+        ("layer_median_norms", "F32", [l_cnt], np.full((l_cnt,), 20.0, dtype=np.float32).tobytes()),
+        ("layer_indices", "I32", [l_cnt], np.array([8, 16], dtype=np.int32).tobytes()),
+    ]
+    header: dict[str, object] = {"__metadata__": {"axes": ",".join(axes)}}
+    payload = bytearray()
+    for name, dt, shape, raw in blobs:
+        start = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": dt, "shape": shape, "data_offsets": [start, len(payload)]}
+    h_bytes = json.dumps(header).encode("utf-8")
+    (pack_dir / "model.safetensors").write_bytes(
+        len(h_bytes).to_bytes(8, "little") + h_bytes + bytes(payload)
+    )
+    (pack_dir / "config.json").write_text(json.dumps({"axes": axes, "steer_layers": [8, 16]}))
+
+    cv_cfg = json.loads((cv_dir / "config.json").read_text())
+    cv_cfg["talker_config"]["hidden_size"] = 2048
+    cv_cfg["talker_config"]["num_hidden_layers"] = 28
+    (cv_dir / "config.json").write_text(json.dumps(cv_cfg))
+
+    # 1. Discovery exposes tts_prosody, prosody_axes, prosody_source, and derived weight bounds.
+    rows = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    cv_row = rows["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"]
+    assert "tts_prosody" in cv_row["capabilities"]
+    assert cv_row["engine"]["audio"]["supports_prosody"] is True
+    assert cv_row["engine"]["audio"]["prosody_axes"] == ["warm", "whisper", "urgent"]
+    assert cv_row["engine"]["audio"]["prosody_source"] == "sidecar"
+    assert cv_row["engine"]["audio"]["limits"]["prosody_weight_min"] == -2.0
+    assert cv_row["engine"]["audio"]["limits"]["prosody_weight_max"] == 2.0
+
+    # 2. Valid prosody normalizes case-insensitively and drops zero entries.
+    r_ok = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Just stay close behind me, okay?",
+            "voice": "Ryan",
+            "prosody": {"Warm": 0.7, "whisper": 0.9, "urgent": 0.0},
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert stub_audio.last_speech_kwargs["prosody"] == {"warm": 0.7, "whisper": 0.9}
+
+    # 3. Base model without prosody pack rejects prosody with 422.
+    r_base = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "input": "Hello.",
+            "prosody": {"warm": 0.5},
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert r_base.status_code == 422
+    assert "prosody" in r_base.json()["detail"].lower()
+
+    # 4. Unknown axis, duplicate case-colliding axes, out-of-range weight, and bool weight all return 422.
+    for bad_prosody in (
+        {"unknown_axis": 0.5},
+        {"Warm": 0.4, "warm": 0.6},
+        {"warm": 2.5},
+        {"warm": -2.5},
+        {"warm": True},
+    ):
+        r_bad = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                "input": "Hello.",
+                "voice": "Ryan",
+                "prosody": bad_prosody,
+                "response_format": "pcm",
+                "stream": True,
+            },
+        )
+        assert r_bad.status_code == 422, (bad_prosody, r_bad.text)

@@ -1149,3 +1149,144 @@ class TestQwen3TTSFastPath:
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_prosody_pack_discovery_dim_guard_and_bf16_compile(self, tmp_path):
+        from types import SimpleNamespace
+        from heylook_llm.audio_models import resolve_qwen3_prosody_axes_source
+        from heylook_llm.audio_runtime import (
+            _ProsodySteerState,
+            _compile_prosody_layer_deltas,
+            _load_safetensors_prosody_pack,
+            _talker_prosody_step,
+        )
+
+        def _write_pack(pack_dir: Path, *, axes: list[str], layers: list[int], dim: int) -> None:
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            k, l_cnt = len(axes), len(layers)
+            rng = np.random.default_rng(7)
+            uv_f32 = rng.standard_normal((k, l_cnt, dim)).astype(np.float32)
+            uv_f32 /= np.maximum(np.linalg.norm(uv_f32, axis=-1, keepdims=True), 1e-8)
+            # Encode unit_vectors as IEEE-754 BF16 upper 16 bits to exercise BF16 loader!
+            uv_bf16_u16 = (uv_f32.view(np.uint32) >> 16).astype(np.uint16)
+            ls_f32 = np.full((k, l_cnt), 0.50, dtype=np.float32)
+            mn_f32 = np.full((l_cnt,), 20.0, dtype=np.float32)
+            li_i32 = np.array(layers, dtype=np.int32)
+
+            blobs = [
+                ("unit_vectors", "BF16", [k, l_cnt, dim], uv_bf16_u16.tobytes()),
+                ("layer_scales", "F32", [k, l_cnt], ls_f32.tobytes()),
+                ("layer_median_norms", "F32", [l_cnt], mn_f32.tobytes()),
+                ("layer_indices", "I32", [l_cnt], li_i32.tobytes()),
+            ]
+            header: dict[str, object] = {"__metadata__": {"axes": ",".join(axes)}}
+            payload = bytearray()
+            for name, dt, shape, raw in blobs:
+                start = len(payload)
+                payload.extend(raw)
+                header[name] = {"dtype": dt, "shape": shape, "data_offsets": [start, len(payload)]}
+            h_bytes = json.dumps(header).encode("utf-8")
+            (pack_dir / "model.safetensors").write_bytes(
+                len(h_bytes).to_bytes(8, "little") + h_bytes + bytes(payload)
+            )
+            (pack_dir / "config.json").write_text(
+                json.dumps({
+                    "axes": axes,
+                    "steer_layers": layers,
+                    "max_total_rel_norm": 0.032,
+                    "stacked_instruct_max_rel_norm": 0.018,
+                })
+            )
+
+        audio_root = tmp_path / "audio"
+        cv = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            tts_model_type="custom_voice",
+            speakers=["Ryan", "Vivian"],
+        )
+        cv_cfg = json.loads((cv / "config.json").read_text())
+        cv_cfg["talker_config"]["hidden_size"] = 2048
+        cv_cfg["talker_config"]["num_hidden_layers"] = 28
+        (cv / "config.json").write_text(json.dumps(cv_cfg))
+
+        # 1. Mismatched dim (1024 vs 2048) is rejected cleanly.
+        _write_pack(cv / "prosody_axes", axes=["warm", "whisper"], layers=[8, 14, 20], dim=1024)
+        assert resolve_qwen3_prosody_axes_source(cv) is None
+
+        # 2. Matching 2048-D pack enables supports_prosody + tts_prosody on CustomVoice and sibling VoiceDesign,
+        #    remains False on Base, leaks zero absolute paths, and stays hidden from ModelImporter.
+        _write_pack(cv / "prosody_axes", axes=["warm", "whisper"], layers=[8, 14, 20], dim=2048)
+        resolved = resolve_qwen3_prosody_axes_source(cv)
+        assert resolved is not None and resolved["source"] == "sidecar"
+        assert resolved["axes"] == ["warm", "whisper"]
+
+        cinfo = audio_info("mlx", {"model_path": str(cv)})
+        assert cinfo is not None
+        assert cinfo["supports_prosody"] is True
+        assert cinfo["prosody_axes"] == ["warm", "whisper"]
+        assert cinfo["prosody_source"] == "sidecar"
+        assert str(tmp_path) not in json.dumps(cinfo)
+        assert "tts_prosody" in audio_capabilities(cinfo)
+
+        vd = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+            tts_model_type="voice_design",
+        )
+        vd_cfg = json.loads((vd / "config.json").read_text())
+        vd_cfg["talker_config"] = {"hidden_size": 2048, "num_hidden_layers": 28}
+        (vd / "config.json").write_text(json.dumps(vd_cfg))
+        vd_info = audio_info("mlx", {"model_path": str(vd)})
+        assert vd_info is not None and vd_info["supports_prosody"] is True
+        assert vd_info["prosody_source"] == "sibling"
+
+        base = _write_qwen3_tts_dir(
+            audio_root / "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            tts_model_type="base",
+        )
+        base_cfg = json.loads((base / "config.json").read_text())
+        base_cfg["talker_config"] = {"hidden_size": 2048, "num_hidden_layers": 28}
+        (base / "config.json").write_text(json.dumps(base_cfg))
+        base_info = audio_info("mlx", {"model_path": str(base)})
+        assert base_info is not None and base_info["supports_prosody"] is False
+
+        imported_ids = sorted(e["id"] for e in ModelImporter().scan_directory(str(audio_root)))
+        assert "prosody_axes" not in imported_ids
+
+        # 3. Verify BF16 pack loader, smooth tanh L2 norm cap (standalone vs stacked), and unpatching on error.
+        import mlx.core as mx
+
+        pack = _load_safetensors_prosody_pack(
+            resolved["weights_path"], resolved["config"], resolved["axes"], source="sidecar"
+        )
+        deltas_solo = _compile_prosody_layer_deltas(
+            pack, {"warm": 2.0, "whisper": 2.0}, target_dtype=mx.float32, stacked_with_instruct=False
+        )
+        deltas_stacked = _compile_prosody_layer_deltas(
+            pack, {"warm": 2.0, "whisper": 2.0}, target_dtype=mx.float32, stacked_with_instruct=True
+        )
+        assert set(deltas_solo.keys()) == {8, 14, 20}
+        for li in (8, 14, 20):
+            n_solo = float(np.linalg.norm(np.asarray(deltas_solo[li])))
+            n_stk = float(np.linalg.norm(np.asarray(deltas_stacked[li])))
+            assert n_solo <= 0.032 * 20.0 + 1e-4
+            assert n_stk <= 0.018 * 20.0 + 1e-4
+            assert n_stk < n_solo
+
+        # Verify _talker_prosody_step restores original layer instances even when an exception occurs.
+        class _DummyLayer:
+            def __call__(self, x, pos, mask=None, cache=None):
+                return x
+
+        orig_layers = [_DummyLayer() for _ in range(22)]
+        fake_talker_model = SimpleNamespace(layers=list(orig_layers))
+        state = _ProsodySteerState(n_text_tokens=4)
+        with pytest.raises(RuntimeError):
+            with _talker_prosody_step(fake_talker_model, deltas_solo, state):
+                assert fake_talker_model.layers[8] is not orig_layers[8]
+                out_prefill = fake_talker_model.layers[8](mx.zeros((1, 5, 2048)), None)
+                mx.eval(out_prefill)
+                # Suffix prefill damps tts_eos [-2] to 0.25x while keeping lexical & codec_bos [-1] at 1.0x.
+                n_lex = float(np.linalg.norm(np.asarray(out_prefill[0, 0])))
+                n_eos = float(np.linalg.norm(np.asarray(out_prefill[0, -2])))
+                assert abs(n_eos - 0.25 * n_lex) < 1e-3
+                raise RuntimeError("boom")
+        assert fake_talker_model.layers == orig_layers

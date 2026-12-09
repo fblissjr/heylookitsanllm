@@ -311,6 +311,33 @@ async def create_speech(body: SpeechRequest, request: Request):
             status_code=422,
             detail=f"Model {body.model!r} does not support instruct style cues",
         )
+    effective_prosody: Optional[dict[str, float]] = None
+    if body.prosody is not None:
+        if not info.get("supports_prosody"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Model {body.model!r} does not support prosody axis steering",
+            )
+        offered_axes = list(info.get("prosody_axes") or [])
+        axis_map = {a.lower(): a for a in offered_axes}
+        normalized_prosody: dict[str, float] = {}
+        for raw_axis, raw_weight in body.prosody.items():
+            canonical = axis_map.get(raw_axis.strip().lower())
+            if canonical is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unknown prosody axis {raw_axis!r} on {body.model!r}. Available prosody_axes: {offered_axes}",
+                )
+            if canonical in normalized_prosody:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Duplicate prosody axis {canonical!r} in request",
+                )
+            fw = float(raw_weight)
+            if abs(fw) > 1e-6:
+                normalized_prosody[canonical] = fw
+        if normalized_prosody:
+            effective_prosody = normalized_prosody
     if info.get("tts_model_type") == "voice_design" and not body.instruct:
         raise HTTPException(
             status_code=422,
@@ -391,6 +418,7 @@ async def create_speech(body: SpeechRequest, request: Request):
             ref_audio_suffix=ref_audio_suffix,
             ref_text=effective_ref_text,
             instruct=body.instruct.strip() if body.instruct is not None else None,
+            prosody=effective_prosody,
             response_format=body.response_format,
             stream=body.stream,
             streaming_interval=effective_interval,

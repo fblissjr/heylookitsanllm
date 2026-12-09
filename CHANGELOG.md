@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.353] - 2026-12-09
+
+Add continuous post-prefix mid-layer prosody steering (`prosody` on `POST /v1/audio/speech`, `engine.audio.prosody_axes`, and `"tts_prosody"` capability) for `Qwen3-TTS` `CustomVoice` and `VoiceDesign` checkpoints (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/{audio_models,audio_api,audio_router,audio_runtime,audio_worker}.py`, `docs/{frontend_v3_spec,api_integration,project/CURRENT}.md`, `docs/wiki/{architecture_overview,providers_architecture}.md`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`):
+- Added safetensors header-verified `prosody_axes` pack discovery in `audio_models.py` (`resolve_qwen3_prosody_axes_source`: `<model_dir>/prosody_axes/model.safetensors` `"sidecar"` or dimension-matched `"sibling"`), exposing `supports_prosody`, `prosody_axes` (`["warm", "whisper", "energetic", "urgent", "amused", "tender", "sigh", "stern"]`), `prosody_source`, derived weight bounds in `engine.audio.limits` (`tts_limits()`), and `"tts_prosody"` in `/v1/models` `capabilities`.
+- Extended `SpeechRequest` (`schema/audio.py`), `audio_api.py`, `audio_router.py`, and `audio_worker.py` with optional strict numeric `prosody: dict[str, float]` (`-2.0..2.0`), case-insensitive axis normalization, zero-weight stripping, and `422` validation on unknown/duplicate axes or unsupported checkpoints.
+- Implemented post-prefix Talker mid-layer residual steering in `audio_runtime.py` (`_load_safetensors_prosody_pack`, `_compile_prosody_layer_deltas`, `_ProsodySteerState`, `_talker_prosody_step`): leaves `TalkerPrefixCache` unsteered so per-clause mood transitions and multi-axis blends hit the warm prefix cache without `instruct` misses or `code_predictor` recompiles, caps combined multi-axis perturbations per layer via a smooth `tanh` L2 ball (auto-damped when stacked with non-empty `instruct`), applies a BPE-length-scaled flat-top cubic horizon envelope with `tts_eos` boundary damping for clean `codec_eos` termination on short clauses, and patches Talker layers strictly inside each synchronous forward step (never across `yield`).
+
 ## [2.0.352] - 2026-12-09
 
 Drop closed upstream `ml-explore/mlx#4826` from `scripts/build_mlx.py` default `RECOMMENDED_MLX_PRS` and add `--no-prs` hint on PR merge conflicts (`scripts/build_mlx.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/project/{plan_mlx_0325_upgrade,CURRENT}.md`):

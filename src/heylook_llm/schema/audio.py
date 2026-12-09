@@ -1,10 +1,12 @@
 """Strict wire schemas for native STT (/v1/audio/transcriptions) and TTS (/v1/audio/speech)."""
 from __future__ import annotations
 
+import math
+import re
 from typing import Literal, Optional
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 # Request limits enforced by the validators and published via engine.audio.limits.
 # Derived in one place so discovery and validation never drift apart.
@@ -14,6 +16,11 @@ MAX_TTS_INPUT_CHARS = 8192
 MAX_REF_TEXT_CHARS = 2048
 MAX_INSTRUCT_CHARS = 512
 MAX_VOICE_NAME_CHARS = 128
+MAX_PROSODY_AXES = 16
+MAX_PROSODY_AXIS_NAME_CHARS = 64
+PROSODY_WEIGHT_MIN = -2.0
+PROSODY_WEIGHT_MAX = 2.0
+_PROSODY_AXIS_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 
 
 def base64_chars(n_bytes: int) -> int:
@@ -32,6 +39,9 @@ def tts_limits() -> dict:
         "max_ref_audio_bytes": MAX_REF_AUDIO_BYTES,
         "max_ref_text_chars": MAX_REF_TEXT_CHARS,
         "max_instruct_chars": MAX_INSTRUCT_CHARS,
+        "max_prosody_axes": MAX_PROSODY_AXES,
+        "prosody_weight_min": PROSODY_WEIGHT_MIN,
+        "prosody_weight_max": PROSODY_WEIGHT_MAX,
         "streaming_interval_min_s": 0.08,
         "streaming_interval_max_s": 2.0,
     }
@@ -86,6 +96,7 @@ class SpeechRequest(BaseModel):
     ref_audio: Optional[AudioRefSource] = Field(default=None)
     ref_text: Optional[str] = Field(default=None, max_length=MAX_REF_TEXT_CHARS)
     instruct: Optional[str] = Field(default=None, max_length=MAX_INSTRUCT_CHARS)
+    prosody: Optional[dict[str, StrictFloat | StrictInt]] = Field(default=None)
     language: Optional[str] = Field(default=None, max_length=64)
     temperature: Optional[float] = Field(default=None, ge=0.05, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
@@ -107,6 +118,24 @@ class SpeechRequest(BaseModel):
             raise ValueError("ref_text must not be blank when provided")
         if self.instruct is not None and not self.instruct.strip():
             raise ValueError("instruct must not be blank when provided")
+        if self.prosody is not None:
+            if len(self.prosody) > MAX_PROSODY_AXES:
+                raise ValueError(f"prosody supports at most {MAX_PROSODY_AXES} axes per request")
+            for k, v in self.prosody.items():
+                if (
+                    not isinstance(k, str)
+                    or len(k) > MAX_PROSODY_AXIS_NAME_CHARS
+                    or not _PROSODY_AXIS_RE.match(k)
+                ):
+                    raise ValueError(f"Invalid prosody axis name: {k!r}")
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    raise ValueError(f"Prosody weight for {k!r} must be a finite number")
+                fv = float(v)
+                if fv < PROSODY_WEIGHT_MIN or fv > PROSODY_WEIGHT_MAX:
+                    raise ValueError(
+                        f"Prosody weight for {k!r} must be between "
+                        f"{PROSODY_WEIGHT_MIN} and {PROSODY_WEIGHT_MAX}"
+                    )
         if self.language is not None and not self.language.strip():
             raise ValueError("language must not be blank when provided")
         return self

@@ -887,6 +887,233 @@ def _derive_target_speaker_norm(model: Any) -> Optional[float]:
         return None
 
 
+DEFAULT_PROSODY_MAX_REL_NORM = 0.032
+DEFAULT_PROSODY_STACKED_INSTRUCT_MAX_REL_NORM = 0.018
+DEFAULT_PROSODY_DECODE_START_GAIN = 0.90
+DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN = 3.2
+
+
+def _load_safetensors_prosody_pack(
+    weights_path: str,
+    pack_cfg: dict[str, Any],
+    axes: list[str],
+    *,
+    source: str,
+) -> dict[str, Any]:
+    """Read a ``heylook_tts_prosody_axes_v1`` safetensors pack into float32/int32 NumPy arrays."""
+    import numpy as np
+
+    arrays: dict[str, Any] = {}
+    with open(weights_path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len))
+        base_offset = 8 + header_len
+        for key in ("unit_vectors", "layer_scales", "layer_median_norms", "layer_indices"):
+            meta = header[key]
+            start, end = meta["data_offsets"]
+            dtype_name = str(meta["dtype"]).upper()
+            shape = tuple(int(d) for d in meta["shape"])
+            f.seek(base_offset + int(start))
+            raw = f.read(int(end) - int(start))
+            if dtype_name == "BF16":
+                u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape)
+                arrays[key] = (u16.astype(np.uint32) << 16).view(np.float32)
+            elif dtype_name == "F16":
+                arrays[key] = np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
+            elif dtype_name == "F32":
+                arrays[key] = np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+            elif dtype_name == "I32":
+                arrays[key] = np.frombuffer(raw, dtype=np.int32).reshape(shape).copy()
+            elif dtype_name == "I64":
+                arrays[key] = np.frombuffer(raw, dtype=np.int64).reshape(shape).astype(np.int32)
+            else:
+                raise ValueError(f"Unsupported prosody pack dtype {dtype_name!r} for {key}")
+
+    return {
+        "source": source,
+        "axes": list(axes),
+        "axis_index": {a.lower(): idx for idx, a in enumerate(axes)},
+        "unit_vectors": arrays["unit_vectors"],
+        "layer_scales": arrays["layer_scales"],
+        "layer_median_norms": arrays["layer_median_norms"],
+        "layer_indices": arrays["layer_indices"],
+        "max_total_rel_norm": float(pack_cfg.get("max_total_rel_norm") or DEFAULT_PROSODY_MAX_REL_NORM),
+        "stacked_instruct_max_rel_norm": float(
+            pack_cfg.get("stacked_instruct_max_rel_norm") or DEFAULT_PROSODY_STACKED_INSTRUCT_MAX_REL_NORM
+        ),
+        "decode_step_start_gain": float(
+            pack_cfg.get("decode_step_start_gain") or DEFAULT_PROSODY_DECODE_START_GAIN
+        ),
+        "frames_per_text_token": float(
+            pack_cfg.get("frames_per_text_token") or DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN
+        ),
+    }
+
+
+def _maybe_load_qwen3_prosody_pack(
+    model: Any,
+    model_path: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """Load an ``L8..L20`` prosody steering pack onto ``CustomVoice`` / ``VoiceDesign`` if present."""
+    tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
+    if tts_type not in ("custom_voice", "voice_design"):
+        return None
+    eff_path = model_path or getattr(getattr(model, "config", None), "model_path", None)
+    if not eff_path:
+        return None
+
+    from heylook_llm.audio_models import resolve_qwen3_prosody_axes_source
+
+    resolved = resolve_qwen3_prosody_axes_source(Path(str(eff_path)).expanduser())
+    if resolved is None:
+        return None
+    try:
+        pack = _load_safetensors_prosody_pack(
+            str(resolved["weights_path"]),
+            dict(resolved.get("config") or {}),
+            list(resolved["axes"]),
+            source=str(resolved["source"]),
+        )
+        talker_layers = getattr(getattr(getattr(model, "talker", None), "model", None), "layers", None)
+        if talker_layers is not None and any(
+            li < 0 or li >= len(talker_layers) for li in pack["layer_indices"].tolist()
+        ):
+            logger.warning("[AUDIO-RUNTIME] Prosody pack layer indices exceed Talker layer count; skipping")
+            return None
+        return pack
+    except Exception as exc:
+        logger.warning("[AUDIO-RUNTIME] Could not load prosody pack: %s", exc, exc_info=True)
+        return None
+
+
+def _compile_prosody_layer_deltas(
+    pack: Optional[dict[str, Any]],
+    prosody: Optional[dict[str, float]],
+    *,
+    target_dtype: Any,
+    stacked_with_instruct: bool = False,
+) -> dict[int, Any]:
+    """Combine continuous prosody weights into smooth L2-capped ``[1, 1, D]`` per-layer MLX deltas."""
+    if not pack or not prosody:
+        return {}
+    import mlx.core as mx
+    import numpy as np
+
+    axis_index: dict[str, int] = pack["axis_index"]
+    coeff = np.zeros((len(pack["axes"]),), dtype=np.float32)
+    any_nonzero = False
+    for raw_k, raw_v in prosody.items():
+        idx = axis_index.get(str(raw_k).strip().lower())
+        if idx is None:
+            raise ValueError(
+                f"Unknown prosody axis {raw_k!r}. Available prosody_axes: {pack['axes']}"
+            )
+        fv = float(raw_v)
+        if abs(fv) > 1e-6:
+            coeff[idx] = fv
+            any_nonzero = True
+    if not any_nonzero:
+        return {}
+
+    eff_scales = coeff[:, None] * pack["layer_scales"]
+    raw_deltas = np.einsum("kl,kld->ld", eff_scales, pack["unit_vectors"])
+    max_rel = (
+        float(pack["stacked_instruct_max_rel_norm"])
+        if stacked_with_instruct
+        else float(pack["max_total_rel_norm"])
+    )
+    norms = np.linalg.norm(raw_deltas, axis=-1, keepdims=True)
+    caps = (max_rel * pack["layer_median_norms"])[:, None]
+    capped_norms = caps * np.tanh(norms / np.maximum(caps, 1e-8))
+    capped_deltas = raw_deltas * (capped_norms / np.maximum(norms, 1e-8))
+
+    out: dict[int, Any] = {}
+    for pos, layer_id in enumerate(pack["layer_indices"].tolist()):
+        out[int(layer_id)] = mx.array(capped_deltas[pos].reshape(1, 1, -1)).astype(target_dtype)
+    mx.eval(*out.values())
+    return out
+
+
+class _ProsodySteerState:
+    """Flat-top cubic text-horizon envelope (`g = g0 / (1 + (step / horizon)^3)`)."""
+
+    __slots__ = ("decode_steps", "horizon", "start_gain")
+
+    def __init__(
+        self,
+        *,
+        n_text_tokens: int,
+        start_gain: float = DEFAULT_PROSODY_DECODE_START_GAIN,
+        frames_per_text_token: float = DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN,
+    ) -> None:
+        self.decode_steps: int = 0
+        self.start_gain: float = float(start_gain)
+        self.horizon: float = max(9.0, float(frames_per_text_token) * max(3, int(n_text_tokens)))
+
+    def gain(self, seq_len: int, is_first_steered_layer: bool) -> float:
+        if seq_len > 1:
+            return 1.0
+        step_idx = self.decode_steps
+        if is_first_steered_layer:
+            self.decode_steps += 1
+        u = step_idx / self.horizon
+        return self.start_gain / (1.0 + (u * u * u))
+
+
+class _ProsodySteeredLayer:
+    """Ephemeral single-step wrapper applied around ``talker(...)`` (never held across ``yield``)."""
+
+    __slots__ = ("_inner", "_delta", "_state", "_is_first")
+
+    def __init__(self, inner: Any, delta: Any, state: _ProsodySteerState, is_first: bool) -> None:
+        self._inner = inner
+        self._delta = delta
+        self._state = state
+        self._is_first = is_first
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __call__(
+        self,
+        x: Any,
+        position_embeddings: Any,
+        mask: Any = None,
+        cache: Any = None,
+    ) -> Any:
+        import mlx.core as mx
+
+        out = self._inner(x, position_embeddings, mask, cache)
+        g = self._state.gain(int(out.shape[1]), self._is_first)
+        if out.shape[1] > 2:
+            # Full steering on lexical tokens + codec_bos onset; damp tts_eos [-2:-1] to keep EOS crisp.
+            lex_part = out[:, :-2, :] + self._delta
+            eos_part = out[:, -2:-1, :] + (self._delta * mx.array(0.25, dtype=out.dtype))
+            bos_part = out[:, -1:, :] + self._delta
+            return mx.concatenate([lex_part, eos_part, bos_part], axis=1)
+        return out + (self._delta * mx.array(g, dtype=out.dtype))
+
+
+@contextmanager
+def _talker_prosody_step(
+    talker_model: Any,
+    layer_deltas: dict[int, Any],
+    state: _ProsodySteerState,
+) -> Iterator[None]:
+    """Patch steered Talker layers strictly for one synchronous forward step."""
+    layers = talker_model.layers
+    sorted_ids = sorted(layer_deltas.keys())
+    first_id = sorted_ids[0]
+    orig = {li: layers[li] for li in sorted_ids}
+    for li in sorted_ids:
+        layers[li] = _ProsodySteeredLayer(orig[li], layer_deltas[li], state, li == first_id)
+    try:
+        yield
+    finally:
+        for li, orig_layer in orig.items():
+            layers[li] = orig_layer
+
+
 def bind_qwen3_tts_runtime(
     model: Any,
     *,
@@ -935,6 +1162,8 @@ def bind_qwen3_tts_runtime(
     graft_info = _maybe_graft_custom_voice_speaker_encoder(model, model_path)
     target_speaker_norm = _derive_target_speaker_norm(model)
     model._heylook_target_speaker_norm = target_speaker_norm
+    prosody_pack = _maybe_load_qwen3_prosody_pack(model, model_path)
+    model._heylook_prosody_pack = prosody_pack
 
     # Pre-allocate static suppress_tokens list + GPU index tensor once on the model.
     talker_cfg = getattr(getattr(model, "config", None), "talker_config", None)
@@ -1226,6 +1455,7 @@ def bind_qwen3_tts_runtime(
         speaker_cache_key: Optional[tuple[Any, ...]] = None,
         language: str = "auto",
         instruct: Optional[str] = None,
+        prosody: Optional[dict[str, float]] = None,
         temperature: Optional[float] = None,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
@@ -1244,6 +1474,8 @@ def bind_qwen3_tts_runtime(
         if tts_type == "custom_voice":
             if tts_size == "0b6":
                 instruct = None
+            if prosody and model._heylook_prosody_pack is None:
+                raise ValueError("Model does not have a prosody steering pack loaded")
             if ref_audio_src is not None:
                 speaker = None
                 mode = "custom_voice_clone"
@@ -1260,6 +1492,8 @@ def bind_qwen3_tts_runtime(
         elif tts_type == "voice_design":
             if not instruct:
                 raise ValueError("VoiceDesign model requires 'instruct' to describe the voice")
+            if prosody and model._heylook_prosody_pack is None:
+                raise ValueError("Model does not have a prosody steering pack loaded")
             speaker = None
             mode = "voice_design"
         else:
@@ -1273,6 +1507,13 @@ def bind_qwen3_tts_runtime(
         eff_top_k = options["top_k"]
         eff_top_p = options["top_p"]
         eff_rep = options["repetition_penalty"]
+
+        active_prosody_deltas = _compile_prosody_layer_deltas(
+            model._heylook_prosody_pack,
+            prosody,
+            target_dtype=model.talker.get_input_embeddings().weight.dtype,
+            stacked_with_instruct=bool(instruct),
+        )
 
         prepared, hit = _get_or_prepare_talker_prefix(
             mode=mode,
@@ -1294,6 +1535,15 @@ def bind_qwen3_tts_runtime(
             chat_text = f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
             input_ids = mx.array(model.tokenizer.encode(chat_text))[None, :]
             text_ids = input_ids[:, 3:-5]
+            prosody_state = (
+                _ProsodySteerState(
+                    n_text_tokens=int(text_ids.shape[1]),
+                    start_gain=float(model._heylook_prosody_pack["decode_step_start_gain"]),
+                    frames_per_text_token=float(model._heylook_prosody_pack["frames_per_text_token"]),
+                )
+                if active_prosody_deltas and model._heylook_prosody_pack is not None
+                else None
+            )
             text_embed = model.talker.text_projection(model.talker.get_text_embeddings()(text_ids))
             full_text_embed = mx.concatenate([text_embed, tts_eos_embed], axis=1)
             suffix_embeds = mx.concatenate(
@@ -1322,7 +1572,11 @@ def bind_qwen3_tts_runtime(
             for step in range(eff_max_tokens):
                 # Explicit causal mask on multi-token suffix prefill over non-empty KV cache.
                 mask_arg = "causal" if (step == 0 and input_embeds.shape[1] > 1) else None
-                logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)
+                if active_prosody_deltas and prosody_state is not None:
+                    with _talker_prosody_step(model.talker.model, active_prosody_deltas, prosody_state):
+                        logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)
+                else:
+                    logits, hidden = model.talker(input_embeds, mask=mask_arg, cache=cache)
                 next_token = _sample_talker_token(
                     logits,
                     temperature=eff_temp,
@@ -1759,6 +2013,8 @@ def bind_qwen3_tts_runtime(
         "speaker_encoder_grafted": bool(graft_info.get("grafted")),
         "speaker_encoder_source": graft_info.get("source"),
         "target_speaker_norm": round(target_speaker_norm, 4) if target_speaker_norm else None,
+        "prosody_axes": list(prosody_pack["axes"]) if prosody_pack is not None else [],
+        "prosody_source": prosody_pack["source"] if prosody_pack is not None else None,
     }
     model._heylook_audio_runtime = info
     logger.info("[AUDIO-RUNTIME] Qwen3-TTS overlay bound: %s", info)

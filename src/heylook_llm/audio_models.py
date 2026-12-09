@@ -218,20 +218,26 @@ def qwen3_builtin_speakers(model_dir: Path) -> list[str]:
     return _qwen3_builtin_speakers(_read_json(model_dir / "config.json"))
 
 
-def _safetensors_has_prefix(path: Path, prefix: str) -> bool:
-    """Inspect only the 8-byte + JSON safetensors header for keys matching ``prefix``."""
+def _read_safetensors_header(path: Path) -> Optional[dict[str, Any]]:
+    """Read and parse only the 8-byte + JSON safetensors header without loading weights."""
     try:
         with path.open("rb") as f:
             head = f.read(8)
             if len(head) < 8:
-                return False
+                return None
             header_len = int.from_bytes(head, "little", signed=False)
             if header_len <= 0 or header_len > 32 * 1024 * 1024:
-                return False
+                return None
             meta = json.loads(f.read(header_len).decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return False
-    return isinstance(meta, dict) and any(
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _safetensors_has_prefix(path: Path, prefix: str) -> bool:
+    """Inspect only the 8-byte + JSON safetensors header for keys matching ``prefix``."""
+    meta = _read_safetensors_header(path)
+    return meta is not None and any(
         isinstance(k, str) and k.startswith(prefix) for k in meta.keys()
     )
 
@@ -350,6 +356,145 @@ def resolve_qwen3_speaker_encoder_source(
     return None
 
 
+def _inspect_prosody_pack_dir(
+    pack_dir: Path,
+    *,
+    required_hidden_size: int,
+    num_hidden_layers: int,
+) -> Optional[tuple[str, dict[str, Any], list[str]]]:
+    """Validate a ``prosody_axes/`` directory via safetensors header inspection (no MLX)."""
+    weights_path = pack_dir / "model.safetensors"
+    if not weights_path.is_file():
+        return None
+    header = _read_safetensors_header(weights_path)
+    if header is None:
+        return None
+    required_keys = ("unit_vectors", "layer_scales", "layer_median_norms", "layer_indices")
+    if not all(isinstance(header.get(k), dict) for k in required_keys):
+        return None
+
+    uv_shape = header["unit_vectors"].get("shape")
+    ls_shape = header["layer_scales"].get("shape")
+    mn_shape = header["layer_median_norms"].get("shape")
+    li_shape = header["layer_indices"].get("shape")
+    if (
+        not isinstance(uv_shape, list)
+        or len(uv_shape) != 3
+        or not isinstance(ls_shape, list)
+        or len(ls_shape) != 2
+        or not isinstance(mn_shape, list)
+        or len(mn_shape) != 1
+        or not isinstance(li_shape, list)
+        or len(li_shape) != 1
+    ):
+        return None
+
+    k_axes, n_layers, dim = int(uv_shape[0]), int(uv_shape[1]), int(uv_shape[2])
+    if k_axes <= 0 or n_layers <= 0 or dim <= 0:
+        return None
+    if required_hidden_size > 0 and dim != required_hidden_size:
+        return None
+    if num_hidden_layers > 0 and n_layers > num_hidden_layers:
+        return None
+    if (
+        int(ls_shape[0]) != k_axes
+        or int(ls_shape[1]) != n_layers
+        or int(mn_shape[0]) != n_layers
+        or int(li_shape[0]) != n_layers
+    ):
+        return None
+
+    pack_cfg = _read_json(pack_dir / "config.json")
+    raw_axes = pack_cfg.get("axes")
+    axes: list[str] = []
+    if isinstance(raw_axes, list):
+        axes = [str(a).strip() for a in raw_axes if str(a).strip()]
+    if not axes:
+        st_meta = header.get("__metadata__")
+        if isinstance(st_meta, dict) and isinstance(st_meta.get("axes"), str):
+            axes = [a.strip() for a in st_meta["axes"].split(",") if a.strip()]
+    if len(axes) != k_axes:
+        return None
+    if num_hidden_layers > 0 and isinstance(pack_cfg.get("steer_layers"), list):
+        try:
+            max_li = max(int(x) for x in pack_cfg["steer_layers"])
+        except (TypeError, ValueError):
+            return None
+        if max_li >= num_hidden_layers:
+            return None
+    return str(weights_path), pack_cfg, axes
+
+
+def resolve_qwen3_prosody_axes_source(
+    model_dir: Path,
+    cfg: Optional[dict] = None,
+) -> Optional[dict[str, Any]]:
+    """Resolve an ``L8..L20`` prosody steering pack for a Qwen3-TTS checkpoint (no MLX).
+
+    Checks in deterministic order:
+    1. ``sidecar``: ``<model_dir>/prosody_axes/model.safetensors`` (+ optional ``config.json``).
+    2. ``sibling``: ``<sibling_qwen3_tts>/prosody_axes/model.safetensors`` matching
+       ``talker_config.hidden_size`` and layer count.
+    """
+    eff_cfg = cfg if isinstance(cfg, dict) else _read_json(model_dir / "config.json")
+    if not _is_qwen3_tts_config(eff_cfg):
+        return None
+
+    talker_cfg = eff_cfg.get("talker_config") if isinstance(eff_cfg.get("talker_config"), dict) else {}
+    required_dim = int(talker_cfg.get("hidden_size") or 0)
+    num_layers = int(talker_cfg.get("num_hidden_layers") or 0)
+
+    local_pack = _inspect_prosody_pack_dir(
+        model_dir / "prosody_axes",
+        required_hidden_size=required_dim,
+        num_hidden_layers=num_layers,
+    )
+    if local_pack is not None:
+        wpath, pcfg, axes = local_pack
+        return {
+            "source": "sidecar",
+            "weights_path": wpath,
+            "config": pcfg,
+            "axes": axes,
+        }
+
+    parent = model_dir.parent
+    try:
+        siblings = sorted(parent.iterdir(), key=lambda p: p.name.lower()) if parent.is_dir() else []
+    except OSError:
+        siblings = []
+    try:
+        resolved_self = model_dir.resolve()
+    except OSError:
+        resolved_self = model_dir
+
+    for sib in siblings:
+        if not sib.is_dir():
+            continue
+        try:
+            if sib.resolve() == resolved_self:
+                continue
+        except OSError:
+            continue
+        sib_cfg = _read_json(sib / "config.json")
+        if not _is_qwen3_tts_config(sib_cfg):
+            continue
+        sib_pack = _inspect_prosody_pack_dir(
+            sib / "prosody_axes",
+            required_hidden_size=required_dim,
+            num_hidden_layers=num_layers,
+        )
+        if sib_pack is not None:
+            wpath, pcfg, axes = sib_pack
+            return {
+                "source": "sibling",
+                "weights_path": wpath,
+                "config": pcfg,
+                "axes": axes,
+            }
+    return None
+
+
 def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
     """Return public ``engine.audio`` metadata for an STT or TTS checkpoint, or None.
 
@@ -374,7 +519,9 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supports_streaming_pcm": False,
             "supports_ref_audio": False,
             "supports_instruct": False,
+            "supports_prosody": False,
             "voices": [],
+            "prosody_axes": [],
             "limits": stt_limits(),
             "provenance": "model_files_and_architecture_contract",
         }
@@ -411,7 +558,9 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supports_streaming_pcm": False,
             "supports_ref_audio": False,
             "supports_instruct": False,
+            "supports_prosody": False,
             "voices": [],
+            "prosody_axes": [],
             "limits": stt_limits(),
             "provenance": "model_files_and_architecture_contract",
         }
@@ -445,6 +594,12 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             tts_model_type == "voice_design"
             or (tts_model_type == "custom_voice" and tts_model_size != "0b6")
         )
+        prosody_pack = (
+            resolve_qwen3_prosody_axes_source(root, cfg)
+            if tts_model_type in ("custom_voice", "voice_design")
+            else None
+        )
+        supports_prosody = prosody_pack is not None
         out_info: dict[str, Any] = {
             "kind": "tts",
             "architecture": "qwen3_tts",
@@ -455,14 +610,18 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
             "supports_streaming_pcm": True,
             "supports_ref_audio": supports_ref_audio,
             "supports_instruct": supports_instruct,
+            "supports_prosody": supports_prosody,
             "voices": voices,
             "builtin_voices": builtin_speakers,
             "registered_voices": registered_voices,
+            "prosody_axes": list(prosody_pack["axes"]) if prosody_pack is not None else [],
             "limits": tts_limits(),
             "provenance": "model_files_and_architecture_contract",
         }
         if spk_donor is not None:
             out_info["speaker_encoder_source"] = spk_donor["source"]
+        if prosody_pack is not None:
+            out_info["prosody_source"] = prosody_pack["source"]
         return out_info
 
     return None
@@ -481,6 +640,8 @@ def audio_capabilities(info: dict[str, Any]) -> list[str]:
             caps.append("voice_cloning")
         if info.get("supports_instruct"):
             caps.append("tts_instruct")
+        if info.get("supports_prosody"):
+            caps.append("tts_prosody")
         return caps
     return []
 

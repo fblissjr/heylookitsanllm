@@ -139,7 +139,7 @@ heylookitsanllm/
 │   ├── audio_models.py          # Zero-MLX STT/TTS & CoreAI ANE speech bundle recognition and voice discovery
 │   ├── audio_router.py          # Isolated non-evicting MLX audio_worker.py subprocess supervisor
 │   ├── audio_worker.py          # Child worker running mlx-audio STT (Parakeet, Nemotron, Cohere) & streaming Qwen3-TTS
-│   ├── audio_runtime.py         # Signature-guarded MLX audio runtime overlays (Parakeet, CustomVoice speaker_encoder grafting, PreparedVoiceCache, TalkerPrefixCache & compiled code predictor)
+│   ├── audio_runtime.py         # Signature-guarded MLX audio runtime overlays (Parakeet, CustomVoice speaker_encoder grafting, prosody_axes steering, PreparedVoiceCache, TalkerPrefixCache & compiled code predictor)
 │   ├── coreai_router.py         # Isolated non-evicting Swift heylook-coreai-worker supervisor for ANE STT
 │   ├── providers/               # Engine provider implementations
 │   │   ├── base.py              # BaseProvider, GenerationChunk, error classes
