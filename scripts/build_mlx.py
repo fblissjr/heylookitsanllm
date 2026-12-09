@@ -56,10 +56,11 @@ HOME_SUBDIR = (".heylook", "mlx")
 OVERLAYS_SUBDIR = (".heylook", "overlays")
 
 DEFAULT_MLX_REV = "main"
-# #4890 merged into upstream main on 2026-11-21; #4826 remains open.
+# #4890 merged into upstream main on 2026-11-21; #4826 was closed unmerged
+# upstream on 2026-11-23 and conflicts with later quantized.cpp changes on main.
 # `apply_prs` checks `git merge-base --is-ancestor` and tree equivalence, so any
 # recommended PR that later merges upstream is skipped cleanly without failing.
-RECOMMENDED_MLX_PRS: tuple[int, ...] = (4826,)
+RECOMMENDED_MLX_PRS: tuple[int, ...] = ()
 
 PYTHON_PRESETS: dict[str, dict[str, str]] = {
     "mlx-vlm": {
@@ -431,7 +432,10 @@ def apply_prs(
         )
         if proc.returncode != 0:
             subprocess.run(["git", "-C", str(path), "merge", "--abort"], check=False)
-            die(f"PR #{num} ({pr_sha[:12]}) failed to merge cleanly onto {path}")
+            die(
+                f"PR #{num} ({pr_sha[:12]}) failed to merge cleanly onto {path} "
+                "(pass --no-prs to build clean main without recommended PRs)"
+            )
 
         after_tree = run(["git", "-C", str(path), "rev-parse", "HEAD^{tree}"], capture=True)
         if after_tree == before_tree:

@@ -135,6 +135,49 @@ class TestBuildMlxRevAndStamp:
         assert (work / "squash.txt").read_text() == "same-tree\n"
         assert (work / "open.txt").read_text() == "open\n"
 
+    def test_apply_prs_aborts_cleanly_on_conflict(self, tmp_path: Path, capsys):
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        _git(upstream, "init", "-q", "-b", "main")
+        _git(upstream, "config", "user.email", "t@e.st")
+        _git(upstream, "config", "user.name", "test")
+        (upstream / "f.txt").write_text("base\n")
+        _git(upstream, "add", "f.txt")
+        _git(upstream, "commit", "-qm", "base")
+
+        _git(upstream, "checkout", "-qb", "pr999")
+        (upstream / "f.txt").write_text("pr-side\n")
+        _git(upstream, "commit", "-qam", "pr999 change")
+        pr999_sha = _sha(upstream, "HEAD")
+        _git(upstream, "update-ref", "refs/pull/999/head", pr999_sha)
+
+        _git(upstream, "checkout", "-q", "main")
+        (upstream / "f.txt").write_text("main-side\n")
+        _git(upstream, "commit", "-qam", "main conflicting change")
+
+        work = tmp_path / "work"
+        subprocess.run(
+            ["git", "clone", "-q", str(upstream), str(work)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        build_mlx.checkout_rev(work, "main")
+
+        with pytest.raises(SystemExit):
+            build_mlx.apply_prs(work, [999])
+
+        err = capsys.readouterr().err
+        assert "--no-prs" in err
+        status = subprocess.run(
+            ["git", "-C", str(work), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert status == ""
+        assert (work / "f.txt").read_text() == "main-side\n"
+
 
 @pytest.mark.unit
 class TestOverlayAndStatus:

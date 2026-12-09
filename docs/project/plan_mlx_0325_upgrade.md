@@ -1,6 +1,6 @@
 # MLX >= 0.32.5 Upgrade & Gemma 4 Native Sliding-Window Attention Plan
 
-Status: **Canonical `~/.heylook/mlx/overlay` auto-discovery shipped (`v2.0.260`, mirroring `llama.cpp`); all five base upstream PRs merged on `ml-explore/mlx` `main`; `#4808` closed as non-bug; `#4890` + `#4826` verified end-to-end on canonical overlay (`0.32.5.dev20261119+27105c17`) while `pyproject.toml` / `uv.lock` remain on PyPI `mlx == 0.32.4` and auto-stand-down once PyPI `0.32.5+` ships**
+Status: **Canonical `~/.heylook/mlx/overlay` auto-discovery shipped (`v2.0.260`, mirroring `llama.cpp`); all five base upstream PRs and `#4890` (merged `2026-11-21`) landed on `ml-explore/mlx` `main`; `#4808` closed as non-bug; `#4826` closed unmerged upstream on `2026-11-23` and dropped from `RECOMMENDED_MLX_PRS` (`v2.0.352`); `pyproject.toml` / `uv.lock` remain on PyPI `mlx` and auto-stand-down once a strictly newer PyPI release ships**
 Related backlog: [TODO.md](./TODO.md) Track 1.3 & Gemma 4 parked items (`#2b`, `#3a`).
 
 ---
@@ -43,9 +43,9 @@ Related backlog: [TODO.md](./TODO.md) Track 1.3 & Gemma 4 parked items (`#2b`, `
 ### 2.4 `mlx#4787` (merged `2026-11-02`) & Open Ultra PRs (`#4890`, `#4826`, `#4893`)
 
 - **`#4787` (`affine qmv_mma` for 3-16 rows)**: `use_qmv_mma` skips Ultra dies (`d.get_architecture().back() == 'd'`).
-- **Open upstream Metal PRs under evaluation via `scripts/build_mlx.py --pr`**:
-  - **`ml-explore/mlx#4890`** (open): *[Metal] Use affine qmv_mma on M1 and M2 Ultra from 4 rows* -- directly targets M2 Ultra speculative verification (`N >= 4`) across all quantized linear projections (`q/k/v/o`, `gate/up/down`, LM head); benchmark on M2 Ultra with and without `gemma4_runtime._hoisted_8bit_qmv_kernel` before changing Ultra defaults.
-  - **`ml-explore/mlx#4826`** (open): *[Metal] Use 64x64 tiles for large affine QMM* -- targets dense prefill (`gemma-4 31B`).
+- **Upstream Metal PRs evaluated via `scripts/build_mlx.py --pr`**:
+  - **`ml-explore/mlx#4890`** (merged `2026-11-21`): *[Metal] Use affine qmv_mma on M1 and M2 Ultra from 4 rows* -- directly targets M2 Ultra speculative verification (`N >= 4`) across all quantized linear projections (`q/k/v/o`, `gate/up/down`, LM head); benchmark on M2 Ultra with and without `gemma4_runtime._hoisted_8bit_qmv_kernel` before changing Ultra defaults.
+  - **`ml-explore/mlx#4826`** (closed unmerged `2026-11-23`): *[Metal] Use 64x64 tiles for large affine QMM* -- declined upstream for binary-size/heuristic maintenance cost and later conflicted with `quantized.cpp` changes on `main`; removed from `RECOMMENDED_MLX_PRS` in `v2.0.352`.
   - **`ml-explore/mlx#4893`** (open): *Use fused SDPA for causal head_dim 256 with 512 to 1023 query rows* -- targets `Qwen3.8 27B` mid-length prefill chunks.
 
 ### 2.5 `mlx#4737` (merged `2026-10-23`): Distributed Ring Cleanup Race Fix

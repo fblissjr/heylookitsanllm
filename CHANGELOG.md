@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.352] - 2026-12-09
+
+Drop closed upstream `ml-explore/mlx#4826` from `scripts/build_mlx.py` default `RECOMMENDED_MLX_PRS` and add `--no-prs` hint on PR merge conflicts (`scripts/build_mlx.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/project/{plan_mlx_0325_upgrade,CURRENT}.md`):
+- Emptied `RECOMMENDED_MLX_PRS` in `scripts/build_mlx.py` after `ml-explore/mlx#4826` was closed unmerged upstream on 2026-11-23 and began conflicting with newer `quantized.cpp` commits on `ml-explore/mlx` `main`.
+- Added a `(pass --no-prs to build clean main without recommended PRs)` hint to the `apply_prs` conflict error in `scripts/build_mlx.py` and added offline conflict-abort unit coverage in `tests/unit/test_build_mlx.py`.
+
 ## [2.0.351] - 2026-12-09
 
 Enable simultaneous voice cloning and emotional/style `instruct` cues on `Qwen3-TTS` `CustomVoice` checkpoints via header-seek `speaker_encoder` grafting and consistent shell-normalized `x_vector_only` conditioning, plus fix non-streaming ICL `speech_tokenizer.decode` frame layout (`src/heylook_llm/{audio_models,audio_api,audio_runtime,audio_worker}.py`, `docs/{frontend_v3_spec,api_integration,project/CURRENT}.md`, `docs/wiki/{architecture_overview,providers_architecture}.md`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`):
