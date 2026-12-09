@@ -376,7 +376,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   probable_budget_skipped | probable_evicted` (gguf, from heylook's cache witness;
   `probable_*` is inferred, not engine-reported); `reason` says it as a sentence; `performance.speculative` = `{drafted, accepted,
   emitted, acceptance_rate, draft_share}` (replaces `draft_acceptance`, which
-  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, cot_thermostat_scale?, weight_patch_scale?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `cot_thermostat_scale` is reported only when thinking was active for the request).
+  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, cot_thermostat_scale?, weight_patch_scale?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `cot_thermostat_scale` is reported only when thinking was active for the request; `layer_contrast` passes through `<think>...</think>` at `0.0` when thinking is active and contrasts visible output tokens).
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,
@@ -458,7 +458,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   metadata PUTs. Clients may skip re-fetching the body when it is unchanged
   (v3's resume sync does, v1.79.3).
 - **Prefill-only cache warm (`POST /v1/cache/warm`, added v2.0.347):**
-  `{model, system?, messages?:[], thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{model, prompt_tokens, cached_tokens, processed_tokens, cache_outcome, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on diffusion models or unsupported GGUF open-turn/empty-message shapes.
+  `{model, system?, messages?:[], tools?, tool_choice?, thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{status:"warmed"|"aborted", model, prompt_tokens, cached_tokens, processed_tokens, outcome, open_final_user_turn, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on diffusion models or unsupported GGUF open-turn/empty-message shapes.
 - `POST /` (201) `{title,model_id?,system_prompt?,system_media?,params?,applied_preset_id?}` → full conv incl `messages:[]` and `system_media:[]`.
   `applied_preset_id` at create (added v1.59.0) is the new-document preset
   inheritance: the document explicitly STARTS as that preset, which counts as
@@ -758,16 +758,16 @@ Each engine's vendor layer is included exactly where that engine's provider incl
 so a gemma row and a Qwen3.6 gguf row each report their own top-k rather than the
 global floor's. v3 uses it as the placeholder in every blank sampler field, so a
 reader can see what an untouched control means without generating to find out. A field
-is rendered as OVERRIDDEN only when the key survives `samplerParams(caps)` — a `top_k`
-or `presence_penalty` of 0 is dropped at the wire, so marking it would claim a value the
-server never receives.
+is rendered as OVERRIDDEN whenever a non-null value survives `samplerParams(model)` — including
+an explicit `top_k` or `presence_penalty` of `0` (kept on the wire since v2.0.145 as explicit OFF
+so a request can override a vendor or model-file default).
 
 `engine` (v2.0.73, plan W13) is the ONE ENGINE CONTRACT, the same object on every
 `/v1/models` entry (`providers/contract.py`). It replaced the top-level `effective_loader`,
 `context_length` and `context_running`. Same keys on every engine:
 `{runtime, context:{length, running}, template:{origin, path, sha256, running_sha256, prefix_stable},
 settings:{<name>: {value, configured, auto, reason, provenance, effect}},
-cache, thinking, speculative, decoding, image, steering}`.
+cache, thinking, speculative, decoding, vision, embedding, audio, image, steering}`.
 - Every leaf of `runtime`, `context` and `template` is a Fact
   `{value, provenance, source}`. `provenance` is `derived | configured | observed |
   observed_cached | unknown | not_applicable`; a value whose provenance is `unknown` or
@@ -834,9 +834,12 @@ cache, thinking, speculative, decoding, image, steering}`.
   `performance.speculative`.
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
   masked-diffusion checkpoint), `request_fields` (the request fields that engine path
-  reads; null = every sampler field), and on loaded autoregressive MLX models (v2.0.261)
+  reads; null = every sampler field), and on loaded autoregressive MLX models
   `runner` (`b1_runner` for heylook's thin B=1 runner, or `batch_generator` with the exact
-  fallback blocker reason). gguf: autoregressive, null, `derived`. MLX: `unknown`
+  fallback blocker reason, v2.0.261), plus optional observed `pipeline` (asymmetric distributed
+  pipeline rank summary), `weight_patch` (loaded `heylook_weight_patch_v1` basename and live scale),
+  `cot_thermostat` (loaded `heylook_cot_thermostat_v1` basename and live scale), and
+  `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
   diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and
   `reasoning_effort` only (`mlx_provider.DIFFUSION_REQUEST_FIELDS`), and v3's sampler panel

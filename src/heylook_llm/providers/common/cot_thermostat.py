@@ -328,21 +328,12 @@ class CotThermostatHandle:
     @contextmanager
     def session_from_criteria(self, criteria: Any) -> Iterator[CotThermostatSession]:
         """Derive a per-request session from a ``ThinkingBudgetCriteria`` (or None)."""
-        if criteria is None:
-            enabled = False
-            starts_inside = False
-            open_id = None
-            close_id = None
-        else:
-            enabled = bool(getattr(criteria, "enable_thinking", True))
-            starts_inside = bool(getattr(criteria, "in_thinking", False))
-            open_id = getattr(criteria, "thinking_start_token_id", None)
-            close_id = getattr(criteria, "thinking_end_token_id", None)
+        base = make_phase_session(criteria, scale=self.scale)
         with self.request_session(
-            enabled=enabled,
-            starts_inside_thinking=starts_inside,
-            think_open_id=open_id,
-            think_close_id=close_id,
+            enabled=base.enabled,
+            starts_inside_thinking=base._starts_inside,
+            think_open_id=base.think_open_id,
+            think_close_id=base.think_close_id,
         ) as sess:
             yield sess
 

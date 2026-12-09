@@ -1284,8 +1284,8 @@ async function main() {
           });
           await page.waitFor(() => Boolean(document.querySelector('.attach-budget input[value="compact"]')?.checked),
             'compact image budget selected');
-          await page.js(() => document.querySelector('.attach-strip .attach-thumb__remove')?.click());
-          await page.waitFor(() => document.querySelectorAll('.attach-strip .attach-thumb').length === 0,
+          await page.js(() => document.querySelector('.chat__attach .attach-thumb__remove')?.click());
+          await page.waitFor(() => document.querySelectorAll('.chat__attach .attach-thumb').length === 0,
             'cleared staged test image');
         }
       } finally {

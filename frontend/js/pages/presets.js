@@ -1121,23 +1121,7 @@ function buildDiffBlock(item) {
 
   if (!item.changed) {
     children.push(createEl('div', { class: 'muted small' }, ['No differences from the stored preset.']));
-    if (item.mediaChanged) {
-    const oldN = item.existing?.system_media?.length ?? 0;
-    const newN = item.incoming.system_media?.length ?? 0;
-    children.push(
-      createEl('div', { class: 'preset-diff__label small muted' }, ['System media']),
-      createEl('div', { class: 'preset-diff__code' }, [
-        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [
-          `- ${oldN} image${oldN === 1 ? '' : 's'}`,
-        ]),
-        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [
-          `+ ${newN} image${newN === 1 ? '' : 's'}`,
-        ]),
-      ]),
-    );
-  }
-
-  return createEl('section', { class: 'preset-diff' }, children);
+    return createEl('section', { class: 'preset-diff' }, children);
   }
 
   if (item.paramDiffs.length) {

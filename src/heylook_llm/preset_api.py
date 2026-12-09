@@ -1,7 +1,7 @@
 # src/heylook_llm/preset_api.py
 """User preset API endpoints.
 
-CRUD for named system_prompt + sampler-params bundles, backed by the DuckDB
+CRUD for named system_prompt + sampler-params bundles, backed by the SQLite
 store (db.py). These are UI-authored and expanded client-side into explicit
 request fields. They are now the ONLY named-bundle system: the bundled TOML
 sampler registry that used to sit beside them, server-side and request-scoped
@@ -269,15 +269,18 @@ async def create_preset_snapshot(
     out_path = preset_snapshots.snapshot_path_for(preset_id, body.model_id)
     p_hash = preset_snapshots.prompt_sha256(sys_prompt)
     params = preset.get("params") or {}
+    from heylook_llm.streaming_utils import run_on_pinned_worker
+
     try:
-        exported = await asyncio.to_thread(
-            provider.warm_and_export_prefix_snapshot,
-            out_path,
-            system_prompt=sys_prompt,
-            reasoning_effort=params.get("reasoning_effort"),
-            enable_thinking=params.get("enable_thinking"),
-            preset_id=preset_id,
-            prompt_sha256=p_hash,
+        exported = await run_on_pinned_worker(
+            lambda: provider.warm_and_export_prefix_snapshot(
+                out_path,
+                system_prompt=sys_prompt,
+                reasoning_effort=params.get("reasoning_effort"),
+                enable_thinking=params.get("enable_thinking"),
+                preset_id=preset_id,
+                prompt_sha256=p_hash,
+            )
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

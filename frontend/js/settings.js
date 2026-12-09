@@ -1,6 +1,6 @@
 // Sampler settings. Every key defaults to null = "use backend cascade"
-// (global -> thinking -> the model's config -> request). samplerParams() copies
-// ONLY non-null keys so omitted params respect the cascade -- this is a
+// (global floor -> vendor -> the model's config -> request). samplerParams()
+// copies ONLY non-null keys so omitted params respect the cascade -- this is a
 // real integration contract, preserve it exactly.
 
 import { createEl } from './utils.js';
@@ -46,7 +46,7 @@ export const PARAM_META = {
                              note: 'Adaptive contrast between final and prior loop passes (try 0.75–1.5) to sharpen voice and reasoning; disables speculative drafting while active.' },
   layer_contrast:          { label: 'Layer contrast', type: 'number', min: 0, max: 2, step: 0.05, section: 'advanced',
                              requiresCap: 'layer_contrast', blank: 'off',
-                             note: 'Adaptive DoLa contrast between final and upper-middle layers (try 0.5–1.2) to sharpen voice and factuality; disables speculative drafting while active.' },
+                             note: 'Adaptive DoLa contrast between final and upper-middle layers (try 0.5–1.2) to sharpen voice and factuality; bypasses thinking when enabled and disables speculative drafting while active.' },
   seed:                    { label: 'Seed', type: 'number', min: 0, max: Number.MAX_SAFE_INTEGER, step: 1, section: 'advanced' },
 };
 

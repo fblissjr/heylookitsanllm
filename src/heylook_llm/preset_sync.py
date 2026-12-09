@@ -80,13 +80,6 @@ class SyncPresetEntry:
     fenced_block_index: int | None = None
     has_insert_rules: bool = False
 
-    def to_record(self) -> PresetRecord:
-        return PresetRecord(
-            name=self.target_name,
-            system_prompt=self.system_prompt,
-            params=dict(self.params),
-        )
-
 
 @dataclass
 class SyncAction:
@@ -460,10 +453,17 @@ def _load_direct_file_entries(
                 )
             continue
 
-        raw_text = f.read_text(encoding="utf-8")
         is_json = f.suffix.lower() == ".json"
-        has_fm = (not is_json) and _has_yaml_frontmatter(raw_text)
-        rec = load_presets_from_paths([f], validate_params=True)[0]
+        if is_json:
+            rec = load_presets_from_paths([f], validate_params=True)[0]
+            has_fm = False
+        else:
+            try:
+                raw_text = f.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise PresetFormatError(f"{f}: {exc}") from None
+            has_fm = _has_yaml_frontmatter(raw_text)
+            rec = parse_preset_markdown(raw_text, fallback_name=f.stem, validate_params=True)
         prompt_text = apply_insert_rules(rec.system_prompt, insert_rules, strict=insert_strict)
         group = f.parent.name if path.is_dir() and f.parent != path else ""
         entries.append(
@@ -597,14 +597,14 @@ def plan_preset_sync(
         }
 
         new_sys = normalize_prompt(entry.system_prompt)
+        entry_updates_params = bool(reset_params or (sync_params and entry.params))
         if remote is None:
             new_params = dict(entry.params)
-        elif reset_params:
-            new_params = dict(entry.params)
-        elif sync_params:
+        elif entry_updates_params:
             new_params = dict(entry.params)
         else:
-            # Prompt-only sync: leave remote params untouched (omitted from PUT body).
+            # Prompt-only sync (or --sync-params on a raw .md entry with no declared params):
+            # leave remote params untouched (omitted from PUT body).
             new_params = dict(old_params)
 
         if remote is None:
@@ -642,7 +642,7 @@ def plan_preset_sync(
         probe_rec = PresetRecord(
             name=entry.target_name,
             system_prompt=new_sys,
-            params=new_params if manage_params else old_params,
+            params=new_params if entry_updates_params else old_params,
         )
         changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
         if not changed:
@@ -659,7 +659,7 @@ def plan_preset_sync(
                 new_system_prompt=new_sys,
                 old_params=old_params,
                 new_params=new_params,
-                update_params=manage_params,
+                update_params=entry_updates_params,
                 prompt_changed=prompt_changed,
                 param_diffs=p_diffs,
                 prompt_diff=prompt_diff,

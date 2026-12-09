@@ -162,10 +162,11 @@ class MessageCreateRequest(BaseModel):
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
-                    "transformer models carrying the `layer_contrast` capability. Contrasts "
-                    "the final layer against an upper-middle premature layer; disables "
-                    "speculative drafting while active. A non-zero value on an unsupported "
-                    "model returns 400.",
+                    "transformer models carrying the `layer_contrast` capability. Bypasses "
+                    "`<think>...</think>` reasoning spans (`0.0` passthrough) when thinking is "
+                    "enabled and contrasts the final layer against an upper-middle premature "
+                    "layer on visible output tokens; disables speculative drafting while active. "
+                    "A non-zero value on an unsupported model returns 400.",
     )
     seed: Optional[int] = None
     stream: bool = False

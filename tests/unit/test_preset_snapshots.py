@@ -206,3 +206,70 @@ def test_preset_snapshot_api_lifecycle_and_auto_cleanup(tmp_path, monkeypatch):
     assert client.get("/v1/presets/snapshots").json()["snapshots"] == []
 
     asyncio.run(conn.close())
+
+
+def test_mlx_provider_warm_and_export_prefix_snapshot_real_method(tmp_path):
+    """Verify MLXProvider.warm_and_export_prefix_snapshot renders depth kwargs without AttributeError."""
+    import pytest
+
+    mx = pytest.importorskip("mlx.core")
+    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+    from heylook_llm.providers.common.template_info import ModelTemplateInfo
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    class _FakeLM:
+        def make_cache(self):
+            return [KVCache()]
+
+        def __call__(self, inputs, cache=None):
+            t = int(inputs.shape[1])
+            k = mx.ones((1, 2, t, 4), dtype=mx.float16)
+            v = mx.ones((1, 2, t, 4), dtype=mx.float16)
+            cache[0].update_and_fetch(k, v)
+            return mx.zeros((1, t, 16), dtype=mx.float32)
+
+    class _FakeTokenizer:
+        def __init__(self):
+            self.seen_kwargs = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            self.seen_kwargs.append(dict(kwargs))
+            sys_txt = messages[0]["content"]
+            usr_txt = messages[1]["content"]
+            effort = kwargs.get("reasoning_effort", "high")
+            return f"<|im_start|>system\nEffort={effort}\n{sys_txt}<|im_end|>\n<|im_start|>user\n{usr_txt}<|im_end|>\n"
+
+        def encode(self, text, add_special_tokens=False):
+            return [ord(ch) for ch in text]
+
+    model_dir = tmp_path / "fake_qwen4"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+
+    prov = MLXProvider("fake-qwen4", {"model_path": str(model_dir), "reasoning_effort": "low"}, False)
+    prov.model = SimpleNamespace(language_model=_FakeLM())
+    prov._apc = SimpleNamespace()
+    prov._apc._heylook_b1_cache = PrefixCacheStore(max_entries=4, memory_max_bytes=16 * 1024 * 1024)
+    prov._draft = None
+    fake_tok = _FakeTokenizer()
+    prov.get_tokenizer = lambda: fake_tok  # type: ignore[method-assign]
+    prov._template_info = ModelTemplateInfo(
+        chat_template="{% set e = reasoning_effort if reasoning_effort is defined else 'high' %}{{ e }}",
+        has_thinking_markers=True,
+        prefills_thinking=True,
+    )
+
+    out_file = tmp_path / "snap.safetensors"
+    res = prov.warm_and_export_prefix_snapshot(
+        out_file,
+        system_prompt="You are a concise noir screenwriter.",
+        reasoning_effort="low",
+        enable_thinking=True,
+        preset_id="p-1",
+    )
+    assert out_file.is_file()
+    assert res["tokens"] >= 16
+    assert res["backend"] == "cow_prefix"
+    assert any(kw.get("reasoning_effort") == "low" for kw in fake_tok.seen_kwargs)
+

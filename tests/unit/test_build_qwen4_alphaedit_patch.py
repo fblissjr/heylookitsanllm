@@ -150,3 +150,11 @@ class TestBuildQwen4AlphaEditPatchScript:
             assert parsed["reasoning_effort"] == "low"
             assert parsed["weight_patch_path"] == mod.DEFAULT_PATCH_FILENAME
             assert parsed["weight_patch_scale"] == 1.0
+
+    def test_sync_siblings_refuses_when_source_patch_missing(self, tmp_path: Path):
+        mod = _load_builder_module()
+        m_e4 = _make_qwen4_dir(tmp_path, "Qwen4-35B-A3B-MLX-8bit-e4bit")
+        _make_qwen4_dir(tmp_path, "Qwen4-35B-A3B-MLX-8bit")
+        with pytest.raises(FileNotFoundError, match="run with --build first"):
+            mod.sync_patch_to_siblings(m_e4, write_sidecar=True)
+

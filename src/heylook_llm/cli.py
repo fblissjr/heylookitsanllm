@@ -109,17 +109,23 @@ class _HttpPresetStore:
         return list((data or {}).get("presets", []))
 
     def create_preset(self, rec: PresetRecord) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            "/v1/presets",
-            {"name": rec.name, "system_prompt": rec.system_prompt, "params": rec.params},
-        )
+        body: dict[str, Any] = {
+            "name": rec.name,
+            "system_prompt": rec.system_prompt,
+            "params": rec.params,
+        }
+        if rec.system_media is not None:
+            body["system_media"] = list(rec.system_media)
+        return self._request("POST", "/v1/presets", body)
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
+        body: dict[str, Any] = {"system_prompt": rec.system_prompt, "params": rec.params}
+        if rec.system_media is not None:
+            body["system_media"] = list(rec.system_media)
         return self._request(
             "PUT",
             f"/v1/presets/{urllib.parse.quote(preset_id, safe='')}",
-            {"system_prompt": rec.system_prompt, "params": rec.params},
+            body,
         )
 
     def update_preset_prompt(self, preset_id: str, system_prompt: str | None) -> dict[str, Any]:
@@ -167,16 +173,26 @@ class _SQLitePresetStore:
         return self._run(lambda db, conn: db.list_presets(conn))
 
     def create_preset(self, rec: PresetRecord) -> dict[str, Any]:
+        media = list(rec.system_media) if rec.system_media is not None else None
         return self._run(
             lambda db, conn: db.create_preset(
-                conn, name=rec.name, system_prompt=rec.system_prompt, params=rec.params
+                conn,
+                name=rec.name,
+                system_prompt=rec.system_prompt,
+                params=rec.params,
+                system_media=media,
             )
         )
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
+        extra = {"system_media": list(rec.system_media)} if rec.system_media is not None else {}
         return self._run(
             lambda db, conn: db.update_preset(
-                conn, preset_id, system_prompt=rec.system_prompt, params=rec.params
+                conn,
+                preset_id,
+                system_prompt=rec.system_prompt,
+                params=rec.params,
+                **extra,
             )
         )
 
@@ -437,14 +453,14 @@ _PRESET_ASSIST_TOOLS: list[dict[str, Any]] = [
                 "name": {"type": "string", "description": "Preset name"},
                 "system_prompt": {
                     "type": ["string", "null"],
-                    "description": "Full updated system prompt text (or null for settings-only)",
+                    "description": "Full updated system prompt text (or null to clear; omit to keep existing prompt)",
                 },
                 "params": {
                     "type": "object",
                     "description": "Optional full replacement sampler params object; omit to keep existing params",
                 },
             },
-            "required": ["name", "system_prompt"],
+            "required": ["name"],
         },
     },
 ]
@@ -603,9 +619,6 @@ def _cmd_presets_import(
     input_fn: Callable[[str], str] | None = None,
 ) -> int:
     input_paths = _resolve_preset_input_paths(args)
-    if not input_paths:
-        print("Error: provide one or more preset paths, or pass --bundled.", file=err)
-        return 2
     try:
         incoming = load_presets_from_paths(input_paths, validate_params=True)
     except PresetFormatError as exc:
@@ -673,13 +686,6 @@ def _cmd_presets_sync(
         default_pattern = args.insert_before
 
     input_paths = _resolve_preset_input_paths(args)
-    if not input_paths:
-        print("Error: provide one or more preset paths, or pass --bundled.", file=err)
-        return 2
-    if getattr(args, "bundled", False) and getattr(args, "pull", False):
-        print("Error: --pull cannot write back into read-only --bundled package presets.", file=err)
-        return 2
-
     try:
         insert_rules = [
             parse_insert_rule(
@@ -921,11 +927,16 @@ def _cmd_presets_assist(
             raw_params = tool_input.get("params")
             if raw_params is None:
                 raw_params = dict((cur or {}).get("params") or {})
+            raw_prompt = (
+                tool_input["system_prompt"]
+                if "system_prompt" in tool_input
+                else (cur or {}).get("system_prompt")
+            )
             try:
                 rec = normalize_preset(
                     {
                         "name": target,
-                        "system_prompt": tool_input.get("system_prompt"),
+                        "system_prompt": raw_prompt,
                         "params": raw_params,
                     },
                     validate_params=True,

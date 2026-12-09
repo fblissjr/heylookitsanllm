@@ -140,10 +140,12 @@ class ChatRequest(BaseModel):
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
-                    "transformer models (requires the `layer_contrast` capability). Contrasts "
-                    "the final layer against an upper-middle premature layer using adaptive "
-                    "plausibility-floored weighting; disables speculative drafting while active. "
-                    "Refused with 400 on models that do not support it.",
+                    "transformer models (requires the `layer_contrast` capability). Bypasses "
+                    "`<think>...</think>` reasoning spans (`0.0` passthrough) when thinking is "
+                    "enabled and contrasts the final layer against an upper-middle premature "
+                    "layer on visible output tokens using adaptive plausibility-floored "
+                    "weighting; disables speculative drafting while active. Refused with 400 "
+                    "on models that do not support it.",
     )
 
     # Structured output: the JSON schema the REPLY must match (the Messages
@@ -515,19 +517,22 @@ class MLXModelConfig(BaseModel):
         default=None, ge=0.0, le=2.0,
         description=(
             "Per-model default Layer Contrastive Decoding (DoLa) strength (0 or unset = off) "
-            "for non-looped MLX transformer models (e.g. Qwen4, Gemma 4, Qwen3.5). Contrasts "
-            "the final layer against an upper-middle premature layer to sharpen voice and "
-            "factuality; disables speculative drafting while active. Ignored with a warning on "
-            "unsupported models; a request field overrides this (send 0 to disable and keep "
-            "speculative drafting active)."),
+            "for non-looped MLX transformer models (e.g. Qwen4, Gemma 4, Qwen3.5). Bypasses "
+            "`<think>...</think>` reasoning spans (`0.0` passthrough) when thinking is active "
+            "and contrasts the final layer against an upper-middle premature layer on visible "
+            "prose to sharpen voice and factuality; disables speculative drafting while active. "
+            "Ignored with a warning on unsupported models; a request field overrides this "
+            "(send 0 to disable and keep speculative drafting active)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
     weight_patch_path: Optional[str] = Field(
         default=None,
         description=(
             "Optional path to a `heylook_weight_patch_v1` `.safetensors` low-rank "
-            "or dense floating-point weight-delta sidecar applied at load time. "
-            "Relative paths in model.heylook.toml resolve against the model folder. "
-            "Quantized parameters are never modified; changing this requires reload."),
+            "or dense weight-delta sidecar applied at load time to floating-point "
+            "parameters (or opt-in 2-D affine-quantized linear weights when patch "
+            "metadata sets `allow_quantized = \"true\"`; non-affine and unflagged "
+            "quantized targets are refused). Relative paths in model.heylook.toml "
+            "resolve against the model folder; changing this requires reload."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
     weight_patch_scale: Optional[float] = Field(
         default=None, ge=0.0, le=4.0,

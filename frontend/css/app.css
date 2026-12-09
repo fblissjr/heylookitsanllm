@@ -492,7 +492,7 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
 .preset-provenance__detail { font-weight: 400; }
 .preset-status { font-size: var(--text-sm); color: var(--ink-muted); line-height: 1.35; }
 .preset-status:empty { display: none; }
-.preset-status.status--error { color: var(--danger); }
+.preset-status--error { color: var(--danger); }
 /* Wraps: an ARMED button relabels itself, and at phone width a nowrap row
    overflows the drawer. The name box keeps a floor and the button drops to
    the next line instead. */
@@ -878,8 +878,6 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
 .conv-item:hover .conv-item__edit,
 .conv-item .btn--armed { visibility: visible; }
 .conv-item__rename { width: 100%; }
-.conv-item__clone.btn--armed { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.conv-item__clone.btn--armed:hover { background: var(--accent-hover); }
 /* touch has no hover: the row's actions can't be revealed, so show them. */
 @media (hover: none) {
   .conv-item__delete,

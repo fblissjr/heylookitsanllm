@@ -455,9 +455,8 @@ def prepare_weight_patch(
 
     for target in sorted(dense):
         D = dense[target]
-        if D.ndim != 2:
-            if not isinstance(D, mx.array):
-                raise ValueError(f"weight_patch: invalid dense tensor for {target!r}")
+        if not isinstance(D, mx.array):
+            raise ValueError(f"weight_patch: invalid dense tensor for {target!r}")
         parent, leaf, param = _resolve_parent_and_leaf(model, target)
         if _is_quantized_target(parent, leaf, param, mx):
             if not allow_quantized:

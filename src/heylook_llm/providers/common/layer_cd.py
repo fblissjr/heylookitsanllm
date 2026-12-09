@@ -471,7 +471,15 @@ class _LayerContrastProxy:
         in_thinking = bool(self._in_thinking_fn()) if self._in_thinking_fn is not None else False
         exempt_mask = None
         if not in_thinking:
-            cfg = getattr(self._lm, "config", None) or getattr(self._lm, "args", None)
+            # Prefer TextConfig (`lm.args` or nested `lm.config.text_config`) before
+            # outer VLM `lm.config`, whose default `vocab_size` can differ from the
+            # actual LM head width.
+            outer_cfg = getattr(self._lm, "config", None)
+            cfg = (
+                getattr(self._lm, "args", None)
+                or getattr(outer_cfg, "text_config", None)
+                or outer_cfg
+            )
             vocab = getattr(cfg, "unpadded_vocab_size", None) or getattr(cfg, "vocab_size", None)
             exempt_mask = (
                 self._get_exempt_mask(int(vocab))

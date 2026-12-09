@@ -84,7 +84,7 @@ class CacheInfo(BaseModel):
 class SpeculativeInfo(BaseModel):
     """providers.base.SpecReport on the wire. The two rates are different
     quantities and are never merged."""
-    drafted: Optional[int] = Field(default=None, description="Tokens the drafter proposed (gguf only)")
+    drafted: Optional[int] = Field(default=None, description="Tokens the drafter proposed")
     accepted: int = Field(description="Drafted tokens accepted")
     emitted: Optional[int] = Field(default=None, description="Tokens produced while drafting")
     acceptance_rate: Optional[float] = Field(default=None, description="accepted / drafted")

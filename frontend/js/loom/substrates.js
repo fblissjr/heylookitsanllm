@@ -283,7 +283,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
   }
   if (src.top_k !== null && src.top_k !== undefined && src.top_k !== '') {
     const tk = Math.floor(Number(src.top_k));
-    if (tk > 0) out.top_k = tk;
+    if (Number.isFinite(tk) && tk >= 0) out.top_k = tk;
   }
   if (src.min_p !== null && src.min_p !== undefined && src.min_p !== '') {
     out.min_p = clamp(Number(src.min_p), 0.0, 1.0);
@@ -297,7 +297,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
   }
   if (src.presence_penalty !== null && src.presence_penalty !== undefined && src.presence_penalty !== '') {
     const pp = clamp(Number(src.presence_penalty), 0.0, 2.0);
-    if (pp > 0) out.presence_penalty = pp;
+    if (Number.isFinite(pp) && pp >= 0) out.presence_penalty = pp;
   }
   if (src.seed !== null && src.seed !== undefined && src.seed !== '') {
     const sd = Math.floor(Number(src.seed));

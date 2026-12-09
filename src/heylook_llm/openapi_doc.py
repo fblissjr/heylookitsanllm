@@ -128,8 +128,8 @@ response = client.messages.create(
   with a mismatched `Origin` or `Sec-Fetch-Site` (`cross-site`/`same-site`)
   (`error.code = "csrf_rejected"`).
 - **500** -- the model exists but failed to load. That model is broken.
-- **422** -- the request body failed validation, including a removed,
-  misspelt or unbuilt field (`tools`). The offending field and reason are
+- **422** -- the request body failed validation, including a removed or
+  misspelt field. The offending field and reason are
   in `detail`. Any other unknown field is ignored, not refused.
 - **503** -- generation queue full, or no room to load another model while
   one is generating: `{{"error":{{"code":"model_overloaded"}}}}` plus

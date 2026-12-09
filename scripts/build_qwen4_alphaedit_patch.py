@@ -469,6 +469,10 @@ def sync_patch_to_siblings(
     sidecars_updated: list[str] = []
     legacy_deleted: list[str] = []
 
+    if not src_patch.is_file() and (write_sidecar or not clean_legacy):
+        raise FileNotFoundError(
+            f"Cannot sync missing patch {patch_name!r} from {model_dir.name!r}; run with --build first"
+        )
     src_bytes = src_patch.read_bytes() if src_patch.is_file() else None
     src_toml: dict[str, Any] = {}
     if (model_dir / "model.heylook.toml").is_file():
@@ -834,10 +838,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     model_dir = resolve_qwen4_model_dir(args.model)
     result: dict[str, Any] = {}
-    did_action = False
 
     if args.build:
-        did_action = True
         result["build"] = build_qwen4_alphaedit_patch(
             model_dir,
             patch_name=args.patch_name,
@@ -849,7 +851,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     if args.write_sidecar:
-        did_action = True
         result["write_sidecar"] = write_qwen4_sidecar_toml(
             model_dir,
             patch_name=args.patch_name,
@@ -857,11 +858,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     if args.clean_legacy:
-        did_action = True
         result["clean_legacy"] = clean_legacy_cot_thermostat(model_dir)
 
     if args.sync_siblings:
-        did_action = True
         result["sync_siblings"] = sync_patch_to_siblings(
             model_dir,
             patch_name=args.patch_name,
@@ -870,8 +869,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             overwrite=args.overwrite,
         )
 
-    if args.status or not did_action or did_action:
-        result["status"] = inspect_qwen4_patch_status(model_dir, patch_name=args.patch_name)
+    result["status"] = inspect_qwen4_patch_status(model_dir, patch_name=args.patch_name)
 
     print(json.dumps(result, indent=2))
     return 0

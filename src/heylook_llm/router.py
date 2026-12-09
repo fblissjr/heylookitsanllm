@@ -763,6 +763,7 @@ class ModelRouter:
         from heylook_llm.config import (
             EFFECT_APPLIES_LIVE, EFFECT_PER_REQUEST, PROVIDER_CONFIG_CLASSES, fields_by_effect,
         )
+        live_calls: list[tuple[Any, Any]] = []
         with self.cache_lock:
             for model_id, provider in self.providers.items():
                 # NOT get_model_config: that filters on `enabled`, and a
@@ -792,11 +793,15 @@ class ModelRouter:
                     if key == "weight_patch_scale" and prev != fresh[key]:
                         setter = getattr(provider, "set_weight_patch_scale", None)
                         if callable(setter):
-                            setter(fresh[key])
+                            live_calls.append((setter, fresh[key]))
                     elif key == "cot_thermostat_scale" and prev != fresh[key]:
                         setter = getattr(provider, "set_cot_thermostat_scale", None)
                         if callable(setter):
-                            setter(fresh[key])
+                            live_calls.append((setter, fresh[key]))
+        # Invoke live setters outside cache_lock: MLX rescaling acquires _gen_gate
+        # and must never block /v1/models or /v1/admin/models reads while waiting.
+        for setter, val in live_calls:
+            setter(val)
 
     def _any_model_config(self, model_id: str):
         """The config entry for ``model_id`` regardless of ``enabled``."""

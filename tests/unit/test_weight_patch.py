@@ -1,4 +1,4 @@
-"""Unit tests for load-time MLX floating-point weight-delta sidecars."""
+"""Unit tests for load-time MLX floating-point and opt-in affine-quantized weight-delta sidecars."""
 
 from __future__ import annotations
 

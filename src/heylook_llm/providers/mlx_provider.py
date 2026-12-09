@@ -2533,7 +2533,7 @@ class MLXProvider(BaseProvider):
         eff_depth = reasoning_effort if reasoning_effort is not None else self.config.get("reasoning_effort")
         eff_think = enable_thinking if enable_thinking is not None else self.config.get("enable_thinking")
         tinfo = getattr(self, "_template_info", None)
-        depth_var = (tinfo.depth_variable if tinfo is not None else None) or "reasoning_effort"
+        depth_kw = _depth_kwargs({"reasoning_effort": eff_depth}, tinfo)
 
         def _render_ids(probe_user: str) -> list[int]:
             msgs = [
@@ -2544,9 +2544,9 @@ class MLXProvider(BaseProvider):
                 tok,
                 msgs,
                 enable_thinking=eff_think,
-                depth=eff_depth,
-                depth_var=depth_var,
-                add_generation_prompt=False,
+                depth=depth_kw,
+                continuing=False,
+                model_id=self.model_id,
             )
             return [int(t) for t in tok.encode(rendered, add_special_tokens=False)]
 
@@ -2578,24 +2578,41 @@ class MLXProvider(BaseProvider):
         if prompt_sha256 is not None:
             extra_meta["prompt_sha256"] = prompt_sha256
 
+        from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
+
         self._gen_gate.acquire()
         try:
-            caches = lm.make_cache()
-            pos = 0
-            while pos < len(prefix_ids):
-                chunk = prefix_ids[pos : pos + step_size]
-                inp = mx.array([chunk], dtype=mx.int32)
-                lm(inputs=inp, cache=caches)
-                mx.eval([c.state for c in caches if hasattr(c, "state")])
-                pos += len(chunk)
+            with mx.stream(vlm_generation_stream):
+                caches = lm.make_cache()
+                pos = 0
+                while pos < len(prefix_ids):
+                    chunk = prefix_ids[pos : pos + step_size]
+                    inp = mx.array([chunk], dtype=mx.int32)
+                    lm(inputs=inp, cache=caches)
+                    mx.eval([c.state for c in caches if hasattr(c, "state")])
+                    pos += len(chunk)
 
-            if b1_blocker is None:
-                store = b1_runner.get_or_create_b1_cache(self._apc)
-                if store is None:
-                    raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
-                if not store.store(prefix_ids, caches):
-                    raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
-                exported = store.export_snapshot(
+                if b1_blocker is None:
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is None:
+                        raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
+                    if not store.store(prefix_ids, caches):
+                        raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
+                    exported = store.export_snapshot(
+                        out_path,
+                        token_ids=prefix_ids,
+                        model_id=self.model_id,
+                        model_type=model_type,
+                        template_sha256=tpl_sha,
+                        extra_manifest=extra_meta,
+                    )
+                    exported["backend"] = "cow_prefix"
+                    return exported
+
+                if not self._apc.store_exact_cache(prefix_ids, caches):
+                    raise ValueError("Prefix snapshot was rejected by APC exact cache")
+                return prefix_cache.export_apc_exact_snapshot(
+                    self._apc,
                     out_path,
                     token_ids=prefix_ids,
                     model_id=self.model_id,
@@ -2603,20 +2620,6 @@ class MLXProvider(BaseProvider):
                     template_sha256=tpl_sha,
                     extra_manifest=extra_meta,
                 )
-                exported["backend"] = "cow_prefix"
-                return exported
-
-            if not self._apc.store_exact_cache(prefix_ids, caches):
-                raise ValueError("Prefix snapshot was rejected by APC exact cache")
-            return prefix_cache.export_apc_exact_snapshot(
-                self._apc,
-                out_path,
-                token_ids=prefix_ids,
-                model_id=self.model_id,
-                model_type=model_type,
-                template_sha256=tpl_sha,
-                extra_manifest=extra_meta,
-            )
         finally:
             self._gen_gate.release()
 

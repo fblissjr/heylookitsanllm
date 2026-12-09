@@ -24,7 +24,6 @@ from .prefix_cache import (
     cache_has_recurrent,
     cache_layout_supported,
     capture_rotating_fallbacks_before_evict,
-    snapshot_rotating_fallbacks,
 )
 from .speculative_session import (
     SpeculativeSession,

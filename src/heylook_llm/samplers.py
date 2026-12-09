@@ -14,7 +14,7 @@ The bundled sampler REGISTRY that used to sit here -- five TOMLs under
 v2.0.30. It shipped generic guesses that applied the same values to every
 model, which is the opposite of what the vendor layer does; three of its five
 entries had no consumer at all, and the frontend never touched any of it.
-Named bundles that a USER wants still exist, as the DuckDB ``/v1/presets``
+Named bundles that a USER wants still exist, as the SQLite ``/v1/presets``
 system, which is editable and is what v3's preset bar drives.
 """
 

@@ -431,3 +431,57 @@ class TestPresetSyncCLI:
         assert rc_pull == 2
         assert "read-only --bundled" in err.getvalue()
 
+    def test_sync_params_preserves_raw_md_params_while_reset_params_clears_and_cli_roundtrips_system_media(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "media_and_reset.db"
+        json_preset = tmp_path / "with_media.json"
+        img_block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw=="}}
+        json_preset.write_text(
+            json.dumps(
+                {
+                    "name": "AvatarPreset",
+                    "system_prompt": "V1 prompt",
+                    "params": {"temperature": 0.8},
+                    "system_media": [img_block],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_imp = cli.main(
+            ["presets", "import", str(json_preset), "--db", str(db_path), "-y"],
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert rc_imp == 0
+        sql_store = cli._SQLitePresetStore(db_path)
+        row = sql_store.list_presets()[0]
+        assert len(row["system_media"]) == 1
+        assert row["system_media"][0]["source"]["media_type"] == "image/png"
+        assert row["params"] == {"temperature": 0.8}
+
+        # Raw .md with --sync-params updates prompt while keeping stored params & system_media
+        raw_md = tmp_path / "AvatarPreset.md"
+        raw_md.write_text("V2 prompt\n", encoding="utf-8")
+        rc_sync = cli.main(
+            ["presets", "sync", str(raw_md), "--db", str(db_path), "--sync-params", "--apply", "--overwrite"],
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert rc_sync == 0
+        row2 = sql_store.list_presets()[0]
+        assert row2["system_prompt"] == "V2 prompt"
+        assert row2["params"] == {"temperature": 0.8}
+        assert row2["system_media"] == row["system_media"]
+
+        # --reset-params explicitly resets stored params on raw .md to {}
+        rc_reset = cli.main(
+            ["presets", "sync", str(raw_md), "--db", str(db_path), "--reset-params", "--apply", "--overwrite"],
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert rc_reset == 0
+        row3 = sql_store.list_presets()[0]
+        assert row3["params"] == {}
+
+

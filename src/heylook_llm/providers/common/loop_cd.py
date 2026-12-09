@@ -182,14 +182,14 @@ def collect_control_token_ids(processor: Any = None, lm: Any = None) -> frozense
                 if tid >= 0:
                     ids.add(tid)
     if lm is not None:
-        cfg = getattr(lm, "config", None)
-        eos = getattr(cfg, "eos_token_id", None) if cfg is not None else None
-        if isinstance(eos, int) and not isinstance(eos, bool) and eos >= 0:
-            ids.add(eos)
-        elif isinstance(eos, (list, tuple, set, frozenset)):
-            for tid in eos:
-                if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
-                    ids.add(tid)
+        for cfg in (getattr(lm, "args", None), getattr(lm, "config", None)):
+            eos = getattr(cfg, "eos_token_id", None) if cfg is not None else None
+            if isinstance(eos, int) and not isinstance(eos, bool) and eos >= 0:
+                ids.add(eos)
+            elif isinstance(eos, (list, tuple, set, frozenset)):
+                for tid in eos:
+                    if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                        ids.add(tid)
     return frozenset(ids)
 
 
