@@ -1307,6 +1307,7 @@ class MLXProvider(BaseProvider):
         self._gen_gate = _get_generation_gate(
             int(self.config.get("max_queue_depth", 8))
         )
+        self._keep_alive_registered = False
 
         # (_active_generations / _active_lock now live on BaseProvider, so the
         # router can ask EVERY provider the same question before a teardown --
@@ -1699,6 +1700,14 @@ class MLXProvider(BaseProvider):
                         )
 
             logging.info(f"Successfully loaded {'VLM' if self.is_vlm else 'LLM'} model")
+
+            from .common.metal_keep_alive import get_process_metal_keep_alive
+
+            ka = get_process_metal_keep_alive()
+            if not getattr(self, "_keep_alive_registered", False):
+                ka.register_model()
+                self._keep_alive_registered = True
+            ka.touch(self._gen_gate)
 
             # Debug model structure for KV cache optimization
             if logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -2286,6 +2295,10 @@ class MLXProvider(BaseProvider):
                     self._active_generations -= 1
                 mx.clear_cache()
                 self._gen_gate.release()
+                if getattr(self, "_keep_alive_registered", False):
+                    from .common.metal_keep_alive import get_process_metal_keep_alive
+
+                    get_process_metal_keep_alive().touch(self._gen_gate)
 
     def _get_context_capacity(self) -> int:
         """Max context window: the shared resolver's answer (config.json,
@@ -2698,6 +2711,12 @@ class MLXProvider(BaseProvider):
         also waits out OTHER models' traffic: accepted conservatism,
         bounded by the same 30s force-unload cap as before.
         """
+        if getattr(self, "_keep_alive_registered", False):
+            self._keep_alive_registered = False
+            from .common.metal_keep_alive import get_process_metal_keep_alive
+
+            get_process_metal_keep_alive().unregister_model(wait=bool(drain))
+
         if not drain:
             # Called from __del__, which must not block: the loop below polls
             # for up to 30s on whatever thread the GC happened to fire on.

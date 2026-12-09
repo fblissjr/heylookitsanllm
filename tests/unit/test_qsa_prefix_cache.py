@@ -57,7 +57,12 @@ def _make_qsa_cache(
     c.update_indexer(ik, ipos)
     if with_blocks:
         n_blocks = max(1, seq_len // 4)
-        c.index_block_keys = mx.ones((1, 1, n_blocks, index_dim), dtype=mx.bfloat16)
+        blk_vals = (
+            mx.arange(n_blocks, dtype=mx.float32)
+            .reshape(1, 1, n_blocks, 1)
+            .astype(mx.bfloat16)
+        )
+        c.index_block_keys = mx.broadcast_to(blk_vals, (1, 1, n_blocks, index_dim))
         c.index_block_ratio = 4
     return c
 
@@ -107,7 +112,7 @@ def test_qsa_cache_layout_supported():
 
 
 @pytest.mark.unit
-def test_qsa_2d_text_store_lookup_trim_and_clears_blocks():
+def test_qsa_2d_text_store_lookup_trim_and_preserves_blocks():
     mx, _, _, _, QSAKVCache, _, _ = _import_qsa()
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
@@ -116,27 +121,30 @@ def test_qsa_2d_text_store_lookup_trim_and_clears_blocks():
     orig_v = mx.contiguous(c.values[..., :10, :])
     orig_ik = mx.contiguous(c.index_keys)
     orig_ipos = mx.contiguous(c.index_position_ids)
+    orig_blk = mx.contiguous(c.index_block_keys)
 
     store = PrefixCacheStore(max_entries=8)
     tokens = list(range(100, 110))
     assert store.store(tokens, [c]) is True
 
-    # Exact match lookup
+    # Exact match lookup preserves complete pooled index blocks (10 // 4 == 2)
     hit = store.lookup_full(tokens + [999])
     assert hit.matched_tokens == 10
     assert hit.layers is not None and len(hit.layers) == 1
     r = hit.layers[0]
     assert type(r) is QSAKVCache
     assert r.offset == 10
-    assert r.index_block_keys is None
-    assert r.index_block_ratio is None
+    assert r.index_block_keys is not None
+    assert r.index_block_keys.shape == (1, 1, 2, 8)
+    assert r.index_block_ratio == 4
+    assert float(mx.max(mx.abs(r.index_block_keys - orig_blk)).item()) == 0.0
     assert float(mx.max(mx.abs(r.keys - orig_k)).item()) == 0.0
     assert float(mx.max(mx.abs(r.values - orig_v)).item()) == 0.0
     assert float(mx.max(mx.abs(r.index_keys - orig_ik)).item()) == 0.0
     assert r.index_position_ids.shape == (1, 10)
     assert r.index_position_ids.tolist() == orig_ipos.tolist()
 
-    # Partial prefix trim lookup (first 6 tokens match)
+    # Partial prefix trim lookup (first 6 tokens match -> 6 // 4 == 1 valid block)
     hit_part = store.lookup_full(tokens[:6] + [777, 888])
     assert hit_part.matched_tokens == 6
     rp = hit_part.layers[0]
@@ -145,10 +153,19 @@ def test_qsa_2d_text_store_lookup_trim_and_clears_blocks():
     assert rp.keys.shape[2] == 6
     assert rp.index_keys.shape == (1, 6, 8)
     assert rp.index_position_ids.shape == (1, 6)
-    assert rp.index_block_keys is None
-    assert rp.index_block_ratio is None
+    assert rp.index_block_keys is not None
+    assert rp.index_block_keys.shape == (1, 1, 1, 8)
+    assert rp.index_block_ratio == 4
+    assert float(mx.max(mx.abs(rp.index_block_keys - orig_blk[:, :, :1, :])).item()) == 0.0
     assert float(mx.max(mx.abs(rp.index_keys - orig_ik[:, :6])).item()) == 0.0
     assert rp.index_position_ids.tolist() == orig_ipos[:, :6].tolist()
+
+    # Partial prefix trim below one full block (3 < 4) clears index blocks cleanly
+    hit_tiny = store.lookup_full(tokens[:3] + [777, 888])
+    assert hit_tiny.matched_tokens == 3
+    rtiny = hit_tiny.layers[0]
+    assert rtiny.index_block_keys is None
+    assert rtiny.index_block_ratio is None
 
     # Store with trim_tail=2
     store_trim = PrefixCacheStore(max_entries=8)
@@ -159,6 +176,8 @@ def test_qsa_2d_text_store_lookup_trim_and_clears_blocks():
     assert rt.offset == 8
     assert rt.index_keys.shape == (1, 8, 8)
     assert rt.index_position_ids.shape == (1, 8)
+    assert rt.index_block_keys is not None and rt.index_block_keys.shape == (1, 1, 2, 8)
+    assert rt.index_block_ratio == 4
     assert rt.index_position_ids.tolist() == orig_ipos[:, :8].tolist()
 
 
@@ -256,7 +275,9 @@ def test_qsa_mtp_drafter_store_and_restore():
     assert dr.offset == 7
     assert dr.index_keys.shape == (1, 7, 8)
     assert dr.index_position_ids.shape == (1, 7)
-    assert dr.index_block_keys is None
+    assert dr.index_block_keys is not None
+    assert dr.index_block_keys.shape == (1, 1, 1, 8)
+    assert dr.index_block_ratio == 4
     assert hit.drafter_last_hidden is not None
     assert float(mx.max(mx.abs(hit.drafter_last_hidden - last_hidden)).item()) == 0.0
 
@@ -305,6 +326,8 @@ def test_qsa_compact_pending_and_bytes_accounting():
     assert snap.kind == "qsa_kv"
     assert snap.needs_compact is True
     assert snap.index_backing_len == 300
+    assert snap.index_block_keys is not None and snap.index_block_keys.shape == (1, 1, 2, 8)
+    assert snap.index_block_backing_len == 75
 
     compacted = store.compact_pending()
     assert compacted >= 1
@@ -312,6 +335,7 @@ def test_qsa_compact_pending_and_bytes_accounting():
     assert snap.needs_compact is False
     assert snap.backing_len == 10
     assert snap.index_backing_len == 10
+    assert snap.index_block_backing_len == 2
 
     hit = store.lookup_full(tokens[:10] + [999])
     assert hit.matched_tokens == 10
@@ -383,6 +407,9 @@ def test_qsa_export_import_snapshot_roundtrip(tmp_path):
     assert r_2d.index_position_ids.shape == (1, 6)
     assert r_2d.index_position_ids.tolist() == qsa_2d.index_position_ids.tolist()
     assert float(mx.max(mx.abs(r_2d.index_keys - qsa_2d.index_keys)).item()) == 0.0
+    assert r_2d.index_block_keys is not None
+    assert r_2d.index_block_ratio == 4
+    assert float(mx.max(mx.abs(r_2d.index_block_keys - qsa_2d.index_block_keys)).item()) == 0.0
     assert r_3d.offset == 6
     assert r_3d.index_position_ids.shape == (3, 1, 6)
     assert r_3d.index_position_ids.tolist() == qsa_3d.index_position_ids.tolist()
@@ -520,5 +547,6 @@ def test_b1_runner_end_to_end_with_qsa_hybrid_cache():
     assert type(r_qsa) is QSAKVCache
     assert r_qsa.index_keys.shape == (1, hit.matched_tokens, 8)
     assert r_qsa.index_position_ids.tolist() == [list(range(hit.matched_tokens))]
-    assert r_qsa.index_block_keys is None
-    assert r_qsa.index_block_ratio is None
+    assert r_qsa.index_block_keys is not None
+    assert r_qsa.index_block_keys.shape == (1, 1, hit.matched_tokens // 4, 8)
+    assert r_qsa.index_block_ratio == 4

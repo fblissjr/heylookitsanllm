@@ -141,6 +141,14 @@ class GenerationGate:
                     f"active generation (max_waiting={self.max_waiting})"
                 )
 
+    def try_acquire(self) -> bool:
+        """Non-blocking acquire: takes the slot only when idle and unqueued."""
+        with self._cv:
+            if self._busy or self._queue:
+                return False
+            self._busy = True
+            return True
+
     def acquire(self, cancel_check=None) -> None:
         """Block until it is this caller's turn to generate (strict FIFO).
 

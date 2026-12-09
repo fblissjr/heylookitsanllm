@@ -675,3 +675,171 @@ def test_prefix_cache_store_lookup_respects_extra_hash_fn_and_ranges():
     )
     assert res.matched_tokens == 8
     assert res.layers is not None
+
+
+@pytest.mark.unit
+def test_short_recurrent_suffix_skips_periodic_checkpoint_but_keeps_explicit_boundaries():
+    # Turn 4 cues_only crossing 1280 with rem_len=35 <= 64 skips periodic snap at 1280.
+    stops, snaps = b1_runner._plan_chunk_stops(
+        cached=1255,
+        total_len=1290,
+        step_size=1024,
+        boundaries=(19, 165, 883, 991, 1217),
+        adjust_fn=None,
+        has_recurrent=True,
+    )
+    assert stops == []
+    assert snaps == set()
+
+    # An explicit boundary strictly inside (cached, total_len - 1) is still preserved.
+    stops_b, snaps_b = b1_runner._plan_chunk_stops(
+        cached=1255,
+        total_len=1290,
+        step_size=1024,
+        boundaries=(1217, 1270),
+        adjust_fn=None,
+        has_recurrent=True,
+    )
+    assert stops_b == [1270]
+    assert snaps_b == {1270}
+
+    # Longer suffixes (> interval=64) still take periodic checkpoints as before.
+    stops_long, snaps_long = b1_runner._plan_chunk_stops(
+        cached=0,
+        total_len=85,
+        step_size=1024,
+        boundaries=(),
+        adjust_fn=None,
+        has_recurrent=True,
+    )
+    assert stops_long == [64]
+    assert snaps_long == {64}
+
+
+@pytest.mark.unit
+def test_qwen4_media_prefix_pure_text_suffix_skips_get_input_embeddings():
+    """Restoring past all prefix media spans on Qwen4/Qwen3.5 uses suffix-only
+    embed_tokens + restored rope_deltas and still reports v-hit X/X."""
+    from mlx_vlm.models.cache import KVCache
+
+    get_emb_calls: list[int] = []
+    lm_calls: list[tuple[int, Optional[int]]] = []
+
+    class _Embed:
+        weight = mx.zeros((64, 4), dtype=mx.float32)
+
+        def __call__(self, ids):
+            return mx.ones((ids.shape[0], ids.shape[1], 4), dtype=mx.float32) * 0.5
+
+    class _FakeQwen4LM:
+        _heylook_qwen4_suffix_embed = True
+
+        def __init__(self):
+            self.model = SimpleNamespace(embed_tokens=_Embed())
+            self._rope_deltas = None
+            self.config = SimpleNamespace(model_type="qwen4_moe_text")
+
+        def make_cache(self):
+            return [KVCache()]
+
+        def get_rope_index(self, *args, **kwargs):
+            raise AssertionError("get_rope_index should not be called on suffix fast path")
+
+        def __call__(self, ids, cache=None, inputs_embeds=None, logits_to_keep=None, **kwargs):
+            rd = kwargs.get("rope_deltas")
+            lm_calls.append((int(ids.shape[1]), int(rd.item()) if rd is not None else None))
+            seq = int(ids.shape[1])
+            k = mx.ones((1, 1, seq, 4), dtype=mx.float32)
+            cache[0].update_and_fetch(k, k)
+            logits = mx.zeros((1, 1, 64), dtype=mx.float32)
+            logits = logits.at[:, :, 5].add(10.0)
+            return SimpleNamespace(logits=logits)
+
+    class _FakeQwen4VLM:
+        _heylook_supports_cached_image_features = True
+
+        def __init__(self):
+            self.language_model = _FakeQwen4LM()
+            self.config = SimpleNamespace(
+                image_token_index=IMG_PAD,
+                video_token_index=61,
+                vision_config=SimpleNamespace(spatial_merge_size=2, out_hidden_size=4),
+            )
+
+        def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
+            get_emb_calls.append(int(input_ids.shape[1]))
+            n = int(input_ids.shape[1])
+            rd = mx.array([[-2]], dtype=mx.int32)
+            return SimpleNamespace(
+                to_dict=lambda: {
+                    "inputs_embeds": mx.ones((1, n, 4), dtype=mx.float32) * 0.5,
+                    "rope_deltas": rd,
+                }
+            )
+
+    model = _FakeQwen4VLM()
+    apc = _make_fake_apc()
+    vis_cache = VisionFeatureCache(max_entries=8)
+
+    # Turn 1 (cold): system image at [2..6] + text [6..10] -> calls get_input_embeddings once.
+    t1_ids = mx.array([[1, 2, IMG_PAD, IMG_PAD, IMG_PAD, IMG_PAD, 10, 11, 12, 13]], dtype=mx.int32)
+    pv = mx.ones((16, 3), dtype=mx.float32)
+    grid = mx.array([[1, 4, 4]], dtype=mx.int32)
+    raw1 = {
+        "input_ids": t1_ids,
+        "pixel_values": pv,
+        "image_grid_thw": grid,
+        "mm_token_type_ids": mx.zeros_like(t1_ids),
+    }
+    chunks1 = list(
+        b1_runner.generate_b1(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=t1_ids,
+            raw_inputs=raw1,
+            embed_extras={"vision_cache": vis_cache, "_per_image_keys": ["avatar_key"]},
+            sampler=None,
+            processors=[],
+            stop_tokens=[99],
+            max_tokens=1,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert len(get_emb_calls) == 1
+    assert chunks1[0].cache.outcome == "miss"
+
+    # Turn 2 (warm): exact same prefix + 4 new pure-text tokens -> skips get_input_embeddings!
+    t2_ids = mx.array(
+        [[1, 2, IMG_PAD, IMG_PAD, IMG_PAD, IMG_PAD, 10, 11, 12, 13, 20, 21, 22, 23]],
+        dtype=mx.int32,
+    )
+    raw2 = {
+        "input_ids": t2_ids,
+        "pixel_values": pv,
+        "image_grid_thw": grid,
+        "mm_token_type_ids": mx.zeros_like(t2_ids),
+    }
+    lm_calls.clear()
+    chunks2 = list(
+        b1_runner.generate_b1(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=t2_ids,
+            raw_inputs=raw2,
+            embed_extras={"vision_cache": vis_cache, "_per_image_keys": ["avatar_key"]},
+            sampler=None,
+            processors=[],
+            stop_tokens=[99],
+            max_tokens=1,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert len(get_emb_calls) == 1, "pure-text suffix past media must bypass get_input_embeddings"
+    assert lm_calls == [(4, -2)]
+    assert chunks2[0].cache.cached_tokens == 10
+    assert chunks2[0].cache.vision_cached_images == 1
+    assert chunks2[0].cache.vision_total_images == 1

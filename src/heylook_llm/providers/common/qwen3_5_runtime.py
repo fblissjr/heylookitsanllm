@@ -1768,11 +1768,15 @@ def _sharded_lookup_host_indices(sharded_emb, host_indices: list[int], out_shape
     return reordered.reshape(*out_shape, sharded_emb.dims)
 
 
+MAX_PLE_FAST_T = 256
+
+
 def install_qwen4_ple_fast_path() -> bool:
-    """Compute small-``T`` (``B=1, T<=MAX_VERIFY_T``) PLE n-gram hashes on CPU
-    and gather directly from ``ShardedEmbedding`` without GPU shift/cummax ops
-    or per-shard scatter-add loops, while preserving ``cache.update_window(3, ...)``
-    for speculative rollback and prefix snapshots."""
+    """Compute small/medium-``T`` (``B=1, T<=MAX_PLE_FAST_T``) PLE n-gram hashes
+    on CPU and gather directly from ``ShardedEmbedding`` without mid-forward
+    ``mx.eval(flat)`` GPU syncs, GPU shift/cummax ops, or per-shard scatter-add
+    loops, while preserving ``cache.update_window(3, ...)`` for speculative
+    rollback and prefix snapshots."""
     try:
         from mlx_vlm.models.qwen4_exp import language as q4
     except ImportError:
@@ -1801,7 +1805,7 @@ def install_qwen4_ple_fast_path() -> bool:
         if (
             getattr(input_ids, "ndim", 0) != 2
             or input_ids.shape[0] != 1
-            or not (1 <= input_ids.shape[1] <= MAX_VERIFY_T)
+            or not (1 <= input_ids.shape[1] <= MAX_PLE_FAST_T)
             or not isinstance(self.ngram_embedding, sharded_cls)
             or self.ngram_size < 2
             or (cache is not None and getattr(cache, "_lengths", None) is not None)
@@ -1889,6 +1893,15 @@ def _bind_qwen4_shared(model, lm) -> bool:
     rope_ok = install_qwen4_qsa_single_rope()
     sdpa_ok = bind_qwen4_dense_verify_sdpa(lm)
     ple_ok = install_qwen4_ple_fast_path()
+    inner = getattr(lm, "model", None)
+    vision_cfg = getattr(getattr(model, "config", None), "vision_config", None)
+    suffix_ok = (
+        getattr(inner, "embed_tokens", None) is not None
+        and callable(getattr(lm, "get_rope_index", None))
+        and not getattr(vision_cfg, "deepstack_visual_indexes", None)
+    )
+    if suffix_ok:
+        lm._heylook_qwen4_suffix_embed = True
     bound = bool(
         gdn_ok
         or vision_ok
@@ -1898,6 +1911,7 @@ def _bind_qwen4_shared(model, lm) -> bool:
         or rope_ok
         or sdpa_ok
         or ple_ok
+        or suffix_ok
     )
     if bound:
         lm._heylook_qwen4_runtime = True

@@ -202,6 +202,20 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
 
     settings = config_settings(MLXModelConfig, config_obj, written=written,
                                derived=derived, engine_default="mlx-vlm")
+    import os
+    from heylook_llm.providers.common.metal_keep_alive import (
+        DEFAULT_MLX_METAL_KEEP_ALIVE_S,
+        MetalKeepAlive,
+    )
+    from heylook_llm.providers.contract import Setting
+
+    ka_val, ka_reason, _ = MetalKeepAlive.choice(os.environ)
+    settings["metal_keep_alive"] = Setting(
+        value=ka_val,
+        auto=str(DEFAULT_MLX_METAL_KEEP_ALIVE_S),
+        reason=ka_reason,
+        provenance="derived",
+    )
 
     return EngineDescription(
         speculative=_speculative(cfg, derived, written),

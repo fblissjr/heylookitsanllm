@@ -364,6 +364,21 @@ def _plan_chunk_stops(
             )
             or _ve.APC_CHECKPOINT_INTERVAL_TOKENS
         )
+        rem_len = total_len - cached
+        if rem_len <= interval and (
+            step_size is None or step_size <= 0 or rem_len <= step_size
+        ):
+            # Short recurrent suffixes (<= one checkpoint interval) still keep
+            # explicit boundaries (system end, media delimiters), while skipping
+            # periodic interval snaps that add an extra full forward + eval sync
+            # right before the N-1 and N snapshots.
+            snap_stops: set[int] = set()
+            for b in boundaries:
+                if cached < b < total_len - 1:
+                    adj = adjust_fn(int(b)) if adjust_fn is not None else int(b)
+                    if cached < adj < total_len - 1:
+                        snap_stops.add(adj)
+            return sorted(snap_stops), snap_stops
         block_size = int(getattr(apc_manager, "block_size", 16) or 16)
         min_tokens = int(getattr(apc_manager, "exact_cache_min_tokens", 16) or 16)
         planned = _ve.capture_lengths(
@@ -769,6 +784,30 @@ def generate_b1(
                 and not embed_extras
                 and not hasattr(lm, "get_rope_index")
             )
+            supports_qwen_suffix_embed = (
+                getattr(lm, "_heylook_qwen3_5_suffix_embed", False)
+                or getattr(lm, "_heylook_qwen4_suffix_embed", False)
+            )
+            has_audio_media = any(
+                raw_inputs.get(k) is not None
+                for k in ("audio_features", "input_features")
+            )
+            qwen_media_suffix_only = (
+                has_media
+                and not has_audio_media
+                and restored_rd is not None
+                and bool(media_ids)
+                and not any(t in media_ids for t in prompt_list[cached:])
+                and set(data)
+                <= {
+                    "image_grid_thw",
+                    "video_grid_thw",
+                    "pixel_values_videos",
+                    "mm_token_type_ids",
+                    "second_per_grid_ts",
+                }
+                and set(clean_embed_extras) <= {"vision_cache", "_image_key"}
+            )
             if can_suffix_embed:
                 embed = model.get_input_embeddings(suffix_ids, None, mask=None)
                 emb_dict = {
@@ -782,12 +821,13 @@ def generate_b1(
                     gen_kwargs = dict(emb_dict)
             elif (
                 cached > 0
-                and not has_media
-                and not data
-                and not embed_extras
-                and getattr(lm, "_heylook_qwen3_5_suffix_embed", False)
+                and supports_qwen_suffix_embed
                 and getattr(getattr(lm, "model", None), "embed_tokens", None)
                 is not None
+                and (
+                    (not has_media and not data and not embed_extras)
+                    or qwen_media_suffix_only
+                )
             ):
                 suffix_embeds = lm.model.embed_tokens(suffix_ids)
                 rd = (
@@ -797,6 +837,18 @@ def generate_b1(
                 )
                 rem_kwargs = {"rope_deltas": rd}
                 gen_kwargs = {"rope_deltas": rd}
+                if qwen_media_suffix_only:
+                    vis_total = (
+                        len(salt_plan.spans)
+                        if (salt_plan is not None and salt_plan.spans)
+                        else (
+                            (len(per_image_keys) if per_image_keys else 0)
+                            + (len(per_video_keys) if per_video_keys else 0)
+                        )
+                    )
+                    if vis_total > 0:
+                        vision_cached_images = vis_total
+                        vision_total_images = vis_total
 
             if suffix_embeds is None:
                 vis_cache = clean_embed_extras.get("vision_cache")

@@ -383,6 +383,7 @@ def test_bind_qwen3_5_vision_parity_single_and_multi_image(monkeypatch):
     assert qwen3_5_runtime.bind_qwen3_5_runtime(q4_model) is True
     assert getattr(q4_bd, "_heylook_qwen3_5_vision", False) is True
     assert getattr(q4_lm, "_heylook_qwen4_runtime", False) is True
+    assert getattr(q4_lm, "_heylook_qwen4_suffix_embed", False) is True
     assert type(q4_lm) is _Qwen4LanguageModelStandIn
     for marker in ("_heylook_qwen3_5_runtime", "_heylook_qwen3_5_suffix_embed"):
         assert not hasattr(q4_lm, marker), marker
@@ -775,13 +776,15 @@ def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
 
     monkeypatch.setattr(q4.ShardedEmbedding, "__call__", spy_sharded)
 
-    # Test T=1, T=2, T=4 with EOS in prev_context, EOS mid-window, EOS at p, and repeated tokens.
+    # Test T=1, T=2, T=4, T=24, T=64 with EOS in prev_context, EOS mid-window, EOS at p, and repeated tokens.
     sequences = [
         (None, [[10]]),
         ([[7, 10]], [[20]]),
         ([[10, 7]], [[20, 30]]),
         ([[10, 20]], [[7, 30, 30, 7]]),
         ([[15, 15]], [[15, 15, 15, 15]]),
+        ([[12, 34]], [[(i * 37 + 11) % 900 if i % 9 != 4 else 7 for i in range(24)]]),
+        ([[7, 99]], [[(i * 53 + 19) % 900 if i % 13 != 6 else 7 for i in range(64)]]),
     ]
     for prev_ctx, cur_toks in sequences:
         c_up = ArraysCache(size=4)
@@ -817,10 +820,15 @@ def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
     assert mx.array_equal(c_spec_ft[3], c_spec_up[3]).item()
     assert c_spec_ft[3].tolist() == [[33, 44]]
 
-    # Fallback on B=2 or T > MAX_VERIFY_T uses upstream ShardedEmbedding.__call__.
+    # Fallback on B=2 or T > MAX_PLE_FAST_T uses upstream ShardedEmbedding.__call__.
     sharded_calls.clear()
     out_b2 = emb(mx.array([[1, 2], [3, 4]], dtype=mx.int32), None)
     mx.eval(out_b2)
+    assert len(sharded_calls) == 1
+
+    sharded_calls.clear()
+    out_long = emb(mx.array([[i % 900 for i in range(rt.MAX_PLE_FAST_T + 1)]], dtype=mx.int32), None)
+    mx.eval(out_long)
     assert len(sharded_calls) == 1
 
 
