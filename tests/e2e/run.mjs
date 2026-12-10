@@ -1357,6 +1357,45 @@ async function main() {
       }
     });
 
+    await suite.check('presets: author, save, readout, and round-trip multi-axis activation steering', async () => {
+      const steerPreset = await api('POST', '/v1/presets', {
+        name: 'E2E Steering Preset',
+        system_prompt: 'Steer tone cleanly.',
+      });
+      try {
+        await route(page, 'presets');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Steering Preset"]')),
+          'E2E Steering Preset card');
+        await page.js(() => {
+          const card = document.querySelector('.preset-card[data-name="E2E Steering Preset"]');
+          const editBtn = [...(card?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Edit');
+          editBtn?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.steering-custom-input')),
+          'preset activation steering input');
+        await page.js(() => {
+          const input = document.querySelector('.steering-custom-input');
+          input.value = 'warm=0.65, concise=-0.35';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await clickText(page, '.preset-edit__buttons button', 'Save');
+        await page.waitFor(() => !document.querySelector('.preset-edit'),
+          'steering preset editor to save and close');
+        const readout = await page.js(() => (
+          document.querySelector('.preset-card[data-name="E2E Steering Preset"] .preset-card__knobs')?.textContent ?? ''
+        ));
+        assert(readout.includes('activation steering (warm +0.65, concise -0.35)'),
+          `expected preset readout to list activation steering, got ${JSON.stringify(readout)}`);
+        const stored = (await api('GET', '/v1/presets')).presets.find((p) => p.id === steerPreset.id);
+        assert(stored?.params?.steering?.warm === 0.65 && stored?.params?.steering?.concise === -0.35,
+          `expected stored steering {warm: 0.65, concise: -0.35}, got ${JSON.stringify(stored?.params)}`);
+      } finally {
+        await api('DELETE', `/v1/presets/${steerPreset.id}`).catch(() => {});
+        await route(page, 'chat');
+      }
+    });
+
     await suite.check('touch: fields clear the zoom floor and the chat chain opts out of anchoring', async () => {
       await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
       await page.reload();

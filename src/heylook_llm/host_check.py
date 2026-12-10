@@ -48,9 +48,16 @@ def own_names() -> frozenset[str]:
     names = {"localhost"}
     for raw in (socket.gethostname(), socket.getfqdn()):
         name = (raw or "").lower().rstrip(".")
-        if not name:
+        if not name or name.endswith((".in-addr.arpa", ".ip6.arpa")):
             continue
+        try:
+            ipaddress.ip_address(name)
+            continue
+        except ValueError:
+            pass
         short = name.split(".")[0]
+        if not short or short.isdigit():
+            continue
         names.update({name, short, f"{short}.local"})
     return frozenset(names)
 

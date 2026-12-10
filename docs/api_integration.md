@@ -66,7 +66,12 @@ Four slots a client reads directly:
   masked-diffusion checkpoint), `request_fields` (the sampler fields that
   engine path reads; null = all of them — hide a control whose field is not
   listed), and on loaded MLX models observed `runner`, plus optional `pipeline`,
-  `weight_patch`, `cot_thermostat`, and `prefix_snapshot`.
+  `weight_patch`, `cot_thermostat`, `steering_axes`, and `prefix_snapshot`.
+- `engine.steering` (v2.0.368): null unless an MLX generation checkpoint has a
+  resolved `heylook_steering_axes_v1` pack (`<model_dir>/steering_axes/`
+  `"sidecar"` or architecture- and dimension-matched `"sibling"`), in which case
+  the row advertises `"steering"` in `capabilities` and reports
+  `{source, pack: "steering_axes/model.safetensors", axes: [...], min_weight: -2.0, max_weight: 2.0, layers: [...], apply_in_thinking: bool}`.
 - `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](#10-embeddings)).
   An embedding model's `capabilities` lists `embedding` and its input
@@ -507,7 +512,10 @@ On models advertising `"system_media"` (`engine.vision.supports_system_media == 
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
 `repetition_context_size`, `presence_penalty`, `loop_contrast` (disables
 speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
-`<think>` spans, disables speculative drafting while active), `seed`,
+`<think>` spans, disables speculative drafting while active), `steering`
+(`{axis: float}` in `[-2.0, 2.0]` on models advertising `"steering"` /
+`engine.steering`; post-prefix decode steering that bypasses `<think>` spans by
+default and preserves prefix cache hits and speculative drafting), `seed`,
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that

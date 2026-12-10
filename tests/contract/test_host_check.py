@@ -43,3 +43,16 @@ def test_host_only_strips_port_brackets_and_dot():
     assert host_only("Example.COM.:80") == "example.com"
     assert host_only("[fe80::1]:8000") == "fe80::1"
     assert host_only("::1") == "::1"
+
+
+def test_own_names_ignores_reverse_dns_arpa_and_ip_literals(monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "studio.local")
+    monkeypatch.setattr(socket, "getfqdn", lambda: "1.0.0.127.in-addr.arpa")
+    got = own_names()
+    assert "studio" in got
+    assert "studio.local" in got
+    assert "1" not in got
+    assert "1.local" not in got
+

@@ -70,6 +70,7 @@
 import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
 import { applySettings, snapshotSettings, samplerParams, withoutInapplicable, reconcileSettings, droppedNote, PARAM_META, onSettingsChange } from './settings.js';
+import { paramValuesEqual } from './preset-io.js';
 import * as drawer from './settings-drawer.js';
 
 const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
@@ -200,7 +201,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     // the one running when its other keys were removed on apply.
     const now = snapshotSettings();
     const saved = withoutInapplicable(preset.params, model());
-    return Object.keys(PARAM_META).filter((k) => (now[k] ?? null) !== (saved[k] ?? null));
+    return Object.keys(PARAM_META).filter((k) => !paramValuesEqual(now[k] ?? null, saved[k] ?? null));
   }
 
   // Has anything this preset SPEAKS FOR changed? In its two halves, because

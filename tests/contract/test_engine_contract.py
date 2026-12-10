@@ -24,7 +24,7 @@ FACT_LEAVES = (("runtime",), ("context", "length"), ("context", "running"),
                ("template", "origin"), ("template", "path"),
                ("template", "sha256"), ("template", "running_sha256"),
                ("template", "caps"))
-FUTURE_SLOTS = ("thinking", "image", "steering")
+FUTURE_SLOTS = ("thinking", "image")
 
 
 def _rows(client):
@@ -50,6 +50,12 @@ def _check(route, row):
     assert set(engine) == set(EngineDescription.model_fields), rid
     for slot in FUTURE_SLOTS:
         assert engine[slot] is None, f"{rid}: {slot} is filled by a later workstream"
+    if engine["steering"] is not None:
+        assert isinstance(engine["steering"], dict), (rid, engine["steering"])
+        assert {"source", "axes", "min_weight", "max_weight", "layers"} <= set(engine["steering"]), (
+            rid,
+            engine["steering"],
+        )
     facts = []
     for path in FACT_LEAVES:
         fact = engine

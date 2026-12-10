@@ -660,6 +660,8 @@ class UnifiedTextStrategy:
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
+            steering_axes=getattr(self.owner, "_steering_axes_handle", None),
+            steering_weights=effective_request.get('steering'),
             weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
@@ -1075,6 +1077,8 @@ class VLMVisionStrategy:
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
+            steering_axes=getattr(self.owner, "_steering_axes_handle", None),
+            steering_weights=effective_request.get('steering'),
             weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
@@ -1278,6 +1282,8 @@ class MLXProvider(BaseProvider):
         self._weight_patch_report = None
         self._cot_thermostat_handle = None
         self._cot_thermostat_report = None
+        self._steering_axes_handle = None
+        self._steering_axes_report = None
         self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
         self._context_used = None  # the last request's context; None until one ran
@@ -1420,6 +1426,14 @@ class MLXProvider(BaseProvider):
                     else f"validated {ct.filename} on {layer_list} with scale=0 (bypassed)"
                 ),
             )
+        st = getattr(self, "_steering_axes_report", None)
+        if st is not None:
+            layer_list = ",".join(f"L{i}" for i in st.layer_indices)
+            decoding["steering_axes"] = Fact(
+                value=", ".join(st.axes),
+                provenance="observed",
+                source=f"post-prefix steering pack ({st.source}) attached on {layer_list}",
+            )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
             backend_label = (
@@ -1551,6 +1565,19 @@ class MLXProvider(BaseProvider):
             # declared specials from ROUTED text themselves (strip_tokens).
             from .common.stop_tokens import extend_eos_from_generation_config
             extend_eos_from_generation_config(self.get_tokenizer(), model_path)
+
+            self._steering_axes_handle = None
+            self._steering_axes_report = None
+            if not self.is_diffusion and model_path:
+                from .common.steering_axes import prepare_steering_axes, resolve_mlx_steering_axes_source
+                steering_src = resolve_mlx_steering_axes_source(model_path)
+                if steering_src is not None:
+                    self._steering_axes_handle = prepare_steering_axes(
+                        self.model,
+                        steering_src,
+                        tokenizer=self.get_tokenizer(),
+                    )
+                    self._steering_axes_report = self._steering_axes_handle.report
 
             # Prime the detokenizer source HERE, where model_path is known:
             # streaming_detokenizer hands vlm_engine this source's streaming
@@ -2245,6 +2272,28 @@ class MLXProvider(BaseProvider):
                             )
                             effective_request.pop("layer_contrast", None)
 
+                    steering_weights = effective_request.get("steering")
+                    if steering_weights:
+                        st_handle = getattr(self, "_steering_axes_handle", None)
+                        if self.is_diffusion or st_handle is None:
+                            if request.steering:
+                                raise InvalidGenerationRequest(
+                                    f"Model '{self.model_id}' does not support activation steering "
+                                    "(no steering_axes/ pack configured on this checkpoint)."
+                                )
+                            logging.warning(
+                                "stored steering=%s ignored on unsupported model '%s'",
+                                steering_weights,
+                                self.model_id,
+                            )
+                            effective_request.pop("steering", None)
+                        else:
+                            effective_request["steering"] = st_handle.validate_weights(
+                                steering_weights, model_id=self.model_id
+                            ) or None
+                            if not effective_request["steering"]:
+                                effective_request.pop("steering", None)
+
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.
                     if self.is_diffusion:
@@ -2808,6 +2857,13 @@ class MLXProvider(BaseProvider):
         self._draft = None
         self._weight_patch_handle = None
         self._weight_patch_report = None
+        if getattr(self, "_steering_axes_handle", None) is not None:
+            try:
+                self._steering_axes_handle.detach()
+            except Exception:  # noqa: BLE001
+                pass
+        self._steering_axes_handle = None
+        self._steering_axes_report = None
         if getattr(self, "_cot_thermostat_handle", None) is not None:
             try:
                 self._cot_thermostat_handle.detach()

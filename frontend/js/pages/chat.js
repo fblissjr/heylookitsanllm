@@ -52,7 +52,7 @@ import {
   readClipboardMediaFiles,
   wireElementDropFiles,
 } from '../clipboard-media.js';
-import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
+import { rowThinking, rowSteering, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
 import { buildCotThermostatPanel, buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
@@ -252,6 +252,7 @@ export default createPage({
       samplerDefaults: () => currentModelRow(ctx)?.sampler_defaults ?? null,
       samplerSources: () => currentModelRow(ctx)?.sampler_sources ?? null,
       thinking: () => currentThinking(ctx),
+      steering: () => rowSteering(currentModelRow(ctx)),
       // Observed at load (a diffusion model reads few fields), so the admin
       // row, which residency refreshes keep current, before the models list.
       requestFields: () => readFact(
@@ -1208,6 +1209,7 @@ function currentDecodingSummary(ctx) {
     params: {
       layer_contrast: getSetting('layer_contrast'),
       loop_contrast: getSetting('loop_contrast'),
+      steering: getSetting('steering'),
     },
     adminRow: id ? s.adminRows?.get(id) ?? null : null,
     thinkingActive: effectiveThinking(ctx),

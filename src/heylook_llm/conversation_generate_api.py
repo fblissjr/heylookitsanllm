@@ -53,7 +53,7 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
 from heylook_llm import db
-from heylook_llm.capabilities import effective_capabilities
+from heylook_llm.capabilities import config_dict, effective_capabilities
 from heylook_llm.providers.contract import thinking_controls
 from heylook_llm.thinking_controls import check_depth
 from heylook_llm.config import ChatMessage, ChatRequest
@@ -219,7 +219,7 @@ _SAMPLER_KEYS = REQUEST_SAMPLER_FIELDS
 # Cap-gated keys (the server-side twin of v3's PARAM_META requiresCap).
 _CAP_GATED = {"enable_thinking": "thinking", "reasoning_effort": "reasoning_effort",
               "thinking_budget_tokens": "thinking_budget", "loop_contrast": "loop_contrast",
-              "layer_contrast": "layer_contrast"}
+              "layer_contrast": "layer_contrast", "steering": "steering"}
 
 
 class GenerateRequest(BaseModel):
@@ -425,10 +425,23 @@ def _system_media_ids_for_wire(conv: dict, caps: list[str]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def _offered_steering_axes(model_config) -> set[str] | None:
+    if getattr(model_config, "provider", None) != "mlx":
+        return None
+    mp = config_dict(model_config.config).get("model_path")
+    if not mp:
+        return None
+    from heylook_llm.providers.common.steering_axes import resolve_mlx_steering_axes_source
+
+    src = resolve_mlx_steering_axes_source(mp)
+    return set(src["axes"]) if src else None
+
+
 def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
                         model_id: str, overrides: dict, *, continuing: bool,
                         dropped: dict, media: dict[str, tuple[str, bytes]],
                         thinking: dict | None = None,
+                        steering_axes: set[str] | None = None,
                         system_media_blobs: dict[str, tuple[str, bytes]] | None = None) -> ChatRequest:
     """The store IS the request: system prompt + system media + sampler bag + rows."""
     messages: list[ChatMessage] = []
@@ -481,6 +494,12 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
             kwargs["reasoning_effort"], thinking,
             enable_thinking=kwargs.get("enable_thinking")):
         kwargs.pop("reasoning_effort")
+    if isinstance(kwargs.get("steering"), dict) and steering_axes is not None:
+        filtered_steering = {k: v for k, v in kwargs["steering"].items() if k in steering_axes}
+        if filtered_steering:
+            kwargs["steering"] = filtered_steering
+        else:
+            kwargs.pop("steering", None)
 
     return ChatRequest(
         model=model_id,
@@ -653,6 +672,7 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 conv, prompt_rows, caps, model_id, body.overrides,
                 continuing=continue_row is not None, dropped=dropped, media=media,
                 thinking=thinking_controls(model_config),
+                steering_axes=_offered_steering_axes(model_config),
                 system_media_blobs=sys_media_blobs)
         except ValidationError as e:
             # A stored or override value outside ChatRequest's bounds (the
@@ -858,6 +878,7 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
             conv, prompt_rows, caps, model_id, body.overrides,
             continuing=continue_row is not None, dropped=dropped, media=media,
             thinking=thinking_controls(model_config),
+            steering_axes=_offered_steering_axes(model_config),
             system_media_blobs=sys_media_blobs)
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))

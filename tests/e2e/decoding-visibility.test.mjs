@@ -68,6 +68,11 @@ test('formatDecodingStats renders DoLa, CoT thermostat, weight patch, and draft-
     formatDecodingStats({ draft_blocked: 'logits_processor' }),
     ['draft off (processor)'],
   );
+
+  assert.deepEqual(
+    formatDecodingStats({ steering: { warm: 0.5, concise: -0.25, idle: 0 } }),
+    ['steer warm +0.5, concise -0.25'],
+  );
 });
 
 test('activeDecodingSummary gates modifiers on capabilities, scale, and thinkingActive', () => {
@@ -105,12 +110,23 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
   // Capability gate drops layer_contrast if model lacks capability
   const noCap = activeDecodingSummary({
     caps: [],
-    params: { layer_contrast: 1.0 },
+    params: { layer_contrast: 1.0, steering: { warm: 0.5 } },
     adminRow: null,
     thinkingActive: false,
   });
   assert.deepEqual(noCap.labels, []);
   assert.equal(noCap.focusSelector, null);
+
+  // Multi-axis steering chip & focus target when model offers 'steering'
+  const steered = activeDecodingSummary({
+    caps: ['steering', 'thinking'],
+    params: { steering: { warm: 0.6, direct: -0.4 } },
+    adminRow: null,
+    thinkingActive: true,
+  });
+  assert.deepEqual(steered.labels, ['steer warm +0.6, direct -0.4']);
+  assert.equal(steered.focusSelector, '#set-steering');
+  assert.match(steered.details[0], /preserves prefix cache and speculative drafting/);
 });
 
 test('renderEngineCompact shows cot thermostat and weight patch rows when present', () => {

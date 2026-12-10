@@ -32,7 +32,7 @@
 import { createPage } from '../page.js';
 import { api } from '../api.js';
 import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../utils.js';
-import { PARAM_META } from '../settings.js';
+import { PARAM_META, formatSteeringSummary } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
 import { filesToSystemMediaBlocks, systemMediaPreviewSrc, MAX_SYSTEM_IMAGES } from '../prompt-section.js';
 import { blobToBase64 } from '../image-prep.js';
@@ -58,6 +58,7 @@ export default createPage({
     s.presets = [];
     s.snapshotsByPreset = new Map(); // preset id -> PresetSnapshotInfo[]
     s.loadedMlxModels = [];          // loaded MLX AdminModelResponse rows
+    s.knownSteeringAxes = [];        // union of engine.steering.axes across installed models
     s.cards = new Map();      // preset id -> its card element
     s.openEditors = new Set(); // ids with an editor or rename box open
     s.dirtyEditors = new Map(); // preset id -> () => boolean
@@ -214,10 +215,11 @@ async function fetchPresets(ctx) {
 async function load(ctx) {
   const s = ctx.state;
   try {
-    const [presets, snapRes, adminRes] = await Promise.all([
+    const [presets, snapRes, adminRes, modelsRes] = await Promise.all([
       fetchPresets(ctx),
       api.listPresetSnapshots({ signal: ctx.signal }).catch(() => ({ snapshots: [] })),
       api.adminListModels({ signal: ctx.signal }).catch(() => ({ models: [] })),
+      api.listModels({ signal: ctx.signal }).catch(() => ({ data: [] })),
     ]);
     s.presets = presets;
     s.snapshotsByPreset = new Map();
@@ -227,6 +229,13 @@ async function load(ctx) {
       s.snapshotsByPreset.set(snap.preset_id, list);
     }
     s.loadedMlxModels = (adminRes?.models ?? []).filter((m) => m.loaded && m.provider === 'mlx');
+    const axisSet = new Set();
+    for (const row of [...(adminRes?.models ?? []), ...(modelsRes?.data ?? [])]) {
+      for (const ax of (row?.engine?.steering?.axes ?? [])) {
+        if (typeof ax === 'string' && ax) axisSet.add(ax);
+      }
+    }
+    s.knownSteeringAxes = [...axisSet];
   } catch (err) {
     if (ctx.alive) status(ctx, `Could not load presets: ${err.message}`, true);
     return;
@@ -257,6 +266,10 @@ function knobText(key, value) {
   const meta = PARAM_META[key];
   const label = (meta?.label ?? key).toLowerCase();
   if (meta?.type === 'thinking') return `${label} ${value ? 'on' : 'off'}`;
+  if (meta?.type === 'steering' && value && typeof value === 'object') {
+    const summary = formatSteeringSummary(value);
+    return summary ? `${label} (${summary})` : `${label} off`;
+  }
   return `${label} ${value}`;
 }
 
@@ -463,7 +476,125 @@ function buildReadout(ctx, preset) {
 // edit (prompt + knobs), the one overwrite
 // ---------------------------------------------------------------------------
 
-function knobControl(key, meta, value, id) {
+function serializeSteeringSpec(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+  return Object.entries(obj)
+    .filter(([, w]) => typeof w === 'number' && Number.isFinite(w) && Math.abs(w) >= 1e-6)
+    .map(([ax, w]) => `${ax}=${Number(w.toFixed(4))}`)
+    .join(', ');
+}
+
+function parseSteeringSpec(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Activation steering JSON must be an object (e.g. {"warm": 0.5})');
+    }
+    const out = {};
+    for (const [k, raw] of Object.entries(parsed)) {
+      const num = Number(raw);
+      if (!Number.isFinite(num)) throw new Error(`Invalid steering weight for "${k}"`);
+      if (Math.abs(num) >= 1e-6) out[k.trim()] = num;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  const out = {};
+  for (const part of trimmed.split(',')) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const eq = seg.indexOf('=');
+    const colon = seg.indexOf(':');
+    const sep = eq >= 0 ? eq : colon;
+    if (sep <= 0) {
+      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. warm=0.5)`);
+    }
+    const ax = seg.slice(0, sep).trim();
+    const num = Number(seg.slice(sep + 1).trim());
+    if (!ax || !Number.isFinite(num)) {
+      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. warm=0.5)`);
+    }
+    if (Math.abs(num) >= 1e-6) out[ax] = num;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function knobControl(key, meta, value, id, knownSteeringAxes = []) {
+  if (meta.type === 'steering') {
+    const initObj = (value && typeof value === 'object' && !Array.isArray(value)) ? { ...value } : {};
+    const axes = [...new Set([...knownSteeringAxes, ...Object.keys(initObj)])];
+    const specInput = createEl('input', {
+      id,
+      class: 'input steering-custom-input',
+      type: 'text',
+      placeholder: 'not set (e.g. warm=0.5, concise=-0.3)',
+      value: serializeSteeringSpec(initObj),
+    });
+    if (!axes.length) {
+      return { el: specInput, read: () => parseSteeringSpec(specInput.value) };
+    }
+    const sliders = new Map();
+    const syncSlidersFromText = () => {
+      let parsed = null;
+      try {
+        parsed = parseSteeringSpec(specInput.value);
+      } catch {
+        return;
+      }
+      for (const [ax, { slider, outEl }] of sliders.entries()) {
+        const n = Number(parsed?.[ax] ?? 0);
+        const clamped = Number.isFinite(n) ? Math.max(meta.min ?? -2, Math.min(meta.max ?? 2, n)) : 0;
+        slider.value = String(clamped);
+        outEl.textContent = Math.abs(n) >= 1e-6 ? `${n >= 0 ? '+' : ''}${Number(n.toFixed(3))}` : '0';
+      }
+    };
+    const rows = axes.map((ax) => {
+      const initVal = Number(initObj[ax] ?? 0);
+      const sliderId = `${id}-${ax}`;
+      const slider = createEl('input', {
+        id: sliderId,
+        class: 'steering-axis__slider',
+        type: 'range',
+        min: meta.min ?? -2,
+        max: meta.max ?? 2,
+        step: meta.step ?? 0.05,
+        value: Number.isFinite(initVal) ? initVal : 0,
+        'aria-label': `Preset steering ${ax}`,
+      });
+      const outEl = createEl('output', {
+        class: 'steering-axis__val mono small',
+        for: sliderId,
+      }, [Math.abs(initVal) >= 1e-6 ? `${initVal >= 0 ? '+' : ''}${Number(initVal.toFixed(3))}` : '0']);
+      const onMove = () => {
+        const cur = (() => {
+          try { return parseSteeringSpec(specInput.value) ?? {}; }
+          catch { return {}; }
+        })();
+        const n = Number(slider.value);
+        if (Number.isFinite(n) && Math.abs(n) >= 1e-6) {
+          cur[ax] = Number(n.toFixed(4));
+          outEl.textContent = `${n >= 0 ? '+' : ''}${Number(n.toFixed(3))}`;
+        } else {
+          delete cur[ax];
+          outEl.textContent = '0';
+        }
+        specInput.value = serializeSteeringSpec(cur);
+      };
+      slider.addEventListener('input', onMove);
+      slider.addEventListener('change', onMove);
+      sliders.set(ax, { slider, outEl });
+      return createEl('div', { class: 'steering-axis-row' }, [
+        createEl('span', { class: 'steering-axis__name small' }, [ax]),
+        slider,
+        outEl,
+      ]);
+    });
+    specInput.addEventListener('input', syncSlidersFromText);
+    specInput.addEventListener('change', syncSlidersFromText);
+    const wrap = createEl('div', { class: 'steering-control' }, [...rows, specInput]);
+    return { el: wrap, read: () => parseSteeringSpec(specInput.value) };
+  }
   if (meta.type === 'thinking' || meta.type === 'checkbox') {
     const sel = createEl('select', { id, class: 'input' }, [
       createEl('option', { value: '' }, ['not set']),
@@ -590,7 +721,7 @@ function buildEditor(ctx, preset) {
   const touched = new Set();
   const rows = Object.entries(PARAM_META).map(([key, meta]) => {
     const id = `preset-${preset.id}-${key}`;
-    const control = knobControl(key, meta, preset.params?.[key] ?? null, id);
+    const control = knobControl(key, meta, preset.params?.[key] ?? null, id, ctx.state.knownSteeringAxes);
     readers[key] = control.read;
     for (const ev of ['input', 'change']) control.el.addEventListener(ev, () => touched.add(key));
     return createEl('div', { class: 'preset-edit__row' }, [

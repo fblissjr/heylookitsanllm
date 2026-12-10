@@ -321,6 +321,10 @@ function fmtScale(n) {
   return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(3)));
 }
 
+function fmtSignedScale(n) {
+  return `${n >= 0 ? '+' : ''}${fmtScale(n)}`;
+}
+
 // Per-reply decoding stamps from `stats.decoding` (DecodingInfo).
 // Returns an array of short human-readable labels for the assistant footer.
 export function formatDecodingStats(decoding) {
@@ -341,6 +345,15 @@ export function formatDecodingStats(decoding) {
     const bits = [];
     if (decoding.draft_blocked === 'loop_contrast') bits.push('draft off');
     parts.push(`LoopCD x${fmtScale(loopC)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
+  }
+  if (decoding.steering && typeof decoding.steering === 'object' && !Array.isArray(decoding.steering)) {
+    const stBits = Object.entries(decoding.steering)
+      .map(([ax, raw]) => [ax, Number(raw)])
+      .filter(([, w]) => Number.isFinite(w) && Math.abs(w) >= 1e-6)
+      .map(([ax, w]) => `${ax} ${fmtSignedScale(w)}`);
+    if (stBits.length) {
+      parts.push(`steer ${stBits.join(', ')}`);
+    }
   }
   const ct = Number(decoding.cot_thermostat_scale);
   if (Number.isFinite(ct) && ct > 0) {
@@ -392,6 +405,21 @@ export function activeDecodingSummary({
     labels.push(`LoopCD x${fmtScale(loopC)}`);
     details.push(`Loop contrast (LoopCD) x${fmtScale(loopC)} — contrasts final vs early loop logits (disables speculative drafting).`);
     if (!focusSelector) focusSelector = '#set-loop_contrast';
+  }
+  if (capSet.has('steering') && params?.steering && typeof params.steering === 'object' && !Array.isArray(params.steering)) {
+    const stBits = Object.entries(params.steering)
+      .map(([ax, raw]) => [ax, Number(raw)])
+      .filter(([, w]) => Number.isFinite(w) && Math.abs(w) >= 1e-6)
+      .map(([ax, w]) => `${ax} ${fmtSignedScale(w)}`);
+    if (stBits.length) {
+      labels.push(`steer ${stBits.join(', ')}`);
+      details.push(
+        thinkingActive
+          ? `Activation steering (${stBits.join(', ')}) — post-prefix decode residual steering (bypasses thinking, preserves prefix cache and speculative drafting).`
+          : `Activation steering (${stBits.join(', ')}) — post-prefix decode residual steering (preserves prefix cache and speculative drafting).`,
+      );
+      if (!focusSelector) focusSelector = '#set-steering';
+    }
   }
 
   const cfg = adminRow?.config;

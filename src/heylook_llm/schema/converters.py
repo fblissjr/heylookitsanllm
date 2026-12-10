@@ -215,6 +215,7 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         presence_penalty=request.presence_penalty,
         loop_contrast=request.loop_contrast,
         layer_contrast=request.layer_contrast,
+        steering=request.steering,
         max_tokens=request.max_tokens,
         stream=request.stream,
         seed=request.seed,

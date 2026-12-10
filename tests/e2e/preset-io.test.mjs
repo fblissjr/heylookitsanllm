@@ -569,3 +569,61 @@ test('solveAlignedSizeForBudget matches Python patch-grid solver', () => {
   const g = solveAlignedSizeForBudget(1024, 1024, { maxTokens: 512, ...gemma4 });
   assert.ok(g[0] % 48 === 0 && g[1] % 48 === 0 && (g[0] / 48) * (g[1] / 48) <= 280);
 });
+
+test('preset JSON, Markdown, and diffPreset round-trip multi-axis steering objects', async () => {
+  const preset = {
+    name: 'Steered Persona',
+    system_prompt: 'Stay grounded.',
+    params: { temperature: 0.8, steering: { warm: 0.5, concise: -0.3 } },
+  };
+  const md = serializePresetMarkdown(preset);
+  assert.match(md, /steering: \{"concise":-0\.3,"warm":0\.5\}/);
+  const parsedMd = parsePresetMarkdown(md);
+  assert.deepEqual(parsedMd.params, preset.params);
+
+  const js = serializePresetJson(preset);
+  const parsedJs = parsePresetJson(js);
+  assert.deepEqual(parsedJs.params, preset.params);
+
+  // Reordered keys in steering object compare equal in diffPreset
+  const reordered = {
+    name: 'Steered Persona',
+    system_prompt: 'Stay grounded.',
+    params: { temperature: 0.8, steering: { concise: -0.3, warm: 0.5 } },
+  };
+  assert.equal(diffPreset(preset, reordered).changed, false);
+  assert.equal(diffPreset(preset, { ...preset, params: { temperature: 0.8, steering: { warm: 0.9 } } }).changed, true);
+
+  // Prototype-pollution keys inside nested steering object are rejected
+  assert.throws(
+    () => parsePresetMarkdown('---\nname: Bad\nparams:\n  steering: {"__proto__":1}\n---\n'),
+    /Forbidden param key/,
+  );
+
+  // settings.js reconcileSettings & withoutInapplicable validate steering capability and offered axes
+  const {
+    applySettings,
+    reconcileSettings,
+    droppedNote,
+    rowModel,
+    samplerParams,
+  } = await import('../../frontend/js/settings.js');
+
+  const modelWithAxes = rowModel({
+    capabilities: ['steering'],
+    engine: { steering: { axes: ['warm', 'concise'] } },
+  });
+  applySettings({ steering: { warm: 0.5, concise: -0.3 } }, { silent: true });
+  assert.deepEqual(samplerParams(modelWithAxes), { steering: { warm: 0.5, concise: -0.3 } });
+  assert.deepEqual(reconcileSettings(modelWithAxes), []);
+
+  // Model offering different axes drops incompatible steering cleanly with named reason
+  const modelOtherAxes = rowModel({
+    capabilities: ['steering'],
+    engine: { steering: { axes: ['socratic'] } },
+  });
+  const dropped = reconcileSettings(modelOtherAxes);
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].key, 'steering');
+  assert.match(droppedNote(dropped), /Activation steering "warm \+0\.5, concise -0\.3" \(this model offers socratic\)/);
+});

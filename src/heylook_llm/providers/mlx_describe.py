@@ -153,6 +153,8 @@ def static_inputs(model_id: str, cfg: dict, written: bool,
             "preprocessor_config.json",
             "processor_config.json",
             "video_preprocessor_config.json",
+            "steering_axes/model.safetensors",
+            "steering_axes/config.json",
         )
     ]
     source = cfg.get("chat_template_source")
@@ -184,6 +186,18 @@ def _template(model_id: str, cfg: dict) -> TemplateFacts:
         caps=Fact(provenance="not_applicable",
                   source="MLX evaluates Jinja templates in Python; chat_template_caps is a llama-server /props report"),
     )
+
+
+def _steering(cfg: dict) -> Optional[dict]:
+    from heylook_llm.providers.common.steering_axes import (
+        public_steering_contract,
+        resolve_mlx_steering_axes_source,
+    )
+
+    mp = cfg.get("model_path")
+    if not mp:
+        return None
+    return public_steering_contract(resolve_mlx_steering_axes_source(mp))
 
 
 def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
@@ -231,6 +245,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         settings=settings,
         thinking=_thinking(model_id, cfg),
         vision=_vision(model_id, cfg, config_obj),
+        steering=_steering(cfg),
         decoding={
             "mode": Fact(provenance="unknown",
                          source="decided at load: mlx-vlm's own diffusion check on the loaded model"),

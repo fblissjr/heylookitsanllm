@@ -47,8 +47,42 @@ export const PARAM_META = {
   layer_contrast:          { label: 'Layer contrast', type: 'number', min: 0, max: 2, step: 0.05, section: 'advanced',
                              requiresCap: 'layer_contrast', blank: 'off',
                              note: 'Adaptive DoLa contrast between final and upper-middle layers (try 0.5–1.2) to sharpen voice and factuality; bypasses thinking when enabled and disables speculative drafting while active.' },
+  steering:                { label: 'Activation steering', type: 'steering', min: -2, max: 2, step: 0.05, section: 'advanced',
+                             requiresCap: 'steering', blank: 'off',
+                             note: 'Continuous post-prefix residual steering (-2 to +2 per axis); bypasses thinking and preserves prefix cache and speculative drafting.' },
   seed:                    { label: 'Seed', type: 'number', min: 0, max: Number.MAX_SAFE_INTEGER, step: 1, section: 'advanced' },
 };
+
+const STEERING_AXIS_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const STEERING_ZERO_EPS = 1e-6;
+
+function fmtSteeringNum(n) {
+  const rounded = Number(Number(n).toFixed(3));
+  return `${rounded >= 0 ? '+' : ''}${rounded}`;
+}
+
+export function formatSteeringSummary(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+  return Object.entries(value)
+    .filter(([, v]) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) >= STEERING_ZERO_EPS)
+    .map(([k, v]) => `${k} ${fmtSteeringNum(v)}`)
+    .join(', ');
+}
+
+export function normalizeSteeringObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const [k, raw] of Object.entries(value)) {
+    if (!STEERING_AXIS_RE.test(k)) return null;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+    if (Math.abs(raw) >= STEERING_ZERO_EPS) {
+      out[k] = Number(raw.toFixed(4));
+    }
+  }
+  const keys = Object.keys(out);
+  if (!keys.length || keys.length > 32) return null;
+  return out;
+}
 
 // A thinking cap below this many tokens ends the thought almost as it starts;
 // the row says so rather than refusing (the backend's range is what bounds it).
@@ -75,6 +109,18 @@ function valid(key, v) {
   // Validity of a depth VALUE is per model: this checks the shape the server
   // stores, and reconcileSettings removes a word the model does not offer.
   if (meta.type === 'depth') return typeof v === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(v);
+  if (meta.type === 'steering') {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const entries = Object.entries(v);
+    if (!entries.length || entries.length > 32) return false;
+    return entries.every(([ax, w]) => (
+      STEERING_AXIS_RE.test(ax)
+      && typeof w === 'number'
+      && Number.isFinite(w)
+      && w >= -2
+      && w <= 2
+    ));
+  }
   if (meta.type === 'checkbox') return typeof v === 'boolean';
   return true;
 }
@@ -108,8 +154,9 @@ function mergeKnown(src) {
   for (const [k, v] of Object.entries(src ?? {})) {
     if (!(k in out)) { unknown.push(k); continue; }
     if (v === null || v === undefined) continue;      // absent = cascade
-    if (valid(k, v)) out[k] = v;
-    else unusable.push(k);
+    if (valid(k, v)) {
+      out[k] = PARAM_META[k].type === 'steering' ? normalizeSteeringObject(v) : v;
+    } else unusable.push(k);
   }
   return { values: out, unusable, unknown };
 }
@@ -210,10 +257,15 @@ export function applySettings(params, { silent = false } = {}) {
 // stored, shown and sent are the same bag, and every removal is named.
 // ---------------------------------------------------------------------------
 
-// Build the rule's input from a /v1/models row (chat and notebook both read
-// their selected model's row).
+export function rowSteering(row) {
+  return row?.engine?.steering ?? null;
+}
+
+// Build the rule's input from a /v1/models row.
 export function rowModel(row) {
-  return row ? { caps: row.capabilities ?? [], thinking: rowThinking(row) } : null;
+  return row
+    ? { caps: row.capabilities ?? [], thinking: rowThinking(row), steering: rowSteering(row) }
+    : null;
 }
 
 // Does the model have a control for `key` at all? The panel builds a row
@@ -242,6 +294,14 @@ export function inapplicable(values, model) {
       out.push({ key, value, why: offered.length
         ? `this model's template offers ${offered.join(', ')}`
         : "this model's template has no thinking depth" });
+    } else if (key === 'steering' && Array.isArray(model.steering?.axes)) {
+      const offered = model.steering.axes;
+      const missing = Object.keys(value ?? {}).filter((ax) => !offered.includes(ax));
+      if (missing.length) {
+        out.push({ key, value, why: offered.length
+          ? `this model offers ${offered.join(', ')}`
+          : 'this model offers no steering axes' });
+      }
     }
   }
   return out;
@@ -404,6 +464,7 @@ function defaultText(v) {
   if (v === null || v === undefined) return null;
   if (v === true) return 'on';
   if (v === false) return 'off';
+  if (typeof v === 'object' && !Array.isArray(v)) return formatSteeringSummary(v) || 'off';
   return String(v);
 }
 
@@ -412,9 +473,10 @@ function defaultText(v) {
 // source than the rest. (It also used to depend on the live thinking switch,
 // which is why the indirection exists at all -- see the lookup itself.)
 function bindControl(key, meta, lookup = () => null, thinking = null, caps = [],
-                     describe = (k) => defaultText(lookup(k))) {
+                     describe = (k) => defaultText(lookup(k)), steering = null) {
   if (meta.type === 'thinking') return bindThinkingControl(lookup, thinking, caps);
   if (meta.type === 'depth') return bindDepthControl(key, lookup, thinking);
+  if (meta.type === 'steering') return bindSteeringControl(key, meta, steering);
   if (meta.type === 'select') {
     // '' is the empty option and means "don't send the key at all" -- for
     // reasoning_effort that leaves the model's chat template on its own
@@ -591,6 +653,71 @@ function bindDepthControl(key, lookup, thinking) {
   return sel;
 }
 
+function bindSteeringControl(key, meta, steering) {
+  const axes = [...new Set([
+    ...(Array.isArray(steering?.axes) ? steering.axes : []),
+    ...Object.keys(cache[key] ?? {}),
+  ])];
+  if (!axes.length) {
+    const empty = createEl('div', { id: `set-${key}`, class: 'steering-control muted small' }, [
+      'No steering axes configured.',
+    ]);
+    empty.resetControl = () => {};
+    return empty;
+  }
+  const sliders = new Map();
+  const readCurrent = () => {
+    const next = {};
+    for (const [ax, { slider }] of sliders.entries()) {
+      const num = Number(slider.value);
+      if (Number.isFinite(num) && Math.abs(num) >= STEERING_ZERO_EPS) {
+        next[ax] = Number(num.toFixed(4));
+      }
+    }
+    return Object.keys(next).length ? next : null;
+  };
+  const rows = axes.map((ax, idx) => {
+    const initVal = Number(cache[key]?.[ax] ?? 0);
+    const sliderId = idx === 0 ? `set-${key}` : `set-${key}-${ax}`;
+    const slider = createEl('input', {
+      id: sliderId,
+      class: 'steering-axis__slider',
+      type: 'range',
+      min: meta.min ?? -2,
+      max: meta.max ?? 2,
+      step: meta.step ?? 0.05,
+      value: Number.isFinite(initVal) ? initVal : 0,
+      'aria-label': `Steering ${ax}`,
+    });
+    const outEl = createEl('output', {
+      class: 'steering-axis__val mono small',
+      for: sliderId,
+    }, [Math.abs(initVal) >= STEERING_ZERO_EPS ? fmtSteeringNum(initVal) : '0']);
+    const onMove = () => {
+      const n = Number(slider.value);
+      outEl.textContent = Number.isFinite(n) && Math.abs(n) >= STEERING_ZERO_EPS ? fmtSteeringNum(n) : '0';
+      setSetting(key, readCurrent());
+    };
+    slider.addEventListener('input', onMove);
+    slider.addEventListener('change', onMove);
+    sliders.set(ax, { slider, outEl });
+    return createEl('div', { class: 'steering-axis-row' }, [
+      createEl('span', { class: 'steering-axis__name small' }, [ax]),
+      slider,
+      outEl,
+    ]);
+  });
+  const wrap = createEl('div', { class: 'steering-control', dataset: { key } }, rows);
+  wrap.id = ''; // first slider owns `set-${key}` so label[for] + decodingChip focus it
+  wrap.resetControl = () => {
+    for (const { slider, outEl } of sliders.values()) {
+      slider.value = '0';
+      outEl.textContent = '0';
+    }
+  };
+  return wrap;
+}
+
 // A model row's thinking controls, with the ladder's answer for WHICH copy of
 // the template they were read from (`engine.template.origin`). One reader for
 // chat and notebook. The origin is what lets the row say the levels come from
@@ -685,10 +812,10 @@ let advancedOpen = false;
 
 export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {},
                                     samplerDefaults = null, samplerSources = null,
-                                    thinking = null, requestFields = null } = {}) {
+                                    thinking = null, steering = null, requestFields = null } = {}) {
   const rows = { thinking: [], core: [], advanced: [] };
   const controls = [];
-  const model = { caps, thinking };
+  const model = { caps, thinking, steering };
 
   // `samplerDefaults` is ONE bag since v2.0.33. It was `{off,on}` and this
   // read had a resolver to pick a half, because the anti-loop overlay moved
@@ -717,7 +844,7 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
       .filter(([, m]) => m.foldedInto === key).map(([k]) => k)];
     if (!keys.some((k) => keyOffered(k, model))) continue;
     if (Array.isArray(requestFields) && !keys.some((k) => requestFields.includes(k))) continue;
-    const control = bindControl(key, meta, lookup, thinking, caps, describe);
+    const control = bindControl(key, meta, lookup, thinking, caps, describe, steering);
     // The cap's note moves with its value (a tiny cap is called out), so it
     // is recomputed on every sync; the rest are fixed at build.
     const noteText = meta.type === 'thinking' ? () => thinkingNote(thinking)
@@ -777,11 +904,15 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
     // updated by the time this reads it. Every row re-syncs, not just this
     // one: the thinking choice decides whether the cap row shows at all.
     control.addEventListener('change', () => { syncAll(); if (key === 'enable_thinking') syncDefaults(); });
-    // A typed field commits per keystroke (commitAsTyped), so its row follows.
-    if (control.tagName === 'INPUT' && control.type !== 'checkbox') control.addEventListener('input', syncAll);
+    // A typed field or slider container commits per input event, so its row follows.
+    if ((control.tagName === 'INPUT' && control.type !== 'checkbox') || meta.type === 'steering') {
+      control.addEventListener('input', syncAll);
+    }
     reset.addEventListener('click', () => {
       setSettings(Object.fromEntries(keys.map((k) => [k, null])));
-      if (meta.type === 'checkbox') control.checked = false; else control.value = '';
+      if (typeof control.resetControl === 'function') control.resetControl();
+      else if (meta.type === 'checkbox') control.checked = false;
+      else control.value = '';
       syncAll();
       if (key === 'enable_thinking') syncDefaults();
     });
@@ -847,7 +978,8 @@ export function buildSettingsPanel({ caps = [], scope = null, modelDefaults = {}
   resetBtn.addEventListener('click', () => {
     resetSettings();
     for (const { meta, control } of controls) {
-      if (meta.type === 'checkbox') control.checked = false;
+      if (typeof control.resetControl === 'function') control.resetControl();
+      else if (meta.type === 'checkbox') control.checked = false;
       else control.value = ''; // selects + tristates: '' is the unset option
     }
     syncAll();

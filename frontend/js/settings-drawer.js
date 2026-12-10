@@ -240,6 +240,7 @@ function render() {
       samplerDefaults: current?.samplerDefaults?.() ?? null,
       samplerSources: current?.samplerSources?.() ?? null,
       thinking: current?.thinking?.() ?? null,
+      steering: current?.steering?.() ?? null,
       requestFields: current?.requestFields?.() ?? null,
     });
     if (samplers === 'disabled') {

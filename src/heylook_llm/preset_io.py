@@ -293,6 +293,8 @@ def _format_yaml_scalar(value: Any) -> str:
         return "null"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, dict):
+        return json.dumps({k: value[k] for k in sorted(value.keys())}, separators=(",", ":"), ensure_ascii=False)
     text = str(value)
     needs_quote = (
         not text
@@ -328,6 +330,14 @@ def _parse_yaml_scalar(raw: str, *, as_string: bool = False) -> Any:
         return val
     if as_string:
         return s
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise PresetFormatError(f"Invalid inline object in frontmatter: {s!r} ({exc})") from None
+        if not isinstance(parsed, dict):
+            raise PresetFormatError(f"Expected JSON object in frontmatter: {s!r}")
+        return parsed
     low = s.lower()
     if low == "true":
         return True

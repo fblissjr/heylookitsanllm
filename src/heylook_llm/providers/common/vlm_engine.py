@@ -1086,6 +1086,7 @@ def build_decoding_report(
     cot_thermostat: Any = None,
     ct_session: Any = None,
     weight_patch: Any = None,
+    steering: Optional[dict[str, float]] = None,
     draft_blocked: Optional[str] = None,
 ) -> Optional[DecodingReport]:
     """Build a content-free ``DecodingReport`` for this request, or None if nothing is active."""
@@ -1128,6 +1129,7 @@ def build_decoding_report(
         loop_contrast=loop_c,
         cot_thermostat_scale=ct_scale,
         weight_patch_scale=wp_scale,
+        steering=dict(steering) if steering else None,
         draft_blocked=draft_blocked,
     )
     return rep if rep.has_any else None
@@ -1166,6 +1168,8 @@ def generate(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
+    steering_axes: Any = None,
+    steering_weights: Optional[dict[str, float]] = None,
     weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
@@ -1259,6 +1263,8 @@ def generate(
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
             cot_thermostat=cot_thermostat,
+            steering_axes=steering_axes,
+            steering_weights=steering_weights,
             weight_patch=weight_patch,
         )
         return
@@ -1319,9 +1325,21 @@ def generate(
         and float(layer_contrast) > 0.0
     ):
         ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
+    elif steering_axes is not None and steering_weights:
+        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
     else:
         ct_ctx = nullcontext(None)
     ct_session = ct_ctx.__enter__()
+    st_ctx = (
+        steering_axes.request_session(
+            steering_weights,
+            phase_session=ct_session,
+            model_id=model_id or "",
+        )
+        if (steering_axes is not None and steering_weights and not warm_only)
+        else nullcontext({})
+    )
+    active_steering = st_ctx.__enter__()
     decoding_rep = build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
@@ -1329,6 +1347,7 @@ def generate(
         cot_thermostat=cot_thermostat,
         ct_session=ct_session,
         weight_patch=weight_patch,
+        steering=active_steering or None,
         draft_blocked=draft_blocked,
     )
     try:
@@ -1556,6 +1575,7 @@ def generate(
             if finish is not None:
                 return
     finally:
+        st_ctx.__exit__(None, None, None)
         ct_ctx.__exit__(None, None, None)
         if hasattr(sampler, "_heylook_mtp_penalties"):
             sampler._heylook_mtp_penalties = None

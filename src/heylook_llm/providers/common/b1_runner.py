@@ -542,6 +542,8 @@ def generate_b1(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
+    steering_axes: Any = None,
+    steering_weights: Optional[dict[str, float]] = None,
     weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
@@ -654,9 +656,21 @@ def generate_b1(
         and float(layer_contrast) > 0.0
     ):
         ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
+    elif steering_axes is not None and steering_weights:
+        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
     else:
         ct_ctx = nullcontext(None)
     ct_session = ct_ctx.__enter__()
+    st_ctx = (
+        steering_axes.request_session(
+            steering_weights,
+            phase_session=ct_session,
+            model_id=model_id or "",
+        )
+        if (steering_axes is not None and steering_weights and max_tokens > 0)
+        else nullcontext({})
+    )
+    active_steering = st_ctx.__enter__()
     decoding_rep = _ve.build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
@@ -664,6 +678,7 @@ def generate_b1(
         cot_thermostat=cot_thermostat,
         ct_session=ct_session,
         weight_patch=weight_patch,
+        steering=active_steering or None,
         draft_blocked=draft_blocked,
     )
     try:
@@ -1466,6 +1481,7 @@ def generate_b1(
                         if is_final:
                             return
     finally:
+        st_ctx.__exit__(None, None, None)
         ct_ctx.__exit__(None, None, None)
         if b1_cache is not None:
             if salt_plan is not None and boundaries:

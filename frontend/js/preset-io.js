@@ -45,8 +45,25 @@ export function normalizeParams(value) {
       throw new Error(`Forbidden param key: ${k}`);
     }
     if (v !== null && v !== undefined) {
+      let cleanVal = v;
+      if (typeof v === 'object' && !Array.isArray(v)) {
+        cleanVal = {};
+        for (const [subK, subV] of Object.entries(v)) {
+          if (FORBIDDEN_PARAM_KEYS.has(subK)) {
+            throw new Error(`Forbidden param key: ${subK}`);
+          }
+          if (subV !== null && subV !== undefined) {
+            Object.defineProperty(cleanVal, subK, {
+              value: subV,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        }
+      }
       Object.defineProperty(out, k, {
-        value: v,
+        value: cleanVal,
         enumerable: true,
         writable: true,
         configurable: true,
@@ -187,6 +204,13 @@ function formatYamlScalar(value) {
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'number') return String(value);
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const sorted = {};
+    for (const k of Object.keys(value).sort()) {
+      if (!FORBIDDEN_PARAM_KEYS.has(k)) sorted[k] = value[k];
+    }
+    return JSON.stringify(sorted);
+  }
   const text = String(value);
   const needsQuote = (
     !text
@@ -218,6 +242,25 @@ function parseYamlScalar(raw, { asString = false } = {}) {
     return s.slice(1, -1).replace(/''/g, "'");
   }
   if (asString) return s;
+  if (s.startsWith('{') && s.endsWith('}')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(s);
+    } catch (err) {
+      throw new Error(`Invalid inline object in frontmatter: ${s} (${err.message})`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Expected JSON object in frontmatter: ${s}`);
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (FORBIDDEN_PARAM_KEYS.has(k)) {
+        throw new Error(`Forbidden param key: ${k}`);
+      }
+      clean[k] = v;
+    }
+    return clean;
+  }
   const low = s.toLowerCase();
   if (low === 'true') return true;
   if (low === 'false') return false;
@@ -385,8 +428,17 @@ export function parsePresetFiles(fileEntries) {
 // Diffing & import planning
 // ---------------------------------------------------------------------------
 
-function paramValuesEqual(a, b) {
+export function paramValuesEqual(a, b) {
   if (typeof a === 'boolean' || typeof b === 'boolean') return a === b;
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a).sort();
+    const kb = Object.keys(b).sort();
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i += 1) {
+      if (ka[i] !== kb[i] || a[ka[i]] !== b[kb[i]]) return false;
+    }
+    return true;
+  }
   return a === b;
 }
 
