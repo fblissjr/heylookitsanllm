@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.372] - 2026-12-09
+
+Add a tracked standalone CoreML Apple Neural Engine (`EmbeddingGemma 2`) exporter/compiler producing deduplicated Multi-Function text buckets (`seq_128..seq_2048`) and extend `metadata.json` discovery to read Multi-Function bundles (`scripts/{build_ane_embeddings.py,README.md}`, `src/heylook_llm/embedding_models.py`, `tests/unit/test_coreai_embeddings.py`, `docs/architecture/sharp_edges.md`, `docs/wiki/providers_architecture.md`, `docs/project/{TODO,CURRENT}.md`; companion `heylookitsanllm-macos` `ac23aed`):
+- Added PEP 723 standalone script `scripts/build_ane_embeddings.py` (`uv run --script`, isolated Python 3.12 environment with `coremltools >= 9.0`) exporting and compiling Vision, Audio, and deduplicated Multi-Function `EmbeddingGemma2TextANE` bundles (`seq_128`, `seq_256`, `seq_512`, `seq_1024`, `seq_2048` sharing one FP16 weight file with exact `|i - j| <= 512` local-window masks on `sliding_attention` layers for `T > 512`), plus `--status` and `--dry-run` inspection modes.
+- Updated `embedding_models._ane_text_max_tokens` to parse Multi-Function `metadata.json` (`functions: [{inputSchema}]`) alongside legacy `enumeratedShapes` and single fixed `shape` layouts, so `GET /v1/models` automatically derives `max_input_tokens` and `video_windows.max_seconds` from compiled Multi-Function bundles.
+- Added `test_multifunction_ane_text_metadata_derives_2048_tokens_and_13s_windows` in `tests/unit/test_coreai_embeddings.py` pinning both Multi-Function `embedding_info` derivation and offline `build_ane_embeddings.inspect_compiled_status`.
+- Recorded the CoreML ANE Multi-Function MLProgram vs `ct.EnumeratedShapes` sharp edge in `docs/architecture/sharp_edges.md`, updated `docs/wiki/providers_architecture.md` and `scripts/README.md`, and closed the multi-bucket `EmbeddingGemma2TextANE` backlog item in `docs/project/TODO.md`.
+
 ## [2.0.371] - 2026-12-09
 
 Fix two defects in `scripts/build_llm_steering_pack.py --build` found on its first real-weights run (`Qwen4-35B-A3B-MLX-8bit-e4bit`), add regression coverage, and record the first live steering verification (`scripts/build_llm_steering_pack.py`, `tests/unit/test_steering_axes.py`, `docs/project/CURRENT.md`):

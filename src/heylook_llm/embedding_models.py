@@ -69,8 +69,9 @@ def _has_ane_text_assets(root: Path) -> bool:
 def _ane_text_max_tokens(root: Path) -> int:
     """Derive the max sequence length of ``EmbeddingGemma2TextANE`` from its compiled ``metadata.json``.
 
-    Compiled CoreML text towers can be exported with either a fixed shape
-    (e.g. ``[1, 512, 513]``) or enumerated buckets (e.g. ``[64, 320, 512, 768, 1024]``).
+    Compiled CoreML text towers can be exported as a single fixed shape
+    (e.g. ``[1, 512, 513]``), enumerated shapes, or a Multi-Function MLProgram
+    (``functions: [{name: "seq_128", inputSchema: ...}, ...]``).
     Falls back to ``ANE_GEMMA2_CONTEXT`` when ``metadata.json`` is absent.
     """
     for rel in _ANE_TEXT_SENTINELS:
@@ -85,34 +86,45 @@ def _ane_text_max_tokens(root: Path) -> int:
         except (OSError, ValueError):
             continue
         entries = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        lengths: list[int] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            for inp in entry.get("inputSchema") or ():
-                if not isinstance(inp, dict) or inp.get("name") != "packed_input":
-                    continue
-                lengths: list[int] = []
-                enum_str = inp.get("enumeratedShapes")
-                if isinstance(enum_str, str):
-                    try:
-                        shapes = json.loads(enum_str)
-                        if isinstance(shapes, list):
-                            for s in shapes:
-                                if isinstance(s, list) and len(s) >= 2 and isinstance(s[1], int) and s[1] > 0:
-                                    lengths.append(s[1])
-                    except ValueError:
-                        pass
-                if not lengths:
-                    shape_str = inp.get("shape")
-                    if isinstance(shape_str, str):
+            schemas: list[list] = []
+            fns = entry.get("functions")
+            if isinstance(fns, list) and fns:
+                for fn in fns:
+                    if isinstance(fn, dict) and isinstance(fn.get("inputSchema"), list):
+                        schemas.append(fn["inputSchema"])
+            if not schemas and isinstance(entry.get("inputSchema"), list):
+                schemas.append(entry["inputSchema"])
+            for schema in schemas:
+                for inp in schema:
+                    if not isinstance(inp, dict) or inp.get("name") != "packed_input":
+                        continue
+                    found_enum = False
+                    enum_str = inp.get("enumeratedShapes")
+                    if isinstance(enum_str, str):
                         try:
-                            shape = json.loads(shape_str)
-                            if isinstance(shape, list) and len(shape) >= 2 and isinstance(shape[1], int) and shape[1] > 0:
-                                lengths.append(shape[1])
+                            shapes = json.loads(enum_str)
+                            if isinstance(shapes, list):
+                                for s in shapes:
+                                    if isinstance(s, list) and len(s) >= 2 and isinstance(s[1], int) and s[1] > 0:
+                                        lengths.append(s[1])
+                                        found_enum = True
                         except ValueError:
                             pass
-                if lengths:
-                    return max(lengths)
+                    if not found_enum:
+                        shape_str = inp.get("shape")
+                        if isinstance(shape_str, str):
+                            try:
+                                shape = json.loads(shape_str)
+                                if isinstance(shape, list) and len(shape) >= 2 and isinstance(shape[1], int) and shape[1] > 0:
+                                    lengths.append(shape[1])
+                            except ValueError:
+                                pass
+        if lengths:
+            return max(lengths)
     return ANE_GEMMA2_CONTEXT
 
 

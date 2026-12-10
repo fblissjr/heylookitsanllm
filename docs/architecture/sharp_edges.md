@@ -2851,3 +2851,26 @@ loads the model via `mlx_vlm.utils.load_model` and constructs
 (`.claude/rules/mlx.md`), gating on `hasattr(ProcessorMixin, "_resolve_subprocessors")`
 and `"from_pretrained" not in EmbeddingGemma2Processor.__dict__` so it stands
 down automatically once upstream `mlx-vlm` defines either hook.
+
+## CoreML ANE multi-bucket text transformers: Multi-Function MLProgram vs `EnumeratedShapes`
+
+Exporting `EmbeddingGemma2TextANE` with CoreML `ct.EnumeratedShapes` over the
+sequence dimension (`[1, T, 513]`) causes Apple's Neural Engine compiler
+(`ANEC`) to reject the entire transformer graph to CPU (`MLComputePlan` reports
+zero ANE ops) and triggers FP16 instability on CPU fallback, even when RoPE
+slicing and sliding masks are stripped out of the traced graph (`v2.0.372`).
+Merging separate static-shape per-bucket functions (`seq_128`, `seq_256`,
+`seq_512`, `seq_1024`, `seq_2048`) into a single deduplicated CoreML
+Multi-Function MLProgram (`ct.utils.MultiFunctionDescriptor` +
+`ct.utils.save_multifunction`, built by `scripts/build_ane_embeddings.py`)
+shares one FP16 weight blob on disk, keeps every function on the ANE with zero
+GPU or CPU fallback, omits the sliding-window band mask whenever `T <= 512`,
+and applies the exact inclusive `|i - j| <= 512` local-window mask on
+`sliding_attention` layers for `T > 512`. Both
+`embedding_models._ane_text_max_tokens` and `heylookitsanllm-macos`'s
+`ANETowerInspector` / `ANECoreMLRuntime` read Multi-Function `metadata.json`
+(`functions: [{name, inputSchema}]`) and route each request via
+`MLModelConfiguration.functionName` (falling back to legacy `enumeratedShapes`
+or single fixed `shape` bundles). Run `scripts/build_ane_embeddings.py` with
+`uv run --script` (never `uv run --python 3.12` inside the project) so its
+PEP 723 Python 3.12 environment never touches the repo's `.venv`.

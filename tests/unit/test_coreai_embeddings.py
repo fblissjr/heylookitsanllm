@@ -453,3 +453,48 @@ def test_embeddings_route_and_load_never_touch_llm_lru_or_get_provider(tmp_path:
     )
     assert cancel_resp.status_code == 409
     assert "cancelled" in cancel_resp.json()["detail"].lower()
+
+
+def test_multifunction_ane_text_metadata_derives_2048_tokens_and_13s_windows(tmp_path: Path):
+    import importlib.util
+
+    ane_dir = _make_fake_ane_embedding_bundle(tmp_path)
+    meta_path = ane_dir / "coreml" / "EmbeddingGemma2TextANE.mlmodelc" / "metadata.json"
+    meta_path.write_text(
+        json.dumps([
+            {
+                "storagePrecision": "Float16",
+                "functions": [
+                    {"name": f"seq_{b}", "inputSchema": [{"name": "packed_input", "shape": f"[1, {b}, 513]"}]}
+                    for b in (128, 256, 512, 1024, 2048)
+                ],
+                "inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]"}],
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    info = embedding_info("mlx", {"model_path": str(ane_dir)})
+    assert info is not None
+    assert info["compute"] == "ane"
+    assert info["max_input_tokens"] == 2048
+    assert info["video_windows"] == {
+        "max_seconds": 13.0,
+        "sampling": ["fps", "content"],
+        "default_sampling": "fps",
+        "supports_stride": True,
+        "max_windows": 256,
+    }
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "build_ane_embeddings.py"
+    spec = importlib.util.spec_from_file_location("build_ane_embeddings", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    status = mod.inspect_compiled_status(ane_dir, ane_dir / "coreml")
+    assert status["text_buckets"] == [128, 256, 512, 1024, 2048]
+    assert status["max_input_tokens"] == 2048
+    assert status["video_windows_max_seconds"] == 13.0
+    assert status["towers"]["EmbeddingGemma2TextANE"]["functions"] == [
+        "seq_128", "seq_256", "seq_512", "seq_1024", "seq_2048",
+    ]
