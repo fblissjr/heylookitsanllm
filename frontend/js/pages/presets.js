@@ -490,7 +490,7 @@ function parseSteeringSpec(text) {
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     const parsed = JSON.parse(trimmed);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Activation steering JSON must be an object (e.g. {"warm": 0.5})');
+      throw new Error('Activation steering JSON must be an object (e.g. {"entropy": 0.5})');
     }
     const out = {};
     for (const [k, raw] of Object.entries(parsed)) {
@@ -508,12 +508,12 @@ function parseSteeringSpec(text) {
     const colon = seg.indexOf(':');
     const sep = eq >= 0 ? eq : colon;
     if (sep <= 0) {
-      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. warm=0.5)`);
+      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. entropy=0.5)`);
     }
     const ax = seg.slice(0, sep).trim();
     const num = Number(seg.slice(sep + 1).trim());
     if (!ax || !Number.isFinite(num)) {
-      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. warm=0.5)`);
+      throw new Error(`Invalid steering entry "${seg}" (use axis=weight, e.g. entropy=0.5)`);
     }
     if (Math.abs(num) >= 1e-6) out[ax] = num;
   }
@@ -528,7 +528,7 @@ function knobControl(key, meta, value, id, knownSteeringAxes = []) {
       id,
       class: 'input steering-custom-input',
       type: 'text',
-      placeholder: 'not set (e.g. warm=0.5, concise=-0.3)',
+      placeholder: 'not set (e.g. entropy=0.5, anti_loop=0.4)',
       value: serializeSteeringSpec(initObj),
     });
     if (!axes.length) {

@@ -7,6 +7,6 @@ params:
   presence_penalty: 0.6
   repetition_penalty: 1.0
   temperature: 1.15
-  top_k: 80
+  top_k: 0
   top_p: 1.0
 ---

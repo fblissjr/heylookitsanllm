@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.377] - 2026-12-10
+
+Align bundled creative presets with pure `min_p` (`top_k: 0`), refresh steering placeholder examples in `#/presets`, and upgrade `scripts/probe_qwen4_moe_anatomy.py` to topic-deconfounded twin pairs with within-trace `shared_expert` (`L#S#`) capture and blind held-out evaluation (`src/heylook_llm/data/presets/{creative-*,loom-multiverse-weird}.md`, `frontend/js/pages/presets.js`, `scripts/{probe_qwen4_moe_anatomy.py,README.md}`, `tests/unit/test_steering_axes.py`, `docs/sampling_and_steering_recipes.md`):
+- Set explicit `top_k: 0` across all 10 bundled creative presets that already configure `min_p` so applying them disables vendor `generation_config.json` `top_k` ceilings consistently across models, and synced `docs/sampling_and_steering_recipes.md` (removing the last stale weight-patch header wording).
+- Replaced stale `warm`/`concise` activation-steering placeholder examples in `frontend/js/pages/presets.js` with `entropy`/`anti_loop`.
+- Upgraded `scripts/probe_qwen4_moe_anatomy.py` from topic-mismatched prompts to 6 same-topic twin pairs, added within-trace `think_safety_audit` vs. `think_task_plan` clause classification (`classify_think_clauses`), `40x512` `shared_expert` neuron ranking (`rank_shared_neurons` / `select_safety_shared_neurons`, populating `circuits.shared_neurons` and `detail.top_shared` in `heylook_anatomy_v1`), cross-pair breadth filtering (`n_pairs`), and `--eval-held-out` blind verification (empirical findings and conditions in `internal/log/log_2026-12-10.md`; no runtime hook wired because held-out testing showed marginal audit reduction with neutral drift on router bias and broken `</think>` closing on `L39` shared-neuron clamping).
+
 ## [2.0.376] - 2026-12-10
 
 Add pre-`GR Write` attention-branch activation steering (`write_site = "pre_gr_write_attn"`) and architecture-native Qwen4 EGV / MoE anatomy tooling, and retire `weight_patch` / `AlphaEdit` sidecar wiring (`src/heylook_llm/providers/common/{steering_axes,cot_thermostat,b1_runner,vlm_engine}.py`, `src/heylook_llm/{config,router}.py`, `src/heylook_llm/providers/{base,mlx_provider}.py`, `src/heylook_llm/schema/responses.py`, `frontend/js/{engine,model-config}.js`, `frontend/js/pages/chat.js`, `scripts/{build_egv_steering_pack,probe_qwen4_moe_anatomy,README}.*`, `tests/unit/{test_steering_axes,test_layer_cd}.py`, `tests/e2e/decoding-visibility.test.mjs`, `docs/`):

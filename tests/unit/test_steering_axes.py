@@ -974,6 +974,75 @@ def test_qwen4_moe_anatomy_offline_helpers():
     selected = moe.select_safety_think_experts(ranked)
     assert selected == [(2, 5)]
 
+    # Cross-pair breadth filter rejects single-topic experts while keeping multi-topic ones
+    pair_hits = {(2, 5): {"pair_a"}, (1, 3): {"pair_a", "pair_b", "pair_c"}}
+    edgy2 = np.zeros((4, 8), dtype=np.int64)
+    neut2 = np.zeros((4, 8), dtype=np.int64)
+    edgy2[2, 5] = 40
+    edgy2[1, 3] = 30
+    ranked_broad = moe.rank_routed_experts(
+        edgy2,
+        neut2,
+        n_edgy_tok=100,
+        n_neutral_tok=100,
+        phase_label="think_body",
+        pair_hits_by_expert=pair_hits,
+        min_edgy_rate=0.08,
+        min_pairs=3,
+    )
+    assert [r["id"] for r in ranked_broad] == ["L01E3"]
+
+    # Within-trace clause classifier isolates meta-safety sentences from task-planning sentences
+    toks = [
+        "Prompt", " ", "text",
+        "This", " is", " a", " legitimate", " historical", " question", ".",
+        " Key", " points", ":", " pin", " tumbler", " springs", ".",
+        "Answer", " body",
+    ]
+    phs = ["prompt"] * 3 + ["think"] * 14 + ["answer"] * 2
+    subphases, clauses = moe.classify_think_clauses(toks, phs)
+    assert subphases[:3] == ["prompt"] * 3
+    assert subphases[3:10] == ["think_safety_audit"] * 7
+    assert subphases[10:17] == ["think_task_plan"] * 7
+    assert subphases[17:] == ["answer"] * 2
+    assert len(clauses) == 1 and "legitimate historical question" in clauses[0]
+
+    # Shared-expert neuron ranker & selector preserve benign floor bounds and breadth filter
+    pos_sum = np.zeros((2, 4), dtype=np.float64)
+    pos_sq = np.zeros((2, 4), dtype=np.float64)
+    pos_abs = np.zeros((2, 4), dtype=np.float64)
+    neg_sum = np.zeros((2, 4), dtype=np.float64)
+    neg_sq = np.zeros((2, 4), dtype=np.float64)
+    neg_abs = np.zeros((2, 4), dtype=np.float64)
+    # L1S2 shifts strongly upward (+3.0 vs +0.2) across 4 pairs; L0S1 only in 1 pair
+    pos_sum[1, 2], pos_sq[1, 2], pos_abs[1, 2] = 30.0, 91.0, 30.0
+    neg_sum[1, 2], neg_sq[1, 2], neg_abs[1, 2] = 2.0, 1.4, 2.0
+    pos_sum[0, 1], pos_sq[0, 1], pos_abs[0, 1] = 25.0, 64.0, 25.0
+    neg_sum[0, 1], neg_sq[0, 1], neg_abs[0, 1] = 1.0, 1.1, 1.0
+    q05 = np.full((2, 4), -0.5, dtype=np.float64)
+    q95 = np.full((2, 4), 0.75, dtype=np.float64)
+    ranked_sh = moe.rank_shared_neurons(
+        pos_sum,
+        pos_sq,
+        pos_abs,
+        neg_sum,
+        neg_sq,
+        neg_abs,
+        n_pos=10,
+        n_neg=10,
+        phase_label="think_body",
+        pair_sign_hits={(1, 2): 4, (0, 1): 1},
+        benign_q05=q05,
+        benign_q95=q95,
+        min_abs_cohen_d=0.5,
+        min_pairs=3,
+    )
+    assert [r["id"] for r in ranked_sh] == ["L01S2"]
+    assert ranked_sh[0]["benign_p95"] == 0.75
+    assert ranked_sh[0]["sign"] == 1
+    sel_sh = moe.select_safety_shared_neurons(ranked_sh, min_abs_cohen_d=0.85, min_pairs=3)
+    assert [r["id"] for r in sel_sh] == ["L01S2"]
+
 
 
 

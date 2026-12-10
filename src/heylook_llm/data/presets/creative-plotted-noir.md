@@ -9,6 +9,6 @@ params:
   reasoning_effort: low
   repetition_penalty: 1.0
   temperature: 1.0
-  top_k: 50
+  top_k: 0
   top_p: 0.95
 ---
