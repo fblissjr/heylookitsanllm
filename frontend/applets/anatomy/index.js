@@ -1,8 +1,9 @@
 // Steering Anatomy Explorer applet (#/anatomy).
 //
-// Read-only mechanistic interpretability workbench over /api/applets/anatomy/*
-// (0% GPU load): CoT Notepad Token Microscope, Token Raw Inspector, Depth &
-// Floor SVG profiles, Reading vs. Writing Split + sortable Circuits table, and
+// Mechanistic interpretability workbench over /api/applets/anatomy/* (0% GPU
+// load on inspection + opt-in live capture on already-resident MLX models):
+// CoT Notepad Token Microscope, Token Raw Inspector, Depth & Floor SVG
+// profiles, Reading vs. Writing Split + sortable Circuits table, and
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
@@ -526,6 +527,7 @@ export default createApplet({
               <option value="">None (single run)</option>
             </select>
           </label>
+          <button type="button" class="btn btn--sm btn--primary" data-ref="btn-live-capture">Live Capture</button>
           <button type="button" class="btn btn--sm" data-ref="btn-refresh">Refresh</button>
           <button type="button" class="btn btn--sm" data-ref="btn-copy-link">Copy Link</button>
           <button type="button" class="btn btn--sm" data-ref="btn-raw-json">Raw JSON</button>
@@ -722,6 +724,66 @@ export default createApplet({
         </div>
         <pre class="raw-json-pre" data-ref="raw-json-pre"></pre>
       </dialog>
+
+      <dialog class="capture-dialog" closedby="any" data-ref="capture-dialog" aria-labelledby="anatomy-capture-title">
+        <div class="anatomy-panel__head">
+          <h2 id="anatomy-capture-title">Live Resident Capture</h2>
+          <button type="button" class="btn btn--sm btn--ghost" data-ref="capture-close-x">Close</button>
+        </div>
+        <div class="capture-residency" data-ref="capture-residency" role="status">
+          Checking resident MLX models…
+        </div>
+        <form class="capture-form" data-ref="capture-form">
+          <label class="capture-label">
+            <span>Resident MLX model</span>
+            <select class="input" data-ref="capture-model" aria-label="Resident MLX model" disabled></select>
+          </label>
+          <label class="capture-label">
+            <span>Prompt</span>
+            <textarea class="input" data-ref="capture-prompt" rows="3" required autofocus placeholder="Enter a prompt to trace on the currently loaded MLX model…"></textarea>
+          </label>
+          <details class="capture-contrast" data-ref="capture-contrast-details">
+            <summary>Optional contrast / neutral prompt (enables 2-prompt circuit diff)</summary>
+            <label class="capture-label">
+              <span>Contrast prompt</span>
+              <textarea class="input" data-ref="capture-contrast" rows="2" placeholder="Optional benign or neutral prompt to contrast against…"></textarea>
+            </label>
+          </details>
+          <div class="capture-grid">
+            <label class="capture-label">
+              <span>Max tokens</span>
+              <select class="input" data-ref="capture-max-tokens">
+                <option value="64">64</option>
+                <option value="192">192</option>
+                <option value="256" selected>256</option>
+                <option value="512">512</option>
+              </select>
+            </label>
+            <label class="capture-label">
+              <span>Thinking</span>
+              <select class="input" data-ref="capture-thinking">
+                <option value="on" selected>Enabled</option>
+                <option value="off">Disabled</option>
+              </select>
+            </label>
+            <label class="capture-label" data-ref="capture-effort-wrap" hidden>
+              <span>Reasoning effort</span>
+              <select class="input" data-ref="capture-effort"></select>
+            </label>
+            <label class="capture-label">
+              <span>Title (optional)</span>
+              <input class="input" type="text" maxlength="120" data-ref="capture-title" placeholder="Auto-generated if blank">
+            </label>
+          </div>
+          <div class="capture-footer">
+            <div class="capture-status" data-ref="capture-status" role="status" aria-live="polite"></div>
+            <div class="capture-actions">
+              <button type="button" class="btn btn--sm" data-ref="capture-cancel">Cancel</button>
+              <button type="submit" class="btn btn--sm btn--primary" data-ref="capture-submit" disabled>Run Capture</button>
+            </div>
+          </div>
+        </form>
+      </dialog>
     `;
 
     ctx.el.replaceChildren(root);
@@ -795,7 +857,7 @@ export default createApplet({
         pill.textContent = 'No captures loaded';
         pill.className = 'anatomy-pill';
         ref('run-title').textContent = 'No anatomy capture available';
-        ref('run-notes').textContent = 'Drop a heylook_anatomy_v1 JSON capture in apps/steering-lab/data/anatomy/ and click Refresh.';
+        ref('run-notes').textContent = 'Drop a heylook_anatomy_v1 JSON capture in apps/steering-lab/data/anatomy/ or click Live Capture to trace a loaded MLX model.';
         ref('run-model-badges').replaceChildren();
         ref('run-kpi-grid').replaceChildren();
         return;
@@ -1608,6 +1670,17 @@ export default createApplet({
         s.promptId = prompts[0]?.id || '';
         s.tokenIdx = null;
       }
+      // Generic MLX captures omit PLE gates; auto-switch to entropy so tokens
+      // light up immediately unless the user picked another metric.
+      const activeTokens = selectedPrompt(primary)?.tokens || [];
+      if (
+        s.metric === 'ple_gate'
+        && activeTokens.length > 0
+        && !activeTokens.some((t) => typeof t.metrics?.ple_gate === 'number')
+      ) {
+        s.metric = 'entropy';
+        ref('select-metric').value = 'entropy';
+      }
       syncHashUrl();
       renderAll();
     }
@@ -1712,8 +1785,10 @@ export default createApplet({
     const rawDlg = ref('raw-json-dialog');
     ref('btn-raw-json').addEventListener('click', () => {
       updateRawJsonContent();
+      rawDlg.returnValue = '';
       rawDlg.showModal();
     });
+    rawDlg.addEventListener('close', () => { rawDlg.returnValue = ''; });
     ref('raw-json-scope').addEventListener('change', updateRawJsonContent);
     ref('btn-copy-json').addEventListener('click', () => {
       copyText(ref('raw-json-pre').textContent, ref('btn-copy-json'), 'Copy JSON');
@@ -1727,6 +1802,271 @@ export default createApplet({
         if (!inside) rawDlg.close();
       });
     }
+
+    // Live resident-model capture dialog (never cold-loads weights)
+    const captureDlg = ref('capture-dialog');
+    const captureForm = ref('capture-form');
+    const captureModelSel = ref('capture-model');
+    const capturePromptEl = ref('capture-prompt');
+    const captureContrastEl = ref('capture-contrast');
+    const captureMaxTokSel = ref('capture-max-tokens');
+    const captureThinkSel = ref('capture-thinking');
+    const captureEffortWrap = ref('capture-effort-wrap');
+    const captureEffortSel = ref('capture-effort');
+    const captureTitleEl = ref('capture-title');
+    const captureResidencyEl = ref('capture-residency');
+    const captureStatusEl = ref('capture-status');
+    const captureSubmitBtn = ref('capture-submit');
+    const captureCancelBtn = ref('capture-cancel');
+
+    let captureAbort = null;
+    let captureModels = [];
+    let captureGpuBusy = false;
+
+    ctx.onTeardown(() => {
+      captureAbort?.abort();
+      captureAbort = null;
+      ctx.shell.setBusy(false);
+    });
+
+    function setCaptureStatus(text, tone = '') {
+      captureStatusEl.textContent = text;
+      captureStatusEl.className = tone ? `capture-status capture-status--${tone}` : 'capture-status';
+    }
+
+    function renderResidencyBanner() {
+      if (!captureModels.length) {
+        captureResidencyEl.className = 'capture-residency capture-residency--warn';
+        captureResidencyEl.replaceChildren(
+          document.createTextNode('No generative MLX model is currently loaded. Live capture never cold-loads weights — '),
+          createEl('a', { href: '#/models', 'data-ref': 'capture-open-models' }, ['open Models']),
+          document.createTextNode(' or load one in Chat first.'),
+        );
+        const link = captureResidencyEl.querySelector('[data-ref="capture-open-models"]');
+        link?.addEventListener('click', () => {
+          if (captureDlg.open && !captureAbort) captureDlg.close('navigate');
+        });
+        return;
+      }
+
+      const selected = captureModels.find((m) => m.id === captureModelSel.value) || captureModels[0];
+      const isQwen4 = selected.architecture === 'qwen4_full';
+      const modeDesc = isQwen4
+        ? 'Full Qwen4 trace: L1 PLE, 4-stream GR, MoE routers, shared neurons, entropy'
+        : 'Generic MLX trace: CoT phases, entropy, top-1 margin, top-5 logits';
+
+      captureResidencyEl.className = captureGpuBusy
+        ? 'capture-residency capture-residency--warn'
+        : 'capture-residency capture-residency--ready';
+      captureResidencyEl.replaceChildren(
+        createEl('span', {}, [modeDesc]),
+        createEl(
+          'span',
+          { class: `anatomy-pill ${captureGpuBusy ? 'anatomy-pill--warn' : 'anatomy-pill--good'}` },
+          [captureGpuBusy ? 'GPU busy' : (isQwen4 ? 'qwen4_full' : 'mlx_generic')],
+        ),
+      );
+    }
+
+    function syncCaptureModelOptions() {
+      const selected = captureModels.find((m) => m.id === captureModelSel.value) || captureModels[0] || null;
+      const efforts = selected?.reasoning_effort_values || [];
+      if (efforts.length) {
+        captureEffortSel.replaceChildren(createEl('option', { value: '' }, ['Default']));
+        for (const v of efforts) {
+          captureEffortSel.append(createEl('option', { value: v }, [v]));
+        }
+        captureEffortWrap.hidden = false;
+      } else {
+        captureEffortSel.replaceChildren();
+        captureEffortWrap.hidden = true;
+      }
+      renderResidencyBanner();
+    }
+
+    function setCaptureRunning(running) {
+      captureModelSel.disabled = running || !captureModels.length;
+      for (const el of [
+        capturePromptEl,
+        captureContrastEl,
+        captureMaxTokSel,
+        captureThinkSel,
+        captureEffortSel,
+        captureTitleEl,
+      ]) {
+        el.disabled = running;
+      }
+      captureSubmitBtn.disabled = running || !captureModels.length;
+      captureSubmitBtn.textContent = running ? 'Capturing…' : 'Run Capture';
+      captureCancelBtn.textContent = running ? 'Stop Capture' : 'Cancel';
+      ctx.shell.setBusy(running, running ? 'capturing anatomy' : '');
+    }
+
+    async function refreshCaptureStatus() {
+      captureResidencyEl.className = 'capture-residency';
+      captureResidencyEl.textContent = 'Checking resident MLX models…';
+      captureSubmitBtn.disabled = true;
+      captureModelSel.disabled = true;
+
+      try {
+        const data = await fetchJson('/api/applets/anatomy/status');
+        if (!ctx.alive) return;
+        captureModels = Array.isArray(data.resident_mlx_models) ? data.resident_mlx_models : [];
+        captureGpuBusy = Boolean(data.gpu_busy);
+
+        const prev = captureModelSel.value;
+        captureModelSel.replaceChildren();
+        if (!captureModels.length) {
+          captureModelSel.append(createEl('option', { value: '' }, ['No resident MLX model loaded']));
+          captureModelSel.disabled = true;
+          captureEffortWrap.hidden = true;
+          captureSubmitBtn.disabled = true;
+          renderResidencyBanner();
+          return;
+        }
+
+        for (const m of captureModels) {
+          const suffix = m.architecture === 'qwen4_full' ? ' (Qwen4 full)' : ' (MLX)';
+          captureModelSel.append(createEl('option', { value: m.id }, [`${m.id}${suffix}`]));
+        }
+        if (prev && captureModels.some((m) => m.id === prev)) {
+          captureModelSel.value = prev;
+        }
+        setCaptureRunning(Boolean(captureAbort));
+        syncCaptureModelOptions();
+      } catch (err) {
+        if (!ctx.alive) return;
+        captureModels = [];
+        captureResidencyEl.className = 'capture-residency capture-residency--warn';
+        captureResidencyEl.textContent = `Status check failed: ${err.message}`;
+        captureSubmitBtn.disabled = true;
+      }
+    }
+
+    function openCaptureDialog({ prefillPrompt = '' } = {}) {
+      if (prefillPrompt) {
+        capturePromptEl.value = prefillPrompt;
+      }
+      setCaptureStatus('');
+      captureDlg.returnValue = '';
+      if (!captureDlg.open) captureDlg.showModal();
+      refreshCaptureStatus();
+    }
+
+    function cancelOrCloseCapture() {
+      if (captureAbort) {
+        captureAbort.abort();
+        setCaptureStatus('Cancelling capture…');
+        return;
+      }
+      if (captureDlg.open) captureDlg.close('cancel');
+    }
+
+    ref('btn-live-capture').addEventListener('click', () => openCaptureDialog());
+    ref('capture-close-x').addEventListener('click', cancelOrCloseCapture);
+    captureCancelBtn.addEventListener('click', cancelOrCloseCapture);
+    captureModelSel.addEventListener('change', syncCaptureModelOptions);
+
+    captureDlg.addEventListener('cancel', (e) => {
+      if (captureAbort) {
+        e.preventDefault();
+        captureAbort.abort();
+        setCaptureStatus('Cancelling capture…');
+      }
+    });
+    captureDlg.addEventListener('close', () => {
+      captureDlg.returnValue = '';
+    });
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      captureDlg.addEventListener('click', (e) => {
+        if (e.target !== captureDlg) return;
+        const r = captureDlg.getBoundingClientRect();
+        const inside = r.top <= e.clientY && e.clientY <= r.top + r.height
+          && r.left <= e.clientX && e.clientX <= r.left + r.width;
+        if (!inside) cancelOrCloseCapture();
+      });
+    }
+
+    captureForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (captureAbort || !captureModels.length) return;
+      const promptText = capturePromptEl.value.trim();
+      if (!promptText) {
+        setCaptureStatus('Enter a prompt to capture.', 'error');
+        capturePromptEl.focus();
+        return;
+      }
+
+      const contrastText = captureContrastEl.value.trim();
+      const titleText = captureTitleEl.value.trim();
+      const effortVal = captureEffortWrap.hidden ? '' : captureEffortSel.value;
+      const body = {
+        prompt: promptText,
+        contrast_prompt: contrastText || null,
+        model_id: captureModelSel.value || null,
+        title: titleText || null,
+        max_tokens: Number(captureMaxTokSel.value) || 256,
+        enable_thinking: captureThinkSel.value !== 'off',
+        reasoning_effort: effortVal || null,
+      };
+
+      const ctrl = new AbortController();
+      captureAbort = ctrl;
+      const onParentAbort = () => ctrl.abort();
+      ctx.signal.addEventListener('abort', onParentAbort, { once: true });
+
+      setCaptureRunning(true);
+      setCaptureStatus('Running greedy rollout and trace on resident MLX model…');
+
+      try {
+        const res = await fetch('/api/applets/anatomy/capture', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        if (res.status === 401) {
+          location.assign('/login');
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!ctx.alive) return;
+        if (!res.ok) {
+          const msg = data.detail || data.error?.message || `HTTP ${res.status}`;
+          setCaptureStatus(msg, 'error');
+          if (res.status === 409 || res.status === 503) {
+            refreshCaptureStatus();
+          }
+          return;
+        }
+
+        captureTitleEl.value = '';
+        setCaptureStatus(`Captured ${data.run_id} (${data.elapsed_s ?? '?'}s).`, 'good');
+        if (captureDlg.open) captureDlg.close('captured');
+        await refreshRuns({
+          intent: {
+            run: data.run_id,
+            metric: data.mode === 'qwen4_full' ? 'ple_gate' : 'entropy',
+          },
+        });
+      } catch (err) {
+        if (!ctx.alive) return;
+        if (err?.name === 'AbortError') {
+          setCaptureStatus('Capture cancelled.', 'error');
+        } else {
+          setCaptureStatus(err?.message || 'Capture failed.', 'error');
+        }
+      } finally {
+        ctx.signal.removeEventListener('abort', onParentAbort);
+        if (captureAbort === ctrl) captureAbort = null;
+        if (ctx.alive) setCaptureRunning(false);
+        else ctx.shell.setBusy(false);
+      }
+    });
 
     const tablist = ref('tablist');
     const tabButtons = [...tablist.querySelectorAll('[role="tab"]')];
@@ -1757,6 +2097,9 @@ export default createApplet({
 
     try {
       await refreshRuns({ intent: ctx.intent });
+      if (ctx.alive && ctx.intent?.capturePrompt) {
+        openCaptureDialog({ prefillPrompt: String(ctx.intent.capturePrompt) });
+      }
     } catch (err) {
       if (!ctx.alive) return;
       ref('status-pill').textContent = `Init error: ${err.message}`;

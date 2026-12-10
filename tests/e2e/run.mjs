@@ -2301,6 +2301,73 @@ async function main() {
       }
     });
 
+    await suite.check('v4 Phase 4: Anatomy Live Capture modal reflects resident MLX status on desktop + phone', async () => {
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      await route(page, 'anatomy');
+
+      const statusRes = await api('GET', '/api/applets/anatomy/status');
+      assert(Array.isArray(statusRes.resident_mlx_models), `unexpected anatomy status: ${JSON.stringify(statusRes)}`);
+
+      await page.js(() => { document.querySelector('[data-ref="btn-live-capture"]')?.click(); });
+      await page.waitFor(
+        () => Boolean(document.querySelector('.capture-dialog[open]'))
+          && !(document.querySelector('[data-ref="capture-residency"]')?.textContent ?? '').includes('Checking'),
+        'Anatomy Live Capture modal to open and resolve resident MLX status',
+      );
+
+      const modalState = await page.js(() => {
+        const dlg = document.querySelector('.capture-dialog');
+        const sel = document.querySelector('[data-ref="capture-model"]');
+        const submit = document.querySelector('[data-ref="capture-submit"]');
+        const residency = document.querySelector('[data-ref="capture-residency"]')?.textContent?.trim() ?? '';
+        const det = document.querySelector('[data-ref="capture-contrast-details"]');
+        if (det) det.open = true;
+        const contrastVisible = Boolean(document.querySelector('[data-ref="capture-contrast"]')?.offsetHeight);
+        if (det) det.open = false;
+        return {
+          open: Boolean(dlg?.open),
+          options: [...(sel?.options || [])].map((o) => o.value).filter(Boolean),
+          submitDisabled: Boolean(submit?.disabled),
+          residency,
+          contrastVisible,
+        };
+      });
+      assert(modalState.open, 'expected capture dialog to be open');
+      assert(modalState.contrastVisible, 'expected optional contrast textarea to expand inside <details>');
+      if (statusRes.resident_mlx_models.length > 0) {
+        assert(modalState.options.includes(statusRes.resident_mlx_models[0].id),
+          `expected resident MLX model in select, got ${JSON.stringify(modalState)}`);
+        assert(!modalState.submitDisabled, 'expected Run Capture submit enabled when MLX model is resident');
+      } else {
+        assert(modalState.submitDisabled && modalState.residency.includes('never cold-loads'),
+          `expected honest disabled empty state when unloaded, got ${JSON.stringify(modalState)}`);
+      }
+
+      // Phone touch check while Live Capture dialog is open (iOS zoom floor + 44px buttons)
+      await page.emulate({ width: 390, height: 844, scale: 3, touch: true });
+      const phoneModal = await page.js(() => {
+        const promptEl = document.querySelector('[data-ref="capture-prompt"]');
+        const submitBtn = document.querySelector('[data-ref="capture-submit"]');
+        const cancelBtn = document.querySelector('[data-ref="capture-cancel"]');
+        return {
+          vw: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          promptPx: promptEl ? parseFloat(getComputedStyle(promptEl).fontSize) : 0,
+          submitH: submitBtn?.getBoundingClientRect().height ?? 0,
+          cancelH: cancelBtn?.getBoundingClientRect().height ?? 0,
+        };
+      });
+      assert(phoneModal.scrollWidth <= phoneModal.vw,
+        `capture dialog overflowed phone viewport: ${phoneModal.scrollWidth} > ${phoneModal.vw}`);
+      assert(phoneModal.promptPx >= 16, `capture prompt font-size < 16px zoom floor: ${phoneModal.promptPx}px`);
+      assert(phoneModal.submitH >= 44 && phoneModal.cancelH >= 44,
+        `capture dialog action buttons < 44px touch floor: submit=${phoneModal.submitH} cancel=${phoneModal.cancelH}`);
+
+      await page.js(() => { document.querySelector('[data-ref="capture-cancel"]')?.click(); });
+      await page.waitFor(() => !document.querySelector('.capture-dialog[open]'), 'capture dialog to close on Cancel');
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+    });
+
     await suite.check('no page error across the whole run', async () => {
       assert(page.errors.length === 0, page.errors.join(' | '));
     });

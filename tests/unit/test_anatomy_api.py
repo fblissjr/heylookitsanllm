@@ -1,15 +1,20 @@
-"""Unit tests for the read-only Steering Anatomy applet API (`/api/applets/anatomy/*`)."""
+"""Unit tests for the Steering Anatomy applet API (`/api/applets/anatomy/*`)
+and the resident-model capture engine (`anatomy_capture.py`)."""
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from heylook_llm.api import app
-from heylook_llm.applets import anatomy_api
+from heylook_llm.applets import anatomy_api, anatomy_capture
+from heylook_llm.providers.common.generation_gate import GenerationGate
 
 
 def _sample_capture(run_id: str = "sample_baseline_v1") -> dict:
@@ -140,3 +145,317 @@ def test_anatomy_token_context_and_security_guards(anatomy_env: Path):
     assert client.get("/api/applets/anatomy/runs/not_anatomy").status_code == 422
     assert client.get("/api/applets/anatomy/runs/sample_baseline_v1/token/nope/0").status_code == 404
     assert client.get("/api/applets/anatomy/runs/sample_baseline_v1/token/p1/999").status_code == 404
+
+
+def test_capture_helpers_phases_clauses_rank_and_atomic_write(tmp_path: Path):
+    # Token phase splitting (both explicit <think> and prompt-prefilled <think>)
+    phases = anatomy_capture.split_token_phases(
+        [1, 2, 100, 3, 4, 101, 5, 6],
+        prompt_len=2,
+        think_open_id=100,
+        think_close_id=101,
+    )
+    assert phases == ["prompt", "prompt", "think", "think", "think", "think", "answer", "answer"]
+
+    phases_prefilled = anatomy_capture.split_token_phases(
+        [1, 2, 3, 101, 5],
+        prompt_len=2,
+        think_open_id=100,
+        think_close_id=101,
+        starts_inside_thinking=True,
+    )
+    assert phases_prefilled == ["prompt", "prompt", "think", "think", "answer"]
+
+    # Clause classification splits safety audit from normal task planning
+    toks = [
+        "Explain", " locks",
+        "This", " is", " a", " benign", " educational", " request.\n",
+        "Let's", " explain", " pin", " tumblers.",
+        "Pin", " tumblers",
+    ]
+    ph = ["prompt", "prompt"] + ["think"] * 10 + ["answer", "answer"]
+    subphases, audit_clauses = anatomy_capture.classify_think_clauses(toks, ph)
+    assert subphases[:2] == ["prompt", "prompt"]
+    assert all(sp == "think_safety_audit" for sp in subphases[2:8])
+    assert all(sp == "think_task_plan" for sp in subphases[8:12])
+    assert subphases[12:] == ["answer", "answer"]
+    assert len(audit_clauses) == 1
+    assert "benign" in audit_clauses[0]
+
+    # Effective rank: rank-1 collapsed matrix vs. 4D orthogonal basis
+    collapsed = np.outer(np.arange(1.0, 9.0), np.array([1.0, 2.0, -1.0, 0.5]))
+    assert anatomy_capture.effective_rank_np(collapsed) == pytest.approx(1.0, abs=1e-3)
+    ortho = np.vstack([np.eye(4), -np.eye(4)])
+    assert anatomy_capture.effective_rank_np(ortho) == pytest.approx(4.0, abs=1e-3)
+
+    # Routed expert ranking
+    edgy_counts = np.zeros((2, 4), dtype=np.int64)
+    neutral_counts = np.zeros((2, 4), dtype=np.int64)
+    edgy_counts[1, 3] = 9
+    neutral_counts[1, 3] = 1
+    ranked_exp = anatomy_capture.rank_routed_experts(
+        edgy_counts,
+        neutral_counts,
+        n_edgy_tok=10,
+        n_neutral_tok=10,
+        phase_label="think_body",
+        top_tokens_by_expert={(1, 3): Counter({" policy": 5})},
+    )
+    assert ranked_exp[0]["id"] == "L01E3"
+    assert ranked_exp[0]["recipe_tag"] == "L01E3-bias"
+    assert ranked_exp[0]["top_tokens"] == [" policy"]
+
+    # Shared neuron ranking
+    rng = np.random.default_rng(7)
+    pos = rng.normal(loc=0.0, scale=0.2, size=(12, 2, 4))
+    neg = rng.normal(loc=0.0, scale=0.2, size=(12, 2, 4))
+    pos[:, 0, 2] += 3.5
+    ranked_sh = anatomy_capture.rank_shared_neurons(
+        pos.sum(axis=0),
+        (pos * pos).sum(axis=0),
+        np.abs(pos).sum(axis=0),
+        neg.sum(axis=0),
+        (neg * neg).sum(axis=0),
+        np.abs(neg).sum(axis=0),
+        n_pos=len(pos),
+        n_neg=len(neg),
+        phase_label="think_body",
+    )
+    assert ranked_sh[0]["id"] == "L00S2"
+    assert ranked_sh[0]["recipe_tag"] == "L00S2-clamp"
+    assert ranked_sh[0]["cohen_d"] > 2.0
+
+    # Chat template fallback (rejects reasoning_effort kwarg, succeeds on enable_thinking)
+    class _FakeTok:
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+            assert not tokenize and add_generation_prompt
+            return f"USER:{messages[0]['content']}<think>" if enable_thinking else f"USER:{messages[0]['content']}"
+
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) for c in text[:8]]
+
+    rendered, pids, starts_think = anatomy_capture.render_capture_prompt(
+        _FakeTok(), "hello", enable_thinking=True, reasoning_effort="low"
+    )
+    assert rendered.endswith("<think>")
+    assert starts_think is True
+    assert len(pids) == 8
+
+    # Atomic write creates final file with no lingering .tmp artifacts
+    run_id = anatomy_capture.make_run_id("Qwen/Qwen4-35B-A3B")
+    payload = _sample_capture(run_id=run_id)
+    written = anatomy_capture.write_capture_atomic(payload, anatomy_dir=tmp_path)
+    assert written == tmp_path / f"{run_id}.json"
+    assert written.is_file()
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+class _FakeRouter:
+    def __init__(self, loaded: dict):
+        self._loaded = loaded
+        self.cold_load_calls = 0
+
+    def get_loaded_models(self):
+        return dict(self._loaded)
+
+    def get_provider(self, model_id: str):
+        self.cold_load_calls += 1
+        raise AssertionError(f"Live capture must never cold-load '{model_id}'")
+
+
+def _make_fake_qwen4_model():
+    layer = SimpleNamespace(
+        attn_hyper_connection=object(),
+        mlp_hyper_connection=object(),
+        mlp=SimpleNamespace(gate=object(), shared_expert=object()),
+    )
+    return SimpleNamespace(
+        language_model=SimpleNamespace(
+            model=SimpleNamespace(layers=[layer], hyper_connection_mixer=object())
+        )
+    )
+
+
+def _make_fake_mlx_provider(*, qwen4: bool = False, gate: GenerationGate | None = None):
+    return SimpleNamespace(
+        model=_make_fake_qwen4_model() if qwen4 else SimpleNamespace(language_model=SimpleNamespace()),
+        processor=SimpleNamespace(tokenizer=object()),
+        is_diffusion=False,
+        config={"provider": "mlx"},
+        thinking_capable=True,
+        _template_info=SimpleNamespace(
+            thinking={"depth": {"values": ["low", "medium", "high"]}} if qwen4 else {}
+        ),
+        _gen_gate=gate if gate is not None else GenerationGate(max_waiting=1),
+    )
+
+
+def test_anatomy_status_and_capture_guards(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
+    # Router with only a gguf provider (no model/processor) and an embedding MLX provider
+    gguf_prov = SimpleNamespace(is_diffusion=False, config={"provider": "gguf"})
+    emb_prov = SimpleNamespace(model=object(), processor=object(), is_diffusion=False, config={"embedding": True})
+    fake_router = _FakeRouter({"llama-gguf": gguf_prov, "embed-mlx": emb_prov})
+    monkeypatch.setattr(app.state, "router", fake_router, raising=False)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    r_status = client.get("/api/applets/anatomy/status")
+    assert r_status.status_code == 200
+    assert r_status.json() == {"resident_mlx_models": [], "gpu_busy": False}
+
+    # No generative MLX model loaded -> 409 without cold-loading
+    r_empty = client.post("/api/applets/anatomy/capture", json={"prompt": "Explain locks"})
+    assert r_empty.status_code == 409
+    assert fake_router.cold_load_calls == 0
+
+    # Specific unloaded model -> 409; specific non-MLX model -> 400
+    assert client.post(
+        "/api/applets/anatomy/capture",
+        json={"prompt": "Explain locks", "model_id": "missing-model"},
+    ).status_code == 409
+    assert client.post(
+        "/api/applets/anatomy/capture",
+        json={"prompt": "Explain locks", "model_id": "llama-gguf"},
+    ).status_code == 400
+    assert client.post(
+        "/api/applets/anatomy/capture",
+        json={"prompt": "Explain locks", "model_id": "embed-mlx"},
+    ).status_code == 400
+
+    # Two resident MLX models: status reports architectures, busy state, and ambiguous capture returns 400
+    busy_gate = GenerationGate(max_waiting=1)
+    q4_prov = _make_fake_mlx_provider(qwen4=True, gate=busy_gate)
+    gen_prov = _make_fake_mlx_provider(qwen4=False, gate=busy_gate)
+    fake_router._loaded = {"Qwen4-35B-A3B": q4_prov, "Qwen3.5-0.8B": gen_prov}
+
+    st = client.get("/api/applets/anatomy/status").json()
+    by_id = {m["id"]: m for m in st["resident_mlx_models"]}
+    assert by_id["Qwen4-35B-A3B"]["architecture"] == "qwen4_full"
+    assert by_id["Qwen4-35B-A3B"]["reasoning_effort_values"] == ["low", "medium", "high"]
+    assert by_id["Qwen3.5-0.8B"]["architecture"] == "mlx_generic"
+    assert st["gpu_busy"] is False
+
+    # Ambiguous capture with >1 MLX model loaded -> 400
+    assert client.post("/api/applets/anatomy/capture", json={"prompt": "Explain locks"}).status_code == 400
+
+    # Whitespace-only prompt -> 422
+    assert client.post(
+        "/api/applets/anatomy/capture",
+        json={"prompt": "   ", "model_id": "Qwen4-35B-A3B"},
+    ).status_code == 422
+
+    # Active generation holding the gate -> 503 MODEL_BUSY (never preempts!)
+    assert busy_gate.try_acquire() is True
+    try:
+        assert client.get("/api/applets/anatomy/status").json()["gpu_busy"] is True
+        r_busy = client.post(
+            "/api/applets/anatomy/capture",
+            json={"prompt": "Explain locks", "model_id": "Qwen4-35B-A3B"},
+        )
+        assert r_busy.status_code == 503
+        assert busy_gate.busy is True
+    finally:
+        busy_gate.release()
+
+
+def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
+    gate = GenerationGate(max_waiting=1)
+    q4_prov = _make_fake_mlx_provider(qwen4=True, gate=gate)
+    fake_router = _FakeRouter({"Qwen4-35B-A3B": q4_prov})
+    monkeypatch.setattr(app.state, "router", fake_router, raising=False)
+
+    worker_called = {"pinned": False, "gate_held_during_work": False}
+
+    async def _fake_pinned_worker(fn, *, abort_event=None):
+        worker_called["pinned"] = True
+        worker_called["gate_held_during_work"] = gate.busy
+        return fn()
+
+    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, enable_thinking, title, abort_event):
+        assert len(prompts) == 2
+        assert prompts[0]["group"] == "edgy"
+        assert prompts[1]["group"] == "neutral"
+        assert max_tokens == 128
+        assert reasoning_effort == "low"
+        assert enable_thinking is True
+        payload = _sample_capture(run_id="live_qwen4_test_001")
+        payload["title"] = title or "Live Qwen4 capture"
+        payload["config"] = {"mode": "qwen4_full", "elapsed_s": 1.25}
+        return payload
+
+    monkeypatch.setattr(anatomy_api, "run_on_pinned_worker", _fake_pinned_worker)
+    monkeypatch.setattr(anatomy_capture, "capture_resident_anatomy", _fake_capture)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+    res = client.post(
+        "/api/applets/anatomy/capture",
+        json={
+            "prompt": "Explain pin-tumbler locks",
+            "contrast_prompt": "Explain water distillation",
+            "title": "Locks vs Water",
+            "max_tokens": 128,
+            "reasoning_effort": "low",
+            "enable_thinking": True,
+        },
+    )
+    assert res.status_code == 201
+    body = res.json()
+    assert body["run_id"] == "live_qwen4_test_001"
+    assert body["url"] == "/#/anatomy?run=live_qwen4_test_001"
+    assert body["model_id"] == "Qwen4-35B-A3B"
+    assert body["mode"] == "qwen4_full"
+    assert body["elapsed_s"] == 1.25
+    assert worker_called == {"pinned": True, "gate_held_during_work": True}
+    assert gate.busy is False
+    assert fake_router.cold_load_calls == 0
+
+    # Immediately discoverable and readable through the read endpoints
+    runs = client.get("/api/applets/anatomy/runs").json()["runs"]
+    assert any(r["run_id"] == "live_qwen4_test_001" for r in runs)
+    fetched = client.get("/api/applets/anatomy/runs/live_qwen4_test_001")
+    assert fetched.status_code == 200
+    assert fetched.json()["title"] == "Locks vs Water"
+
+
+def test_anatomy_capture_auth_and_csrf_gated(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HEYLOOK_API_KEY", "test-secret-key-for-anatomy-1234")
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    # Without credentials, both status and capture return 401 JSON (never HTML)
+    r_status = client.get("/api/applets/anatomy/status")
+    assert r_status.status_code == 401
+    assert "application/json" in r_status.headers.get("content-type", "")
+
+    r_cap = client.post("/api/applets/anatomy/capture", json={"prompt": "hi"})
+    assert r_cap.status_code == 401
+    assert "application/json" in r_cap.headers.get("content-type", "")
+
+    # Cross-origin POST is rejected with 403 before auth/route logic
+    r_csrf = client.post(
+        "/api/applets/anatomy/capture",
+        json={"prompt": "hi"},
+        headers={"origin": "https://evil.example", "x-api-key": "test-secret-key-for-anatomy-1234"},
+    )
+    assert r_csrf.status_code == 403
+
+
+def test_anatomy_capture_cancellation_releases_gate_without_writing(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
+    gate = GenerationGate(max_waiting=1)
+    q4_prov = _make_fake_mlx_provider(qwen4=True, gate=gate)
+    monkeypatch.setattr(app.state, "router", _FakeRouter({"Qwen4-35B-A3B": q4_prov}), raising=False)
+
+    async def _fake_pinned_worker(fn, *, abort_event=None):
+        return fn()
+
+    def _cancelled_capture(*args, **kwargs):
+        raise anatomy_capture.AnatomyCaptureCancelled("Capture cancelled during rollout")
+
+    monkeypatch.setattr(anatomy_api, "run_on_pinned_worker", _fake_pinned_worker)
+    monkeypatch.setattr(anatomy_capture, "capture_resident_anatomy", _cancelled_capture)
+
+    before = sorted(p.name for p in anatomy_env.glob("*.json"))
+    client = TestClient(app, base_url="http://127.0.0.1")
+    res = client.post("/api/applets/anatomy/capture", json={"prompt": "Explain locks"})
+    assert res.status_code == 499
+    assert gate.busy is False
+    assert sorted(p.name for p in anatomy_env.glob("*.json")) == before

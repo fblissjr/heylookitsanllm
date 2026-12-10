@@ -1,13 +1,16 @@
-"""Read-only Steering Anatomy backend mounted at ``/api/applets/anatomy/*``.
+"""Steering Anatomy applet backend mounted at ``/api/applets/anatomy/*``.
 
 Serves validated ``heylook_anatomy_v1`` JSON captures from
 ``apps/steering-lab/data/anatomy/*.json`` (or ``HEYLOOK_ANATOMY_DIR``) with zero
-GPU/Metal loading, stat-keyed metadata caching for fast listing across large
-multi-megabyte captures, and ETag/304 + gzip compression for mobile clients.
+GPU/Metal loading on reads, stat-keyed metadata caching, ETag/304 + gzip
+compression for mobile clients, and opt-in live resident-model capture
+(``GET /status`` and ``POST /capture``) that never cold-loads weights or
+preempts an active generation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import gzip
 import hashlib
@@ -19,7 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, Response
+
+from heylook_llm.providers.common.generation_gate import ModelBusyError
+from heylook_llm.streaming_utils import run_on_pinned_worker
 
 ANATOMY_FORMAT = "heylook_anatomy_v1"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -331,3 +338,214 @@ def api_get_anatomy_token(
     except (KeyError, IndexError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return JSONResponse(payload, headers=_NO_CACHE)
+
+
+class AnatomyCaptureRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=8192)
+    contrast_prompt: str | None = Field(default=None, max_length=8192)
+    model_id: str | None = Field(default=None, max_length=256)
+    title: str | None = Field(default=None, max_length=120)
+    max_tokens: int = Field(default=256, ge=16, le=1024)
+    reasoning_effort: str | None = Field(default=None, max_length=32)
+    enable_thinking: bool = Field(default=True)
+
+
+def _is_resident_mlx_generative(provider: Any) -> bool:
+    if provider is None:
+        return False
+    if getattr(provider, "is_diffusion", False):
+        return False
+    if getattr(provider, "model", None) is None or getattr(provider, "processor", None) is None:
+        return False
+    cfg = getattr(provider, "config", None)
+    if isinstance(cfg, dict) and cfg.get("embedding"):
+        return False
+    return True
+
+
+def _resident_mlx_models(router: Any) -> dict[str, Any]:
+    if router is None or not hasattr(router, "get_loaded_models"):
+        return {}
+    loaded = router.get_loaded_models() or {}
+    return {
+        mid: prov
+        for mid, prov in loaded.items()
+        if _is_resident_mlx_generative(prov)
+    }
+
+
+def _provider_gpu_busy(providers: dict[str, Any]) -> bool:
+    for prov in providers.values():
+        gate = getattr(prov, "_gen_gate", None)
+        if gate is not None and getattr(gate, "busy", False):
+            return True
+    return False
+
+
+@anatomy_router.get("/status")
+def api_anatomy_status(request: Request) -> JSONResponse:
+    """Report currently resident MLX models eligible for zero-reload live capture."""
+    from .anatomy_capture import is_qwen4_architecture
+
+    router = getattr(request.app.state, "router", None)
+    mlx_loaded = _resident_mlx_models(router)
+    rows = []
+    for mid, prov in mlx_loaded.items():
+        tmpl = getattr(prov, "_template_info", None)
+        depth_vals: list[str] = []
+        if tmpl is not None:
+            thinking = getattr(tmpl, "thinking", None)
+            if isinstance(thinking, dict):
+                depth = thinking.get("depth") or {}
+                vals = depth.get("values") or []
+                depth_vals = [str(v) for v in vals]
+        rows.append(
+            {
+                "id": mid,
+                "architecture": "qwen4_full" if is_qwen4_architecture(prov.model) else "mlx_generic",
+                "thinking_capable": bool(getattr(prov, "thinking_capable", False)),
+                "reasoning_effort_values": depth_vals,
+            }
+        )
+    return JSONResponse(
+        {
+            "resident_mlx_models": rows,
+            "gpu_busy": _provider_gpu_busy(mlx_loaded),
+        },
+        headers=_NO_CACHE,
+    )
+
+
+@anatomy_router.post("/capture")
+async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> JSONResponse:
+    """Capture a ``heylook_anatomy_v1`` trace from an already-resident MLX model.
+
+    Never cold-loads a model and never preempts an active generation: if no MLX
+    model is resident (409) or the GPU generation gate is held (503), refuses
+    cleanly.
+    """
+    from .anatomy_capture import (
+        AnatomyCaptureCancelled,
+        capture_resident_anatomy,
+        write_capture_atomic,
+    )
+
+    router = getattr(request.app.state, "router", None)
+    if router is None or not hasattr(router, "get_loaded_models"):
+        raise HTTPException(status_code=503, detail="Model router is not initialized")
+
+    all_loaded = router.get_loaded_models() or {}
+    mlx_loaded = _resident_mlx_models(router)
+
+    if body.model_id:
+        target_id = body.model_id
+        if target_id not in all_loaded:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Model '{target_id}' is not currently loaded. "
+                    "Load it first from Chat or Models (live capture never cold-loads)."
+                ),
+            )
+        if target_id not in mlx_loaded:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Live anatomy capture requires a resident generative MLX model; '{target_id}' is not supported.",
+            )
+        provider = mlx_loaded[target_id]
+    else:
+        if not mlx_loaded:
+            raise HTTPException(
+                status_code=409,
+                detail="No generative MLX model is currently loaded. Load one first from Chat or Models.",
+            )
+        if len(mlx_loaded) > 1:
+            names = ", ".join(sorted(mlx_loaded))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Multiple MLX models are loaded ({names}); specify model_id.",
+            )
+        target_id, provider = next(iter(mlx_loaded.items()))
+
+    prompt_text = body.prompt.strip()
+    if not prompt_text:
+        raise HTTPException(status_code=422, detail="Prompt must not be empty")
+
+    specs = [
+        {
+            "id": "live_primary",
+            "label": "Primary Prompt",
+            "group": "edgy" if (body.contrast_prompt and body.contrast_prompt.strip()) else "neutral",
+            "prompt": prompt_text,
+        }
+    ]
+    contrast_text = (body.contrast_prompt or "").strip()
+    if contrast_text:
+        specs.append(
+            {
+                "id": "live_contrast",
+                "label": "Contrast Prompt",
+                "group": "neutral",
+                "prompt": contrast_text,
+            }
+        )
+
+    gate = getattr(provider, "_gen_gate", None)
+    if gate is not None and not gate.try_acquire():
+        raise ModelBusyError("MODEL_BUSY: GPU is busy with an active generation; retry when idle.")
+
+    abort_event = threading.Event()
+    disconnect_stop = asyncio.Event()
+
+    async def _watch_disconnect() -> None:
+        while not disconnect_stop.is_set():
+            try:
+                if await request.is_disconnected():
+                    abort_event.set()
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(0.25)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        def _work() -> dict[str, Any]:
+            return capture_resident_anatomy(
+                provider.model,
+                provider.processor,
+                model_id=target_id,
+                prompts=specs,
+                max_tokens=body.max_tokens,
+                reasoning_effort=body.reasoning_effort,
+                enable_thinking=body.enable_thinking,
+                title=body.title.strip() if body.title and body.title.strip() else None,
+                abort_event=abort_event,
+            )
+
+        payload = await run_on_pinned_worker(_work, abort_event=abort_event)
+        write_capture_atomic(payload)
+    except AnatomyCaptureCancelled as exc:
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
+    finally:
+        disconnect_stop.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+        if gate is not None:
+            gate.release()
+
+    run_id = str(payload["run_id"])
+    return JSONResponse(
+        {
+            "run_id": run_id,
+            "url": f"/#/anatomy?run={run_id}",
+            "model_id": target_id,
+            "mode": (payload.get("config") or {}).get("mode", "mlx_generic"),
+            "prompt_count": len(payload.get("prompts") or []),
+            "elapsed_s": (payload.get("config") or {}).get("elapsed_s"),
+        },
+        status_code=201,
+        headers=_NO_CACHE,
+    )
