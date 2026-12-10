@@ -970,7 +970,7 @@ def log_startup_access_state(host: str, port: int) -> None:
         if not is_loopback_host(host):
             logger.warning(
                 "SECURITY WARNING: Listening on non-loopback address %s:%s with NO access key "
-                "configured! Every route (inference, conversations, notebooks, presets, model "
+                "configured! Every route (inference, conversations, presets, model "
                 "load/unload, and config) is open without authentication. Run "
                 "'heylookllm key create --copy' (mode-600 ~/.heylook/api_key) or set %s.",
                 host,

@@ -211,10 +211,6 @@ app = FastAPI(
             "description": "Conversation storage and message management"
         },
         {
-            "name": "Notebooks",
-            "description": "Notebook storage for text documents with LLM generation"
-        },
-        {
             "name": "Presets",
             "description": "Saved presets: named system prompt + sampler parameter bundles"
         },
@@ -315,10 +311,6 @@ app.include_router(conversation_router)
 from heylook_llm.conversation_generate_api import generate_router
 app.include_router(generate_router)
 
-# Import and include Notebook API router
-from heylook_llm.notebook_api import notebook_router
-app.include_router(notebook_router)
-
 # Import and include Preset API router
 from heylook_llm.preset_api import preset_router
 app.include_router(preset_router)
@@ -340,11 +332,9 @@ app.include_router(monitoring_router)
 #
 # THE ONE ROUTE DECLARED INLINE HERE, deliberately -- the module docstring's
 # rule has this as its named exception. It fits no existing router and making
-# one for a single handler was judged more ceremony than it buys: it is not
-# conversation CRUD (it deletes notebooks too), not admin model management,
-# not config. That mismatch is the actual reason it is homeless, and moving it
-# into conversation_api.py would not fix it -- it would just hide a
-# notebook-deleting route under a conversations prefix.
+# one for a single handler was judged more ceremony than it buys: it is a
+# store-wide destructive wipe rather than single-conversation CRUD, admin model
+# management, or config.
 #
 # Two things follow, both worth knowing before "tidying" this away:
 #   - test_startup_banner.py PINS the placement ("mounted on the app itself,
@@ -356,7 +346,7 @@ from heylook_llm.auth import require_admin_token
 
 @app.post("/v1/data/clear",
     summary="Clear All Data",
-    description="Delete all conversations, messages, and notebooks from the database.",
+    description="Delete all conversations and messages from the database.",
     tags=["Conversations"],
     dependencies=[Depends(require_admin_token)],
 )

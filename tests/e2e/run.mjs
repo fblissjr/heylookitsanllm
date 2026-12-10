@@ -227,12 +227,16 @@ async function main() {
     await page.goto(`${base}/#/chat`);
     await page.waitFor(() => document.getElementById('main').dataset.mounted === 'chat', 'the chat page to finish mounting');
 
-    await suite.check('every route mounts with no page error', async () => {
-      for (const name of ['notebook', 'models', 'perf', 'presets', 'embeddings', 'audio', 'chat']) {
+    await suite.check('every route mounts with no page error and retired notebook route is gone', async () => {
+      for (const name of ['models', 'perf', 'presets', 'embeddings', 'audio', 'chat']) {
         await route(page, name);
         const failed = await page.js(() => document.querySelector('#main > .error-note')?.textContent ?? null);
         assert(!failed, `${name}: ${failed}`);
       }
+      const nbNavCount = await page.js(() => document.querySelectorAll('[data-route="notebook"]').length);
+      assert(nbNavCount === 0, `expected zero notebook nav links, found ${nbNavCount}`);
+      const nbRes = await fetch(`${base}/v1/notebooks`);
+      assert(nbRes.status === 404, `expected /v1/notebooks to return 404, got ${nbRes.status}`);
       assert(page.errors.length === 0, `page errors: ${page.errors.join(' | ')}`);
     });
 
@@ -424,43 +428,6 @@ async function main() {
         res.stop_reason === 'tool_use' || res.stop_reason === 'end_turn' || res.stop_reason === 'max_tokens',
         `unexpected stop_reason: ${res.stop_reason}`,
       );
-    });
-
-    // Notebook: typing in the title updates the sidebar row in place without
-    // resetting an armed Delete button (FB-23).
-    await suite.check('notebook: typing a title preserves an armed Delete button', async () => {
-      const nb = await api('POST', '/v1/notebooks', { title: 'Arm Test', content: 'body' });
-      try {
-        await route(page, 'notebook');
-        await page.waitFor(() => document.querySelector('.notebook__title')?.value === 'Arm Test', 'the notebook title');
-        await page.js((id) => {
-          const del = document.querySelector(`.notebook-item[data-id="${CSS.escape(id)}"] .notebook-item__delete`);
-          del.click();
-        }, nb.id);
-        await page.waitFor((id) => document.querySelector(`.notebook-item[data-id="${CSS.escape(id)}"] .notebook-item__delete`)
-          ?.classList.contains('btn--armed'), 'Delete to arm', { timeout: 2000, args: [nb.id] });
-        await page.js(() => {
-          const title = document.querySelector('.notebook__title');
-          title.value = 'Arm Test Renamed';
-          title.dispatchEvent(new Event('input', { bubbles: true }));
-        });
-        const after = await page.js((id) => {
-          const row = document.querySelector(`.notebook-item[data-id="${CSS.escape(id)}"]`);
-          return {
-            title: row?.querySelector('.notebook-item__title')?.textContent,
-            armed: row?.querySelector('.notebook-item__delete')?.classList.contains('btn--armed'),
-          };
-        }, nb.id);
-        assert(after.title === 'Arm Test Renamed', `sidebar title did not update: ${after.title}`);
-        assert(after.armed, 'typing in the title disarmed Delete');
-        // Click the armed Delete button to remove cleanly through the UI.
-        await page.js((id) => {
-          document.querySelector(`.notebook-item[data-id="${CSS.escape(id)}"] .notebook-item__delete`)?.click();
-        }, nb.id);
-        await page.waitFor((id) => !document.querySelector(`.notebook-item[data-id="${CSS.escape(id)}"]`), 'notebook row to disappear', { args: [nb.id] });
-      } finally {
-        await api('DELETE', `/v1/notebooks/${nb.id}`).catch(() => {});
-      }
     });
 
     // Every speed claim of the streaming renderer rests on ONE claim: the cut
@@ -1294,6 +1261,102 @@ async function main() {
       }
     });
 
+    await suite.check('paste media into presets system prompt, chat drawer system prompt, and chat message edit', async () => {
+      const pastePreset = await api('POST', '/v1/presets', {
+        name: 'E2E Paste Preset',
+        system_prompt: 'Paste target preset.',
+      });
+      const pasteConv = await api('POST', '/v1/conversations', {
+        title: 'E2E Paste Edit Chat',
+        model_id: MODEL,
+        system_prompt: 'Paste target chat.',
+      });
+      await api('POST', `/v1/conversations/${pasteConv.id}/messages`, {
+        role: 'user',
+        content: 'text before paste',
+      });
+      try {
+        // 1. Paste image directly into #/presets system-prompt textarea
+        await route(page, 'presets');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Paste Preset"]')),
+          'E2E Paste Preset card');
+        await page.js(() => {
+          const card = document.querySelector('.preset-card[data-name="E2E Paste Preset"]');
+          const editBtn = [...(card?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Edit');
+          editBtn?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.preset-edit__prompt')), 'preset prompt textarea');
+        await page.js((b64) => {
+          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          const file = new File([bytes], 'preset-paste.png', { type: 'image/png' });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+          document.querySelector('.preset-edit__prompt').dispatchEvent(ev);
+        }, PNG_1PX);
+        await page.waitFor(() => document.querySelectorAll('.preset-edit .sysprompt__thumb img').length === 1,
+          'pasted system image in preset editor');
+        await clickText(page, '.preset-edit__buttons button', 'Save');
+        await page.waitFor(() => !document.querySelector('.preset-edit'), 'preset editor to save and close');
+        const savedPreset = (await api('GET', '/v1/presets')).presets.find((p) => p.id === pastePreset.id);
+        assert((savedPreset?.system_media ?? []).length === 1,
+          `expected pasted preset system_media length 1, got ${JSON.stringify(savedPreset?.system_media)}`);
+
+        // 2. Chat drawer system prompt paste + inline message-edit media paste
+        await route(page, 'chat');
+        await selectConv(page, pasteConv);
+        await page.waitFor(() => Boolean(document.querySelector('.message--user')), 'pasteConv user message');
+        const models = (await api('GET', '/v1/models')).data ?? [];
+        const activeRow = models.find((m) => m.id === MODEL);
+
+        if (activeRow?.capabilities?.includes('system_media')) {
+          await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
+          await page.waitFor(() => Boolean(document.querySelector('.sysprompt-input')), 'drawer sysprompt-input');
+          await page.js((b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const file = new File([bytes], 'drawer-paste.png', { type: 'image/png' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+            document.querySelector('.sysprompt-input').dispatchEvent(ev);
+          }, PNG_1PX);
+          await page.waitFor(() => document.querySelectorAll('.drawer .sysprompt__thumb img').length === 1,
+            'pasted system image in chat drawer');
+          await sleep(150);
+          const convAfterSysPaste = await api('GET', `/v1/conversations/${pasteConv.id}`);
+          assert((convAfterSysPaste.system_media ?? []).length === 1,
+            `expected drawer paste to persist system_media, got ${JSON.stringify(convAfterSysPaste.system_media)}`);
+          await page.press('Escape');
+        }
+
+        if (activeRow?.capabilities?.includes('vision')) {
+          await clickText(page, '.message__actions button', 'Edit');
+          await page.waitFor(() => Boolean(document.querySelector('.message-edit textarea')), 'message edit textarea');
+          await page.js((b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const file = new File([bytes], 'edit-paste.png', { type: 'image/png' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+            document.querySelector('.message-edit textarea').dispatchEvent(ev);
+          }, PNG_1PX);
+          await page.waitFor(() => document.querySelectorAll('.message-edit__attach .attach-thumb').length === 1,
+            'pasted image staged inside message editor');
+          const composerLeak = await page.js(() => document.querySelectorAll('.chat__composer ~ .chat__attach .attach-thumb, .chat__thread > .chat__attach .attach-thumb').length);
+          assert(composerLeak === 0, `message-edit paste leaked ${composerLeak} item(s) to composer`);
+          await clickText(page, '.message-edit__buttons button', 'Save');
+          await page.waitFor(() => !document.querySelector('.message-edit'), 'message editor to close after save');
+          const editedMsg = (await api('GET', `/v1/conversations/${pasteConv.id}`)).messages[0];
+          const blockTypes = (editedMsg.content_blocks ?? []).map((b) => b.type);
+          assert(blockTypes.includes('text') && blockTypes.includes('image'),
+            `expected edited message to persist text + pasted image, got ${JSON.stringify(editedMsg.content_blocks)}`);
+        }
+      } finally {
+        await api('DELETE', `/v1/conversations/${pasteConv.id}`).catch(() => {});
+        await api('DELETE', `/v1/presets/${pastePreset.id}`).catch(() => {});
+      }
+    });
+
     await suite.check('touch: fields clear the zoom floor and the chat chain opts out of anchoring', async () => {
       await page.emulate({ width: 402, height: 874, scale: 3, touch: true });
       await page.reload();
@@ -1335,6 +1398,92 @@ async function main() {
 
     // A software keyboard has no Shift+Enter, so on touch Return is a newline
     // and Send is the button (owner, 2026-11-24).
+    await suite.check('touch: iPhone 17 Pro Paste controls clear 44px touch floor and stage via navigator.clipboard.read()', async () => {
+      const models = (await api('GET', '/v1/models')).data ?? [];
+      const activeRow = models.find((m) => m.id === MODEL);
+      const touchPreset = await api('POST', '/v1/presets', {
+        name: 'E2E Touch Paste Preset',
+        system_prompt: 'Touch preset.',
+      });
+      try {
+        // Install mock navigator.clipboard.read returning a PNG ClipboardItem
+        await page.js((b64) => {
+          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          const pngBlob = new Blob([bytes], { type: 'image/png' });
+          window.__origClipboardRead = navigator.clipboard?.read;
+          const mockRead = async () => [{
+            types: ['image/png'],
+            getType: async () => pngBlob,
+          }];
+          if (navigator.clipboard) {
+            try {
+              navigator.clipboard.read = mockRead;
+            } catch {
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: { read: mockRead },
+              });
+            }
+          }
+        }, PNG_1PX);
+
+        // 1. Open editor in convA (already open from previous touch check)
+        if (activeRow?.capabilities?.includes('vision')) {
+          const editBtnMetrics = await page.js(() => {
+            const pasteBtn = document.querySelector('.message-edit__paste');
+            if (!pasteBtn) return null;
+            const r = pasteBtn.getBoundingClientRect();
+            return { height: r.height, width: r.width };
+          });
+          assert(editBtnMetrics && editBtnMetrics.height >= 44,
+            `expected .message-edit__paste >= 44px on iPhone 17 Pro, got ${JSON.stringify(editBtnMetrics)}`);
+          await page.js(() => document.querySelector('.message-edit__paste')?.click());
+          await page.waitFor(() => document.querySelectorAll('.message-edit__attach .attach-thumb').length === 1,
+            'touch Paste button staged image in message editor');
+        }
+        await closeEditor();
+
+        // 2. Check #/presets on iPhone 17 Pro (402x874)
+        await route(page, 'presets');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Touch Paste Preset"]')),
+          'touch preset card');
+        await page.js(() => {
+          const card = document.querySelector('.preset-card[data-name="E2E Touch Paste Preset"]');
+          [...(card?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Edit')?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.preset-edit .sysprompt__paste-media')),
+          'touch preset Paste image button');
+        const presetTouch = await page.js(() => {
+          const addR = document.querySelector('.preset-edit .sysprompt__add-media')?.getBoundingClientRect();
+          const pasteR = document.querySelector('.preset-edit .sysprompt__paste-media')?.getBoundingClientRect();
+          return {
+            vw: window.innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            addH: addR?.height ?? 0,
+            pasteH: pasteR?.height ?? 0,
+          };
+        });
+        assert(presetTouch.scrollWidth <= presetTouch.vw,
+          `presets horizontal overflow on iPhone 17 Pro: ${presetTouch.scrollWidth} > ${presetTouch.vw}`);
+        assert(presetTouch.addH >= 44 && presetTouch.pasteH >= 44,
+          `expected >= 44px preset system-media buttons on touch, got ${JSON.stringify(presetTouch)}`);
+        await page.js(() => document.querySelector('.preset-edit .sysprompt__paste-media')?.click());
+        await page.waitFor(() => document.querySelectorAll('.preset-edit .sysprompt__thumb img').length === 1,
+          'touch Paste image button staged thumbnail in preset editor');
+        await clickText(page, '.preset-edit__buttons button', 'Cancel');
+      } finally {
+        await page.js(() => {
+          if (window.__origClipboardRead && navigator.clipboard) {
+            try { navigator.clipboard.read = window.__origClipboardRead; } catch { /* ignore */ }
+          }
+          delete window.__origClipboardRead;
+        }).catch(() => {});
+        await api('DELETE', `/v1/presets/${touchPreset.id}`).catch(() => {});
+        await route(page, 'chat');
+        await selectConv(page, convA);
+      }
+    });
+
     await suite.check('touch: Return in the composer is a newline and sends nothing', async () => {
       await closeEditor();
       await typeComposer(page, 'line one');

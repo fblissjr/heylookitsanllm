@@ -451,13 +451,11 @@ owner: "equally well on desktop web and iPhone 17 Pro Safari").
   `textarea` to `max(16px, 1rem)` (the floor, or the root when the reader's
   text size is larger), and it is the last block in `app.css` on purpose: the phone
   bar's own sizes sit at the same specificity, so it wins by source order
-  only. Add nothing after it. The block only raises: a field that is already
-  larger is excluded from it (`.notebook__title`), and a field with its own
-  class and size has to be named in it (`.cfg-tmpl__body`), because a bare
-  element selector loses to any class. Not `maximum-scale=1`, which blocks
-  pinch-zoom. `tests/e2e/run.mjs` holds the floor for the composer and the
-  message editor at a shrunken root; the drawer, notebook and models fields
-  are outside that check.
+  only. Add nothing after it. A field with its own class and size has to be
+  named in it (`.cfg-tmpl__body`), because a bare element selector loses to any
+  class. Not `maximum-scale=1`, which blocks pinch-zoom. `tests/e2e/run.mjs`
+  holds the floor for the composer and the message editor at a shrunken root;
+  the drawer and models fields are outside that check.
 - **`aria-pressed` is the toggle-button style hook, not a class.** Icon-only
   toggle buttons (`.btn--icon`, e.g. the chat composer's thinking toggle) set
   `aria-pressed="true"/"false"` and style state off that attribute

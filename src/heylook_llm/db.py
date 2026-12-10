@@ -1,5 +1,5 @@
 # src/heylook_llm/db.py
-"""SQLite (WAL) store for conversations, notebooks, and presets.
+"""SQLite (WAL) store for conversations and presets.
 
 Messages persist as CONTENT BLOCK lists (Messages-style JSON) so image, audio,
 and tool-calling conversations round-trip; reads expose both ``content``
@@ -52,10 +52,6 @@ UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
 )
 
 _UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
-UPDATABLE_NOTEBOOK_FIELDS: frozenset[str] = frozenset(
-    {"title", "content", "system_prompt", "system_media", "model_id", "params", "applied_preset_id"}
-)
-_UPDATABLE_NOTEBOOK_FIELDS = UPDATABLE_NOTEBOOK_FIELDS
 
 
 def _updatable(fields: dict, allowed: frozenset[str]) -> dict:
@@ -64,7 +60,7 @@ def _updatable(fields: dict, allowed: frozenset[str]) -> dict:
     The allowlists stay hand-written on purpose -- these names are interpolated
     into UPDATE statements, so they are the injection guard and being explicit
     IS the point. What was worth sharing is this filter-and-refuse pair, which
-    stood open-coded at the head of the message, notebook and preset updaters
+    stood open-coded at the head of the message and preset updaters
     until 2026-09-06. Refusing an empty result is the load-bearing half: it
     turns "every key you sent was unrecognized" into a loud error instead of an
     UPDATE that silently touches nothing and reports success.
@@ -110,18 +106,6 @@ CREATE TABLE IF NOT EXISTS media_blobs (
     data            BLOB NOT NULL,
     created_at      TEXT NOT NULL,
     PRIMARY KEY (conversation_id, id)
-);
-
-CREATE TABLE IF NOT EXISTS notebooks (
-    id            TEXT PRIMARY KEY,
-    title         TEXT NOT NULL DEFAULT 'Untitled',
-    content       TEXT NOT NULL DEFAULT '',
-    system_prompt TEXT,
-    model_id      TEXT,
-    params        TEXT NOT NULL DEFAULT '{}',
-    applied_preset_id TEXT,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS presets (
@@ -370,17 +354,16 @@ async def get_media_blobs(db: Store, conv_id: str, media_ids: list[str]) -> dict
 
 
 # ---------------------------------------------------------------------------
-# System-prompt media (additive table, shared by conversations/notebooks/presets)
+# System-prompt media (additive table, shared by conversations/presets)
 # ---------------------------------------------------------------------------
 
 _SYSTEM_MEDIA_OWNER_ROUTES = {
     "conversation": "conversations",
-    "notebook": "notebooks",
     "preset": "presets",
 }
 _SYSTEM_MEDIA_ROUTE_OWNERS = {v: k for k, v in _SYSTEM_MEDIA_OWNER_ROUTES.items()}
 _SYSTEM_MEDIA_URL_RE = re.compile(
-    r"^/v1/(conversations|notebooks|presets)/([^/]+)/system-media/([^/?#]+)$"
+    r"^/v1/(conversations|presets)/([^/]+)/system-media/([^/?#]+)$"
 )
 
 
@@ -703,6 +686,10 @@ class Store:
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
                 (str(_SCHEMA_VERSION),),
             )
+        # Reclaim any retired notebook table or orphaned notebook system_media rows
+        # without requiring a full schema-version wipe of conversations or presets.
+        self._conn.execute("DROP TABLE IF EXISTS notebooks")
+        self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'notebook'")
 
     def _create_schema(self):
         for stmt in _SCHEMA_SQL.split(";\n\n"):
@@ -774,20 +761,18 @@ def new_id() -> str:
 
 
 async def clear_all_data(db: Store) -> dict:
-    """Delete all conversations, messages, and notebooks. Returns counts.
+    """Delete all conversations and messages. Returns counts.
 
     Presets deliberately survive -- they're configuration, not data.
     """
     def op(conn):
         conv_count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
-        nb_count = conn.execute("SELECT COUNT(*) FROM notebooks").fetchone()[0]
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM message_stats")
         conn.execute("DELETE FROM media_blobs")
         conn.execute("DELETE FROM system_media WHERE owner_kind != 'preset'")
         conn.execute("DELETE FROM conversations")
-        conn.execute("DELETE FROM notebooks")
-        return {"conversations_deleted": conv_count, "notebooks_deleted": nb_count}
+        return {"conversations_deleted": conv_count}
     return await db.run(op)
 
 
@@ -818,11 +803,10 @@ _MSG_READ_COLS = (_MSG_COLS + ", (SELECT s.stats FROM message_stats s "
 
 
 # Per-document sampler settings (`params`) are stored as a JSON TEXT blob, like
-# `presets.params`. ONE decode/encode pair is shared by conversations AND
-# notebooks so the two never branch into separate copies of the same logic.
+# `presets.params`.
 
 def _decode_params(d: dict) -> dict:
-    """JSON-decode the ``params`` blob on a conversation/notebook row dict."""
+    """JSON-decode the ``params`` blob on a conversation/preset row dict."""
     try:
         d["params"] = orjson.loads(d["params"]) if d.get("params") else {}
     except (orjson.JSONDecodeError, TypeError):
@@ -856,8 +840,8 @@ def _touch_conversation(conn, conv_id: str, now: str) -> None:
 async def list_conversations(db: Store) -> list[dict]:
     """Return all conversations ordered by updated_at desc.
 
-    Excludes system_prompt and params for efficiency -- same reason
-    list_notebooks excludes content. Fetch one conversation to get either.
+    Excludes system_prompt and params for efficiency. Fetch one conversation
+    to get either.
     """
     def op(conn):
         rows = conn.execute(
@@ -1396,132 +1380,6 @@ async def replace_tail_with_update(
         raw.update(col_updates, updated_at=now)
         return _message_row_to_dict(_MSG_READ_NAMES, [raw[k] for k in _MSG_READ_NAMES])
 
-    return await db.run(op)
-
-
-# ---------------------------------------------------------------------------
-# Notebook CRUD
-# ---------------------------------------------------------------------------
-
-_NB_NAMES = ["id", "title", "content", "system_prompt", "model_id", "params", "applied_preset_id", "created_at", "updated_at"]
-_NB_LIST_NAMES = ["id", "title", "system_prompt", "model_id", "applied_preset_id", "created_at", "updated_at"]
-_NB_COLS = ", ".join(_NB_NAMES)
-_NB_LIST_COLS = ", ".join(_NB_LIST_NAMES)
-
-
-async def list_notebooks(db: Store) -> list[dict]:
-    """Return all notebooks ordered by updated_at desc. Excludes content for efficiency."""
-    def op(conn):
-        rows = conn.execute(
-            f"SELECT {_NB_LIST_COLS} FROM notebooks ORDER BY updated_at DESC"
-        ).fetchall()
-        return [dict(zip(_NB_LIST_NAMES, r)) for r in rows]
-    return await db.run(op)
-
-
-async def get_notebook(db: Store, notebook_id: str) -> dict | None:
-    """Return a notebook or None."""
-    def op(conn):
-        row = conn.execute(
-            f"SELECT {_NB_COLS} FROM notebooks WHERE id = ?", (notebook_id,)
-        ).fetchone()
-        if not row:
-            return None
-        nb = _decode_params(dict(zip(_NB_NAMES, row)))
-        nb["system_media"] = _read_system_media(conn, "notebook", notebook_id)
-        return nb
-    return await db.run(op)
-
-
-async def create_notebook(
-    db: Store,
-    *,
-    title: str = "Untitled",
-    content: str = "",
-    system_prompt: str | None = None,
-    system_media: list[dict] | None = None,
-    model_id: str | None = None,
-    params: dict | None = None,
-    applied_preset_id: str | None = None,
-) -> dict:
-    """Create a new notebook and return it.
-
-    ``applied_preset_id`` at creation: same new-document preset inheritance
-    contract as ``create_conversation``."""
-    nb_id = new_id()
-    now = _now_iso()
-    params = params or {}
-    params_json = _encode_params(params)
-    norm_media = normalize_system_media(system_media)
-    def op(conn):
-        conn.execute(
-            "INSERT INTO notebooks (id, title, content, system_prompt, model_id, params, applied_preset_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (nb_id, title, content, system_prompt, model_id, params_json, applied_preset_id, now, now),
-        )
-        return _write_system_media(conn, "notebook", nb_id, norm_media, now) if norm_media else []
-    stored_media = await db.run(op)
-    return {
-        "id": nb_id, "title": title, "content": content,
-        "system_prompt": system_prompt, "system_media": stored_media,
-        "model_id": model_id, "params": params,
-        "applied_preset_id": applied_preset_id, "created_at": now, "updated_at": now,
-    }
-
-
-async def update_notebook(
-    db: Store,
-    notebook_id: str,
-    **fields: Any,
-) -> dict | None:
-    """Update notebook fields. Returns updated notebook or None if not found.
-
-    Allowed fields include ``params`` and ``system_media``."""
-    updates = _updatable(fields, UPDATABLE_NOTEBOOK_FIELDS)
-
-    has_media_update = "system_media" in updates
-    norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
-
-    sql_updates = dict(updates)
-    if "params" in sql_updates:
-        sql_updates["params"] = _encode_params(sql_updates["params"])
-
-    now = _now_iso()
-    def op(conn):
-        row = conn.execute(
-            f"SELECT {_NB_COLS} FROM notebooks WHERE id = ?", (notebook_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        existing = _decode_params(dict(zip(_NB_NAMES, row)))
-        if sql_updates:
-            set_clause = ", ".join(f"{k}=?" for k in sql_updates)
-            values = list(sql_updates.values()) + [now, notebook_id]
-            conn.execute(f"UPDATE notebooks SET {set_clause}, updated_at=? WHERE id=?", values)
-        else:
-            conn.execute("UPDATE notebooks SET updated_at=? WHERE id=?", (now, notebook_id))
-        if has_media_update:
-            stored_media = _write_system_media(conn, "notebook", notebook_id, norm_media or [], now)
-        else:
-            stored_media = _read_system_media(conn, "notebook", notebook_id)
-        existing.update(**updates, system_media=stored_media, updated_at=now)
-        return existing
-    return await db.run(op)
-
-
-async def delete_notebook(db: Store, notebook_id: str) -> bool:
-    """Delete a notebook. Returns True if it existed."""
-    def op(conn):
-        exists = conn.execute(
-            "SELECT 1 FROM notebooks WHERE id = ?", (notebook_id,)
-        ).fetchone() is not None
-        if exists:
-            conn.execute(
-                "DELETE FROM system_media WHERE owner_kind = 'notebook' AND owner_id = ?",
-                (notebook_id,),
-            )
-            conn.execute("DELETE FROM notebooks WHERE id = ?", (notebook_id,))
-        return exists
     return await db.run(op)
 
 

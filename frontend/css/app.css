@@ -341,16 +341,17 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.875em; }
    :where() keeps the position at zero specificity, so a button that is
    positioned for its own reasons keeps that. */
 @media (hover: none) {
-  :where(.message__actions, .chat__convs-head, .notebook__list-head,
+  :where(.message__actions, .chat__convs-head,
          .drawer__head, .prompt-preview) :where(.btn--sm) { position: relative; }
-  :is(.message__actions, .chat__convs-head, .notebook__list-head,
+  :is(.message__actions, .chat__convs-head,
       .drawer__head, .prompt-preview) .btn--sm::after {
     content: '';
     position: absolute;
     inset-inline: 0;
     inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
   }
-  .message-edit__buttons .btn--sm { min-height: var(--ctrl-h-touch); }
+  .message-edit__buttons .btn--sm,
+  .sysprompt__actions .btn--sm { min-height: var(--ctrl-h-touch); }
 }
 
 .input, select, textarea {
@@ -481,9 +482,8 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
 .settings-panel summary { cursor: pointer; color: var(--ink-muted); font-size: var(--text-sm); }
 .settings-panel details > div { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
 
-/* drawer lead sections shared by chat + notebook: the preset section
-   (preset-bar.js) + the per-document system prompt (prompt-section.js's
-   createPromptSection) */
+/* drawer lead sections: the preset section (preset-bar.js) + the per-document
+   system prompt (prompt-section.js's createPromptSection) */
 .preset-section { display: flex; flex-direction: column; gap: 0.4rem; }
 /* Where the document's prompt and settings came from, and whether they still
    match (preset-bar.js provenanceText). The lead is bold and stands alone;
@@ -553,7 +553,14 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
   font-size: var(--text-sm);
   user-select: none;
 }
-.sysprompt__actions { display: flex; justify-content: flex-end; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
+.sysprompt__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
+.sysprompt--dragover,
+.preset-edit--dragover,
+.message-edit--dragover {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--r-card);
+}
 .sysprompt__media { margin-top: var(--space-2); }
 .sysprompt__thumbs {
   display: flex;
@@ -600,7 +607,16 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
   opacity: 1;
 }
 @media (hover: none) {
-  .sysprompt__thumb-rm { opacity: 1; }
+  .sysprompt__thumb-rm {
+    opacity: 1;
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  .sysprompt__thumb-rm::after {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
 }
 .sysprompt__media-note { margin-top: var(--space-1); }
 .preset-card__media { margin-top: var(--space-2); }
@@ -615,18 +631,14 @@ label { font-size: var(--text-ui); color: var(--ink-muted); }
   font-size: var(--text-ui);
   line-height: 1.5;
 }
-/* NB: no focus-visible reset here. The notebook's old copy of this input
-   suppressed the ring, borrowing the distraction-free-editor exemption that
-   belongs to the WRITING SURFACE (.notebook__content) -- but this is a
-   discrete control in the settings drawer, and chat's copy always had the
-   ring. Unifying on the ring keeps DESIGN.md section 7's rule intact:
-   the exemption is for the writing surface, not for every borderless field. */
+/* NB: no focus-visible reset here: .sysprompt-input is a discrete control in
+   the settings drawer and keeps the shared focus ring (DESIGN.md section 7). */
 
 /* a muted footnote inside a settings panel (e.g. the greedy note) */
 .settings-note { margin-top: var(--space-1); }
 
-/* applied-preset chip (chat bar, notebook row): names the preset the active
-   document is running, "(modified)" once it drifts; click opens the drawer.
+/* applied-preset chip (chat bar): names the preset the active document is
+   running, "(modified)" once it drifts; click opens the drawer.
    Brand-tint = the chosen-item fill from the selection grammar (§3). */
 .preset-chip {
   background: var(--brand-tint);
@@ -1423,11 +1435,9 @@ h1, h2, h3 { text-wrap: balance; }
    supporting browser: a long system prompt (the 35k-character case this
    branch's preset work is about) pushed the rest of the drawer off-screen,
    and editing a long message put Save/Cancel below the fold. The caps below
-   are the JS ones, and they must stay in step with autoGrow's callers.
-   .notebook__content is absent on purpose: it passes Infinity. */
+   are the JS ones, and they must stay in step with autoGrow's callers. */
 @supports (field-sizing: content) {
   .chat__composer textarea,
-  .notebook__content,
   .sysprompt-input,
   .preset-edit__prompt,
   .preset-assist__instruction,
@@ -1987,178 +1997,6 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   }
   .cfg-field > .input, .cfg-field > select { min-height: var(--ctrl-h-touch); }
   .cfg-actions .btn { min-height: var(--ctrl-h-touch); padding: 0.55rem 0.9rem; }
-}
-
-
-/* ==== page: notebook ==== */
-
-.notebook {
-  display: grid;
-  grid-template-columns: 240px 1fr;
-  height: 100%;
-  min-height: 0;
-}
-
-/* ---- sidebar (mirrors chat's conversations pane) ---- */
-
-.notebook__list-pane {
-  border-right: 1px solid var(--line);
-  background: var(--surface);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.notebook__list-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-3);
-}
-.notebook__list-head h2 { font-size: var(--text-ui); color: var(--ink-muted); font-weight: 550; }
-.notebook__list { overflow-y: auto; flex: 1; padding: 0 var(--space-2) var(--space-3); }
-
-.notebook-item {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  border-radius: var(--r-ctl);
-  padding: 0.35rem var(--space-2);
-  cursor: pointer;
-  font-size: var(--text-ui);
-  color: var(--ink-muted);
-}
-.notebook-item:where(:hover) { background: var(--surface-2); }
-.notebook-item--active { background: var(--brand-tint); color: var(--ink); }
-.notebook-item__title {
-  flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-.notebook-item__delete { visibility: hidden; }
-.notebook-item:hover .notebook-item__delete,
-.notebook-item .btn--armed { visibility: visible; }
-/* touch has no hover: the delete can't be revealed, so show it. */
-@media (hover: none) {
-  .notebook-item__delete { visibility: visible; }
-}
-
-/* ---- editor pane -- warm-minimal writing surface ---- */
-
-.notebook__editor {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-}
-
-/* toolbar only carries the mobile drawer toggle; empty (and invisible) on
-   desktop so it never reads as chrome around the writing surface. */
-.notebook__toolbar { display: none; }
-.notebook__list-toggle { display: none; }
-
-.notebook__body {
-  flex: 1;
-  overflow-y: auto;
-  min-height: 0;
-}
-
-.notebook__form {
-  max-width: 70ch;
-  margin: 0 auto;
-  padding: var(--space-6) var(--space-4) var(--space-8);
-  min-height: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
-
-.notebook__row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-.notebook__row .notebook__title { flex: 1; }
-.notebook__model { max-width: 16rem; }
-
-.notebook__title {
-  font-size: var(--text-lg);
-  font-weight: 600;
-  border: none;
-  background: none;
-  padding: var(--space-1) 0;
-}
-
-.notebook__content-wrap { flex: 1; display: flex; }
-.notebook__content {
-  flex: 1;
-  border: none;
-  background: none;
-  resize: none;
-  padding: 0;
-  font-size: 1.0625rem;
-  line-height: 1.7;
-  color: var(--ink);
-  min-height: 50vh;
-}
-/* the writing surface dominates the pane -- omit the focus ring here the
-   way a distraction-free editor would, while keeping it on every discrete
-   control (title, model select, buttons, .sysprompt-input) via the shared
-   global rule -- see the NB above .sysprompt-input for why that field no
-   longer borrows this exemption. */
-.notebook__content:focus-visible {
-  outline: none;
-}
-.notebook__content::placeholder { color: var(--ink-faint); }
-
-.notebook__actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.notebook__empty { padding: var(--space-12) var(--space-4); }
-
-.notebook__status {
-  font-family: var(--mono);
-  font-size: var(--text-sm);
-  color: var(--ink-muted);
-  padding: 0.15rem var(--space-4) 0.35rem;
-  text-align: center;
-  min-height: 1.4rem;
-}
-
-@media (max-width: 767px) {
-  .notebook { grid-template-columns: 1fr; }
-  .notebook__list-pane {
-    display: none;
-    position: fixed;
-    inset: 0 20% env(safe-area-inset-bottom, 0px) 0;
-    z-index: var(--z-drawer);
-    border-right: 1px solid var(--line-strong);
-    padding-left: env(safe-area-inset-left, 0px);   /* fixed to the left edge */
-  }
-  .notebook--list-open .notebook__list-pane { display: flex; }
-  /* Same scrim as the chat pane, for the same reason. */
-  .notebook--list-open::before {
-    content: '';
-    position: fixed;
-    inset: 0;
-    z-index: calc(var(--z-drawer) - 1);
-    background: var(--scrim);
-  }
-  .notebook__list-head {
-    padding-top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
-  }
-  .notebook__toolbar {
-    display: flex;
-    padding: 0.35rem var(--space-3) var(--space-1);
-  }
-  .notebook__list-toggle {
-    display: inline-block;
-    min-height: 40px;
-  }
-  .notebook__form { padding: var(--space-3) var(--space-3) var(--space-6); }
 }
 
 
@@ -3030,20 +2868,16 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
 /* iOS zooms the page when a focused control's text is under 16px. Last in the
    file on purpose: it has to beat the phone bar's own sizes above, which sit
    at the same specificity. Not `maximum-scale=1`, which blocks pinch-zoom.
-   The rule only ever raises a size: .notebook__title is an .input that is
-   already larger, so it is excluded rather than pulled down. A field with its
-   own class and size (.cfg-tmpl__body) has to be named, because a bare
-   `textarea` loses to any class. max(), not a bare 16px: 16px is the floor
-   that stops the zoom, and above it a field follows the root like the text
-   around it (the block above). tests/e2e/run.mjs holds the floor for the chat
-   fields; the follows-the-root half has had no check since v2.0.281. */
+   A field with its own class and size (.cfg-tmpl__body) has to be named,
+   because a bare `textarea` loses to any class. max(), not a bare 16px: 16px
+   is the floor that stops the zoom, and above it a field follows the root
+   like the text around it (the block above). tests/e2e/run.mjs holds the
+   floor for the chat fields; the follows-the-root half has had no check since
+   v2.0.281. */
 @media (pointer: coarse) {
-  .input:not(.notebook__title), select, textarea, .sysprompt-input,
+  .input, select, textarea, .sysprompt-input,
   .chat__bar > select, .chat__load-select, .chat__ctx-select, .chat__ctx-custom,
   .cfg-tmpl__body, .chat__composer textarea, .message-edit textarea {
     font-size: max(16px, 1rem);
   }
-  /* Named with its own size for the same reason .notebook__title is excluded:
-     the floor may only raise a size, and this field is set above 1rem. */
-  .notebook__content { font-size: max(16px, 1.0625rem); }
 }

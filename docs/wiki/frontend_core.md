@@ -15,7 +15,7 @@ The frontend is built on a **zero-build, vanilla JavaScript architecture** with 
 - `--check` additionally reports what npm has published, which is the only thing that will tell you these libraries have moved: they have no lockfile entry. `marked` was a major version behind before its last bump; DOMPurify was a minor.
 
 ### 1.2. Hash Routing & The No-Catch-All Rule
-Navigation occurs exclusively via the URL hash. Every link the app builds is of the form `#/chat`, `#/notebook`, `#/presets`, `#/models`, `#/perf`, `#/embeddings`, `#/audio` (the router tolerates the slashless spelling, but never emits it):
+Navigation occurs exclusively via the URL hash. Every link the app builds is of the form `#/chat`, `#/presets`, `#/models`, `#/perf`, `#/embeddings`, `#/audio` (the router tolerates the slashless spelling, but never emits it):
 - **Why No SPA Fallback?**: The backend intentionally does *not* provide a fallback route (e.g. `/{rest:path}` serving `index.html`). A catch-all destroys 404 for mistyped API routes -- a GET-only SPA fallback answers a typo'd path with 200 and a web page, and a **POST** to that same catch-all answers 405 rather than 404. The repo's contract test pins both halves.
 - **The Starlette 405 Trap**: When Starlette encounters a path catch-all matching everything, `redirect_slashes` logic fails, turning trailing slash mismatches (e.g. `POST /v1/messages/`) into **405 Method Not Allowed** instead of 307 redirects.
 - **Explicit Static Mounts**: [`frontend_static.py`](../../src/heylook_llm/frontend_static.py) registers the tree's real shape and nothing else -- `/`, `/index.html`, `/icon.svg` (also at `/favicon.ico`), `/manifest.json` and `/apple-touch-icon.png` (the Home Screen app), `/js/{rest:path}`, `/css/{rest:path}` -- each `GET`/`HEAD` only. Unknown paths 404 on every method, `/v3` and `/v2` get their gone-answer for free, and `frontend/DESIGN.md` is not served at the web root. **A new top-level asset needs a route added there.**
@@ -30,8 +30,7 @@ The application is structured around pages created via [`createPage`](../../fron
 | Page | Controller | Primary Role & API Grammar |
 | :--- | :--- | :--- |
 | **Chat** | [`chat.js`](../../frontend/js/pages/chat.js) | Full multi-turn conversation UI, system prompt editor, preset bar, attachments, thinking toggle (plus mid-stream **End thinking** control on `thinking_budget`-capable models), capability-gated **Chat Voice Mode** (composer STT dictation mic, per-reply streaming PCM16 `Speak`/`Stop` with cooperative barge-in, and Settings drawer Voice controls via [`audio-client.js`](../../frontend/js/audio-client.js)), and model selection. Beside the model picker, [`load-panel.js`](../../frontend/js/load-panel.js) renders one control per `load_setting` field (`ctx_size` via [`context-select.js`](../../frontend/js/context-select.js), and a default-first select per other field labelled `default (${setting.auto})` from `engine.settings`, e.g. `flash attn: default (on)`), staging choices for `POST /v1/admin/models/{id}/reload`. An engine chip in the bar names the selected model's runtime and opens a compact panel (runtime, context, template); on phone (`<=767px`) `button.chat__readout` shows runtime, context, cold state, cache reuse, tok/s, preset and system-prompt state in one mono line. Dispatches `heylook:chat-activity` so `app.js` keeps `.nav-item--busy` on the `Chat` nav tab when navigating away during an active generation. Drives `POST /v1/conversations/{id}/generate`. |
-| **Notebook** | [`notebook.js`](../../frontend/js/pages/notebook.js) | A single continuous text document per notebook -- one textarea, a Generate button that **continues writing** into it, its own system prompt and model select, and a notebook list. Stopping keeps the partial text. Drives stateless `POST /v1/messages`. There is no branching or side-by-side comparison. |
-| **Presets** | [`presets.js`](../../frontend/js/pages/presets.js) | Preset catalog manager with inline prompt + sampler editors, rename, duplicate, delete, JSON/Markdown/ZIP import & export ([`preset-io.js`](../../frontend/js/preset-io.js)) with per-preset checkboxes in the bulk diff review dialog, and streaming **Assist with AI** (`/v1/messages` tool loop in [`preset-assist.js`](../../frontend/js/preset-assist.js)). |
+| **Presets** | [`presets.js`](../../frontend/js/pages/presets.js) | Preset catalog manager with inline prompt + system-image (attach/paste/drop + iOS Safari clipboard `Paste image`) + sampler editors, rename, duplicate, delete, JSON/Markdown/ZIP import & export ([`preset-io.js`](../../frontend/js/preset-io.js)) with per-preset checkboxes in the bulk diff review dialog, and streaming **Assist with AI** (`/v1/messages` tool loop in [`preset-assist.js`](../../frontend/js/preset-assist.js)). |
 | **Embeddings** | [`embeddings.js`](../../frontend/js/pages/embeddings.js) | Two-mode multimodal studio backed by [`embed-kit.js`](../../frontend/js/embed-kit.js) and `POST /v1/embeddings`: **Compare** (multimodal items with inline thumbnails, task prompts, dimensions, cosine matrix, query and video-window ranking across `"fps"` fixed-rate and `"content"` 32s windows, interactive `<dialog>` window preview with sampled frame-timestamp buttons, **Send to Embedding Lab** bridge, and vector JSON export) and **Embedding Lab** (multi-configuration retrieval benchmark computing `Recall@1`, `Recall@3`, `MRR` and cosine margins on a built-in 8-case multimodal set, items imported from Compare, or a local `set.json` folder including windowed video entries). |
 | **Audio** | [`audio.js`](../../frontend/js/pages/audio.js) | Dedicated Audio Playground (`#/audio`, reached from the desktop sidebar or the phone Settings drawer) backed by [`audio-client.js`](../../frontend/js/audio-client.js) and `/v1/audio/*`: **Text-to-Speech** (model picker with `clone`/`instruct`/`prosody` badges, non-evicting Warm, split `builtin_voices`/`registered_voices` optgroups, `instruct` + dynamic `prosody_axes` and `prosody_end` trajectory sliders omitting text `instruct` automatically when prosody steers, streaming PCM16 playback with `X-Audio-Voice-Cache` readout and `DELETE /v1/requests/{id}` stop, WAV render/download, and Named Voices upload/mic-record/delete with built-in name guard) and **Speech-to-Text** (ANE-preferring model picker, 16 kHz mono WAV mic recorder or WAV upload, cancellation, and copyable transcript). |
 | **Models** | [`models.js`](../../frontend/js/pages/models.js) | Registry browser with residency ("Loaded") state, watch-folder settings (everything under a watch folder is served; a model's own settings live in its folder's `model.heylook.toml`), per-model **Configure** via the schema-driven editor, a per-row **Engine** panel rendering the engine contract through [`engine.js`](../../frontend/js/engine.js) (every setting with provenance, grouped by effect), and a danger zone. |
@@ -42,7 +41,6 @@ The application is structured around pages created via [`createPage`](../../fron
 flowchart TD
     App["app.js (Hash Router)"]
     App -->|"#chat"| Chat["pages/chat.js"]
-    App -->|"#notebook"| NB["pages/notebook.js"]
     App -->|"#embeddings"| Embed["pages/embeddings.js"]
     App -->|"#audio"| Audio["pages/audio.js"]
     App -->|"#presets"| Presets["pages/presets.js"]
@@ -55,19 +53,18 @@ flowchart TD
     LoadPanel --> CtxSelect["context-select.js (GGUF Context Steps)"]
     Chat --> PresetBar["preset-bar.js (Shared Presets)"]
     Chat --> PromptSec["prompt-section.js (System Prompt Override)"]
+    Chat --> ClipMedia["clipboard-media.js (Clipboard & Drop Media)"]
     Chat --> MStream["markdown-stream.js (Incremental Renderer)"]
     Chat --> AudioClient["audio-client.js (WAV/PCM16 & /v1/audio)"]
     Chat --> Hotkeys
     Chat --> Storage
 
+    PromptSec --> ClipMedia
+    Presets --> ClipMedia
     Audio --> AudioClient
     Embed --> EmbedKit["embed-kit.js (Batching, Top-K & Metrics)"]
     Embed --> Storage
-    
-    NB --> PresetBar
-    NB --> PromptSec
-    NB --> Hotkeys
-    
+
     Presets --> Hotkeys
     Models --> ModelConfig["model-config.js (Schema-Driven Editor)"]
     Models --> Hotkeys
@@ -82,14 +79,14 @@ The frontend UI acts as an **in-memory mirror of the SQLite database**:
 iOS Safari brings a backgrounded tab back with the heap it had, and every write the page makes is **whole-value from that mirror** (prompt keystroke PUT, params PUT, preset Save snapshot) -- so a stale mirror re-plays old state over newer edits. That is why resume is an invalidation point at all.
 
 - The lifecycle edges are `createPage`'s `ctx.onHide` / `ctx.onResume`, each of which binds **both** event spellings. Never hand-wire `visibilitychange` / `pagehide` / `pageshow` in a page.
-- **Every debounced writer owns its hide flush** the way it owns its teardown flush (`prompt-section`, `bindDocumentParams` via its `onHide` argument, notebook's `scheduleSave`). Leaving it to the consumer to remember is how one shipped without.
+- **Every debounced writer owns its hide flush** the way it owns its teardown flush (`prompt-section`, `bindDocumentParams` via its `onHide` argument). Leaving it to the consumer to remember is how one shipped without.
 - **A debounced write carries its target and its payload from the moment it was scheduled.** `bindDocumentParams` records the document id and the settings bag when a setting changes and writes exactly those when its timer fires; a change on a different document flushes the write still owed first. Reading the open document and the panel at fire time sent a change to whichever document had become active inside the debounce window. The panel's typed fields commit on every `input` event (`commitAsTyped`), because `change` waits for a blur that WebKit does not produce when a button is tapped.
 - Hide flushes send with `keepalive` **and are dispatched ahead of the PUT chain** -- a request queued behind an in-flight PUT is never sent if the page unloads.
 - Resume fetches the conversation body **only when the list's `updated_at` moved**, and commits the new stamp only *after* everything it covers is adopted; otherwise one failed fetch becomes a permanent "unchanged", since nothing else ever refetches the active conversation. It never touches a live stream's rows, the prompt while its box is being typed in, or the sidebar during a rename.
 
 ### 2.3. Unified Browser Storage (`storage.js`)
 All browser-local persistence in `frontend/js/` goes through [`storage.js`](../../frontend/js/storage.js) (enforced by `tests/unit/test_frontend_storage_guard.py`):
-- **One registry (`STORAGE_REGISTRY`):** declares every `localStorage` key (`heylook.chat.draft-prompt`, `heylook.chat.last-conversation`, `heylook.notebook.draft-prompt`), along with which feature owns it and what it holds.
+- **One registry (`STORAGE_REGISTRY`):** declares every `localStorage` key (`heylook.chat.draft-prompt`, `heylook.chat.last-conversation`), along with which feature owns it and what it holds (`heylook.notebook.draft-prompt` sits in `RETIRED_KEYS` and is swept on startup).
 - **Startup sweep (`sweepRetiredStorage`):** moves renamed `localStorage` keys (`MOVED_KEYS`), removes retired `localStorage` keys (`RETIRED_KEYS`), and deletes retired `IndexedDB` databases (`RETIRED_DATABASES`: `embed-kit:media-finder` and `heylook`).
 
 ---
@@ -98,7 +95,7 @@ All browser-local persistence in `frontend/js/` goes through [`storage.js`](../.
 
 A preset is a named bundle of a system prompt (optional) and sampler parameters, in one global store (`/v1/presets`). Two surfaces touch it, and the split between them is the design:
 
-- The **settings drawer** holds what the open *document* (a conversation or a notebook) runs on. Its preset section ([`preset-bar.js`](../../frontend/js/preset-bar.js), shared by chat and notebook) says where that came from and offers the two moves between a document and the store.
+- The **settings drawer** holds what the open *conversation* runs on. Its preset section ([`preset-bar.js`](../../frontend/js/preset-bar.js)) says where that came from and offers the two moves between a conversation and the store.
 - The **Presets page** ([`pages/presets.js`](../../frontend/js/pages/presets.js), `#/presets`) is where a preset itself is edited, renamed, duplicated, imported, exported, AI-assisted, and deleted. Portable single-preset JSON/Markdown serialization, unified prompt/param diffing, and safe multi-preset ZIP export/import live in [`preset-io.js`](../../frontend/js/preset-io.js) (format-matched with [`preset_io.py`](../../src/heylook_llm/preset_io.py) and `uv run heylook presets`), idempotent manifest/directory sync lives in [`preset_sync.py`](../../src/heylook_llm/preset_sync.py) (`uv run heylook presets sync`), and the client-side `/v1/messages` tool-calling assistant loop lives in [`preset-assist.js`](../../frontend/js/preset-assist.js) (feeding staged proposals directly into the shared before/after diff review dialog). Strictly settings-only starter presets (`system_prompt = None`, enforced by unit test so user prompts never enter tracked package data) live in [`src/heylook_llm/data/presets/`](../../src/heylook_llm/data/presets) and restore into any fresh SQLite database or running server via `uv run heylook presets sync --bundled --apply` (or `import --bundled`).
 
 Three rules hold across both: what the model reads is one bag, the document's own prompt and samplers; a preset is a copy, never a link; an empty preset prompt makes no claim.
@@ -136,14 +133,14 @@ On the Presets page the thing edited is the thing on screen: an editor opens on 
 
 ### 3.5. Decoding Modifiers & Live Model Steering
 
-The frontend separates **model-level live sidecar steering** (shared by every request to a loaded MLX checkpoint) from **per-document / per-preset decoding knobs** (stored in a conversation's, notebook's, or preset's `params` bag):
+The frontend separates **model-level live sidecar steering** (shared by every request to a loaded MLX checkpoint) from **per-conversation / per-preset decoding knobs** (stored in a conversation's or preset's `params` bag):
 
 1. **Zero-Reload Model Sidecar Dials ([`model-config.js`](../../frontend/js/model-config.js))**:
    - `buildWeightPatchPanel` (shown whenever an MLX model configures `weight_patch_path`), `buildCotThermostatPanel` (when `cot_thermostat_path` is configured), and `buildPrefixSnapshotPanel` mount in **both** `#/models` (`createModelConfigEditor`) and the bottom of the Chat settings drawer (`extras()` in [`pages/chat.js`](../../frontend/js/pages/chat.js)).
    - Selecting a preset scale button (including `Off` for exact stock weights) or submitting the numeric scale input calls `PATCH /v1/admin/models/{id}` (`EFFECT_APPLIES_LIVE`), rescaling the loaded model in memory without a checkpoint reload, invalidating stale prefix caches, persisting to `model.heylook.toml`, and refreshing the Chat header chips and drawer in place.
 2. **Capability-Gated Contrast & Thinking Controls ([`settings.js`](../../frontend/js/settings.js))**:
    - **Thinking & depth** (`enable_thinking` + `reasoning_effort`, folded into one control via `bindThinkingControl`): reflects the template's detected depth levels and any `model.heylook.toml` `reasoning_effort` default, stripping `reasoning_effort` automatically when thinking is turned off.
-   - **Layer contrast / DoLa** (`layer_contrast`, gated on the `layer_contrast` capability) and **Loop contrast** (`loop_contrast`, gated on `loop_contrast`): live under **Advanced** in Chat, Notebook, and `#/presets` (and as per-arm substrate lenses in Loom via [`loom/substrates.js`](../../frontend/js/loom/substrates.js)). When thinking is active, `layer_contrast` bypasses open reasoning spans and contrasts only visible prose after thinking closes (see [providers_architecture.md §4](./providers_architecture.md#layer-contrastive-decoding-layer_contrast)). Switching to a model that lacks a capability removes the inapplicable knob via `reconcileSettings` and announces the drop.
+   - **Layer contrast / DoLa** (`layer_contrast`, gated on the `layer_contrast` capability) and **Loop contrast** (`loop_contrast`, gated on `loop_contrast`): live under **Advanced** in Chat and `#/presets` (and as per-arm substrate lenses in Loom via [`loom/substrates.js`](../../frontend/js/loom/substrates.js)). When thinking is active, `layer_contrast` bypasses open reasoning spans and contrasts only visible prose after thinking closes (see [providers_architecture.md §4](./providers_architecture.md#layer-contrastive-decoding-layer_contrast)). Switching to a model that lacks a capability removes the inapplicable knob via `reconcileSettings` and announces the drop.
 3. **Three-Point Decoding Visibility ([`engine.js`](../../frontend/js/engine.js))**:
    - **Armed header chip (`.chat__decoding-chip`)**: `activeDecodingSummary` inspects the active model's capabilities, the conversation's `layer_contrast` / `loop_contrast`, effective thinking state, and the admin row's `weight_patch_scale` / `cot_thermostat_scale`. Whenever any modifier is active, the chip appears in the Chat bar (and in the phone readout line); hovering details each active modifier, and clicking opens the settings drawer and focuses the corresponding control.
    - **Observed engine rows**: `renderEngineCompact` (Chat's engine panel) and `renderEngine` (`#/models`) display observed `weight patch` and `cot thermostat` facts alongside runtime, context, cache reuse, and speculative-decoding status.

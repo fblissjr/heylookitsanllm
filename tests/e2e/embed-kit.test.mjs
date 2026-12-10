@@ -123,6 +123,7 @@ test('storage registry enforces registered keys and sweeps retired databases', a
     ['heylook.v3.chat.draft-prompt', 'migrated draft'],
     ['heylook-v3-settings', 'stale'],
     ['heylook.loom.draft', '{"version":1}'],
+    ['heylook.notebook.draft-prompt', 'retired nb draft'],
   ]);
   globalThis.localStorage = {
     getItem: (k) => (bag.has(k) ? bag.get(k) : null),
@@ -137,17 +138,84 @@ test('storage registry enforces registered keys and sweeps retired databases', a
     assert.equal(lsRead(STORAGE_KEYS.CHAT_DRAFT_PROMPT), 'migrated draft');
     assert.equal(bag.has('heylook-v3-settings'), false);
     assert.equal(bag.has('heylook.loom.draft'), false);
+    assert.equal(bag.has('heylook.notebook.draft-prompt'), false);
+    assert.equal('NOTEBOOK_DRAFT_PROMPT' in STORAGE_KEYS, false);
     assert.deepEqual(deletedDbs, ['embed-kit:media-finder', 'heylook']);
     lsWrite(STORAGE_KEYS.CHAT_LAST_CONVERSATION, 'conv-1');
     assert.equal(lsRead(STORAGE_KEYS.CHAT_LAST_CONVERSATION), 'conv-1');
     lsWrite(STORAGE_KEYS.CHAT_LAST_CONVERSATION, '');
     assert.equal(lsRead(STORAGE_KEYS.CHAT_LAST_CONVERSATION), null);
-    lsWrite(STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT, 'nb draft');
-    assert.equal(lsRead(STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT), 'nb draft');
-    lsWrite(STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT, '');
-    assert.equal(lsRead(STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT), null);
   } finally {
     delete globalThis.localStorage;
     delete globalThis.indexedDB;
+  }
+});
+
+test('clipboard-media: extracts Safari item-only clipboard files and deduplicates ClipboardItem representations', async () => {
+  const {
+    extractDataTransferMediaFiles,
+    readClipboardMediaFiles,
+    pickPreferredClipboardType,
+  } = await import('../../frontend/js/clipboard-media.js');
+
+  // 1. Safari pasteboard shape: files=[] while items holds DataTransferItem(kind='file')
+  const rawBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+  const safariDt = {
+    files: [],
+    items: [
+      { kind: 'string', type: 'text/html', getAsFile: () => null },
+      { kind: 'file', type: 'image/png', getAsFile: () => rawBlob },
+    ],
+  };
+  const pasted = extractDataTransferMediaFiles(safariDt, { acceptMimes: ['image/'] });
+  assert.equal(pasted.length, 1);
+  assert.equal(pasted[0].type, 'image/png');
+  assert.match(pasted[0].name, /^pasted-image-1\.png$/);
+
+  // 2. SVG representations are skipped in favour of raster PNG/JPEG
+  assert.equal(
+    pickPreferredClipboardType(['image/svg+xml', 'image/jpeg', 'image/png'], ['image/']),
+    'image/png',
+  );
+  assert.equal(pickPreferredClipboardType(['image/svg+xml'], ['image/']), null);
+
+  // 3. navigator.clipboard.read() reads one preferred blob per ClipboardItem
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const pngBytes = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+  const heicBytes = new Blob([new Uint8Array([4, 5, 6])], { type: 'image/heic' });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        read: async () => [
+          {
+            types: ['text/plain', 'image/jpeg', 'image/png'],
+            getType: async (t) => {
+              assert.equal(t, 'image/png');
+              return pngBytes;
+            },
+          },
+          {
+            types: ['image/heic'],
+            getType: async (t) => {
+              assert.equal(t, 'image/heic');
+              return heicBytes;
+            },
+          },
+        ],
+      },
+    },
+  });
+  try {
+    const res = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
+    assert.equal(res.error, null);
+    assert.equal(res.empty, false);
+    assert.equal(res.files.length, 2);
+    assert.equal(res.files[0].type, 'image/png');
+    assert.equal(res.files[1].type, 'image/heic');
+    assert.equal(res.files[1].name, 'pasted-image-2.heic');
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
   }
 });

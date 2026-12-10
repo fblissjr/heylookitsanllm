@@ -1,9 +1,8 @@
 // Shared per-document system-prompt editor -- the drawer section for any
-// page whose document carries a system prompt (chat conversations,
-// notebooks). Extracted from chat.js's original per-conversation prompt
-// section, which fixed a real data-loss bug (see the commit-per-keystroke
-// comment below); this factory is now the only place that logic lives, so a
-// page can't drift from it by copy-paste.
+// page whose document carries a system prompt (chat conversations). Extracted
+// from chat.js's original per-conversation prompt section, which fixed a real
+// data-loss bug (see the commit-per-keystroke comment below); this factory is
+// now the only place that logic lives, so a page can't drift from it by copy-paste.
 //
 // adapter = {
 //   owner():                string|null  -- the document id this edit belongs to
@@ -34,9 +33,15 @@
 
 import { createEl, autoGrow, debounce, armedConfirm } from './utils.js';
 import { prepareImage, blobToBase64 } from './image-prep.js';
+import {
+  extractDataTransferMediaFiles,
+  canReadClipboardMedia,
+  readClipboardMediaFiles,
+  wireElementDropFiles,
+} from './clipboard-media.js';
 
 const normalize = (raw) => raw.trim() || null;
-const MAX_SYSTEM_IMAGES = 6;
+export const MAX_SYSTEM_IMAGES = 6;
 
 export function systemMediaPreviewSrc(block) {
   const src = block?.source;
@@ -128,21 +133,47 @@ export function createPromptSection(ctx, adapter) {
   }
   input.addEventListener('input', edited);
 
-  // ---- Optional system-prompt image strip (shared by Chat and Notebook) ----
+  // ---- Optional system-prompt image strip ----
   const hasMediaAdapter = typeof adapter.getMedia === 'function' && typeof adapter.setMedia === 'function';
   let mediaEl = null;
   let thumbsEl = null;
   let mediaNoteEl = null;
   let addMediaBtn = null;
+  let pasteMediaBtn = null;
   let mediaFileInput = null;
+
+  async function addSystemImageFiles(files) {
+    if (!hasMediaAdapter || !files?.length || adapter.owner() !== builtFor) return;
+    const canAttach = adapter.canAttachMedia ? Boolean(adapter.canAttachMedia()) : true;
+    if (!canAttach) {
+      adapter.onStatus?.('Selected model does not support system images.', true);
+      return;
+    }
+    const existing = adapter.getMedia() ?? [];
+    const added = await filesToSystemMediaBlocks(files, {
+      existingCount: existing.length,
+      onStatus: adapter.onStatus,
+      budgetTokens: adapter.getImageBudget ? adapter.getImageBudget() : null,
+      vision: adapter.getVision ? adapter.getVision() : null,
+    });
+    if (!ctx.alive || adapter.owner() !== builtFor || !added.length) return;
+    adapter.setMedia([...existing, ...added], builtFor);
+    renderMedia();
+    adapter.onEdit?.();
+  }
 
   function renderMedia() {
     if (!hasMediaAdapter || !mediaEl) return;
     const blocks = adapter.getMedia() ?? [];
     const canAttach = adapter.canAttachMedia ? Boolean(adapter.canAttachMedia()) : true;
+    const atCap = blocks.length >= MAX_SYSTEM_IMAGES;
     mediaEl.hidden = !canAttach && blocks.length === 0;
     addMediaBtn.hidden = !canAttach;
-    addMediaBtn.disabled = blocks.length >= MAX_SYSTEM_IMAGES;
+    addMediaBtn.disabled = atCap;
+    if (pasteMediaBtn) {
+      pasteMediaBtn.hidden = !canAttach;
+      pasteMediaBtn.disabled = atCap;
+    }
 
     thumbsEl.hidden = blocks.length === 0;
     thumbsEl.replaceChildren(...blocks.map((block, idx) => {
@@ -187,18 +218,7 @@ export function createPromptSection(ctx, adapter) {
     mediaFileInput.addEventListener('change', async () => {
       const files = [...(mediaFileInput.files ?? [])];
       mediaFileInput.value = '';
-      if (!files.length || adapter.owner() !== builtFor) return;
-      const existing = adapter.getMedia() ?? [];
-      const added = await filesToSystemMediaBlocks(files, {
-        existingCount: existing.length,
-        onStatus: adapter.onStatus,
-        budgetTokens: adapter.getImageBudget ? adapter.getImageBudget() : null,
-        vision: adapter.getVision ? adapter.getVision() : null,
-      });
-      if (!ctx.alive || adapter.owner() !== builtFor || !added.length) return;
-      adapter.setMedia([...existing, ...added], builtFor);
-      renderMedia();
-      adapter.onEdit?.();
+      await addSystemImageFiles(files);
     });
     addMediaBtn = createEl('button', {
       type: 'button',
@@ -206,6 +226,26 @@ export function createPromptSection(ctx, adapter) {
       title: 'Attach reference image(s) to the system prompt (sent with every turn and cached)',
     }, ['+ System image']);
     addMediaBtn.addEventListener('click', () => mediaFileInput.click());
+    if (canReadClipboardMedia()) {
+      pasteMediaBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost sysprompt__paste-media',
+        title: 'Paste copied image from clipboard into the system prompt',
+      }, ['Paste image']);
+      pasteMediaBtn.addEventListener('click', async () => {
+        const { files, empty, error } = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
+        if (!ctx.alive || adapter.owner() !== builtFor) return;
+        if (error) {
+          adapter.onStatus?.(error, true);
+          return;
+        }
+        if (empty) {
+          adapter.onStatus?.('No image found on the clipboard.', true);
+          return;
+        }
+        await addSystemImageFiles(files);
+      });
+    }
     thumbsEl = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
     mediaNoteEl = createEl('div', {
       class: 'sysprompt__media-note muted small',
@@ -256,13 +296,28 @@ export function createPromptSection(ctx, adapter) {
   // looking at" overwrote a preset with the document's prompt (2026-08-28).
   // A preset's own prompt is shown in the Apply picker and on the Presets
   // page; nothing in the drawer overwrites one any more.
-  const actionChildren = [addMediaBtn, clearBtn].filter(Boolean);
+  const actionChildren = [addMediaBtn, pasteMediaBtn, clearBtn].filter(Boolean);
   const element = createEl('details', { class: 'sysprompt', open: true }, [
     createEl('summary', {}, [adapter.label ?? 'System prompt for this document']),
     input,
     mediaEl,
     createEl('div', { class: 'sysprompt__actions' }, actionChildren),
   ].filter(Boolean));
+
+  if (hasMediaAdapter) {
+    element.addEventListener('paste', (e) => {
+      const files = extractDataTransferMediaFiles(e.clipboardData, { acceptMimes: ['image/'] });
+      if (!files.length) return;
+      e.stopPropagation();
+      const canAttach = adapter.canAttachMedia ? Boolean(adapter.canAttachMedia()) : true;
+      if (canAttach) e.preventDefault();
+      addSystemImageFiles(files);
+    });
+    wireElementDropFiles(element, {
+      dragOverClass: 'sysprompt--dragover',
+      onFiles: (files) => addSystemImageFiles(files),
+    });
+  }
 
   function setValue(value) {
     input.value = value ?? '';

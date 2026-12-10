@@ -133,6 +133,10 @@ const JPEG_QUALITY = 0.85;
 // and flat UI colours are exactly what PNG compresses well. Everything else
 // (JPEG, HEIC/HEIF off an iPhone, WebP) becomes JPEG.
 const keepsPng = (type) => type === 'image/png';
+// HEIC/HEIF off iOS Photos/Clipboard must always transcode to JPEG even when
+// already <= MAX_EDGE_PX: desktop Chrome/Firefox cannot render `image/heic`
+// thumbnails, and stdlib/Pillow on the server does not decode raw HEIC bytes.
+const requiresJpegTranscode = (type) => /^image\/hei[cf]/i.test(String(type || ''));
 
 // Decode a file to something drawable, honouring EXIF orientation.
 //
@@ -196,21 +200,24 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
     let outW = w;
     let outH = h;
     let explicitBudget = false;
+    const forceTranscode = requiresJpegTranscode(file.type);
     if (Number.isInteger(budgetTokens) && budgetTokens > 0) {
       explicitBudget = true;
       const geom = readVisionGeometry(vision);
       [outW, outH] = solveAlignedSizeForBudget(w, h, { maxTokens: budgetTokens, ...geom });
-      if (outW === w && outH === h) {
+      if (!forceTranscode && outW === w && outH === h) {
         return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
       }
     } else {
       const longest = Math.max(w, h);
-      if (longest <= MAX_EDGE_PX) {
+      if (!forceTranscode && longest <= MAX_EDGE_PX) {
         return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
       }
-      const scale = MAX_EDGE_PX / longest;
-      outW = Math.max(1, Math.round(w * scale));
-      outH = Math.max(1, Math.round(h * scale));
+      if (longest > MAX_EDGE_PX) {
+        const scale = MAX_EDGE_PX / longest;
+        outW = Math.max(1, Math.round(w * scale));
+        outH = Math.max(1, Math.round(h * scale));
+      }
     }
 
     const canvas = typeof OffscreenCanvas === 'function'
@@ -223,12 +230,13 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
     const type = keepsPng(file.type) ? 'image/png' : 'image/jpeg';
     const blob = await toBlob(canvas, type, JPEG_QUALITY);
     // In auto mode, a "downscale" that produced MORE bytes than it started with
-    // is a loss on both counts. Under an explicit token budget, keep the solved
-    // pixel dimensions so the model's vision token count actually shrinks.
-    if (!blob || (!explicitBudget && blob.size >= file.size)) {
+    // is a loss on both counts (unless we had to transcode HEIC/HEIF to JPEG).
+    // Under an explicit token budget, keep the solved pixel dimensions so the
+    // model's vision token count actually shrinks.
+    if (!blob || (!forceTranscode && !explicitBudget && blob.size >= file.size)) {
       return { blob: file, mediaType: file.type, width: w, height: h, sourceWidth: w, sourceHeight: h, resized: false };
     }
-    return { blob, mediaType: type, width: outW, height: outH, sourceWidth: w, sourceHeight: h, resized: true };
+    return { blob, mediaType: type, width: outW, height: outH, sourceWidth: w, sourceHeight: h, resized: outW !== w || outH !== h || forceTranscode };
   } catch {
     return { blob: file, mediaType: file.type, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, resized: false };
   } finally {

@@ -1,5 +1,5 @@
 // Spawn heylookllm with an ISOLATED conversation DB (HEYLOOK_DB_PATH) so the
-// suites -- which create and clear conversations/notebooks -- never touch real
+// suites -- which create and clear conversations -- never touch real
 // data. Readiness = /v1/models responds, then ONE canonical server-side call:
 // POST /v1/models/{id}/load?warm=true (loads weights + runs a 1-token
 // generation through the real generation path, paying the Metal-kernel JIT).

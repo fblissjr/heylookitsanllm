@@ -113,7 +113,7 @@ Vanilla JS, **no framework, no bundler, no build step** -- one
 v1.79.76 moved it off `/v3` and
 dropped the SPA fallback -- hash routing means the server never sees a deep
 path, so an unknown path 404s and the API keeps its 404s).
-Source of truth for conversations/notebooks/presets is the **server-side SQLite
+Source of truth for conversations and presets is the **server-side SQLite
 (WAL) store** (`db.py`); browser-local storage goes exclusively through
 `frontend/js/storage.js` (draft prompts and remembered conversation id).
 Desktop + iPhone Safari are co-primary.
@@ -136,18 +136,19 @@ js/
   preset-io.js              # portable JSON/Markdown/ZIP preset import/export, unified prompt/param diffs, and import planner (parity with src/heylook_llm/preset_io.py)
   preset-assist.js          # streaming /v1/messages Anthropic tool-calling loop for #/presets Assist with AI (stages diffs into the shared import review dialog)
   storage.js                # single localStorage/IndexedDB registry (STORAGE_REGISTRY + startup sweepRetiredStorage)
-  prompt-section.js         # shared drawer section (createPromptSection): the per-document system-prompt editor -- commits state per keystroke, debounces the PUT, flushes on blur AND on teardown; Clear (armed) writes null; used by chat + notebook
+  clipboard-media.js        # shared clipboard (`DataTransfer.items`/`files` + `navigator.clipboard.read()`) and element drag-and-drop media extraction for desktop + iOS Safari
+  prompt-section.js         # shared drawer section (createPromptSection): the per-conversation system-prompt editor -- commits state per keystroke, debounces the PUT, flushes on blur AND on teardown, supports system-image attach/paste/drop; Clear (armed) writes null
   engine.js                 # the engine contract's one reader and renderer: readFact, contextCeiling/contextRunning, renderEngine (models-page row panel: facts, later slots generically, settings grouped by effect, ui:"hidden" fields only when configured), renderEngineCompact (chat's engine chip panel)
   load-panel.js             # chat's load panel (createLoadPanel, plan W1): one control per `load_setting` field from /v1/admin/model-options beside the model select -- the context select below, and a default-first select per other field labelled with what the default is ("flash attn: default (on)"); choicesToSend() is the /reload body (null = the default)
   context-select.js         # the load panel's context-size select for the NEXT gguf load (createContextSelect): power-of-two steps up to the header's ceiling, Auto = llama-server's own sizing, rebuilt only when the model's facts move so a fresh pick survives a residency refresh
   prompt-preview.js         # "what the model will see" panel (paintPromptPreview / paintPromptPreviewError): the engine's own render verbatim with special tokens highlighted; chat's composer eye button and the editor's Preview prompt both paint through it
   markdown.js                 # the ONLY text->HTML path (marked + DOMPurify; raw HTML is SHOWN, never rendered)
   markdown-stream.js          # incremental render for a message still streaming: safe-boundary split, committed prefix, tail-only re-render (+ appendPlainText for thinking boxes)
-  image-prep.js               # staging-time resolution cap (EXIF-aware, passes small images through untouched) + blobToBase64, minted at send
-  document-writer.js          # the per-document write path shared by chat + notebook: system-prompt PUT chain and the keepalive ordering rule, applied_preset_id stamp
+  image-prep.js               # staging-time resolution cap (EXIF-aware, transcodes HEIC/HEIF to JPEG, passes small raster images through untouched) + blobToBase64, minted at send
+  document-writer.js          # the per-document write path: system-prompt PUT chain and the keepalive ordering rule, applied_preset_id stamp
   utils.js                    # createEl/debounce/autoGrow + throttleToFrame (cheap work) and throttleToInterval (painters whose cost scales with the document)
   vendor/                   # marked.esm.js, purify.es.mjs (only vendored deps)
-  pages/  chat.js  notebook.js  presets.js  models.js  perf.js  embeddings.js
+  pages/  chat.js  presets.js  models.js  perf.js  embeddings.js  audio.js
 ```
 
 Batch was dropped from v3 scope on purpose (spec §6). The backend has none either: the endpoint went in v1.79.66 and the batch internals behind it in v2.0.57.
@@ -213,7 +214,6 @@ auto-appear from template detection, no `models.toml` flag needed).
 | Page | Endpoints |
 |------|-----------|
 | chat | `/v1/conversations` CRUD, **`/v1/conversations/{id}/generate` (Messages SSE -- v1.66.0, the server-side saga; DELETE = Stop)**, `/v1/presets` CRUD, `/v1/admin/models` (residency dots + the cold-send load status; the load-cost CONFIRM was removed v1.62.3 -- cost is disclosed, only loss gates) + `load?warm=true` (the bar's Load button) |
-| notebook | `/v1/notebooks` CRUD, `/v1/messages` (v1.74.0, Phase 3b) |
 | models | `/v1/models`, `/v1/capabilities`, `/v1/admin/models` (+ `/scan-config` watch folders, `load?warm=true`/unload, `PATCH /{id}` config edit), `/v1/admin/model-options` (option schema for the Configure panel + row chips) |
 | perf | `/v1/performance/profile/`, `/v1/system/metrics` |
 | shared | `/v1/data/clear` (danger zone; presets are EXCLUDED from it -- config, not data) |

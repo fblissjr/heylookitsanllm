@@ -142,14 +142,6 @@ const ROUTES = {
   loadPresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot/load`, true],
   deletePresetSnapshot:  ['DELETE', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`],
 
-
-  // notebooks
-  listNotebooks:     ['GET', () => '/v1/notebooks'],
-  createNotebook:    ['POST', () => '/v1/notebooks', true],
-  getNotebook:       ['GET', (id) => `/v1/notebooks/${id}`],
-  updateNotebook:    ['PUT', (id) => `/v1/notebooks/${id}`, true],
-  deleteNotebook:    ['DELETE', (id) => `/v1/notebooks/${id}`],
-
   // admin models
   adminListModels:   ['GET', () => '/v1/admin/models'],
   // warm=true additionally runs a 1-token generation through the real

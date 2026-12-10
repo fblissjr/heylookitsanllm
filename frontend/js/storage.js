@@ -13,7 +13,6 @@ export const LS_PREFIX = 'heylook.';
 export const STORAGE_KEYS = Object.freeze({
   CHAT_DRAFT_PROMPT: 'chat.draft-prompt',
   CHAT_LAST_CONVERSATION: 'chat.last-conversation',
-  NOTEBOOK_DRAFT_PROMPT: 'notebook.draft-prompt',
 });
 
 // Single registry of every browser-stored key.
@@ -31,13 +30,6 @@ export const STORAGE_REGISTRY = Object.freeze([
     fullKey: `${LS_PREFIX}${STORAGE_KEYS.CHAT_LAST_CONVERSATION}`,
     feature: 'chat',
     holds: 'ID of the conversation last viewed in this browser',
-  }),
-  Object.freeze({
-    kind: 'localStorage',
-    key: STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT,
-    fullKey: `${LS_PREFIX}${STORAGE_KEYS.NOTEBOOK_DRAFT_PROMPT}`,
-    feature: 'notebook',
-    holds: 'System-prompt draft typed before any notebook exists',
   }),
 ]);
 
@@ -69,10 +61,11 @@ export function lsWrite(key, value) {
 
 // Keys this app used to write and no longer reads. Swept once at boot.
 export const RETIRED_KEYS = Object.freeze([
-  'heylook-v3-settings',    // sampler bag: de-persisted in v2.0.38
-  'heylook-v3-display',     // display prefs: removed with show_special_tokens
-  'heylook-v3-scan-paths',  // one-off scan paths: no longer remembered
-  'heylook.loom.draft',     // retired in v2.0.335: weaves stay in-memory until separate SQLite DB
+  'heylook-v3-settings',           // sampler bag: de-persisted in v2.0.38
+  'heylook-v3-display',            // display prefs: removed with show_special_tokens
+  'heylook-v3-scan-paths',         // one-off scan paths: no longer remembered
+  'heylook.loom.draft',            // retired in v2.0.335: weaves stay in-memory until separate SQLite DB
+  'heylook.notebook.draft-prompt', // retired with #/notebook removal
 ]);
 
 // Keys that were renamed, not retired: [old, new]. Moved once at boot without overwriting new data.

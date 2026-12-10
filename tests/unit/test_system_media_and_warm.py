@@ -2,7 +2,7 @@
 - Runtime template_supports_system_media probe and derived engine.vision contract
 - Native `system` content block lists on POST /v1/messages (and HTTP 400 refusal on unsupported templates)
 - POST /v1/cache/warm (system-only warm, open_final_user_turn=true, cancellation via DELETE /v1/requests/{id})
-- Additive SQLite `system_media` persistence across conversations, notebooks, presets, clone, and sparse-PATCH PUT /v1/presets/{id}
+- Additive SQLite `system_media` persistence across conversations, presets, clone, and sparse-PATCH PUT /v1/presets/{id}
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from heylook_llm.config import ChatMessage, MLXModelConfig, ModelConfig
 from heylook_llm.conversation_api import conversation_router
 from heylook_llm.conversation_generate_api import _build_chat_request, _system_media_ids_for_wire
 from heylook_llm.messages_api import messages_router
-from heylook_llm.notebook_api import notebook_router
 from heylook_llm.preset_api import preset_router
 from heylook_llm.providers.base import CacheReport, GenerationChunk, InvalidGenerationRequest
 from heylook_llm.providers.common.vlm_inputs import render_warm_prompt
@@ -436,7 +435,6 @@ def _make_store_app(store: db.Store) -> FastAPI:
     app = FastAPI()
     app.state.db = store
     app.include_router(conversation_router)
-    app.include_router(notebook_router)
     app.include_router(preset_router)
     return app
 
@@ -452,10 +450,6 @@ async def test_system_media_store_presets_sparse_patch_and_cross_owner_copy(tmp_
         img_block = {
             "type": "image",
             "source": {"type": "base64", "media_type": "image/png", "data": _TINY_PNG_B64},
-        }
-        img_block_alt = {
-            "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": _TINY_PNG_B64_ALT},
         }
 
         # 1. Create preset with system_media
@@ -513,14 +507,7 @@ async def test_system_media_store_presets_sparse_patch_and_cross_owner_copy(tmp_
         assert cloned_url.startswith(f"/v1/conversations/{cloned['id']}/system-media/")
         assert client.get(cloned_url).content == base64.b64decode(_TINY_PNG_B64)
 
-        # 6. Notebook create + system_media-only PUT + serve
-        nb = client.post("/v1/notebooks", json={"title": "Notes", "system_prompt": "Sys"}).json()
-        nb_upd = client.put(f"/v1/notebooks/{nb['id']}", json={"system_media": [img_block_alt]}).json()
-        assert len(nb_upd["system_media"]) == 1
-        nb_url = nb_upd["system_media"][0]["source"]["url"]
-        assert client.get(nb_url).content == base64.b64decode(_TINY_PNG_B64_ALT)
-
-        # 7. conversation_generate_api capability gating + dropped_media disclosure
+        # 6. conversation_generate_api capability gating + dropped_media disclosure
         conv_full = await db.get_conversation(store, conv["id"])
         assert conv_full is not None
         # Supporting model fetches and wires system image

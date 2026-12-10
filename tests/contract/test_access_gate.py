@@ -126,7 +126,6 @@ class TestRoutePopulationGate:
             "/v1/audio/speech",
             "/v1/conversations",
             "/v1/conversations/{conv_id}/generate",
-            "/v1/notebooks",
             "/v1/presets",
             "/v1/admin/models",
             "/v1/admin/config",

@@ -12,9 +12,9 @@
 //
 // Three rules this page keeps (sharp_edges.md "Presets and the system
 // prompt"):
-//   - a preset is a COPY, never a link: nothing here touches a conversation
-//     or a notebook, and none of them is read. A document started from a
-//     preset keeps what it was given
+//   - a preset is a COPY, never a link: nothing here touches a conversation,
+//     and none of them is read. A document started from a preset keeps what it
+//     was given
 //   - an empty preset prompt makes no claim: such a preset is "settings
 //     only", and blanking a stored prompt arms, because the preset stays in
 //     the list but stops carrying anything ("my preset disappeared")
@@ -34,8 +34,14 @@ import { api } from '../api.js';
 import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../utils.js';
 import { PARAM_META } from '../settings.js';
 import { registerPageHotkeys } from '../hotkeys.js';
-import { filesToSystemMediaBlocks, systemMediaPreviewSrc } from '../prompt-section.js';
+import { filesToSystemMediaBlocks, systemMediaPreviewSrc, MAX_SYSTEM_IMAGES } from '../prompt-section.js';
 import { blobToBase64 } from '../image-prep.js';
+import {
+  extractDataTransferMediaFiles,
+  canReadClipboardMedia,
+  readClipboardMediaFiles,
+  wireElementDropFiles,
+} from '../clipboard-media.js';
 import {
   buildPresetsZip,
   parsePresetInputs,
@@ -122,7 +128,7 @@ export default createPage({
     ctx.el.append(createEl('div', { class: 'presets' }, [
       createEl('h1', {}, ['Presets']),
       createEl('p', { class: 'presets__lede muted' }, [
-        'Edit, rename, duplicate, import, export and delete presets here. A conversation or notebook '
+        'Edit, rename, duplicate, import, export and delete presets here. A conversation '
         + 'keeps a copy of the preset it was started from, so nothing done here changes one that is '
         + 'already running.',
       ]),
@@ -233,7 +239,7 @@ async function load(ctx) {
   updateToolbar(ctx);
   if (!s.presets.length) {
     s.listEl.replaceChildren(createEl('div', { class: 'empty-state' }, [
-      'No presets yet. Open the settings drawer on a chat or a notebook and use Save, '
+      'No presets yet. Open the settings drawer on a chat and use Save, '
       + 'or use Import above to load JSON, Markdown, or ZIP preset files.',
     ]));
     return;
@@ -511,7 +517,48 @@ function buildEditor(ctx, preset) {
     'aria-label': `Attach system image to ${preset.name}`,
   });
   const mediaThumbs = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
+  const addMediaBtn = createEl('button', {
+    type: 'button', class: 'btn btn--sm btn--ghost sysprompt__add-media',
+    title: 'Attach reference image(s) to this preset',
+  }, ['+ System image']);
+  let pasteMediaBtn = null;
+
+  const addPresetImageFiles = async (files) => {
+    if (!files?.length) return;
+    const added = await filesToSystemMediaBlocks(files, {
+      existingCount: draftMedia.length,
+      onStatus: (text, isError) => status(ctx, text, isError),
+    });
+    if (!ctx.alive || !added.length) return;
+    draftMedia = [...draftMedia, ...added];
+    mediaDirty = true;
+    paintEditorMedia();
+  };
+
+  if (canReadClipboardMedia()) {
+    pasteMediaBtn = createEl('button', {
+      type: 'button', class: 'btn btn--sm btn--ghost sysprompt__paste-media',
+      title: 'Paste copied image from clipboard into this preset',
+    }, ['Paste image']);
+    pasteMediaBtn.addEventListener('click', async () => {
+      const { files, empty, error } = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
+      if (!ctx.alive) return;
+      if (error) {
+        status(ctx, error, true);
+        return;
+      }
+      if (empty) {
+        status(ctx, 'No image found on the clipboard.', true);
+        return;
+      }
+      await addPresetImageFiles(files);
+    });
+  }
+
   const paintEditorMedia = () => {
+    const atCap = draftMedia.length >= MAX_SYSTEM_IMAGES;
+    addMediaBtn.disabled = atCap;
+    if (pasteMediaBtn) pasteMediaBtn.disabled = atCap;
     mediaThumbs.hidden = draftMedia.length === 0;
     mediaThumbs.replaceChildren(...draftMedia.map((block, idx) => {
       const rmBtn = createEl('button', {
@@ -535,20 +582,8 @@ function buildEditor(ctx, preset) {
   mediaInput.addEventListener('change', async () => {
     const files = [...(mediaInput.files ?? [])];
     mediaInput.value = '';
-    if (!files.length) return;
-    const added = await filesToSystemMediaBlocks(files, {
-      existingCount: draftMedia.length,
-      onStatus: (text, isError) => status(ctx, text, isError),
-    });
-    if (!ctx.alive || !added.length) return;
-    draftMedia = [...draftMedia, ...added];
-    mediaDirty = true;
-    paintEditorMedia();
+    await addPresetImageFiles(files);
   });
-  const addMediaBtn = createEl('button', {
-    type: 'button', class: 'btn btn--sm btn--ghost',
-    title: 'Attach reference image(s) to this preset',
-  }, ['+ System image']);
   addMediaBtn.addEventListener('click', () => mediaInput.click());
 
   const readers = {};
@@ -606,12 +641,12 @@ function buildEditor(ctx, preset) {
     replaceCard(ctx, latest);
   });
 
-  return createEl('div', { class: 'preset-edit' }, [
+  const editorEl = createEl('div', { class: 'preset-edit' }, [
     createEl('label', { for: promptId }, ['System prompt']),
     prompt,
     createEl('div', { class: 'sysprompt__media' }, [
       mediaThumbs,
-      createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn]),
+      createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn, pasteMediaBtn].filter(Boolean)),
       mediaInput,
     ]),
     createEl('div', { class: 'muted small' }, [
@@ -624,6 +659,18 @@ function buildEditor(ctx, preset) {
     ]),
     createEl('div', { class: 'preset-edit__buttons' }, [saveBtn, cancelBtn]),
   ]);
+  editorEl.addEventListener('paste', (e) => {
+    const files = extractDataTransferMediaFiles(e.clipboardData, { acceptMimes: ['image/'] });
+    if (!files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    addPresetImageFiles(files);
+  });
+  wireElementDropFiles(editorEl, {
+    dragOverClass: 'preset-edit--dragover',
+    onFiles: (files) => addPresetImageFiles(files),
+  });
+  return editorEl;
 }
 
 async function save(ctx, preset, { openedAt, system_prompt, system_media, params }) {

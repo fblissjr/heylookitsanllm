@@ -9,12 +9,11 @@ import { mountHotkeysModal } from './hotkeys.js';
 
 const ROUTES = {
   chat:     { title: 'Chat', short: 'Chat', load: () => import('./pages/chat.js') },
-  notebook: { title: 'Notebook', short: 'Notes', load: () => import('./pages/notebook.js') },
   embeddings: { title: 'Embeddings', short: 'Embed', load: () => import('./pages/embeddings.js'), phoneNav: false },
   audio:    { title: 'Audio', short: 'Audio', load: () => import('./pages/audio.js'), phoneNav: false },
-  // Not in the phone's top nav (`phoneNav: false`): it holds the four primary
-  // destinations plus the gear beside it, and the phone reaches this page from
-  // the settings drawer's "Manage presets" link (plan_dark_mode.md Phase 3b).
+  // Not in the phone's top nav (`phoneNav: false`): the phone top bar stays
+  // focused on primary destinations plus the gear beside it, and reaches
+  // Presets from the settings drawer's "Manage presets" link.
   presets:  { title: 'Presets', short: 'Presets', load: () => import('./pages/presets.js'), phoneNav: false },
   models:   { title: 'Models', short: 'Models', load: () => import('./pages/models.js'), admin: true },
   perf:     { title: 'Performance', short: 'Perf', load: () => import('./pages/perf.js'), admin: true },

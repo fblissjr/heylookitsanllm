@@ -1,7 +1,7 @@
 # src/heylook_llm/schema/sampler_params.py
 """The stored sampler bag: a document's or a preset's `params`.
 
-Validated where it is written (conversation, notebook and preset routes), so
+Validated where it is written (conversation and preset routes), so
 the store holds only what a generation can send. Until v2.0.184 any JSON
 object was stored: an unknown key sat there doing nothing, and a value of the
 wrong type (`top_p: "high"`) was accepted and then failed every generation on

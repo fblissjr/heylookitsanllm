@@ -1,6 +1,6 @@
 """A stored `params` bag is validated where it is written (v2.0.184).
 
-Every route that writes one -- conversation, notebook and preset, create and
+Every route that writes one -- conversation and preset, create and
 update -- takes `schema.sampler_params.SamplerParams`. Before, any JSON object
 was stored: an unknown key sat there unused, and a wrong-typed value was
 accepted and then failed every generation on that document.
@@ -13,14 +13,13 @@ from httpx import ASGITransport, AsyncClient
 
 from heylook_llm import db
 from heylook_llm.conversation_api import conversation_router
-from heylook_llm.notebook_api import notebook_router
 from heylook_llm.preset_api import preset_router
 
 
 @pytest_asyncio.fixture
 async def client():
     app = FastAPI()
-    for router in (conversation_router, notebook_router, preset_router):
+    for router in (conversation_router, preset_router):
         app.include_router(router)
     app.state.db = await db.get_connection(path=":memory:")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
@@ -37,19 +36,13 @@ async def _write(client, route: str, params: dict):
         r = await client.put(f"/v1/presets/{pid}", json={"params": params})
     elif route == "conversation-create":
         r = await client.post("/v1/conversations", json={"params": params})
-    elif route == "conversation-update":
+    else:
         cid = (await client.post("/v1/conversations", json={})).json()["id"]
         r = await client.put(f"/v1/conversations/{cid}", json={"params": params})
-    elif route == "notebook-create":
-        r = await client.post("/v1/notebooks", json={"title": "t", "content": "", "params": params})
-    else:
-        nid = (await client.post("/v1/notebooks", json={"title": "t", "content": ""})).json()["id"]
-        r = await client.put(f"/v1/notebooks/{nid}", json={"params": params})
     return r.status_code, r.json()
 
 
-ROUTES = ["preset-create", "preset-update", "conversation-create",
-          "conversation-update", "notebook-create", "notebook-update"]
+ROUTES = ["preset-create", "preset-update", "conversation-create", "conversation-update"]
 
 
 @pytest.mark.unit
@@ -68,6 +61,6 @@ async def test_every_params_write_validates_the_bag(client, route):
         "temperature": 1, "enable_thinking": True, "reasoning_effort": "low",
         "thinking_budget_tokens": 3, "seed": None})
     assert status in (200, 201), body
-    if "params" in body:  # a notebook PUT answers without the document
+    if "params" in body:
         assert body["params"] == {"temperature": 1.0, "enable_thinking": True,
                                   "reasoning_effort": "low", "thinking_budget_tokens": 3}

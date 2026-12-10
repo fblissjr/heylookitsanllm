@@ -473,7 +473,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   returns a stored row carries it; a continuation replaces it with the latest run's.
 - `PUT /{id}` `{title?,model_id?,system_prompt?,system_media?,params?,applied_preset_id?}` (only set fields patched; empty→400) → updated conv
   **without messages** (asymmetric — keep your in-memory messages, don't trust PUT to return them).
-- `GET /{id}/system-media/{media_id}` (v2.0.347) → immutable stored system-image bytes (`Cache-Control: immutable`), resolved back to inline bytes by `/generate` and `/prompt` (or disclosed in `dropped_media.images` when the target model lacks `"system_media"`). Cross-owner `/v1/(conversations|notebooks|presets)/<id>/system-media/<sha>` URLs copy blobs on write so applying a preset or cloning a conversation stays self-contained.
+- `GET /{id}/system-media/{media_id}` (v2.0.347) → immutable stored system-image bytes (`Cache-Control: immutable`), resolved back to inline bytes by `/generate` and `/prompt` (or disclosed in `dropped_media.images` when the target model lacks `"system_media"`). Cross-owner `/v1/(conversations|presets)/<id>/system-media/<sha>` URLs copy blobs on write so applying a preset or cloning a conversation stays self-contained.
 - `POST /{id}/clone` (201) `{title?}` → full cloned conv incl messages and cloned media blobs.
 - `DELETE /{id}` → `{status:"deleted",id}`.
 - `POST /{id}/messages` (201) `{role,content,thinking?}` → message.
@@ -658,11 +658,6 @@ truncate→stream→persist sequences):**
   model has the `thinking_budget` capability and hides it as soon as assistant
   content begins streaming.
 
-**Notebooks** (prefix `/v1/notebooks`, no auth): `GET /` list **omits content** (includes `system_media`); `GET /{id}` full (with `system_media`);
-`POST /` `{title,content,system_prompt?,system_media?,model_id?,params?,applied_preset_id?}` (`applied_preset_id`
-at create: same v1.59.0 inheritance contract as conversations); `PUT /{id}` partial (incl content,
-`system_media`, `params`, `applied_preset_id`); `GET /{id}/system-media/{media_id}` (v2.0.347); `DELETE /{id}`.
-
 **Presets** (prefix `/v1/presets`, no auth; added v1.34.22): saved bundles of system prompt + optional `system_media` (v2.0.347) + sampler
 params, LM-Studio-style. UI-authored and expanded **client-side** (apply = copy `system_prompt` onto the
 conversation + copy non-empty `system_media` + copy `params` into the settings panel). The ONLY named-bundle system since v2.0.30
@@ -677,10 +672,10 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
 - **Preset prefix snapshots (MLX, v2.0.296):**
   - `GET /snapshots` → `{snapshots:[{preset_id,model_id,filename,tokens,layers,file_bytes,prompt_sha256,backend,cartridge,source_tokens,compression_ratio}]}` (reads safetensors headers only; `cartridge: true` plus `source_tokens` / `compression_ratio` when compiled via `heylook cartridge build`).
   - `POST /{id}/snapshot` body `{model_id}` → prefills only `{id}`'s `system_prompt` on the currently loaded MLX `model_id` (400 if no prompt or non-MLX; 409 if not loaded) and saves a managed `heylook_prefix_snapshot_v1` file under `data/prefix_snapshots/`.
-  - `POST /{id}/snapshot/load` body `{model_id}` → rehydrates an existing managed snapshot for `({id}, model_id)` into the loaded MLX model's prefix cache (404 if none; 409 if unloaded or stale). Called best-effort when applying a prompt-carrying preset in Chat/Notebook.
+  - `POST /{id}/snapshot/load` body `{model_id}` → rehydrates an existing managed snapshot for `({id}, model_id)` into the loaded MLX model's prefix cache (404 if none; 409 if unloaded or stale). Called best-effort when applying a prompt-carrying preset in Chat.
   - `DELETE /{id}/snapshot` (optional `?model_id=`) → `{status:"deleted",preset_id,removed}`.
-- **`applied_preset_id` (schema v6, added v1.39.16)** — on conversations AND
-  notebooks, the preset a document is running. Written on EXPLICIT actions
+- **`applied_preset_id` (schema v6, added v1.39.16)** — on conversations,
+  the preset a document is running. Written on EXPLICIT actions
   only: Apply and Save stamp it, Del clears it for the active document, and
   a NEW document created from the selected/stamped preset stamps at birth
   (v1.59.0 inheritance -- starting-as IS an apply).
@@ -692,7 +687,7 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
   reads as "no stamp". Note this is deliberately NOT carried inside
   `params`: that object is the sampler bag and everything in it reaches the
   model, so non-sampler state may never live there.
-- `params` (conversations, notebooks and presets, on create and update) is validated on write
+- `params` (conversations and presets, on create and update) is validated on write
   since v2.0.184 (`schema/sampler_params.py`): the keys are the request's sampler fields
   (`samplers.REQUEST_SAMPLER_FIELDS`, which `PARAM_META` in `frontend/js/settings.js` must
   match; `test_sampler_roundtrip.py` pins it) with `ChatRequest`'s types and ranges. An unknown
@@ -1104,7 +1099,7 @@ outcomes:{<outcome>:n},causes:{<cause>:n}}], resource_timeline, bottlenecks}`. T
 (v2.0.82) are token-weighted and null when no request in the hour reported them;
 `draft_acceptance` = accepted/drafted (gguf only), `draft_share` = accepted/emitted (both). `cache`
 counts only requests whose engine sent a cache report (in-memory ring buffer, lost on restart; 503/empty if analytics extra not installed).
-**Clear** `POST /v1/data/clear` (admin) → `{conversations_deleted, notebooks_deleted}`.
+**Clear** `POST /v1/data/clear` (admin) → `{conversations_deleted}`.
 **Operational config & observability logs** (admin, `src/heylook_llm/config_api.py`):
 `GET /v1/admin/config` → `{effective, stored, access:{enabled,source,source_detail,admin_token_enabled,error?}, memory_only?, error?}` (`access` reports gate state and key source, never the key),
 `PUT /v1/admin/config` body `{observability_level?, observability_retention_days?, mlx_cache_limit_gb?}` → snapshot,

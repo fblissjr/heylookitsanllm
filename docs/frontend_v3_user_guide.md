@@ -119,8 +119,8 @@ Two consequences worth internalising:
   changes save as you make them."** With no conversation open it reads
   **"The next conversation you start is created with these."**, because that
   is what the panel is then: the next conversation is created from exactly
-  what the drawer shows. It starts blank, never from the conversation (or
-  notebook) that was open before.
+  what the drawer shows. It starts blank, never from the conversation that was
+  open before.
   Selecting a different conversation replaces every value in the panel with
   that conversation's stored ones. If you had "temperature 1.3" on screen and
   you click another conversation, the 1.3 is not lost — it is still on the
@@ -144,8 +144,7 @@ model you save it on: temperature, max tokens, top-p, top-k, thinking, and the
 advanced knobs. A setting that model has no control for is not saved: a preset
 holds exactly what you saw.
 
-Presets are global. They are not per-conversation, per-model, or per-page; chat
-and the notebook share one store.
+Presets are global. They are not per-conversation, per-model, or per-page.
 
 A preset with no system prompt reads **settings only** wherever it is named.
 That is not an error state. It is a preset that carries sampler values and makes
@@ -250,8 +249,9 @@ tapped away from the field first.
 
 One card per preset, showing its settings and its own prompt.
 
-- **Edit** opens the preset's prompt and every setting in place. **Save**
-  writes that card and nothing else: no conversation or notebook changes. A
+- **Edit** opens the preset's prompt (including pasting, dragging, or attaching
+  reference system images) and every setting in place. **Save** writes that card
+  and nothing else: no conversation changes. A
   setting left as *not set* is not stored, and a setting you did not touch is
   saved exactly as it was. Every setting is offered here
   whatever model you use; one a model cannot use is removed when the preset is
@@ -277,7 +277,7 @@ One card per preset, showing its settings and its own prompt.
   matching each prompt's tone and formatting). The model inspects presets via
   `/v1/messages` tools and stages proposed updates into the same before/after
   diff review dialog — nothing is saved until you confirm.
-- **Delete** asks once, then removes the preset. Conversations and notebooks
+- **Delete** asks once, then removes the preset. Conversations
   that came from it keep their prompt and settings, because they are copies;
   their provenance line reads *No preset* from then on.
 
@@ -553,12 +553,8 @@ generation.
 
 ## 7. The other pages & keyboard shortcuts
 
-- **Notebook** — a single free-form document instead of a thread. Shares the
-  preset bar and system-prompt editor with chat, and behaves identically for
-  both.
 - **Presets** — where stored presets are edited, renamed, duplicated and
-  deleted on their own cards without touching any open conversation or
-  notebook.
+  deleted on their own cards without touching any open conversation.
 - **Models** — what is installed, what is resident, and per-model configuration.
   The fields here come from the backend, so this page grows new options
   automatically. Each row's **Engine** panel says what runs the model and
@@ -583,11 +579,11 @@ turn.
   `metrics` JSONL log viewer).
 - **Keyboard shortcuts** — press `?` anywhere outside a text field to open the
   keyboard shortcuts dialog (`Escape` or clicking outside closes it). Across
-  pages, `Cmd/Ctrl + Enter` sends a message in Chat or starts **Generate** in
-  Notebook, and `Escape` stops an active stream or closes an open bar panel,
-  prompt preview, model config panel, or preset editor.
+  pages, `Cmd/Ctrl + Enter` sends a message in Chat, and `Escape` stops an
+  active stream or closes an open bar panel, prompt preview, model config panel,
+  or preset editor.
 
-Sampler settings live per document (conversation or notebook). To inspect the
+Sampler settings live per conversation. To inspect the
 exact prompt and special tokens the model receives, use the prompt preview in
 Chat.
 
@@ -618,7 +614,7 @@ Switch to a gguf model to put an image on an assistant turn.
 **An unsaved chat template survives a reload on a desktop, but not a page
 change and not a phone.** Type a template into a model's config panel and the
 browser asks before you reload or close the tab. It does not ask when you click
-Chat or Notebook in the nav bar: the app changes pages without the browser
+another page in the nav bar: the app changes pages without the browser
 noticing, so there is no moment to ask at, and the text is gone. It does not
 ask on iOS Safari either, which does not raise that dialog reliably. The draft
 is never stored anywhere -- Save is the only thing that keeps it.
@@ -633,7 +629,7 @@ unaffected, and so is regenerating.
 **An unsaved preset edit survives a reload on a desktop, but not a page
 change and not a phone.** While a preset's editor is open on the Presets page
 the browser asks before you reload or close the tab. It does not ask when you
-click Chat or Notebook in the nav bar, and it does not ask reliably on iOS
+click another page in the nav bar, and it does not ask reliably on iOS
 Safari. The edit is stored nowhere until Save.
 
 ### Closed

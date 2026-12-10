@@ -1,6 +1,6 @@
 // Shared keyboard shortcuts across the workbench:
 // - `?` (outside editable fields): toggles the keyboard shortcuts dialog
-// - `Cmd/Ctrl + Enter`: triggers page-level submit (Chat Send / Notebook Generate)
+// - `Cmd/Ctrl + Enter`: triggers page-level submit (Chat Send)
 // - `Escape`: dismisses page-level overlays or stops an active generation when
 //   no modal dialog or settings drawer is open.
 
@@ -22,7 +22,7 @@ function isModalOpen() {
 }
 
 const SHORTCUT_ROWS = [
-  { keys: ['⌘ / Ctrl', 'Enter'], desc: 'Send message (Chat) or Generate continuation (Notebook)' },
+  { keys: ['⌘ / Ctrl', 'Enter'], desc: 'Send message (Chat)' },
   { keys: ['Enter'], desc: 'Send message in Chat composer on a keyboard (Shift + Enter for newline; Return adds a newline on touch)' },
   { keys: ['Esc'], desc: 'Stop active generation or close open drawer / panel / dialog' },
   { keys: ['?'], desc: 'Toggle this keyboard shortcuts sheet' },

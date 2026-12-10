@@ -46,6 +46,12 @@ import { streamGenerate, stopGenerate, endReasoningGenerate } from '../streaming
 import { renderMarkdown } from '../markdown.js';
 import { MarkdownStream, appendPlainText } from '../markdown-stream.js';
 import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX, IMAGE_BUDGET_PRESETS } from '../image-prep.js';
+import {
+  extractDataTransferMediaFiles,
+  canReadClipboardMedia,
+  readClipboardMediaFiles,
+  wireElementDropFiles,
+} from '../clipboard-media.js';
 import { rowThinking, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
 import { buildCotThermostatPanel, buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
@@ -1527,7 +1533,9 @@ function currentThinkingDefault(ctx) {
 
 function currentProvider(ctx) {
   const s = ctx.state;
-  return s.adminRows?.get(s.modelSelect.value)?.provider ?? null;
+  return s.adminRows?.get(s.modelSelect.value)?.provider
+    ?? currentModelRow(ctx)?.provider
+    ?? null;
 }
 
 // Whether the next reply thinks: the panel's explicit value, else the
@@ -2645,7 +2653,10 @@ function buildEditEl(ctx, msg) {
   const editVideo = editCaps.includes('video') && msg.role === 'user';
   let editFileInput = null;
   let editAttachBtn = null;
-  if (editVision || editAudio || editVideo) {
+  let editPasteBtn = null;
+  const editAcceptMimes = [editVision && 'image/', editAudio && 'audio/', editVideo && 'video/']
+    .filter(Boolean);
+  if (editAcceptMimes.length) {
     editFileInput = createEl('input', {
       type: 'file', multiple: true, hidden: true,
       accept: [editVision && 'image/*', editAudio && 'audio/*', editVideo && 'video/*']
@@ -2659,9 +2670,34 @@ function buildEditEl(ctx, msg) {
       .filter(Boolean);
     const attachLabel = `Attach ${formatList(editNames)}`;
     editAttachBtn = createEl('button', {
+      type: 'button',
       class: 'btn btn--sm btn--ghost', title: attachLabel, 'aria-label': attachLabel,
     }, ['Attach']);
     editAttachBtn.addEventListener('click', () => editFileInput.click());
+    if (canReadClipboardMedia()) {
+      const pasteLabel = `Paste ${formatList(editNames)} from clipboard`;
+      editPasteBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost message-edit__paste',
+        title: pasteLabel,
+        'aria-label': pasteLabel,
+      }, ['Paste']);
+      editPasteBtn.addEventListener('click', async () => {
+        const { files, empty, error } = await readClipboardMediaFiles({
+          acceptMimes: editAcceptMimes,
+        });
+        if (!ctx.alive) return;
+        if (error) {
+          showStatus(ctx, error, true);
+          return;
+        }
+        if (empty) {
+          showStatus(ctx, `No ${formatList(editNames)} found on the clipboard.`, true);
+          return;
+        }
+        addFiles(ctx, files, editTarget);
+      });
+    }
   }
 
   const revokeStagedMedia = () => {
@@ -2784,6 +2820,7 @@ function buildEditEl(ctx, msg) {
     createEl('button', { class: 'btn btn--sm btn--primary' }, ['Save']),
   ];
   if (editAttachBtn) buttons.push(editAttachBtn);
+  if (editPasteBtn) buttons.push(editPasteBtn);
   buttons[0].addEventListener('click', cancel);
   buttons[1].addEventListener('click', () => save(false));
   // "Preview prompt": what the editor's primary action WOULD send, rendered
@@ -2881,8 +2918,20 @@ function buildEditEl(ctx, msg) {
   editChildren.push(createEl('div', { class: 'message-edit__buttons' }, buttons));
   if (blockedNote) editChildren.push(blockedNote);
   if (previewHost) editChildren.push(previewHost);
+  const editBox = createEl('div', { class: 'message-edit' }, editChildren);
+  editBox.addEventListener('paste', (e) => {
+    const files = attachableFiles(clipboardFiles(e));
+    if (!files.length) return;
+    e.stopPropagation();
+    if (willStageAny(ctx, files, msg.role)) e.preventDefault();
+    addFiles(ctx, files, editTarget);
+  });
+  wireElementDropFiles(editBox, {
+    dragOverClass: 'message-edit--dragover',
+    onFiles: (files) => addFiles(ctx, files, editTarget),
+  });
   const el = createEl('div', { class: `message message--${msg.role}` }, [
-    createEl('div', { class: 'message-edit' }, editChildren),
+    editBox,
   ]);
   // Handover points for carryEditorDraft when this editor is rebuilt.
   el.__editMedia = editMedia;
@@ -2891,11 +2940,13 @@ function buildEditEl(ctx, msg) {
     if (!prev) return;
     editMedia.image = prev.image;
     editMedia.audio = prev.audio;
+    editMedia.video = prev.video ?? [];
     // Ownership MOVES. The outgoing editor's `cancel` closure holds this very
     // object and would revoke the object URLs this editor is now rendering
     // from, so empty it rather than trusting a flag it never reads.
     prev.image = [];
     prev.audio = [];
+    prev.video = [];
     mediaDirty = true;
     repaintEditStrip();
   };
@@ -3503,20 +3554,19 @@ function attachableFiles(files) {
 // Safari has historically populated `items` but not `files` on a paste, so
 // read both rather than picking one and being wrong on one browser.
 function clipboardFiles(e) {
-  const dt = e.clipboardData;
-  if (!dt) return [];
-  if (dt.files?.length) return [...dt.files];
-  return [...(dt.items ?? [])]
-    .filter((it) => it.kind === 'file')
-    .map((it) => it.getAsFile())
-    .filter(Boolean);
+  return extractDataTransferMediaFiles(e.clipboardData, {
+    acceptMimes: Object.values(ATTACH_KINDS).map((k) => k.mime),
+  });
 }
 
 // Would any of these files actually be staged, or will every kind be refused
-// for want of a capability? Paste needs to know BEFORE cancelling the default.
-function willStageAny(ctx, files) {
+// for want of a capability (or role constraint)? Paste needs to know BEFORE
+// cancelling the default.
+function willStageAny(ctx, files, role = 'user') {
+  if (role !== 'user' && currentProvider(ctx) === 'mlx') return false;
   const caps = currentCaps(ctx);
-  return Object.values(ATTACH_KINDS).some((k) => caps.includes(k.cap)
+  return Object.values(ATTACH_KINDS).some((k) => (k.key !== 'video' || role === 'user')
+    && caps.includes(k.cap)
     && files.some((f) => f.type.startsWith(k.mime)));
 }
 

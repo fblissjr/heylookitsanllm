@@ -194,7 +194,7 @@ function buildDangerZone(ctx) {
   const s = ctx.state;
   s.dangerResultEl = createEl('div', { class: 'models__danger-result muted small' });
   const clearBtn = armedConfirm(
-    createEl('button', { class: 'btn btn--sm btn--danger' }, ['Clear all conversations & notebooks']),
+    createEl('button', { class: 'btn btn--sm btn--danger' }, ['Clear all conversations']),
     () => clearAllData(ctx),
   );
   return createEl('section', { class: 'models__section models__danger' }, [
@@ -625,7 +625,7 @@ async function clearAllData(ctx) {
     if (!ctx.alive) return;
     clearError(ctx);
     s.dangerResultEl.textContent =
-      `Deleted ${result.conversations_deleted} conversations, ${result.notebooks_deleted} notebooks.`;
+      `Deleted ${result.conversations_deleted} conversations.`;
   } catch (err) {
     if (!ctx.alive) return;
     showError(ctx, `Clear failed: ${err.message}`);
