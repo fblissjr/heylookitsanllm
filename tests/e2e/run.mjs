@@ -1835,12 +1835,20 @@ async function main() {
           const micBtn = document.querySelector('.chat__composer button[aria-label="Dictate message"]');
           const speakBtns = document.querySelectorAll('.message__speak-btn').length;
           document.querySelector('#shell-gear-btn')?.click();
-          const hasVoiceDrawer = Boolean(document.querySelector('.chat-voice-panel'));
+          const voicePanel = document.querySelector('.chat-voice-panel');
+          if (voicePanel) voicePanel.open = true;
+          const summaryCls = voicePanel?.querySelector('summary')?.className ?? '';
+          const fieldHeights = [...(voicePanel?.querySelectorAll('.audio__field') ?? [])]
+            .map((f) => Math.round(f.getBoundingClientRect().height));
           document.querySelector('.drawer__close')?.click();
-          return { micVisible: Boolean(micBtn && !micBtn.hidden), speakBtns, hasVoiceDrawer };
+          return { micVisible: Boolean(micBtn && !micBtn.hidden), speakBtns, hasVoiceDrawer: Boolean(voicePanel), summaryCls, fieldHeights };
         });
         assert(chatVoice.micVisible, 'expected composer Mic button visible when STT model is served');
         assert(chatVoice.hasVoiceDrawer, 'expected Voice (STT / TTS) section in Chat settings drawer');
+        assert(chatVoice.summaryCls.includes('cfg-section__title'),
+          `expected Voice summary to use cfg-section__title, got "${chatVoice.summaryCls}"`);
+        assert(chatVoice.fieldHeights.length > 0 && chatVoice.fieldHeights.every((h) => h > 0 && h < 110),
+          `expected compact Voice drawer fields (<110px), got ${JSON.stringify(chatVoice.fieldHeights)}`);
       } finally {
         await page.js(() => {
           if (window.__audioOrigFetch) {
@@ -1887,19 +1895,29 @@ async function main() {
         const rect = (id) => document.getElementById(id)?.getBoundingClientRect();
         const sw = rect('shell-switcher-btn');
         const gear = rect('shell-gear-btn');
+        const qn = document.getElementById('shell-quick-nav');
         return {
           vw: window.innerWidth,
           scrollWidth: document.documentElement.scrollWidth,
           switcherH: Math.round(sw?.height ?? 0),
           gearH: Math.round(gear?.height ?? 0),
           gearW: Math.round(gear?.width ?? 0),
+          quickNavDisplayOnPhone: qn ? getComputedStyle(qn).display : 'none',
         };
       });
       assert(barMetrics.scrollWidth <= barMetrics.vw,
         `v4 shell overflowed horizontally on 390px phone: ${barMetrics.scrollWidth} > ${barMetrics.vw}`);
       assert(barMetrics.switcherH >= 44 && barMetrics.gearH >= 44 && barMetrics.gearW >= 44,
         `shell top-bar touch controls < 44px: ${JSON.stringify(barMetrics)}`);
+      assert(barMetrics.quickNavDisplayOnPhone === 'none',
+        `expected desktop quick-nav hidden on 390px phone, got ${barMetrics.quickNavDisplayOnPhone}`);
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      const desktopQuickNav = await page.js(() => ({
+        display: getComputedStyle(document.getElementById('shell-quick-nav')).display,
+        count: document.querySelectorAll('#shell-quick-nav .shell-quick-nav__link').length,
+      }));
+      assert(desktopQuickNav.display === 'flex' && desktopQuickNav.count >= 8,
+        `expected desktop quick-nav visible with >=8 applets, got ${JSON.stringify(desktopQuickNav)}`);
     });
 
     await suite.check('/loom spatial workbench mounts 50/50 split, switches views/lenses, and runs live Fork', async () => {

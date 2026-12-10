@@ -77,8 +77,11 @@ export function mountDrawer({ triggerBtn = null } = {}) {
     closeSettings();
   });
 
+  // Native close event is queued asynchronously by the browser. Guard with
+  // `!dialogEl.open` so a stale queued close from a prior Escape cannot wipe a
+  // drawer that was immediately re-opened.
   dialogEl.addEventListener('close', () => {
-    if (isOpen) finishClose();
+    if (isOpen && !dialogEl.open) finishClose({ closeDialog: false });
   });
 
   document.body.append(dialogEl);
@@ -139,26 +142,20 @@ export function openSettings(opener) {
   currentContribution()?.onOpen?.();
 }
 
-function finishClose() {
+function finishClose({ closeDialog = false } = {}) {
+  if (!isOpen) return;
   if (isEditingInDrawer()) document.activeElement.blur();
   isOpen = false;
   dialogEl.classList.remove('drawer--open');
   bodyEl.replaceChildren();
+  if (closeDialog && dialogEl.open) dialogEl.close();
   const target = lastOpener;
   lastOpener = null;
   target?.focus?.();
 }
 
 export function closeSettings() {
-  if (!isOpen) return;
-  if (isEditingInDrawer()) document.activeElement.blur();
-  isOpen = false;
-  dialogEl.classList.remove('drawer--open');
-  bodyEl.replaceChildren();
-  if (dialogEl.open) dialogEl.close();
-  const target = lastOpener;
-  lastOpener = null;
-  target?.focus?.();
+  finishClose({ closeDialog: true });
 }
 
 function render() {

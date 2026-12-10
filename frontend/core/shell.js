@@ -10,15 +10,6 @@ import { mountHotkeysModal } from '../js/hotkeys.js';
 import * as drawer from './drawer.js';
 import { createAppletSwitcher } from './switcher.js';
 
-const FALLBACK_APPLETS = [
-  { id: 'chat', title: 'Chat', short: 'Chat', group: 'create', order: 10, entry: '/applets/chat/index.js', styles: [], layout: 'workspace', keepAlive: false, requiresCapabilities: ['chat'], description: 'Streaming chat & vision' },
-  { id: 'audio', title: 'Audio', short: 'Audio', group: 'create', order: 30, entry: '/applets/audio/index.js', styles: [], layout: 'workspace', keepAlive: true, requiresCapabilities: ['tts', 'stt'], description: 'Speech synthesis & transcription' },
-  { id: 'embeddings', title: 'Embeddings', short: 'Embed', group: 'inspect', order: 20, entry: '/applets/embeddings/index.js', styles: [], layout: 'workspace', keepAlive: false, requiresCapabilities: ['embedding'], description: 'Compare & retrieval lab' },
-  { id: 'presets', title: 'Presets', short: 'Presets', group: 'system', order: 10, entry: '/applets/presets/index.js', styles: [], layout: 'workspace', keepAlive: false, requiresCapabilities: [], description: 'Prompt & sampler presets' },
-  { id: 'models', title: 'Models', short: 'Models', group: 'system', order: 20, entry: '/applets/models/index.js', styles: [], layout: 'workspace', keepAlive: false, requiresCapabilities: [], description: 'Load, warm & configure models' },
-  { id: 'perf', title: 'Performance', short: 'Perf', group: 'system', order: 30, entry: '/applets/perf/index.js', styles: [], layout: 'workspace', keepAlive: false, requiresCapabilities: [], description: 'Telemetry & observability' },
-];
-
 const loadedStyles = new Set();
 
 function ensureStyle(href) {
@@ -85,18 +76,17 @@ async function runTransition(updateDom, { animate = true } = {}) {
 }
 
 async function fetchApplets() {
-  try {
-    const res = await fetch('/v1/ui/applets', { credentials: 'same-origin', cache: 'no-cache' });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data?.applets) && data.applets.length > 0) {
-        return data.applets;
-      }
-    }
-  } catch (err) {
-    console.warn('Failed to fetch /v1/ui/applets, using fallback list', err);
+  const res = await fetch('/v1/ui/applets', { credentials: 'same-origin', cache: 'no-cache' });
+  if (res.status === 401) {
+    location.assign('/login');
+    return [];
   }
-  return FALLBACK_APPLETS;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!Array.isArray(data?.applets) || data.applets.length === 0) {
+    throw new Error('Server returned no applets');
+  }
+  return data.applets;
 }
 
 export async function mountShell() {
@@ -106,6 +96,7 @@ export async function mountShell() {
   const switcherBtn = document.getElementById('shell-switcher-btn');
   const switcherLabel = document.getElementById('shell-switcher-applet');
   const switcherBusyDot = document.getElementById('shell-switcher-busy');
+  const quickNav = document.getElementById('shell-quick-nav');
   const headerSlot = document.getElementById('shell-header-slot');
   const gearBtn = document.getElementById('shell-gear-btn');
 
@@ -115,6 +106,7 @@ export async function mountShell() {
   const busTarget = new EventTarget();
   const mountedEntries = new Map(); // keepAlive appletId -> entry
   const registry = new Map();       // appletId -> manifest
+  const quickLinks = new Map();     // appletId -> <a> in desktop quick-nav
   let applets = [];
   let activeEntry = null;
   let pendingIntent = null;
@@ -150,7 +142,37 @@ export async function mountShell() {
 
   function setAppletBusy(id, busy, label = 'streaming') {
     switcher.setBusy(id, busy, label);
+    const link = quickLinks.get(id);
+    if (link) link.classList.toggle('shell-quick-nav__link--busy', Boolean(busy));
     refreshBusyDot();
+  }
+
+  function renderQuickNav() {
+    if (!quickNav) return;
+    quickLinks.clear();
+    const nodes = [];
+    let lastGroup = null;
+    for (const a of applets) {
+      if (lastGroup !== null && a.group !== lastGroup) {
+        nodes.push(createEl('span', { class: 'shell-quick-nav__sep', 'aria-hidden': 'true' }));
+      }
+      lastGroup = a.group;
+      const link = createEl('a', {
+        class: 'shell-quick-nav__link',
+        href: `#/${a.id}`,
+        dataset: { appletId: a.id },
+      }, [a.short || a.title]);
+      quickLinks.set(a.id, link);
+      nodes.push(link);
+    }
+    quickNav.replaceChildren(...nodes);
+  }
+
+  function syncQuickNavActive(id) {
+    for (const [aid, link] of quickLinks.entries()) {
+      if (aid === id) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
   }
 
   const bus = {
@@ -258,6 +280,7 @@ export async function mountShell() {
     document.title = `${manifest.title} · heylook`;
     if (switcherLabel) switcherLabel.textContent = manifest.short || manifest.title;
     switcher.setActive(manifest.id);
+    syncQuickNavActive(manifest.id);
     drawer.setActiveApplet(manifest.id);
     refreshBusyDot();
 
@@ -346,9 +369,22 @@ export async function mountShell() {
     setAppletBusy('chat', Boolean(e.detail?.busy), 'streaming');
   });
 
-  applets = await fetchApplets();
+  try {
+    applets = await fetchApplets();
+  } catch (err) {
+    console.error('Failed to load applet catalog from /v1/ui/applets', err);
+    const retryBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Reload']);
+    retryBtn.addEventListener('click', () => location.reload());
+    main.replaceChildren(createEl('div', { class: 'error-note', role: 'alert' }, [
+      `Could not load applet catalog (${err.message}). `,
+      retryBtn,
+    ]));
+    return;
+  }
+  if (applets.length === 0) return;
   for (const a of applets) registry.set(a.id, a);
   switcher.setApplets(applets);
+  renderQuickNav();
 
   await navigate();
 }

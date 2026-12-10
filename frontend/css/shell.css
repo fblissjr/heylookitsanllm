@@ -42,8 +42,8 @@
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    min-height: 36px;
-    padding: 0.25rem var(--space-2);
+    min-height: 34px;
+    padding: 0.2rem 0.6rem;
     border: 1px solid transparent;
     border-radius: var(--r-ctl);
     background: transparent;
@@ -56,7 +56,7 @@
   }
   .shell-switcher-btn:where(:hover) {
     background: var(--surface-2);
-    border-color: var(--line);
+    border-color: var(--line-strong);
   }
   .shell-switcher-btn__sep {
     color: var(--ink-muted);
@@ -68,8 +68,7 @@
   }
   .shell-switcher-btn__caret {
     color: var(--ink-muted);
-    font-size: var(--text-xs);
-    margin-inline-start: 1px;
+    flex-shrink: 0;
   }
   .shell-switcher-btn__busy {
     width: 7px;
@@ -80,18 +79,65 @@
   }
   .shell-switcher-btn__kbd {
     display: none;
-    margin-inline-start: var(--space-1);
+    margin-inline-start: 2px;
     padding: 0.05rem 0.3rem;
     border: 1px solid var(--line);
     border-radius: 4px;
-    background: var(--bg);
+    background: var(--surface);
     color: var(--ink-muted);
     font-family: var(--mono);
     font-size: 0.7rem;
     line-height: 1.3;
   }
-  @media (pointer: fine) {
-    .shell-switcher-btn__kbd { display: inline-flex; }
+
+  /* Quiet single-row desktop applet tabs derived from /v1/ui/applets.
+     Hidden on mobile (< 900px) and whenever an applet populates #shell-header-slot. */
+  .shell-quick-nav {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin-inline-start: var(--space-2);
+  }
+  .shell-quick-nav::-webkit-scrollbar { display: none; }
+  .shell-quick-nav__sep {
+    width: 1px;
+    height: 14px;
+    background: var(--line);
+    margin-inline: var(--space-1);
+    flex-shrink: 0;
+  }
+  .shell-quick-nav__link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0.25rem 0.55rem;
+    border-radius: var(--r-ctl);
+    color: var(--ink-muted);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .shell-quick-nav__link:where(:hover) {
+    background: var(--surface-2);
+    color: var(--ink);
+    text-decoration: none;
+  }
+  .shell-quick-nav__link[aria-current="page"] {
+    background: var(--brand-tint);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .shell-quick-nav__link--busy::after {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .shell-bar__slot {
@@ -116,21 +162,49 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 36px;
-    min-height: 36px;
+    gap: 0.35rem;
+    min-width: 34px;
+    min-height: 34px;
     padding: 0 var(--space-2);
     border: 1px solid transparent;
     border-radius: var(--r-ctl);
     background: transparent;
     color: var(--ink-muted);
     font: inherit;
-    font-size: 1.05rem;
+    font-size: var(--text-ui);
     cursor: pointer;
-    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+    white-space: nowrap;
+    transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
   .shell-gear-btn:where(:hover) {
     background: var(--surface-2);
+    border-color: var(--line-strong);
     color: var(--ink);
+  }
+  .shell-gear-btn__label {
+    display: none;
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
+  @media (pointer: fine) {
+    .shell-switcher-btn,
+    .shell-gear-btn {
+      border-color: var(--line);
+      background: var(--bg);
+    }
+    .shell-switcher-btn__kbd { display: inline-flex; }
+  }
+  @media (min-width: 768px) and (pointer: fine) {
+    .shell-gear-btn {
+      padding: 0 0.65rem;
+      color: var(--ink);
+    }
+    .shell-gear-btn__label { display: inline; }
+  }
+  @media (min-width: 900px) {
+    .shell-quick-nav { display: flex; }
+    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-quick-nav { display: none; }
   }
 
   @media (pointer: coarse) {
@@ -444,7 +518,4 @@
     flex-direction: column;
     gap: var(--space-3);
   }
-
-  /* Chat no longer duplicates the shell top bar's settings gear. */
-  .chat__settings-btn { display: none; }
 }

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.381] - 2026-12-10
+
+Fix Chat Voice drawer spacing/typography, polish desktop `#shell-bar` layout, fix `<dialog>` async `close` re-open race, and prune dead/duplicated frontend code (`frontend/index.html`, `frontend/core/{drawer,shell}.js`, `frontend/css/{app,shell}.css`, `frontend/applets/loom/loom.css`, `frontend/js/{page,settings-drawer,pages/chat}.js`, `tests/e2e/run.mjs`):
+- Fixed `.chat-voice-panel` in the Chat settings drawer: switched `<details>` / `<summary>` to `cfg-section` / `cfg-section__title` so typography matches `Prefix snapshot` / `CoT thermostat`, overrode `.chat-voice-panel__body .audio__field` to `flex: 0 0 auto` (eliminating 208px vertical gaps from horizontal `flex-basis: 13rem`), and aligned `Open Audio playground` as a compact button.
+- Polished desktop chrome (`>= 900px`): replaced the tiny Unicode caret in `#shell-switcher-btn` with an inline SVG chevron and bordered pill, added a quiet `#shell-quick-nav` horizontal applet strip derived from `/v1/ui/applets` (hidden on `< 900px` mobile and whenever `#shell-header-slot` is populated), added a desktop `Settings` label beside `⚙`, and aligned `.chat__convs-head` and `.chat__bar` to a continuous 48px border.
+- Guarded `core/drawer.js`'s native `<dialog>` `close` listener with `if (isOpen && !dialogEl.open)` so a queued async `close` event from a prior `Escape` cannot clear a drawer that was immediately re-opened, and collapsed the duplicate close helpers into one `finishClose`.
+- Removed dead/duplicate/hardcoded frontend code: dropped hardcoded `FALLBACK_APPLETS` from `core/shell.js` (fail loud with Reload on `/v1/ui/applets` error), aliased `js/page.js` straight to `core/applet.js` (`createApplet as createPage`), stripped unused `mountSettingsDrawer` from `js/settings-drawer.js`, removed the always-hidden `.chat__settings-btn` button + unused `ICON_GEAR` from `chat.js` and dead `.chat__settings-btn` / `.drawer__links` / standalone Loom header CSS rules, and converted remaining `color-mix(in srgb, ...)` in `app.css` to `oklch`. Verified with 108 frontend pytest checks, 54 Node unit tests, and 43/43 Chrome CDP E2E checks.
+
 ## [2.0.380] - 2026-12-10
 
 Fold `Loom` and read-only `Steering Anatomy` into the unified v4 mobile-first Applet Platform (`frontend/applets/{loom,anatomy}/*`, `src/heylook_llm/applets/anatomy_api.py`, `src/heylook_llm/{api,frontend_static}.py`, `frontend/css/tokens.css`, `frontend/core/shell.js`, `docs/{loom.md,wiki/frontend_core.md}`, `.claude/rules/frontend.md`, `tests/`):

@@ -574,16 +574,6 @@ function buildSkeleton(ctx) {
     return send(ctx);
   });
 
-  // In-context settings entry on desktop/tablet: the sidebar-foot gear is far
-  // from the conversation, and the drawer holds chat's most-edited controls
-  // (system prompt, presets). Hidden on phone widths, where #phone-nav's gear
-  // sits right above the bar. Same singleton drawer; focus returns here.
-  const settingsBtn = createEl('button', {
-    class: 'btn btn--icon chat__settings-btn', title: 'Settings', 'aria-label': 'Open settings',
-  });
-  settingsBtn.innerHTML = ICON_GEAR;
-  settingsBtn.addEventListener('click', () => drawer.openSettings(settingsBtn));
-
   // Applied-preset chip: which preset this conversation is running (with an
   // "(modified)" suffix once it drifts). Fed by the preset bar's onIndicator;
   // clicking it opens the drawer at the preset controls.
@@ -683,7 +673,6 @@ function buildSkeleton(ctx) {
       s.engineChip,
     ]),
     createEl('div', { class: 'chat__bar-spacer' }),
-    settingsBtn,
   ]);
 
   const thread = createEl('section', { class: 'chat__thread' }, [
@@ -738,19 +727,6 @@ const ICON_PROMPT =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
   + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
-const ICON_GEAR =
-  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
-  + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-  + '<circle cx="12" cy="12" r="3"/>'
-  + '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06'
-  + 'a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09'
-  + 'a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06'
-  + 'a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09'
-  + 'a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06'
-  + 'a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09'
-  + 'a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06'
-  + 'a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09'
-  + 'a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const ICON_THINK =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
   + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1065,8 +1041,8 @@ function buildChatVoicePanel(ctx) {
     );
   }
   kids.push(createEl('a', { href: '#/audio', class: 'btn btn--sm' }, ['Open Audio playground']));
-  return createEl('details', { class: 'drawer-section chat-voice-panel' }, [
-    createEl('summary', {}, ['Voice (STT / TTS)']),
+  return createEl('details', { class: 'cfg-section chat-voice-panel' }, [
+    createEl('summary', { class: 'cfg-section__title' }, ['Voice (STT / TTS)']),
     createEl('div', { class: 'chat-voice-panel__body' }, kids),
   ]);
 }

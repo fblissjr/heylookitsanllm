@@ -60,10 +60,11 @@
           <span class="shell-switcher-btn__sep" aria-hidden="true">/</span>
           <span id="shell-switcher-applet" class="shell-switcher-btn__applet">Chat</span>
           <span id="shell-switcher-busy" class="shell-switcher-btn__busy" hidden></span>
-          <span class="shell-switcher-btn__caret" aria-hidden="true">▾</span>
+          <svg class="shell-switcher-btn__caret" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5"/></svg>
           <kbd class="shell-switcher-btn__kbd" aria-hidden="true">⌘K</kbd>
         </button>
       </nav>
+      <nav id="shell-quick-nav" class="shell-quick-nav" aria-label="Applets"></nav>
       <div id="shell-header-slot" class="shell-bar__slot"></div>
       <div class="shell-bar__actions">
         <button
@@ -72,7 +73,10 @@
           class="shell-gear-btn"
           title="Settings"
           aria-label="Open settings"
-        >⚙</button>
+        >
+          <span aria-hidden="true">⚙</span>
+          <span class="shell-gear-btn__label">Settings</span>
+        </button>
       </div>
     </header>
     <main id="main"></main>
