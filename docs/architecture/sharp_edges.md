@@ -2789,3 +2789,53 @@ Two bugs compounded:
    `prefix_cache.py`, plus `VisionFeatureCache.put` and `_HeylookGemma4Router`)
    detaches the `Slice` op with zero extra GPU bytes so any worker thread can
    restore and extend the snapshot safely.
+
+## Qwen3-TTS CustomVoice cloning and post-prefix prosody traps
+
+- **1-DoF radial shell rescale (`A1a`), never 9-speaker Procrustes (`v2.0.351`)**:
+  `Base.speaker_encoder` and `CustomVoice.codec_embedding` speaker rows already
+  share the same coordinate basis and differ only in radial L2 norm
+  (`_derive_target_speaker_norm` in `src/heylook_llm/audio_runtime.py`). Fitting
+  a full-rank rotation matrix on the handful of built-in speakers leaves almost
+  the entire embedding space unconstrained, scrambling unseen cloned voices in
+  the nullspace.
+- **Consistent `x_vector_only` across neutral and emotional clauses (`v2.0.351`)**:
+  registered cloned voices often carry `.txt` `ref_text`, and neutral
+  conversational turns send empty `instruct`. Flipping `CustomVoice` between ICL
+  (`ref_codes`) when `instruct` is empty and `x_vector_only` when `instruct` is
+  non-empty causes an audible room-tone/cadence jump between turns and
+  invalidates `TalkerPrefixCache`. `audio_worker.py` therefore routes cloned
+  voices on `CustomVoice` consistently through shell-rescaled `x_vector_only`
+  (`_heylook_speaker_embed_cache`), leaving `Base` as the pure ICL checkpoint.
+- **Why 1-token pooled `instruct_embed` fails and why `instruct` is omitted when
+  opposing `prosody` steers (`v2.0.353`, `v2.0.358`)**: `CustomVoice` consumes
+  `instruct` as a multi-token causal sequence; mean-pooling it into a single
+  vector collapses delivery back to neutral and still busts `TalkerPrefixCache`
+  on every mood change. Post-prefix mid-layer residual steering (`prosody` and
+  intra-clause `prosody_end` trajectories in `audio_runtime.py`) leaves the
+  prompt prefix untouched so mood transitions stay `TalkerPrefixCache` hits
+  (`X-Audio-Voice-Cache: prefix_hit`). However, a cached cheerful text
+  `instruct` prefix still pulls against an opposing post-prefix axis (such as
+  `whisper` or `stern`), so clients (`frontend/js/audio-client.js`,
+  `talking-head`) omit `instruct` (or encode baseline persona warmth inside
+  `prosody`) whenever `prosody` or `prosody_end` is active on non-VoiceDesign
+  models.
+- **Non-streaming `Base` ICL `speech_tokenizer.decode` transpose (`v2.0.351`)**:
+  upstream `generate_icl` passed `[B, Q, T]` codes directly to
+  `speech_tokenizer.decode`, which expects `[B, T, Q]` (unlike streaming
+  `decode_streaming`), corrupting `stream=False` ICL WAV synthesis until
+  transposed in `audio_runtime.py`.
+
+## transformers >= 5.0 `_resolve_subprocessors` vs `EmbeddingGemma2Processor`
+
+In `transformers >= 5.0`, `ProcessorMixin.from_pretrained` switched from calling
+`cls._get_arguments_from_pretrained` to `cls._resolve_subprocessors` ->
+`AutoImageProcessor.from_pretrained`, causing `mlx_vlm.load` on `EmbeddingGemma 2`
+checkpoints to fail with `ValueError: Unrecognized image processor` (`v2.0.363`).
+`_load_embedding_gemma2_tf5` in `src/heylook_llm/providers/mlx_embeddings.py`
+loads the model via `mlx_vlm.utils.load_model` and constructs
+`EmbeddingGemma2Processor` through its own `get_processor_dict` and
+`_get_arguments_from_pretrained` methods without mutating upstream classes
+(`.claude/rules/mlx.md`), gating on `hasattr(ProcessorMixin, "_resolve_subprocessors")`
+and `"from_pretrained" not in EmbeddingGemma2Processor.__dict__` so it stands
+down automatically once upstream `mlx-vlm` defines either hook.

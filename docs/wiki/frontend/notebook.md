@@ -2,6 +2,8 @@
 
 last updated: 2026-11-24
 
+> **Retired in v2.0.364:** `#/notebook` (`frontend/js/pages/notebook.js`) and `/v1/notebooks` (`src/heylook_llm/notebook_api.py`) were removed in favor of Chat and `/loom`. This flow map is retained only as historical context for the sibling 2026-11-24 pages that cross-reference it.
+
 This page maps `#/notebook` (`frontend/js/pages/notebook.js`) from mount to teardown: the notebook list, the editor and its debounced save, what the page puts in the settings drawer, generate-at-cursor over `POST /v1/messages`, and resume. It follows each flow into the shared modules the page calls and into the server handlers it relies on (`src/heylook_llm/notebook_api.py`, `src/heylook_llm/messages_api.py`). It stops at the router, the drawer shell and the preset section's sheets, which sibling pages map. The overview this sits under is `docs/wiki/frontend_core.md`; this page does not repeat it.
 
 ## Files and what each owns

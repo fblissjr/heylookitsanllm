@@ -8,19 +8,18 @@ The backend of `heylookitsanllm` is built with **FastAPI** and **Starlette**, pa
 
 The entry point [`api.py`](../../src/heylook_llm/api.py) is intended as the **application assembly hub**: business logic, route handlers and data structures live in modular route modules, and a new route belongs in one of them rather than here.
 
-**The codebase has one live exception**, worth knowing before you trust the rule: `api.py` declares `POST /v1/data/clear` inline on the app -- a destructive route that deletes all conversations, messages and notebooks. It is the only inline route in the file. `api.py`'s module docstring names this exception, along with the asset routes `frontend_static.py` registers, so the docstring and the file agree.
+**The codebase has one live exception**, worth knowing before you trust the rule: `api.py` declares `POST /v1/data/clear` inline on the app -- a destructive route that deletes all conversations and messages. It is the only inline route in the file. `api.py`'s module docstring names this exception, along with the asset routes `frontend_static.py` registers, so the docstring and the file agree.
 
 **Two ASGI gates, and no CORS.** Every request, the static frontend included, first passes the Host check ([`host_check.py`](../../src/heylook_llm/host_check.py)), the guard against DNS rebinding. It answers a Host that is an IP address, `localhost`, one of the machine's own names, or a name in heylook.toml's top-level `allowed_hosts`; anything else gets a 403 whose body names the fix. The list is read through the router's config, so a config reload changes it, and no route writes it. Immediately inside `HostCheckMiddleware` sits [`AccessGateMiddleware`](../../src/heylook_llm/auth.py): always-on (independent of any key), it attaches `Content-Security-Policy: frame-ancestors 'self'` (`+ X-Frame-Options: SAMEORIGIN`) to every HTTP response and refuses state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`, WebSockets) with `403` whenever `Sec-Fetch-Site` is `cross-site`/`same-site` or `Origin` does not match `Host` (or a recognized `X-Forwarded-Host` in `own_names`/`allowed_hosts` for `tailscale serve`); when `HEYLOOK_API_KEY` or a mode-600 `~/.heylook/api_key` (`$HEYLOOK_API_KEY_FILE`) is present (never in `heylook.toml`; managed as a plain mode-600 file via `heylookllm key [status|create|clear]`, with `create --rotate` to replace the key before re-copying it over SSH to any remote client host), it also gates every route, static asset, and SSE stream behind `x-api-key`, `Authorization: Bearer`, or a `/login` browser session cookie (`HttpOnly; SameSite=Strict`, `Secure` over HTTPS) with zero source-IP exemptions and only `EXEMPT_ROUTES` (`/health`, `/login`, and `/login`'s four static assets) unauthenticated.
 
 ```
 Route modules in src/heylook_llm/:
 ├── auth_api.py                  # Browser session sign-in & logout: GET/POST /login, POST /logout
-├── audio_api.py                 # Isolated MLX + CoreAI ANE STT, streaming PCM16 TTS, and named voices: /v1/audio/{transcriptions,speech,voices}
+├── audio_api.py                 # Isolated MLX + CoreAI ANE STT (with stateless WAV acoustics via audio_acoustics.py), streaming PCM16 TTS, and named voices: /v1/audio/{transcriptions,speech,voices}
 ├── embeddings_api.py            # Multimodal embeddings: POST /v1/embeddings
 ├── messages_api.py              # THE inference wire: POST /v1/messages
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
 ├── conversation_api.py          # Conversation & message CRUD: /v1/conversations/*
-├── notebook_api.py              # Notebook documents: /v1/notebooks/*
 ├── preset_api.py                # Preset management: /v1/presets/*
 ├── model_ops_api.py             # models_router (/v1/models list) + model_ops_router (load)
 ├── admin_api.py                 # THREE routers, all defined here:
@@ -50,7 +49,7 @@ Model *load* is deliberately not behind it -- a generate request already loads a
 ### Application Lifespan
 The FastAPI `lifespan` handler coordinates subsystem lifecycle. Note that the `ModelRouter` is **not** built here -- `server.py` constructs it and passes it in on `app.state`. Nothing is warmed *by the lifespan*; a model named with `--model-id` is pre-warmed inside the router's own construction, before the lifespan runs.
 
-1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for MLX STT/TTS models via `audio_worker.py` + `audio_runtime.py`), a [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) (non-evicting child-worker supervisor for Apple Neural Engine `.aimodel`/`.mlmodelc` speech bundles via `heylook-coreai-worker`), and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, then resolves operational settings and configures the observability spine from them (`apply_runtime_settings`). The startup telemetry record is written *after* that, so it honours the level it just resolved rather than the pre-configure default.
+1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for MLX STT/TTS models via `audio_worker.py` + `audio_runtime.py`), a [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) (non-evicting child-worker supervisor for co-resident Apple Neural Engine `.aimodel`/`.mlmodelc` speech bundles and standalone CoreML ANE `EmbeddingGemma 2` embedding bundles via `heylook-coreai-worker`), and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, then resolves operational settings and configures the observability spine from them (`apply_runtime_settings`). The startup telemetry record is written *after* that, so it honours the level it just resolved rather than the pre-configure default.
 2. **Shutdown**: `audio_router.shutdown()`, `coreai_router.shutdown()`, and `router.unload_all()` run **first and in their own `try` blocks**. The isolated MLX audio worker (`audio_worker.py`), the Swift `heylook-coreai-worker`, and any gguf `llama-server` subprocess all live in their own process groups (`start_new_session=True`, with parent-death `stdin` EOF guards on the audio/CoreAI workers), which the terminal's Ctrl-C never reaches; ordering teardown ahead of the DB close prevents multi-GB orphans reparented to PID 1. The database connection is closed next, then the snapshot task is cancelled.
 
 ---
@@ -61,7 +60,7 @@ In v1.79.66, legacy OpenAI-compatible endpoints (`/v1/chat/completions`, batch c
 
 ### 2.1. Dual-Route Architecture
 Inference is served by two distinct routes sharing a single wire grammar:
-- **`POST /v1/messages`** ([`messages_api.py`](../../src/heylook_llm/messages_api.py)): Stateless inference route conforming to Anthropic's Messages specification (including engine-neutral Anthropic `tools`, `tool_choice`, `tool_use` / `tool_result`, SSE `input_json_delta`, and `stop_reason: "tool_use"` across MLX and GGUF via [`tool_calling.py`](../../src/heylook_llm/tool_calling.py)). Used by programmatic external clients, the Notebook frontend, and `#/presets` **Assist with AI**.
+- **`POST /v1/messages`** ([`messages_api.py`](../../src/heylook_llm/messages_api.py)): Stateless inference route conforming to Anthropic's Messages specification (including engine-neutral Anthropic `tools`, `tool_choice`, `tool_use` / `tool_result`, SSE `input_json_delta`, and `stop_reason: "tool_use"` across MLX and GGUF via [`tool_calling.py`](../../src/heylook_llm/tool_calling.py)). Used by programmatic external clients, `/loom`, and `#/presets` **Assist with AI**.
 - **`POST /v1/conversations/{id}/generate`** ([`conversation_generate_api.py`](../../src/heylook_llm/conversation_generate_api.py)): State-managed generation route used by the Chat frontend. The server reads conversation history directly from SQLite, manages database persistence during generation, and terminates the SSE stream with an authoritative `heylook_saved` event containing persisted message metadata.
 
 ### 2.2. Internal `ChatRequest` Contract
@@ -111,7 +110,7 @@ The conversation set is deliberately **public** while the others are private: th
 ### 3.3. Schema Policy: No Migrations
 To maintain simplicity and prevent migration drift in a local workstation context:
 - Adding a new table uses `CREATE TABLE IF NOT EXISTS`.
-- Modifying existing table structures increments `_SCHEMA_VERSION`, which **drops and recreates** the versioned tables: `messages`, `media_blobs`, `conversations`, `notebooks`, `schema_meta`.
+- Modifying existing table structures increments `_SCHEMA_VERSION`, which **drops and recreates** the versioned tables: `message_stats`, `media_blobs`, `messages`, `conversations`, `schema_meta` (startup also drops any retired `notebooks` table and deletes orphaned `owner_kind = 'notebook'` `system_media` rows without wiping conversations or presets).
 - `presets` and `settings` are deliberately **not** in that drop list. They are versionless config -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive operations. A change to *their* schema needs its own explicit handling, not this hammer.
 
 ---

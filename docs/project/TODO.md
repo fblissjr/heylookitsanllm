@@ -2,7 +2,21 @@
 
 Cross-session task backlog organized by priority.
 
-*Last reviewed: 2026-10-30 (through v2.0.221; previous triage 2026-09-25 through v2.0.154). Every section was classed done, obsolete, open or mixed with evidence (`internal/claude/todo_triage.md`); the done and obsolete ones moved verbatim to `internal/archive/todo_closed_2026-09-25.md`. Mixed sections stay whole: their checked-off items are history kept beside the open ones.*
+*Last reviewed: 2026-12-09 (addendum & stale-item sweep at v2.0.365; prior full triage 2026-10-30 through v2.0.221 and 2026-09-25 through v2.0.154). Every section was classed done, obsolete, open or mixed with evidence (`internal/claude/todo_triage.md`); the done and obsolete ones moved verbatim to `internal/archive/todo_closed_2026-09-25.md`. Mixed sections stay whole: their checked-off items are history kept beside the open ones.*
+
+## From the 2026-12-09 Multimodal, Audio Prosody, CoreAI ANE & Steering Milestone (v2.0.346 - v2.0.364)
+
+### Soon (Host, Release & ANE Window Horizon)
+
+- [ ] **Xcode `MetalToolchain` component for C++/Metal MLX overlay rebuilds (`v2.0.352`).** `xcrun metal` currently reports missing `MetalToolchain`; run `xcodebuild -downloadComponent MetalToolchain` once before the next `uv run scripts/build_mlx.py` core `mlx` compile (pure-Python `mlx-vlm` overlay sync and the existing compiled `mlx` overlay continue working meanwhile).
+- [ ] **Combined 4-arm live `tests/smoke/run.py` (`mlx-text`, `mlx-vision`, `gguf`, `audio`) + `tests/eval/run.py` sweep.** Run on an isolated `scripts/dev_server.sh` instance when cutting the next milestone (`--arm audio` and `node tests/e2e/run.mjs` ran individually during `v2.0.358`–`v2.0.363`).
+- [ ] **Multi-bucket CoreML ANE `EmbeddingGemma2TextANE.mlmodelc` (`> 512` tokens) for longer ANE video windows.** `EmbeddingGemma2TextANE.mlmodelc` currently compiles a fixed `[1, 512, 513]` input because `EmbeddingGemma 2`'s `sliding_window = 512` makes `global_bias` exact when `T <= 512`, which clamps CoreAI ANE `video_windows.max_seconds` via `_video_windows` in `embedding_models.py`. Both `embedding_models._ane_text_max_tokens` and Swift `ANECoreMLRuntime.encodeTextAndFuse` already auto-discover `enumeratedShapes` from `metadata.json` / `MLModelDescription`; unlocking longer ANE video windows requires dynamic `:T` RoPE slicing, an explicit `sliding_window = 512` band mask on `sliding_attention` layers for `T > 512`, exporting enumerated shapes (e.g. `512` + `2048`/`4608`), and verifying `MLComputePlan` ANE residency on `T > 512` attention matrices.
+
+### Parked on Purpose (Trigger Conditions & Settled Design Constraints)
+
+- [ ] **Step 2b -- `Qwen4 -> Qwen3-TTS` clause-onset prosody ridge probe (parked after `v2.0.353` / `v2.0.358`).** Decoupled from Step 2a's LLM-agnostic `prosody` / `prosody_end` wire controls on `POST /v1/audio/speech`. Revisit only if live `talking-head` sessions expose an expressive gap that explicit mood tags, intra-clause trajectories, and X-Ray sliders cannot bridge. Constraints if built: tap **non-thinking** clause-onset residuals rather than post-`</think>`, target the 8 post-prefix `prosody_axes` floats via a tiny linear/ridge probe so `TalkerPrefixCache` stays hot and wire values remain inspectable, and pre-dump Qwen4 activations offline rather than co-loading Qwen4 + TTS during probe fitting.
+- [ ] **Step 3 Tier-2 -- Audio Conformer -> Qwen4 soft-token projector (parked after `v2.0.363`).** Skipped in favor of Tier-1: zero-Metal-contention CoreAI ANE STT running in parallel with Metal `POST /v1/cache/warm`, paired with stateless physical `acoustics` on `POST /v1/audio/transcriptions`. Feeding raw audio soft-tokens into Qwen4 on Metal would serialize STT behind Metal prefill, expand per-turn KV length, and risk ASR regressions on names and accents; revisit only if native omni-audio weights land upstream in `mlx-vlm`.
+- [ ] **Standalone `heylookitsanllm-macos` HTTP server & SwiftUI parity beyond `v2.0.251` (parked while Python `heylookllm` is primary host).** `heylook-coreai-worker` is in lockstep with `v2.0.364` for ANE STT, ANE `EmbeddingGemma 2`, and `video_windows.stride`, whereas the standalone Swift HTTP server/UI in `heylookitsanllm-macos` does not yet mirror `/v1/audio/speech` `Qwen3-TTS` prosody/voices, standalone Swift `acoustics`, or `/v1/cache/warm` + video blocks; only needed if serving directly from the standalone Swift app.
 
 ## From the 2026-12-05 Qwen4 bring-up (v2.0.300)
 
@@ -105,7 +119,7 @@ Summary of what shipped for converted Gemma 4 Dense (`31B-it`) + MoE (`26B-A4B-i
   - Added `frontend/js/hotkeys.js` (`mountHotkeysModal` + `registerPageHotkeys`) wired across `app.js`, `chat.js`, `notebook.js`, `models.js`, and `presets.js`: `Cmd/Ctrl+Enter` sends/generates, `Escape` stops an active stream or closes open bar/preview/config/editor/dialog overlays, and `?` (outside editable fields) toggles a native `<dialog class="hotkeys-dialog" closedby="any">` shortcut sheet with Safari backdrop light-dismiss fallback (`render.mjs` 109/109).
 - [ ] **5.3 `jspace` Part 2 (`docs/jspace_integration_plan.md`):**
   - Flip `jspace` analyze to chat-turn default, display special tokens, and add assistant prefill / per-token possibility-horizon inspection.
-- [ ] **5.3 Notebook Save-to-Conversations (`frontend/js/pages/notebook.js`):** add "Save to Conversations" action persisting a Notebook buffer into the shared DuckDB store (`kind: 'notebook'`) so buffers survive browser storage clears and sync across Desktop and iPhone.
+- [x] **5.3 Notebook Save-to-Conversations:** retired in `v2.0.364` alongside Notebook (`/v1/notebooks`, `#/notebook`) in favor of Chat and `/loom`.
 - [ ] **5.4 Live browser verification & expanded evaluation sets:** run `#/embeddings` Compare and Embedding Lab across audio/video and larger multimodal corpora on MLX and GGUF embedding models.
 
 ## From the 2026-11-24 frontend review (v2.0.279)
@@ -158,7 +172,7 @@ The open defects are listed one per row, with location and status, in
   and the open config editor on any action (the largest of the five, nothing
   breaks, a page rarely used on the phone); the notebook's system prompt
   typed before any notebook exists lives only in page state (it only bites
-  with zero notebooks, and the fix is another stored key).
+  with zero notebooks, and the fix is another stored key; notebook half retired in `v2.0.364`).
 - [ ] **Confirm on the phone** (v2.0.282 was checked in Chrome only): Return
   gives a newline; the tap boxes feel right on the message actions; the Load
   strip appearing for a cold model does not crowd the bar at the owner's text
@@ -207,9 +221,8 @@ is left, each with the recommendation the owner was given:
   the user's exact block order of `{"type": "text", ...}` and `{"type": "image"}`
   markers instead of hoisting all images before combined text. Verified with
   `test_vlm_inputs.py` and `scripts/vlm_parity_probe.py` on `Qwen3.5-0.8B-MLX-8bit`.
-- [ ] **Tools / function calling:** 422 until a client needs them (owner call).
-- [ ] **Notebook images:** later (owner call); audio waits for a model that
-  supports it.
+- [x] **Tools / function calling:** DONE in `v2.0.283` -- engine-neutral Anthropic `tools` / `tool_choice` / `tool_use` across MLX and GGUF (`tool_calling.py`).
+- [x] **Notebook images:** retired with Notebook in `v2.0.364` (Chat and Presets carry multimodal image, video, and audio blocks).
 
 ## From the 2026-09-26 settings session (v2.0.172 - v2.0.176)
 

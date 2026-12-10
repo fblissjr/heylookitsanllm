@@ -16,7 +16,7 @@ In addition, when serving GGUF models, the backend spawns and manages an externa
 ```mermaid
 flowchart TB
     subgraph Browser ["Client Browser (Desktop / Mobile Safari)"]
-        UI["Vanilla JS Frontend (/)<br/>Hash Routing (#chat, #notebook, etc.)"]
+        UI["Vanilla JS Frontend (/)<br/>Hash Routing (#/chat, #/audio, #/embeddings, /loom, etc.)"]
         MStream["MarkdownStream (Incremental Renderer)"]
         StoreMirror["Document & Preset In-Memory Mirror"]
     end
@@ -101,7 +101,7 @@ Generation is driven with `loop.run_in_executor`, and asyncio's **default** exec
 
 ## 4. Storage & Persistence: The SQLite (WAL) Model
 
-Application state (conversations, messages, notebook cells, presets) is persisted in a local stdlib SQLite database (`WAL` mode, `foreign_keys=ON`) at `data/conversations.db`, resolved relative to the working directory and overridable with `$HEYLOOK_DB_PATH`:
+Application state (conversations, messages, media blobs, presets) is persisted in a local stdlib SQLite database (`WAL` mode, `foreign_keys=ON`) at `data/conversations.db`, resolved relative to the working directory and overridable with `$HEYLOOK_DB_PATH`:
 
 - **One Connection, One Thread**: a single SQLite connection (`isolation_level=None`), with **every** operation -- reads included -- running on a `ThreadPoolExecutor(max_workers=1)`. That gives strict serialization (stronger than a lock: queued operations do not pile up blocking pooled threads) and keeps DB work off asyncio's shared default executor, while WAL mode permits concurrent external readers. Each operation runs in an explicit `BEGIN`/`COMMIT`/`ROLLBACK` transaction.
 - **Dynamic Field Allowlists**: To prevent SQL injection without heavyweight ORMs, database update routines use strict frozensets ([`UPDATABLE_CONVERSATION_FIELDS`](../../src/heylook_llm/db.py), etc.).
@@ -136,11 +136,12 @@ heylookitsanllm/
 │   ├── cli.py                   # Lightweight zero-MLX CLI (`heylook presets list|export|import|sync|assist`, `cartridge`)
 │   ├── auth.py                  # Server-wide ASGI access gate ($HEYLOOK_API_KEY / ~/.heylook/api_key) + optional $HEYLOOK_ADMIN_TOKEN
 │   ├── auth_api.py              # Browser session sign-in & logout (/login, /logout)
+│   ├── audio_acoustics.py       # Stateless WAV physical signal descriptors for /v1/audio/transcriptions
 │   ├── audio_models.py          # Zero-MLX STT/TTS & CoreAI ANE speech bundle recognition and voice discovery
 │   ├── audio_router.py          # Isolated non-evicting MLX audio_worker.py subprocess supervisor
 │   ├── audio_worker.py          # Child worker running mlx-audio STT (Parakeet, Nemotron, Cohere) & streaming Qwen3-TTS
 │   ├── audio_runtime.py         # Signature-guarded MLX audio runtime overlays (Parakeet, CustomVoice speaker_encoder grafting, prosody_axes steering, PreparedVoiceCache, TalkerPrefixCache & compiled code predictor)
-│   ├── coreai_router.py         # Isolated non-evicting Swift heylook-coreai-worker supervisor for ANE STT
+│   ├── coreai_router.py         # Isolated non-evicting Swift heylook-coreai-worker supervisor for ANE STT & CoreML ANE embeddings
 │   ├── providers/               # Engine provider implementations
 │   │   ├── base.py              # BaseProvider, GenerationChunk, error classes
 │   │   ├── mlx_provider.py      # MLX text & vision unified generation
@@ -160,8 +161,9 @@ heylookitsanllm/
 │       ├── model-config.js      # Schema-driven per-model admin editor
 │       ├── preset-bar.js        # Shared preset manager & prompt override guard
 │       ├── preset-io.js         # Portable JSON/Markdown/ZIP preset import/export & diffs
+│       ├── audio-client.js      # Shared WAV/PCM16 audio encoding, streaming playback & voice helpers
 │       ├── preset-assist.js     # Streaming /v1/messages tool loop for AI preset edits
-│       └── pages/               # Page controllers: chat, notebook, presets, models, perf, embeddings
+│       └── pages/               # Page controllers: chat, audio, presets, models, perf, embeddings
 ├── scripts/                     # Developer & operational automation
 │   ├── build_llama.py           # Canonical C++ builder for llama-server
 │   ├── ram_report.py            # Unified RAM & Metal working set pre-flight

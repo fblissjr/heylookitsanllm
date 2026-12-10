@@ -21,7 +21,7 @@ flow, or when something misbehaves and you need to know what ran.
 | [chat-messages.md](chat-messages.md) | The message list: rendering and node reuse, the anatomy of a row, the scroll functions, Copy, the editor and its three saves, Regenerate and Delete. |
 | [chat-model-and-settings.md](chat-model-and-settings.md) | Which model a conversation uses and how it loads, the engine chip and readout, the sampler settings from the panel to the wire, the system prompt, presets as chat uses them, and the prompt preview. |
 | [chat-attachments.md](chat-attachments.md) | Images and audio: the three ways in, every gate, image preparation, cost and Fit, how a staged file becomes a stored block, media inside the editor, and what a model switch does to each. |
-| [notebook.md](notebook.md) | The notebook page: the list, typing and the debounced save with all its flushes, Generate, Stop, and the resume sync. |
+| [notebook.md](notebook.md) | *(Retired in v2.0.364; kept for sibling cross-references)* Historical flow map of the removed `#/notebook` page. |
 | [models-and-config.md](models-and-config.md) | The Models page and the per-model config editor: load, unload and reload, the schema-driven fields, drafts and Save, the fit meter and gate, the chat-template panel, and the engine, load-panel and context-select components. |
 | [presets-and-perf.md](presets-and-perf.md) | The Presets page with import and export, and the Perf page with its observability settings and log viewer. |
 | [embeddings.md](embeddings.md) | The Embeddings page: Compare, the Embedding Lab, and every function in `embed-kit.js`. |

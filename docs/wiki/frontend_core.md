@@ -129,7 +129,7 @@ The loss this design answers was a write aimed at a preset nobody was looking at
 
 **An arm is a promise about one action**, and that is enforced in the primitive rather than in consumer wiring. `armedConfirm` takes a `target()` describing destination, payload and the stored value about to be replaced, captures it at arm time, and re-reads it on the confirming click, re-arming instead of firing if any of them moved. It cannot live in the section: the payload is the *document's* prompt, edited in a different drawer section this one gets no events from.
 
-On the Presets page the thing edited is the thing on screen: an editor opens on the preset's own stored text and knobs, and Save writes that card. It refuses a row whose `updated_at` moved after the editor opened, and arms only to empty a stored prompt. Its knob editor is built from `PARAM_META` against the preset's own bag and offers every knob. It does not reuse the drawer's sampler panel, which is a view of the module-level cache chat and notebook share.
+On the Presets page the thing edited is the thing on screen: an editor opens on the preset's own stored text and knobs, and Save writes that card. It refuses a row whose `updated_at` moved after the editor opened, and arms only to empty a stored prompt. Its knob editor is built from `PARAM_META` against the preset's own bag and offers every knob. It does not reuse the drawer's sampler panel, which is a view of the module-level settings cache used by Chat.
 
 ### 3.5. Decoding Modifiers & Live Model Steering
 
