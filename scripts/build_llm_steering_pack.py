@@ -257,7 +257,7 @@ def build_llm_steering_pack(
 
     model, processor = vlm_load(str(model_dir), lazy=False)
     tokenizer = getattr(processor, "tokenizer", processor)
-    _lm, text_model, layers, hidden_size = _resolve_text_model_and_hidden_size(model)
+    lm, text_model, layers, hidden_size = _resolve_text_model_and_hidden_size(model)
     num_layers = len(layers)
     dim = int(hidden_size or cfg_hidden_size)
     if dim <= 0 or num_layers <= 0:
@@ -305,8 +305,13 @@ def build_llm_steering_pack(
             captured.clear()
             ids, onset = _render_contrast_prompt(tokenizer, sys_prompt, user_prompt, asst_prefix)
             inp = mx.array([ids], dtype=mx.int32)
-            out = text_model(inp)
-            mx.eval(out, *captured.values())
+            make_cache = getattr(lm, "make_cache", None)
+            cache = list(make_cache()) if callable(make_cache) else None
+            if hasattr(lm, "_rope_deltas"):
+                lm._rope_deltas = None
+            out = lm(inp, cache=cache)
+            logits = getattr(out, "logits", out)
+            mx.eval(logits, *captured.values())
             means: dict[int, Any] = {}
             norms: dict[int, float] = {}
             for li in steer_layers:
@@ -419,7 +424,8 @@ def build_llm_steering_pack(
             layer_obj.__class__ = orig_cls
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_st = out_dir / f".model.safetensors.tmp.{os.getpid()}"
+    # mx.save_safetensors appends ".safetensors" unless the path already ends with it.
+    tmp_st = out_dir / f".model.tmp.{os.getpid()}.safetensors"
     metadata = {
         "format": STEERING_AXES_FORMAT,
         "base_model_type": model_type,

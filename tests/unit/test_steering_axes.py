@@ -517,3 +517,89 @@ def test_gguf_refusal_and_conversation_generate_axis_filtering():
     )
     assert built_unsteered.steering is None
 
+
+def test_builder_cli_build_passes_fresh_cache_and_writes_safetensors_atomically(tmp_path, monkeypatch):
+    mx = pytest.importorskip("mlx.core", exc_type=ImportError)
+    import sys
+
+    repo_scripts = Path(__file__).resolve().parents[2] / "scripts"
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+    import build_llm_steering_pack as cli
+    import mlx_vlm.utils as vlm_utils
+
+    model_dir = _write_fake_mlx_checkpoint_and_pack(
+        tmp_path / "Qwen4-Synthetic",
+        model_type="qwen4_moe_text",
+        hidden_size=4,
+        num_layers=6,
+        with_pack=False,
+    )
+
+    class _CacheRequiringLayer:
+        def __call__(self, x, cache=None):
+            assert cache is not None and len(cache) == 6
+            return x
+
+    class _FakeLM:
+        def __init__(self):
+            self.args = SimpleNamespace(hidden_size=4, hc_count=4, vocab_size=32)
+            self.config = self.args
+            self._rope_deltas = "stale"
+            self.cache_calls = 0
+            self.model = SimpleNamespace(
+                args=self.args,
+                layers=[_CacheRequiringLayer() for _ in range(6)],
+                hyper_connection_mixer=object(),
+            )
+
+        def make_cache(self):
+            self.cache_calls += 1
+            return [SimpleNamespace(offset=0) for _ in range(6)]
+
+        def __call__(self, inp, cache=None):
+            assert cache is not None
+            assert self._rope_deltas is None
+            b, t = inp.shape
+            # Signal varies slightly with token ids so contrastive means are non-zero.
+            base = (inp.astype(mx.float32)[..., None] * 0.05) + mx.array(
+                [[[1.0, 0.5, -0.25, 0.75]]], dtype=mx.float32
+            )
+            h = mx.tile(base, (1, 1, 4))
+            for layer in self.model.layers:
+                h = layer(h, cache=cache)
+            return SimpleNamespace(logits=h)
+
+    class _FakeTok:
+        def apply_chat_template(self, messages, **_kwargs):
+            return "|".join(f"{m['role']}:{m['content']}" for m in messages) + "|assistant:"
+
+        def encode(self, text, add_special_tokens=False):
+            return [1 + (ord(ch) % 20) for ch in text[:24]]
+
+    fake_lm = _FakeLM()
+    fake_model = SimpleNamespace(config=fake_lm.args, language_model=fake_lm)
+    monkeypatch.setattr(vlm_utils, "load", lambda *_a, **_kw: (fake_model, SimpleNamespace(tokenizer=_FakeTok())))
+
+    result = cli.build_llm_steering_pack(
+        model_dir,
+        axes_contrasts={"warm": ("Be warm.", "Be cold.")},
+        layer_band=(0.50, 0.85),
+        max_steered_layers=2,
+        overwrite=True,
+    )
+    assert result["status"] == "built"
+    assert result["hc_count"] == 4
+    assert fake_lm.cache_calls > 0
+
+    pack_dir = model_dir / "steering_axes"
+    assert (pack_dir / "model.safetensors").is_file()
+    assert (pack_dir / "config.json").is_file()
+    assert not list(pack_dir.glob(".model.tmp.*"))
+
+    status = cli.inspect_llm_steering_status(model_dir)
+    assert status["supports_steering"] is True
+    assert status["steering_source"] == "sidecar"
+    assert status["engine_steering"]["axes"] == ["warm"]
+
+

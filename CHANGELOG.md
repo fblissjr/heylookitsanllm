@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.371] - 2026-12-09
+
+Fix two defects in `scripts/build_llm_steering_pack.py --build` found on its first real-weights run (`Qwen4-35B-A3B-MLX-8bit-e4bit`), add regression coverage, and record the first live steering verification (`scripts/build_llm_steering_pack.py`, `tests/unit/test_steering_axes.py`, `docs/project/CURRENT.md`):
+- The contrastive capture called the inner decoder without a KV cache, which Qwen4's attention requires; it now calls `lm(inp, cache=cache)` with a fresh `make_cache()` cache and resets `lm._rope_deltas`, matching the B=1 runner.
+- `mx.save_safetensors` appends `.safetensors` to a path that lacks it, so the atomic temp file was written under a different name than the one renamed; the temp path now ends in `.safetensors`.
+- Added `test_builder_cli_build_passes_fresh_cache_and_writes_safetensors_atomically` in `tests/unit/test_steering_axes.py` pinning both fixes.
+
 ## [2.0.370] - 2026-12-09
 
 Fix defects found by an independent end-to-end verification of the v2.0.356 - v2.0.362 steering work (`src/heylook_llm/providers/common/{cot_thermostat,weight_patch}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/{preset_api,preset_sync}.py`, `frontend/js/pages/presets.js`, `docs/sampling_and_steering_recipes.md`, `docs/wiki/frontend/{chat-model-and-settings,models-and-config}.md`, `tests/unit/{test_cot_thermostat,test_preset_sync}.py`):
