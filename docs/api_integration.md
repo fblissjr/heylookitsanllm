@@ -71,7 +71,10 @@ Four slots a client reads directly:
   resolved `heylook_steering_axes_v1` pack (`<model_dir>/steering_axes/`
   `"sidecar"` or architecture- and dimension-matched `"sibling"`), in which case
   the row advertises `"steering"` in `capabilities` and reports
-  `{source, pack: "steering_axes/model.safetensors", axes: [...], min_weight: -2.0, max_weight: 2.0, layers: [...], apply_in_thinking: bool}`.
+  `{source, pack: "steering_axes/model.safetensors", axes: [...], min_weight: -2.0, max_weight: 2.0, layers: [...], apply_in_thinking: bool}`
+  (axis names are pack-defined — e.g. `["entropy", "anti_loop", "brevity"]` for
+  pre-`GR Write` EGV packs on Qwen4 in v2.0.376+; loaded rows also surface
+  `engine.decoding.steering_axes`, including `write_site` when non-default).
 - `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](#10-embeddings)).
   An embedding model's `capabilities` lists `embedding` and its input
@@ -676,9 +679,11 @@ and null as one condition.
 | Model load failed (corrupt weights, unsupported architecture) | **500** (also on `/load` since v2.0.178, which answered some of these 400) |
 | Cannot make room — another model is resident and generating | **503**, same envelope as a full queue (v1.79.53+; a **500** carrying `MODEL_BUSY` before that) |
 | Generation queue full | **503**, body `{error:{code:"model_overloaded"}}`, plus `Retry-After` and `X-RateLimit-*` headers |
+| Misconfigured API key file (group/other permission bits or empty) | **503**, body `{error:{code:"auth_misconfigured"}}` (no `Retry-After` — fail fast, do not retry) |
 | Bad request body, or a removed/misspelt/unbuilt field (see [Knobs](#knobs)) | **422** naming the field |
-| `Host` header the server does not recognise (see [§6](#6-auth)) | **403** naming the fix |
-| Image plan asked of a model that is not loaded | **409** (planning never loads a model) |
+| `Host` header the server does not recognise, or mismatched `Origin` / `Sec-Fetch-Site` on a state-changing request (see [§6](#6-auth)) | **403** naming the fix or `{error:{code:"csrf_rejected"}}` |
+| Image plan, prompt preview, or prefix snapshot asked of a model that is not loaded | **409** (these routes never load a model) |
+| Too many failed `POST /login` attempts | **429** + `Retry-After` (10 failures per 60 s per peer) |
 | Failure *after* the stream opened | in-band `event: error`, `data: {type:"error", error:{type, message}}` |
 
 400 means "pick a different model"; 500 means "this model is broken".
@@ -713,9 +718,13 @@ Authentication is **opt-in and off by default**:
   - Browser session cookie (`heylook_session`) — minted at `POST /login` and
     revoked at `POST /logout` (`HttpOnly; SameSite=Strict`, `Secure` over HTTPS,
     with `Origin` == `Host` CSRF enforcement on state-changing cookie requests).
-  Missing or wrong credentials return **401** (`error.code = "auth_required"`).
+  Missing or wrong credentials return **401** (`error.code = "auth_required"`;
+  `/v1/*` and `/api/*` always return JSON `401`, never an HTML `/login`
+  redirect, v2.0.378). If a configured key file has group/other permission bits
+  or is empty, the gate fails closed with **503**
+  (`error.code = "auth_misconfigured"` — fail fast rather than retrying).
   (The earlier v2.0.127 removal retired a partial router-level key that left
-  conversations, notebooks, and presets open; v2.0.263 replaces it with one
+  conversations and presets open; v2.0.263 replaces it with one
   app-level gate.)
 - **Optional admin second factor** (`HEYLOOK_ADMIN_TOKEN` → send
   `X-Heylook-Admin-Token`). Gates `/v1/admin/*`, `/v1/data/clear`, and
@@ -956,11 +965,12 @@ request itself.
 | `POST /v1/conversations/{id}/clone` | Copy a conversation, media included |
 | `POST /v1/conversations/{id}/messages`, `DELETE .../messages?after=` | Append; truncate after a position |
 | `PUT/DELETE /v1/conversations/{id}/messages/{msg_id}` | Edit or delete one message |
-| `POST /v1/conversations/{id}/generate` | Generate into the conversation (`mode`: append, regenerate, continue). Same SSE grammar as `/v1/messages`, plus a final `heylook_saved` event carrying the stored rows; an `error` event may precede it (a partial still persists) |
+| `POST /v1/conversations/{id}/generate`, `GET /v1/conversations/{id}/generate` | Start generation into the conversation (`mode`: append, regenerate, continue; same SSE grammar as `/v1/messages`, plus a final `heylook_saved` event carrying the stored rows; an `error` event may precede it while a partial still persists; runs detached and outlives client disconnect), or poll `{generating: bool}` |
 | `DELETE /v1/conversations/{id}/generate` | Stop the active generation; the partial persists |
 | `POST /v1/conversations/{id}/generate/reasoning-end` | Close the active generation's open thinking block early (§6) |
 | `POST /v1/conversations/{id}/prompt` | The exact prompt string the model would see, rendered by the model's own template (resident models only) |
-| `GET /v1/conversations/{id}/media/{media_id}` | A stored image or audio blob; stored messages reference media by this URL |
+| `GET /v1/conversations/{id}/media/{media_id}` | A stored image, audio, or video blob (supports HTTP `Range`); stored messages reference media by this URL |
+| `GET /v1/conversations/{id}/system-media/{media_id}` | A stored conversation `system_media` image blob |
 
 One generation per conversation: a second generate, and any message write
 (append, edit, delete, truncate, conversation delete) while one runs, is a
@@ -976,11 +986,18 @@ use the same names, so expanding one onto `/v1/messages` means renaming
 `enable_thinking` to `thinking` and `thinking_budget_tokens` to
 `thinking.budget_tokens`; every other key carries over as is.
 
-**Notebooks and presets** (spec §4): `GET/POST /v1/notebooks`,
-`GET/PUT/DELETE /v1/notebooks/{id}` store plain-text notebooks (the list
-omits content); `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}` store
-named system-prompt-plus-sampler bundles that a client expands into request
-fields itself (the server never applies a preset to a request).
+**Presets and prefix snapshots** (spec §4):
+- `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}`, and
+  `GET /v1/presets/{id}/system-media/{media_id}` store named
+  system-prompt-plus-sampler bundles (plus optional `system_media` images) that
+  a client expands into request fields itself (the server never applies a preset
+  to a request; bundled creative presets pin `top_k: 0` since v2.0.377 so
+  `min_p` / vendor sampling is not clipped). (`/v1/notebooks` was retired in
+  v2.0.364.)
+- `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, and
+  `POST /v1/presets/{id}/snapshot/load` list, save, delete, and preload managed
+  disk prefix snapshots for a preset's system prompt on the currently loaded MLX
+  model (409 if the target model is not loaded).
 
 **Model administration** (admin; spec §4 "Admin models"):
 
@@ -992,6 +1009,7 @@ fields itself (the server never applies a preset to a request).
 | `GET/PUT /v1/admin/models/scan-config` | The folders models are discovered from |
 | `POST /v1/admin/models/{id}/fit` | Will it fit memory, with optional candidate edits |
 | `GET /v1/admin/models/{id}/status` | Loaded state, memory, context use, requests active and queued |
+| `POST /v1/admin/models/{id}/prefix-snapshot` | Export the most recently cached prefix from a loaded MLX model to a `heylook_prefix_snapshot_v1` `.safetensors` file (never loads an idle model: 409) |
 | `POST /v1/admin/models/{id}/unload` | Unload (409 while it is generating) |
 | `POST /v1/admin/models/{id}/reload` | Unload then load(+warm) as one operation; JSON body `{ctx_size, flash_attn}` |
 | `GET/PUT/DELETE /v1/admin/models/{id}/chat-template` | Read, override or reset the chat template in force |
@@ -999,15 +1017,18 @@ fields itself (the server never applies a preset to a request).
 | `GET /v1/admin/config/logs?stream={events\|metrics}&limit=` | Recent observability JSONL records, newest first, with the current `observability_level` (`limit` 1-500) |
 | `POST /v1/admin/reload` | Re-read config and clear loaded models without a restart |
 
-**Maintenance and observability**:
+**Maintenance, auth, and observability**:
 
 | Route | Purpose |
 |---|---|
+| `GET/HEAD /health` | Unauthenticated liveness check returning `{"status": "ok"}` (exempt from the access gate) |
+| `GET/HEAD/POST /login`, `POST /logout` | Browser session sign-in (`heylook_session` cookie) and logout (`include_in_schema=False`; API clients use `x-api-key` or `Authorization: Bearer`) |
 | `POST /v1/cache/clear` (admin) | Clear prompt and vision caches for one model or all |
-| `POST /v1/data/clear` (admin) | Delete every conversation, message and notebook |
+| `POST /v1/data/clear` (admin) | Delete every conversation and message (presets survive) |
 | `GET /v1/system/metrics` | RAM, loaded models, per-model memory (unknown readings are null) |
 | `GET /v1/performance/profile/{1h\|6h\|24h\|7d}` | Aggregated timing by phase (§3 says what it cannot tell you) |
 | `POST /v1/telemetry/events` | Ingest this repo's frontend events; not for integrations |
+| `GET /v1/ui/applets` | Discover validated frontend applet manifests under `/applets/` (v2.0.378); for the bundled UI shell, not external integrations |
 
 ## 10. Embeddings
 
@@ -1028,7 +1049,9 @@ same request schema.
   Preload and warm the ANE towers without evicting the active LLM via
   `POST /v1/models/{id}/load?warm=true`; cancel an in-flight call immediately via
   `DELETE /v1/requests/{id}` (HTTP `409`). Check `engine.embedding.max_input_tokens`
-  (derived from the compiled text tower's `metadata.json`) and
+  (derived from the compiled text tower's `metadata.json` — multi-function
+  `seq_128..seq_2048` CoreML bundles since v2.0.372 advertise `2048` tokens and
+  `video_windows.max_seconds: 13.0`) and
   `engine.embedding.modalities` (derived from the compiled `.mlmodelc` towers on disk).
 
 ```json
@@ -1192,7 +1215,9 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
   `instruct` prefix misses (auto-damping when stacked with non-empty `instruct`).
   Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
   (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and `streaming_interval`
-  (`0.08..2.0` s).
+  (`0.08..2.0` s). Both prosody-steered and unsteered `CustomVoice` /
+  `VoiceDesign` runs enforce a text-scaled `max_tokens` EOS guardrail
+  (v2.0.373 / v2.0.375) so short clauses do not hang or stretch past speech end.
 - **Barge-in cancellation**: closing the stream or calling
   `DELETE /v1/requests/{id}` stops synthesis between codec frames.
 
@@ -1280,8 +1305,9 @@ rather than a guarantee, for reasons the closing note gives:
   ignored before). It never matches inside thinking. `message_start.message`
   omits `stop_reason` and `stop_sequence`.
 - **Extensions**: some request fields have no Anthropic equivalent —
-  the sampling knobs (`min_p`, `repetition_penalty`,
-  `repetition_context_size`, `presence_penalty`, `loop_contrast`, `layer_contrast`, `seed`), plus
+  the sampling and decoding knobs (`min_p`, `repetition_penalty`,
+  `repetition_context_size`, `presence_penalty`, `loop_contrast`,
+  `layer_contrast`, `steering`, `seed`), plus
   `reasoning_effort` and `response_format` (OpenAI's shape). All are listed
   under [Knobs](#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT
@@ -1313,7 +1339,7 @@ them and cannot drift.
   the code.
 - [frontend_v3_spec.md](./frontend_v3_spec.md) §4 — the full contract
   including the traps this document summarises, plus the conversation,
-  notebook, preset and admin surfaces an integration does not need.
+  preset and admin surfaces an integration does not need.
 - [README.md](../README.md) — running the server, importing models.
 
 For an agent working in a **consuming** project, this contract also ships as

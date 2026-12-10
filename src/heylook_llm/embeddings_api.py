@@ -19,7 +19,19 @@ from .streaming_utils import _executor_pool
 embeddings_router = APIRouter(prefix="/v1", tags=["Embeddings"])
 
 
-@embeddings_router.post("/embeddings", response_model=EmbeddingResult)
+@embeddings_router.post(
+    "/embeddings",
+    response_model=EmbeddingResult,
+    summary="Create Embeddings",
+    description=(
+        "Compute L2-normalized pooled embeddings (one vector per input item) "
+        "on MLX, gguf, or non-evicting Apple Neural Engine (`coreai-ane`) "
+        "embedding models. Supports mixed text/image/audio/video items, "
+        "Matryoshka `dimensions`, model-advertised `prompt_name`, and sliding "
+        "`video_windows` (`seconds`, `stride`, `sampling`: `'fps' | 'content'`). "
+        "Strict schema (`extra='forbid'`); unknown model returns 404."
+    ),
+)
 async def create_embeddings(body: EmbeddingRequest, request: Request, response: Response):
     router = request.app.state.router_instance
     config = router.app_config.get_model_config(body.model)

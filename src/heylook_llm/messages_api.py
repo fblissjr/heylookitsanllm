@@ -539,16 +539,20 @@ async def _warm_cache(
     "/messages",
     summary="Create a Message",
     description="""
-Create a message using the Messages API format.
+Create a message using the Anthropic Messages-conformant API format.
 
-Accepts typed content blocks (text, image, and audio on the gguf arm --
-MLX answers 400 for audio) and returns structured output blocks (text,
-thinking). System prompt is a top-level parameter,
-not embedded in the messages array.
+Accepts typed content blocks (`text`, `image`, user-turn `video` frame bursts
+or clips on `"video"` MLX models, `audio` on the gguf arm -- MLX answers 400
+for audio -- plus `tool_use` / `tool_result` and replayed `thinking` blocks)
+and returns structured output blocks (`thinking`, `text`, `tool_use`). Top-level
+`system` accepts a plain string or ordered text/image blocks on `"system_media"`
+models. Supports optional post-prefix activation `steering`, `tools`/`tool_choice`,
+`response_format`, `thinking`/`reasoning_effort`, and `stop_sequences`.
 
 Supports streaming via `stream: true`, which returns Server-Sent Events
 with distinct event types (message_start, content_block_start,
-content_block_delta, content_block_stop, message_delta, message_stop).
+content_block_delta, content_block_stop, message_delta, message_stop, plus
+`ping` keepalives and `heylook_progress` prefill updates; no `[DONE]`).
     """,
     response_model=MessageResponse,
     # No tags= here: the router already carries ["Messages API"], and a second

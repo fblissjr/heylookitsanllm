@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.379] - 2026-12-10
+
+Refresh the generated OpenAPI header/route descriptions and external client integration guide against the live `v2.0.378` surface (`src/heylook_llm/{openapi_doc,messages_api,audio_api,embeddings_api,model_ops_api}.py`, `docs/api_integration.md`):
+- Updated `src/heylook_llm/openapi_doc.py` to document `mlx-audio` and `coreai-ane` providers, three parallel residency pools, `tools`/`tool_choice`, `system_media`, user-turn `video` blocks, post-prefix `steering`, `POST /v1/cache/warm`, `POST /v1/models/{id}/image-plan`, isolated `/load` (`&warm_vision=true`), full `DELETE /v1/requests/{id}` scope, non-redirecting JSON `401` on `/v1/*` and `/api/*`, and `404`/`409`/`429`/`503 auth_misconfigured` errors.
+- Updated FastAPI route descriptions on `POST /v1/messages`, `POST /v1/audio/transcriptions`, `POST /v1/embeddings`, and `GET /v1/models` (byte-compatible request/response schemas; `test_openapi_conformance.py`, `test_startup_banner.py`, `test_audio.py`, `test_embeddings.py`, and `test_messages_api.py` all green).
+- Updated `docs/api_integration.md`: removed retired `/v1/notebooks` references, added missing live routes in §9 (`GET /v1/conversations/{id}/generate`, `/system-media/{media_id}`, preset and admin prefix snapshots, `/health`, `/login`/`/logout`, `GET /v1/ui/applets`), added `steering` to Extensions and `engine.steering` EGV/`write_site` notes, documented `503 auth_misconfigured`, CoreML ANE multi-function `seq_128..seq_2048` buckets, `top_k: 0` on bundled creative presets, and the unsteered `CustomVoice`/`VoiceDesign` TTS `max_tokens` guardrail.
+
 ## [2.0.378] - 2026-12-10
 
 Introduce the v4 mobile-first Applet Platform shell, manifest discovery (`GET /v1/ui/applets`), layered CSS tokens, swipe-native `<dialog>` Applet Switcher, and native modal `<dialog>` Settings Drawer (`frontend/DESIGN.md`, `src/heylook_llm/{frontend_static,auth}.py`, `frontend/{index,login,loom}.html`, `frontend/css/{tokens,primitives,shell,app}.css`, `frontend/core/{applet,drawer,switcher,shell}.js`, `frontend/js/{app,settings-drawer,hotkeys}.js`, `frontend/applets/{chat,audio,embeddings,presets,models,perf}/*`, `tests/`):

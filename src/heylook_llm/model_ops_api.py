@@ -342,21 +342,25 @@ models_router = APIRouter(tags=["Models"])
 @models_router.get("/v1/models",
     summary="List Available Models",
     description="""
-List all language models currently available on this server.
+List all models currently served by this server across chat LLMs, multimodal
+embedding models (`engine.embedding`), and isolated STT/TTS audio models
+(`engine.audio`, `mlx-audio` / `coreai-ane`).
 
 **Use this endpoint to:**
-- Discover which models are loaded and ready for inference
-- Verify a specific model is available before making requests
-- Get model IDs for use in completion requests
+- Discover install-local model IDs and which pool/runtime serves each model
+- Gate client features on `capabilities` and inspect `engine` (`thinking`,
+  `vision`, `steering`, `decoding`, `embedding`, `audio`)
+- Read resolved `sampler_defaults` and `sampler_sources` per chat model
 
 **Returns:**
 - Model IDs. These are INSTALL-LOCAL -- the registry is override-only, so the
   roster is whatever sits under the scanned folders on this machine. Resolve
   them here at runtime rather than hardcoding one (this description named a
   concrete id for years after that model was gone).
-- `provider`, `modalities`, and `capabilities` per row. Gate features on
-  `capabilities` (what this server will SERVE) rather than `modalities` (what
-  the checkpoint author declared) -- they differ on purpose.
+- `provider`, `modalities`, `capabilities`, and `engine` per row. Gate features
+  on `capabilities` (what this server will SERVE) rather than `modalities`
+  (what the checkpoint author declared) -- they differ on purpose. Filter chat
+  selectors on `chat` (embedding and audio models never advertise `chat`).
 - The OpenAI list shape (`object: "list"`, `data: [...]`), which is what the bundled frontend and external clients read
 - Every served model: discovered under the scan folders, plus any heylook.toml entry
     """,

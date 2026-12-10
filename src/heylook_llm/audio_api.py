@@ -120,8 +120,10 @@ def _resolve_ref_audio_bytes(source: AudioRefSource) -> tuple[bytes, str]:
     response_model=TranscriptionResponse,
     summary="Transcribe Audio (STT)",
     description=(
-        "Transcribe an uploaded WAV clip using an MLX STT model running in "
-        "an isolated, non-evicting child worker subprocess."
+        "Transcribe an uploaded WAV clip using an MLX (`mlx-audio`) or Apple "
+        "Neural Engine (`coreai-ane`) STT model running in an isolated, "
+        "non-evicting child worker subprocess, alongside stateless physical "
+        "WAV `acoustics` measurements."
     ),
 )
 async def create_transcription(
