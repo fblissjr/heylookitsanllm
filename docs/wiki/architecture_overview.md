@@ -24,15 +24,18 @@ flowchart TB
     subgraph BackendProcess ["Backend Process: heylook_llm (FastAPI / Uvicorn)"]
         RouterHub["API Router Assembly (api.py)"]
         MsgWire["Messages Wire Router (/v1/messages & /v1/conversations/{id}/generate)"]
+        AudioEmbWire["Audio & Embeddings Routers (/v1/audio/*, /v1/embeddings)"]
         ReqReg["RequestRegistry & AbortEvent"]
         SQLite[("SQLite WAL Store (conversations.db)<br/>Single Serialized Thread")]
         ConfigEngine["Config Engine & ModelRegistry"]
         GenGate["Process-Global FIFO GenerationGate"]
         ModelRouter["ModelRouter (LRU Eviction / Lifecycle)"]
+        AudioRouter["AudioRouter (Non-Evicting Pool)"]
+        CoreAIRouter["CoreAIRouter (Non-Evicting ANE Pool)"]
 
         subgraph InProcessProviders ["In-Process Providers (Metal Engine)"]
-            MLX["MLXProvider (mlx-vlm engine)<br/>Text & Vision Inference"]
-            PromptCache["Prefix Cache (mlx-vlm APC, in memory)"]
+            MLX["MLXProvider (mlx-vlm engine)<br/>Text, Vision & GPU Embeddings"]
+            PromptCache["Prefix Cache (b1_runner CoW / APC)"]
             VisionCache["Vision Feature LRU Cache"]
         end
 
@@ -43,13 +46,20 @@ flowchart TB
 
     subgraph ExternalProcesses ["Operating System Subprocesses"]
         LlamaServerProc["llama-server Subprocess<br/>(-m model.gguf -np 1 -ngl 999 --no-webui)"]
+        AudioWorkerProc["audio_worker Subprocess<br/>(mlx-audio STT/TTS, loopback UDS)"]
+        CoreAIWorkerProc["heylook-coreai-worker Subprocess<br/>(CoreAI ANE STT & CoreML Embeddings)"]
     end
 
     UI -->|"HTTP & SSE Streams"| RouterHub
     RouterHub --> MsgWire
+    RouterHub --> AudioEmbWire
     MsgWire --> ReqReg
     MsgWire --> SQLite
     MsgWire --> ModelRouter
+    AudioEmbWire --> ReqReg
+    AudioEmbWire --> ModelRouter
+    AudioEmbWire --> AudioRouter
+    AudioEmbWire --> CoreAIRouter
     ModelRouter --> GenGate
 
     GenGate --> MLX
@@ -58,8 +68,12 @@ flowchart TB
     MLX --> VisionCache
 
     LlamaProvider -->|"HTTP /v1/chat/completions (SSE)"| LlamaServerProc
+    AudioRouter -->|"Framed Binary IPC (UDS)"| AudioWorkerProc
+    CoreAIRouter -->|"Loopback HTTP"| CoreAIWorkerProc
     LlamaServerProc -->|"Metal GPU Shaders"| AppleSiliconGPU["Apple Silicon Unified GPU / Metal"]
     MLX -->|"Metal GPU Shaders"| AppleSiliconGPU
+    AudioWorkerProc -->|"Isolated Metal Command Queue"| AppleSiliconGPU
+    CoreAIWorkerProc -->|"Apple Neural Engine"| AppleSiliconANE["Apple Silicon Neural Engine (ANE)"]
 ```
 
 ---
@@ -96,6 +110,23 @@ No throughput claim is made here, and none should be added -- read the two sourc
 ### 3.2. Pinned Executor Pool for MLX
 Generation is driven with `loop.run_in_executor`, and asyncio's **default** executor is a multi-thread pool -- so successive `next()` calls on one generator could land on different threads. MLX keeps thread-local Metal streams, and a thread that dies still holding MLX state tears that state down without the GIL, aborting the process rather than raising.
 - `heylookitsanllm` therefore leases from a dedicated, non-shrinking [`_PinnedExecutorPool`](../../src/heylook_llm/streaming_utils.py) (module-level instance `_executor_pool`): one pinned thread per admitted request, kept alive for the life of the process, and *quarantined* rather than shut down if a generator wedges. Read that module for the failure it encodes.
+
+### 3.3. Parallel Residency Pools & Workload Placement
+
+Although `ModelRouter` serializes GPU LLM inference behind `GenerationGate`, the backend maintains **three independent residency pools** across Metal and the Apple Neural Engine. Models in different pools never evict one another and can execute concurrently across OS process and accelerator boundaries:
+
+| Pool | Router & Worker | Accelerator | Residency Policy | Execution Concurrency |
+| :--- | :--- | :--- | :--- | :--- |
+| **Main LLM & GPU Embeddings** | [`ModelRouter`](../../src/heylook_llm/router.py) (`MLXProvider` or `LlamaServerProvider`) | Metal GPU | Bounded by [`max_loaded_models`](../../src/heylook_llm/config.py) (LRU eviction); switching `mlx` <-> `gguf` always evicts the other engine family | Serialized globally behind [`GenerationGate`](../../src/heylook_llm/providers/common/generation_gate.py) across `/v1/messages`, `/v1/cache/warm`, and GPU `/v1/embeddings` |
+| **Isolated MLX Audio** | [`AudioRouter`](../../src/heylook_llm/audio_router.py) -> [`audio_worker.py`](../../src/heylook_llm/audio_worker.py) | Metal GPU (separate OS process & Metal queue) | Resident in `_models` until explicitly unloaded; never touches `ModelRouter` LRU | Runs **in parallel with `ModelRouter`** (streaming TTS overlaps LLM decoding); internal STT/TTS calls serialize behind `_infer_lock` in `audio_worker.py` |
+| **Isolated CoreAI ANE** | [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) -> `heylook-coreai-worker` | Apple Neural Engine (ANE) | Co-resident STT and CoreML ANE embedding bundles up to [`COREAI_WORKER_MAX_LOADED_MODELS`](../../src/heylook_llm/coreai_router.py); never touches `ModelRouter` LRU or `GenerationGate` | Runs **in parallel with both Metal pools** on separate silicon; concurrent ANE calls share the OS Neural Engine scheduler |
+
+Because of those pool boundaries, workload placement directly governs end-to-end latency and eviction behavior:
+
+- **Primary chat/VLM on `ModelRouter`; keep routine embeddings off `ModelRouter` during live sessions.** At default `max_loaded_models`, sending `/v1/embeddings` to an `mlx` or `gguf` embedding model evicts the active chat model. Reserve GPU embedding models for offline or batch indexing (or raise `max_loaded_models` on high-memory hosts, noting that `GenerationGate` still serializes Metal calls and `mlx` vs. `gguf` remain mutually exclusive).
+- **Prefer `coreai-ane` STT over `mlx-audio` STT during interactive voice calls.** Running STT on `CoreAIRouter` keeps transcription off `audio_worker`'s `_infer_lock` (preventing barge-in contention with streaming TTS) and leaves the Metal GPU completely idle during transcription so a client can overlap `POST /v1/cache/warm` (`open_final_user_turn: true`) with concurrent ANE STT and CPU [`audio_acoustics.py`](../../src/heylook_llm/audio_acoustics.py) extraction.
+- **Keep one donor-backed `CustomVoice` TTS checkpoint on `AudioRouter`.** A single `CustomVoice` model with a grafted `speaker_encoder` and `prosody_axes` sidecar serves built-in speakers, registered clones, `instruct`, and continuous `prosody` / `prosody_end` trajectories without loading a sibling `Base` checkpoint.
+- **Place continuous background embeddings near the media source, with `coreai-ane` as non-evicting shared service or failover.** In multi-host setups where a companion GPU host already receives live camera frames, running a lightweight local embedder there avoids LAN round-trips and keeps the Mac's ANE completely clear for end-of-speech STT, while `CoreAIRouter`'s ANE embedding bundle provides zero-eviction failover and serves local macOS applications without touching the GPU.
 
 ---
 

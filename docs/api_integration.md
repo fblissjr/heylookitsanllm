@@ -1203,6 +1203,40 @@ never re-send base64 audio:
   speaker-embedding, and Talker prefix tensors for that voice in the audio
   worker.
 
+## 12. Parallel residency pools and workload placement
+
+`heylook` separates models into **three independent residency pools** across
+Metal and the Apple Neural Engine. Models in different pools never evict one
+another and execute concurrently across OS process and accelerator boundaries:
+
+| Pool | Models (`GET /v1/models` discriminator) | Default Capacity | Concurrency & Eviction |
+|---|---|---|---|
+| **Main GPU (`ModelRouter`)** | Chat LLMs (`capabilities` includes `chat`) and GPU embeddings (`engine.runtime.value` in `mlx-vlm`, `llama.cpp`) | `max_loaded_models` (default `1` in `heylook.toml`) | Serialized behind one FIFO `GenerationGate`. Switching `mlx` <-> `gguf` always evicts the other engine family; at `max_loaded_models = 1`, calling a GPU embedding model evicts the active chat model. |
+| **MLX Audio sidecar (`AudioRouter`)** | `engine.runtime.value == "mlx-audio"` (streaming TTS and MLX STT) | Multi-model resident until unloaded | Separate OS process and Metal command queue — **streams TTS in parallel with LLM decoding** without touching `ModelRouter`'s LRU or `GenerationGate`. Internal `audio_worker` requests serialize behind one worker lock. |
+| **CoreAI ANE sidecar (`CoreAIRouter`)** | `engine.runtime.value == "coreai-ane"` (`engine.audio.compute == "ane"` STT and `engine.embedding.compute == "ane"` embeddings) | `4` co-resident models (`COREAI_WORKER_MAX_LOADED_MODELS`) | Runs on the **Apple Neural Engine** — zero Metal contention, zero LLM eviction, and completely parallel with both Metal pools. |
+
+**Placement rules for multi-model applications:**
+
+- **Keep live/background embeddings off `ModelRouter`:** when an interactive
+  chat LLM is active, filter background `/v1/embeddings` discovery strictly on
+  `engine.runtime.value == "coreai-ane"` and `engine.embedding.compute == "ane"`
+  so a background job never evicts the resident LLM. Reserve GPU
+  `mlx`/`gguf` embeddings for offline batch jobs (or raise `max_loaded_models`
+  when sufficient unified memory is available).
+- **Prefer ANE STT over MLX STT alongside streaming TTS:** choosing an ANE STT
+  row (`engine.audio.compute == "ane"`) keeps transcription off `audio_worker`'s
+  TTS lock during barge-in and leaves the Metal GPU idle during STT so clients
+  can fire `POST /v1/cache/warm` (`open_final_user_turn: true`) in parallel with
+  transcription and concurrent CPU `acoustics` extraction.
+- **Unify built-in and cloned voices on one `CustomVoice` model:** prefer a
+  `Qwen3-TTS` `CustomVoice` row advertising `voice_cloning`, `tts_instruct`, and
+  `tts_prosody` so one resident TTS model handles every voice without loading a
+  separate `Base` checkpoint.
+- **Coordinate ANE bursts when sharing `CoreAIRouter`:** if an app uses
+  `coreai-ane` for both continuous webcam/media embeddings and end-of-speech
+  STT, pause or cancel (`DELETE /v1/requests/{id}`) background embeds during
+  active speech transcription so ANE stays dedicated to STT latency.
+
 ## Where this still differs from Anthropic's Messages API
 
 As of v1.79.39 the payloads conform: nested `source` on media blocks,

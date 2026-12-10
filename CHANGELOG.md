@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.366] - 2026-12-09
+
+Document parallel model-residency pools, cross-accelerator concurrency boundaries (`ModelRouter` Metal, `AudioRouter` isolated Metal sidecar, and `CoreAIRouter` Apple Neural Engine), and multi-model workload placement in the engineering wiki and API integration contract (`docs/wiki/architecture_overview.md`, `docs/api_integration.md`):
+- Updated the system topology diagram and added §3.3 (*Parallel Residency Pools & Workload Placement*) in `docs/wiki/architecture_overview.md`, linking to `max_loaded_models`, `COREAI_WORKER_MAX_LOADED_MODELS`, `audio_worker._models` / `_infer_lock`, and `GenerationGate` without hardcoded figures.
+- Added §12 (*Parallel residency pools and workload placement*) to `docs/api_integration.md` detailing which runtimes coexist without evicting one another, how ANE STT + CPU `acoustics` overlap Metal `POST /v1/cache/warm` and isolated TTS streaming, and why live apps should filter background embeddings to `coreai-ane`.
+
 ## [2.0.365] - 2026-12-09
 
 Document `Qwen3-TTS` `CustomVoice` cloning/prosody and `transformers >= 5.0` `EmbeddingGemma2Processor` sharp edges, sync the engineering wiki for CoreAI ANE embedding co-residency, `audio_acoustics.py`, `#/audio`, and `v2.0.364` Notebook retirement, and record the post-`v2.0.364` roadmap and parked R&D constraints in `TODO.md` (`docs/architecture/sharp_edges.md`, `docs/wiki/{architecture_overview,backend_core,frontend_core,providers_architecture}.md`, `docs/wiki/frontend/{README,notebook}.md`, `docs/project/{TODO,CURRENT}.md`):
