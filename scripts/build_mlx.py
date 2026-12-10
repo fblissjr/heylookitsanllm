@@ -24,12 +24,21 @@ overlays like ``mlx-vlm`` track upstream git commits directly with no PRs), and
 unchanged revisions skip staging and C++ compilation unless ``--rebuild`` or
 ``--clean`` is passed.
 
+``--verify-compile`` answers "does this mlx revision still compile with the
+installed Metal toolchain?" without staging anything: it builds the recorded
+revision (or ``--rev``/``--pr``) from scratch in a throwaway git worktree, so
+every C++ object and the ``mlx.metallib`` Metal kernels are compiled even when
+nothing changed upstream, imports the wheel from a temp dir to check Metal, and
+then deletes it. The checkout, its incremental build tree, the staged overlay,
+the manifest, and ``.venv`` are never touched, so a running server is safe.
+
 Examples:
   uv run scripts/build_mlx.py                         # update mlx-vlm (main) + mlx (main + recommended PRs)
   uv run scripts/build_mlx.py --status                # inspect mlx + pure-Python overlays + .venv versions
   uv run scripts/build_mlx.py --only mlx-vlm          # refresh mlx-vlm only (fast, no C++ compile)
   uv run scripts/build_mlx.py --only mlx --no-prs     # build clean mlx main with no PRs
   uv run scripts/build_mlx.py --only mlx --rev release --no-prs
+  uv run scripts/build_mlx.py --verify-compile        # full Metal compile of the staged rev; stages nothing
   uv run scripts/build_mlx.py --with transformers     # also track transformers main alongside mlx-vlm + mlx
   uv run scripts/build_mlx.py --remove mlx-vlm        # remove one overlay (or `--remove` / `--remove all`)
   uv run scripts/build_mlx.py --upgrade-pypi          # opt-in `uv lock --upgrade && uv sync` before syncing
@@ -48,6 +57,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from typing import NoReturn
 import zipfile
 
@@ -1246,6 +1257,124 @@ def sync_mlx(
     return manifest
 
 
+def verify_mlx_compile(
+    *,
+    path: Path,
+    target_py: Path,
+    rev: str,
+    prs_to_apply: list[int | dict],
+    jobs: int,
+    offline: bool,
+    cmake_args: list[str],
+    keep: bool = False,
+) -> dict:
+    """Compile ``rev`` (+ PRs) from scratch in a throwaway worktree and import-check the wheel.
+
+    Writes only under a temp dir and the checkout's worktree registry. The checkout's
+    HEAD, its incremental ``build/`` tree, ``dist/``, the manifest, the staged overlay,
+    and the target venv are left as they were.
+    """
+    if not (path / ".git").exists():
+        die(f"mlx checkout missing at {path} -- run build_mlx.py once to clone it")
+    if not offline:
+        run(["git", "-C", str(path), "fetch", "--tags", "--force", "origin"])
+    target = resolve_fetched_rev(path, rev)
+    if not _ref_exists(path, target):
+        die(f"cannot resolve mlx rev '{rev}' in {path}")
+
+    scratch = Path(tempfile.mkdtemp(prefix="heylook-mlx-verify-"))
+    worktree = scratch / "mlx"
+    added = False
+    t0 = time.monotonic()
+    print(f"\n{bold('mlx verify-compile')} {yellow(rev)} -> {worktree}")
+    try:
+        run(["git", "-C", str(path), "worktree", "add", "--detach", str(worktree), target])
+        added = True
+        base_sha = run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture=True)
+        applied_prs = apply_prs(worktree, prs_to_apply, offline=offline) if prs_to_apply else []
+        head_sha = run(["git", "-C", str(worktree), "rev-parse", "HEAD"], capture=True)
+        short_sha = run(["git", "-C", str(worktree), "rev-parse", "--short", "HEAD"], capture=True)
+
+        wheel = build_wheel(
+            worktree,
+            target_py=target_py,
+            jobs=jobs,
+            clean=True,
+            cmake_args=cmake_args,
+        )
+        overlay = unpack_wheel_to_overlay(wheel, scratch / "overlay")
+        info = verify_overlay(target_py, overlay, head_sha, short_sha=short_sha)
+        metallib = overlay / "mlx" / "lib" / "mlx.metallib"
+        elapsed = time.monotonic() - t0
+        result = {
+            "rev": rev,
+            "base_sha": base_sha,
+            "sha": head_sha,
+            "prs": applied_prs,
+            "cmake_args": list(cmake_args),
+            "version": info.get("version", ""),
+            "metal": bool(info.get("metal")),
+            "window_size": bool(info.get("window_size")),
+            "metallib_bytes": metallib.stat().st_size,
+            "elapsed_s": round(elapsed, 1),
+        }
+        print(green(f"\n  compiled  {head_sha[:12]} from scratch in {elapsed / 60:.1f} min"))
+        print(
+            f"  version   {result['version']}  (metal={result['metal']}, "
+            f"window_size={result['window_size']}, metallib={result['metallib_bytes']} bytes)"
+        )
+        print(dim("  nothing staged: checkout, build tree, overlay, manifest, and .venv unchanged"))
+        return result
+    finally:
+        if keep:
+            print(dim(f"  kept      {scratch} (remove with: git -C {path} worktree remove --force {worktree})"))
+        else:
+            if added:
+                subprocess.run(
+                    ["git", "-C", str(path), "worktree", "remove", "--force", str(worktree)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            shutil.rmtree(scratch, ignore_errors=True)
+            subprocess.run(
+                ["git", "-C", str(path), "worktree", "prune"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+def resolve_mlx_target(
+    mlx_path: Path,
+    *,
+    rev_arg: str | None,
+    cli_prs: list[int],
+    no_prs: bool,
+    from_manifest: bool,
+    offline: bool,
+) -> tuple[str, list[int | dict]]:
+    """Pick the mlx rev and PR list. ``from_manifest`` replays the recorded build."""
+    if from_manifest and rev_arg is None and not cli_prs and not no_prs:
+        prev = read_manifest(mlx_path)
+        if not prev:
+            die("no existing build manifest to replay (pass --rev)")
+        recorded_prs = prev.get("prs") or []
+        rev = str(
+            (prev.get("base_sha") if recorded_prs else None)
+            or prev.get("sha")
+            or prev.get("rev")
+            or die("build manifest is missing sha/rev")
+        )
+        return rev, list(recorded_prs)
+    raw_rev = rev_arg or DEFAULT_MLX_REV
+    if raw_rev == "release":
+        rev = _local_latest_release_tag(mlx_path) if offline else latest_release_tag()
+    else:
+        rev = raw_rev
+    return rev, list(resolve_mlx_prs(cli_prs, no_prs=no_prs))
+
+
 def remove_overlays(
     target_spec: str,
     *,
@@ -1425,6 +1554,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="install built mlx wheel into --python environment (replaces PyPI mlx in .venv)",
     )
+    ap.add_argument(
+        "--verify-compile",
+        action="store_true",
+        help=(
+            "compile mlx from scratch (all C++ + Metal kernels) in a throwaway worktree and "
+            "import-check it, staging nothing; defaults to the recorded build's rev+PRs "
+            "(--rev/--pr/--no-prs override)"
+        ),
+    )
+    ap.add_argument(
+        "--keep",
+        action="store_true",
+        help="with --verify-compile, keep the scratch worktree and wheel for inspection",
+    )
     args = ap.parse_args(argv)
 
     mlx_path = mlx_dir(args.dir)
@@ -1449,6 +1592,36 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.keep and not args.verify_compile:
+        die("--keep only applies with --verify-compile")
+    if args.verify_compile:
+        if args.install or args.clean or args.rebuild or args.upgrade_pypi or args.with_pkgs:
+            die(
+                "--verify-compile always builds from scratch and stages nothing; "
+                "drop --install/--clean/--rebuild/--upgrade-pypi/--with"
+            )
+        if args.only and [normalize_pkg_name(p) for p in args.only] != ["mlx"]:
+            die("--verify-compile builds mlx only (pure-Python overlays have nothing to compile)")
+        rev, prs_to_apply = resolve_mlx_target(
+            mlx_path,
+            rev_arg=args.rev,
+            cli_prs=args.pr,
+            no_prs=args.no_prs,
+            from_manifest=bool(read_manifest(mlx_path)),
+            offline=args.offline,
+        )
+        verify_mlx_compile(
+            path=mlx_path,
+            target_py=target_py,
+            rev=rev,
+            prs_to_apply=prs_to_apply,
+            jobs=args.jobs,
+            offline=args.offline,
+            cmake_args=args.cmake_arg,
+            keep=args.keep,
+        )
+        return 0
+
     targets = resolve_targets(args.only, args.with_pkgs)
 
     if (args.repo or args.import_name) and (
@@ -1469,34 +1642,14 @@ def main(argv: list[str] | None = None) -> int:
 
     for pkg in targets:
         if pkg == "mlx":
-            if (
-                args.rebuild
-                and args.rev is None
-                and not args.pr
-                and not args.no_prs
-            ):
-                prev = read_manifest(mlx_path)
-                if not prev:
-                    die("--rebuild needs an existing build manifest (or pass --rev)")
-                recorded_prs = prev.get("prs") or []
-                rev = str(
-                    (prev.get("base_sha") if recorded_prs else None)
-                    or prev.get("sha")
-                    or prev.get("rev")
-                    or die("--rebuild manifest is missing sha/rev")
-                )
-                prs_to_apply: list[int | dict] = list(recorded_prs)
-            else:
-                raw_rev = args.rev or DEFAULT_MLX_REV
-                if raw_rev == "release":
-                    rev = (
-                        _local_latest_release_tag(mlx_path)
-                        if args.offline
-                        else latest_release_tag()
-                    )
-                else:
-                    rev = raw_rev
-                prs_to_apply = list(resolve_mlx_prs(args.pr, no_prs=args.no_prs))
+            rev, prs_to_apply = resolve_mlx_target(
+                mlx_path,
+                rev_arg=args.rev,
+                cli_prs=args.pr,
+                no_prs=args.no_prs,
+                from_manifest=args.rebuild,
+                offline=args.offline,
+            )
 
             sync_mlx(
                 path=mlx_path,

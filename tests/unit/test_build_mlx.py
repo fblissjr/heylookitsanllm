@@ -597,3 +597,115 @@ def test_sync_python_package_cleans_gitignored_build_dir(
     assert staged_calls == [repo_dir]
     assert manifest["version"] == "0.1.0"
 
+
+
+@pytest.mark.unit
+class TestVerifyCompile:
+    def test_verify_compile_builds_fresh_worktree_and_stages_nothing(
+        self, mlx_clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        _git(mlx_clone, "checkout", "-q", "--detach", "v0.32.4")
+        head_before = _sha(mlx_clone, "HEAD")
+        target_sha = _sha(mlx_clone, "v0.32.5")
+
+        overlay = mlx_clone / "overlay"
+        (overlay / "mlx" / "lib").mkdir(parents=True)
+        (overlay / "mlx" / "lib" / "mlx.metallib").write_bytes(b"live-metallib")
+        (mlx_clone / "build").mkdir()
+        manifest = build_mlx.manifest_path(mlx_clone)
+        manifest.write_text(json.dumps({"sha": target_sha, "prs": []}), encoding="utf-8")
+        manifest_before = manifest.read_text(encoding="utf-8")
+
+        calls: dict = {}
+
+        def _fake_build_wheel(path, *, target_py, jobs, clean, cmake_args):
+            calls["path"] = path
+            calls["clean"] = clean
+            calls["sha"] = _sha(path, "HEAD")
+            calls["fresh"] = not (path / "build").exists()
+            whl = path / "dist" / "mlx-0.32.5-cp314-cp314-macosx_14_0_arm64.whl"
+            whl.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(whl, "w") as zf:
+                zf.writestr("mlx/lib/mlx.metallib", b"fresh-metallib")
+                zf.writestr("mlx/lib/libmlx.dylib", b"d")
+            return whl
+
+        def _fake_verify(target_py, overlay_dir, sha, *, short_sha=None):
+            calls["verified_overlay"] = overlay_dir
+            calls["verified_sha"] = sha
+            return {"version": f"0.32.5+{sha[:8]}", "metal": True, "window_size": True}
+
+        monkeypatch.setattr(build_mlx, "build_wheel", _fake_build_wheel)
+        monkeypatch.setattr(build_mlx, "verify_overlay", _fake_verify)
+
+        rev, prs = build_mlx.resolve_mlx_target(
+            mlx_clone, rev_arg=None, cli_prs=[], no_prs=False, from_manifest=True, offline=True
+        )
+        assert (rev, prs) == (target_sha, [])
+
+        result = build_mlx.verify_mlx_compile(
+            path=mlx_clone,
+            target_py=tmp_path / "py",
+            rev=rev,
+            prs_to_apply=prs,
+            jobs=2,
+            offline=True,
+            cmake_args=[],
+        )
+
+        assert result["sha"] == target_sha
+        assert result["metallib_bytes"] == len(b"fresh-metallib")
+        assert calls["sha"] == target_sha and calls["clean"] is True and calls["fresh"] is True
+        assert calls["path"] != mlx_clone and not calls["path"].is_relative_to(mlx_clone)
+        assert not calls["path"].exists()
+        assert not calls["verified_overlay"].is_relative_to(mlx_clone)
+
+        assert _sha(mlx_clone, "HEAD") == head_before
+        assert (overlay / "mlx" / "lib" / "mlx.metallib").read_bytes() == b"live-metallib"
+        assert manifest.read_text(encoding="utf-8") == manifest_before
+        worktrees = subprocess.run(
+            ["git", "-C", str(mlx_clone), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert worktrees.count("worktree ") == 1
+
+    def test_verify_compile_cleans_up_on_failed_build(
+        self, mlx_clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        seen: dict = {}
+
+        def _failing_build(path, **_kwargs):
+            seen["path"] = path
+            build_mlx.die("compile failed")
+
+        monkeypatch.setattr(build_mlx, "build_wheel", _failing_build)
+        with pytest.raises(SystemExit):
+            build_mlx.verify_mlx_compile(
+                path=mlx_clone,
+                target_py=tmp_path / "py",
+                rev="v0.32.5",
+                prs_to_apply=[],
+                jobs=2,
+                offline=True,
+                cmake_args=[],
+            )
+        assert not seen["path"].exists()
+        worktrees = subprocess.run(
+            ["git", "-C", str(mlx_clone), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert worktrees.count("worktree ") == 1
+
+    def test_verify_compile_rejects_staging_flags(self, tmp_path: Path):
+        base = ["--dir", str(tmp_path / "mlx"), "--offline", "--verify-compile"]
+        for extra in (["--install"], ["--clean"], ["--rebuild"], ["--with", "transformers"], ["--only", "mlx-vlm"]):
+            with pytest.raises(SystemExit) as exc:
+                build_mlx.main([*base, *extra])
+            assert exc.value.code == 1
+        with pytest.raises(SystemExit) as exc:
+            build_mlx.main(["--dir", str(tmp_path / "mlx"), "--keep"])
+        assert exc.value.code == 1

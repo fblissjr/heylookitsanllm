@@ -2425,6 +2425,18 @@ with automatic stand-down once `.venv` PyPI is strictly newer. `guard_stable_cha
 once again blocks external git sources in staged `pyproject.toml`/`uv.lock`
 unless `HEYLOOK_ALLOW_CHANNEL_COMMIT=1` is set (`tests/unit/test_guard_stable_channel.py`).
 
+"Up to date" is not "it compiles" (2026-12-09, v2.0.369). v2.0.367 marked the
+`MetalToolchain` item done after `build_mlx.py` ran, but the recorded mlx
+revision had not moved, so `mlx_is_up_to_date` skipped the C++ build and no
+Metal kernel was compiled; only `xcrun metal -v` had run. `--rebuild` would
+not have settled it either: it reuses the incremental CMake tree (unchanged
+objects and `mlx.metallib` are not rebuilt) and it re-stages over the overlay a
+running server has loaded. `--clean` forces a full compile but also re-stages.
+`--verify-compile` builds the recorded rev (or `--rev`/`--pr`) in a throwaway
+`git worktree` with an empty build tree, imports the wheel from a temp dir, and
+deletes it, so a toolchain claim rests on a real compile and the live overlay,
+manifest, checkout and `.venv` are left as they were.
+
 (v2.0.88) mlx-lm is no longer a dependency: plan W10 moved every MLX model
 onto mlx-vlm's engine. Its streaming detokenizer is vendored, because
 mlx-vlm's BPE one holds space-free text. Samplers come from mlx-vlm's

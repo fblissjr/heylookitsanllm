@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.369] - 2026-12-09
+
+Add `--verify-compile` to `scripts/build_mlx.py` so a Metal toolchain check rests on a real from-scratch mlx compile without staging anything (`scripts/{build_mlx.py,README.md}`, `tests/unit/test_build_mlx.py`, `docs/architecture/sharp_edges.md`):
+- Added `verify_mlx_compile` and `--verify-compile` (`--keep` retains the scratch tree): builds the recorded build's rev + PRs (or `--rev`/`--pr`/`--no-prs`) in a throwaway `git worktree` with an empty CMake tree, so every C++ object and the `mlx.metallib` kernels compile even when nothing changed upstream, then imports the wheel from a temp dir (Metal available, version stamp matches) and removes the worktree. The checkout HEAD, its incremental `build/` tree, `dist/`, the manifest, the staged overlay, and `.venv` are never touched, and staging flags (`--install`, `--clean`, `--rebuild`, `--upgrade-pypi`, `--with`, non-`mlx` `--only`) are refused.
+- Factored mlx rev/PR resolution into `resolve_mlx_target`, shared by `--rebuild` and `--verify-compile`.
+- Recorded in `docs/architecture/sharp_edges.md` why "up to date" is not "it compiles": the v2.0.367 `MetalToolchain` check skipped the C++ build on an unchanged revision, `--rebuild` reuses the incremental tree and re-stages over the live overlay, and `--clean` also re-stages.
+
 ## [2.0.368] - 2026-12-09
 
 Add continuous post-prefix multi-axis activation steering (`engine.steering` on `GET /v1/models` and `steering` on `POST /v1/messages`, `POST /v1/conversations/{id}/generate`, `SamplerParams`, `#/presets`, and `#/chat`) for MLX language models, add the tracked `scripts/build_llm_steering_pack.py` CLI, and guard `host_check.own_names()` against `.in-addr.arpa` reverse-DNS tokens (`src/heylook_llm/providers/common/{steering_axes,b1_runner,vlm_engine}.py`, `src/heylook_llm/providers/{base,llama_server_provider,mlx_describe,mlx_provider}.py`, `src/heylook_llm/{capabilities,config,conversation_generate_api,host_check,preset_io,samplers}.py`, `src/heylook_llm/schema/{converters,messages,responses}.py`, `scripts/{build_llm_steering_pack.py,README.md}`, `frontend/js/{engine,preset-bar,preset-io,settings,settings-drawer}.js`, `frontend/js/pages/{chat,presets}.js`, `frontend/css/app.css`, `docs/{frontend_v3_spec,api_integration,project/CURRENT}.md`, `docs/wiki/{providers_architecture,frontend_core}.md`, `tests/unit/test_steering_axes.py`, `tests/contract/{test_engine_contract,test_host_check}.py`, `tests/e2e/{decoding-visibility.test.mjs,preset-io.test.mjs,run.mjs}`):
