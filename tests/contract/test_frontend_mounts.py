@@ -32,6 +32,41 @@ def test_loom_sibling_shell_served(client):
     assert client.get("/css/loom.css").status_code == 200
 
 
+def test_applet_discovery_and_mounts(client):
+    r = client.get("/v1/ui/applets")
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "no-cache"
+    applets = r.json()["applets"]
+    ids = [a["id"] for a in applets]
+    for expected in ("chat", "audio", "embeddings", "presets", "models", "perf"):
+        assert expected in ids, ids
+
+    # Ordering: create -> inspect -> system.
+    groups = [a["group"] for a in applets]
+    order_rank = {"create": 0, "inspect": 1, "system": 2}
+    ranks = [order_rank[g] for g in groups]
+    assert ranks == sorted(ranks), f"applets not sorted by group: {groups}"
+
+    # Every discovered applet entry & stylesheet must actually be served.
+    for a in applets:
+        entry = client.get(a["entry"])
+        assert entry.status_code == 200, a["entry"]
+        assert entry.headers.get("cache-control") == "no-cache", a["entry"]
+        for style in a["styles"]:
+            st = client.get(style)
+            assert st.status_code == 200, style
+
+    # Core modules & layered CSS are mounted cleanly, and traversal/NUL fail 404.
+    for path in ("/core/shell.js", "/core/applet.js", "/core/drawer.js", "/core/switcher.js",
+                 "/css/tokens.css", "/css/primitives.css", "/css/shell.css"):
+        res = client.get(path)
+        assert res.status_code == 200, path
+        assert client.head(path).status_code == 200, path
+    for bad in ("/core/%2e%2e/%2e%2e/pyproject.toml", "/applets/%2e%2e/%2e%2e/pyproject.toml",
+                "/core/%00shell.js", "/applets/%00chat/index.js"):
+        assert client.get(bad).status_code == 404, bad
+
+
 def test_asset_served(client):
     r = client.get("/js/app.js")
     assert r.status_code == 200
@@ -168,10 +203,10 @@ def test_text_assets_are_compressed(client):
     # There is no "no GZipMiddleware" pin: starlette (1.7) already excludes
     # text/event-stream from that middleware, so the SSE hazard it guarded
     # is gone.
-    gz = client.get("/js/app.js", headers={"accept-encoding": "gzip"})
+    gz = client.get("/core/shell.js", headers={"accept-encoding": "gzip"})
     assert gz.headers.get("content-encoding") == "gzip"
     assert "accept-encoding" in gz.headers.get("vary", "").lower()
-    plain = client.get("/js/app.js", headers={"accept-encoding": "identity"})
+    plain = client.get("/core/shell.js", headers={"accept-encoding": "identity"})
     assert plain.headers.get("content-encoding") is None
     # Both spellings must deliver the same bytes.
     assert gz.content == plain.content

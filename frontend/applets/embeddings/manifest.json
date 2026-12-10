@@ -1,0 +1,13 @@
+{
+  "id": "embeddings",
+  "title": "Embeddings",
+  "short": "Embed",
+  "group": "inspect",
+  "order": 20,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": false,
+  "requiresCapabilities": ["embedding"],
+  "description": "Similarity compare & retrieval lab"
+}

@@ -75,6 +75,10 @@ class TestRoutePopulationGate:
             ("/login", "GET"),
             ("/login", "HEAD"),
             ("/login", "POST"),
+            ("/css/tokens.css", "GET"),
+            ("/css/tokens.css", "HEAD"),
+            ("/css/primitives.css", "GET"),
+            ("/css/primitives.css", "HEAD"),
             ("/css/app.css", "GET"),
             ("/css/app.css", "HEAD"),
             ("/js/login.js", "GET"),
@@ -96,7 +100,7 @@ class TestRoutePopulationGate:
         assert 'autocomplete="current-password"' in login_get.text
         assert TEST_KEY not in login_get.text
 
-        for asset in ("/css/app.css", "/js/login.js", "/icon.svg", "/favicon.ico"):
+        for asset in ("/css/tokens.css", "/css/primitives.css", "/css/app.css", "/js/login.js", "/icon.svg", "/favicon.ico"):
             assert client.get(asset).status_code == 200, asset
 
     def test_every_non_exempt_route_answers_401_without_credentials(

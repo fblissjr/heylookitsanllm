@@ -45,13 +45,16 @@ from __future__ import annotations
 
 import gzip as _gzip
 import hashlib as _hashlib
+import json as _json
 import logging
 import pathlib as _pathlib
+import re as _re
 from email.utils import formatdate as _formatdate
 from mimetypes import guess_type
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 
 FRONTEND_DIR = (_pathlib.Path(__file__).resolve().parent.parent.parent / "frontend").resolve()
 
@@ -59,6 +62,105 @@ _NO_CACHE = {"Cache-Control": "no-cache"}
 # Text assets only, and only above the size where a round trip dominates.
 _GZIP_TYPES = (".js", ".mjs", ".css", ".html", ".json", ".svg")
 _GZIP_MIN = 1024
+
+_APPLET_ID_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_APPLET_GROUP_ORDER = {"create": 0, "inspect": 1, "system": 2}
+_APPLET_LAYOUTS = frozenset(("workspace", "canvas", "document"))
+
+
+def _safe_applet_asset(applet_dir: _pathlib.Path, rel: Any, *, suffix: str) -> str | None:
+    """Validate an applet-relative asset path stays inside ``applet_dir`` and exists."""
+    if not isinstance(rel, str):
+        return None
+    cleaned = rel.strip().lstrip("./")
+    if not cleaned or cleaned.startswith("/") or ".." in _pathlib.PurePosixPath(cleaned).parts:
+        return None
+    if not cleaned.endswith(suffix):
+        return None
+    try:
+        resolved = (applet_dir / cleaned).resolve()
+        if resolved.is_relative_to(applet_dir) and resolved.is_file():
+            return cleaned
+    except (ValueError, OSError):
+        return None
+    return None
+
+
+def discover_applets(frontend_dir: _pathlib.Path = FRONTEND_DIR) -> list[dict[str, Any]]:
+    """Discover and validate self-contained applets under ``frontend/applets/*/manifest.json``."""
+    applets_root = (frontend_dir / "applets").resolve()
+    if not applets_root.is_dir():
+        return []
+
+    found: list[dict[str, Any]] = []
+    for child in sorted(applets_root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or not _APPLET_ID_RE.match(child.name):
+            continue
+        applet_dir = child.resolve()
+        if not applet_dir.is_relative_to(applets_root):
+            continue
+        manifest_path = applet_dir / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            raw = _json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logging.warning("Skipping invalid applet manifest %s: %s", manifest_path, exc)
+            continue
+        if not isinstance(raw, dict):
+            continue
+
+        aid = str(raw.get("id") or "").strip()
+        if aid != child.name or not _APPLET_ID_RE.match(aid):
+            logging.warning("Skipping applet manifest with mismatched id %r in %s", aid, manifest_path)
+            continue
+
+        title = str(raw.get("title") or "").strip()
+        group = str(raw.get("group") or "").strip().lower()
+        layout = str(raw.get("layout") or "workspace").strip().lower()
+        if not title or group not in _APPLET_GROUP_ORDER or layout not in _APPLET_LAYOUTS:
+            logging.warning("Skipping applet %r with invalid title/group/layout", aid)
+            continue
+
+        entry_rel = _safe_applet_asset(applet_dir, raw.get("entry") or "./index.js", suffix=".js")
+        if entry_rel is None:
+            logging.warning("Skipping applet %r with missing or unsafe entry %r", aid, raw.get("entry"))
+            continue
+
+        styles_out: list[str] = []
+        raw_styles = raw.get("styles") or []
+        if isinstance(raw_styles, list):
+            for s in raw_styles:
+                s_rel = _safe_applet_asset(applet_dir, s, suffix=".css")
+                if s_rel is not None:
+                    styles_out.append(f"/applets/{aid}/{s_rel}")
+
+        raw_caps = raw.get("requiresCapabilities") or []
+        req_caps = [str(c).strip() for c in raw_caps if isinstance(c, str) and c.strip()] if isinstance(raw_caps, list) else []
+
+        try:
+            order = int(raw.get("order", 100))
+        except (TypeError, ValueError):
+            order = 100
+
+        found.append(
+            {
+                "id": aid,
+                "title": title,
+                "short": str(raw.get("short") or title).strip(),
+                "group": group,
+                "order": order,
+                "entry": f"/applets/{aid}/{entry_rel}",
+                "styles": styles_out,
+                "layout": layout,
+                "keepAlive": bool(raw.get("keepAlive", False)),
+                "requiresCapabilities": req_caps,
+                "description": str(raw.get("description") or "").strip(),
+            }
+        )
+
+    found.sort(key=lambda item: (_APPLET_GROUP_ORDER[item["group"]], item["order"], item["id"]))
+    return found
 
 
 def _asset_etag(stat_result) -> str:
@@ -194,6 +296,27 @@ def mount_frontend(app: FastAPI) -> None:
     @app.api_route("/apple-touch-icon.png", methods=["GET", "HEAD"], include_in_schema=False)
     def serve_frontend_touch_icon(request: Request):
         return _serve(FRONTEND_DIR / "apple-touch-icon.png", request)
+
+    @app.api_route(
+        "/v1/ui/applets",
+        methods=["GET"],
+        summary="List UI Applets",
+        description="Discover validated frontend applet manifests served under /applets/.",
+        tags=["Frontend"],
+    )
+    def serve_frontend_applets():
+        return JSONResponse(
+            {"applets": discover_applets(FRONTEND_DIR)},
+            headers=_NO_CACHE,
+        )
+
+    @app.api_route("/core/{rest:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_frontend_core(request: Request, rest: str):
+        return _serve(FRONTEND_DIR / "core" / rest, request)
+
+    @app.api_route("/applets/{rest:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_frontend_applet_asset(request: Request, rest: str):
+        return _serve(FRONTEND_DIR / "applets" / rest, request)
 
     @app.api_route("/js/{rest:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def serve_frontend_js(request: Request, rest: str):

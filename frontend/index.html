@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- Before the stylesheet, so the first paint is already in the right
-       scheme. theme-color is --surface (the phone top nav) for browsers that
+       scheme. theme-color is --surface (the top shell bar) for browsers that
        still read it; tests/unit/test_css_token_contrast.py derives both. -->
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8f6f1">
@@ -12,16 +12,23 @@
   <base href="/">
   <title>heylook</title>
   <link rel="icon" href="icon.svg">
-  <!-- Home Screen app (iOS 26 opens any added site as one). No
-       apple-mobile-web-app-status-bar-style: with black-translucent, iOS 26
+  <!-- Home Screen app (iOS opens any added site as one). No
+       apple-mobile-web-app-status-bar-style: with black-translucent, iOS
        reports env(safe-area-inset-top) as 0 and the page runs under the status
        bar; the default style starts the web view below an opaque bar tinted
-       from theme-color, which is what the top bars' inset padding assumes. -->
+       from theme-color, which is what the top bar's inset padding assumes. -->
   <link rel="manifest" href="manifest.json">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <meta name="apple-mobile-web-app-title" content="heylook">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/primitives.css">
+  <link rel="stylesheet" href="css/shell.css">
   <link rel="stylesheet" href="css/app.css">
   <link rel="modulepreload" href="js/app.js">
+  <link rel="modulepreload" href="core/shell.js">
+  <link rel="modulepreload" href="core/applet.js">
+  <link rel="modulepreload" href="core/drawer.js">
+  <link rel="modulepreload" href="core/switcher.js">
   <link rel="modulepreload" href="js/page.js">
   <link rel="modulepreload" href="js/api.js">
   <link rel="modulepreload" href="js/settings.js">
@@ -39,11 +46,35 @@
 </head>
 <body>
   <div id="app">
-    <aside id="sidebar">
-      <div class="brand">hey<span class="brand__accent">look</span></div>
-      <nav id="nav-desktop" aria-label="Pages"></nav>
-    </aside>
-    <nav id="phone-nav" aria-label="Pages"></nav>
+    <header id="shell-bar" class="shell-bar">
+      <nav class="shell-bar__nav" aria-label="Applet switcher">
+        <button
+          type="button"
+          id="shell-switcher-btn"
+          class="shell-switcher-btn"
+          aria-haspopup="dialog"
+          aria-controls="applet-switcher"
+          aria-label="Switch applet"
+        >
+          <span class="brand">hey<span class="brand__accent">look</span></span>
+          <span class="shell-switcher-btn__sep" aria-hidden="true">/</span>
+          <span id="shell-switcher-applet" class="shell-switcher-btn__applet">Chat</span>
+          <span id="shell-switcher-busy" class="shell-switcher-btn__busy" hidden></span>
+          <span class="shell-switcher-btn__caret" aria-hidden="true">▾</span>
+          <kbd class="shell-switcher-btn__kbd" aria-hidden="true">⌘K</kbd>
+        </button>
+      </nav>
+      <div id="shell-header-slot" class="shell-bar__slot"></div>
+      <div class="shell-bar__actions">
+        <button
+          type="button"
+          id="shell-gear-btn"
+          class="shell-gear-btn"
+          title="Settings"
+          aria-label="Open settings"
+        >⚙</button>
+      </div>
+    </header>
     <main id="main"></main>
   </div>
   <script type="module" src="js/app.js"></script>

@@ -1,12 +1,13 @@
 """The frontend's colour tokens are light-dark() pairs that meet WCAG 2.
 
-`frontend/css/app.css` `:root` is the one place colour lives: every colour
+`frontend/css/tokens.css` `:root` is the one place colour lives: every colour
 token is a `light-dark(light, dark)` pair (so the two themes cannot drift
-apart) and no colour literal appears outside that block. This test parses
-the block, converts each OKLCH value to sRGB luminance, and recomputes the
-contrast table from docs/project/plan_dark_mode.md (Phase 1) for BOTH
-themes. Why a test and not a note: a hand-copied contrast table is a defect
-with a delay (AGENTS.md "Derive, never hand-copy").
+apart) and no colour literal appears outside that block across any core or
+applet stylesheet. This test parses the block, converts each OKLCH value to
+sRGB luminance, and recomputes the contrast table from
+docs/project/plan_dark_mode.md (Phase 1) for BOTH themes. Why a test and not a
+note: a hand-copied contrast table is a defect with a delay (AGENTS.md
+"Derive, never hand-copy").
 
 Known light-theme misses are listed by name, each tied to the plan's open
 question that would close it; dark has none.
@@ -22,17 +23,19 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-CSS = ROOT / "frontend" / "css" / "app.css"
+TOKENS_CSS = ROOT / "frontend" / "css" / "tokens.css"
+CSS_DIR = ROOT / "frontend" / "css"
+APPLETS_DIR = ROOT / "frontend" / "applets"
 INDEX = ROOT / "frontend" / "index.html"
 LOGIN = ROOT / "frontend" / "login.html"
 LOOM = ROOT / "frontend" / "loom.html"
-LOOM_CSS = ROOT / "frontend" / "css" / "loom.css"
 
 TEXT_FLOOR = 4.5      # WCAG 2 AA, body text
 NON_TEXT_FLOOR = 3.0  # WCAG 2 AA, UI component borders and placeholders
 
 # (foreground, background, floor). The plan's Phase 1 table, plus the light
-# pairs DESIGN.md section 1 has always claimed.
+# pairs DESIGN.md section 1 has always claimed, plus DESIGN.md section 2
+# data-strength chips.
 PAIRS = [
     ("ink", "bg", TEXT_FLOOR),
     ("ink", "surface", TEXT_FLOOR),
@@ -50,6 +53,9 @@ PAIRS = [
     ("danger", "bg", TEXT_FLOOR),
     ("danger", "danger-tint", TEXT_FLOOR),
     ("warn", "warn-tint", TEXT_FLOOR),
+    ("data-chip-ink", "data-chip-low", TEXT_FLOOR),
+    ("data-chip-ink", "data-chip-mid", TEXT_FLOOR),
+    ("data-chip-ink", "data-chip-hi", TEXT_FLOOR),
     ("line-strong", "bg", NON_TEXT_FLOOR),
     ("line-strong", "surface", NON_TEXT_FLOOR),
     ("ink-faint", "bg", NON_TEXT_FLOOR),
@@ -61,6 +67,8 @@ KNOWN_LIGHT_MISSES = {
     ("warn", "warn-tint"): "plan_dark_mode.md open question 2 (light warn hue)",
 }
 
+COLOR_LITERAL_RE = re.compile(r"oklch\([^)]*\)|#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)")
+
 
 def _strip_comments(css: str) -> str:
     return re.sub(r"/\*.*?\*/", "", css, flags=re.S)
@@ -68,7 +76,7 @@ def _strip_comments(css: str) -> str:
 
 def _root_block(css: str) -> str:
     m = re.search(r":root\s*\{(.*?)\}", css, flags=re.S)
-    assert m, "app.css has no :root block"
+    assert m, "tokens.css has no :root block"
     return m.group(1)
 
 
@@ -107,7 +115,7 @@ def _contrast(fg: float, bg: float) -> float:
 
 def _tokens() -> dict[str, dict[str, str]]:
     """name -> {"light": oklch(...), "dark": oklch(...)} for every colour token."""
-    block = _root_block(_strip_comments(CSS.read_text()))
+    block = _root_block(_strip_comments(TOKENS_CSS.read_text()))
     out: dict[str, dict[str, str]] = {}
     for name, raw in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", block):
         if "oklch(" not in raw:
@@ -128,9 +136,9 @@ THEMES = ("light", "dark")
 
 def _more_contrast_tokens() -> dict[str, dict[str, str]]:
     """TOKENS with the `@media (prefers-contrast: more)` :root block laid over it."""
-    css = _strip_comments(CSS.read_text())
+    css = _strip_comments(TOKENS_CSS.read_text())
     m = re.search(r"@media \(prefers-contrast: more\)\s*\{\s*:root\s*\{(.*?)\}", css, flags=re.S)
-    assert m, "app.css has no prefers-contrast: more block (plan_dark_mode.md Phase 3)"
+    assert m, "tokens.css has no prefers-contrast: more block (plan_dark_mode.md Phase 3)"
     out = {k: dict(v) for k, v in TOKENS.items()}
     for name, raw in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", m.group(1)):
         values = re.findall(r"oklch\([^)]*\)", raw)
@@ -144,26 +152,32 @@ MORE_CONTRAST = _more_contrast_tokens()
 
 def test_every_colour_token_is_a_light_dark_pair():
     # --brand is the seed and is the same in both themes by design.
-    block = _root_block(_strip_comments(CSS.read_text()))
+    block = _root_block(_strip_comments(TOKENS_CSS.read_text()))
     bare = [n for n, raw in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", block)
             if "oklch(" in raw and not raw.strip().startswith("light-dark(") and n != "brand"]
     assert not bare, f"colour tokens with one value only (dark would inherit light): {bare}"
     assert "color-scheme: light dark" in block, "the theme must follow the system"
 
 
-def test_no_colour_literal_outside_root():
-    # Every `:root { ... }` block is a token block (the base one and the
-    # prefers-contrast overlay); colour may live in those and nowhere else.
-    css = _strip_comments(CSS.read_text())
-    rest = re.sub(r":root\s*\{.*?\}", "", css, flags=re.S)
-    literals = re.findall(r"oklch\([^)]*\)|#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)", rest)
-    assert not literals, f"colour literals outside :root (make them tokens): {literals}"
+def test_no_colour_literal_outside_tokens_root():
+    # Every `:root { ... }` block in tokens.css is a token block (the base one
+    # and the prefers-contrast overlay); colour may live there and nowhere else
+    # across all core stylesheets and applet stylesheets.
+    css_files = sorted(CSS_DIR.glob("*.css"))
+    if APPLETS_DIR.is_dir():
+        css_files.extend(sorted(APPLETS_DIR.rglob("*.css")))
+    assert css_files, "expected stylesheets under frontend/css/"
 
-
-def test_loom_css_has_no_colour_literals():
-    css = _strip_comments(LOOM_CSS.read_text())
-    literals = re.findall(r"oklch\([^)]*\)|#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)", css)
-    assert not literals, f"loom.css must use app.css tokens, found colour literals: {literals}"
+    offenders: list[str] = []
+    for path in css_files:
+        css = _strip_comments(path.read_text())
+        if path == TOKENS_CSS:
+            css = re.sub(r":root\s*\{.*?\}", "", css, flags=re.S)
+        literals = COLOR_LITERAL_RE.findall(css)
+        if literals:
+            rel = path.relative_to(ROOT)
+            offenders.append(f"{rel}: {literals}")
+    assert not offenders, "colour literals outside frontend/css/tokens.css :root:\n  " + "\n  ".join(offenders)
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -184,7 +198,7 @@ def test_pair_meets_floor(theme, fg, bg, floor):
 @pytest.mark.parametrize("page_path", (INDEX, LOGIN, LOOM), ids=lambda p: p.name)
 @pytest.mark.parametrize("theme", THEMES)
 def test_theme_color_meta_is_the_surface_token(page_path, theme):
-    # --surface is the bottom nav, the element that touches the browser's bar.
+    # --surface is the shell top bar, the element that touches the browser's bar.
     html = page_path.read_text()
     m = re.search(
         rf'<meta name="theme-color" media="\(prefers-color-scheme: {theme}\)" content="([^"]+)">', html)

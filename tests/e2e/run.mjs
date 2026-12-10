@@ -674,7 +674,7 @@ async function main() {
       await selectConv(page, convA);
       await page.js(() => document.querySelector('button[aria-label="Preview prompt"]').click());
       await page.waitFor(() => document.querySelector('.chat__prompt-preview').hidden === false, 'the prompt preview to open');
-      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.js(() => document.querySelector('#shell-gear-btn').click());
       await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open');
       await page.press('Escape');
       await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
@@ -684,7 +684,7 @@ async function main() {
 
     await suite.check('settings: loop_contrast shows only on looped models and reconciles off on switch', async () => {
       await selectConv(page, convB);
-      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.js(() => document.querySelector('#shell-gear-btn').click());
       await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open');
       const hiddenOnPlain = await page.js(() => document.getElementById('set-loop_contrast') === null);
       assert(hiddenOnPlain, `loop_contrast control appeared on non-looped model ${MODEL}`);
@@ -693,7 +693,7 @@ async function main() {
 
       if (!loopModel) skip('no loop_contrast-capable model is configured on this server');
       await chooseModel(page, loopModel);
-      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.js(() => document.querySelector('#shell-gear-btn').click());
       await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open on looped model');
       const inputState = await page.js(() => {
         const el = document.getElementById('set-loop_contrast');
@@ -725,7 +725,7 @@ async function main() {
 
     await suite.check('settings: CoT thermostat panel renders only on thermostat-configured MLX models', async () => {
       await selectConv(page, convB);
-      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.js(() => document.querySelector('#shell-gear-btn').click());
       await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open');
       const hiddenOnPlain = await page.js(() => !document.querySelector('.drawer input[aria-label="CoT thermostat scale"]'));
       assert(hiddenOnPlain, `CoT thermostat panel appeared on unconfigured model ${MODEL}`);
@@ -734,7 +734,7 @@ async function main() {
 
       if (!thermostatModel) skip('no cot_thermostat_path MLX model is configured on this server');
       await chooseModel(page, thermostatModel);
-      await page.js(() => document.querySelector('.chat__settings-btn').click());
+      await page.js(() => document.querySelector('#shell-gear-btn').click());
       await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open on thermostat model');
       const panelInfo = await page.js(() => {
         const input = document.querySelector('.drawer input[aria-label="CoT thermostat scale"]');
@@ -823,7 +823,7 @@ async function main() {
       assert(listRefetched(), 'the resume did not refetch the conversation list');
       const during = await page.js(() => ({
         streaming: Boolean(document.querySelector('.message--streaming')),
-        lit: Boolean(document.querySelector('.nav-item--busy')),
+        lit: Boolean(document.getElementById('shell-switcher-busy') && !document.getElementById('shell-switcher-busy').hidden),
       }));
       const row = (await api('GET', '/v1/conversations')).conversations.find((c) => c.id === convD.id);
       if (!during.streaming || !row?.generating) {
@@ -831,7 +831,7 @@ async function main() {
       }
       assert(during.lit, 'the nav dot was not lit while a reply was streaming');
       await page.waitFor(() => !document.querySelector('.message--streaming'), 'the stream to finish', { timeout: 90000 });
-      await page.waitFor(() => !document.querySelector('.nav-item--busy'), 'the nav dot to go out', { timeout: 5000 });
+      await page.waitFor(() => Boolean(document.getElementById('shell-switcher-busy')?.hidden), 'the nav dot to go out', { timeout: 5000 });
     });
 
     // Enter sends from a keyboard. The POST is held and failed, so nothing is
@@ -1076,7 +1076,7 @@ async function main() {
       assert(hiddenInitially === true, 'decoding chip should be hidden when nothing is armed');
 
       // Open settings drawer, expand Advanced, and set Layer contrast = 0.75
-      await page.js(() => { document.querySelector('.chat__settings-btn')?.click(); });
+      await page.js(() => { document.querySelector('#shell-gear-btn')?.click(); });
       await page.waitFor(() => Boolean(document.getElementById('set-layer_contrast')), '#set-layer_contrast in settings drawer');
       await page.js(() => {
         const input = document.getElementById('set-layer_contrast');
@@ -1834,7 +1834,7 @@ async function main() {
         const chatVoice = await page.js(() => {
           const micBtn = document.querySelector('.chat__composer button[aria-label="Dictate message"]');
           const speakBtns = document.querySelectorAll('.message__speak-btn').length;
-          document.querySelector('.chat__settings-btn')?.click();
+          document.querySelector('#shell-gear-btn')?.click();
           const hasVoiceDrawer = Boolean(document.querySelector('.chat-voice-panel'));
           document.querySelector('.drawer__close')?.click();
           return { micVisible: Boolean(micBtn && !micBtn.hidden), speakBtns, hasVoiceDrawer };
@@ -1850,6 +1850,56 @@ async function main() {
           delete window.__audioCapturedSpeech;
         });
       }
+    });
+
+    await suite.check('v4 applet shell: switcher filter, keepAlive audio, and touch targets', async () => {
+      await route(page, 'chat');
+      // Open switcher via top-bar pill, filter to Perf, press Enter to jump.
+      await page.js(() => document.getElementById('shell-switcher-btn').click());
+      await page.waitFor(() => Boolean(document.getElementById('applet-switcher')?.open), 'applet switcher to open');
+      await page.js(() => {
+        const input = document.getElementById('switcher-search');
+        input.value = 'Performance';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.press('Enter');
+      await page.waitFor(() => document.getElementById('main').dataset.mounted === 'perf', 'switcher Enter to mount perf');
+      const switcherClosed = await page.js(() => !document.getElementById('applet-switcher')?.open);
+      assert(switcherClosed, 'applet switcher stayed open after selecting Perf');
+      const barTitle = await page.js(() => document.getElementById('shell-switcher-applet')?.textContent?.trim());
+      assert(barTitle === 'Perf', `expected top-bar applet label "Perf", got "${barTitle}"`);
+
+      // Audio is keepAlive: editing its textarea survives switching to Perf and back.
+      await route(page, 'audio');
+      await page.js(() => {
+        const ta = document.getElementById('audio-tts-text');
+        if (ta) ta.value = 'keepAlive survives applet switch';
+      });
+      await route(page, 'perf');
+      await route(page, 'audio');
+      const preserved = await page.js(() => document.getElementById('audio-tts-text')?.value ?? '');
+      assert(preserved === 'keepAlive survives applet switch',
+        `expected keepAlive audio textarea to survive switch, got "${preserved}"`);
+
+      // iPhone 17 Pro touch layout check on the unified #shell-bar.
+      await page.emulate({ width: 390, height: 844, scale: 3, touch: true });
+      const barMetrics = await page.js(() => {
+        const rect = (id) => document.getElementById(id)?.getBoundingClientRect();
+        const sw = rect('shell-switcher-btn');
+        const gear = rect('shell-gear-btn');
+        return {
+          vw: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          switcherH: Math.round(sw?.height ?? 0),
+          gearH: Math.round(gear?.height ?? 0),
+          gearW: Math.round(gear?.width ?? 0),
+        };
+      });
+      assert(barMetrics.scrollWidth <= barMetrics.vw,
+        `v4 shell overflowed horizontally on 390px phone: ${barMetrics.scrollWidth} > ${barMetrics.vw}`);
+      assert(barMetrics.switcherH >= 44 && barMetrics.gearH >= 44 && barMetrics.gearW >= 44,
+        `shell top-bar touch controls < 44px: ${JSON.stringify(barMetrics)}`);
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
     });
 
     await suite.check('/loom spatial workbench mounts 50/50 split, switches views/lenses, and runs live Fork', async () => {

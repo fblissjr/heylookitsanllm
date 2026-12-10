@@ -1,0 +1,13 @@
+{
+  "id": "chat",
+  "title": "Chat",
+  "short": "Chat",
+  "group": "create",
+  "order": 10,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": false,
+  "requiresCapabilities": ["chat"],
+  "description": "Conversations, vision & streaming"
+}

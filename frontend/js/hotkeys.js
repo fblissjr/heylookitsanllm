@@ -22,6 +22,7 @@ function isModalOpen() {
 }
 
 const SHORTCUT_ROWS = [
+  { keys: ['⌘ / Ctrl', 'K'], desc: 'Open Applet Switcher and jump between applets' },
   { keys: ['⌘ / Ctrl', 'Enter'], desc: 'Send message (Chat)' },
   { keys: ['Enter'], desc: 'Send message in Chat composer on a keyboard (Shift + Enter for newline; Return adds a newline on touch)' },
   { keys: ['Esc'], desc: 'Stop active generation or close open drawer / panel / dialog' },
@@ -93,7 +94,7 @@ export function mountHotkeysModal() {
 
 export function registerPageHotkeys(ctx, { onSubmit, onEscape } = {}) {
   const onKeyDown = (e) => {
-    if (!ctx.alive || e.defaultPrevented) return;
+    if (!ctx.alive || ctx.active === false || e.defaultPrevented) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && typeof onSubmit === 'function') {
       if (isModalOpen()) return;
       e.preventDefault();

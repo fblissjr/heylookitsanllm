@@ -1,0 +1,13 @@
+{
+  "id": "audio",
+  "title": "Audio",
+  "short": "Audio",
+  "group": "create",
+  "order": 30,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": true,
+  "requiresCapabilities": ["tts", "stt"],
+  "description": "Speech synthesis, prosody & STT"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "perf",
+  "title": "Performance",
+  "short": "Perf",
+  "group": "system",
+  "order": 30,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": false,
+  "requiresCapabilities": [],
+  "description": "Throughput, memory & observability"
+}

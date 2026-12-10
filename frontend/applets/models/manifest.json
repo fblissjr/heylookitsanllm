@@ -1,0 +1,13 @@
+{
+  "id": "models",
+  "title": "Models",
+  "short": "Models",
+  "group": "system",
+  "order": 20,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": false,
+  "requiresCapabilities": [],
+  "description": "Load, warm, scan & configure"
+}

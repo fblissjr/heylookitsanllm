@@ -98,6 +98,10 @@ EXEMPT_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("/login", "GET"),
     ("/login", "HEAD"),
     ("/login", "POST"),
+    ("/css/tokens.css", "GET"),
+    ("/css/tokens.css", "HEAD"),
+    ("/css/primitives.css", "GET"),
+    ("/css/primitives.css", "HEAD"),
     ("/css/app.css", "GET"),
     ("/css/app.css", "HEAD"),
     ("/js/login.js", "GET"),
@@ -692,7 +696,7 @@ def render_login_html(error_message: str | None = None, *, next_path: str | None
 
 def _wants_html_login(scope: dict[str, Any], path: str, method: str) -> bool:
     """True for a browser GET/HEAD navigation to a non-API page expecting HTML."""
-    if method not in ("GET", "HEAD") or path.startswith("/v1/"):
+    if method not in ("GET", "HEAD") or path.startswith("/v1/") or path.startswith("/api/"):
         return False
     if path in ("/openapi.json", "/manifest.json"):
         return False

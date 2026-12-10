@@ -1,0 +1,13 @@
+{
+  "id": "presets",
+  "title": "Presets",
+  "short": "Presets",
+  "group": "system",
+  "order": 10,
+  "entry": "./index.js",
+  "styles": [],
+  "layout": "workspace",
+  "keepAlive": false,
+  "requiresCapabilities": [],
+  "description": "System prompts & sampler presets"
+}
