@@ -1085,7 +1085,6 @@ def build_decoding_report(
     loop_contrast: Optional[float] = None,
     cot_thermostat: Any = None,
     ct_session: Any = None,
-    weight_patch: Any = None,
     steering: Optional[dict[str, float]] = None,
     draft_blocked: Optional[str] = None,
 ) -> Optional[DecodingReport]:
@@ -1117,18 +1116,11 @@ def build_decoding_report(
     ):
         ct_scale = float(cot_thermostat.scale)
 
-    wp_scale: Optional[float] = None
-    if weight_patch is not None:
-        raw_wp = float(getattr(weight_patch, "scale", 0.0) or 0.0)
-        if raw_wp > 0.0 and int(getattr(weight_patch, "applied_tensors", 1) or 0) > 0:
-            wp_scale = raw_wp
-
     rep = DecodingReport(
         layer_contrast=lc,
         layer_contrast_ref_layer=ref_layer,
         loop_contrast=loop_c,
         cot_thermostat_scale=ct_scale,
-        weight_patch_scale=wp_scale,
         steering=dict(steering) if steering else None,
         draft_blocked=draft_blocked,
     )
@@ -1170,7 +1162,6 @@ def generate(
     cot_thermostat: Any = None,
     steering_axes: Any = None,
     steering_weights: Optional[dict[str, float]] = None,
-    weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
 
@@ -1265,7 +1256,6 @@ def generate(
             cot_thermostat=cot_thermostat,
             steering_axes=steering_axes,
             steering_weights=steering_weights,
-            weight_patch=weight_patch,
         )
         return
 
@@ -1346,7 +1336,6 @@ def generate(
         loop_contrast=loop_contrast,
         cot_thermostat=cot_thermostat,
         ct_session=ct_session,
-        weight_patch=weight_patch,
         steering=active_steering or None,
         draft_blocked=draft_blocked,
     )

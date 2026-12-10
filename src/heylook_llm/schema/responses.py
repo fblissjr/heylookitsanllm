@@ -115,9 +115,6 @@ class DecodingInfo(BaseModel):
         default=None,
         description="Active CoT thermostat scale (reported only when thinking was enabled for this request)",
     )
-    weight_patch_scale: Optional[float] = Field(
-        default=None, description="Active load-time weight-patch scale applied to the model"
-    )
     steering: Optional[Dict[str, float]] = Field(
         default=None,
         description="Active per-request activation steering axis weights applied during decode",

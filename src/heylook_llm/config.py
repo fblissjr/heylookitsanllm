@@ -562,24 +562,6 @@ class MLXModelConfig(BaseModel):
             "Ignored with a warning on unsupported models; a request field overrides this "
             "(send 0 to disable and keep speculative drafting active)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
-    weight_patch_path: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional path to a `heylook_weight_patch_v1` `.safetensors` low-rank "
-            "or dense weight-delta sidecar applied at load time to floating-point "
-            "parameters (or opt-in 2-D affine-quantized linear weights when patch "
-            "metadata sets `allow_quantized = \"true\"`; non-affine and unflagged "
-            "quantized targets are refused). Relative paths in model.heylook.toml "
-            "resolve against the model folder; changing this requires reload."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
-    weight_patch_scale: Optional[float] = Field(
-        default=None, ge=0.0, le=4.0,
-        description=(
-            "Live multiplier applied to `weight_patch_path` deltas "
-            "(unset = 1.0, 0 = stock weights). Applies immediately on a loaded "
-            "model without reloading weights (clears prefix cache on change); "
-            "inert without `weight_patch_path`."),
-        json_schema_extra={"effect": EFFECT_APPLIES_LIVE, "ui": "advanced"})
     cot_thermostat_path: Optional[str] = Field(
         default=None,
         description=(

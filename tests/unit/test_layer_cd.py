@@ -251,7 +251,6 @@ class TestLayerContrastCapabilitiesAndGuards:
             layer_contrast=1.0,
             cot_thermostat=SimpleNamespace(scale=1.0),
             ct_session=SimpleNamespace(enabled=True),
-            weight_patch=SimpleNamespace(scale=0.5, applied_tensors=4),
             draft_blocked="layer_contrast",
         )
         assert rep is not None
@@ -259,7 +258,6 @@ class TestLayerContrastCapabilitiesAndGuards:
             "layer_contrast": 1.0,
             "layer_contrast_ref_layer": 29,
             "cot_thermostat_scale": 1.0,
-            "weight_patch_scale": 0.5,
             "draft_blocked": "layer_contrast",
         }
 

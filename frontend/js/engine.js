@@ -307,10 +307,6 @@ export function renderEngineCompact(engine) {
   if (ct && readFact(ct) != null) {
     rows.push(factRow('cot thermostat', ct.value, ct.provenance, ct.source));
   }
-  const wp = engine.decoding?.weight_patch;
-  if (wp && readFact(wp) != null) {
-    rows.push(factRow('weight patch', wp.value, wp.provenance, wp.source));
-  }
   return createEl('div', { class: 'engine-panel__body engine-panel__body--compact' }, [
     ...rows,
     createEl('a', { href: '#/models', class: 'small' }, ['Every setting and why: Models page']),
@@ -358,10 +354,6 @@ export function formatDecodingStats(decoding) {
   const ct = Number(decoding.cot_thermostat_scale);
   if (Number.isFinite(ct) && ct > 0) {
     parts.push(`CoT thermo x${fmtScale(ct)}`);
-  }
-  const wp = Number(decoding.weight_patch_scale);
-  if (Number.isFinite(wp) && wp > 0) {
-    parts.push(`weight patch x${fmtScale(wp)}`);
   }
   if (decoding.draft_blocked) {
     if (decoding.draft_blocked === 'max_context') {
@@ -430,14 +422,6 @@ export function activeDecodingSummary({
         labels.push(`CoT thermo x${fmtScale(ct)}`);
         details.push(`CoT thermostat x${fmtScale(ct)} — active inside thinking, 0.0 bypass once thinking closes.`);
         if (!focusSelector) focusSelector = 'input[aria-label="CoT thermostat scale"]';
-      }
-    }
-    if (cfg.weight_patch_path) {
-      const wp = Number(cfg.weight_patch_scale ?? 1.0);
-      if (Number.isFinite(wp) && wp > 0) {
-        labels.push(`weight patch x${fmtScale(wp)}`);
-        details.push(`Weight patch x${fmtScale(wp)} — applied live to model weights.`);
-        if (!focusSelector) focusSelector = 'input[aria-label="Weight patch scale"]';
       }
     }
   }

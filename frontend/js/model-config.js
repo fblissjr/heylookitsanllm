@@ -738,92 +738,6 @@ function buildFitMeter({ model, overrides, onGate }) {
   return { el, refresh, refreshObserved, scheduleRefresh, dispose };
 }
 
-// Live zero-reload dial for an MLX model's weight_patch_path sidecar.
-// Changing weight_patch_scale (EFFECT_APPLIES_LIVE) rescales the patched
-// floating-point or opt-in affine-quantized tensors in place (0 = stock weights)
-// and clears stale prefix cache entries without reloading the base checkpoint.
-export function buildWeightPatchPanel({ model, onSaved, onError }) {
-  if (model.provider !== 'mlx') return null;
-  const rawPath = model.config?.weight_patch_path || null;
-  if (!rawPath) return null;
-  const patchName = String(rawPath).split(/[\\/]/).pop();
-  const currentScale = model.config?.weight_patch_scale ?? 1.0;
-  const isOff = Number(currentScale) === 0;
-  let busy = false;
-
-  const statusEl = createEl('div', { class: 'muted small' }, [
-    isOff
-      ? `Off (x0, stock weights) — ${patchName} stays loaded and can be dialed back up live without reloading.`
-      : `Live at x${currentScale} (${patchName}) — applies immediately with no model reload.`,
-  ]);
-
-  const input = createEl('input', {
-    class: 'input',
-    type: 'number',
-    min: '0',
-    max: '4',
-    step: '0.05',
-    value: String(currentScale),
-    'aria-label': 'Weight patch scale',
-    style: 'width:5.5rem',
-  });
-
-  const applyScale = async (nextScale) => {
-    if (busy) return;
-    const val = Number(nextScale);
-    if (!Number.isFinite(val) || val < 0 || val > 4) {
-      onError('Weight patch scale must be between 0 and 4.');
-      return;
-    }
-    if (model.config?.weight_patch_scale !== undefined && val === Number(model.config.weight_patch_scale)) {
-      const label = val === 0 ? 'off (stock weights)' : `x${val}`;
-      onSaved(model, `Weight patch already at ${label}.`);
-      return;
-    }
-    busy = true;
-    input.disabled = true;
-    for (const b of buttons) b.disabled = true;
-    try {
-      const res = await api.adminUpdateModel(model.id, {
-        config: { weight_patch_scale: val },
-      });
-      const label = val === 0 ? 'off (stock weights)' : `x${val}`;
-      onSaved(res.model, `Weight patch set to ${label} (applied live, no reload).`);
-    } catch (err) {
-      onError(`Weight patch update failed: ${err.message}`);
-    } finally {
-      busy = false;
-      input.disabled = false;
-      for (const b of buttons) b.disabled = false;
-    }
-  };
-
-  const applyBtn = createEl('button', { class: 'btn btn--sm', type: 'button' }, ['Apply']);
-  applyBtn.addEventListener('click', () => applyScale(input.value));
-  const quickBtns = [
-    [0, 'Off (0)'],
-    [0.5, '0.5'],
-    [1, '1.0'],
-    [1.15, '1.15'],
-  ].map(([val, label]) => {
-    const b = createEl('button', {
-      class: `btn btn--sm${Number(currentScale) === val ? ' btn--primary' : ''}`,
-      type: 'button',
-    }, [label]);
-    b.addEventListener('click', () => applyScale(val));
-    return b;
-  });
-  const buttons = [applyBtn, ...quickBtns];
-
-  return createEl('details', { class: 'cfg-section', open: true }, [
-    createEl('summary', { class: 'cfg-section__title' }, [
-      isOff ? `Weight patch · off (${patchName})` : `Weight patch · x${currentScale} (${patchName})`,
-    ]),
-    statusEl,
-    createEl('div', { class: 'cfg-actions' }, [...quickBtns, input, applyBtn]),
-  ]);
-}
-
 // Live zero-reload dial for an MLX model's cot_thermostat_path sidecar.
 // Changing cot_thermostat_scale (EFFECT_APPLIES_LIVE) adjusts the floor-safe
 // thinking-only thermostat gain in place (0 = off / stock forward pass) and
@@ -1205,13 +1119,11 @@ export function createModelConfigEditor({ model, fields: allFields, draft, initi
     children.push(createEl('div', { class: 'muted small' },
       [`No editable options for provider "${model.provider}".`]));
   }
-  const weightPatchEl = buildWeightPatchPanel({ model, onSaved, onError });
   const cotThermostatEl = buildCotThermostatPanel({ model, onSaved, onError });
   const prefixSnapEl = buildPrefixSnapshotPanel({ model, onSaved, onError });
   // Appended after the emptiness check on purpose: neither is an "editable
   // option" in the schema sense, and counting them would suppress the
   // no-options message for every provider that has none.
-  if (weightPatchEl) children.push(weightPatchEl);
   if (cotThermostatEl) children.push(cotThermostatEl);
   if (prefixSnapEl) children.push(prefixSnapEl);
   children.push(chatTemplate.el);

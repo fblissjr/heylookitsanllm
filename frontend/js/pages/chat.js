@@ -53,7 +53,7 @@ import {
   wireElementDropFiles,
 } from '../clipboard-media.js';
 import { rowThinking, rowSteering, rowModel, samplerParams, snapshotSettings, unrepresentableNote, reconcileSettings, droppedNote, bindDocumentParams, hydrateDocParams, getSetting, setSetting, setSettings, thinkingChoice, defaultDepthIsOff, defaultOnDepthLevel, onSettingsChange, documentScopeNote, PARAM_META } from '../settings.js';
-import { buildCotThermostatPanel, buildPrefixSnapshotPanel, buildWeightPatchPanel } from '../model-config.js';
+import { buildCotThermostatPanel, buildPrefixSnapshotPanel } from '../model-config.js';
 import * as drawer from '../settings-drawer.js';
 import { createPresetBar, paintPresetChip } from '../preset-bar.js';
 import { createPromptSection } from '../prompt-section.js';
@@ -271,7 +271,6 @@ export default createPage({
           };
           const onError = (msg) => showStatus(ctx, msg, true);
           items.push(
-            buildWeightPatchPanel({ model: adminRow, onSaved, onError }),
             buildCotThermostatPanel({ model: adminRow, onSaved, onError }),
             buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
           );

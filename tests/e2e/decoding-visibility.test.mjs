@@ -36,7 +36,7 @@ const {
   renderEngineCompact,
 } = await import('../../frontend/js/engine.js');
 
-test('formatDecodingStats renders DoLa, CoT thermostat, weight patch, and draft-blocked stamps', () => {
+test('formatDecodingStats renders DoLa, CoT thermostat, and draft-blocked stamps', () => {
   assert.deepEqual(formatDecodingStats(null), []);
   assert.deepEqual(formatDecodingStats({}), []);
 
@@ -45,10 +45,9 @@ test('formatDecodingStats renders DoLa, CoT thermostat, weight patch, and draft-
       layer_contrast: 1.0,
       layer_contrast_ref_layer: 27,
       cot_thermostat_scale: 1.0,
-      weight_patch_scale: 0.5,
       draft_blocked: 'layer_contrast',
     }),
-    ['DoLa x1 (L27, draft off)', 'CoT thermo x1', 'weight patch x0.5'],
+    ['DoLa x1 (L27, draft off)', 'CoT thermo x1'],
   );
 
   assert.deepEqual(
@@ -81,8 +80,6 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
     config: {
       cot_thermostat_path: '/models/qwen4_cot_thermostat_v1.safetensors',
       cot_thermostat_scale: 1.0,
-      weight_patch_path: '/models/qwen4_patch.safetensors',
-      weight_patch_scale: 0.5,
     },
   };
 
@@ -93,7 +90,7 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
     adminRow: mlxRow,
     thinkingActive: true,
   });
-  assert.deepEqual(all.labels, ['DoLa x1', 'CoT thermo x1', 'weight patch x0.5']);
+  assert.deepEqual(all.labels, ['DoLa x1', 'CoT thermo x1']);
   assert.equal(all.focusSelector, '#set-layer_contrast');
   assert.match(all.details[0], /bypasses thinking/);
 
@@ -104,8 +101,8 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
     adminRow: mlxRow,
     thinkingActive: false,
   });
-  assert.deepEqual(noThink.labels, ['weight patch x0.5']);
-  assert.equal(noThink.focusSelector, 'input[aria-label="Weight patch scale"]');
+  assert.deepEqual(noThink.labels, []);
+  assert.equal(noThink.focusSelector, null);
 
   // Capability gate drops layer_contrast if model lacks capability
   const noCap = activeDecodingSummary({
@@ -129,7 +126,7 @@ test('activeDecodingSummary gates modifiers on capabilities, scale, and thinking
   assert.match(steered.details[0], /preserves prefix cache and speculative drafting/);
 });
 
-test('renderEngineCompact shows cot thermostat and weight patch rows when present', () => {
+test('renderEngineCompact shows cot thermostat row when present', () => {
   const el = renderEngineCompact({
     runtime: { value: 'mlx-vlm', provenance: 'observed', source: 'mlx' },
     context: {},
@@ -140,16 +137,9 @@ test('renderEngineCompact shows cot thermostat and weight patch rows when presen
         provenance: 'observed',
         source: 'floor-safe CoT thermostat active inside thinking',
       },
-      weight_patch: {
-        value: 'patch.safetensors (x0.5)',
-        provenance: 'observed',
-        source: 'applied 4 floating-point weight deltas',
-      },
     },
   });
   const text = el.text();
   assert.match(text, /cot thermostat/);
   assert.match(text, /qwen4_cot_thermostat_v1\.safetensors \(x1\)/);
-  assert.match(text, /weight patch/);
-  assert.match(text, /patch\.safetensors \(x0\.5\)/);
 });

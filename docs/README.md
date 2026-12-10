@@ -96,7 +96,7 @@ on, and both of these found checks that could not.
 - [frontend_v3_spec.md](./frontend_v3_spec.md) -- build contract (§4 = the API contract)
 
 ## Guides
-- [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and live model-steering (`weight_patch_scale`, TTS `prosody`) knob explained, and known per-model behavior & gotchas
+- [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and live activation-steering (`steering`, TTS `prosody`) knob explained, and known per-model behavior & gotchas
 - [loops.md](./loops.md) -- the loop profile: the sections `/improve`, `/optimize` and
   `/design-scoreboard` (improvement-loops plugin) read as part of AGENTS.md
 - [api_integration.md](./api_integration.md) -- wiring an EXTERNAL app to this server

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.376] - 2026-12-10
+
+Add pre-`GR Write` attention-branch activation steering (`write_site = "pre_gr_write_attn"`) and architecture-native Qwen4 EGV / MoE anatomy tooling, and retire `weight_patch` / `AlphaEdit` sidecar wiring (`src/heylook_llm/providers/common/{steering_axes,cot_thermostat,b1_runner,vlm_engine}.py`, `src/heylook_llm/{config,router}.py`, `src/heylook_llm/providers/{base,mlx_provider}.py`, `src/heylook_llm/schema/responses.py`, `frontend/js/{engine,model-config}.js`, `frontend/js/pages/chat.js`, `scripts/{build_egv_steering_pack,probe_qwen4_moe_anatomy,README}.*`, `tests/unit/{test_steering_axes,test_layer_cd}.py`, `tests/e2e/decoding-visibility.test.mjs`, `docs/`):
+- Extended `steering_axes.py` to support optional `write_site = "pre_gr_write_attn"` (keeping `/v1/models` `public_steering_contract()` schema-neutral): skips `hc_count` tiling so a single `D`-dim delta injects into Qwen4's attention sublayer `branch` right before `GR Write` applies its learned scalar branch gates `s_0..s_3`, hooking both standard `DecoderLayer` sublayers and `Qwen4ExpBatchInvariantForward.{_layer,_qsa_attention,_gated_delta}` with recursion-depth deduplication across `T > 2` QSA splits.
+- Added `scripts/build_egv_steering_pack.py` (Kotodama-style disjoint `sigma`/`grad` rollouts, `[16, 256)` covariance band projection, exact decode-only `mx.grad` functional gradients, Gram-Schmidt orthogonalized `entropy`, `anti_loop`, and `brevity` levers with `egv_diagnostics.json`) and `scripts/probe_qwen4_moe_anatomy.py` (real `40x256` MoE router, `GR Write`, Layer-1 PLE, and entropy capture into validated `heylook_anatomy_v1` JSON).
+- Removed `weight_patch.py`, `scripts/build_qwen4_alphaedit_patch.py`, `weight_patch_path` / `weight_patch_scale` config, live-rescale, telemetry, and frontend `buildWeightPatchPanel` / decoding-chip wiring (inlining `_resolve_model_types` into `cot_thermostat.py`), and synced docs and `docs/architecture/sharp_edges.md`.
+
 ## [2.0.375] - 2026-12-09
 
 Extend the text-scaled decode frame ceiling in `audio_runtime.py` to unsteered `CustomVoice` and `VoiceDesign` `POST /v1/audio/speech` calls (`src/heylook_llm/audio_runtime.py`, `tests/unit/test_audio.py`):

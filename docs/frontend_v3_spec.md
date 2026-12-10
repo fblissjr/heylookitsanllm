@@ -382,7 +382,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   probable_budget_skipped | probable_evicted` (gguf, from heylook's cache witness;
   `probable_*` is inferred, not engine-reported); `reason` says it as a sentence; `performance.speculative` = `{drafted, accepted,
   emitted, acceptance_rate, draft_share}` (replaces `draft_acceptance`, which
-  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340; extended v2.0.368) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, steering?, cot_thermostat_scale?, weight_patch_scale?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `cot_thermostat_scale` is reported only when thinking was active for the request; `layer_contrast` passes through `<think>...</think>` at `0.0` when thinking is active and contrasts visible output tokens; `steering` echoes active `{axis: weight}` post-prefix steering weights).
+  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340; extended v2.0.368) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, steering?, cot_thermostat_scale?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `cot_thermostat_scale` is reported only when thinking was active for the request; `layer_contrast` passes through `<think>...</think>` at `0.0` when thinking is active and contrasts visible output tokens; `steering` echoes active `{axis: weight}` post-prefix steering weights).
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, steering?, seed?, thinking?,
@@ -838,8 +838,8 @@ cache, thinking, speculative, decoding, vision, embedding, audio, image, steerin
   reads; null = every sampler field), and on loaded autoregressive MLX models
   `runner` (`b1_runner` for heylook's thin B=1 runner, or `batch_generator` with the exact
   fallback blocker reason, v2.0.261), plus optional observed `pipeline` (asymmetric distributed
-  pipeline rank summary), `weight_patch` (loaded `heylook_weight_patch_v1` basename and live scale),
-  `cot_thermostat` (loaded `heylook_cot_thermostat_v1` basename and live scale), and
+  pipeline rank summary), `cot_thermostat` (loaded `heylook_cot_thermostat_v1` basename and live scale),
+  `steering_axes` (loaded `heylook_steering_axes_v1` pack), and
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
   diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and

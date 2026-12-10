@@ -544,7 +544,6 @@ def generate_b1(
     cot_thermostat: Any = None,
     steering_axes: Any = None,
     steering_weights: Optional[dict[str, float]] = None,
-    weight_patch: Any = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import cot_thermostat as _cot_thermostat
@@ -677,7 +676,6 @@ def generate_b1(
         loop_contrast=loop_contrast,
         cot_thermostat=cot_thermostat,
         ct_session=ct_session,
-        weight_patch=weight_patch,
         steering=active_steering or None,
         draft_blocked=draft_blocked,
     )

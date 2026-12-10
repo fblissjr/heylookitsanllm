@@ -662,7 +662,6 @@ class UnifiedTextStrategy:
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
             steering_axes=getattr(self.owner, "_steering_axes_handle", None),
             steering_weights=effective_request.get('steering'),
-            weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -1079,7 +1078,6 @@ class VLMVisionStrategy:
             cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
             steering_axes=getattr(self.owner, "_steering_axes_handle", None),
             steering_weights=effective_request.get('steering'),
-            weight_patch=getattr(self.owner, "_weight_patch_report", None),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -1278,8 +1276,6 @@ class MLXProvider(BaseProvider):
         # (drafter_skipped says why).
         self._draft = None
         self.drafter_skipped = None
-        self._weight_patch_handle = None
-        self._weight_patch_report = None
         self._cot_thermostat_handle = None
         self._cot_thermostat_report = None
         self._steering_axes_handle = None
@@ -1387,32 +1383,6 @@ class MLXProvider(BaseProvider):
                     else f"mlx-vlm BatchGenerator fallback: {b1_blocker}"
                 ),
             )
-        wp = getattr(self, "_weight_patch_report", None)
-        if wp is not None:
-            q_count = int(getattr(wp, "quantized_tensors", 0) or 0)
-            if wp.applied_tensors <= 0:
-                wp_source = f"validated {wp.filename} with scale=0 (weights unchanged)"
-            elif q_count == 0:
-                wp_source = (
-                    f"applied {wp.applied_tensors} floating-point weight delta(s) "
-                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
-                )
-            elif q_count == wp.applied_tensors:
-                wp_source = (
-                    f"applied {wp.applied_tensors} quantized affine weight delta(s) "
-                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense) at load time"
-                )
-            else:
-                wp_source = (
-                    f"applied {wp.applied_tensors} weight delta(s) "
-                    f"({wp.low_rank_tensors} low-rank, {wp.dense_tensors} dense; "
-                    f"{q_count} quantized affine) at load time"
-                )
-            decoding["weight_patch"] = Fact(
-                value=f"{wp.filename} (x{wp.scale:g})",
-                provenance="observed",
-                source=wp_source,
-            )
         ct = getattr(self, "_cot_thermostat_report", None)
         if ct is not None:
             layer_list = ",".join(f"L{i}" for i in ct.layer_indices)
@@ -1429,10 +1399,15 @@ class MLXProvider(BaseProvider):
         st = getattr(self, "_steering_axes_report", None)
         if st is not None:
             layer_list = ",".join(f"L{i}" for i in st.layer_indices)
+            site_note = (
+                f", write_site={st.write_site}"
+                if getattr(st, "write_site", "post_layer") != "post_layer"
+                else ""
+            )
             decoding["steering_axes"] = Fact(
                 value=", ".join(st.axes),
                 provenance="observed",
-                source=f"post-prefix steering pack ({st.source}) attached on {layer_list}",
+                source=f"post-prefix steering pack ({st.source}{site_note}) attached on {layer_list}",
             )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
@@ -1527,18 +1502,6 @@ class MLXProvider(BaseProvider):
             # Every MLX model, text-only included, loads and runs on mlx-vlm's
             # engine (plan W10, outcome A2).
             self.model, self.processor = self._load_vlm_with_fallback(model_path)
-            self._weight_patch_handle = None
-            self._weight_patch_report = None
-            patch_path = self.config.get("weight_patch_path")
-            if patch_path:
-                from .common.weight_patch import prepare_weight_patch
-                patch_scale = self.config.get("weight_patch_scale")
-                self._weight_patch_handle = prepare_weight_patch(
-                    self.model,
-                    patch_path,
-                    scale=1.0 if patch_scale is None else float(patch_scale),
-                )
-                self._weight_patch_report = self._weight_patch_handle.report
             bind_position_gather(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
@@ -2320,16 +2283,6 @@ class MLXProvider(BaseProvider):
                         for chunk in inner:
                             if not tagged:
                                 chunk.queue_wait_ms = queue_wait_ms
-                                if getattr(chunk, "decoding", None) is None:
-                                    wp = getattr(self, "_weight_patch_report", None)
-                                    if (
-                                        wp is not None
-                                        and float(getattr(wp, "scale", 0.0) or 0.0) > 0.0
-                                        and int(getattr(wp, "applied_tensors", 1) or 0) > 0
-                                    ):
-                                        chunk.decoding = DecodingReport(
-                                            weight_patch_scale=float(wp.scale)
-                                        )
                                 tagged = True
                             if getattr(chunk, "prompt_tokens", 0):
                                 self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)
@@ -2709,27 +2662,6 @@ class MLXProvider(BaseProvider):
         finally:
             self._gen_gate.release()
 
-    def set_weight_patch_scale(self, scale: Optional[float]) -> Any:
-        """Live-adjust the active weight-patch scale without reloading the model.
-
-        Clears in-memory prefix caches when the effective scale changes so
-        cached KV states from an earlier scale are never mixed with new weights.
-        """
-        handle = getattr(self, "_weight_patch_handle", None)
-        if handle is None:
-            return None
-        target = 1.0 if scale is None else float(scale)
-        if abs(handle.scale - target) < 1e-9:
-            return handle.report
-        self._gen_gate.acquire()
-        try:
-            report = handle.set_scale(target)
-            self._weight_patch_report = report
-            self.clear_cache()
-            return report
-        finally:
-            self._gen_gate.release()
-
     def set_cot_thermostat_scale(self, scale: Optional[float]) -> Any:
         """Live-adjust the active CoT thermostat scale without reloading the model.
 
@@ -2862,8 +2794,6 @@ class MLXProvider(BaseProvider):
         self._strategies.clear()
         self._apc = None
         self._draft = None
-        self._weight_patch_handle = None
-        self._weight_patch_report = None
         if getattr(self, "_steering_axes_handle", None) is not None:
             try:
                 self._steering_axes_handle.detach()

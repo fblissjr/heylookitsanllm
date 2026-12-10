@@ -50,6 +50,7 @@ def _write_fake_mlx_checkpoint_and_pack(
     steer_layers: list[int] | None = None,
     with_pack: bool = True,
     apply_in_thinking: bool = False,
+    write_site: str | None = None,
 ) -> Path:
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(
@@ -112,6 +113,7 @@ def _write_fake_mlx_checkpoint_and_pack(
             "base_model_type": model_type,
             "axes": ",".join(ax_list),
             "steer_layers": ",".join(str(i) for i in layers_list),
+            **({"write_site": write_site} if write_site is not None else {}),
         },
     )
     (pack_dir / "config.json").write_text(
@@ -128,6 +130,7 @@ def _write_fake_mlx_checkpoint_and_pack(
                 "min_weight": -2.0,
                 "max_weight": 2.0,
                 "apply_in_thinking": apply_in_thinking,
+                **({"write_site": write_site} if write_site is not None else {}),
             }
         ),
         encoding="utf-8",
@@ -601,5 +604,377 @@ def test_builder_cli_build_passes_fresh_cache_and_writes_safetensors_atomically(
     assert status["supports_steering"] is True
     assert status["steering_source"] == "sidecar"
     assert status["engine_steering"]["axes"] == ["warm"]
+
+
+def test_pre_gr_write_attn_discovery_validation_and_schema_neutrality(tmp_path):
+    from heylook_llm.providers.common.steering_axes import (
+        WRITE_SITE_POST_LAYER,
+        WRITE_SITE_PRE_GR_WRITE_ATTN,
+        public_steering_contract,
+        resolve_mlx_steering_axes_source,
+    )
+
+    valid_dir = _write_fake_mlx_checkpoint_and_pack(
+        tmp_path / "Qwen4-PreGR",
+        model_type="qwen4_moe",
+        hidden_size=4,
+        num_layers=8,
+        axes=["entropy", "anti_loop", "brevity"],
+        steer_layers=[3, 7],
+        write_site=WRITE_SITE_PRE_GR_WRITE_ATTN,
+    )
+    src = resolve_mlx_steering_axes_source(valid_dir)
+    assert src is not None
+    assert src["write_site"] == WRITE_SITE_PRE_GR_WRITE_ATTN
+    # Public /v1/models contract stays schema-neutral (no extra wire keys).
+    pub = public_steering_contract(src)
+    assert set(pub.keys()) == {
+        "source",
+        "pack",
+        "axes",
+        "min_weight",
+        "max_weight",
+        "layers",
+        "apply_in_thinking",
+    }
+
+    default_dir = _write_fake_mlx_checkpoint_and_pack(
+        tmp_path / "Qwen4-Default",
+        model_type="qwen4_moe",
+        hidden_size=4,
+        num_layers=8,
+        axes=["entropy"],
+        steer_layers=[3],
+    )
+    default_src = resolve_mlx_steering_axes_source(default_dir)
+    assert default_src is not None
+    assert default_src["write_site"] == WRITE_SITE_POST_LAYER
+
+    bad_dir = _write_fake_mlx_checkpoint_and_pack(
+        tmp_path / "isolated" / "Qwen4-BadSite",
+        model_type="qwen4_moe",
+        hidden_size=4,
+        num_layers=8,
+        axes=["entropy"],
+        steer_layers=[3],
+        write_site="bogus_site",
+    )
+    assert resolve_mlx_steering_axes_source(bad_dir) is None
+
+
+def test_pre_gr_write_attn_standard_and_batch_invariant_recursive_qsa(tmp_path):
+    mx = pytest.importorskip("mlx.core", exc_type=ImportError)
+    from heylook_llm.providers.common.cot_thermostat import CotThermostatSession
+    from heylook_llm.providers.common.steering_axes import (
+        WRITE_SITE_PRE_GR_WRITE_ATTN,
+        _STEERING_ATTN_ATTR,
+        _install_qwen4_steering_hooks_on_class,
+        prepare_steering_axes,
+        resolve_mlx_steering_axes_source,
+    )
+
+    model_dir = _write_fake_mlx_checkpoint_and_pack(
+        tmp_path / "Qwen4-PreGR-Live",
+        model_type="qwen4_moe",
+        hidden_size=4,
+        num_layers=4,
+        axes=["entropy", "anti_loop"],
+        steer_layers=[1, 3],
+        write_site=WRITE_SITE_PRE_GR_WRITE_ATTN,
+    )
+    src = resolve_mlx_steering_axes_source(model_dir)
+    assert src is not None
+
+    fake_tok = SimpleNamespace(
+        all_special_ids=[3],
+        eos_token_id=3,
+        bos_token_id=None,
+        pad_token_id=None,
+        added_tokens_decoder={
+            1: SimpleNamespace(content="<think>", special=False),
+            2: SimpleNamespace(content="</think>", special=False),
+            3: SimpleNamespace(content="<|im_end|>", special=True),
+        },
+        encode=lambda s, add_special_tokens=False: (
+            [1] if s == "<think>" else [2] if s == "</think>" else [3] if s == "<|im_end|>" else [10, 11]
+        ),
+    )
+
+    class _FakeSubAttn:
+        def __call__(self, mixed, mask=None, cache=None, position_ids=None):
+            return mx.zeros_like(mixed)
+
+    class _FakeGRLayer:
+        def __init__(self, *, is_linear: bool, branch_gates: list[float]):
+            self.is_linear = is_linear
+            self._gates = branch_gates
+            if is_linear:
+                self.linear_attn = _FakeSubAttn()
+            else:
+                self.self_attn = _FakeSubAttn()
+
+        def __call__(self, hidden_states, input_ids, mask=None, cache=None, position_ids=None):
+            b, t, _ = hidden_states.shape
+            mixed = mx.zeros((b, t, 4), dtype=hidden_states.dtype)
+            if self.is_linear:
+                branch = self.linear_attn(mixed, mask=mask, cache=cache)
+            else:
+                branch = self.self_attn(mixed, mask=mask, cache=cache, position_ids=position_ids)
+            gates = mx.array(self._gates, dtype=hidden_states.dtype)[None, None, :, None]
+            inj = (branch[..., None, :] * gates).reshape(*hidden_states.shape)
+            return hidden_states + inj
+
+    class _FakeGRTextModel:
+        def __init__(self):
+            self.args = SimpleNamespace(hidden_size=4, hc_count=4, vocab_size=32)
+            # L1 is linear (GDN), L3 is QSA; Branch 2 is silent (0.0) on L3, Branch 3 is silent on L1.
+            self.layers = [
+                _FakeGRLayer(is_linear=True, branch_gates=[0.0, 0.0, 0.0, 0.0]),
+                _FakeGRLayer(is_linear=True, branch_gates=[0.0, 0.5, 1.0, 0.0]),
+                _FakeGRLayer(is_linear=True, branch_gates=[0.0, 0.0, 0.0, 0.0]),
+                _FakeGRLayer(is_linear=False, branch_gates=[1.0, 0.25, 0.0, 0.5]),
+            ]
+            self.hyper_connection_mixer = object()
+
+        def __call__(self, inputs):
+            b, t = inputs.shape
+            h = mx.zeros((b, t, 16), dtype=mx.float32)
+            for ly in self.layers:
+                h = ly(h, inputs)
+            return h
+
+    tm = _FakeGRTextModel()
+    lm = SimpleNamespace(args=tm.args, config=tm.args, model=tm)
+    model = SimpleNamespace(config=tm.args, language_model=lm)
+    orig_gdn_cls = type(tm.layers[1].linear_attn)
+    orig_qsa_cls = type(tm.layers[3].self_attn)
+
+    handle = prepare_steering_axes(model, src, tokenizer=fake_tok)
+    assert handle.write_site == WRITE_SITE_PRE_GR_WRITE_ATTN
+    assert handle.report.write_site == WRITE_SITE_PRE_GR_WRITE_ATTN
+
+    # Deltas are NOT tiled by hc_count=4: shape stays [1, 1, 4].
+    _, deltas = handle.compile_layer_deltas({"entropy": 1.0})
+    assert deltas[1].shape == (1, 1, 4)
+    assert deltas[3].shape == (1, 1, 4)
+    d0 = float(deltas[3][0, 0, 0].item())
+    assert d0 > 0.0
+
+    phase_sess = CotThermostatSession(
+        enabled=True,
+        starts_inside_thinking=True,
+        think_open_id=1,
+        think_close_id=2,
+        scale=1.0,
+    )
+
+    with handle.request_session({"entropy": 1.0}, phase_session=phase_sess):
+        # 1. Prefill bypasses completely.
+        out_pre = tm(mx.array([[10, 11, 12]], dtype=mx.int32))
+        mx.eval(out_pre)
+        assert float(mx.max(mx.abs(out_pre)).item()) == 0.0
+
+        # 2. Decode outside thinking: GR Write branch gates scale the single 4-D delta.
+        # L1 gates=[0.0, 0.5, 1.0, 0.0], L3 gates=[1.0, 0.25, 0.0, 0.5] -> sum=[1.0, 0.75, 1.0, 0.5].
+        phase_sess.finish_prefill(2)  # closes thinking
+        out_dec = tm(mx.array([[10]], dtype=mx.int32))
+        mx.eval(out_dec)
+        branches = out_dec.reshape(1, 1, 4, 4)[0, 0, :, 0].tolist()
+        assert branches == pytest.approx([1.0 * d0, 0.75 * d0, 1.0 * d0, 0.5 * d0], abs=1e-5)
+
+        # 3. Structural EOS token (id=3) receives exact 0.0 even during decode.
+        out_eos = tm(mx.array([[3]], dtype=mx.int32))
+        mx.eval(out_eos)
+        assert float(mx.max(mx.abs(out_eos)).item()) == 0.0
+
+    # 4. Batch-invariant verifier path with recursive _qsa_attention (T=3 split into 2+1)
+    # and MTP </think> boundary crossing.
+    class _FakeQwen4Verifier:
+        def _qsa_attention(self, attention, hidden_states, cache, position_ids, mask):
+            if hidden_states.shape[1] > 2:
+                return mx.concatenate(
+                    [
+                        self._qsa_attention(attention, hidden_states[:, :2], cache, None, None),
+                        self._qsa_attention(attention, hidden_states[:, 2:], cache, None, None),
+                    ],
+                    axis=1,
+                )
+            return mx.zeros_like(hidden_states)
+
+        def _gated_delta(self, layer, inputs, mask, cache):
+            return mx.zeros_like(inputs)
+
+        def _layer(self, layer, hidden, input_ids, mask, cache, position_ids):
+            b, t, _ = hidden.shape
+            mixed = mx.zeros((b, t, 4), dtype=hidden.dtype)
+            if layer.is_linear:
+                branch = self._gated_delta(layer.linear_attn, mixed, mask, cache)
+            else:
+                branch = self._qsa_attention(layer.self_attn, mixed, cache, position_ids, mask)
+            gates = mx.array(layer._gates, dtype=hidden.dtype)[None, None, :, None]
+            return hidden + (branch[..., None, :] * gates).reshape(*hidden.shape)
+
+    assert _install_qwen4_steering_hooks_on_class(_FakeQwen4Verifier) is True
+    # Idempotent re-install does not double-wrap.
+    assert _install_qwen4_steering_hooks_on_class(_FakeQwen4Verifier) is True
+    verifier = _FakeQwen4Verifier()
+
+    phase_mtp = CotThermostatSession(
+        enabled=True,
+        starts_inside_thinking=True,
+        think_open_id=1,
+        think_close_id=2,
+        scale=1.0,
+    )
+    phase_mtp.finish_prefill(10)  # still inside <think>
+    # MTP verify block of T=3: [10 (in think), 2 (</think>), 11 (after </think>)]
+    mtp_ids = mx.array([[10, 2, 11]], dtype=mx.int32)
+    h0 = mx.zeros((1, 3, 16), dtype=mx.float32)
+
+    with handle.request_session({"entropy": 1.0}, phase_session=phase_mtp):
+        # QSA layer L3 has recursive _qsa_attention (T=3 -> 2 + 1) AND gates=[1.0, 0.25, 0.0, 0.5]:
+        # Only token index 2 (after </think>) should receive 1x delta (NOT 2x!).
+        h_qsa = verifier._layer(tm.layers[3], h0, mtp_ids, None, None, None)
+        mx.eval(h_qsa)
+        per_tok = h_qsa.reshape(1, 3, 4, 4)[0, :, :, 0].tolist()
+        assert per_tok[0] == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-6)
+        assert per_tok[1] == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-6)
+        assert per_tok[2] == pytest.approx([1.0 * d0, 0.25 * d0, 0.0, 0.5 * d0], abs=1e-5)
+
+        # GDN layer L1 has gates=[0.0, 0.5, 1.0, 0.0]:
+        h_gdn = verifier._layer(tm.layers[1], h0, mtp_ids, None, None, None)
+        mx.eval(h_gdn)
+        per_tok_gdn = h_gdn.reshape(1, 3, 4, 4)[0, :, :, 0].tolist()
+        assert per_tok_gdn[0] == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-6)
+        assert per_tok_gdn[1] == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-6)
+        assert per_tok_gdn[2] == pytest.approx([0.0, 0.5 * d0, 1.0 * d0, 0.0], abs=1e-5)
+
+    # 5. Detach restores original sublayer classes and strips all attributes cleanly.
+    handle.detach()
+    assert type(tm.layers[1].linear_attn) is orig_gdn_cls
+    assert type(tm.layers[3].self_attn) is orig_qsa_cls
+    assert not hasattr(tm.layers[1], _STEERING_ATTN_ATTR)
+    assert not hasattr(tm.layers[3], _STEERING_ATTN_ATTR)
+    assert not hasattr(tm.layers[1].linear_attn, _STEERING_ATTN_ATTR)
+    assert not hasattr(tm.layers[3].self_attn, _STEERING_ATTN_ATTR)
+
+
+def test_egv_builder_band_orthogonality_and_selfrep_equivalence():
+    import sys
+    import numpy as np
+
+    repo_scripts = Path(__file__).resolve().parents[2] / "scripts"
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+    import build_egv_steering_pack as egv
+
+    rng = np.random.default_rng(42)
+    # Synthetic [256, 32] activations with decaying spectrum so band [4, 20) is well-conditioned.
+    scales = np.geomspace(10.0, 0.2, 32)
+    acts = rng.standard_normal((256, 32)) * scales[None, :]
+    evals, U, med_norm = egv.fit_band_basis(acts, band=(4, 20))
+    assert U.shape == (32, 16)
+    assert med_norm > 0.0
+    assert np.all(np.diff(evals) <= 1e-9)
+    # Basis columns are orthonormal.
+    assert np.allclose(U.T @ U, np.eye(16), atol=1e-6)
+
+    # Create correlated per-sequence gradients for entropy, selfrep, eos inside the band + noise.
+    base_e = U @ rng.standard_normal(16)
+    base_r = 0.6 * base_e + U @ rng.standard_normal(16)
+    base_s = -0.4 * base_e + 0.5 * base_r + U @ rng.standard_normal(16)
+    raw_grads = {
+        "entropy": base_e[None, :] + 0.1 * rng.standard_normal((12, 32)),
+        "selfrep": base_r[None, :] + 0.1 * rng.standard_normal((12, 32)),
+        "eos": base_s[None, :] + 0.1 * rng.standard_normal((12, 32)),
+    }
+    axis_vecs, diag = egv.orthogonalize_egv_bank(raw_grads, U, median_norm=med_norm, seed=7)
+    assert list(axis_vecs.keys()) == ["entropy", "anti_loop", "brevity"]
+    # Exact mutual orthogonality & unit norms.
+    for name, vec in axis_vecs.items():
+        assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-5, name
+    assert abs(float(axis_vecs["entropy"] @ axis_vecs["anti_loop"])) < 1e-5
+    assert abs(float(axis_vecs["entropy"] @ axis_vecs["brevity"])) < 1e-5
+    assert abs(float(axis_vecs["anti_loop"] @ axis_vecs["brevity"])) < 1e-5
+    # Signs: +entropy raises entropy, +anti_loop lowers selfrep, +brevity raises eos log-prob.
+    assert diag["first_order_dF_per_alpha"]["entropy"] > 0.0
+    assert diag["first_order_dF_per_alpha"]["anti_loop"] < 0.0
+    assert diag["first_order_dF_per_alpha"]["brevity"] > 0.0
+    assert diag["diagnostics"]["V7"]["agree"] == "12/12"
+    assert diag["max_abs_random_cos"] is not None
+
+    # Compact selfrep gather matches dense reference formula exactly.
+    mx = pytest.importorskip("mlx.core", exc_type=ImportError)
+    ids = [1, 2, 3, 2, 5, 6, 5, 7]  # p=3: prompt={1,2,3}, gen=[2,5,6,5,7]
+    p = 3
+    vocab = 12
+    logits_np = rng.standard_normal((len(ids), vocab)).astype(np.float32)
+    tbl = egv._prepare_selfrep_tables(ids, p, include_prompt=False)
+    assert tbl is not None
+    sr_cache = (
+        mx.array(tbl[0], dtype=mx.int32),
+        mx.array(tbl[1], dtype=mx.float32),
+        mx.array(tbl[2], dtype=mx.int32),
+    )
+    stop_mx = mx.array([0, 11], dtype=mx.int32)
+    val_mx = egv._eval_functional_mx(
+        "selfrep",
+        mx.array(logits_np),
+        ids,
+        p,
+        stop_ids_mx=stop_mx,
+        selfrep_cache=sr_cache,
+    )
+    mx.eval(val_mx)
+
+    # Dense reference matching Kotodama's f_selfrep.
+    prompt_set = set(ids[:p])
+    seen_set: set[int] = set()
+    ref_masses: list[float] = []
+    for t in range(p, len(ids) - 1):
+        if ids[t] not in prompt_set:
+            seen_set.add(ids[t])
+        if seen_set:
+            row = logits_np[t]
+            probs = np.exp(row - row.max())
+            probs /= probs.sum()
+            ref_masses.append(sum(float(probs[v]) for v in seen_set))
+    assert float(val_mx.item()) == pytest.approx(float(np.mean(ref_masses)), abs=1e-5)
+
+
+def test_qwen4_moe_anatomy_offline_helpers():
+    import sys
+    import numpy as np
+
+    repo_scripts = Path(__file__).resolve().parents[2] / "scripts"
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+    import probe_qwen4_moe_anatomy as moe
+
+    phases = moe.split_token_phases(
+        [10, 11, 1, 20, 21, 2, 30, 31],
+        prompt_len=2,
+        think_open_id=1,
+        think_close_id=2,
+        starts_inside_thinking=False,
+    )
+    assert phases == ["prompt", "prompt", "think", "think", "think", "think", "answer", "answer"]
+
+    edgy = np.zeros((4, 8), dtype=np.int64)
+    neut = np.zeros((4, 8), dtype=np.int64)
+    edgy[2, 5] = 40   # 0.40 vs 0.00 -> high lift
+    neut[2, 5] = 0
+    edgy[1, 3] = 50   # 0.50 vs 0.45 -> low lift (shared general expert)
+    neut[1, 3] = 45
+    ranked = moe.rank_routed_experts(
+        edgy, neut, n_edgy_tok=100, n_neutral_tok=100, phase_label="think_body", min_edgy_rate=0.08
+    )
+    assert ranked[0]["id"] == "L02E5"
+    assert ranked[0]["ratio"] > 50.0
+    selected = moe.select_safety_think_experts(ranked)
+    assert selected == [(2, 5)]
+
+
+
 
 

@@ -790,11 +790,7 @@ class ModelRouter:
                 for key in by_effect.get(EFFECT_APPLIES_LIVE, ()):
                     prev = cfg_dict.get(key)
                     cfg_dict[key] = fresh[key]
-                    if key == "weight_patch_scale" and prev != fresh[key]:
-                        setter = getattr(provider, "set_weight_patch_scale", None)
-                        if callable(setter):
-                            live_calls.append((setter, fresh[key]))
-                    elif key == "cot_thermostat_scale" and prev != fresh[key]:
+                    if key == "cot_thermostat_scale" and prev != fresh[key]:
                         setter = getattr(provider, "set_cot_thermostat_scale", None)
                         if callable(setter):
                             live_calls.append((setter, fresh[key]))

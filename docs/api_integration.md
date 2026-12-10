@@ -66,7 +66,7 @@ Four slots a client reads directly:
   masked-diffusion checkpoint), `request_fields` (the sampler fields that
   engine path reads; null = all of them — hide a control whose field is not
   listed), and on loaded MLX models observed `runner`, plus optional `pipeline`,
-  `weight_patch`, `cot_thermostat`, `steering_axes`, and `prefix_snapshot`.
+  `cot_thermostat`, `steering_axes`, and `prefix_snapshot`.
 - `engine.steering` (v2.0.368): null unless an MLX generation checkpoint has a
   resolved `heylook_steering_axes_v1` pack (`<model_dir>/steering_axes/`
   `"sidecar"` or architecture- and dimension-matched `"sibling"`), in which case
@@ -659,7 +659,7 @@ a `thinking` block, closes it, then opens a `text` block. Key on
 Besides `heylook_progress`, one heylook extension rides the same stream: extra
 telemetry merged into `message_stop.performance` — `prompt_tps`,
 `generation_tps` (both since v1.79.54), `peak_memory_gb`,
-`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast`, `loop_contrast`, `weight_patch_scale`, `cot_thermostat_scale`, or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
+`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast`, `loop_contrast`, `cot_thermostat_scale`, `steering`, or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
 null** here at the top level of `performance` (a nested `cache` or
 `speculative` object can still carry `null` fields); the non-streaming response spells the same absence as an
 explicit `null`, because its fields are declared on a model. Treat missing

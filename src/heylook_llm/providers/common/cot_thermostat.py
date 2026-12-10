@@ -33,7 +33,36 @@ import math
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-from .weight_patch import _resolve_model_types
+def _resolve_model_types(model: Any) -> set[str]:
+    """Collect declared ``model_type`` strings from a loaded MLX model."""
+    found: set[str] = set()
+    candidates = [
+        getattr(model, "config", None),
+        getattr(getattr(model, "language_model", None), "config", None),
+    ]
+    for cfg in candidates:
+        if cfg is None:
+            continue
+        if isinstance(cfg, dict):
+            mt = cfg.get("model_type")
+            if isinstance(mt, str) and mt:
+                found.add(mt)
+            tc = cfg.get("text_config")
+            if isinstance(tc, dict) and isinstance(tc.get("model_type"), str):
+                found.add(tc["model_type"])
+        else:
+            mt = getattr(cfg, "model_type", None)
+            if isinstance(mt, str) and mt:
+                found.add(mt)
+            tc = getattr(cfg, "text_config", None)
+            if isinstance(tc, dict) and isinstance(tc.get("model_type"), str):
+                found.add(tc["model_type"])
+            elif tc is not None:
+                tmt = getattr(tc, "model_type", None)
+                if isinstance(tmt, str) and tmt:
+                    found.add(tmt)
+    return found
+
 
 COT_THERMOSTAT_FORMAT = "heylook_cot_thermostat_v1"
 
