@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.375] - 2026-12-09
+
+Extend the text-scaled decode frame ceiling in `audio_runtime.py` to unsteered `CustomVoice` and `VoiceDesign` `POST /v1/audio/speech` calls (`src/heylook_llm/audio_runtime.py`, `tests/unit/test_audio.py`):
+- Added `_tts_safe_max_tokens(base_max_tokens, n_text_tokens, prosody_active=...)` in `src/heylook_llm/audio_runtime.py` and wired it for `step_limit` inside `_generate_custom_voice_cached`: keeps `_prosody_safe_max_tokens` (`max(48, n_text_tokens * 6 + 32)`) under active `prosody`, and applies a roomier text-scaled ceiling (`max(64, n_text_tokens * 8 + 48)`) on unsteered / `instruct` runs so missed `codec_eos` on short neutral clauses cannot spiral to upstream's `2048`-frame cap.
+- Added unit coverage in `tests/unit/test_audio.py` verifying both prosody-active and unsteered bounds.
+
 ## [2.0.374] - 2026-12-09
 
 Fix atomic `.safetensors` temp filename in `scripts/build_tts_prosody_pack.py --build-prosody-pack` and replace the chuckle-inducing `amused` extraction prompt (`scripts/build_tts_prosody_pack.py`, `tests/unit/test_audio.py`):

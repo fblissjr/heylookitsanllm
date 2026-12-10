@@ -1545,6 +1545,7 @@ class TestQwen3TTSFastPath:
         from heylook_llm.audio_runtime import (
             DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN,
             _prosody_safe_max_tokens,
+            _tts_safe_max_tokens,
         )
 
         legacy_pack = _load_safetensors_prosody_pack(
@@ -1560,6 +1561,14 @@ class TestQwen3TTSFastPath:
         assert _prosody_safe_max_tokens(2048, 4) == 56
         assert _prosody_safe_max_tokens(2048, 20) == 152
         assert _prosody_safe_max_tokens(20, 20) == 20
+
+        # Unsteered / instruct CustomVoice & VoiceDesign runs also get a roomier text-scaled ceiling
+        # instead of falling back to upstream's 2048-frame (~163 s) cap.
+        assert _tts_safe_max_tokens(2048, 4, prosody_active=True) == 56
+        assert _tts_safe_max_tokens(2048, 1, prosody_active=False) == 64
+        assert _tts_safe_max_tokens(2048, 4, prosody_active=False) == 80
+        assert _tts_safe_max_tokens(2048, 20, prosody_active=False) == 208
+        assert _tts_safe_max_tokens(50, 20, prosody_active=False) == 50
 
 
 class TestTranscriptionAcoustics:

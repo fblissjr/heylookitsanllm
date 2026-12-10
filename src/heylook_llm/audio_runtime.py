@@ -903,6 +903,24 @@ def _prosody_safe_max_tokens(base_max_tokens: int, n_text_tokens: int) -> int:
     return min(int(base_max_tokens), max(48, int(n_text_tokens) * 6 + 32))
 
 
+def _tts_safe_max_tokens(
+    base_max_tokens: int,
+    n_text_tokens: int,
+    *,
+    prosody_active: bool,
+) -> int:
+    """Text-scaled decode frame ceiling for CustomVoice / VoiceDesign Talker loops.
+
+    Tighter under active prosody steering (delegating to ``_prosody_safe_max_tokens``),
+    and a roomier guardrail on unsteered / ``instruct`` runs (64-frame / 5.12 s floor;
+    4 BPE tokens -> 80 frames = 6.40 s; 20 tokens -> 208 frames = 16.64 s) so missed
+    ``codec_eos`` on short neutral clauses cannot spiral to upstream's 2048-frame cap.
+    """
+    if prosody_active:
+        return _prosody_safe_max_tokens(base_max_tokens, n_text_tokens)
+    return min(int(base_max_tokens), max(64, int(n_text_tokens) * 8 + 48))
+
+
 def _load_safetensors_prosody_pack(
     weights_path: str,
     pack_cfg: dict[str, Any],
@@ -1648,10 +1666,8 @@ def bind_qwen3_tts_runtime(
                 if active_prosody_deltas and model._heylook_prosody_pack is not None
                 else None
             )
-            step_limit = (
-                _prosody_safe_max_tokens(eff_max_tokens, n_text_tokens)
-                if prosody_state is not None
-                else eff_max_tokens
+            step_limit = _tts_safe_max_tokens(
+                eff_max_tokens, n_text_tokens, prosody_active=(prosody_state is not None)
             )
             text_embed = model.talker.text_projection(model.talker.get_text_embeddings()(text_ids))
             full_text_embed = mx.concatenate([text_embed, tts_eos_embed], axis=1)
