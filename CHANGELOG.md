@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.370] - 2026-12-09
+
+Fix defects found by an independent end-to-end verification of the v2.0.356 - v2.0.362 steering work (`src/heylook_llm/providers/common/{cot_thermostat,weight_patch}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/{preset_api,preset_sync}.py`, `frontend/js/pages/presets.js`, `docs/sampling_and_steering_recipes.md`, `docs/wiki/frontend/{chat-model-and-settings,models-and-config}.md`, `tests/unit/{test_cot_thermostat,test_preset_sync}.py`):
+- `CotThermostatHandle.session_from_criteria` read a `_starts_inside` attribute `CotThermostatSession` never set, so every generation on a model with `cot_thermostat_path` raised `AttributeError`; the session now stores `starts_inside_thinking`, and a new unit test drives `session_from_criteria` through None, thinking-off, pre-opened and deferred `<think>` criteria.
+- `POST /v1/presets/{id}/snapshot/load` ran `import_prefix_snapshot` (`mx.load` + `mx.eval`) on `asyncio.to_thread`; it now runs on `run_on_pinned_worker`, and `MLXProvider.import_prefix_snapshot` holds `_gen_gate` and the generation stream, matching snapshot export.
+- `WeightPatchHandle` treats any scale below `1e-9` as exact stock restore, matching the `1e-9` dedup in `MLXProvider.set_weight_patch_scale`.
+- `heylook presets sync --sync-params` now honours an explicit empty `params: {}` in JSON or YAML-frontmatter presets (clears remote params) instead of treating it as "no params declared"; raw `.md` files still leave remote params untouched.
+- Removed stale Notebook references left after the v2.0.364 retirement, noted UI-widget vs wire bounds in the recipes guide, and split the `Muse-Glimmer-30B` recipe into its gguf and MLX checkpoints.
+
 ## [2.0.369] - 2026-12-09
 
 Add `--verify-compile` to `scripts/build_mlx.py` so a Metal toolchain check rests on a real from-scratch mlx compile without staging anything (`scripts/{build_mlx.py,README.md}`, `tests/unit/test_build_mlx.py`, `docs/architecture/sharp_edges.md`):

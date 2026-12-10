@@ -341,8 +341,10 @@ async def load_preset_snapshot(
             status_code=409,
             detail=f"Model '{body.model_id}' is not loaded",
         )
+    from heylook_llm.streaming_utils import run_on_pinned_worker
+
     try:
-        imp = await asyncio.to_thread(provider.import_prefix_snapshot, snap_path)
+        imp = await run_on_pinned_worker(lambda: provider.import_prefix_snapshot(snap_path))
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except FileNotFoundError:

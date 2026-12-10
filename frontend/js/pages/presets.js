@@ -23,7 +23,7 @@
 //
 // The knob editor is built from PARAM_META and bound to the preset's own
 // bag. It deliberately does NOT reuse settings.js's panel: that panel is a
-// view of the module-level sampler cache chat and notebook share, so editing
+// view of the module-level sampler cache chat uses, so editing
 // a preset through it would leak the preset's values into the next document.
 // A preset is model-agnostic, so every knob is offered and nothing is judged
 // against a model here -- Apply removes what the target model cannot use and

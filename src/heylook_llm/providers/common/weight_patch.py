@@ -80,8 +80,8 @@ class WeightPatchHandle:
         self.base_model_type = base_model_type
         self.description = description
         self._targets = targets  # (parent, leaf, base_w_or_qbase, payload, kind)
-        self.scale: float = float(scale)
-        self.report: WeightPatchReport = self._apply_scale(self.scale)
+        self.report: WeightPatchReport = self._apply_scale(float(scale))
+        self.scale: float = self.report.scale
 
     def _apply_scale(self, scale_f: float) -> WeightPatchReport:
         import mlx.core as mx
@@ -89,7 +89,7 @@ class WeightPatchHandle:
         if not math.isfinite(scale_f) or scale_f < 0.0:
             raise ValueError(f"weight_patch_scale must be finite and >= 0.0, got {scale_f}")
 
-        if scale_f == 0.0:
+        if abs(scale_f) < 1e-9:
             restored: list[Any] = []
             for parent, leaf, base_w, _payload, _kind in self._targets:
                 if isinstance(base_w, _QuantizedBase):
@@ -189,7 +189,7 @@ class WeightPatchHandle:
         """Re-apply the patch at ``scale`` relative to the original base tensors."""
         scale_f = float(scale)
         self.report = self._apply_scale(scale_f)
-        self.scale = scale_f
+        self.scale = 0.0 if abs(scale_f) < 1e-9 else scale_f
         return self.report
 
 

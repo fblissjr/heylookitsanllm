@@ -484,4 +484,25 @@ class TestPresetSyncCLI:
         row3 = sql_store.list_presets()[0]
         assert row3["params"] == {}
 
+        # Explicit `params: {}` in YAML frontmatter clears remote params under --sync-params too
+        fm_empty = tmp_path / "AvatarPreset.md"
+        fm_empty.write_text("---\nname: AvatarPreset\nparams:\n  temperature: 0.6\n---\n\nV3 prompt\n", encoding="utf-8")
+        assert cli.main(
+            ["presets", "sync", str(fm_empty), "--db", str(db_path), "--sync-params", "--apply", "--overwrite"],
+            out=io.StringIO(),
+            err=io.StringIO(),
+        ) == 0
+        assert sql_store.list_presets()[0]["params"] == {"temperature": 0.6}
+        fm_empty.write_text("---\nname: AvatarPreset\nparams: {}\n---\n\nV3 prompt\n", encoding="utf-8")
+        rc_fm_clear = cli.main(
+            ["presets", "sync", str(fm_empty), "--db", str(db_path), "--sync-params", "--apply", "--overwrite"],
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert rc_fm_clear == 0
+        row4 = sql_store.list_presets()[0]
+        assert row4["system_prompt"] == "V3 prompt"
+        assert row4["params"] == {}
+
+
 

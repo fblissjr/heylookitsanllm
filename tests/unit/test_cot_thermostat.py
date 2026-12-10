@@ -384,3 +384,74 @@ def test_cot_thermostat_provider_live_scale_and_fact(tmp_path):
     assert handle.scale == 0.5
     assert cleared == [True, True]
 
+
+def test_cot_thermostat_session_from_criteria_phase_tracking(tmp_path):
+    """Verify CotThermostatHandle.session_from_criteria wires criteria cleanly without AttributeError."""
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common.cot_thermostat import prepare_cot_thermostat
+
+    model = _make_fake_model(n_layers=2, hidden_size=4, hc_count=1)
+    pack = tmp_path / "ct_criteria.safetensors"
+    _save_thermostat_pack(
+        mx,
+        pack,
+        layers=[0],
+        layers_config={
+            "0": {"p05": -1.0, "med_b": 0.0, "p95": 2.0, "width": 1.0, "alpha": 0.5}
+        },
+        vectors={"layer.0.dir": mx.array([1.0, 0.0, 0.0, 0.0], dtype=mx.float32)},
+    )
+    handle = prepare_cot_thermostat(model, pack, scale=1.0)
+    layer0 = model.language_model.model.layers[0]
+    x = mx.array([[[6.0, 0.0, 0.0, 0.0]]], dtype=mx.float32)
+
+    # 1. criteria=None -> disabled passthrough
+    with handle.session_from_criteria(None) as sess:
+        assert not sess.enabled
+        assert not sess.in_thinking
+        assert float(mx.max(mx.abs(layer0(x) - x)).item()) == 0.0
+
+    # 2. enable_thinking=False (even if in_thinking=True on criteria) -> disabled passthrough
+    crit_off = SimpleNamespace(
+        enable_thinking=False,
+        in_thinking=True,
+        thinking_start_token_id=98,
+        thinking_end_token_id=99,
+    )
+    with handle.session_from_criteria(crit_off) as sess:
+        assert not sess.enabled
+        assert not sess.in_thinking
+        assert float(mx.max(mx.abs(layer0(x) - x)).item()) == 0.0
+
+    # 3. Pre-opened <think> (in_thinking=True) -> active until thinking_end_token_id
+    crit_open = SimpleNamespace(
+        enable_thinking=True,
+        in_thinking=True,
+        thinking_start_token_id=98,
+        thinking_end_token_id=99,
+    )
+    with handle.session_from_criteria(crit_open) as sess:
+        assert sess.enabled and sess.in_thinking and sess.active_in_prefill
+        assert float(layer0(x)[0, 0, 0].item()) == pytest.approx(3.0, abs=1e-5)
+        sess.finish_prefill(99)
+        assert not sess.in_thinking
+        assert float(layer0(x)[0, 0, 0].item()) == pytest.approx(6.0, abs=1e-5)
+
+    # 4. Closed start (in_thinking=False) -> opens on 98, closes on 99
+    crit_deferred = SimpleNamespace(
+        enable_thinking=True,
+        in_thinking=False,
+        thinking_start_token_id=98,
+        thinking_end_token_id=99,
+    )
+    with handle.session_from_criteria(crit_deferred) as sess:
+        assert sess.enabled and not sess.in_thinking and not sess.active_in_prefill
+        assert float(layer0(x)[0, 0, 0].item()) == pytest.approx(6.0, abs=1e-5)
+        sess.finish_prefill(98)
+        assert sess.in_thinking
+        assert float(layer0(x)[0, 0, 0].item()) == pytest.approx(3.0, abs=1e-5)
+        sess.observe_token(99)
+        assert not sess.in_thinking
+        assert float(layer0(x)[0, 0, 0].item()) == pytest.approx(6.0, abs=1e-5)
+
+

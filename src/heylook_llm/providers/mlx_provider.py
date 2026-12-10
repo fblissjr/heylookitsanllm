@@ -2686,21 +2686,28 @@ class MLXProvider(BaseProvider):
         b1_blocker = b1_runner.b1_runner_blocker(
             model=self.model, apc_manager=self._apc, draft=self._draft
         )
-        if b1_blocker is None:
-            store = b1_runner.get_or_create_b1_cache(self._apc)
-            if store is None:
-                raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
-            return store.import_snapshot(
-                snap_path,
-                expected_model_type=model_type,
-                expected_template_sha256=tpl_sha,
-            )
-        return prefix_cache.import_apc_exact_snapshot(
-            self._apc,
-            snap_path,
-            expected_model_type=model_type,
-            expected_template_sha256=tpl_sha,
-        )
+        from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
+
+        self._gen_gate.acquire()
+        try:
+            with mx.stream(vlm_generation_stream):
+                if b1_blocker is None:
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is None:
+                        raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+                    return store.import_snapshot(
+                        snap_path,
+                        expected_model_type=model_type,
+                        expected_template_sha256=tpl_sha,
+                    )
+                return prefix_cache.import_apc_exact_snapshot(
+                    self._apc,
+                    snap_path,
+                    expected_model_type=model_type,
+                    expected_template_sha256=tpl_sha,
+                )
+        finally:
+            self._gen_gate.release()
 
     def set_weight_patch_scale(self, scale: Optional[float]) -> Any:
         """Live-adjust the active weight-patch scale without reloading the model.

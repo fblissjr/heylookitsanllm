@@ -51,7 +51,7 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 | Prompt section `builtFor`, debounce timer | `prompt-section.js` closure | construction (`adapter.owner()`), `setValue` (chat never calls it) | `edited`, the debounced persist | The section is dropped at `release`. |
 | `s.docWriter` chain | `document-writer.js` closure | `putSystemPrompt` | the next `putSystemPrompt` | Per mount. |
 | `s.paramsBinder` pending `{id, params}`, timer | `settings.js` `bindDocumentParams` closure | its `onSettingsChange` listener | `flush` (timer, hide, teardown, `startStream`) | Cleared on each flush. |
-| `cache` | `settings.js` module scope, shared with notebook | `setSetting`, `setSettings`, `applySettings` (replaces the object), `reconcileSettings`, `hydrateDocParams` | `getSetting`, `snapshotSettings`, `samplerParams`, `thinkingChoice`, the panel | `hydrateDocParams(null)` on entering the no-document state. Not persisted. |
+| `cache` | `settings.js` module scope | `setSetting`, `setSettings`, `applySettings` (replaces the object), `reconcileSettings`, `hydrateDocParams` | `getSetting`, `snapshotSettings`, `samplerParams`, `thinkingChoice`, the panel | `hydrateDocParams(null)` on entering the no-document state. Not persisted. |
 | `samplerListeners` | `settings.js` module scope | `onSettingsChange` (chat registers, in order: the think button in `buildSkeleton`, the preset bar in `createPresetBar`, the params binder in `bindDocumentParams`) | `fireSettingsChange` | Each unsubscribes at teardown. |
 | `advancedOpen` | `settings.js` module scope | the Advanced `<details>` `toggle` | `buildSettingsPanel` | Page session only. |
 | `presets`, `provEl`, `syncUpdate` | `preset-bar.js` closure | `load` (`refresh`, `updateStamped`), `saveAsNew`, `updateStamped`, `buildSection` | `provenance`, `promptState`, `presetForNewDoc`, the sheets | `provEl` and `syncUpdate` drop when the line is detached at the next settings change. |
@@ -748,7 +748,6 @@ The conversation PUT (`conversation_api.update_conversation`) does not call `_re
 | `settings-drawer.js` `mountSettingsDrawer`, the gear openers, `page.js` `createPage` hooks | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `engine.js` `renderEngineCompact` internals, `model-config.js`, the Models page Configure and Engine panels | [models-and-config.md](models-and-config.md) |
 | `pages/presets.js` (edit, rename, duplicate, delete; `#/presets`) | [presets-and-perf.md](presets-and-perf.md) |
-| The same `settings.js` cache, `createPresetBar` and `createPromptSection` used by notebook | [notebook.md](notebook.md) |
 
 ## Open bugs touching this area
 

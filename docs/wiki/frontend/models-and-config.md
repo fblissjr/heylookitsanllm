@@ -66,7 +66,7 @@ Page state lives on `ctx.state` (written `s` below), created fresh by `createPag
 | Presses Escape | `hotkeys.js` `registerPageHotkeys`, then the page's `onEscape` | [Escape](#escape-hotkey) |
 | Closes or reloads the tab with unsaved template text | the `beforeunload` listener armed by `createUnloadGuard` | [Unload guard](#unsaved-template-guard) |
 | Clicks `Save watch folders` | `models.js` `saveWatchFolders` | [Watch folders](#watch-folders) |
-| Clicks `Clear all conversations & notebooks` twice | `armedConfirm`, then `models.js` `clearAllData` | [Danger zone](#danger-zone) |
+| Clicks `Clear all conversations` twice | `armedConfirm`, then `models.js` `clearAllData` | [Danger zone](#danger-zone) |
 | Chat builds or refreshes its load controls | `load-panel.js` `createLoadPanel` | [Load panel](#load-panel-component) |
 | Picks a context size, or `Custom…`, in chat | `context-select.js` `createContextSelect` listeners | [Context select](#context-select-component) |
 
@@ -573,14 +573,14 @@ Awaits and what is re-checked after each: `ctx.alive` after each request and aft
 
 ### Danger zone
 
-Trigger: `Clear all conversations & notebooks`, wrapped by `armedConfirm` with its default armed label `Confirm?`. The confirming click calls `clearAllData(ctx)`.
+Trigger: `Clear all conversations`, wrapped by `armedConfirm` with its default armed label `Confirm?`. The confirming click calls `clearAllData(ctx)`.
 
 Guards: the arm.
 
 Steps:
 
 1. `await api.clearAllData()` sends `POST /v1/data/clear` (no body, no signal); `ctx.alive` is checked.
-2. `clearError`; `.models__danger-result` gets `Deleted ${conversations_deleted} conversations, ${notebooks_deleted} notebooks.`
+2. `clearError`; `.models__danger-result` gets `Deleted ${conversations_deleted} conversations.`
 
 Ends when: the result line is written.
 
@@ -664,7 +664,7 @@ Every request goes through `api.js` `request` with an `X-Request-ID` header; err
 | `Save template` | `PUT /v1/admin/models/{id}/chat-template` | `{template}` | the same view | the server's message, verbatim |
 | `Revert to model default` (armed) | `DELETE /v1/admin/models/{id}/chat-template` | none | the same view | the server's message, verbatim |
 | `Save watch folders` | `PUT /v1/admin/models/scan-config` | `{folders}` | `warning`, `models_served` | `Save failed: …` in the folders note |
-| `Clear all conversations & notebooks` (armed) | `POST /v1/data/clear` | none | `conversations_deleted`, `notebooks_deleted` | `Clear failed: …` |
+| `Clear all conversations` (armed) | `POST /v1/data/clear` | none | `conversations_deleted` | `Clear failed: …` |
 
 ## What the user sees
 
@@ -688,7 +688,7 @@ Every request goes through `api.js` `request` with an `X-Request-ID` header; err
 | `Discard your override?` | `Revert to model default` while armed | `armedConfirm` | its timer, the click, a rebuild |
 | `Discovery is off (scan_interval_seconds = 0).`, `Could not read watch folders: …`, `Saving…`, `Saved — ${cfg.models_served} models served.`, the server `warning`, `Save failed: …` | folders note (`role="status"`) | `loadWatchFolders`, `saveWatchFolders` | the next write to it |
 | `Confirm?` | the clear button while armed | `armedConfirm` | its timer or the click |
-| `Deleted ${result.conversations_deleted} conversations, ${result.notebooks_deleted} notebooks.` | `.models__danger-result` | `clearAllData` | the next clear |
+| `Deleted ${result.conversations_deleted} conversations.` | `.models__danger-result` | `clearAllData` | the next clear |
 | `This server reports no engine description.`, `no reason given`, `auto would be …`, provenance tags | engine panel | `renderEngine` | rebuild |
 
 ## Invariants and where each is enforced

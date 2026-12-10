@@ -79,6 +79,7 @@ class SyncPresetEntry:
     source_kind: Literal["raw_md", "frontmatter_md", "json", "zip"] = "raw_md"
     fenced_block_index: int | None = None
     has_insert_rules: bool = False
+    has_explicit_params: bool = False
 
 
 @dataclass
@@ -292,6 +293,15 @@ def _has_yaml_frontmatter(text: str) -> bool:
     return norm.startswith("---\n") and ("\n---\n" in norm[4:] or norm[4:].endswith("\n---"))
 
 
+def _frontmatter_declares_params(text: str) -> bool:
+    norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.startswith("---\n"):
+        return False
+    end = norm.find("\n---\n", 4)
+    header = norm[4:end] if end != -1 else (norm[4:-4] if norm[4:].endswith("\n---") else "")
+    return bool(re.search(r"(?m)^params\s*:", header))
+
+
 def _read_fenced_block(raw_text: str, index: int, *, label: str) -> str:
     blocks = [m.group(1).strip() for m in _FENCED_TEXT_RE.finditer(raw_text)]
     if index < 0 or index >= len(blocks):
@@ -362,6 +372,7 @@ def _load_manifest_entries(
 
         raw_text = fp.read_text(encoding="utf-8")
         file_params: dict[str, Any] = {}
+        file_has_params = False
         source_kind: Literal["raw_md", "frontmatter_md", "json", "zip"] = "raw_md"
         if fenced_idx is not None:
             prompt_text: str | None = _read_fenced_block(raw_text, fenced_idx, label=str(fp))
@@ -369,11 +380,13 @@ def _load_manifest_entries(
             rec = load_presets_from_paths([fp], validate_params=True)[0]
             prompt_text = rec.system_prompt
             file_params = dict(rec.params)
+            file_has_params = True
             source_kind = "json"
         elif _has_yaml_frontmatter(raw_text):
             rec = parse_preset_markdown(raw_text, fallback_name=raw_name, validate_params=True)
             prompt_text = rec.system_prompt
             file_params = dict(rec.params)
+            file_has_params = _frontmatter_declares_params(raw_text) or bool(file_params)
             source_kind = "frontmatter_md"
         else:
             prompt_text = normalize_prompt(raw_text.strip())
@@ -391,6 +404,9 @@ def _load_manifest_entries(
 
         explicit_params = normalize_params(item.get("params"), validate=True)
         merged_params = {**default_params, **file_params, **explicit_params}
+        has_explicit_params = bool(
+            file_has_params or "params" in item or "default_params" in data or merged_params
+        )
 
         entries.append(
             SyncPresetEntry(
@@ -405,6 +421,7 @@ def _load_manifest_entries(
                 source_kind=source_kind,
                 fenced_block_index=fenced_idx,
                 has_insert_rules=bool(all_rules),
+                has_explicit_params=has_explicit_params,
             )
         )
     return entries
@@ -449,6 +466,7 @@ def _load_direct_file_entries(
                         source_label=f"{f.name}:{rec.name}",
                         source_kind="zip",
                         has_insert_rules=bool(insert_rules),
+                        has_explicit_params=True,
                     )
                 )
             continue
@@ -457,6 +475,7 @@ def _load_direct_file_entries(
         if is_json:
             rec = load_presets_from_paths([f], validate_params=True)[0]
             has_fm = False
+            has_explicit = True
         else:
             try:
                 raw_text = f.read_text(encoding="utf-8")
@@ -464,6 +483,7 @@ def _load_direct_file_entries(
                 raise PresetFormatError(f"{f}: {exc}") from None
             has_fm = _has_yaml_frontmatter(raw_text)
             rec = parse_preset_markdown(raw_text, fallback_name=f.stem, validate_params=True)
+            has_explicit = bool((has_fm and _frontmatter_declares_params(raw_text)) or rec.params)
         prompt_text = apply_insert_rules(rec.system_prompt, insert_rules, strict=insert_strict)
         group = f.parent.name if path.is_dir() and f.parent != path else ""
         entries.append(
@@ -477,6 +497,7 @@ def _load_direct_file_entries(
                 source_label=str(f),
                 source_kind="json" if is_json else ("frontmatter_md" if has_fm else "raw_md"),
                 has_insert_rules=bool(insert_rules),
+                has_explicit_params=has_explicit,
             )
         )
     return entries
@@ -597,7 +618,9 @@ def plan_preset_sync(
         }
 
         new_sys = normalize_prompt(entry.system_prompt)
-        entry_updates_params = bool(reset_params or (sync_params and entry.params))
+        entry_updates_params = bool(
+            reset_params or (sync_params and (entry.has_explicit_params or bool(entry.params)))
+        )
         if remote is None:
             new_params = dict(entry.params)
         elif entry_updates_params:

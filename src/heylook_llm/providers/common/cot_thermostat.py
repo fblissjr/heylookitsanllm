@@ -89,6 +89,7 @@ class CotThermostatSession:
         scale: float,
     ) -> None:
         self.enabled: bool = bool(enabled)
+        self.starts_inside_thinking: bool = bool(starts_inside_thinking)
         self.in_thinking: bool = bool(enabled and starts_inside_thinking)
         self.active_in_prefill: bool = bool(self.in_thinking and scale > 0.0)
         self.phase: str = "prefill"
@@ -331,7 +332,7 @@ class CotThermostatHandle:
         base = make_phase_session(criteria, scale=self.scale)
         with self.request_session(
             enabled=base.enabled,
-            starts_inside_thinking=base._starts_inside,
+            starts_inside_thinking=base.starts_inside_thinking,
             think_open_id=base.think_open_id,
             think_close_id=base.think_close_id,
         ) as sess:

@@ -11,7 +11,7 @@ Practical reference for choosing sampler settings, thinking controls, contrastiv
 
 ## 1. Scenario Recipes (Mapped to `--bundled` Presets)
 
-All 13 settings-only starter presets live in [`src/heylook_llm/data/presets/`](../src/heylook_llm/data/presets) (carrying zero system prompts so they layer cleanly over any conversation or notebook prompt). Restore or sync them into any fresh SQLite store or running server with:
+All 13 settings-only starter presets live in [`src/heylook_llm/data/presets/`](../src/heylook_llm/data/presets) (carrying zero system prompts so they layer cleanly over any conversation or preset prompt). Restore or sync them into any fresh SQLite store or running server with:
 
 ```bash
 uv run heylook presets sync --bundled --apply
@@ -39,13 +39,14 @@ Leaving a field blank in the Settings Drawer or omitting it on `POST /v1/message
 1. **Global floor (`GLOBAL_SAMPLER_FLOOR`)**: `temperature = 1.0`, `top_p = 0.95`, `max_tokens = 16384`, and explicit neutral off-switches (`top_k = 0`, `min_p = 0.0`, `repetition_penalty = 1.0`, `presence_penalty = 0.0` — sent explicitly so engine-internal defaults like `llama.cpp`'s `top_k = 40` never sneak in silently).
 2. **Vendor metadata**: `<model_dir>/generation_config.json` on MLX (`temperature`, `top_p`, `top_k`) or `general.sampling.*` in the GGUF header.
 3. **Per-model sidecar (`<model_dir>/model.heylook.toml` or `heylook.toml`)**: model-specific defaults such as `reasoning_effort = "low"` or `enable_thinking = false`.
-4. **Explicit request / applied document params**: values set in the active conversation, notebook, or `/v1/messages` body always win. Sending `top_k: 0` or `presence_penalty: 0` explicitly turns off a vendor or model-file default.
+4. **Explicit request / applied conversation params**: values set in the active conversation or `/v1/messages` body always win. Sending `top_k: 0` or `presence_penalty: 0` explicitly turns off a vendor or model-file default.
 
 ---
 
 ## 3. Core Samplers, Penalties & Reproducibility
 
 ### Core Distribution Shapers
+*(Ranges below note the Settings Drawer widget bounds; direct `/v1/messages` API callers can pass any schema-valid integer `top_k >= 0`, `max_tokens > 0`, `repetition_context_size >= 1`, or `repetition_penalty` in `0.1–2.0`.)*
 - **`temperature` (`0.0–2.0`)**: Divides logits before softmax (`0.0` = greedy argmax).
   - *Rule of thumb*: `0.0–0.3` for deterministic code/extraction; `0.7–1.0` for general chat and structured reasoning; `1.05–1.35` for creative writing **only when paired with `min_p >= 0.04`**.
 - **`min_p` (`0.0–1.0`, `0.0` = off)**: Drops any candidate token whose probability is below `min_p * P(top_token)`.
@@ -78,7 +79,7 @@ Heylook folds `enable_thinking` and `reasoning_effort` into one **Thinking** sel
 
 ## 5. Advanced Contrastive Decoding & Live Model Steering
 
-Heylook provides two complementary steering layers on MLX: **model-level weight/activation sidecars** (live-scalable across the loaded checkpoint) and **per-request contrastive decoding** (saved per conversation, notebook, or preset).
+Heylook provides two complementary steering layers on MLX: **model-level weight/activation sidecars** (live-scalable across the loaded checkpoint) and **per-request contrastive decoding & activation steering** (saved per conversation or preset).
 
 | Mechanism | Scope & Where Configured | Runtime Cost & MTP Drafting | Prefix Cache Impact | Best Used For |
 | :--- | :--- | :--- | :--- | :--- |
@@ -115,9 +116,9 @@ Heylook provides two complementary steering layers on MLX: **model-level weight/
 - **Penalty sensitivity**: Avoid `repetition_penalty > 1.05` on Gemma 4 (multiplicative scaling interacts poorly with softcapped logits on code and Markdown); use `presence_penalty` (`0.25–0.5`) instead.
 - **Vision token cost**: Unlike Qwen VLMs (whose visual token count scales with image dimensions), Gemma 4 encodes images at a fixed token budget per image regardless of aspect/resolution.
 
-### `Muse-Glimmer-30B` (GGUF / `llama-server`)
-- **Recipient channels & direct mode**: Uses `to=self` / `to=user` recipient headers (`RecipientChannelParser`) and defaults to `enable_thinking = false` in its `model.heylook.toml` for immediate creative prose.
-- **Engine scope**: Because GGUF models run out-of-process on `llama-server`, MLX-only hooks (`layer_contrast`, `loop_contrast`, `weight_patch_scale`) are not offered (`reconcileSettings` strips them automatically when switching from an MLX model). Shape voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail).
+### `Muse-Glimmer-30B` (`Muse-Glimmer-30B-gguf` on `llama-server` & `Muse-Glimmer-30B-8bit` on MLX)
+- **Recipient channels & direct mode**: Uses `to=self` / `to=user` recipient headers (`RecipientChannelParser`). `Muse-Glimmer-30B-gguf` sets `enable_thinking = false` in its `model.heylook.toml`, while `Muse-Glimmer-30B-8bit` derives `enable_thinking: false` automatically from its template for immediate creative prose.
+- **Engine scope**: On the GGUF checkpoint (`llama-server`), MLX-only hooks (`layer_contrast`, `loop_contrast`, `weight_patch_scale`) are not offered (`reconcileSettings` strips them automatically when switching from an MLX model); shape GGUF voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail). The MLX `-8bit` checkpoint supports `layer_contrast` (DoLa) directly.
 
 ### Looped Transformers (`loop_config.num_passes > 1`, MLX)
 - **Depth-only thinking**: Looped checkpoints with message-frame reasoning (`MessageFrameParser`) expose `reasoning_effort` tiers (`none` through `xhigh`) with no separate boolean `enable_thinking` toggle (`none` folds into `Off` in the UI).
