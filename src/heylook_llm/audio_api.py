@@ -568,7 +568,8 @@ async def create_speech(body: SpeechRequest, request: Request):
                     summary.get("rtf")
                     or ((total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0)
                 )
-                memory_mb = float(summary.get("memory_mb") or 0.0)
+                memory_mb = float(summary.get("memory_mb") or header.get("memory_mb") or 0.0)
+                voice_cache_val = str(summary.get("voice_cache") or voice_cache_hdr)
                 logger.info(
                     "[AUDIO] TTS %s model=%s stream=True ttfa=%.1fms total=%.1fms dur=%.2fs "
                     "rtf=%.3f cancelled=%s voice_cache=%s rss=%.0fMB",
@@ -579,7 +580,7 @@ async def create_speech(body: SpeechRequest, request: Request):
                     audio_s,
                     rtf,
                     not ok,
-                    summary.get("voice_cache", "na"),
+                    voice_cache_val,
                     memory_mb,
                 )
                 get_perf_collector().record_audio_event(AudioEvent(
@@ -627,7 +628,7 @@ async def create_speech(body: SpeechRequest, request: Request):
                         "total_ms": round(total_ms, 2),
                         "chunks": int(summary.get("chunks") or 0),
                         "lock_wait_ms": float(summary.get("lock_wait_ms") or 0.0),
-                        "voice_cache": str(summary.get("voice_cache") or "na"),
+                        "voice_cache": voice_cache_val,
                         "cancelled": not ok,
                     },
                 )

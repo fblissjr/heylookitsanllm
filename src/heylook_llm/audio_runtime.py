@@ -890,7 +890,17 @@ def _derive_target_speaker_norm(model: Any) -> Optional[float]:
 DEFAULT_PROSODY_MAX_REL_NORM = 0.032
 DEFAULT_PROSODY_STACKED_INSTRUCT_MAX_REL_NORM = 0.018
 DEFAULT_PROSODY_DECODE_START_GAIN = 0.90
-DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN = 3.2
+DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN = 2.2
+
+
+def _prosody_safe_max_tokens(base_max_tokens: int, n_text_tokens: int) -> int:
+    """Text-scaled decode frame ceiling when prosody steering is active.
+
+    Prevents stochastic sampling from looping into multi-second trailing
+    chuckle/breath tails past EOS on short clauses without clipping speech
+    (12.5 Hz codec: 48 frames = 3.84 s floor; 20 BPE tokens -> 152 frames = 12.16 s).
+    """
+    return min(int(base_max_tokens), max(48, int(n_text_tokens) * 6 + 32))
 
 
 def _load_safetensors_prosody_pack(
@@ -929,6 +939,13 @@ def _load_safetensors_prosody_pack(
             else:
                 raise ValueError(f"Unsupported prosody pack dtype {dtype_name!r} for {key}")
 
+    raw_fpt = float(pack_cfg.get("frames_per_text_token") or DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN)
+    eff_fpt = (
+        min(raw_fpt, DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN)
+        if raw_fpt > 0.0
+        else DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN
+    )
+
     return {
         "source": source,
         "axes": list(axes),
@@ -944,9 +961,7 @@ def _load_safetensors_prosody_pack(
         "decode_step_start_gain": float(
             pack_cfg.get("decode_step_start_gain") or DEFAULT_PROSODY_DECODE_START_GAIN
         ),
-        "frames_per_text_token": float(
-            pack_cfg.get("frames_per_text_token") or DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN
-        ),
+        "frames_per_text_token": eff_fpt,
     }
 
 
@@ -1146,9 +1161,9 @@ class _ProsodySteeredLayer:
         g, alpha = self._state.step_envelope(int(out.shape[1]), self._is_first)
         if self._end_delta is None:
             if out.shape[1] > 2:
-                # Full steering on lexical tokens + codec_bos onset; damp tts_eos [-2:-1] to keep EOS crisp.
+                # Full steering on lexical tokens + codec_bos onset; leave tts_eos [-2:-1] untouched for crisp EOS.
                 lex_part = out[:, :-2, :] + self._delta
-                eos_part = out[:, -2:-1, :] + (self._delta * mx.array(0.25, dtype=out.dtype))
+                eos_part = out[:, -2:-1, :]
                 bos_part = out[:, -1:, :] + self._delta
                 return mx.concatenate([lex_part, eos_part, bos_part], axis=1)
             return out + (self._delta * mx.array(g, dtype=out.dtype))
@@ -1163,7 +1178,7 @@ class _ProsodySteeredLayer:
                 one = mx.array(1.0, dtype=out.dtype)
                 lex_delta = ((one - alpha_lex) * self._delta) + (alpha_lex * self._end_delta)
             lex_part = out[:, :-2, :] + lex_delta
-            eos_part = out[:, -2:-1, :] + (self._end_delta * mx.array(0.25, dtype=out.dtype))
+            eos_part = out[:, -2:-1, :]
             bos_part = out[:, -1:, :] + self._delta
             return mx.concatenate([lex_part, eos_part, bos_part], axis=1)
 
@@ -1623,14 +1638,20 @@ def bind_qwen3_tts_runtime(
             chat_text = f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
             input_ids = mx.array(model.tokenizer.encode(chat_text))[None, :]
             text_ids = input_ids[:, 3:-5]
+            n_text_tokens = int(text_ids.shape[1])
             prosody_state = (
                 _ProsodySteerState(
-                    n_text_tokens=int(text_ids.shape[1]),
+                    n_text_tokens=n_text_tokens,
                     start_gain=float(model._heylook_prosody_pack["decode_step_start_gain"]),
                     frames_per_text_token=float(model._heylook_prosody_pack["frames_per_text_token"]),
                 )
                 if active_prosody_deltas and model._heylook_prosody_pack is not None
                 else None
+            )
+            step_limit = (
+                _prosody_safe_max_tokens(eff_max_tokens, n_text_tokens)
+                if prosody_state is not None
+                else eff_max_tokens
             )
             text_embed = model.talker.text_projection(model.talker.get_text_embeddings()(text_ids))
             full_text_embed = mx.concatenate([text_embed, tts_eos_embed], axis=1)
@@ -1657,7 +1678,7 @@ def bind_qwen3_tts_runtime(
                 model.speech_tokenizer.decoder.reset_streaming_state()
 
             input_embeds = suffix_embeds
-            for step in range(eff_max_tokens):
+            for step in range(step_limit):
                 # Explicit causal mask on multi-token suffix prefill over non-empty KV cache.
                 mask_arg = "causal" if (step == 0 and input_embeds.shape[1] > 1) else None
                 if active_prosody_deltas and prosody_state is not None:

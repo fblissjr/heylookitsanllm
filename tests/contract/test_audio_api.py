@@ -149,7 +149,7 @@ class _StubAudioRouter:
                 })
 
         voice_cache = self.next_voice_cache
-        return {"sample_rate": 24000, "channels": 1, "voice_cache": voice_cache}, _gen()
+        return {"sample_rate": 24000, "channels": 1, "voice_cache": voice_cache, "memory_mb": 3400.0}, _gen()
 
 
 @pytest.fixture
@@ -434,9 +434,12 @@ def test_transcriptions_wire_contract_and_validation(audio_env):
     assert bad.status_code == 422
 
 
-def test_delete_request_cancels_in_flight_tts_stream(audio_env):
+def test_delete_request_cancels_in_flight_tts_stream(audio_env, caplog):
+    import logging
+
     client, stub_audio, _, _ = audio_env
     stub_audio.block_after_first_chunk = True
+    stub_audio.next_voice_cache = "prefix_hit"
     received = bytearray()
 
     def _run_stream():
@@ -456,19 +459,25 @@ def test_delete_request_cancels_in_flight_tts_stream(audio_env):
             for chunk in resp.iter_bytes():
                 received.extend(chunk)
 
-    t = threading.Thread(target=_run_stream, daemon=True)
-    t.start()
-    assert stub_audio.first_chunk_emitted.wait(timeout=3.0)
+    with caplog.at_level(logging.INFO, logger="heylook_llm.audio_api"):
+        t = threading.Thread(target=_run_stream, daemon=True)
+        t.start()
+        assert stub_audio.first_chunk_emitted.wait(timeout=3.0)
 
-    cancel_res = client.delete("/v1/requests/th-tts-bargein")
-    assert cancel_res.status_code == 200, cancel_res.text
-    assert cancel_res.json() == {"cancelled": 1, "request_id": "th-tts-bargein"}
+        cancel_res = client.delete("/v1/requests/th-tts-bargein")
+        assert cancel_res.status_code == 200, cancel_res.text
+        assert cancel_res.json() == {"cancelled": 1, "request_id": "th-tts-bargein"}
 
-    t.join(timeout=3.0)
+        t.join(timeout=3.0)
     assert not t.is_alive()
     assert "th-tts-bargein" in stub_audio.cancelled_ids
     # Only the first chunk arrived before cancellation halted the stream
     assert len(received) == 2400 * 2
+    tts_logs = [r.getMessage() for r in caplog.records if "th-tts-bargein" in r.getMessage()]
+    assert tts_logs, "Expected [AUDIO] TTS log line on cancelled stream"
+    assert "cancelled=True" in tts_logs[-1]
+    assert "voice_cache=prefix_hit" in tts_logs[-1]
+    assert "rss=3400MB" in tts_logs[-1]
 
 
 def test_load_route_uses_audio_router_without_touching_llm_lru(audio_env):

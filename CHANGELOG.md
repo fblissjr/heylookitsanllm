@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.373] - 2026-12-09
+
+Harden Qwen3-TTS post-prefix `prosody` EOS stability on short stochastic clauses and preserve `voice_cache` / worker RSS on cancelled streaming TTS logs (`src/heylook_llm/{audio_runtime,audio_api,audio_worker}.py`, `scripts/build_tts_prosody_pack.py`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`, `docs/architecture/sharp_edges.md`):
+- Zeroed suffix-prefill `tts_eos` (`out[:, -2:-1, :]`) steering in `audio_runtime._ProsodySteeredLayer` (previously `0.25 * delta`) for both constant `prosody` and `prosody -> prosody_end` trajectories so `tts_eos` keys stay crisp in Talker KV cache.
+- Tightened `DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN` from `3.2` to `2.2` (clamped in `_load_safetensors_prosody_pack` so existing `prosody_axes/config.json` sidecars inherit the tighter decay horizon automatically, and derived in `scripts/build_tts_prosody_pack.py` instead of hand-copied) and added `_prosody_safe_max_tokens` (`min(max_tokens, max(48, n_text_tokens * 6 + 32))`) in `_generate_custom_voice_cached` whenever `prosody` is active to prevent stochastic trailing chuckle/breath loops past EOS on sensitive speakers.
+- Included worker RSS (`memory_mb`) in streaming `FRAME_JSON` headers from `audio_worker.py` and updated `audio_api.py`'s streaming TTS `finally:` log and `audio_trace` event to fall back from terminal `FRAME_DONE` `summary` to the initial `FRAME_JSON` `voice_cache` and `memory_mb` values when a stream is cancelled early.
+- Added unit and contract regressions in `tests/unit/test_audio.py` and `tests/contract/test_audio_api.py` covering zero `tts_eos` prefill delta, legacy `3.2 -> 2.2` pack clamping, `_prosody_safe_max_tokens` bounds, and cancelled-stream `voice_cache` / `rss` logging, and recorded the trap in `docs/architecture/sharp_edges.md`.
+
 ## [2.0.372] - 2026-12-09
 
 Add a tracked standalone CoreML Apple Neural Engine (`EmbeddingGemma 2`) exporter/compiler producing deduplicated Multi-Function text buckets (`seq_128..seq_2048`) and extend `metadata.json` discovery to read Multi-Function bundles (`scripts/{build_ane_embeddings.py,README.md}`, `src/heylook_llm/embedding_models.py`, `tests/unit/test_coreai_embeddings.py`, `docs/architecture/sharp_edges.md`, `docs/wiki/providers_architecture.md`, `docs/project/{TODO,CURRENT}.md`; companion `heylookitsanllm-macos` `ac23aed`):

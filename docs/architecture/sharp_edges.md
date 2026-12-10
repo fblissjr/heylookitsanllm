@@ -2837,6 +2837,17 @@ Two bugs compounded:
   `speech_tokenizer.decode`, which expects `[B, T, Q]` (unlike streaming
   `decode_streaming`), corrupting `stream=False` ICL WAV synthesis until
   transposed in `audio_runtime.py`.
+- **Keep `tts_eos` unsteered and cap decode horizon when `prosody` is active (`v2.0.373`)**:
+  steering `tts_eos` (`out[:, -2:-1, :]`) during suffix prefill, keeping a long
+  cubic decay horizon (`frames_per_text_token`), and leaving `max_tokens` at
+  upstream's unconstrained default allow stochastic sampling on sensitive
+  speakers (such as `ryan`) to miss `codec_eos` and loop into trailing
+  chuckle/breath frames when correlated slow axes (e.g. `amused` + `warm` or
+  `amused` + `energetic`) stack. `_ProsodySteeredLayer` now leaves `tts_eos`
+  untouched (`0.0` delta), `_load_safetensors_prosody_pack` clamps
+  `frames_per_text_token` to `DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN` (`2.2`,
+  even for older sidecars written with `3.2`), and `_prosody_safe_max_tokens`
+  applies a generous text-scaled frame ceiling whenever `prosody` is active.
 
 ## transformers >= 5.0 `_resolve_subprocessors` vs `EmbeddingGemma2Processor`
 

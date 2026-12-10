@@ -744,6 +744,7 @@ class AudioWorkerEngine:
                                         "sample_rate": sample_rate,
                                         "channels": 1,
                                         "voice_cache": voice_cache_state,
+                                        "memory_mb": _worker_rss_mb(),
                                     })
                                     for res in gen:
                                         if cancel_ev.is_set():

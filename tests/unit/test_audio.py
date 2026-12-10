@@ -1319,10 +1319,13 @@ class TestQwen3TTSFastPath:
                 assert fake_talker_model.layers[8] is not orig_layers[8]
                 out_prefill = fake_talker_model.layers[8](mx.zeros((1, 5, 2048)), None)
                 mx.eval(out_prefill)
-                # Suffix prefill damps tts_eos [-2] to 0.25x while keeping lexical & codec_bos [-1] at 1.0x.
+                # Suffix prefill leaves tts_eos [-2] untouched (0.0x) while keeping lexical & codec_bos [-1] at 1.0x.
                 n_lex = float(np.linalg.norm(np.asarray(out_prefill[0, 0])))
                 n_eos = float(np.linalg.norm(np.asarray(out_prefill[0, -2])))
-                assert abs(n_eos - 0.25 * n_lex) < 1e-3
+                n_bos = float(np.linalg.norm(np.asarray(out_prefill[0, -1])))
+                assert n_lex > 0.0
+                assert n_eos == pytest.approx(0.0, abs=1e-6)
+                assert abs(n_bos - n_lex) < 1e-3
                 raise RuntimeError("boom")
         assert fake_talker_model.layers == orig_layers
 
@@ -1483,9 +1486,19 @@ class TestQwen3TTSFastPath:
         np.testing.assert_allclose(pf[0], s_vec, atol=1e-5)
         np.testing.assert_allclose(pf[2], 0.5 * s_vec + 0.5 * e_vec, atol=1e-5)
         np.testing.assert_allclose(pf[4], e_vec, atol=1e-5)
-        np.testing.assert_allclose(pf[-2], 0.25 * e_vec, atol=1e-5)  # tts_eos damped end
+        np.testing.assert_allclose(pf[-2], np.zeros_like(e_vec), atol=1e-5)  # tts_eos untouched
         np.testing.assert_allclose(pf[-1], s_vec, atol=1e-5)  # codec_bos matches frame-0 onset
         assert state.decode_steps == 0
+
+        # Constant prosody (end_deltas=None) also leaves tts_eos untouched.
+        const_state = _ProsodySteerState(n_text_tokens=4)
+        with _talker_prosody_step(talker_model, start_d, const_state):
+            const_pf_out = talker_model.layers[8](mx.zeros((1, 7, dim)), None)
+            mx.eval(const_pf_out)
+        const_pf = np.asarray(const_pf_out)[0]
+        np.testing.assert_allclose(const_pf[0], s_vec, atol=1e-5)
+        np.testing.assert_allclose(const_pf[-2], np.zeros_like(s_vec), atol=1e-5)
+        np.testing.assert_allclose(const_pf[-1], s_vec, atol=1e-5)
 
         # AR decode steps 0..12: alpha progresses 0 -> 1 across horizon=9 and stays inside L2 ball.
         ar_vectors = []
@@ -1517,6 +1530,27 @@ class TestQwen3TTSFastPath:
         assert e_s2n is not None
         assert float(np.linalg.norm(np.asarray(s_s2n[8]))) > 0.0
         assert float(np.linalg.norm(np.asarray(e_s2n[8]))) == pytest.approx(0.0)
+
+        # 3. Legacy pack frames_per_text_token (3.2) clamps to DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN (2.2),
+        #    while explicit tighter values (1.8) pass through, and _prosody_safe_max_tokens bounds decode steps.
+        from heylook_llm.audio_runtime import (
+            DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN,
+            _prosody_safe_max_tokens,
+        )
+
+        legacy_pack = _load_safetensors_prosody_pack(
+            str(weights_path), {**pack_cfg, "frames_per_text_token": 3.2}, axes, source="sidecar"
+        )
+        assert legacy_pack["frames_per_text_token"] == pytest.approx(DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN)
+        tight_pack = _load_safetensors_prosody_pack(
+            str(weights_path), {**pack_cfg, "frames_per_text_token": 1.8}, axes, source="sidecar"
+        )
+        assert tight_pack["frames_per_text_token"] == pytest.approx(1.8)
+
+        assert _prosody_safe_max_tokens(2048, 1) == 48
+        assert _prosody_safe_max_tokens(2048, 4) == 56
+        assert _prosody_safe_max_tokens(2048, 20) == 152
+        assert _prosody_safe_max_tokens(20, 20) == 20
 
 
 class TestTranscriptionAcoustics:
