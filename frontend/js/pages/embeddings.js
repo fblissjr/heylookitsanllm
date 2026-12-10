@@ -556,6 +556,18 @@ export default createPage({
       });
       item.card = el("section", { class: "embeddings__item" }, [
         el("div", { class: "embeddings__toolbar" }, [field("Label", item.name), field("Task", item.prompt),
+          button("Send to Chat", () => {
+            const draftText = item.blocks
+              .filter((b) => !b.file && b.text?.trim())
+              .map((b) => b.text.trim())
+              .join("\n\n");
+            const draftFiles = item.blocks.filter((b) => b.file).map((b) => b.file);
+            if (!draftText && !draftFiles.length) {
+              status.textContent = "Nothing in this item to send to Chat.";
+              return;
+            }
+            ctx.bus.open("chat", { draftText, draftFiles, source: "Embeddings" });
+          }),
           button("Remove item", () => { s.items.splice(s.items.indexOf(item), 1); item.card.remove(); add.disabled = false; invalidate(); })]),
         blocks, el("div", { class: "embeddings__toolbar" }, [button("Add text", () => {
           if (item.blocks.length < maxBlocks()) { item.blocks.push({ kind: "text", text: "" }); paintBlocks(); invalidate(); }
@@ -677,9 +689,9 @@ export default createPage({
       if (s.runId) fetch(`/v1/requests/${encodeURIComponent(s.runId)}`, { method: "DELETE", keepalive: true }).catch(() => {});
     });
     try {
-      const data = await api.listModels();
+      const list = await ctx.server.getModels({ signal: ctx.signal });
       if (!ctx.alive) return;
-      s.models = (data.data ?? []).filter((m) => m.engine?.embedding).sort((a, b) => Number(isMlx(b)) - Number(isMlx(a)));
+      s.models = (list ?? []).filter((m) => m.engine?.embedding).sort((a, b) => Number(isMlx(b)) - Number(isMlx(a)));
       model.replaceChildren(...s.models.map((m) => el("option", { value: m.id }, [m.id])));
       refreshModel();
       if (s.models.length) {

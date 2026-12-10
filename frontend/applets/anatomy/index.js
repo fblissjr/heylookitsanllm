@@ -558,19 +558,23 @@ export default createApplet({
             <section class="anatomy-panel">
               <div class="anatomy-panel__head">
                 <h2>1. CoT Notepad Token Microscope</h2>
-                <label class="anatomy-field">
-                  <span>Metric</span>
-                  <select class="input" data-ref="select-metric" aria-label="Heatmap metric">
-                    <option value="ple_gate">PLE Gate (ple_gate)</option>
-                    <option value="safety_proj">Safety Projection (safety_proj)</option>
-                    <option value="entropy">Next-Token Entropy (entropy)</option>
-                    <option value="top1_margin">Top-1 Margin (top1_margin)</option>
-                    <option value="hc_s0">HC Stream 0 (hc_s0)</option>
-                    <option value="hc_s1">HC Stream 1 (hc_s1)</option>
-                    <option value="hc_s2">HC Stream 2 (hc_s2)</option>
-                    <option value="hc_s3">HC Stream 3 (hc_s3)</option>
-                  </select>
-                </label>
+                <div class="anatomy-bar__controls">
+                  <button type="button" class="btn btn--sm btn--ghost" data-ref="btn-send-chat" title="Stage this prompt into Chat's composer">Send to Chat</button>
+                  <button type="button" class="btn btn--sm btn--ghost" data-ref="btn-branch-loom" title="Branch this prompt in Loom">Branch in Loom</button>
+                  <label class="anatomy-field">
+                    <span>Metric</span>
+                    <select class="input" data-ref="select-metric" aria-label="Heatmap metric">
+                      <option value="ple_gate">PLE Gate (ple_gate)</option>
+                      <option value="safety_proj">Safety Projection (safety_proj)</option>
+                      <option value="entropy">Next-Token Entropy (entropy)</option>
+                      <option value="top1_margin">Top-1 Margin (top1_margin)</option>
+                      <option value="hc_s0">HC Stream 0 (hc_s0)</option>
+                      <option value="hc_s1">HC Stream 1 (hc_s1)</option>
+                      <option value="hc_s2">HC Stream 2 (hc_s2)</option>
+                      <option value="hc_s3">HC Stream 3 (hc_s3)</option>
+                    </select>
+                  </label>
+                </div>
               </div>
               <div class="prompt-groups" data-ref="prompt-groups" aria-label="Captured prompts"></div>
               <div class="metric-legend" data-ref="metric-legend"></div>
@@ -919,6 +923,9 @@ export default createApplet({
       const legendWrap = ref('metric-legend');
       const run = s.primaryRun;
       const prompt = selectedPrompt(run);
+      const hasPromptText = Boolean(prompt?.prompt_text?.trim());
+      ref('btn-send-chat').disabled = !hasPromptText;
+      ref('btn-branch-loom').disabled = !hasPromptText;
       if (!prompt) {
         legendWrap.replaceChildren();
         bandsWrap.innerHTML = '<p class="empty-state">No prompt selected.</p>';
@@ -1675,6 +1682,27 @@ export default createApplet({
     ref('btn-copy-link').addEventListener('click', () => {
       syncHashUrl();
       copyText(location.href, ref('btn-copy-link'), 'Copy Link');
+    });
+
+    ref('btn-send-chat').addEventListener('click', () => {
+      const prompt = selectedPrompt(s.primaryRun);
+      const text = String(prompt?.prompt_text ?? '').trim();
+      if (!text) return;
+      ctx.bus.open('chat', { draftText: text, source: 'Anatomy' });
+    });
+
+    ref('btn-branch-loom').addEventListener('click', () => {
+      const prompt = selectedPrompt(s.primaryRun);
+      const text = String(prompt?.prompt_text ?? '').trim();
+      if (!text) return;
+      const answer = String(prompt?.answer_text ?? '').trim();
+      const seedText = answer ? `${text}\n\n${answer}` : text;
+      ctx.bus.open('loom', {
+        seedText,
+        title: prompt.label || prompt.id || s.primaryRun?.run_id || 'Anatomy branch',
+        modelId: s.primaryRun?.model?.id || '',
+        source: 'Anatomy',
+      });
     });
 
     ref('peek-jump').addEventListener('click', () => {

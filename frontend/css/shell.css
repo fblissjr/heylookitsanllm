@@ -271,6 +271,8 @@
   .switcher-dialog::backdrop {
     background: var(--scrim);
     opacity: var(--switcher-backdrop);
+    overflow: hidden;
+    overscroll-behavior: contain;
   }
 
   .switcher-scroller {
@@ -338,6 +340,33 @@
     background: var(--surface);
     border-bottom: 1px solid var(--line);
     z-index: 1;
+  }
+
+  .switcher__server {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 0.45rem var(--space-4);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+    min-width: 0;
+  }
+  .switcher__server-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--line-strong);
+    flex-shrink: 0;
+  }
+  .switcher__server-dot--loaded { background: var(--ok); }
+  .switcher__server-dot--busy   { background: var(--accent); }
+  .switcher__server-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
   }
 
   .switcher__search-wrap {
@@ -438,6 +467,11 @@
     background: var(--accent-tint);
     color: var(--accent);
   }
+  .switcher__badge--muted {
+    border-style: dashed;
+    color: var(--ink-muted);
+    opacity: 0.8;
+  }
 
   .switcher__foot {
     display: flex;
@@ -488,6 +522,8 @@
   dialog.drawer::backdrop {
     background: var(--scrim);
     opacity: 1;
+    overflow: hidden;
+    overscroll-behavior: contain;
     transition: opacity var(--t-fast) var(--ease),
                 overlay var(--t-fast),
                 display var(--t-fast);

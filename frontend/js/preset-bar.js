@@ -69,7 +69,7 @@
 
 import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
-import { applySettings, snapshotSettings, samplerParams, withoutInapplicable, reconcileSettings, droppedNote, PARAM_META, onSettingsChange } from './settings.js';
+import { defaultSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from './settings.js';
 import { paramValuesEqual } from './preset-io.js';
 import * as drawer from './settings-drawer.js';
 
@@ -101,7 +101,7 @@ const countWord = (n) => COUNT_WORDS[n] ?? String(n);
 // saving on one model and applying on another removes what the second cannot
 // use, named on the status line, rather than keeping it silently unused.
 export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator, getStamp, setStamp,
-                                       model = () => null, noun = 'document' }) {
+                                       model = () => null, noun = 'document', bag = defaultSettingsBag }) {
   let presets = [];
   let provEl = null;  // latest built section's provenance line; detached writes are harmless
   let drawerStatusEl = null; // in-drawer status line so phone users read feedback (FB-02)
@@ -199,7 +199,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
   function samplerDrift(preset) {
     // Only what THIS model can use: a preset saved on another model is still
     // the one running when its other keys were removed on apply.
-    const now = snapshotSettings();
+    const now = bag.snapshot();
     const saved = withoutInapplicable(preset.params, model());
     return Object.keys(PARAM_META).filter((k) => !paramValuesEqual(now[k] ?? null, saved[k] ?? null));
   }
@@ -323,7 +323,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
   // global, no page mediation needed); a consumer can't forget it and go
   // stale. After a drawer close the last section is detached -- drop the
   // reference so the dead subtree can be collected.
-  ctx.onTeardown(onSettingsChange(ctx.guard(() => {
+  ctx.onTeardown(bag.onChange(ctx.guard(() => {
     // No early return: with the drawer closed the line is gone, but the
     // applied-preset chip still needs the sampler-edit sync.
     if (provEl && !provEl.isConnected) { provEl = null; syncUpdate = null; }
@@ -331,8 +331,8 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
   })));
 
   function apply(preset) {
-    applySettings(preset.params ?? {});
-    const removed = droppedNote(reconcileSettings(model()));
+    bag.apply(preset.params ?? {});
+    const removed = droppedNote(bag.reconcile(model()));
     // Override box: carry the prompt when the preset has one, otherwise
     // leave whatever the document (or the model's own default) uses.
     const incoming = presetPrompt(preset);
@@ -393,7 +393,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
         name,
         system_prompt: getPrompt(),
         ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
-        params: samplerParams(model()),
+        params: bag.samplerParams(model()),
       });
       if (!ctx.alive) return false;
       presets.unshift(saved);
@@ -450,7 +450,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
       const saved = await api.updatePreset(target.id, {
         system_prompt: prompt,
         ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
-        params: samplerParams(model()),
+        params: bag.samplerParams(model()),
       });
       if (!ctx.alive) return;
       presets[presets.indexOf(target)] = saved;
@@ -584,7 +584,7 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
       // Destination, payload and the stored row being replaced: the prompt is
       // edited in another drawer section this one gets no events from, and a
       // list refresh can move the row. Any of them moving voids the arm.
-      () => JSON.stringify([getStamp?.() ?? null, getPrompt() ?? null, mediaSig(getMedia?.() ?? []), snapshotSettings(),
+      () => JSON.stringify([getStamp?.() ?? null, getPrompt() ?? null, mediaSig(getMedia?.() ?? []), bag.snapshot(),
         presets.find((p) => p.id === built.id)?.updated_at ?? null]),
     ) : null;
     syncUpdate = updateBtn ? () => {

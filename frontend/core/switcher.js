@@ -18,7 +18,7 @@ const GROUP_LABELS = [
   ['system', 'System'],
 ];
 
-export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
+export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys, server = null }) {
   let applets = [];
   let activeId = null;
   const busyMap = new Map(); // appletId -> label string
@@ -45,6 +45,7 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
     spellcheck: 'false',
   });
 
+  const serverStatusEl = createEl('div', { class: 'switcher__server', role: 'status' });
   const groupsEl = createEl('div', { class: 'switcher__groups' });
   const footEl = createEl('footer', { class: 'switcher__foot' });
 
@@ -59,6 +60,7 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
       ]),
       closeBtn,
     ]),
+    serverStatusEl,
     createEl('div', { class: 'switcher__search-wrap' }, [
       createEl('label', { class: 'sr-only', for: 'switcher-search' }, ['Jump to applet']),
       searchInput,
@@ -115,6 +117,34 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
     closeTimer = setTimeout(finishClose, 260);
   }
 
+  function renderServerStatus() {
+    if (!server) {
+      serverStatusEl.hidden = true;
+      return;
+    }
+    const loaded = server.loadedModels();
+    const busyCount = busyMap.size;
+    if (!loaded.length && server.adminLoadedAt === 0) {
+      serverStatusEl.hidden = true;
+      return;
+    }
+    serverStatusEl.hidden = false;
+    const dot = createEl('span', {
+      class: `switcher__server-dot${busyCount ? ' switcher__server-dot--busy' : loaded.length ? ' switcher__server-dot--loaded' : ''}`,
+      'aria-hidden': 'true',
+    });
+    let label = 'Idle · no model loaded';
+    if (loaded.length === 1) {
+      label = `Loaded · ${loaded[0].id}`;
+    } else if (loaded.length > 1) {
+      label = `${loaded.length} loaded · ${loaded[0].id}`;
+    }
+    serverStatusEl.replaceChildren(
+      dot,
+      createEl('span', { class: 'switcher__server-text' }, [label]),
+    );
+  }
+
   function open({ focusSearch = false, opener = null } = {}) {
     if (dialogEl.open) {
       if (focusSearch) {
@@ -126,6 +156,7 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
     lastOpener = opener ?? triggerBtn;
     searchInput.value = '';
     focusIndex = -1;
+    renderServerStatus();
     renderList();
     renderFooter();
     canSwipeClose = false;
@@ -192,6 +223,8 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
         const badges = [];
         if (busyLabel) {
           badges.push(createEl('span', { class: 'switcher__badge switcher__badge--live' }, [busyLabel]));
+        } else if (server && !server.supportsApplet(a)) {
+          badges.push(createEl('span', { class: 'switcher__badge switcher__badge--muted' }, ['no model']));
         } else if (a.keepAlive) {
           badges.push(createEl('span', { class: 'switcher__badge' }, ['live']));
         }
@@ -318,6 +351,13 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
     if (dialogEl.open) renderFooter();
   });
 
+  server?.onChange(() => {
+    if (dialogEl.open) {
+      renderServerStatus();
+      renderList();
+    }
+  });
+
   return {
     setApplets(list) {
       applets = Array.isArray(list) ? list : [];
@@ -330,7 +370,10 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys }) {
     setBusy(id, busy, label = 'busy') {
       if (busy) busyMap.set(id, label);
       else busyMap.delete(id);
-      if (dialogEl.open) renderList();
+      if (dialogEl.open) {
+        renderServerStatus();
+        renderList();
+      }
     },
     hasAnyBusy(exceptId = null) {
       for (const id of busyMap.keys()) {

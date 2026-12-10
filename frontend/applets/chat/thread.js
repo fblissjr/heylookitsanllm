@@ -1,0 +1,623 @@
+// Chat thread rendering: keyed reconciliation, markdown bubbles, thinking
+// disclosure, inline message editor, scroll-follow, and Branch-in-Loom action.
+
+import { createEl, autoGrow, armedConfirm, causeWords, formatTokens } from '../../js/utils.js';
+import { api } from '../../js/api.js';
+import { renderMarkdown } from '../../js/markdown.js';
+import {
+  canReadClipboardMedia,
+  readClipboardMediaFiles,
+  wireElementDropFiles,
+} from '../../js/clipboard-media.js';
+import { formatDecodingStats } from '../../js/engine.js';
+import { paintPromptPreview, paintPromptPreviewError } from '../../js/prompt-preview.js';
+import { speakChatMessage } from './voice.js';
+import {
+  blockFingerprint,
+  attachableFiles,
+  clipboardFiles,
+  willStageAny,
+  addFiles,
+  renderMediaStrip,
+  hasBlocks,
+  hasMediaBlocks,
+  blockSourceUrl,
+  editedContentBlocks,
+} from './attachments.js';
+
+const STICK_SLACK_PX = 100;
+
+export function msgKey(msg) {
+  return msg.id;
+}
+
+function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false }) {
+  return [
+    msg.role,
+    msg.position,
+    editing ? `edit:${provider}` : 'view',
+    hasMediaBlocks(msg) ? capsKey : '',
+    msg.role === 'assistant' && ttsAvail ? 'tts' : '',
+    modelNote,
+    msg.thinking ?? '',
+    msg.content ?? '',
+    msg.stats ? JSON.stringify(msg.stats) : '',
+    (msg.content_blocks ?? []).map(blockFingerprint).join(','),
+  ].join('\u0000');
+}
+
+function carryEditorDraft(fromEl, toEl) {
+  const from = [...(fromEl?.querySelectorAll?.('textarea') ?? [])];
+  const to = [...(toEl?.querySelectorAll?.('textarea') ?? [])];
+  if (!from.length || from.length !== to.length) return;
+  from.forEach((f, i) => {
+    to[i].value = f.value;
+    to[i].selectionStart = f.selectionStart;
+    to[i].selectionEnd = f.selectionEnd;
+  });
+  if (fromEl?.__editMedia && toEl?.__adoptMedia) {
+    toEl.__adoptMedia(fromEl.__editMedia);
+    fromEl.__editMedia = null;
+  }
+}
+
+function reconcileChildren(parent, nodes) {
+  const wanted = new Set(nodes);
+  for (const child of [...parent.childNodes]) {
+    if (!wanted.has(child)) child.remove();
+  }
+  nodes.forEach((node, i) => {
+    const cur = parent.childNodes[i];
+    if (cur !== node) parent.insertBefore(node, cur ?? null);
+  });
+}
+
+export function renderMessages(ctx) {
+  const s = ctx.state;
+  if (!s.activeId) {
+    s.msgNodes = new Map();
+    s.messagesInner.replaceChildren(
+      createEl('div', { class: 'empty-state' },
+        ['Send a message below to start a new conversation.']),
+    );
+    ctx.chat.paintReadout();
+    return;
+  }
+  const prev = s.msgNodes ?? new Map();
+  const next = new Map();
+  const capsKey = ctx.chat.currentCaps().join('|');
+  const provider = s.adminRows.get(s.modelSelect.value)?.provider ?? '?';
+  const mixedModels = new Set(s.messages.map((m) => m.model_id).filter(Boolean)).size > 1;
+  const stream = s.stream?.targetConvId === s.activeId ? s.stream : null;
+  const continued = stream?.continueMsg?.id ?? null;
+  const nodes = s.messages
+    .filter((msg) => continued == null || msg.id !== continued)
+    .map((msg) => {
+      const key = msgKey(msg);
+      const editing = s.editingId != null && msg.id === s.editingId;
+      const modelNote = mixedModels && msg.model_id ? msg.model_id : '';
+      const ttsAvail = Boolean(s.ttsModels?.length);
+      const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail });
+      const cached = prev.get(key);
+      let node = cached?.sig === sig ? cached.node : null;
+      if (!node) {
+        node = editing ? buildEditEl(ctx, msg) : buildMessageEl(ctx, msg, modelNote);
+        if (editing && cached) {
+          const changedElsewhere = cached.savedContent !== undefined && cached.savedContent !== msg.content;
+          carryEditorDraft(cached.node, node);
+          if (changedElsewhere) {
+            ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
+          }
+        }
+      }
+      next.set(key, { node, sig, savedContent: msg.content });
+      return node;
+    });
+  if (stream?.els?.msgEl) nodes.push(stream.els.msgEl);
+  s.msgNodes = next;
+  reconcileChildren(s.messagesInner, nodes);
+  ctx.chat.paintReadout();
+}
+
+export function buildThinkingEl(thinking, open = false, onEndThinking = null) {
+  const summaryChildren = ['Thinking'];
+  if (onEndThinking) {
+    const endBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost thinking__end',
+      title: 'Close the thinking block and start the final response',
+    }, ['End thinking']);
+    endBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onEndThinking(endBtn);
+    });
+    summaryChildren.push(endBtn);
+  }
+  return createEl('details', { class: 'thinking', open }, [
+    createEl('summary', {}, summaryChildren),
+    createEl('div', { class: 'thinking__body' }, [thinking ?? '']),
+  ]);
+}
+
+function formatStats(stats) {
+  const parts = [];
+  if (stats.output_tokens != null) parts.push(`${stats.output_tokens} tokens`);
+  if (stats.generation_tps != null) parts.push(`${stats.generation_tps.toFixed(1)} tok/s`);
+  const cache = stats.cache;
+  if (cache) {
+    const why = cache.cause ? causeWords(cache.cause) : '';
+    if (cache.outcome === 'reused') {
+      parts.push(`cache ${formatTokens(cache.cached_tokens)}/${formatTokens(cache.prompt_tokens)}${why ? ` (${why})` : ''}`);
+    } else {
+      const label = cache.outcome === 'miss' ? 'cache miss' : 'cache not used';
+      parts.push(`${label}${why ? `: ${why}` : ''}`);
+    }
+    if (cache.vision_total_images != null && cache.vision_total_images > 0) {
+      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}`);
+    }
+  }
+  const spec = stats.speculative;
+  if (spec?.acceptance_rate != null) {
+    parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}% (${spec.accepted}/${spec.drafted})`);
+  } else if (spec?.draft_share != null) {
+    parts.push(`${(spec.draft_share * 100).toFixed(0)}% from draft (${spec.accepted}/${spec.emitted})`);
+  }
+  parts.push(...formatDecodingStats(stats.decoding));
+  if (stats.peak_memory_gb != null) parts.push(`${stats.peak_memory_gb.toFixed(1)} GB peak`);
+  return parts.join(' · ');
+}
+
+function buildMessageEl(ctx, msg, modelNote = '') {
+  const content = createEl('div', { class: 'message-content' });
+  if (msg.role === 'assistant') content.innerHTML = renderMarkdown(msg.content);
+  else content.textContent = msg.content;
+
+  const bubbleChildren = [];
+  if (hasBlocks(msg, 'image')) {
+    bubbleChildren.push(createEl('div', { class: 'message-images' },
+      msg.content_blocks
+        .filter((b) => b.type === 'image')
+        .map((b) => createEl('img', {
+          class: 'message-image',
+          src: blockSourceUrl(b),
+          alt: 'attached image',
+          decoding: 'async',
+        }))));
+  }
+  if (hasBlocks(msg, 'audio')) {
+    bubbleChildren.push(createEl('div', { class: 'message-audio-list' },
+      msg.content_blocks
+        .filter((b) => b.type === 'audio')
+        .map((b) => createEl('audio', {
+          class: 'message-audio',
+          controls: true,
+          src: blockSourceUrl(b),
+          'aria-label': 'attached audio',
+        }))));
+  }
+  if (hasBlocks(msg, 'video')) {
+    bubbleChildren.push(createEl('div', { class: 'message-video-list' },
+      msg.content_blocks
+        .filter((b) => b.type === 'video')
+        .map((b) => {
+          if (b.source?.type === 'frames') {
+            const count = b.source.frames?.length ?? 0;
+            const fps = b.source.fps ? ` @ ${b.source.fps} fps` : '';
+            return createEl('div', { class: 'message-video-frames muted small' }, [
+              `Video burst (${count} frame${count === 1 ? '' : 's'}${fps})`,
+            ]);
+          }
+          return createEl('video', {
+            class: 'message-video',
+            controls: true,
+            playsInline: true,
+            preload: 'metadata',
+            src: blockSourceUrl(b),
+            'aria-label': 'attached video',
+          });
+        })));
+  }
+  bubbleChildren.push(content);
+  const bubble = createEl('div', { class: 'message-bubble' }, bubbleChildren);
+  const children = [];
+  if (msg.role === 'assistant' && msg.thinking) {
+    children.push(buildThinkingEl(msg.thinking, !msg.content));
+  }
+  children.push(bubble);
+
+  const caps = ctx.chat.currentCaps();
+  const dropped = [];
+  const imgCount = msg.content_blocks?.filter((b) => b.type === 'image').length ?? 0;
+  const audCount = msg.content_blocks?.filter((b) => b.type === 'audio').length ?? 0;
+  const vidCount = msg.content_blocks?.filter((b) => b.type === 'video').length ?? 0;
+  if (imgCount && !caps.includes('vision')) dropped.push(`${imgCount} image${imgCount === 1 ? '' : 's'}`);
+  if (audCount && !caps.includes('audio')) dropped.push(`${audCount} audio clip${audCount === 1 ? '' : 's'}`);
+  if (vidCount && !caps.includes('video')) dropped.push(`${vidCount} video clip${vidCount === 1 ? '' : 's'}`);
+  if (dropped.length) {
+    children.push(createEl('div', { class: 'message-drop-note muted small' },
+      [`${dropped.join(' and ')} not sent to this model`]));
+  }
+  if (modelNote) {
+    children.push(createEl('div', { class: 'message-model-note muted small' }, [modelNote]));
+  }
+  const statsLine = msg.role === 'assistant' && msg.stats ? formatStats(msg.stats) : '';
+  if (statsLine) {
+    children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));
+  }
+  children.push(buildActions(ctx, msg));
+
+  return createEl('div', { class: `message message--${msg.role}` }, children);
+}
+
+function buildActions(ctx, msg) {
+  const btn = (label, fn) => {
+    const b = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, [label]);
+    b.addEventListener('click', fn);
+    return b;
+  };
+  const actions = [];
+  if (msg.content) {
+    const copyBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Copy']);
+    let copyTimer = null;
+    copyBtn.addEventListener('click', async () => {
+      if (!navigator.clipboard?.writeText) {
+        ctx.chat.showStatus('Clipboard is unavailable on this page (requires HTTPS or localhost).', true);
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(msg.content);
+        if (!ctx.alive) return;
+        copyBtn.textContent = 'Copied';
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => { if (ctx.alive) copyBtn.textContent = 'Copy'; }, 1500);
+      } catch (err) {
+        if (ctx.alive) ctx.chat.showStatus(`Copy failed: ${err.message}`, true);
+      }
+    });
+    actions.push(copyBtn);
+  }
+  actions.push(btn('Edit', () => {
+    if (ctx.chat.refuseWhileStreaming()) return;
+    if (ctx.state.editingId != null && ctx.state.editingId !== msg.id) {
+      ctx.state.msgNodes?.get(ctx.state.editingId)?.node?.__revokeStaged?.();
+    }
+    ctx.state.editingId = msg.id;
+    renderMessages(ctx);
+  }));
+  if (msg.role === 'assistant') {
+    if (msg.content && ctx.state.ttsModels?.length) {
+      const key = String(msgKey(msg));
+      const speaking = ctx.state.voice?.speakingMsgId === key && ctx.state.ttsPlayer?.isPlaying?.();
+      const speakBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost message__speak-btn',
+        'aria-pressed': String(Boolean(speaking)),
+        dataset: { msgKey: key },
+      }, [speaking ? 'Stop' : 'Speak']);
+      speakBtn.addEventListener('click', () => speakChatMessage(ctx, msg));
+      actions.push(speakBtn);
+    }
+    if (msg.content) {
+      const branchBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost message__branch-loom-btn',
+        title: 'Open this turn in Loom to branch and compare continuations',
+      }, ['Branch in Loom']);
+      branchBtn.addEventListener('click', () => ctx.chat.branchInLoom(msg));
+      actions.push(branchBtn);
+    }
+    actions.push(btn('Regenerate', () => ctx.chat.regenerate(msg)));
+  }
+  actions.push(armedConfirm(
+    createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Delete']),
+    () => ctx.chat.deleteMessage(msg),
+  ));
+  return createEl('div', { class: 'message__actions' }, actions);
+}
+
+function buildEditEl(ctx, msg) {
+  const s = ctx.state;
+  const textarea = createEl('textarea', { value: msg.content, 'aria-label': 'Edit message' });
+  const growCap = () => Math.max(400, Math.round(window.innerHeight * 0.6));
+  textarea.addEventListener('input', () => autoGrow(textarea, growCap()));
+  const thinkCap = () => Math.max(160, Math.round(window.innerHeight * 0.3));
+  let thinkArea = null;
+  if (msg.role === 'assistant' && msg.thinking) {
+    thinkArea = createEl('textarea', {
+      class: 'message-edit__thinking', value: msg.thinking,
+      'aria-label': 'Edit thinking',
+    });
+    thinkArea.addEventListener('input', () => autoGrow(thinkArea, thinkCap()));
+  }
+  const keptOf = (type) => (msg.content_blocks ?? [])
+    .filter((b) => b.type === type).map((b) => ({ kept: b }));
+  const editMedia = { image: keptOf('image'), audio: keptOf('audio'), video: keptOf('video') };
+  const editStrip = createEl('div', { class: 'chat__attach message-edit__attach', hidden: true });
+  let mediaDirty = false;
+  const repaintEditStrip = () => renderMediaStrip(editStrip, editMedia,
+    () => { mediaDirty = true; repaintEditStrip(); });
+  const editTarget = {
+    role: msg.role,
+    list: (kind) => editMedia[kind.key],
+    render: () => { mediaDirty = true; repaintEditStrip(); },
+  };
+  repaintEditStrip();
+  const hasEditMedia = () => Boolean(
+    editMedia.image.length || editMedia.audio.length || editMedia.video.length);
+  const editCaps = ctx.chat.currentCaps();
+  const mediaRoleOk = msg.role === 'user' || ctx.chat.currentProvider() !== 'mlx';
+  const editVision = editCaps.includes('vision') && mediaRoleOk;
+  const editAudio = editCaps.includes('audio') && mediaRoleOk;
+  const editVideo = editCaps.includes('video') && msg.role === 'user';
+  let editFileInput = null;
+  let editAttachBtn = null;
+  let editPasteBtn = null;
+  const editAcceptMimes = [editVision && 'image/', editAudio && 'audio/', editVideo && 'video/']
+    .filter(Boolean);
+  if (editAcceptMimes.length) {
+    editFileInput = createEl('input', {
+      type: 'file', multiple: true, hidden: true,
+      accept: [editVision && 'image/*', editAudio && 'audio/*', editVideo && 'video/*']
+        .filter(Boolean).join(','),
+    });
+    editFileInput.addEventListener('change', () => {
+      addFiles(ctx, editFileInput.files, editTarget);
+      editFileInput.value = '';
+    });
+    const editNames = [editVision && 'images', editAudio && 'audio', editVideo && 'video']
+      .filter(Boolean);
+    const attachLabel = `Attach ${ctx.chat.formatList(editNames)}`;
+    editAttachBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost', title: attachLabel, 'aria-label': attachLabel,
+    }, ['Attach']);
+    editAttachBtn.addEventListener('click', () => editFileInput.click());
+    if (canReadClipboardMedia()) {
+      const pasteLabel = `Paste ${ctx.chat.formatList(editNames)} from clipboard`;
+      editPasteBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost message-edit__paste',
+        title: pasteLabel,
+        'aria-label': pasteLabel,
+      }, ['Paste']);
+      editPasteBtn.addEventListener('click', async () => {
+        const { files, empty, error } = await readClipboardMediaFiles({
+          acceptMimes: editAcceptMimes,
+        });
+        if (!ctx.alive) return;
+        if (error) { ctx.chat.showStatus(error, true); return; }
+        if (empty) {
+          ctx.chat.showStatus(`No ${ctx.chat.formatList(editNames)} found on the clipboard.`, true);
+          return;
+        }
+        addFiles(ctx, files, editTarget);
+      });
+    }
+  }
+
+  const revokeStagedMedia = () => {
+    for (const list of [editMedia.image, editMedia.audio, editMedia.video]) {
+      for (const e of list) {
+        if (e.previewUrl) { URL.revokeObjectURL(e.previewUrl); e.previewUrl = null; }
+      }
+    }
+  };
+
+  let saving = false;
+
+  const cancel = () => {
+    if (saving) return;
+    revokeStagedMedia();
+    if (s.orphanEditorId === msg.id) {
+      s.messages = s.messages.filter((m) => m.id !== msg.id);
+      s.orphanEditorId = null;
+    }
+    s.editingId = null; renderMessages(ctx); keepRowInView(ctx, msg);
+  };
+
+  const save = async (regenerateAfter, continueAfter = false) => {
+    if (saving) return;
+    if ((regenerateAfter || continueAfter) && ctx.chat.refuseWhileStreaming()) return;
+    saving = true;
+    const prevDisabled = buttons.map((b) => b.disabled);
+    for (const b of buttons) b.disabled = true;
+    const convId = s.activeId;
+    const next = textarea.value;
+    const changes = {};
+    try {
+      if (next !== msg.content || mediaDirty) {
+        changes.content = hasEditMedia()
+          ? await editedContentBlocks(
+            msg.content_blocks, next, editMedia.image, editMedia.audio, editMedia.video)
+          : next;
+      }
+      if (thinkArea && thinkArea.value !== msg.thinking) changes.thinking = thinkArea.value || null;
+      if (Object.keys(changes).length) {
+        const updated = await api.updateMessage(convId, msg.id, changes);
+        if (!ctx.alive) return;
+        const live = s.messages.find((m) => m.id === msg.id);
+        for (const target of live && live !== msg ? [msg, live] : [msg]) {
+          target.content = updated.content;
+          target.content_blocks = updated.content_blocks;
+          target.thinking = updated.thinking;
+        }
+      }
+      revokeStagedMedia();
+      if (s.activeId !== convId) return;
+      if (s.statusEl.textContent.startsWith('Save failed:')) ctx.chat.showStatus('');
+      s.editingId = null;
+      s.orphanEditorId = null;
+      if ((regenerateAfter || continueAfter) && (s.stream || s.remoteGenerating)) {
+        renderMessages(ctx);
+        ctx.chat.showStatus('Saved — a response is already streaming, so regeneration was not started.');
+      } else if (regenerateAfter) {
+        const nextMsg = s.messages.find((m) => m.position > msg.position);
+        s.messages = s.messages.filter((m) => m.position <= msg.position);
+        renderMessages(ctx);
+        ctx.chat.startStream(nextMsg
+          ? { mode: 'regenerate', messageId: nextMsg.id }
+          : { mode: 'append' });
+      } else if (continueAfter) {
+        s.messages = s.messages.filter((m) => m.position <= msg.position);
+        renderMessages(ctx);
+        ctx.chat.startStream({ mode: 'continue', messageId: msg.id, continueMsg: msg });
+      } else {
+        renderMessages(ctx);
+        keepRowInView(ctx, msg);
+      }
+    } catch (err) {
+      if (ctx.alive) ctx.chat.showStatus(`Save failed: ${err.message}`, true);
+      if (ctx.alive) ctx.chat.resyncMessages(convId);
+    } finally {
+      saving = false;
+      buttons.forEach((b, i) => { b.disabled = prevDisabled[i]; });
+    }
+  };
+
+  const buttons = [
+    createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Cancel']),
+    createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Save']),
+  ];
+  if (editAttachBtn) buttons.push(editAttachBtn);
+  if (editPasteBtn) buttons.push(editPasteBtn);
+  buttons[0].addEventListener('click', cancel);
+  buttons[1].addEventListener('click', () => save(false));
+  let previewHost = null;
+  if (msg.id) {
+    previewHost = createEl('div', { class: 'prompt-preview message-edit__preview', hidden: true });
+    const previewBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      title: msg.role === 'assistant'
+        ? 'Show the exact text the model would be sent by Save & Continue, from these boxes as they are now'
+        : 'Show the exact text the model would be sent by Save & Regenerate, with this box as it is now',
+    }, ['Preview prompt']);
+    previewBtn.addEventListener('click', async () => {
+      const close = () => { previewHost.hidden = true; previewHost.replaceChildren(); };
+      try {
+        const edits = {
+          message_id: msg.id,
+          content: hasEditMedia()
+            ? await editedContentBlocks(msg.content_blocks, textarea.value,
+              editMedia.image, editMedia.audio, editMedia.video)
+            : textarea.value,
+        };
+        if (thinkArea) edits.thinking = thinkArea.value || null;
+        const nextMsg = s.messages.find((m) => m.position > msg.position);
+        const shape = msg.role === 'assistant'
+          ? { mode: 'continue', message_id: msg.id }
+          : nextMsg ? { mode: 'regenerate', message_id: nextMsg.id } : { mode: 'append' };
+        const body = await api.previewPrompt(s.activeId, {
+          ...shape, edits,
+          overrides: { model: s.modelSelect.value, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) },
+        });
+        if (!ctx.alive) return;
+        paintPromptPreview(previewHost, body, close);
+      } catch (err) {
+        if (ctx.alive) paintPromptPreviewError(previewHost, err.message, close);
+      }
+    });
+    buttons.unshift(previewBtn);
+  }
+  if (msg.role === 'user') {
+    const saveRegen = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Save & Regenerate']);
+    saveRegen.addEventListener('click', () => save(true));
+    buttons.push(saveRegen);
+  }
+  let blockedNote = null;
+  if (msg.id) {
+    const provider = s.adminRows.get(s.modelSelect.value)?.provider;
+    const blocked = msg.role === 'user'
+      ? (provider == null
+          ? 'Checking what this model supports…'
+          : provider === 'gguf'
+            ? `Continuing your own message is not supported on ${s.modelSelect.value} — that needs an MLX model.`
+            : null)
+      : null;
+    const saveContinue = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--primary',
+      disabled: Boolean(blocked),
+      title: blocked ?? 'Save, drop everything after, and let the model finish this message',
+    }, ['Save & Continue']);
+    if (!blocked) saveContinue.addEventListener('click', () => save(false, true));
+    buttons.push(saveContinue);
+    if (blocked) blockedNote = createEl('div', { class: 'muted small' }, [blocked]);
+  }
+
+  const editChildren = [];
+  if (thinkArea) {
+    editChildren.push(createEl('div', { class: 'message-edit__label muted small' }, ['Thinking']));
+    editChildren.push(thinkArea);
+    editChildren.push(createEl('div', { class: 'message-edit__label muted small' }, ['Response']));
+  }
+  editChildren.push(textarea);
+  editChildren.push(editStrip);
+  if (editFileInput) editChildren.push(editFileInput);
+  editChildren.push(createEl('div', { class: 'message-edit__buttons' }, buttons));
+  if (blockedNote) editChildren.push(blockedNote);
+  if (previewHost) editChildren.push(previewHost);
+  const editBox = createEl('div', { class: 'message-edit' }, editChildren);
+  editBox.addEventListener('paste', (e) => {
+    const files = attachableFiles(clipboardFiles(e));
+    if (!files.length) return;
+    e.stopPropagation();
+    if (willStageAny(ctx, files, msg.role)) e.preventDefault();
+    addFiles(ctx, files, editTarget);
+  });
+  wireElementDropFiles(editBox, {
+    dragOverClass: 'message-edit--dragover',
+    onFiles: (files) => addFiles(ctx, files, editTarget),
+  });
+  const el = createEl('div', { class: `message message--${msg.role}` }, [editBox]);
+  el.__editMedia = editMedia;
+  el.__revokeStaged = revokeStagedMedia;
+  el.__adoptMedia = (prev) => {
+    if (!prev) return;
+    editMedia.image = prev.image;
+    editMedia.audio = prev.audio;
+    editMedia.video = prev.video ?? [];
+    prev.image = [];
+    prev.audio = [];
+    prev.video = [];
+    mediaDirty = true;
+    repaintEditStrip();
+  };
+  requestAnimationFrame(() => {
+    if (thinkArea) autoGrow(thinkArea, thinkCap());
+    autoGrow(textarea, growCap());
+    textarea.focus();
+  });
+  return el;
+}
+
+export function scrollMessages(ctx, force = false) {
+  const el = ctx.state.messagesEl;
+  if (!force && !followingTail(ctx)) return;
+  el.scrollTop = el.scrollHeight;
+  ctx.state.pinnedTop = el.scrollTop;
+}
+
+export function followingTail(ctx) {
+  const s = ctx.state;
+  const el = s.messagesEl;
+  if (ctx.state.pinnedTop != null
+      && Math.abs(el.scrollTop - ctx.state.pinnedTop) < 2) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK_PX;
+}
+
+export function pinToTail(ctx) {
+  const el = ctx.state.messagesEl;
+  el.scrollTop = el.scrollHeight;
+  ctx.state.pinnedTop = el.scrollTop;
+}
+
+export function keepRowInView(ctx, msg) {
+  const aim = () => {
+    if (!ctx.alive) return;
+    ctx.state.msgNodes?.get(msgKey(msg))?.node?.scrollIntoView({ block: 'nearest' });
+  };
+  requestAnimationFrame(aim);
+  setTimeout(aim, 250);
+}

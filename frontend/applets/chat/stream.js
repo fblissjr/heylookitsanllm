@@ -1,0 +1,432 @@
+// Chat send + server-side streaming lifecycle (POST /v1/conversations/{id}/generate).
+
+import { createEl, autoGrow } from '../../js/utils.js';
+import { STORAGE_KEYS, lsWrite } from '../../js/storage.js';
+import { api } from '../../js/api.js';
+import { streamGenerate, stopGenerate, endReasoningGenerate } from '../../js/streaming.js';
+import { MarkdownStream, appendPlainText } from '../../js/markdown-stream.js';
+import * as drawer from '../../core/drawer.js';
+import { stopChatSpeech, cancelChatRecording, speakChatMessage } from './voice.js';
+import { ATTACH_KINDS, buildContentBlocks, renderAttachStrip } from './attachments.js';
+import { buildThinkingEl, renderMessages, scrollMessages, followingTail, pinToTail } from './thread.js';
+
+const LAST_CONV_KEY = STORAGE_KEYS.CHAT_LAST_CONVERSATION;
+export const GENERATING_PREFIX = 'Still generating on the server';
+export const isGeneratingNote = (text) => text.startsWith(GENERATING_PREFIX);
+
+export const ABANDON = Object.freeze({
+  TEARDOWN: 'teardown',
+  CONVERSATION: 'switch-conversation',
+  DELETE: 'delete',
+});
+
+const ABANDON_RANK = Object.freeze({
+  [ABANDON.TEARDOWN]: 0,
+  [ABANDON.CONVERSATION]: 1,
+  [ABANDON.DELETE]: 2,
+});
+
+export function isCold(ctx, id) {
+  const s = ctx.state;
+  return Boolean(s.loadedKnown && id && !s.loadedIds.has(id));
+}
+
+export function abandonNote() {
+  return `${GENERATING_PREFIX} — the reply will be saved to this conversation and will appear here when it finishes.`;
+}
+
+export function abortStream(ctx, reason = ABANDON.TEARDOWN) {
+  const stream = ctx.state.stream;
+  if (!stream) return;
+  const held = ABANDON_RANK[stream.abandonReason] ?? -1;
+  if ((ABANDON_RANK[reason] ?? 0) >= held) stream.abandonReason = reason;
+  stream.controller.abort();
+}
+
+export async function send(ctx) {
+  const s = ctx.state;
+  const text = s.textarea.value.trim();
+  const images = s.pendingImages;
+  const audio = s.pendingAudio;
+  const video = s.pendingVideo ?? [];
+  if (!text && !images.length && !audio.length && !video.length) return;
+  stopChatSpeech(ctx);
+  if (s.voice?.autoSpeak && s.ttsModels?.length) s.ttsPlayer?.unlock?.();
+  if (s.micRecorder) cancelChatRecording(ctx);
+  if (ctx.chat.refuseWhileStreaming()) return;
+  if (!s.modelSelect.value) {
+    ctx.chat.showStatus('No models available.', true);
+    return;
+  }
+  if (s.committedModelId && s.modelSelect.value !== s.committedModelId) {
+    ctx.chat.commitModelSwitch(s.modelSelect.value);
+  }
+  const caps = ctx.chat.currentCaps();
+  if (images.length && !caps.includes('vision')) {
+    ctx.chat.showStatus('This model does not take images -- remove them or switch models.', true);
+    return;
+  }
+  if (audio.length && !caps.includes('audio')) {
+    ctx.chat.showStatus('This model does not take audio -- remove it or switch models.', true);
+    return;
+  }
+  if (video.length && !caps.includes('video')) {
+    ctx.chat.showStatus('This model does not take video -- remove it or switch models.', true);
+    return;
+  }
+
+  const title = (text || (video.length ? 'Video message' : audio.length ? 'Audio message' : 'Image message')).slice(0, 50);
+  s.textarea.value = '';
+  s.composerDrafts.delete(s.activeId);
+  autoGrow(s.textarea);
+  s.pendingImages = [];
+  s.pendingAudio = [];
+  s.pendingVideo = [];
+  renderAttachStrip(ctx);
+  ctx.chat.showStatus('');
+  ctx.chat.closePromptPreview();
+  let home = s.activeId ?? null;
+  const revokeAll = () => {
+    for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
+    for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+    for (const clip of video) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
+  };
+
+  try {
+    const content = (images.length || audio.length || video.length)
+      ? await buildContentBlocks(text, images, audio, video) : text;
+    if (!ctx.alive) {
+      revokeAll();
+      return;
+    }
+    if (!s.activeId) {
+      const promptBeforeCreate = s.systemPrompt;
+      const conv = await api.createConversation({
+        title,
+        model_id: s.modelSelect.value || undefined,
+        system_prompt: s.systemPrompt || undefined,
+        system_media: s.systemMedia?.length ? s.systemMedia : undefined,
+        params: s.settingsBag.snapshot(),
+        applied_preset_id: s.appliedPresetId || undefined,
+      });
+      if (!ctx.alive) return;
+      ctx.chat.writeDraftPrompt(null);
+      s.appliedPresetId = conv.applied_preset_id ?? null;
+      s.systemMedia = conv.system_media ?? [];
+      s.conversations.unshift(conv);
+      s.activeId = conv.id;
+      home = conv.id;
+      lsWrite(LAST_CONV_KEY, conv.id);
+      s.messages = [];
+      if (s.systemPrompt !== promptBeforeCreate) {
+        ctx.chat.putSystemPrompt(conv.id, s.systemPrompt);
+      } else {
+        s.systemPrompt = conv.system_prompt ?? null;
+      }
+      drawer.requestRebuild({ force: true });
+      s.presetBar.syncIndicator();
+      ctx.chat.renderConvList();
+    } else {
+      const conv = s.conversations.find((c) => c.id === s.activeId);
+      if (conv && conv.title === 'New conversation' && !s.messages.length) {
+        const prevTitle = conv.title;
+        conv.title = title;
+        api.updateConversation(s.activeId, { title: conv.title }).catch((err) => {
+          conv.title = prevTitle;
+          if (ctx.alive) {
+            ctx.chat.renderConvList();
+            ctx.chat.showStatus(`Could not save title: ${err.message}`, true);
+          }
+        });
+        ctx.chat.renderConvList();
+      }
+    }
+
+    const convId = s.activeId;
+    const msg = await api.addMessage(convId, { role: 'user', content });
+    revokeAll();
+    if (!ctx.alive) return;
+    if (s.activeId !== convId) {
+      ctx.chat.showStatus('Your message was saved to the conversation you left, but no reply was '
+        + 'requested there. Open it, edit that message and use Save & Regenerate.', true);
+      return;
+    }
+    if (!s.messages.some((m) => m.id === msg.id)) s.messages.push(msg);
+    renderMessages(ctx);
+    scrollMessages(ctx, true);
+    startStream(ctx, { mode: 'append' });
+  } catch (err) {
+    if (!ctx.alive) {
+      revokeAll();
+      return;
+    }
+    if ((s.activeId ?? null) !== home) {
+      if (text) s.composerDrafts.set(home ?? ctx.chat.NO_DOC, text);
+      revokeAll();
+      const kept = text ? ' Its text is back in that conversation\'s draft.' : '';
+      const lost = (images.length || audio.length || video.length) ? ' Its attachments were not kept.' : '';
+      ctx.chat.showStatus(`Send failed in the conversation you left: ${err.message}.${kept}${lost}`, true);
+      return;
+    }
+    if (text) {
+      s.textarea.value = s.textarea.value ? `${text}\n${s.textarea.value}` : text;
+      autoGrow(s.textarea);
+    }
+    const mergeMedia = (failed, current, max) => {
+      const combined = [...failed, ...current];
+      for (const extra of combined.slice(max)) {
+        if (extra?.previewUrl) URL.revokeObjectURL(extra.previewUrl);
+      }
+      return combined.slice(0, max);
+    };
+    s.pendingImages = mergeMedia(images, s.pendingImages, ATTACH_KINDS.image.max);
+    s.pendingAudio = mergeMedia(audio, s.pendingAudio, ATTACH_KINDS.audio.max);
+    s.pendingVideo = mergeMedia(video, s.pendingVideo ?? [], ATTACH_KINDS.video.max);
+    renderAttachStrip(ctx);
+    ctx.chat.showStatus(`Send failed: ${err.message}`, true);
+  }
+}
+
+export function startStream(ctx, opts = {}) {
+  const s = ctx.state;
+  if (s.stream || !s.activeId) return;
+  const { mode = 'append', messageId = null, continueMsg = null } = opts;
+
+  const controller = ctx.linkedController();
+  const baseContent = continueMsg?.content ?? '';
+  const role = continueMsg?.role ?? 'assistant';
+  const contentEl = createEl('div', { class: 'message-content' });
+  const md = new MarkdownStream(contentEl);
+  if (baseContent) md.render(baseContent);
+  const targetConvId = s.activeId;
+  const canEndThinking = ctx.chat.currentCaps().includes('thinking_budget');
+  const thinkingEl = buildThinkingEl(
+    continueMsg?.thinking ?? '',
+    true,
+    canEndThinking ? async (endBtn) => {
+      if (endBtn.disabled) return;
+      endBtn.disabled = true;
+      endBtn.textContent = 'Ending…';
+      const status = await endReasoningGenerate(targetConvId);
+      if (!ctx.alive) return;
+      if (!status || status >= 400) {
+        endBtn.disabled = false;
+        endBtn.textContent = 'End thinking';
+        if (s.activeId === targetConvId) {
+          ctx.chat.showStatus(status
+            ? `Could not end thinking (HTTP ${status}).`
+            : 'Could not end thinking: request failed.', true);
+        }
+      }
+    } : null,
+  );
+  thinkingEl.hidden = !continueMsg?.thinking;
+  const endThinkingBtn = thinkingEl.querySelector('.thinking__end');
+  const msgEl = createEl('div', { class: `message message--${role} message--streaming` }, [
+    thinkingEl,
+    createEl('div', { class: 'message-bubble' }, [contentEl]),
+  ]);
+
+  const stream = {
+    controller,
+    targetConvId,
+    launched: false,
+    continueMsg,
+    baseContent,
+    baseThinking: continueMsg?.thinking ?? '',
+    content: '',
+    thinking: '',
+    md,
+    thinkingWritten: (continueMsg?.thinking ?? '').length,
+    contentDirty: false,
+    thinkingDirty: false,
+    waiting: true,
+    els: { msgEl, contentEl, thinkingBody: thinkingEl.querySelector('.thinking__body'), thinkingEl, endThinkingBtn },
+  };
+  s.stream = stream;
+  renderMessages(ctx);
+  scrollMessages(ctx, true);
+  s.remoteGenerating = false;
+  ctx.chat.noteRunState(targetConvId, true);
+  ctx.chat.notifyChatActivity();
+  ctx.chat.paintSendBtn(s.sendBtn, true, 'Stop this run and keep what has been generated so far');
+  s.setUnloadGuard(true);
+
+  const modelId = s.modelSelect.value;
+  const cold = isCold(ctx, modelId);
+  stream.waitStatus = cold
+    ? `Loading ${modelId}… (the first token follows the load — this can take a while)`
+    : 'Waiting for the first token…';
+  ctx.chat.showStatus(stream.waitStatus);
+
+  const isCurrent = () => s.stream === stream && s.activeId === stream.targetConvId;
+  const firstDelta = () => {
+    if (!stream.waiting) return;
+    stream.waiting = false;
+    if (ctx.alive && isCurrent()) ctx.chat.showStatus('');
+    if (cold && ctx.alive) ctx.chat.refreshLoadedIds();
+  };
+
+  const overrides = { model: s.modelSelect.value, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) };
+  const launch = () => streamGenerate(stream.targetConvId,
+    { mode, message_id: messageId, overrides }, {
+    signal: controller.signal,
+    onToken: (_, full) => { firstDelta(); stream.sawEvent = true; stream.content = full; stream.contentDirty = true; if (ctx.alive) s.paint(); },
+    onThinking: (_, full) => { firstDelta(); stream.sawEvent = true; stream.thinking = full; stream.thinkingDirty = true; if (ctx.alive) s.paint(); },
+    onSaved: () => { stream.sawEvent = true; },
+    onProgress: ({ processed, total }) => {
+      if (!stream.waiting || !ctx.alive || !isCurrent()) return;
+      stream.waitStatus = `Reading the prompt… ${processed.toLocaleString()} / ${total.toLocaleString()} tokens`;
+      ctx.chat.showStatus(stream.waitStatus);
+    },
+    onRetryWait: (wait) => {
+      if (ctx.alive && isCurrent()) ctx.chat.showStatus(`Server busy -- retrying in ${wait}s…`);
+    },
+    onComplete: (result) => {
+      finishGenerate(ctx, stream, result);
+      if (ctx.alive) ctx.chat.refreshLoadedIds();
+    },
+    onError: (err) => {
+      if (err.inBand) {
+        stream.inBandError = err;
+        if (ctx.alive && isCurrent()) ctx.chat.showStatus(`Generation failed: ${err.message}`, true);
+        return;
+      }
+      handleStreamError(ctx, stream, err);
+    },
+  });
+
+  Promise.allSettled([
+    Promise.resolve(s.paramsBinder?.flush?.()),
+    Promise.resolve(s.promptSection?.flush?.()),
+  ]).then(() => {
+    if (ctx.alive && s.stream === stream) {
+      stream.launched = true;
+      launch();
+    }
+  });
+}
+
+export function paintStream(ctx) {
+  const s = ctx.state;
+  const stream = s.stream;
+  if (!stream || s.activeId !== stream.targetConvId) return;
+  const following = followingTail(ctx);
+  if (stream.contentDirty) {
+    stream.contentDirty = false;
+    if (stream.content && stream.els.endThinkingBtn) {
+      stream.els.endThinkingBtn.hidden = true;
+    }
+    stream.md.render(stream.baseContent + stream.content);
+  }
+  if (stream.thinkingDirty) {
+    stream.thinkingDirty = false;
+    stream.els.thinkingEl.hidden = false;
+    stream.thinkingWritten = appendPlainText(stream.els.thinkingBody,
+      stream.baseThinking + stream.thinking, stream.thinkingWritten);
+  }
+  if (following) pinToTail(ctx);
+}
+
+export function stopStream(ctx) {
+  const stream = ctx.state.stream;
+  if (!stream) return;
+  stopGenerate(stream.targetConvId).then((status) => {
+    if (status === 404 && ctx.state.stream === stream && !stream.sawEvent) {
+      stream.userStopped = true;
+      stream.controller.abort();
+      return;
+    }
+    if (status === null && ctx.state.stream === stream) {
+      ctx.chat.showStatus('Could not reach the server to stop it — still generating.', true);
+    }
+  });
+}
+
+function releaseStream(ctx, stream) {
+  const s = ctx.state;
+  stream.controller.abort();
+  if (s.stream !== stream) return;
+  s.stream = null;
+  if (!stream.launched) ctx.chat.noteRunState(stream.targetConvId, false);
+  s.setUnloadGuard(false);
+  stream.els?.msgEl?.classList.remove('message--streaming');
+  if (!ctx.alive) {
+    ctx.shell.setBusy(false);
+    return;
+  }
+  ctx.chat.notifyChatActivity();
+  ctx.chat.setSendButton(s.remoteGenerating);
+  if (stream.waiting && s.activeId === stream.targetConvId
+      && s.statusEl.textContent === stream.waitStatus) {
+    ctx.chat.showStatus('');
+  }
+}
+
+async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, saved }) {
+  const s = ctx.state;
+  releaseStream(ctx, stream);
+
+  if (!ctx.alive || s.activeId !== stream.targetConvId) return;
+
+  let serverState = null;
+  if (saved?.messages?.length) {
+    ctx.chat.noteRunState(stream.targetConvId, false);
+    ctx.chat.adoptSavedRows(saved.messages);
+    renderMessages(ctx);
+  } else {
+    serverState = await ctx.chat.resyncMessages(stream.targetConvId);
+    if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+  }
+  scrollMessages(ctx);
+
+  const endReason = saved?.end_reason;
+  const ended = Boolean(saved) || serverState === 'idle';
+  if (endReason === 'error' || stream.inBandError) {
+    // in-band error stands
+  } else if (endReason === 'aborted' || (ended && stream.userStopped)) {
+    ctx.chat.showStatus(content ? 'Stopped -- partial response saved.' : 'Stopped.');
+  } else if (serverState === 'generating') {
+    ctx.chat.showStatus(abandonNote());
+  } else if (aborted && !saved && serverState !== 'idle') {
+    ctx.chat.showStatus(abandonNote());
+  } else if (!content && thinking && !stream.baseContent) {
+    ctx.chat.showStatus(`Reasoning used the whole ${usage?.output_tokens ?? ''} token `
+      + `budget, so there is no answer text. Raise Max tokens and send again.`, true);
+  } else if (usage || saved) {
+    ctx.chat.showStatus('');
+    if (s.voice?.autoSpeak && s.ttsModels?.length) {
+      const lastAssistant = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.content);
+      if (lastAssistant) speakChatMessage(ctx, lastAssistant);
+    }
+  }
+
+  if (!saved && !aborted && serverState !== 'generating' && (content || thinking) && !stream.inBandError) {
+    ctx.chat.showStatus('The stream ended without a save confirmation — recovering…', true);
+    const retry = (delay, attemptsLeft) => setTimeout(async () => {
+      if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+      const state = await ctx.chat.resyncMessages(stream.targetConvId);
+      if (!ctx.alive || s.activeId !== stream.targetConvId) return;
+      if (state === 'generating') return;
+      if (state === 'unknown') {
+        if (attemptsLeft > 0) retry(delay * 2.5, attemptsLeft - 1);
+        return;
+      }
+      if (attemptsLeft > 0) {
+        retry(delay * 2.5, attemptsLeft - 1);
+      } else if (s.statusEl.textContent.includes('recovering')) {
+        ctx.chat.showStatus('Recovered what the server saved.');
+      }
+    }, delay);
+    retry(1000, 2);
+  }
+}
+
+function handleStreamError(ctx, stream, err) {
+  const s = ctx.state;
+  releaseStream(ctx, stream);
+  if (!ctx.alive || s.activeId !== stream.targetConvId) return;
+  renderMessages(ctx);
+  ctx.chat.showStatus(`Generation failed: ${err.message}`, true);
+  ctx.chat.resyncMessages(stream.targetConvId);
+}

@@ -5,9 +5,9 @@
   "group": "create",
   "order": 10,
   "entry": "./index.js",
-  "styles": [],
+  "styles": ["./chat.css"],
   "layout": "workspace",
-  "keepAlive": false,
+  "keepAlive": true,
   "requiresCapabilities": ["chat"],
   "description": "Conversations, vision & streaming"
 }

@@ -2,13 +2,13 @@
 // Reuses /js/api.js, /js/streaming.js, /js/image-prep.js, /js/settings.js,
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
-import { createApplet } from '../../js/../core/applet.js';
+import { createApplet } from '../../core/applet.js';
 import { armedConfirm, createEl, fillOptions, setStatus } from '../../js/utils.js';
 import { api } from '../../js/api.js';
 import {
-  rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
+  createSettingsBag, rowModel, rowThinking, rowSteering, droppedNote,
 } from '../../js/settings.js';
-import * as drawer from '../../js/../core/drawer.js';
+import * as drawer from '../../core/drawer.js';
 import { createPresetBar } from '../../js/preset-bar.js';
 import { createPromptSection } from '../../js/prompt-section.js';
 import { mountHotkeysModal } from '../../js/hotkeys.js';
@@ -69,11 +69,13 @@ export default createApplet({
     s.streamingNodeIds = new Set();
     s.running = null; // { controller }
     s.weave = createWeave();
+    s.settingsBag = createSettingsBag();
 
     buildShell(ctx);
 
     s.presetBar = createPresetBar(ctx, {
       noun: 'weave',
+      bag: s.settingsBag,
       getPrompt: () => s.systemPrompt || null,
       setPrompt: (v) => {
         s.systemPrompt = v ?? '';
@@ -100,8 +102,10 @@ export default createApplet({
     s.hotkeysDialog = mountHotkeysModal();
 
     const unregister = ctx.shell.registerDrawer({
+      bag: s.settingsBag,
       caps: () => selectedModelRow(ctx)?.capabilities ?? [],
       thinking: () => rowThinking(selectedModelRow(ctx)),
+      steering: () => rowSteering(selectedModelRow(ctx)),
       requestFields: () => selectedModelRow(ctx)?.engine?.decoding?.request_fields?.value ?? null,
       modelDefaults: () => ({ enable_thinking: selectedModelRow(ctx)?.thinking_default ?? null }),
       samplerDefaults: () => selectedModelRow(ctx)?.sampler_defaults ?? null,
@@ -133,23 +137,31 @@ export default createApplet({
     document.addEventListener('paste', onPaste);
     ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
 
-    const [modelsRes, presetsRes] = await Promise.all([
-      api.listModels({ signal: ctx.signal }).catch((err) => {
+    const [modelsList, presetsRes] = await Promise.all([
+      ctx.server.getModels({ signal: ctx.signal }).catch((err) => {
         if (ctx.alive) showStatus(ctx, `Could not load models: ${err.message}`, true);
-        return { data: [] };
+        return [];
       }),
       api.listPresets({ signal: ctx.signal }).catch(() => ({ presets: [] })),
     ]);
     if (!ctx.alive) return;
 
-    s.models = (modelsRes.data ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.models = (modelsList ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
     s.presets = presetsRes.presets ?? [];
     fillOptions(s.modelSelect, s.models.map((m) => m.id));
     s.modelId = s.modelSelect.value || '';
     reconcileArmLensesForModel(ctx);
     reconcileForModel(ctx);
+    if (ctx.intent?.seedText) {
+      applyHandoffIntent(ctx, ctx.intent);
+    }
     renderAll(ctx);
     s.mainEl.dataset.mounted = 'loom';
+  },
+  activate(ctx, intent) {
+    if (intent?.seedText) {
+      applyHandoffIntent(ctx, intent);
+    }
   },
 });
 
@@ -174,9 +186,52 @@ function reconcileArmLensesForModel(ctx) {
 }
 
 function reconcileForModel(ctx) {
-  const removed = droppedNote(reconcileSettings(selectedRowModel(ctx)));
+  const removed = droppedNote(ctx.state.settingsBag.reconcile(selectedRowModel(ctx)));
   if (removed) showStatus(ctx, removed);
   drawer.requestRebuild({ force: true });
+}
+
+function applyHandoffIntent(ctx, intent) {
+  const s = ctx.state;
+  const seedText = String(intent?.seedText ?? '').trim();
+  if (!seedText) return;
+  if (s.running) stopRun(ctx);
+
+  if (intent.modelId && s.models.some((m) => m.id === intent.modelId)) {
+    s.modelId = intent.modelId;
+    if (s.modelSelect) s.modelSelect.value = intent.modelId;
+    reconcileArmLensesForModel(ctx);
+    reconcileForModel(ctx);
+  }
+  if (typeof intent.systemPrompt === 'string' && intent.systemPrompt.trim()) {
+    s.systemPrompt = intent.systemPrompt;
+    s.promptSection?.setValue(s.systemPrompt);
+  }
+
+  // Non-destructive handoff: if the current weave is empty, seed its root;
+  // otherwise branch cleanly off the root so prior work is preserved.
+  const title = intent.title ? String(intent.title).slice(0, 64) : '';
+  if (!hasWeaveContent(s.weave)) {
+    if (title) s.weave.title = title;
+    setNodeText(s.weave, s.weave.rootId, seedText);
+    s.weave.activeId = s.weave.rootId;
+  } else {
+    const child = appendNode(s.weave, s.weave.rootId, {
+      kind: 'edit',
+      text: seedText,
+      select: true,
+    });
+    s.weave.activeId = child.id;
+  }
+  s.splitTarget = null;
+  s.editingAncId = null;
+  s.hoverSiblingId = null;
+  if (isPhoneViewport(ctx)) {
+    s.phonePane = 'write';
+    if (s.splitEl) s.splitEl.dataset.phonePane = 'write';
+  }
+  renderAll(ctx);
+  showStatus(ctx, `Branched from ${intent.source || 'another applet'} — ready to fork.`);
 }
 
 function hasWeaveContent(weave) {
@@ -1981,7 +2036,7 @@ async function startFork(ctx, {
     activeNode.id === s.weave.rootId &&
     !nodeText(activeNode).trim() &&
     getChildren(s.weave, activeNode.id).length === 0;
-  const baseParams = messagesParams(selectedRowModel(ctx));
+  const baseParams = s.settingsBag.messagesParams(selectedRowModel(ctx));
 
   // Build reticle crops once per fork burst so every sibling shares identical image bytes.
   const extraImages = [];

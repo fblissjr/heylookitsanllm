@@ -7,7 +7,7 @@
 // chrome for status-bar tinting.
 
 import { createEl } from '../js/utils.js';
-import { buildSettingsPanel } from '../js/settings.js';
+import { createSettingsPanel } from './ui/settings-panel.js';
 import { hasActiveSession, logoutSession, onSessionChange } from '../js/api.js';
 
 let mounted = false;
@@ -166,7 +166,8 @@ function render() {
 
   const samplers = current?.samplers ?? 'hidden';
   if (samplers !== 'hidden') {
-    const panel = buildSettingsPanel({
+    const panel = createSettingsPanel({
+      ...(current?.bag ? { bag: current.bag } : {}),
       caps: current?.caps?.() ?? [],
       scope: current?.scope?.() ?? null,
       modelDefaults: current?.modelDefaults?.() ?? {},
@@ -175,12 +176,8 @@ function render() {
       thinking: current?.thinking?.() ?? null,
       steering: current?.steering?.() ?? null,
       requestFields: current?.requestFields?.() ?? null,
+      disabled: samplers === 'disabled',
     });
-    if (samplers === 'disabled') {
-      for (const el of panel.querySelectorAll('input, button')) el.disabled = true;
-      panel.append(createEl('div', { class: 'settings-note muted small' },
-        ['Sampling is fixed (greedy) here.']));
-    }
     children.push(panel);
   }
 

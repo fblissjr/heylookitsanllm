@@ -155,7 +155,7 @@ class TestImagePlan:
 
         from heylook_llm.image_plan import MAX_SIZES
 
-        chat = Path(__file__).parents[2] / "frontend/js/pages/chat.js"
+        chat = Path(__file__).parents[2] / "frontend/applets/chat/attachments.js"
         m = re.search(r"const MAX_ATTACH_IMAGES = (\d+);", chat.read_text())
         assert m, "MAX_ATTACH_IMAGES moved; point this check at it"
         assert 2 * int(m.group(1)) <= MAX_SIZES

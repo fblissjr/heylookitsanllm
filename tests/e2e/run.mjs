@@ -981,7 +981,7 @@ async function main() {
     // run directly, on blocks that are equal to the stored ones and not them.
     await suite.check('kept media survives its row objects being replaced under the editor', async () => {
       const got = await page.js(async () => {
-        const { editedContentBlocks } = await import('/js/pages/chat.js');
+        const { editedContentBlocks } = await import('/applets/chat/attachments.js');
         const image = (id) => ({ type: 'image', source: { type: 'url', url: `/v1/media/${id}` } });
         const stored = () => [{ type: 'text', text: 'old' }, image('a'), image('b')];
         const old = stored();   // what the editor's entries were built from
@@ -1053,7 +1053,7 @@ async function main() {
       await page.waitFor(() => Boolean(document.querySelector('.message-video')), 'rendered <video> block in Chat');
       const domVid = await page.js(async () => {
         const v = document.querySelector('.message-video');
-        const { editedContentBlocks } = await import('/js/pages/chat.js');
+        const { editedContentBlocks } = await import('/applets/chat/attachments.js');
         const vb = { type: 'video', source: { type: 'url', url: '/v1/media/v1' } };
         const kept = await editedContentBlocks([{ type: 'text', text: 'a' }, vb], 'b', [], [], [{ kept: vb }]);
         return {
@@ -2209,6 +2209,96 @@ async function main() {
       const loomPreserved = await page.js(() => document.querySelector('.loom-tail')?.textContent ?? '');
       assert(loomPreserved === 'Loom keepAlive weave state',
         `expected keepAlive Loom tail to survive switch, got "${loomPreserved}"`);
+    });
+
+    await suite.check('v4 Phase 3: Chat keepAlive, zero Loom/Chat sampler crosstalk, and cross-applet handoffs', async () => {
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      const p3Conv = await api('POST', '/v1/conversations', { title: 'Phase 3 Handoff Conv' });
+      await api('POST', `/v1/conversations/${p3Conv.id}/messages`, { role: 'user', content: 'Open a noir scene.' });
+      await api('POST', `/v1/conversations/${p3Conv.id}/messages`, { role: 'assistant', content: 'Rain tapped against the harbor warehouse glass.' });
+      try {
+        await route(page, 'chat');
+        await selectConv(page, p3Conv);
+        await page.waitFor(() => Boolean(document.querySelector('.message--assistant .message__branch-loom-btn')),
+          'Branch in Loom button on assistant message');
+
+        // 1. Set Chat temperature = 0.55 and keep composer draft text
+        await page.js(() => { document.querySelector('#shell-gear-btn')?.click(); });
+        await page.waitFor(() => Boolean(document.getElementById('set-temperature')), '#set-temperature in Chat drawer');
+        await page.js(() => {
+          const t = document.getElementById('set-temperature');
+          t.value = '0.55';
+          t.dispatchEvent(new Event('input', { bubbles: true }));
+          t.dispatchEvent(new Event('change', { bubbles: true }));
+          document.querySelector('.drawer__close')?.click();
+        });
+        await sleep(150);
+        await typeComposer(page, 'keepAlive composer draft check');
+
+        // 2. Switch to Loom and set Loom temperature = 1.40; verify Chat keeps 0.55 + draft
+        await route(page, 'loom');
+        await page.js(() => { document.querySelector('#shell-gear-btn')?.click(); });
+        await page.waitFor(() => Boolean(document.getElementById('set-temperature')), '#set-temperature in Loom drawer');
+        const loomTempBefore = await page.js(() => document.getElementById('set-temperature')?.value ?? '');
+        assert(loomTempBefore !== '0.55', `Chat temperature leaked into Loom drawer: "${loomTempBefore}"`);
+        await page.js(() => {
+          const t = document.getElementById('set-temperature');
+          t.value = '1.4';
+          t.dispatchEvent(new Event('input', { bubbles: true }));
+          t.dispatchEvent(new Event('change', { bubbles: true }));
+          document.querySelector('.drawer__close')?.click();
+        });
+        await sleep(150);
+
+        await route(page, 'chat');
+        const chatState = await page.js(() => {
+          const draft = document.querySelector('.chat__composer textarea')?.value ?? '';
+          document.querySelector('#shell-gear-btn')?.click();
+          return { draft };
+        });
+        await page.waitFor(() => Boolean(document.getElementById('set-temperature')), '#set-temperature after return to Chat');
+        const chatTempAfter = await page.js(() => {
+          const val = document.getElementById('set-temperature')?.value ?? '';
+          document.querySelector('.drawer__close')?.click();
+          return val;
+        });
+        assert(chatState.draft === 'keepAlive composer draft check',
+          `expected Chat keepAlive composer draft preserved, got "${chatState.draft}"`);
+        assert(chatTempAfter === '0.55',
+          `expected Chat temperature 0.55 isolated from Loom's 1.4, got "${chatTempAfter}"`);
+
+        // 3. Chat -> Loom "Branch in Loom" handoff on an assistant turn
+        const branchSeed = await page.js(() => {
+          const btn = document.querySelector('.message--assistant .message__branch-loom-btn');
+          const bubbleText = btn?.closest('.message')?.querySelector('.message-content')?.textContent?.trim() ?? '';
+          btn?.click();
+          return bubbleText;
+        });
+        assert(branchSeed.includes('Rain tapped against the harbor warehouse glass.'),
+          `unexpected branchSeed: "${branchSeed}"`);
+        await page.waitFor(() => document.getElementById('main')?.dataset.mounted === 'loom', 'Branch in Loom -> #/loom');
+        const loomTailAfterBranch = await page.js(() => document.querySelector('.loom-tail')?.textContent?.trim() ?? '');
+        assert(loomTailAfterBranch.includes('Rain tapped against the harbor warehouse glass.'),
+          `expected Loom tail to receive branched turn, got "${loomTailAfterBranch.slice(0, 80)}"`);
+
+        // 4. Anatomy -> Chat "Send to Chat" handoff
+        await route(page, 'anatomy');
+        await page.waitFor(() => {
+          const b = document.querySelector('[data-ref="btn-send-chat"]');
+          return Boolean(b && !b.disabled);
+        }, 'Anatomy Send to Chat button enabled');
+        await page.js(() => { document.querySelector('[data-ref="btn-send-chat"]')?.click(); });
+        await page.waitFor(() => document.getElementById('main')?.dataset.mounted === 'chat', 'Anatomy -> #/chat');
+        const chatAfterAnatomy = await page.js(() => document.querySelector('.chat__composer textarea')?.value ?? '');
+        assert(chatAfterAnatomy.includes('keepAlive composer draft check') && chatAfterAnatomy.length > 'keepAlive composer draft check'.length + 5,
+          `expected Anatomy handoff to append prompt cleanly to existing Chat draft, got "${chatAfterAnatomy}"`);
+        await page.js(() => {
+          const ta = document.querySelector('.chat__composer textarea');
+          if (ta) { ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true })); }
+        });
+      } finally {
+        await api('DELETE', `/v1/conversations/${p3Conv.id}`).catch(() => {});
+      }
     });
 
     await suite.check('no page error across the whole run', async () => {

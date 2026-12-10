@@ -9,6 +9,7 @@ import { sweepRetiredStorage } from '../js/storage.js';
 import { mountHotkeysModal } from '../js/hotkeys.js';
 import * as drawer from './drawer.js';
 import { createAppletSwitcher } from './switcher.js';
+import { server } from './server.js';
 
 const loadedStyles = new Set();
 
@@ -102,6 +103,7 @@ export async function mountShell() {
 
   drawer.mountDrawer({ triggerBtn: gearBtn });
   const hotkeysDialog = mountHotkeysModal();
+  server.startAutoSync();
 
   const busTarget = new EventTarget();
   const mountedEntries = new Map(); // keepAlive appletId -> entry
@@ -115,6 +117,7 @@ export async function mountShell() {
 
   const switcher = createAppletSwitcher({
     triggerBtn: switcherBtn,
+    server,
     onSelect: (id) => {
       const nextHash = `#/${id}`;
       if (location.hash === nextHash) navigate();
@@ -141,6 +144,7 @@ export async function mountShell() {
   }
 
   function setAppletBusy(id, busy, label = 'streaming') {
+    server.setAppletBusy(id, Boolean(busy), label);
     switcher.setBusy(id, busy, label);
     const link = quickLinks.get(id);
     if (link) link.classList.toggle('shell-quick-nav__link--busy', Boolean(busy));
@@ -225,6 +229,7 @@ export async function mountShell() {
         },
       },
       bus,
+      server,
     };
   }
 
@@ -263,8 +268,8 @@ export async function mountShell() {
 
     // Same applet with updated hash query/params: re-activate in place.
     if (activeEntry && activeEntry.id === manifest.id && activeEntry.mounted) {
-      activeEntry.instance.activate?.(intent);
-      main.dataset.mounted = manifest.id;
+      await activeEntry.instance.activate?.(intent);
+      if (token === navToken) main.dataset.mounted = manifest.id;
       return;
     }
 
@@ -287,6 +292,7 @@ export async function mountShell() {
     // Reactivate suspended keepAlive applet cleanly.
     const cached = mountedEntries.get(manifest.id);
     if (cached && cached.mounted) {
+      delete main.dataset.mounted;
       activeEntry = cached;
       await runTransition(() => {
         cached.pane.hidden = false;
@@ -294,7 +300,7 @@ export async function mountShell() {
         renderHeaderSlot(cached.headerNodes);
       }, { animate: hasMountedOnce });
       if (token !== navToken) return;
-      cached.instance.activate?.(intent);
+      await cached.instance.activate?.(intent);
       if (token === navToken) {
         hasMountedOnce = true;
         main.dataset.mounted = manifest.id;
@@ -365,9 +371,6 @@ export async function mountShell() {
   }
 
   window.addEventListener('hashchange', () => navigate());
-  window.addEventListener('heylook:chat-activity', (e) => {
-    setAppletBusy('chat', Boolean(e.detail?.busy), 'streaming');
-  });
 
   try {
     applets = await fetchApplets();
@@ -387,4 +390,5 @@ export async function mountShell() {
   renderQuickNav();
 
   await navigate();
+  server.refresh({ force: false }).catch(() => {});
 }

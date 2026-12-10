@@ -6,6 +6,7 @@
 // and keepAlive suspend/activate hooks.
 
 import { throttleToFrame, throttleToInterval } from '../js/utils.js';
+import { server as defaultServer } from './server.js';
 
 const NOOP_SHELL = Object.freeze({
   setHeader() {},
@@ -41,6 +42,7 @@ export function createApplet(spec) {
         intent: host.intent ?? {},
         shell: host.shell ?? NOOP_SHELL,
         bus: host.bus ?? NOOP_BUS,
+        server: host.server ?? defaultServer,
         onTeardown(fn) {
           cleanups.push(fn);
           return () => {
@@ -123,16 +125,16 @@ export function createApplet(spec) {
       try { spec.suspend?.(ctx); } catch (err) { console.error('suspend failed', err); }
     },
 
-    activate(intent = {}) {
+    async activate(intent = {}) {
       if (!current) return;
       const { ctx, activateHooks } = current;
       ctx.intent = intent ?? {};
       const wasActive = ctx.active;
       ctx.active = true;
       for (const fn of activateHooks) {
-        try { fn(ctx, ctx.intent, { wasActive }); } catch (err) { console.error('activate hook failed', err); }
+        try { await fn(ctx, ctx.intent, { wasActive }); } catch (err) { console.error('activate hook failed', err); }
       }
-      try { spec.activate?.(ctx, ctx.intent, { wasActive }); } catch (err) { console.error('activate failed', err); }
+      try { await spec.activate?.(ctx, ctx.intent, { wasActive }); } catch (err) { console.error('activate failed', err); }
     },
 
     async unmount() {
@@ -152,11 +154,23 @@ export function createApplet(spec) {
 }
 
 // Adapter for Phase 1 migration: lets existing createPage modules run inside
-// an applet pane without rewriting their internals yet.
+// an applet pane while still receiving ctx.shell / ctx.bus / ctx.server.
 export function wrapLegacyPage(page) {
   return createApplet({
     async setup(ctx) {
-      await page.mount(ctx.el);
+      await page.mount(ctx.el, {
+        manifest: ctx.manifest,
+        intent: ctx.intent,
+        shell: ctx.shell,
+        bus: ctx.bus,
+        server: ctx.server,
+      });
+    },
+    activate(_ctx, intent) {
+      page.activate?.(intent);
+    },
+    suspend() {
+      page.suspend?.();
     },
     async teardown() {
       await page.unmount();

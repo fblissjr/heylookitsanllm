@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.382] - 2026-12-10
+
+De-singleton the v4 frontend SDK (`core/server.js`, bag-bound `core/ui/settings-panel.js`), wire cross-applet `ctx.bus` handoffs, and modularize `Chat` into `frontend/applets/chat/` with `keepAlive` and scoped CSS (`frontend/core/{server,applet,drawer,switcher,shell}.js`, `frontend/core/ui/settings-panel.js`, `frontend/js/{settings,preset-bar,pages/embeddings}.js`, `frontend/applets/{chat,loom,anatomy}/*`, `frontend/css/{shell,app}.css`, `frontend/index.html`, `docs/wiki/frontend_core.md`, `.claude/rules/{frontend,engine-contract}.md`, `tests/`):
+- Added `frontend/core/server.js`, an `EventTarget`-backed reactive server store deduplicating `/v1/models` and `/v1/admin/models` residency fetches with zero polling (refreshed on demand and tab resume), wired into `core/shell.js` (`ctx.server`) and `core/switcher.js` (live resident-model status strip and `no model` capability badges in the Applet Switcher).
+- Refactored `frontend/js/settings.js` around `createSettingsBag()` and extracted the controlled, bag-bound panel into `frontend/core/ui/settings-panel.js` (keeping `PARAM_META` and `depthOffered` parity contracts intact). Updated `core/drawer.js`, `js/preset-bar.js`, `applets/chat/`, and `applets/loom/` so each applet owns an isolated `SettingsBag` with zero sampler crosstalk across applets.
+- Modularized `Chat` out of the 4,853-line `frontend/js/pages/chat.js` (retired) into `frontend/applets/chat/{index,thread,attachments,voice,stream}.js` and `@scope`-isolated `frontend/applets/chat/chat.css` (`@container applet (max-width: 767px)`), enabling `keepAlive: true` with async `activate()` conversation-list/residency resync and removing the legacy `heylook:chat-activity` window event; converted remaining workspace page breakpoints in `frontend/css/app.css` to `@container applet`.
+- Wired cross-applet `ctx.bus` handoffs: **Branch in Loom** on Chat assistant messages, **Open Anatomy Explorer** in Chat's MLX engine panel, **Send to Chat** on Embeddings Compare items (staging text + media files), and **Send to Chat** / **Branch in Loom** on inspected Anatomy prompts. Verified with 2,166 pytest unit/contract tests, 57 Node unit tests (including new `tests/e2e/settings-bag.test.mjs`), `scripts/vendor_frontend.py --check`, and 44/44 Chrome CDP E2E checks.
+
 ## [2.0.381] - 2026-12-10
 
 Fix Chat Voice drawer spacing/typography, polish desktop `#shell-bar` layout, fix `<dialog>` async `close` re-open race, and prune dead/duplicated frontend code (`frontend/index.html`, `frontend/core/{drawer,shell}.js`, `frontend/css/{app,shell}.css`, `frontend/applets/loom/loom.css`, `frontend/js/{page,settings-drawer,pages/chat}.js`, `tests/e2e/run.mjs`):

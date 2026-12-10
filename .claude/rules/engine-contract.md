@@ -3,7 +3,8 @@ paths:
   - "src/heylook_llm/providers/**"
   - "src/heylook_llm/{router,samplers,capabilities,thinking_controls,thinking_parser,reasoning_parser,chat_template_files,image_plan,model_ops_api,admin_api}.py"
   - "frontend/js/{settings,engine}.js"
-  - "frontend/js/pages/chat.js"
+  - "frontend/core/ui/settings-panel.js"
+  - "frontend/applets/chat/**"
 ---
 
 # Provider and engine contract, thinking, sampling
