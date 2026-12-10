@@ -1411,6 +1411,15 @@ class TestQwen3TTSFastPath:
         s0, s1 = sc_hdr["speaker_encoder.fc.weight"]["data_offsets"]
         assert sc_raw[8 + sc_hlen + s0 : 8 + sc_hlen + s1] == spk_bytes
 
+        # Builder constants stay derived from audio_runtime, amused avoids chuckle-loop wording,
+        # and atomic mx.save_safetensors temp path ends with ".safetensors".
+        import inspect
+        from heylook_llm.audio_runtime import DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN
+
+        assert mod.DEFAULT_FRAMES_PER_TEXT_TOKEN == pytest.approx(DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN)
+        assert "chuckle" not in mod.DEFAULT_PROSODY_PROMPTS["amused"].lower()
+        assert ".safetensors\"" in inspect.getsource(mod.build_prosody_axes_pack)
+
     def test_prosody_trajectory_interpolation_and_convex_l2_ball_bound(self, tmp_path):
         from types import SimpleNamespace
         import mlx.core as mx

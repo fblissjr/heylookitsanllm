@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.374] - 2026-12-09
+
+Fix atomic `.safetensors` temp filename in `scripts/build_tts_prosody_pack.py --build-prosody-pack` and replace the chuckle-inducing `amused` extraction prompt (`scripts/build_tts_prosody_pack.py`, `tests/unit/test_audio.py`):
+- `mx.save_safetensors` appends `.safetensors` when a target path lacks that suffix, causing `os.replace(tmp_st, weights_path)` in `build_prosody_axes_pack` to raise `FileNotFoundError`; the temp filename now ends in `.safetensors` (`.model.tmp.<pid>.safetensors`).
+- Replaced `DEFAULT_PROSODY_PROMPTS["amused"]` (`"stifling a warm chuckle"` -> `"and a bright, smiling tone."`) to cut stochastic chuckle-loop tails on sensitive speakers (`ryan` `amused=1.0` >2s rate drops from 4/5 to 1/5 while preserving `cos = 0.924` with the original axis and leaving `whisper` and the global norm cap untouched).
+- Added regression checks in `tests/unit/test_audio.py` pinning the derived `DEFAULT_FRAMES_PER_TEXT_TOKEN`, the updated `amused` prompt, and the `.safetensors` temp filename suffix.
+
 ## [2.0.373] - 2026-12-09
 
 Harden Qwen3-TTS post-prefix `prosody` EOS stability on short stochastic clauses and preserve `voice_cache` / worker RSS on cancelled streaming TTS logs (`src/heylook_llm/{audio_runtime,audio_api,audio_worker}.py`, `scripts/build_tts_prosody_pack.py`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`, `docs/architecture/sharp_edges.md`):

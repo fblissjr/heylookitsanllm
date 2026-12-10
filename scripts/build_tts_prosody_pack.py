@@ -50,7 +50,7 @@ DEFAULT_PROSODY_PROMPTS: dict[str, str] = {
     "whisper": "Speak in a hushed, breathy, intimate conspiratorial whisper.",
     "energetic": "Speak with bright, lively, enthusiastic high energy and excitement.",
     "urgent": "Speak with urgent, brisk, focused alert intensity.",
-    "amused": "Speak with lighthearted, playful amusement, stifling a warm chuckle.",
+    "amused": "Speak with lighthearted, playful amusement and a bright, smiling tone.",
     "tender": "Speak in a gentle, soft, comforting, deeply empathetic tone.",
     "sigh": "Speak in a quiet, weary, tired, heavy-hearted low-energy tone.",
     "stern": "Speak in a firm, sharp, commanding, no-nonsense tone.",
@@ -503,7 +503,8 @@ def build_prosody_axes_pack(
         layer_scales[ax_idx] = rel_prof * layer_median_norms
 
     pack_dir.mkdir(parents=True, exist_ok=True)
-    tmp_st = pack_dir / f".model.safetensors.tmp.{os.getpid()}"
+    # mx.save_safetensors appends ".safetensors" unless the path already ends with it.
+    tmp_st = pack_dir / f".model.tmp.{os.getpid()}.safetensors"
     try:
         mx.save_safetensors(
             str(tmp_st),
