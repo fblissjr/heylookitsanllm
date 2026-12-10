@@ -1,0 +1,13 @@
+{
+  "id": "anatomy",
+  "title": "Anatomy",
+  "short": "Anatomy",
+  "group": "inspect",
+  "order": 10,
+  "entry": "./index.js",
+  "styles": ["./anatomy.css"],
+  "layout": "canvas",
+  "keepAlive": false,
+  "requiresCapabilities": [],
+  "description": "CoT token microscope, depth & circuits"
+}

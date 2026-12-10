@@ -1,7 +1,7 @@
 // Collapsible Visual & Reticle Stage docked at the top of the /loom Left Pane.
 // Takes 0px when no images are attached along the active path.
 
-import { createEl } from '../utils.js';
+import { createEl } from '../../js/utils.js';
 import { getPath } from './weave.js';
 
 const CIRCLED_NUMS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];

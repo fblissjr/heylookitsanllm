@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.380] - 2026-12-10
+
+Fold `Loom` and read-only `Steering Anatomy` into the unified v4 mobile-first Applet Platform (`frontend/applets/{loom,anatomy}/*`, `src/heylook_llm/applets/anatomy_api.py`, `src/heylook_llm/{api,frontend_static}.py`, `frontend/css/tokens.css`, `frontend/core/shell.js`, `docs/{loom.md,wiki/frontend_core.md}`, `.claude/rules/frontend.md`, `tests/`):
+- Folded `Loom` into `frontend/applets/loom/` as a `keepAlive: true` canvas applet (`@layer applet` + `@scope (.applet[data-applet="loom"])`, `@container applet (max-width: 768px)` Write/Explore phone companion switch, `ctx.shell.registerDrawer`, shell busy badge while forking, active-guarded hotkeys/paste), removed the legacy standalone shell (`frontend/loom.html`, `frontend/css/loom.css`, `frontend/js/loom/*`), and redirected `/loom` and `/loom.html` `307 -> /#/loom`.
+- Mounted read-only `Steering Anatomy` on `:8000` via `src/heylook_llm/applets/anatomy_api.py` (`/api/applets/anatomy/runs*`, 0% GPU load, stat-keyed metadata cache across large multi-megabyte captures, gzip + ETag/304, strict traversal/schema validation, automatically behind `AccessGateMiddleware` and host check) and ported the 4-panel Anatomy Explorer into `frontend/applets/anatomy/` (`CoT Notepad Token Microscope` with `think_safety_audit` markers, `Token Raw Inspector` + mobile sticky peek bar, tap+hover pure SVG Depth/Floor/4-stream HC profiles, Reading vs. Writing + sortable Circuits table, Side-by-Side Run Diff, Raw JSON `<dialog>`, and `#/anatomy?run=...&token=...` deep links).
+- Added OKLCH `light-dark()` visualization tokens `--viz-1..5` to `frontend/css/tokens.css` (zero color literals across all core and applet CSS), hardened `frontend/core/shell.js` `runTransition` to await `vt.updateCallbackDone` before mounting applets into the live DOM, synced `docs/wiki/frontend_core.md`, `docs/loom.md`, and `.claude/rules/frontend.md`, and verified all 2,166 pytest unit/contract tests, 54 Node unit tests, `scripts/vendor_frontend.py --check`, and 43/43 Chrome CDP E2E checks passing.
+
 ## [2.0.379] - 2026-12-10
 
 Refresh the generated OpenAPI header/route descriptions and external client integration guide against the live `v2.0.378` surface (`src/heylook_llm/{openapi_doc,messages_api,audio_api,embeddings_api,model_ops_api}.py`, `docs/api_integration.md`):

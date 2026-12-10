@@ -20,16 +20,16 @@ def test_index_served_at_root(client):
     assert '<base href="/">' in r.text
 
 
-def test_loom_sibling_shell_served(client):
+def test_loom_routes_redirect_into_unified_applet_shell(client):
     for path in ("/loom", "/loom.html"):
-        r = client.get(path)
-        assert r.status_code == 200, path
-        assert "text/html" in r.headers["content-type"], path
-        assert r.headers.get("cache-control") == "no-cache", path
-        assert '<base href="/">' in r.text, path
-        assert client.head(path).status_code == 200, path
-    assert client.get("/js/loom/weave.js").status_code == 200
-    assert client.get("/css/loom.css").status_code == 200
+        r = client.get(path, follow_redirects=False)
+        assert r.status_code == 307, path
+        assert r.headers.get("location") == "/#/loom", path
+        h = client.head(path, follow_redirects=False)
+        assert h.status_code == 307, path
+        assert h.headers.get("location") == "/#/loom", path
+    assert client.get("/applets/loom/weave.js").status_code == 200
+    assert client.get("/applets/loom/loom.css").status_code == 200
 
 
 def test_applet_discovery_and_mounts(client):
@@ -38,7 +38,7 @@ def test_applet_discovery_and_mounts(client):
     assert r.headers.get("cache-control") == "no-cache"
     applets = r.json()["applets"]
     ids = [a["id"] for a in applets]
-    for expected in ("chat", "audio", "embeddings", "presets", "models", "perf"):
+    for expected in ("chat", "loom", "audio", "anatomy", "embeddings", "presets", "models", "perf"):
         assert expected in ids, ids
 
     # Ordering: create -> inspect -> system.

@@ -68,7 +68,7 @@ function buildHash(appletId, params = {}) {
   return query ? `#/${appletId}?${query}` : `#/${appletId}`;
 }
 
-function runTransition(updateDom, { animate = true } = {}) {
+async function runTransition(updateDom, { animate = true } = {}) {
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (!animate || reduced || document.visibilityState !== 'visible' || typeof document.startViewTransition !== 'function') {
     updateDom();
@@ -77,8 +77,8 @@ function runTransition(updateDom, { animate = true } = {}) {
   try {
     const vt = document.startViewTransition(updateDom);
     vt.ready?.catch(() => {});
-    vt.updateCallbackDone?.catch(() => {});
     vt.finished?.catch(() => {});
+    await vt.updateCallbackDone?.catch(() => {});
   } catch {
     updateDom();
   }
@@ -265,11 +265,12 @@ export async function mountShell() {
     const cached = mountedEntries.get(manifest.id);
     if (cached && cached.mounted) {
       activeEntry = cached;
-      runTransition(() => {
+      await runTransition(() => {
         cached.pane.hidden = false;
         cached.pane.inert = false;
         renderHeaderSlot(cached.headerNodes);
       }, { animate: hasMountedOnce });
+      if (token !== navToken) return;
       cached.instance.activate?.(intent);
       if (token === navToken) {
         hasMountedOnce = true;
@@ -309,9 +310,13 @@ export async function mountShell() {
       };
       activeEntry = entry;
 
-      runTransition(() => {
+      await runTransition(() => {
         main.append(pane);
       }, { animate: hasMountedOnce });
+      if (token !== navToken) {
+        pane.remove();
+        return;
+      }
 
       await instance.mount(pane, makeHost(entry, intent));
       if (token !== navToken) {

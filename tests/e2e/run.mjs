@@ -2061,7 +2061,7 @@ async function main() {
         const docRect = rect('.loom-doc');
         const actionRect = rect('.loom-actionbar');
         const weaveTriggerRect = rect('.loom-weave-trigger');
-        const phoneGearRect = rect('.loom-header__actions .drawer-gear-phone');
+        const phoneGearRect = rect('#shell-gear-btn');
         const forkBtnRect = rect('.loom-fork-btn');
         const phoneExploreBtnRect = rect('[data-phone-pane="explore"]');
 
@@ -2134,6 +2134,63 @@ async function main() {
       assert(metrics.leftBackToWrite === 'none', `returning to Write did not hide left pane (${metrics.leftBackToWrite})`);
       assert(metrics.docAnchor === 'none' && metrics.treeAnchor === 'none' && metrics.compareAnchor === 'none',
         `expected overflow-anchor: none on scrollers, got doc=${metrics.docAnchor} tree=${metrics.treeAnchor} compare=${metrics.compareAnchor}`);
+    });
+
+    await suite.check('v4 applets: Loom keepAlive survives switch & Anatomy mounts live captures on desktop + phone', async () => {
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      await page.js(() => { document.documentElement.style.fontSize = ''; });
+      await route(page, 'loom');
+      await page.js(() => {
+        const tail = document.querySelector('.loom-tail');
+        if (tail) {
+          tail.textContent = 'Loom keepAlive weave state';
+          tail.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+
+      // Jump to Anatomy via hash and confirm live capture renders
+      await route(page, 'anatomy');
+      const anat = await page.js(() => {
+        const runs = [...document.querySelectorAll('[data-ref="select-run"] option')].map((o) => o.value).filter(Boolean);
+        const toks = document.querySelectorAll('.anat-tok');
+        if (toks.length > 1) toks[1].click();
+        const badge = document.querySelector('[data-ref="inspector-badge"]')?.textContent?.trim() ?? '';
+        const svgs = document.querySelectorAll('.applet[data-applet="anatomy"] svg.chart-svg').length;
+        // Switch circuits tab to Routed Experts
+        const expTab = document.querySelector('[role="tab"][data-tab="routed_experts"]');
+        expTab?.click();
+        const expRows = document.querySelectorAll('[data-ref="circuits-tbody"] tr').length;
+        return { runsCount: runs.length, tokCount: toks.length, badge, svgs, expRows };
+      });
+      assert(anat.runsCount >= 1, `expected >=1 anatomy capture on disk, got ${anat.runsCount}`);
+      assert(anat.tokCount > 0, `expected rendered .anat-tok chips, got ${anat.tokCount}`);
+      assert(anat.badge.startsWith('#'), `expected inspector badge to show tapped token, got "${anat.badge}"`);
+      assert(anat.svgs >= 4, `expected >=4 SVG charts in Anatomy, got ${anat.svgs}`);
+      assert(anat.expRows >= 1, `expected Routed Experts rows in Circuits table, got ${anat.expRows}`);
+
+      // Touch layout check on #/anatomy (iPhone 17 Pro width)
+      await page.emulate({ width: 390, height: 844, scale: 3, touch: true });
+      const anatTouch = await page.js(() => {
+        const sel = document.querySelector('[data-ref="select-run"]');
+        const peek = document.querySelector('[data-ref="peek-bar"]');
+        return {
+          vw: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          selectPx: sel ? parseFloat(getComputedStyle(sel).fontSize) : 0,
+          peekDisplay: peek ? getComputedStyle(peek).display : 'none',
+        };
+      });
+      assert(anatTouch.scrollWidth <= anatTouch.vw,
+        `#/anatomy overflowed horizontally on phone: ${anatTouch.scrollWidth} > ${anatTouch.vw}`);
+      assert(anatTouch.selectPx >= 16, `#/anatomy select < 16px zoom floor: ${anatTouch.selectPx}px`);
+      assert(anatTouch.peekDisplay === 'flex', `expected mobile Anatomy peek bar display=flex, got ${anatTouch.peekDisplay}`);
+
+      // Return to Loom and confirm keepAlive preserved the weave text
+      await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      await route(page, 'loom');
+      const loomPreserved = await page.js(() => document.querySelector('.loom-tail')?.textContent ?? '');
+      assert(loomPreserved === 'Loom keepAlive weave state',
+        `expected keepAlive Loom tail to survive switch, got "${loomPreserved}"`);
     });
 
     await suite.check('no page error across the whole run', async () => {

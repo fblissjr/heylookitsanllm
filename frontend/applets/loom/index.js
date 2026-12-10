@@ -2,17 +2,16 @@
 // Reuses /js/api.js, /js/streaming.js, /js/image-prep.js, /js/settings.js,
 // /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
-import { createPage } from '../page.js';
-import { armedConfirm, createEl, fillOptions, setStatus } from '../utils.js';
-import { api } from '../api.js';
+import { createApplet } from '../../js/../core/applet.js';
+import { armedConfirm, createEl, fillOptions, setStatus } from '../../js/utils.js';
+import { api } from '../../js/api.js';
 import {
   rowModel, rowThinking, messagesParams, reconcileSettings, droppedNote,
-} from '../settings.js';
-import * as drawer from '../settings-drawer.js';
-import { createPresetBar } from '../preset-bar.js';
-import { createPromptSection } from '../prompt-section.js';
-import { mountHotkeysModal } from '../hotkeys.js';
-import { sweepRetiredStorage } from '../storage.js';
+} from '../../js/settings.js';
+import * as drawer from '../../js/../core/drawer.js';
+import { createPresetBar } from '../../js/preset-bar.js';
+import { createPromptSection } from '../../js/prompt-section.js';
+import { mountHotkeysModal } from '../../js/hotkeys.js';
 
 import {
   createWeave, nodeText, setNodeText, nodeImages, getPath, getChildren, getSiblings,
@@ -39,9 +38,8 @@ const SUBSTRATE_LABELS = Object.freeze({
   tuple: 'Slot',
 });
 
-const loomPage = createPage({
+export default createApplet({
   async setup(ctx) {
-    sweepRetiredStorage();
     const s = ctx.state;
     s.models = [];
     s.presets = [];
@@ -99,11 +97,9 @@ const loomPage = createPage({
       label: 'System prompt override for /loom',
     });
 
-    const headerActions = document.getElementById('loom-header-actions');
-    drawer.mountSettingsDrawer(headerActions, headerActions);
     s.hotkeysDialog = mountHotkeysModal();
 
-    const unregister = drawer.registerSettings({
+    const unregister = ctx.shell.registerDrawer({
       caps: () => selectedModelRow(ctx)?.capabilities ?? [],
       thinking: () => rowThinking(selectedModelRow(ctx)),
       requestFields: () => selectedModelRow(ctx)?.engine?.decoding?.request_fields?.value ?? null,
@@ -129,11 +125,11 @@ const loomPage = createPage({
       renderPhoneSwitch(ctx);
     }, 120);
 
-    const onKeyDown = (e) => handleGlobalKey(ctx, e);
+    const onKeyDown = (e) => { if (ctx.alive && ctx.active) handleGlobalKey(ctx, e); };
     document.addEventListener('keydown', onKeyDown);
     ctx.onTeardown(() => document.removeEventListener('keydown', onKeyDown));
 
-    const onPaste = (e) => handleDocumentPaste(ctx, e);
+    const onPaste = (e) => { if (ctx.alive && ctx.active) handleDocumentPaste(ctx, e); };
     document.addEventListener('paste', onPaste);
     ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
 
@@ -153,7 +149,7 @@ const loomPage = createPage({
     reconcileArmLensesForModel(ctx);
     reconcileForModel(ctx);
     renderAll(ctx);
-    document.getElementById('loom-main').dataset.mounted = 'loom';
+    s.mainEl.dataset.mounted = 'loom';
   },
 });
 
@@ -192,7 +188,9 @@ function hasWeaveContent(weave) {
   return (root.blocks || []).some((b) => b.type === 'image');
 }
 
-function isPhoneViewport() {
+function isPhoneViewport(ctx = null) {
+  const w = ctx?.el?.clientWidth ?? 0;
+  if (w > 0) return w <= 768;
   return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 768px)').matches;
 }
 
@@ -282,11 +280,18 @@ function focusEndOfEditable(el) {
 
 function buildShell(ctx) {
   const s = ctx.state;
-  const weaveSlot = document.getElementById('loom-weave-slot');
-  const headerCenter = document.getElementById('loom-header-center');
-  const headerActions = document.getElementById('loom-header-actions');
-  const phoneSwitch = document.getElementById('loom-phone-switch');
-  const footerEl = document.getElementById('loom-footer');
+  const weaveSlot = createEl('div', { id: 'loom-weave-slot', class: 'loom-weave-slot' });
+  const headerCenter = createEl('div', { id: 'loom-header-center', class: 'loom-header__center' });
+  const headerActions = createEl('div', { id: 'loom-header-actions', class: 'loom-header__actions' });
+  const headerEl = createEl('div', { class: 'loom-header' }, [
+    createEl('div', { class: 'loom-header__left' }, [weaveSlot]),
+    headerCenter,
+    headerActions,
+  ]);
+  const phoneSwitch = createEl('nav', { id: 'loom-phone-switch', class: 'loom-phone-switch', 'aria-label': 'Workspace view' });
+  s.mainEl = createEl('div', { id: 'loom-main', class: 'loom-main' });
+  const footerEl = createEl('footer', { id: 'loom-footer', class: 'loom-footer' });
+  s.rootEl = createEl('div', { class: 'loom-app' }, [headerEl, phoneSwitch, s.mainEl, footerEl]);
 
   // Hidden file inputs reused across triggers
   s.importInput = createEl('input', { type: 'file', accept: 'application/json,.json', hidden: true });
@@ -607,7 +612,8 @@ function buildShell(ctx) {
     attachImageFiles(ctx, files, 'scene');
   });
 
-  ctx.el.replaceChildren(s.splitEl);
+  s.mainEl.replaceChildren(s.splitEl);
+  ctx.el.replaceChildren(s.rootEl);
 
   // Tapestry-style thin bottom status footer
   s.statusEl = createEl('span', { class: 'loom-status', role: 'status', 'aria-live': 'polite' });
@@ -745,7 +751,7 @@ function selectNode(ctx, nodeId, { switchToWriteOnPhone = false } = {}) {
   s.hoverSiblingId = null;
   s.splitTarget = null;
   s.editingAncId = null;
-  if (switchToWriteOnPhone && isPhoneViewport()) {
+  if (switchToWriteOnPhone && isPhoneViewport(ctx)) {
     s.phonePane = 'write';
     s.splitEl.dataset.phonePane = 'write';
   }
@@ -1447,7 +1453,7 @@ function renderDocument(ctx) {
           s.weave.activeId = nextOnPath.id;
           s.splitTarget = null;
           s.leftTab = 'compare';
-          if (isPhoneViewport()) {
+          if (isPhoneViewport(ctx)) {
             s.phonePane = 'explore';
             s.splitEl.dataset.phonePane = 'explore';
           }
@@ -2050,10 +2056,11 @@ async function startFork(ctx, {
 
   const controller = ctx.linkedController();
   s.running = { controller };
+  ctx.shell.setBusy(true, 'forking');
   s.streamingNodeIds.clear();
 
   // Auto-switch Left Pane to live Compare when streaming multiple forks side-by-side on desktop.
-  if (specs.length > 1 && !isPhoneViewport()) {
+  if (specs.length > 1 && !isPhoneViewport(ctx)) {
     s.leftTab = 'compare';
   }
 
@@ -2165,6 +2172,7 @@ async function startFork(ctx, {
     });
   } finally {
     s.running = null;
+    ctx.shell.setBusy(false);
     s.streamingNodeIds.clear();
     if (usedSpeaker) s.nextSpeaker = '';
     if (ctx.alive) {
@@ -2297,4 +2305,3 @@ function handleGlobalKey(ctx, e) {
   }
 }
 
-loomPage.mount(document.getElementById('loom-main'));

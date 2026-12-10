@@ -1,0 +1,13 @@
+{
+  "id": "loom",
+  "title": "Loom",
+  "short": "Loom",
+  "group": "create",
+  "order": 20,
+  "entry": "./index.js",
+  "styles": ["./loom.css"],
+  "layout": "canvas",
+  "keepAlive": true,
+  "requiresCapabilities": ["chat"],
+  "description": "Branching multiverse & visual canvas"
+}

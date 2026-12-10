@@ -1,9 +1,9 @@
 // Sequential Fork xN runner and media helpers for /loom.
 // Reuses /js/streaming.js, /js/api.js, and /js/image-prep.js directly.
 
-import { request, requestId } from '../api.js';
-import { streamMessages } from '../streaming.js';
-import { prepareImage, blobToBase64 } from '../image-prep.js';
+import { request, requestId } from '../../js/api.js';
+import { streamMessages } from '../../js/streaming.js';
+import { prepareImage, blobToBase64 } from '../../js/image-prep.js';
 
 function loadImageElement(src) {
   return new Promise((resolve, reject) => {

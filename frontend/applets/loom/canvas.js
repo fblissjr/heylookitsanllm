@@ -1,7 +1,7 @@
 // Interactive 2D pan/zoom spatial tree canvas for /loom.
 // Pure DOM + SVG cubic bezier edges using only app.css design tokens.
 
-import { createEl } from '../utils.js';
+import { createEl } from '../../js/utils.js';
 import { computeCanvasLayout, nodeText, nodeImages } from './weave.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';

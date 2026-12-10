@@ -25,7 +25,7 @@ import {
   serializeWeave,
   deserializeWeave,
   isSafeImageDataUrl,
-} from '../../frontend/js/loom/weave.js';
+} from '../../frontend/applets/loom/weave.js';
 
 import {
   FORK_LENSES,
@@ -38,8 +38,8 @@ import {
   extractSpeakers,
   sanitizeParamsForModel,
   compileMessagesRequest,
-} from '../../frontend/js/loom/substrates.js';
-import { normalizeUsage } from '../../frontend/js/loom/runner.js';
+} from '../../frontend/applets/loom/substrates.js';
+import { normalizeUsage } from '../../frontend/applets/loom/runner.js';
 
 const SAMPLE_IMG = {
   dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',

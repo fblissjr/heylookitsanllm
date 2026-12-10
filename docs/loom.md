@@ -104,17 +104,17 @@ Press **`?`** (outside editable fields) or click `?` in the footer to open the s
 
 ## Files & Tests
 
-`/loom` is a zero-build vanilla ES module sibling shell served by [src/heylook_llm/frontend_static.py](../src/heylook_llm/frontend_static.py) (`GET /loom`, `/css/loom.css`, `/js/loom/*`) and reuses all shared frontend services (`/js/api.js`, `/js/streaming.js`, `/js/image-prep.js`, `/js/settings.js`, `/js/settings-drawer.js`, `/js/preset-bar.js`, `/js/prompt-section.js`, `/js/hotkeys.js`, `/js/storage.js`, and `/css/app.css` OKLCH tokens):
+`Loom` (`#/loom`; `/loom` and `/loom.html` redirect `307` to `/#/loom`) is a zero-build vanilla ES module `keepAlive` canvas applet discovered via [frontend/applets/loom/manifest.json](../frontend/applets/loom/manifest.json) and served by [src/heylook_llm/frontend_static.py](../src/heylook_llm/frontend_static.py) (`/applets/loom/*`). It reuses the shared frontend shell (`core/{applet,drawer,shell}.js`), shared services (`/js/{api,streaming,image-prep,settings,preset-bar,prompt-section,hotkeys,storage}.js`), and `/css/tokens.css` OKLCH tokens:
 
 | Path | Role |
 |---|---|
-| [frontend/loom.html](../frontend/loom.html) | Sibling shell HTML (`#loom-weave-slot`, `#loom-header-center`, `#loom-header-actions`, `#loom-phone-switch`, `#loom-main`, `#loom-footer`) |
-| [frontend/css/loom.css](../frontend/css/loom.css) | Spatial 50/50 split, visual stage, Tree/Canvas/Compare, inline prose, native anchored popovers, phone companion mode (100% `app.css` tokens, zero hardcoded colors) |
-| [frontend/js/loom/weave.js](../frontend/js/loom/weave.js) | Headless tree model: CRUD, `splitNodeAt`, `deleteSubtree`, media dedupe, reticles, starring, stats, tidy 2D `computeCanvasLayout`, sanitized `.loom.json` serialization |
-| [frontend/js/loom/substrates.js](../frontend/js/loom/substrates.js) | Pure `/v1/messages` compiler: `Weave`/`Voices`/`Slot`, frozen-prefix tuple seed rolls, `FORK_LENSES`, `resolveArmOverride`, capability gating, `v2.0.316` thinking guard |
-| [frontend/js/loom/runner.js](../frontend/js/loom/runner.js) | Sequential `Fork ×N` streaming runner, `DELETE /v1/requests/{id}` cancel, image prep, reticle crop generator, telemetry normalization |
-| [frontend/js/loom/canvas.js](../frontend/js/loom/canvas.js) | 2D pan/zoom SVG Bezier tree canvas controller |
-| [frontend/js/loom/stage.js](../frontend/js/loom/stage.js) | Collapsible Visual & Reticle Stage docked in the Left Pane |
-| [frontend/js/loom/app.js](../frontend/js/loom/app.js) | Page controller wiring shell, inline-flow editor, Tree/Canvas/Compare, Arm popovers, resizers, hotkeys, and phone companion mode |
+| [frontend/applets/loom/manifest.json](../frontend/applets/loom/manifest.json) | Applet manifest (`group: "create"`, `order: 20`, `layout: "canvas"`, `keepAlive: true`) |
+| [frontend/applets/loom/loom.css](../frontend/applets/loom/loom.css) | Scoped (`@layer applet` + `@scope`) spatial 50/50 split, visual stage, Tree/Canvas/Compare, inline prose, native anchored popovers, `@container applet` phone companion mode (100% `tokens.css` variables, zero hardcoded colors) |
+| [frontend/applets/loom/weave.js](../frontend/applets/loom/weave.js) | Headless tree model: CRUD, `splitNodeAt`, `deleteSubtree`, media dedupe, reticles, starring, stats, tidy 2D `computeCanvasLayout`, sanitized `.loom.json` serialization |
+| [frontend/applets/loom/substrates.js](../frontend/applets/loom/substrates.js) | Pure `/v1/messages` compiler: `Weave`/`Voices`/`Slot`, frozen-prefix tuple seed rolls, `FORK_LENSES`, `resolveArmOverride`, capability gating, `v2.0.316` thinking guard |
+| [frontend/applets/loom/runner.js](../frontend/applets/loom/runner.js) | Sequential `Fork ×N` streaming runner, `DELETE /v1/requests/{id}` cancel, image prep, reticle crop generator, telemetry normalization |
+| [frontend/applets/loom/canvas.js](../frontend/applets/loom/canvas.js) | 2D pan/zoom SVG Bezier tree canvas controller |
+| [frontend/applets/loom/stage.js](../frontend/applets/loom/stage.js) | Collapsible Visual & Reticle Stage docked in the Left Pane |
+| [frontend/applets/loom/index.js](../frontend/applets/loom/index.js) | `createApplet` controller wiring toolbar, inline-flow editor, Tree/Canvas/Compare, Arm popovers, resizers, hotkeys (active-guarded), shell busy state, and phone companion mode |
 | [tests/e2e/loom.test.mjs](../tests/e2e/loom.test.mjs) | Pure Node unit tests (`node --test tests/e2e/loom.test.mjs`) |
-| [tests/e2e/run.mjs](../tests/e2e/run.mjs) | Live Chrome E2E checks (desktop 50/50 split + live Fork + `armedConfirm`, and iPhone 17 Pro companion mode) |
+| [tests/e2e/run.mjs](../tests/e2e/run.mjs) | Live Chrome E2E checks (desktop 50/50 split + live Fork + `armedConfirm`, iPhone 17 Pro companion mode, and `keepAlive` state retention across applet switches) |

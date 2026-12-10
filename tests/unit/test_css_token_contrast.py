@@ -28,7 +28,6 @@ CSS_DIR = ROOT / "frontend" / "css"
 APPLETS_DIR = ROOT / "frontend" / "applets"
 INDEX = ROOT / "frontend" / "index.html"
 LOGIN = ROOT / "frontend" / "login.html"
-LOOM = ROOT / "frontend" / "loom.html"
 
 TEXT_FLOOR = 4.5      # WCAG 2 AA, body text
 NON_TEXT_FLOOR = 3.0  # WCAG 2 AA, UI component borders and placeholders
@@ -195,7 +194,7 @@ def test_pair_meets_floor(theme, fg, bg, floor):
     assert ratio >= floor, f"{theme}: {fg} on {bg} is {ratio:.2f}:1, floor {floor}"
 
 
-@pytest.mark.parametrize("page_path", (INDEX, LOGIN, LOOM), ids=lambda p: p.name)
+@pytest.mark.parametrize("page_path", (INDEX, LOGIN), ids=lambda p: p.name)
 @pytest.mark.parametrize("theme", THEMES)
 def test_theme_color_meta_is_the_surface_token(page_path, theme):
     # --surface is the shell top bar, the element that touches the browser's bar.

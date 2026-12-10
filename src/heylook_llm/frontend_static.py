@@ -54,7 +54,7 @@ from mimetypes import guess_type
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 FRONTEND_DIR = (_pathlib.Path(__file__).resolve().parent.parent.parent / "frontend").resolve()
 
@@ -264,8 +264,8 @@ def mount_frontend(app: FastAPI) -> None:
 
     @app.api_route("/loom", methods=["GET", "HEAD"], include_in_schema=False)
     @app.api_route("/loom.html", methods=["GET", "HEAD"], include_in_schema=False)
-    def serve_frontend_loom(request: Request):
-        return _serve(FRONTEND_DIR / "loom.html", request)
+    def serve_frontend_loom():
+        return RedirectResponse(url="/#/loom", status_code=307)
 
     # The favicon is a FILE, not an inline data: URI, and that is the fix for a
     # real bug rather than a preference. The icon used to be a

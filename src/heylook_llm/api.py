@@ -356,6 +356,11 @@ async def clear_all_data(request: Request):
     result = await _clear(conn)
     return result
 
+# Optional applet backend routers under /api/applets/<id>/* (0% GPU read-only
+# workbenches, automatically gated by AccessGateMiddleware and CSRF checks).
+from heylook_llm.applets.anatomy_api import anatomy_router
+app.include_router(anatomy_router)
+
 # The frontend at `/`. Registration order is NOT load-bearing: there is no
 # catch-all, and the two path params are scoped under /js/ and /css/, so no
 # asset route can shadow the API. Mechanics + invariants: frontend_static.py.
