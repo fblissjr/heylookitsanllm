@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.367] - 2026-12-09
+
+Verify `scripts/build_mlx.py` with the installed Xcode `MetalToolchain` and close the `MetalToolchain` TODO item (`docs/project/{TODO,CURRENT}.md`):
+- Synced the canonical `mlx-vlm` overlay (`b62c1b58fc`) and confirmed the canonical `mlx` overlay (`14e9a565077f`, `sdpa_ws: True`) with `xcrun metal` active, verified `tests/unit/{test_mlx_overlay,test_build_mlx,test_qwen3_5_runtime}.py` (`45/45`), and marked the `MetalToolchain` backlog item complete in `docs/project/TODO.md`.
+
 ## [2.0.366] - 2026-12-09
 
 Document parallel model-residency pools, cross-accelerator concurrency boundaries (`ModelRouter` Metal, `AudioRouter` isolated Metal sidecar, and `CoreAIRouter` Apple Neural Engine), and multi-model workload placement in the engineering wiki and API integration contract (`docs/wiki/architecture_overview.md`, `docs/api_integration.md`):
