@@ -2895,6 +2895,56 @@ def test_b1_runner_non_rope_media_suffix_only_skips_vision_and_reports_cached_im
     assert cache_rep.vision_total_images == 1
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("bits,gs", [(4, 32), (8, 64)])
+def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(bits, gs):
+    """Fused 2-launch T=1 Gemma 4 MoE Experts matches upstream on 4-bit g32 and 8-bit g64."""
+    import copy
+    import mlx.nn as nn
+    from mlx_vlm.models.gemma4.config import TextConfig
+    from mlx_vlm.models.gemma4.language import Experts
+    from heylook_llm.providers.common.gemma4_runtime import _bind_experts_subclass
+
+    mx.random.seed(19)
+    cfg = TextConfig(
+        hidden_size=256,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_experts=16,
+        top_k_experts=4,
+        enable_moe_block=True,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=64,
+    )
+    exp_up = Experts(cfg)
+    nn.quantize(exp_up, group_size=gs, bits=bits)
+    exp_up.set_dtype(mx.bfloat16)
+    mx.eval(exp_up.parameters())
+    exp_bd = copy.deepcopy(exp_up)
+    mx.eval(exp_bd.parameters())
+
+    assert _bind_experts_subclass(exp_bd) is True
+    assert getattr(exp_bd, "_heylook_gemma4_experts", False) is True
+
+    # T=1 exercises the fused 2-launch Metal kernel; T=4 falls through to upstream SwitchGLU.
+    for seq_len in (1, 4):
+        x = mx.random.normal((1, seq_len, 256)).astype(mx.bfloat16) * 0.25
+        scores = mx.random.normal((1, seq_len, 16))
+        idx = mx.argpartition(scores, kth=-4, axis=-1)[..., -4:].astype(mx.int32)
+        w = mx.softmax(mx.take_along_axis(scores, idx, axis=-1), axis=-1).astype(mx.bfloat16)
+        mx.eval(x, idx, w)
+
+        out_up = exp_up(x, idx, w)
+        out_bd = exp_bd(x, idx, w)
+        mx.eval(out_up, out_bd)
+        max_d = float(mx.max(mx.abs(out_up.astype(mx.float32) - out_bd.astype(mx.float32))).item())
+        assert max_d < 5e-3
+
+
+
 
 
 

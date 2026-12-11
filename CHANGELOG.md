@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.388] - 2026-12-10
+
+Gemma 4 `T=1` fused Metal `Experts` kernel and single-stream `post_layer` EGV builder support (`src/heylook_llm/providers/common/gemma4_runtime.py`, `scripts/build_egv_steering_pack.py`, `scripts/README.md`, `docs/wiki/{performance_optimizations,providers_architecture}.md`, `tests/unit/{test_prefix_cache_and_b1_runner,test_steering_axes}.py`):
+- Added `_bind_experts_subclass` in `gemma4_runtime.py`, dispatching undrafted single-token (`B=1, T=1`) quantized Gemma 4 MoE `Experts` decode (`4-bit`/`8-bit` affine `gs=32/64/128`, e.g. undrafted turns, `layer_contrast`, or `response_format`) through a fused two-launch Metal GeGLU + weighted-reduction kernel while leaving `T >= 2` prefill and MTP speculative verification on upstream `gather_qmm`.
+- Extended `scripts/build_egv_steering_pack.py` to auto-detect single-stream residual checkpoints (such as Gemma 4, writing `write_site = "post_layer"` at the nearest `full_attention` layer to 67.5% depth, supporting `per_layer_inputs`, `previous_kvs`, `<turn|>`/`<channel|>` + `generation_config.json` stop tokens, next-full-attention `k_proj` focus pullback, exact `mx.value_and_grad`, and symmetric KL calibration). Consistent with Qwen4, safe-KL (`0.05`-nat) single-layer EGV vectors on Gemma 4 stayed subtle relative to plain samplers and graceful `thinking_budget_tokens`, so Gemma 4 checkpoints do not ship an active `steering_axes/` sidecar by default.
+- Added unit tests for both 4-bit/8-bit Gemma 4 `T=1` fused `Experts` parity (verifying `T=4` remains on upstream `gather_qmm`) and single-stream `post_layer` EGV residual/gradient/KL-calibration roundtrips. Verified with `2,210` unit and contract tests (`+ 2` subtests) passing (`tests/unit/` + `tests/contract/`).
+
 ## [2.0.387] - 2026-12-10
 
 Graceful sentence/paragraph-boundary MLX `thinking_budget_tokens` close and EGV steering pack builder recalibration (`src/heylook_llm/providers/common/thinking_budget.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/schema/messages.py`, `scripts/build_egv_steering_pack.py`, `docs/{api_integration,frontend_v3_spec,sampling_and_steering_recipes}.md`, `docs/wiki/providers_architecture.md`, `tests/unit/{test_thinking_budget,test_steering_axes}.py`):

@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Build architecture-native EGV (Entropy-Gradient Vector) steering packs for MLX Qwen4 models.
+"""Build architecture-native EGV (Entropy-Gradient Vector) steering packs for MLX models.
 
-Adapts Kotodama's functional gradient steering recipe to Qwen4's 4-stream Gated Residual (GR)
-architecture with zero contrasting prompts:
+Adapts Kotodama's functional gradient steering recipe with zero contrasting prompts to both:
+  - 4-stream Gated Residual (GR) models (Qwen4): writes at ``pre_gr_write_attn`` right
+    before ``GR Write`` at target QSA layers, where learned scalar branch gates route
+    sublayer outputs onto the 4 parallel residual highways.
+  - Single-stream residual models (Gemma 4, etc.): writes at ``post_layer`` right after
+    a target full-attention decoder layer.
+
+Pipeline:
   1. Samples real model continuations across a domain-diverse prompt bank, split into
      disjoint ``sigma`` (covariance) and ``grad`` (functional gradient) halves.
-  2. Captures the 2048-D attention sublayer ``branch`` output right BEFORE ``GR Write``
-     at target QSA layers (where Qwen4's learned scalar branch gates ``s_0..s_3`` route
-     sublayer outputs onto the 4 parallel residual highways).
-  3. Fits the descending covariance eigenspace ``U`` on band ``[16, 256)`` from ``sigma``
-     and computes exact reverse-mode ``mx.grad`` of decode-only functional losses w.r.t.
-     a broadcast pre-``GR Write`` delta on ``grad``:
+  2. Captures target-site activations on ``sigma``, fits the descending covariance
+     eigenspace ``U`` on band ``[16, 256)``, and optionally projects ``U`` orthogonal to
+     the next full-attention layer's ``k_proj`` top right-singular subspace.
+  3. Computes exact reverse-mode ``mx.grad`` of decode-only functional losses w.r.t.
+     a broadcast site delta on ``grad``:
        - ``entropy``   (+V7):        mean next-token Shannon entropy ``H(p_t)``
        - ``anti_loop`` (-Vrepperp):  negated self-repetition mass, Gram-Schmidt perp to V7
        - ``brevity``   (+Veosperp2): ``log P(stop)``, Gram-Schmidt perp to span(V7, Vrepperp)
-  4. Writes ``<model_dir>/steering_axes/{model.safetensors,config.json,egv_diagnostics.json}``
-     in ``heylook_steering_axes_v1`` format with ``write_site = "pre_gr_write_attn"``.
+  4. Calibrates per-axis ``layer_scales`` to a matched symmetric KL budget and writes
+     ``<model_dir>/steering_axes/{model.safetensors,config.json,egv_diagnostics.json}``
+     in ``heylook_steering_axes_v1`` format.
 
 Usage:
-  uv run python scripts/build_egv_steering_pack.py --model Qwen4-35B-A3B-MLX-8bit-e4bit --status
-  uv run python scripts/build_egv_steering_pack.py --model Qwen4-35B-A3B-MLX-8bit-e4bit --build --sync-siblings
+  uv run python scripts/build_egv_steering_pack.py --model gemma-4-26B-A4B-it-qat-4bit-g32 --status
+  uv run python scripts/build_egv_steering_pack.py --model gemma-4-26B-A4B-it-qat-4bit-g32 --build --sync-siblings
 """
 from __future__ import annotations
 
@@ -43,9 +49,12 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 from heylook_llm.providers.common.steering_axes import (  # noqa: E402
+    DEFAULT_MAX_TOTAL_REL_NORM as DEFAULT_POST_LAYER_MAX_TOTAL_REL_NORM,
     DEFAULT_MAX_WEIGHT,
     DEFAULT_MIN_WEIGHT,
+    DEFAULT_SINGLE_AXIS_REL_NORM as DEFAULT_POST_LAYER_SINGLE_AXIS_REL_NORM,
     STEERING_AXES_FORMAT,
+    WRITE_SITE_POST_LAYER,
     WRITE_SITE_PRE_GR_WRITE_ATTN,
     _extract_model_arch_facts,
     _is_non_generation_mlx_config,
@@ -547,10 +556,11 @@ def default_qsa_sites(model_cfg: dict[str, Any]) -> list[int]:
     layer_types = tc.get("layer_types")
     num_layers = int(tc.get("num_hidden_layers") or 0)
     if isinstance(layer_types, list) and layer_types:
-        qsa = [i for i, lt in enumerate(layer_types) if lt != "linear_attention"]
-        if qsa:
+        full_attn = [i for i, lt in enumerate(layer_types) if lt == "full_attention"]
+        candidates = full_attn or [i for i, lt in enumerate(layer_types) if lt != "linear_attention"]
+        if candidates:
             target = 0.675 * (len(layer_types) - 1)
-            best = min(qsa, key=lambda i: abs(i - target))
+            best = min(candidates, key=lambda i: abs(i - target))
             return [best]
     if num_layers > 0:
         return [int(round(0.675 * (num_layers - 1)))]
@@ -575,7 +585,7 @@ def _resolve_stop_token_ids(tokenizer: Any, model_cfg: dict[str, Any]) -> tuple[
 
     encode_fn = getattr(tokenizer, "encode", None)
     if callable(encode_fn):
-        for tok_str in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>"):
+        for tok_str in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "<turn|>"):
             try:
                 ids = encode_fn(tok_str, add_special_tokens=False)
             except Exception:  # noqa: BLE001
@@ -1347,6 +1357,474 @@ def _calibrate_axis_kl_scales(
     return rel_effs, cal_diag
 
 
+def _single_stream_embed_and_masks(text_model: Any, inputs: Any):
+    """Compute initial hidden state, masks, optional per-layer inputs, and KV-sharing indices."""
+    h = text_model.embed_tokens(inputs)
+    embed_scale = getattr(text_model, "embed_scale", None)
+    if embed_scale is not None:
+        h = h * embed_scale
+    n_layers = len(text_model.layers)
+
+    per_layer_inputs: list[Any] = [None] * n_layers
+    if getattr(text_model, "hidden_size_per_layer_input", 0):
+        get_pli = getattr(text_model, "get_per_layer_inputs", None)
+        proj_pli = getattr(text_model, "project_per_layer_inputs", None)
+        if callable(get_pli) and callable(proj_pli):
+            pli = proj_pli(h, get_pli(inputs))
+            per_layer_inputs = [pli[:, :, i, :] for i in range(n_layers)]
+
+    make_masks = getattr(text_model, "_make_masks", None)
+    if callable(make_masks):
+        masks = make_masks(h, [None] * n_layers)
+    else:
+        masks = ["causal"] * n_layers
+
+    raw_prev = getattr(text_model, "previous_kvs", None)
+    previous_kvs = list(raw_prev) if raw_prev is not None else list(range(n_layers))
+    return h, masks, per_layer_inputs, previous_kvs
+
+
+def _single_stream_layer_forward(
+    layer: Any,
+    h: Any,
+    mask: Any,
+    *,
+    per_layer_input: Any = None,
+    shared_kv: Any = None,
+    offset: Any = None,
+) -> tuple[Any, Any, Any]:
+    """Run one single-stream decoder layer, preserving optional Gemma 4 ``(kvs, offset)``."""
+    if per_layer_input is not None or shared_kv is not None or offset is not None:
+        out = layer(
+            h,
+            mask,
+            None,
+            per_layer_input=per_layer_input,
+            shared_kv=shared_kv,
+            offset=offset,
+        )
+    else:
+        out = layer(h, mask=mask, cache=None)
+    if isinstance(out, tuple):
+        return out[0], out[1], out[2]
+    return out, None, None
+
+
+def _single_stream_logits(lm: Any, text_model: Any, h: Any) -> Any:
+    """Project final single-stream hidden states through norm + LM head (+ optional softcap)."""
+    import mlx.core as mx
+
+    norm_fn = getattr(text_model, "norm", None)
+    if callable(norm_fn):
+        h = norm_fn(h)
+    logits_fn = getattr(lm, "logits_from_hidden", None)
+    if callable(logits_fn):
+        logits = logits_fn(h)
+    elif hasattr(lm, "lm_head") and lm.lm_head is not None:
+        logits = lm.lm_head(h)
+    else:
+        logits = text_model.embed_tokens.as_linear(h)
+    return logits[0].astype(mx.float32)
+
+
+def _extract_next_single_stream_focus_subspace(
+    text_model: Any,
+    site: int,
+    *,
+    rank: int,
+) -> tuple[Optional[int], Optional[np.ndarray]]:
+    """Extract top-``rank`` right singular vectors of the next full-attention layer's ``k_proj``."""
+    if rank <= 0:
+        return None, None
+    layers = text_model.layers
+    next_idx: Optional[int] = None
+    for idx in range(site + 1, len(layers)):
+        if getattr(layers[idx], "layer_type", "full_attention") == "full_attention":
+            next_idx = idx
+            break
+    if next_idx is None and site + 1 < len(layers):
+        next_idx = site + 1
+    if next_idx is None:
+        return None, None
+
+    attn = getattr(layers[next_idx], "self_attn", None)
+    k_proj = getattr(attn, "k_proj", None) if attn is not None else None
+    W = _dequantize_linear_weight_np(k_proj) if k_proj is not None else None
+    if W is None:
+        return None, None
+    frob = float(np.linalg.norm(W))
+    if frob <= 1e-12:
+        return None, None
+    _, _, vt = np.linalg.svd(W / frob, full_matrices=False)
+    k = min(int(rank), vt.shape[0])
+    return next_idx, vt[:k, :].T
+
+
+def _collect_post_layer_residuals(
+    lm: Any,
+    text_model: Any,
+    seqs: Sequence[SampledSeq],
+    sites: Sequence[int],
+) -> dict[int, np.ndarray]:
+    """Capture single-stream ``post_layer`` decode residuals on ``sigma`` split."""
+    import mlx.core as mx
+
+    max_site = max(sites)
+    site_set = set(sites)
+    buckets: dict[int, list[np.ndarray]] = {s: [] for s in sites}
+
+    for seq in seqs:
+        inputs = mx.array([seq.ids], dtype=mx.int32)
+        h, masks, plis, prev_kvs = _single_stream_embed_and_masks(text_model, inputs)
+        intermediates: list[tuple[Any, Any]] = [(None, None)] * len(text_model.layers)
+        for idx in range(max_site + 1):
+            kvs_in, off_in = intermediates[prev_kvs[idx]]
+            h, kvs_out, off_out = _single_stream_layer_forward(
+                text_model.layers[idx],
+                h,
+                masks[idx],
+                per_layer_input=plis[idx],
+                shared_kv=kvs_in,
+                offset=off_in,
+            )
+            intermediates[idx] = (kvs_out, off_out)
+            if idx in site_set:
+                dec = h[0, seq.p :].astype(mx.float32)
+                mx.eval(dec)
+                buckets[idx].append(np.asarray(dec, dtype=np.float32))
+        mx.clear_cache()
+
+    return {s: np.concatenate(buckets[s], axis=0) for s in sites}
+
+
+def _collect_post_layer_gradients(
+    lm: Any,
+    text_model: Any,
+    seqs: Sequence[SampledSeq],
+    sites: Sequence[int],
+    functionals: Sequence[str],
+    stop_ids: tuple[int, ...],
+    *,
+    tokenizer: Any = None,
+    content_only_selfrep: bool = True,
+) -> tuple[dict[int, dict[str, np.ndarray]], dict[int, dict[str, list[float]]]]:
+    """Compute exact decode-only functional gradients w.r.t. ``post_layer`` deltas."""
+    import mlx.core as mx
+
+    stop_ids_mx = mx.array(list(stop_ids), dtype=mx.int32)
+    max_site = max(sites)
+    site_set = set(sites)
+    hidden_dim = int(getattr(getattr(text_model, "config", None), "hidden_size", 0) or 0)
+    if hidden_dim <= 0:
+        hidden_dim = int(text_model.embed_tokens.weight.shape[-1])
+    content_ids: Optional[set[int]] = None
+    if content_only_selfrep and tokenizer is not None and (
+        "selfrep" in functionals or "repmass" in functionals
+    ):
+        all_tids = [tid for seq in seqs for tid in seq.ids]
+        content_ids = _build_content_token_set(tokenizer, all_tids)
+
+    grads: dict[int, dict[str, list[np.ndarray]]] = {
+        s: {f: [] for f in functionals} for s in sites
+    }
+    vals: dict[int, dict[str, list[float]]] = {
+        s: {f: [] for f in functionals} for s in sites
+    }
+
+    for seq_i, seq in enumerate(seqs):
+        t0 = time.perf_counter()
+        inputs = mx.array([seq.ids], dtype=mx.int32)
+        t_len = len(seq.ids)
+        decode_mask = (mx.arange(t_len) >= seq.p).astype(mx.float32)[None, :, None]
+
+        selfrep_cache = None
+        if "selfrep" in functionals:
+            tbl = _prepare_selfrep_tables(
+                seq.ids, seq.p, include_prompt=False, allowed_ids=content_ids
+            )
+            if tbl is not None:
+                selfrep_cache = (
+                    mx.array(tbl[0], dtype=mx.int32),
+                    mx.array(tbl[1], dtype=mx.float32),
+                    mx.array(tbl[2], dtype=mx.int32),
+                )
+        repmass_cache = None
+        if "repmass" in functionals:
+            tbl = _prepare_selfrep_tables(
+                seq.ids, seq.p, include_prompt=True, allowed_ids=content_ids
+            )
+            if tbl is not None:
+                repmass_cache = (
+                    mx.array(tbl[0], dtype=mx.int32),
+                    mx.array(tbl[1], dtype=mx.float32),
+                    mx.array(tbl[2], dtype=mx.int32),
+                )
+
+        h, masks, plis, prev_kvs = _single_stream_embed_and_masks(text_model, inputs)
+        intermediates_prefix: list[tuple[Any, Any]] = [(None, None)] * len(text_model.layers)
+        frozen_sites: dict[int, tuple[Any, list[tuple[Any, Any]]]] = {}
+        for idx in range(max_site + 1):
+            kvs_in, off_in = intermediates_prefix[prev_kvs[idx]]
+            h, kvs_out, off_out = _single_stream_layer_forward(
+                text_model.layers[idx],
+                h,
+                masks[idx],
+                per_layer_input=plis[idx],
+                shared_kv=kvs_in,
+                offset=off_in,
+            )
+            intermediates_prefix[idx] = (kvs_out, off_out)
+            if idx in site_set:
+                h_s = mx.stop_gradient(h)
+                mx.eval(h_s)
+                snap_inter: list[tuple[Any, Any]] = []
+                for kv_pair in intermediates_prefix:
+                    kv_t, off_t = kv_pair
+                    if kv_t is not None:
+                        kv_t = tuple(mx.stop_gradient(x) for x in kv_t)
+                    snap_inter.append((kv_t, off_t))
+                frozen_sites[idx] = (h_s, snap_inter)
+
+        zero_delta = mx.zeros((hidden_dim,), dtype=mx.float32)
+
+        for site in sites:
+            h_site, inter_site = frozen_sites[site]
+            dmask = decode_mask.astype(h_site.dtype)
+
+            def _tail_logits(delta: Any) -> Any:
+                h_cur = h_site + dmask * delta.astype(h_site.dtype)[None, None, :]
+                inter_cur = list(inter_site)
+                for idx in range(site + 1, len(text_model.layers)):
+                    kvs_in, off_in = inter_cur[prev_kvs[idx]]
+                    h_cur, kvs_out, off_out = _single_stream_layer_forward(
+                        text_model.layers[idx],
+                        h_cur,
+                        masks[idx],
+                        per_layer_input=plis[idx],
+                        shared_kv=kvs_in,
+                        offset=off_in,
+                    )
+                    inter_cur[idx] = (kvs_out, off_out)
+                return _single_stream_logits(lm, text_model, h_cur)
+
+            for fname in functionals:
+                if fname == "selfrep" and selfrep_cache is None:
+                    continue
+                if fname == "repmass" and repmass_cache is None:
+                    continue
+
+                def _loss(delta: Any, _fname: str = fname) -> Any:
+                    logits = _tail_logits(delta)
+                    return _eval_functional_mx(
+                        _fname,
+                        logits,
+                        seq.ids,
+                        seq.p,
+                        stop_ids_mx=stop_ids_mx,
+                        selfrep_cache=selfrep_cache,
+                        repmass_cache=repmass_cache,
+                    )
+
+                val, g = mx.value_and_grad(_loss)(zero_delta)
+                mx.eval(val, g)
+                g_np = np.asarray(g, dtype=np.float64)
+                if not np.all(np.isfinite(g_np)):
+                    raise FloatingPointError(
+                        f"Non-finite EGV gradient for {fname} at L{site} on seq {seq_i}"
+                    )
+                grads[site][fname].append(g_np)
+                vals[site][fname].append(float(val.item()))
+
+        del frozen_sites
+        mx.clear_cache()
+        print(
+            f"  [grad {seq_i + 1}/{len(seqs)}] T={t_len} gen={t_len - seq.p} "
+            f"({time.perf_counter() - t0:.1f}s)",
+            flush=True,
+        )
+
+    stacked = {
+        s: {f: np.stack(arrs, axis=0) for f, arrs in fdict.items() if arrs}
+        for s, fdict in grads.items()
+    }
+    return stacked, vals
+
+
+def _calibrate_post_layer_kl_scales(
+    lm: Any,
+    text_model: Any,
+    seqs: Sequence[SampledSeq],
+    sites: Sequence[int],
+    axis_names: Sequence[str],
+    unit_vectors_np: np.ndarray,
+    layer_median_norms_np: np.ndarray,
+    *,
+    target_kl: float = DEFAULT_TARGET_KL,
+    max_seqs: int = 6,
+    min_rel_eff: float = 0.005,
+    max_rel_eff: float = 0.35,
+    n_bisect: int = 6,
+) -> tuple[np.ndarray, dict[str, dict[str, float]]]:
+    """Calibrate single-stream ``post_layer`` per-axis relative norm so ``w = +/-1.0`` hits ``target_kl``."""
+    import mlx.core as mx
+
+    cal_seqs = list(seqs[: max(1, int(max_seqs))])
+    min_site = min(sites)
+    site_to_j = {s: j for j, s in enumerate(sites)}
+    l_norm = float(math.sqrt(len(sites)))
+
+    cached_rows: list[dict[str, Any]] = []
+    for seq in cal_seqs:
+        inputs = mx.array([seq.ids], dtype=mx.int32)
+        t_len = len(seq.ids)
+        decode_mask = (mx.arange(t_len) >= seq.p).astype(mx.float32)[None, :, None]
+        h, masks, plis, prev_kvs = _single_stream_embed_and_masks(text_model, inputs)
+        inter_start: list[tuple[Any, Any]] = [(None, None)] * len(text_model.layers)
+        for idx in range(min_site):
+            kvs_in, off_in = inter_start[prev_kvs[idx]]
+            h, kvs_out, off_out = _single_stream_layer_forward(
+                text_model.layers[idx],
+                h,
+                masks[idx],
+                per_layer_input=plis[idx],
+                shared_kv=kvs_in,
+                offset=off_in,
+            )
+            inter_start[idx] = (kvs_out, off_out)
+        mx.eval(h)
+        h_start = h
+
+        h_cur = h_start
+        inter_base = list(inter_start)
+        for idx in range(min_site, len(text_model.layers)):
+            kvs_in, off_in = inter_base[prev_kvs[idx]]
+            h_cur, kvs_out, off_out = _single_stream_layer_forward(
+                text_model.layers[idx],
+                h_cur,
+                masks[idx],
+                per_layer_input=plis[idx],
+                shared_kv=kvs_in,
+                offset=off_in,
+            )
+            inter_base[idx] = (kvs_out, off_out)
+        base_logits = _single_stream_logits(lm, text_model, h_cur)[seq.p - 1 : -1, :]
+        base_lp = base_logits - mx.logsumexp(base_logits, axis=-1, keepdims=True)
+        mx.eval(base_lp)
+        cached_rows.append(
+            {
+                "seq": seq,
+                "decode_mask": decode_mask,
+                "masks": masks,
+                "plis": plis,
+                "prev_kvs": prev_kvs,
+                "inter_start": inter_start,
+                "h_start": h_start,
+                "base_lp": base_lp,
+            }
+        )
+
+    def _mean_kl_for_axis(axis_i: int, signed_rel_eff: float) -> float:
+        deltas_by_site: dict[int, Any] = {}
+        for s, j in site_to_j.items():
+            amp = (float(signed_rel_eff) / l_norm) * float(layer_median_norms_np[j])
+            deltas_by_site[s] = mx.array(unit_vectors_np[axis_i, j] * amp, dtype=mx.float32)
+
+        kls: list[float] = []
+        for row in cached_rows:
+            seq = row["seq"]
+            masks = row["masks"]
+            plis = row["plis"]
+            prev_kvs = row["prev_kvs"]
+            inter_cur = list(row["inter_start"])
+            h = row["h_start"]
+            for idx in range(min_site, len(text_model.layers)):
+                kvs_in, off_in = inter_cur[prev_kvs[idx]]
+                h, kvs_out, off_out = _single_stream_layer_forward(
+                    text_model.layers[idx],
+                    h,
+                    masks[idx],
+                    per_layer_input=plis[idx],
+                    shared_kv=kvs_in,
+                    offset=off_in,
+                )
+                inter_cur[idx] = (kvs_out, off_out)
+                if idx in deltas_by_site:
+                    dmask = row["decode_mask"].astype(h.dtype)
+                    delta = deltas_by_site[idx].astype(h.dtype)[None, None, :]
+                    h = h + dmask * delta
+            logits = _single_stream_logits(lm, text_model, h)[seq.p - 1 : -1, :]
+            lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            kl = mx.mean(mx.sum(mx.exp(lp) * (lp - row["base_lp"]), axis=-1))
+            mx.eval(kl)
+            kls.append(float(kl.item()))
+        return float(np.mean(kls))
+
+    rel_effs = np.full((len(axis_names),), DEFAULT_POST_LAYER_SINGLE_AXIS_REL_NORM, dtype=np.float32)
+    cal_diag: dict[str, dict[str, float]] = {}
+
+    for i, ax in enumerate(axis_names):
+        def _sym_kl(r: float) -> tuple[float, float, float]:
+            kp = _mean_kl_for_axis(i, +r)
+            kn = _mean_kl_for_axis(i, -r)
+            return 0.5 * (kp + kn), kp, kn
+
+        probe_r = min(max_rel_eff, max(min_rel_eff, 0.04))
+        kl_mid, kp_mid, kn_mid = _sym_kl(probe_r)
+        if kl_mid >= target_kl:
+            lo, hi = min_rel_eff, probe_r
+            best_r, best_kl, best_kp, best_kn = probe_r, kl_mid, kp_mid, kn_mid
+        else:
+            lo = probe_r
+            hi = min(max_rel_eff, probe_r * 3.0)
+            kl_hi, kp_hi, kn_hi = _sym_kl(hi)
+            if kl_hi < target_kl and hi < max_rel_eff:
+                lo = hi
+                hi = max_rel_eff
+                kl_hi, kp_hi, kn_hi = _sym_kl(hi)
+            best_r, best_kl, best_kp, best_kn = hi, kl_hi, kp_hi, kn_hi
+            if kl_hi < target_kl:
+                rel_effs[i] = float(hi)
+                cal_diag[ax] = {
+                    "target_kl": round(float(target_kl), 5),
+                    "calibrated_rel_eff": round(float(hi), 4),
+                    "kl_mean_w1": round(float(kl_hi), 5),
+                    "kl_pos_w1": round(float(kp_hi), 5),
+                    "kl_neg_w1": round(float(kn_hi), 5),
+                }
+                print(
+                    f"  [KL cal {ax:10s}] hit cap rel_eff={hi:.4f} -> "
+                    f"KL={kl_hi:.4f} (+{kp_hi:.4f}/-{kn_hi:.4f})",
+                    flush=True,
+                )
+                continue
+
+        for _ in range(n_bisect):
+            mid = 0.5 * (lo + hi)
+            km, kp, kn = _sym_kl(mid)
+            if abs(km - target_kl) < abs(best_kl - target_kl):
+                best_r, best_kl, best_kp, best_kn = mid, km, kp, kn
+            if km < target_kl:
+                lo = mid
+            else:
+                hi = mid
+
+        rel_effs[i] = float(best_r)
+        cal_diag[ax] = {
+            "target_kl": round(float(target_kl), 5),
+            "calibrated_rel_eff": round(float(best_r), 4),
+            "kl_mean_w1": round(float(best_kl), 5),
+            "kl_pos_w1": round(float(best_kp), 5),
+            "kl_neg_w1": round(float(best_kn), 5),
+        }
+        print(
+            f"  [KL cal {ax:10s}] rel_eff={best_r:.4f} -> "
+            f"KL={best_kl:.4f} (+{best_kp:.4f}/-{best_kn:.4f})",
+            flush=True,
+        )
+
+    return rel_effs, cal_diag
+
+
 def sync_steering_pack_to_siblings(
     model_dir: Path,
     *,
@@ -1444,13 +1922,25 @@ def build_egv_steering_pack(
     tokenizer = getattr(processor, "tokenizer", processor)
     lm = model.language_model
     qmodel = lm.model
-    if not hasattr(qmodel.layers[target_sites[0]], "attn_hyper_connection"):
-        raise ValueError(
-            f"Model {model_dir.name!r} layers do not expose Qwen4 attn_hyper_connection"
-        )
-    stop_ids = _resolve_stop_token_ids(tokenizer, cfg)
+    is_qwen4_hc = hasattr(qmodel.layers[target_sites[0]], "attn_hyper_connection")
+    write_site = WRITE_SITE_PRE_GR_WRITE_ATTN if is_qwen4_hc else WRITE_SITE_POST_LAYER
+    if not is_qwen4_hc:
+        if single_axis_rel_norm == DEFAULT_SINGLE_AXIS_REL_NORM:
+            single_axis_rel_norm = DEFAULT_POST_LAYER_SINGLE_AXIS_REL_NORM
+        if max_total_rel_norm == DEFAULT_MAX_TOTAL_REL_NORM:
+            max_total_rel_norm = DEFAULT_POST_LAYER_MAX_TOTAL_REL_NORM
+    gen_cfg_path = model_dir / "generation_config.json"
+    merged_stop_cfg = dict(cfg)
+    if gen_cfg_path.is_file():
+        try:
+            gcfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+            if gcfg.get("eos_token_id") is not None:
+                merged_stop_cfg["eos_token_id"] = gcfg["eos_token_id"]
+        except ValueError:
+            pass
+    stop_ids = _resolve_stop_token_ids(tokenizer, merged_stop_cfg)
     print(
-        f"Loaded {model_dir.name} ({model_type}, {num_layers}L, D={hidden_size}) in "
+        f"Loaded {model_dir.name} ({model_type}, {num_layers}L, D={hidden_size}, write_site={write_site}) in "
         f"{time.perf_counter() - t_load:.2f}s | sites={target_sites} | stops={stop_ids}",
         flush=True,
     )
@@ -1477,12 +1967,14 @@ def build_egv_steering_pack(
 
     # 1. Sample or reuse disjoint sigma / grad continuations.
     think_close_id: Optional[int] = None
-    try:
-        tc_ids = tokenizer.encode("</think>", add_special_tokens=False)
-        if tc_ids:
-            think_close_id = int(tc_ids[-1])
-    except Exception:  # noqa: BLE001
-        think_close_id = None
+    for close_tok in ("</think>", "<channel|>"):
+        try:
+            tc_ids = tokenizer.encode(close_tok, add_special_tokens=False)
+            if len(tc_ids) == 1:
+                think_close_id = int(tc_ids[0])
+                break
+        except Exception:  # noqa: BLE001
+            continue
 
     t_samp = time.perf_counter()
     if samples_path is not None and samples_path.is_file():
@@ -1530,9 +2022,13 @@ def build_egv_steering_pack(
     del draft_model
     mx.clear_cache()
 
-    # 2. Capture pre-GR-Write covariance spectra on sigma split (+ optional SKOP focus pullback).
+    # 2. Capture target-site covariance spectra on sigma split (+ optional SKOP focus pullback).
     t_spec = time.perf_counter()
-    site_acts = _collect_pre_gr_write_branches(lm, qmodel, sig_seqs, target_sites)
+    site_acts = (
+        _collect_pre_gr_write_branches(lm, qmodel, sig_seqs, target_sites)
+        if is_qwen4_hc
+        else _collect_post_layer_residuals(lm, qmodel, sig_seqs, target_sites)
+    )
     site_basis: dict[int, tuple[np.ndarray, np.ndarray, float, dict[str, Any]]] = {}
     for s in target_sites:
         evals, U, med_norm = fit_band_basis(site_acts[s], band=band)
@@ -1542,8 +2038,12 @@ def build_egv_steering_pack(
             "band_effective_dim": int(U.shape[1]),
         }
         if focus_pullback_rank > 0:
-            next_qsa, v_focus = _extract_next_qsa_focus_subspace(
-                qmodel, s, rank=focus_pullback_rank
+            next_qsa, v_focus = (
+                _extract_next_qsa_focus_subspace(qmodel, s, rank=focus_pullback_rank)
+                if is_qwen4_hc
+                else _extract_next_single_stream_focus_subspace(
+                    qmodel, s, rank=focus_pullback_rank
+                )
             )
             if v_focus is not None:
                 U = project_band_orthogonal_to_subspace(U, v_focus)
@@ -1565,15 +2065,28 @@ def build_egv_steering_pack(
 
     # 3. Compute exact decode-only functional gradients on disjoint grad split.
     t_grad = time.perf_counter()
-    site_grads, site_fvals = _collect_site_gradients(
-        lm,
-        qmodel,
-        grd_seqs,
-        target_sites,
-        func_list,
-        stop_ids,
-        tokenizer=tokenizer,
-        content_only_selfrep=content_only_selfrep,
+    site_grads, site_fvals = (
+        _collect_site_gradients(
+            lm,
+            qmodel,
+            grd_seqs,
+            target_sites,
+            func_list,
+            stop_ids,
+            tokenizer=tokenizer,
+            content_only_selfrep=content_only_selfrep,
+        )
+        if is_qwen4_hc
+        else _collect_post_layer_gradients(
+            lm,
+            qmodel,
+            grd_seqs,
+            target_sites,
+            func_list,
+            stop_ids,
+            tokenizer=tokenizer,
+            content_only_selfrep=content_only_selfrep,
+        )
     )
     print(f"Gradients done in {time.perf_counter() - t_grad:.1f}s", flush=True)
 
@@ -1602,9 +2115,14 @@ def build_egv_steering_pack(
         )
         for i, ax in enumerate(axis_names):
             unit_vectors_np[i, j, :] = axis_vecs[ax]
+        layer_obj = qmodel.layers[s]
+        if is_qwen4_hc:
+            layer_type_str = "linear_attention" if layer_obj.is_linear else "full_attention"
+        else:
+            layer_type_str = str(getattr(layer_obj, "layer_type", "full_attention"))
         sites_diag[str(s)] = {
             "layer": s,
-            "layer_type": "linear_attention" if qmodel.layers[s].is_linear else "full_attention",
+            "layer_type": layer_type_str,
             "median_norm": round(med_norm, 4),
             "n_sigma_tokens": int(len(site_acts[s])),
             "n_grad_seqs": int(len(grd_seqs)),
@@ -1619,15 +2137,28 @@ def build_egv_steering_pack(
     kl_cal_diag: dict[str, Any] = {}
     if target_kl > 0.0:
         t_cal = time.perf_counter()
-        rel_effs, kl_cal_diag = _calibrate_axis_kl_scales(
-            lm,
-            qmodel,
-            grd_seqs,
-            target_sites,
-            axis_names,
-            unit_vectors_np,
-            layer_median_norms_np,
-            target_kl=target_kl,
+        rel_effs, kl_cal_diag = (
+            _calibrate_axis_kl_scales(
+                lm,
+                qmodel,
+                grd_seqs,
+                target_sites,
+                axis_names,
+                unit_vectors_np,
+                layer_median_norms_np,
+                target_kl=target_kl,
+            )
+            if is_qwen4_hc
+            else _calibrate_post_layer_kl_scales(
+                lm,
+                qmodel,
+                grd_seqs,
+                target_sites,
+                axis_names,
+                unit_vectors_np,
+                layer_median_norms_np,
+                target_kl=target_kl,
+            )
         )
         eff_max_total_rel_norm = max(eff_max_total_rel_norm, float(2.25 * float(np.max(rel_effs))))
         for i, ax in enumerate(axis_names):
@@ -1661,7 +2192,7 @@ def build_egv_steering_pack(
             metadata={
                 "format": STEERING_AXES_FORMAT,
                 "method": "egv_band_grad",
-                "write_site": WRITE_SITE_PRE_GR_WRITE_ATTN,
+                "write_site": write_site,
                 "base_model_type": model_type,
                 "axes": ",".join(axis_names),
                 "steer_layers": ",".join(str(i) for i in target_sites),
@@ -1678,7 +2209,7 @@ def build_egv_steering_pack(
     pack_cfg = {
         "format": STEERING_AXES_FORMAT,
         "method": "egv_band_grad",
-        "write_site": WRITE_SITE_PRE_GR_WRITE_ATTN,
+        "write_site": write_site,
         "base_model_type": model_type,
         "hidden_size": hidden_size,
         "num_hidden_layers": num_layers,
@@ -1702,7 +2233,7 @@ def build_egv_steering_pack(
     diag_report = {
         "format": STEERING_AXES_FORMAT,
         "method": "egv_band_grad",
-        "write_site": WRITE_SITE_PRE_GR_WRITE_ATTN,
+        "write_site": write_site,
         "model": model_dir.name,
         "axes": axis_names,
         "functionals": func_list,
@@ -1732,14 +2263,14 @@ def build_egv_steering_pack(
 
     # Round-trip offline validation through heylook's loader contract.
     resolved = resolve_mlx_steering_axes_source(model_dir, cfg)
-    if resolved is None or resolved.get("write_site") != WRITE_SITE_PRE_GR_WRITE_ATTN:
+    if resolved is None or resolved.get("write_site") != write_site:
         raise RuntimeError("Written EGV steering pack failed offline discovery validation")
 
     return {
         "status": "built",
         "model_dir": str(model_dir),
         "weights_path": str(weights_path),
-        "write_site": WRITE_SITE_PRE_GR_WRITE_ATTN,
+        "write_site": write_site,
         "axes": axis_names,
         "steer_layers": target_sites,
         "sites": sites_diag,

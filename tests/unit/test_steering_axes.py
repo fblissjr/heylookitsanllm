@@ -1127,6 +1127,121 @@ def test_egv_builder_content_selfrep_focus_pullback_tanh_and_rollouts(tmp_path):
     assert grd[0].ids[grd[0].p :] == [20, 21, 22, 23, 24, 25]
 
 
+def test_egv_builder_single_stream_gemma4_site_selection_stops_and_post_layer_roundtrip():
+    import sys
+    import numpy as np
+
+    repo_scripts = Path(__file__).resolve().parents[2] / "scripts"
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+    import build_egv_steering_pack as egv
+
+    # 1. default_qsa_sites picks full_attention nearest 67.5% depth on Gemma 4 30L (L17) and 60L (L41).
+    gemma26_types = [
+        "full_attention" if (i % 6 == 5) else "sliding_attention" for i in range(30)
+    ]
+    assert egv.default_qsa_sites({"text_config": {"layer_types": gemma26_types}}) == [17]
+
+    gemma31_types = [
+        "full_attention" if (i % 6 == 5) else "sliding_attention" for i in range(60)
+    ]
+    assert egv.default_qsa_sites({"text_config": {"layer_types": gemma31_types}}) == [41]
+
+    # 2. _resolve_stop_token_ids includes Gemma 4 <turn|> and generation_config eos_token_id lists.
+    tok = SimpleNamespace(
+        eos_token_id=1,
+        encode=lambda s, add_special_tokens=False: [106] if s == "<turn|>" else [],
+    )
+    stops = egv._resolve_stop_token_ids(tok, {"eos_token_id": [1, 106, 50]})
+    assert stops == (1, 50, 106)
+
+    # 3. Single-stream post_layer residual/gradient/KL-calibration roundtrip on a quantized toy Gemma 4 MoE.
+    try:
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx_vlm.models.gemma4 import language as g4_lang
+    except Exception:
+        pytest.skip("MLX Metal unavailable")
+
+    mx.random.seed(7)
+    cfg = g4_lang.TextConfig(
+        model_type="gemma4_text",
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        global_head_dim=8,
+        num_global_key_value_heads=2,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=0,
+    )
+    lm = g4_lang.LanguageModel(cfg)
+    nn.quantize(lm, group_size=32, bits=4)
+    mx.eval(lm.parameters())
+
+    seqs = [
+        egv.SampledSeq(split="sigma", prompt_idx=0, p=4, ids=[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        egv.SampledSeq(split="grad", prompt_idx=1, p=4, ids=[2, 4, 6, 8, 10, 12, 10, 14, 12, 16]),
+    ]
+    sites = [1]
+
+    acts = egv._collect_post_layer_residuals(lm, lm.model, seqs[:1], sites)
+    assert acts[1].shape == (6, 32)
+
+    next_idx, v_focus = egv._extract_next_single_stream_focus_subspace(lm.model, 1, rank=4)
+    assert next_idx == 3
+    assert v_focus is not None and v_focus.shape == (32, 4)
+
+    mock_tok = SimpleNamespace(decode=lambda ids: " ".join(f"word{int(i)}" for i in ids))
+    grads, vals = egv._collect_post_layer_gradients(
+        lm,
+        lm.model,
+        seqs[1:],
+        sites,
+        ("entropy", "selfrep", "eos"),
+        stop_ids=(1,),
+        tokenizer=mock_tok,
+        content_only_selfrep=True,
+    )
+    for fname in ("entropy", "selfrep", "eos"):
+        g_arr = grads[1][fname]
+        assert g_arr.shape == (1, 32)
+        assert np.all(np.isfinite(g_arr))
+        assert float(np.linalg.norm(g_arr)) > 0.0
+        assert len(vals[1][fname]) == 1
+
+    unit_vecs = np.zeros((2, 1, 32), dtype=np.float32)
+    for i, fname in enumerate(("entropy", "eos")):
+        v = grads[1][fname][0]
+        unit_vecs[i, 0] = (v / np.linalg.norm(v)).astype(np.float32)
+    med_norms = np.array([float(np.median(np.linalg.norm(acts[1], axis=-1)))], dtype=np.float32)
+
+    rel_effs, cal_diag = egv._calibrate_post_layer_kl_scales(
+        lm,
+        lm.model,
+        seqs[1:],
+        sites,
+        ("entropy", "brevity"),
+        unit_vecs,
+        med_norms,
+        target_kl=0.05,
+        n_bisect=3,
+    )
+    assert rel_effs.shape == (2,)
+    assert np.all(np.isfinite(rel_effs))
+    assert set(cal_diag.keys()) == {"entropy", "brevity"}
+
+
+
 
 
 

@@ -45,6 +45,7 @@ N_TILE_ALIGNMENT = 8
 _ATTENTION_CLASSES: dict[type, type] = {}
 _MLP_CLASSES: dict[type, type] = {}
 _ROUTER_CLASSES: dict[type, type] = {}
+_EXPERTS_CLASSES: dict[type, type] = {}
 _DRAFTER_CLASSES: dict[type, type] = {}
 
 _PATCH_SHARED_KV = "heylook#gemma4-shared-kv"
@@ -950,6 +951,425 @@ def _bind_router_subclass(router) -> bool:
     return True
 
 
+_EXPERTS_T1_AFFINE4_HEADER = r"""
+#include <metal_simdgroup>
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr int SIMD_SIZE = 32;
+constant constexpr int VALUES_PER_THREAD = 8;
+constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE; // 256
+constant constexpr int BYTES_PER_THREAD = 4; // 8 * 4 bits
+constant constexpr int SCALE_STEP_PER_THREAD = __GROUP_SIZE__ / VALUES_PER_THREAD;
+constant constexpr int RESULTS_PER_SIMDGROUP = __RESULTS_PER_SIMDGROUP__;
+constant constexpr int NUM_SIMDGROUPS = __NUM_SIMDGROUPS__;
+constant constexpr int ROWS_PER_TG = RESULTS_PER_SIMDGROUP * NUM_SIMDGROUPS;
+
+template <typename T>
+inline float load_x_vec(const device T* x, thread float* xt) {
+  float sum = 0.0f;
+  for (int i = 0; i < 8; i += 4) {
+    sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+    xt[i]     = float(x[i]);
+    xt[i + 1] = float(x[i + 1]) / 16.0f;
+    xt[i + 2] = float(x[i + 2]) / 256.0f;
+    xt[i + 3] = float(x[i + 3]) / 4096.0f;
+  }
+  return sum;
+}
+
+inline float qdot_vec(const device uint8_t* w, const thread float* xt, float scale, float bias, float sum) {
+  const device uint16_t* ws = (const device uint16_t*)w;
+  float accum =
+      (xt[0] * (ws[0] & 0x000f) + xt[1] * (ws[0] & 0x00f0) +
+       xt[2] * (ws[0] & 0x0f00) + xt[3] * (ws[0] & 0xf000)) +
+      (xt[4] * (ws[1] & 0x000f) + xt[5] * (ws[1] & 0x00f0) +
+       xt[6] * (ws[1] & 0x0f00) + xt[7] * (ws[1] & 0xf000));
+  return scale * accum + sum * bias;
+}
+"""
+
+_EXPERTS_T1_AFFINE8_HEADER = r"""
+#include <metal_simdgroup>
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr int SIMD_SIZE = 32;
+constant constexpr int VALUES_PER_THREAD = 8;
+constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE; // 256
+constant constexpr int BYTES_PER_THREAD = 8; // 8 * 8 bits
+constant constexpr int SCALE_STEP_PER_THREAD = __GROUP_SIZE__ / VALUES_PER_THREAD;
+constant constexpr int RESULTS_PER_SIMDGROUP = __RESULTS_PER_SIMDGROUP__;
+constant constexpr int NUM_SIMDGROUPS = __NUM_SIMDGROUPS__;
+constant constexpr int ROWS_PER_TG = RESULTS_PER_SIMDGROUP * NUM_SIMDGROUPS;
+
+template <typename T>
+inline float load_x_vec(const device T* x, thread float* xt) {
+  float sum = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = float(x[i]);
+    xt[i] = v;
+    sum += v;
+  }
+  return sum;
+}
+
+inline float qdot_vec(const device uint8_t* w, const thread float* xt, float scale, float bias, float sum) {
+  float accum =
+      (float(w[0]) * xt[0] + float(w[1]) * xt[1] + float(w[2]) * xt[2] + float(w[3]) * xt[3]) +
+      (float(w[4]) * xt[4] + float(w[5]) * xt[5] + float(w[6]) * xt[6] + float(w[7]) * xt[7]);
+  return scale * accum + sum * bias;
+}
+"""
+
+_EXPERTS_T1_GEGLU_SOURCE = r"""
+uint n_tile = threadgroup_position_in_grid.y;
+uint route = threadgroup_position_in_grid.z;
+uint simd_gid = simdgroup_index_in_threadgroup;
+uint simd_lid = thread_index_in_simdgroup;
+
+int out_row = int(n_tile) * ROWS_PER_TG + int(simd_gid) * RESULTS_PER_SIMDGROUP;
+int expert = int(indices[route]);
+
+constexpr int W_ROW_BYTES = (K_SIZE / VALUES_PER_THREAD) * BYTES_PER_THREAD;
+constexpr int W_EXPERT_BYTES = N_SIZE * W_ROW_BYTES;
+constexpr int GROUPS = K_SIZE / GROUP_SIZE;
+constexpr int S_EXPERT_SIZE = N_SIZE * GROUPS;
+
+const device uint8_t* up_ws = (const device uint8_t*)up_w +
+    expert * W_EXPERT_BYTES + out_row * W_ROW_BYTES + int(simd_lid) * BYTES_PER_THREAD;
+const device T* up_sc = up_scales + expert * S_EXPERT_SIZE +
+    out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+const device T* up_bs = up_biases + expert * S_EXPERT_SIZE +
+    out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+
+const device uint8_t* gate_ws = (const device uint8_t*)gate_w +
+    expert * W_EXPERT_BYTES + out_row * W_ROW_BYTES + int(simd_lid) * BYTES_PER_THREAD;
+const device T* gate_sc = gate_scales + expert * S_EXPERT_SIZE +
+    out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+const device T* gate_bs = gate_biases + expert * S_EXPERT_SIZE +
+    out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+
+const device T* xk = x + int(simd_lid) * VALUES_PER_THREAD;
+
+float up_result[RESULTS_PER_SIMDGROUP] = {0.0f};
+float gate_result[RESULTS_PER_SIMDGROUP] = {0.0f};
+float x_thread[VALUES_PER_THREAD];
+
+for (int k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+  float sum = load_x_vec<T>(xk, x_thread);
+  for (int row = 0; row < RESULTS_PER_SIMDGROUP; ++row) {
+    const device uint8_t* uw = up_ws + row * W_ROW_BYTES;
+    const device T* us = up_sc + row * GROUPS;
+    const device T* ub = up_bs + row * GROUPS;
+    const device uint8_t* gw = gate_ws + row * W_ROW_BYTES;
+    const device T* gs = gate_sc + row * GROUPS;
+    const device T* gb = gate_bs + row * GROUPS;
+    up_result[row] += qdot_vec(uw, x_thread, float(us[0]), float(ub[0]), sum);
+    gate_result[row] += qdot_vec(gw, x_thread, float(gs[0]), float(gb[0]), sum);
+  }
+  up_ws += SIMD_SIZE * BYTES_PER_THREAD;
+  up_sc += BLOCK_SIZE / GROUP_SIZE;
+  up_bs += BLOCK_SIZE / GROUP_SIZE;
+  gate_ws += SIMD_SIZE * BYTES_PER_THREAD;
+  gate_sc += BLOCK_SIZE / GROUP_SIZE;
+  gate_bs += BLOCK_SIZE / GROUP_SIZE;
+  xk += BLOCK_SIZE;
+}
+
+for (int row = 0; row < RESULTS_PER_SIMDGROUP; ++row) {
+  int n = out_row + row;
+  float uv = simd_sum(up_result[row]);
+  float gv = simd_sum(gate_result[row]);
+  if (simd_lid == 0 && n < N_SIZE) {
+    float gf = float(T(gv));
+    float uf = float(T(uv));
+    float tf = clamp(gf, -10.0f, 10.0f);
+    float gelu = 0.5f * gf * (1.0f + metal::tanh(0.7978845608028654f * (tf + 0.044715f * tf * tf * tf)));
+    act_y[int(route) * N_SIZE + n] = T(gelu * uf);
+  }
+}
+"""
+
+_EXPERTS_T1_DOWN_SOURCE = r"""
+uint n_tile = threadgroup_position_in_grid.y;
+uint simd_gid = simdgroup_index_in_threadgroup;
+uint simd_lid = thread_index_in_simdgroup;
+
+int out_row = int(n_tile) * ROWS_PER_TG + int(simd_gid) * RESULTS_PER_SIMDGROUP;
+constexpr int W_ROW_BYTES = (K_SIZE / VALUES_PER_THREAD) * BYTES_PER_THREAD;
+constexpr int W_EXPERT_BYTES = N_SIZE * W_ROW_BYTES;
+constexpr int GROUPS = K_SIZE / GROUP_SIZE;
+constexpr int S_EXPERT_SIZE = N_SIZE * GROUPS;
+
+float routed_sum[RESULTS_PER_SIMDGROUP] = {0.0f};
+for (int r = 0; r < TOP_K; ++r) {
+  int expert = int(indices[r]);
+  const device uint8_t* ws = (const device uint8_t*)w +
+      expert * W_EXPERT_BYTES + out_row * W_ROW_BYTES + int(simd_lid) * BYTES_PER_THREAD;
+  const device T* sc = scales + expert * S_EXPERT_SIZE +
+      out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* bs = biases + expert * S_EXPERT_SIZE +
+      out_row * GROUPS + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* xk = x + r * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;
+
+  float result[RESULTS_PER_SIMDGROUP] = {0.0f};
+  float x_thread[VALUES_PER_THREAD];
+  for (int k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+    if (k + int(simd_lid) * VALUES_PER_THREAD < K_SIZE) {
+      float sum = load_x_vec<T>(xk, x_thread);
+      for (int row = 0; row < RESULTS_PER_SIMDGROUP; ++row) {
+        const device uint8_t* wr = ws + row * W_ROW_BYTES;
+        const device T* sr = sc + row * GROUPS;
+        const device T* br = bs + row * GROUPS;
+        result[row] += qdot_vec(wr, x_thread, float(sr[0]), float(br[0]), sum);
+      }
+    }
+    ws += SIMD_SIZE * BYTES_PER_THREAD;
+    sc += BLOCK_SIZE / GROUP_SIZE;
+    bs += BLOCK_SIZE / GROUP_SIZE;
+    xk += BLOCK_SIZE;
+  }
+
+  float rw = float(route_weights[r]);
+  for (int row = 0; row < RESULTS_PER_SIMDGROUP; ++row) {
+    float val = simd_sum(result[row]);
+    if (simd_lid == 0) {
+      routed_sum[row] += float(T(val)) * rw;
+    }
+  }
+}
+
+for (int row = 0; row < RESULTS_PER_SIMDGROUP; ++row) {
+  int n = out_row + row;
+  if (simd_lid == 0 && n < N_SIZE) {
+    y[n] = T(routed_sum[row]);
+  }
+}
+"""
+
+
+def _experts_t1_header(bits: int, gs: int, rps: int, nsg: int) -> str:
+    base = _EXPERTS_T1_AFFINE4_HEADER if bits == 4 else _EXPERTS_T1_AFFINE8_HEADER
+    return (
+        base.replace("__GROUP_SIZE__", str(gs))
+        .replace("__RESULTS_PER_SIMDGROUP__", str(rps))
+        .replace("__NUM_SIMDGROUPS__", str(nsg))
+    )
+
+
+@lru_cache(maxsize=None)
+def _gemma4_t1_geglu_kernel(bits: int, gs: int):
+    import mlx.core as mx
+
+    return mx.fast.metal_kernel(
+        name=f"heylook_gemma4_t1_sw_geglu_b{bits}_g{gs}",
+        input_names=[
+            "x",
+            "indices",
+            "up_w",
+            "up_scales",
+            "up_biases",
+            "gate_w",
+            "gate_scales",
+            "gate_biases",
+        ],
+        output_names=["act_y"],
+        header=_experts_t1_header(bits, gs, 4, 2),
+        source=_EXPERTS_T1_GEGLU_SOURCE,
+    )
+
+
+@lru_cache(maxsize=None)
+def _gemma4_t1_down_kernel(bits: int, gs: int):
+    import mlx.core as mx
+
+    return mx.fast.metal_kernel(
+        name=f"heylook_gemma4_t1_moe_down_b{bits}_g{gs}",
+        input_names=["x", "indices", "route_weights", "w", "scales", "biases"],
+        output_names=["y"],
+        header=_experts_t1_header(bits, gs, 2, 4),
+        source=_EXPERTS_T1_DOWN_SOURCE,
+    )
+
+
+def _experts_t1_spec(experts) -> Optional[tuple[int, int, int, int, int, int, int]]:
+    """Return ``(up_bits, up_gs, down_bits, down_gs, k_in, n_mid, n_out)`` if eligible."""
+    sglu = getattr(experts, "switch_glu", None)
+    if sglu is None:
+        return None
+    up = getattr(sglu, "up_proj", None)
+    gate = getattr(sglu, "gate_proj", None)
+    down = getattr(sglu, "down_proj", None)
+    if up is None or gate is None or down is None:
+        return None
+    if any(_has_additive_bias(p) for p in (up, gate, down)):
+        return None
+    try:
+        from mlx_vlm.models.switch_layers import QuantizedSwitchLinear
+    except ImportError:
+        return None
+    if not all(isinstance(p, QuantizedSwitchLinear) for p in (up, gate, down)):
+        return None
+    if any(getattr(p, "mode", None) != "affine" for p in (up, gate, down)):
+        return None
+    up_bits = getattr(up, "bits", None)
+    up_gs = getattr(up, "group_size", None)
+    down_bits = getattr(down, "bits", None)
+    down_gs = getattr(down, "group_size", None)
+    if (
+        up_bits not in SUPPORTED_AFFINE_BITS
+        or down_bits not in SUPPORTED_AFFINE_BITS
+        or up_gs not in SUPPORTED_GROUP_SIZES
+        or down_gs not in SUPPORTED_GROUP_SIZES
+        or getattr(gate, "bits", None) != up_bits
+        or getattr(gate, "group_size", None) != up_gs
+    ):
+        return None
+    uw = getattr(up, "weight", None)
+    gw = getattr(gate, "weight", None)
+    dw = getattr(down, "weight", None)
+    if (
+        uw is None
+        or gw is None
+        or dw is None
+        or getattr(uw, "ndim", 0) != 3
+        or getattr(gw, "ndim", 0) != 3
+        or getattr(dw, "ndim", 0) != 3
+    ):
+        return None
+    if uw.shape != gw.shape:
+        return None
+    up_pack = 32 // up_bits
+    down_pack = 32 // down_bits
+    n_mid = int(uw.shape[1])
+    k_in = int(uw.shape[2]) * up_pack
+    n_out = int(dw.shape[1])
+    down_k = int(dw.shape[2]) * down_pack
+    if (
+        down_k != n_mid
+        or k_in % 256 != 0
+        or n_mid % N_TILE_ALIGNMENT != 0
+        or n_mid % down_gs != 0
+        or n_out % N_TILE_ALIGNMENT != 0
+    ):
+        return None
+    return (
+        int(up_bits),
+        int(up_gs),
+        int(down_bits),
+        int(down_gs),
+        k_in,
+        n_mid,
+        n_out,
+    )
+
+
+def _bind_experts_subclass(experts) -> bool:
+    """Bind fused 2-launch T=1 Metal Experts kernel (undrafted / DoLa / schema decode).
+
+    Leaves T >= 2 (MTP verify) on upstream ``SwitchGLU`` (``gather_qmm``), which
+    already saturates GPU bandwidth at multi-token verify widths.
+    """
+    if getattr(experts, "_heylook_gemma4_experts", False):
+        return True
+    spec = _experts_t1_spec(experts)
+    if spec is None:
+        return False
+
+    import mlx.core as mx
+
+    experts._heylook_experts_t1_spec = spec
+    base_cls = type(experts)
+    sub_cls = _EXPERTS_CLASSES.get(base_cls)
+    if sub_cls is None:
+
+        class _HeylookGemma4Experts(base_cls):
+            def __call__(self, x, top_k_indices, top_k_weights):
+                t1_spec = getattr(self, "_heylook_experts_t1_spec", None)
+                if (
+                    t1_spec is not None
+                    and getattr(x, "ndim", 0) == 3
+                    and int(x.shape[0]) == 1
+                    and int(x.shape[1]) == 1
+                    and x.dtype in (mx.bfloat16, mx.float16)
+                    and mx.metal.is_available()
+                    and mx.default_device() == mx.gpu
+                ):
+                    up_bits, up_gs, down_bits, down_gs, k_in, n_mid, n_out = t1_spec
+                    if int(x.shape[2]) == k_in:
+                        sglu = self.switch_glu
+                        up = sglu.up_proj
+                        gate = sglu.gate_proj
+                        down = sglu.down_proj
+                        if (
+                            up.scales.dtype == x.dtype
+                            and gate.scales.dtype == x.dtype
+                            and down.scales.dtype == x.dtype
+                        ):
+                            top_k = int(top_k_indices.shape[-1])
+                            x_c = mx.contiguous(x)
+                            idx_c = mx.contiguous(top_k_indices.astype(mx.int32))
+                            rw_c = mx.contiguous(top_k_weights.astype(x.dtype))
+                            k1 = _gemma4_t1_geglu_kernel(up_bits, up_gs)
+                            act = k1(
+                                inputs=[
+                                    x_c,
+                                    idx_c,
+                                    up.weight,
+                                    up.scales,
+                                    up.biases,
+                                    gate.weight,
+                                    gate.scales,
+                                    gate.biases,
+                                ],
+                                template=[
+                                    ("T", x.dtype),
+                                    ("K_SIZE", k_in),
+                                    ("N_SIZE", n_mid),
+                                    ("GROUP_SIZE", up_gs),
+                                ],
+                                grid=(32, 2 * (n_mid // 8), top_k),
+                                threadgroup=(32, 2, 1),
+                                output_shapes=[(1, 1, top_k, n_mid)],
+                                output_dtypes=[x.dtype],
+                            )[0]
+                            k2 = _gemma4_t1_down_kernel(down_bits, down_gs)
+                            return k2(
+                                inputs=[
+                                    act,
+                                    idx_c,
+                                    rw_c,
+                                    down.weight,
+                                    down.scales,
+                                    down.biases,
+                                ],
+                                template=[
+                                    ("T", x.dtype),
+                                    ("K_SIZE", n_mid),
+                                    ("N_SIZE", n_out),
+                                    ("TOP_K", top_k),
+                                    ("GROUP_SIZE", down_gs),
+                                ],
+                                grid=(32, 4 * (n_out // 8), 1),
+                                threadgroup=(32, 4, 1),
+                                output_shapes=[(1, 1, n_out)],
+                                output_dtypes=[x.dtype],
+                            )[0]
+                return super().__call__(x, top_k_indices, top_k_weights)
+
+        _HeylookGemma4Experts.__name__ = base_cls.__name__
+        _HeylookGemma4Experts.__qualname__ = base_cls.__qualname__
+        _HeylookGemma4Experts.__module__ = base_cls.__module__
+        _EXPERTS_CLASSES[base_cls] = _HeylookGemma4Experts
+        sub_cls = _HeylookGemma4Experts
+
+    experts.__class__ = sub_cls
+    experts._heylook_gemma4_experts = True
+    return True
+
+
 def bind_gemma4_text_layers(
     text_model,
     *,
@@ -988,6 +1408,10 @@ def bind_gemma4_text_layers(
                 logging.warning(
                     "gemma4 router fast path stood down: unexpected Router shape"
                 )
+        experts = getattr(layer, "experts", None)
+        if experts is not None and ".gemma4." in type(experts).__module__:
+            if _bind_experts_subclass(experts):
+                bound_any = True
     return bound_any
 
 
