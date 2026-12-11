@@ -158,7 +158,26 @@ export default createApplet({
     renderAll(ctx);
     s.mainEl.dataset.mounted = 'loom';
   },
-  activate(ctx, intent) {
+  async activate(ctx, intent, { wasActive = false } = {}) {
+    if (!wasActive) {
+      try {
+        const modelsList = await ctx.server.getModels({ signal: ctx.signal });
+        if (!ctx.alive) return;
+        const s = ctx.state;
+        const prev = s.modelId;
+        s.models = (modelsList ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+        fillOptions(s.modelSelect, s.models.map((m) => m.id));
+        if (prev && s.models.some((m) => m.id === prev)) {
+          s.modelSelect.value = prev;
+        }
+        s.modelId = s.modelSelect.value || '';
+        reconcileArmLensesForModel(ctx);
+        reconcileForModel(ctx);
+        ctx.shell.requestDrawerRebuild();
+      } catch {
+        // Keep the existing model list if the refresh fails transiently.
+      }
+    }
     if (intent?.seedText) {
       applyHandoffIntent(ctx, intent);
     }

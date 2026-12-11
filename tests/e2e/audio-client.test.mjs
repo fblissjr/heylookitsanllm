@@ -301,6 +301,7 @@ test('stripMarkdownForSpeech cleans formatting and code blocks for natural read-
 test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/speak until dispose', async () => {
   let created = 0;
   let resumed = 0;
+  let suspended = 0;
   let closed = 0;
   let silentStarts = 0;
   const mockCtx = {
@@ -308,6 +309,7 @@ test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/sp
     currentTime: 0,
     destination: {},
     async resume() { resumed += 1; this.state = 'running'; },
+    async suspend() { suspended += 1; this.state = 'suspended'; },
     close() { closed += 1; this.state = 'closed'; },
     createBuffer(ch, len, sr) {
       return {
@@ -348,6 +350,7 @@ test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/sp
   try {
     const player = createPcmStreamPlayer({
       audioContextFactory: () => { created += 1; return mockCtx; },
+      idleSuspendMs: 10,
     });
     assert.equal(player.unlock(), true);
     assert.equal(created, 1);
@@ -359,10 +362,16 @@ test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/sp
     assert.equal(created, 1);
     assert.equal(closed, 0, 'normal finish must keep unlocked AudioContext alive for iOS Auto-speak');
 
+    // Idle suspend releases CoreAudio hardware without closing the unlocked context
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(suspended, 1);
+    assert.equal(mockCtx.state, 'suspended');
+
     player.stop();
     const r2 = await player.speak({ payload: { model: 'tts', input: 'two' } });
     assert.equal(r2.voiceCache, 'prefix_hit');
     assert.equal(created, 1);
+    assert.equal(resumed, 2, 'subsequent speak must resume the suspended AudioContext');
     assert.equal(closed, 0);
 
     player.dispose();

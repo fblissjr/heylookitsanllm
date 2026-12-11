@@ -227,6 +227,9 @@ export async function mountShell() {
         openDrawer(opener) {
           drawer.openSettings(opener);
         },
+        requestDrawerRebuild() {
+          drawer.requestRebuild();
+        },
       },
       bus,
       server,

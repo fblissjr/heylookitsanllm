@@ -13,6 +13,7 @@ const NOOP_SHELL = Object.freeze({
   setBusy() {},
   registerDrawer() { return () => {}; },
   openDrawer() {},
+  requestDrawerRebuild() {},
 });
 
 const NOOP_BUS = Object.freeze({

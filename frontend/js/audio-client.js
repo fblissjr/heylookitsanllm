@@ -478,9 +478,36 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
 // Streaming 24 kHz PCM16LE player with instant cooperative barge-in stop
 // ---------------------------------------------------------------------------
 
-export function createPcmStreamPlayer({ audioContextFactory } = {}) {
+export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 1500 } = {}) {
   let active = null; // { reqId, abort, sources, stopped }
   let sharedCtx = null;
+  let idleTimer = null;
+
+  function cancelIdleSuspend() {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function suspend() {
+    cancelIdleSuspend();
+    if (active || !sharedCtx || sharedCtx.state !== 'running') return;
+    try { sharedCtx.suspend?.().catch?.(() => {}); } catch { /* ignore */ }
+  }
+
+  function scheduleIdleSuspend() {
+    cancelIdleSuspend();
+    if (active || !sharedCtx || sharedCtx.state !== 'running') return;
+    if (!(idleSuspendMs > 0)) {
+      suspend();
+      return;
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      suspend();
+    }, idleSuspendMs);
+  }
 
   function ensureAudioContext() {
     if (sharedCtx && sharedCtx.state !== 'closed') return sharedCtx;
@@ -499,6 +526,7 @@ export function createPcmStreamPlayer({ audioContextFactory } = {}) {
    */
   function unlock() {
     try {
+      cancelIdleSuspend();
       const ctx = ensureAudioContext();
       if (!ctx) return false;
       if (ctx.state === 'suspended') {
@@ -530,10 +558,13 @@ export function createPcmStreamPlayer({ audioContextFactory } = {}) {
     if (sendCancel && cur.reqId) {
       cancelAudioRequest(cur.reqId);
     }
+    scheduleIdleSuspend();
   }
 
   function dispose() {
+    cancelIdleSuspend();
     stop({ sendCancel: true });
+    cancelIdleSuspend();
     if (sharedCtx) {
       const ctx = sharedCtx;
       sharedCtx = null;
@@ -549,6 +580,7 @@ export function createPcmStreamPlayer({ audioContextFactory } = {}) {
     onProgress,
   }) {
     stop({ sendCancel: true });
+    cancelIdleSuspend();
 
     const reqId = requestId();
     const abort = new AbortController();
@@ -681,6 +713,7 @@ export function createPcmStreamPlayer({ audioContextFactory } = {}) {
           try { src.stop(); } catch { /* ignore */ }
         }
         run.sources.clear();
+        scheduleIdleSuspend();
       }
     }
   }
@@ -689,6 +722,7 @@ export function createPcmStreamPlayer({ audioContextFactory } = {}) {
     unlock,
     speak,
     stop,
+    suspend,
     dispose,
     isPlaying() { return active !== null; },
   };

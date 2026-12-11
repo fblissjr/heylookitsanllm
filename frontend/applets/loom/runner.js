@@ -90,7 +90,7 @@ export async function buildReticleCrop(mediaEntry, reticle) {
   };
 }
 
-export function cancelServerRequest(reqId) {
+function cancelServerRequest(reqId) {
   if (!reqId) return Promise.resolve();
   return request('DELETE', `/v1/requests/${encodeURIComponent(reqId)}`).catch(() => null);
 }

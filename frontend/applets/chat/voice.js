@@ -17,13 +17,22 @@ import {
 
 export function initChatVoiceModels(ctx) {
   const s = ctx.state;
-  const bestStt = pickBestSttModel(s.sttModels);
+  const keepStt = s.voice.sttModelId && s.sttModels.some((m) => m.id === s.voice.sttModelId);
+  const bestStt = keepStt ? s.sttModels.find((m) => m.id === s.voice.sttModelId) : pickBestSttModel(s.sttModels);
   s.voice.sttModelId = bestStt?.id ?? null;
-  const bestTts = pickBestTtsModel(s.ttsModels, { preferVoiceCloning: true });
+
+  const keepTts = s.voice.ttsModelId && s.ttsModels.some((m) => m.id === s.voice.ttsModelId);
+  const bestTts = keepTts
+    ? s.ttsModels.find((m) => m.id === s.voice.ttsModelId)
+    : pickBestTtsModel(s.ttsModels, { preferVoiceCloning: true });
   s.voice.ttsModelId = bestTts?.id ?? null;
+
   if (bestTts) {
     const { builtin, registered } = listTtsVoices(bestTts);
-    s.voice.ttsVoice = builtin[0] ?? registered[0] ?? 'default';
+    const allVoices = [...builtin, ...registered];
+    if (!s.voice.ttsVoice || !allVoices.includes(s.voice.ttsVoice)) {
+      s.voice.ttsVoice = allVoices[0] ?? 'default';
+    }
   }
 }
 

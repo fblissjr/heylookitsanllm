@@ -231,6 +231,12 @@ export default createApplet({
       },
     });
 
+    ctx.onHide(() => {
+      if (ctx.state.micRecorder) cancelChatRecording(ctx);
+      if (ctx.state.ttsPlayer && !ctx.state.ttsPlayer.isPlaying()) {
+        ctx.state.ttsPlayer.suspend();
+      }
+    });
     ctx.onResume(ctx.guard(() => refreshAfterResume(ctx)));
     ctx.onTeardown(() => stopRemoteWatch(ctx));
 
@@ -246,11 +252,7 @@ export default createApplet({
     ]);
     if (!ctx.alive) return;
 
-    const allModels = modelsList ?? [];
-    s.models = allModels.filter((m) => !m.engine?.embedding && !m.engine?.audio);
-    s.sttModels = allModels.filter(isSttModel);
-    s.ttsModels = allModels.filter(isTtsModel);
-    initChatVoiceModels(ctx);
+    applyServedModels(ctx, modelsList ?? []);
     s.conversations = convList.conversations ?? [];
     fillModelSelect(ctx);
     s.committedModelId = s.modelSelect.value || null;
@@ -291,6 +293,7 @@ export default createApplet({
     if (!wasActive) {
       await Promise.all([
         refreshAfterResume(ctx),
+        refreshServedModels(ctx),
         refreshLoadedIds(ctx),
       ]);
       if (!ctx.alive) return;
@@ -300,6 +303,33 @@ export default createApplet({
     }
   },
 });
+
+function applyServedModels(ctx, modelsList) {
+  const s = ctx.state;
+  const allModels = Array.isArray(modelsList) ? modelsList : [];
+  s.models = allModels.filter((m) => !m.engine?.embedding && !m.engine?.audio);
+  s.sttModels = allModels.filter(isSttModel);
+  s.ttsModels = allModels.filter(isTtsModel);
+  initChatVoiceModels(ctx);
+}
+
+async function refreshServedModels(ctx) {
+  const s = ctx.state;
+  let modelsList;
+  try {
+    modelsList = await ctx.server.getModels({ signal: ctx.signal });
+  } catch {
+    return;
+  }
+  if (!ctx.alive) return;
+  applyServedModels(ctx, modelsList);
+  fillModelSelect(ctx);
+  if (s.modelSelect.value) s.committedModelId = s.modelSelect.value;
+  refreshThinkBtn(ctx);
+  refreshAttachBtn(ctx);
+  refreshMicBtn(ctx);
+  ctx.shell.requestDrawerRebuild();
+}
 
 function applyChatHandoff(ctx, intent) {
   const s = ctx.state;

@@ -1971,6 +1971,8 @@ export default createApplet({
         if (!captureModels.length) {
           captureModelSel.append(createEl('option', { value: '' }, ['No resident MLX model loaded']));
           captureModelSel.disabled = true;
+          captureThinkWrap.hidden = true;
+          captureThinkSel.value = '';
           captureEffortWrap.hidden = true;
           captureSubmitBtn.disabled = true;
           renderResidencyBanner();

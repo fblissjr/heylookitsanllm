@@ -91,10 +91,7 @@ export default createPage({
 
     ctx.onTeardown(() => {
       s.player?.dispose?.();
-      if (s.recTimer) clearInterval(s.recTimer);
-      s.recorder?.cancel?.();
-      if (s.voiceRecTimer) clearInterval(s.voiceRecTimer);
-      s.voiceRecorder?.cancel?.();
+      cancelActiveRecorders();
       s.sttAbort?.abort();
       if (s.sttReqId) cancelAudioRequest(s.sttReqId);
       s.wavAbort?.abort();
@@ -866,10 +863,10 @@ export default createPage({
 
     // ---- Model discovery ---------------------------------------------------
 
-    async function refreshModels({ preserveSelection = false } = {}) {
+    async function refreshModels({ preserveSelection = false, force = preserveSelection } = {}) {
       const prevTts = ttsModelSelect.value;
       const prevStt = sttModelSelect.value;
-      const all = await ctx.server.getModels({ force: preserveSelection, signal: ctx.signal });
+      const all = await ctx.server.getModels({ force, signal: ctx.signal });
       if (!ctx.alive) return;
       s.ttsModels = all.filter(isTtsModel);
       s.sttModels = all.filter(isSttModel);
@@ -932,6 +929,44 @@ export default createPage({
         : (s.ttsModels.length ? 'tts' : 'stt');
       setMode(initialMode);
     }
+
+    function cancelActiveRecorders() {
+      if (s.recTimer) {
+        clearInterval(s.recTimer);
+        s.recTimer = null;
+      }
+      if (s.recorder) {
+        const rec = s.recorder;
+        s.recorder = null;
+        rec.cancel?.();
+        sttRecBtn.setAttribute('aria-pressed', 'false');
+        sttRecBtn.classList.remove('btn--recording');
+        sttRecBtn.textContent = 'Record mic';
+      }
+      if (s.voiceRecTimer) {
+        clearInterval(s.voiceRecTimer);
+        s.voiceRecTimer = null;
+      }
+      if (s.voiceRecorder) {
+        const rec = s.voiceRecorder;
+        s.voiceRecorder = null;
+        rec.cancel?.();
+        voiceRecBtn.setAttribute('aria-pressed', 'false');
+        voiceRecBtn.classList.remove('btn--recording');
+        voiceRecBtn.textContent = 'Record 5–10s sample';
+      }
+    }
+
+    ctx.onSuspend(() => {
+      cancelActiveRecorders();
+    });
+    ctx.onHide(() => {
+      cancelActiveRecorders();
+      if (!s.player.isPlaying()) s.player.suspend();
+    });
+    ctx.onActivate((_ctx, _intent, { wasActive = false } = {}) => {
+      if (!wasActive) refreshModels({ preserveSelection: true, force: false }).catch(() => {});
+    });
 
     try {
       await refreshModels();

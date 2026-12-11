@@ -137,7 +137,7 @@ export const FROZEN_TUPLE_PREFIX = Object.freeze([
 
 // Rotating tail pool: 3 rows sampled & shuffled per roll to kill recency bias
 // without busting the frozen 12-row KV prefix above.
-export const ROTATING_TUPLE_TAIL_POOL = Object.freeze([
+const ROTATING_TUPLE_TAIL_POOL = Object.freeze([
   "{'form': 'radio astronomy log', 'era': '1977', 'tone': 'clinical', 'seed': '03:14 UTC — Feed horn 2 drifted 0.4 dB right as the slewing brake engaged, and the strip chart recorded a narrowband carrier at'}",
   "{'form': 'salvage insurance claim', 'era': '1953', 'tone': 'litigious', 'seed': 'Claimant asserts the crate was stowed above the waterline prior to the gale off Cape Flattery, yet salt crystallization along the brass hinges indicates'}",
   "{'form': 'watchmaker bench note', 'era': '1938', 'tone': 'meticulous', 'seed': 'Mainspring barrel shows two prior punch marks from Zurich, neither dated; escapement wheel tooth 11 has been hand-filed down to compensate for'}",
@@ -364,7 +364,7 @@ function dataUrlToBase64Parts(dataUrl, fallbackMediaType = 'image/jpeg') {
 
 const CIRCLED_NUMS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
 
-export function collectPathVisuals(weave, path, extraImages = []) {
+function collectPathVisuals(weave, path, extraImages = []) {
   const imageBlocks = [];
   const reticleNotes = [];
   const roleNotes = [];

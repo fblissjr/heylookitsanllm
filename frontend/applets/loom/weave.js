@@ -1,8 +1,8 @@
 // Pure headless tree model for /loom multimodal weaves.
 // Zero DOM and zero browser-storage dependencies so unit tests run directly in Node.
 
-export const WEAVE_VERSION = 1;
-export const MAX_RETICLES_PER_IMAGE = 9;
+const WEAVE_VERSION = 1;
+const MAX_RETICLES_PER_IMAGE = 9;
 
 const SAFE_IMAGE_DATA_URL_RE =
   /^data:image\/(png|jpe?g|webp|gif|avif|heic|heif);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -263,7 +263,7 @@ export function removeReticle(weave, nodeId, blobRef, pinNumber) {
   return true;
 }
 
-export function clearReticles(weave, nodeId, blobRef) {
+function clearReticles(weave, nodeId, blobRef) {
   const node = weave.nodes[nodeId];
   if (!node) return false;
   const block = node.blocks.find((b) => b.type === 'image' && b.blobRef === blobRef);
@@ -451,7 +451,7 @@ export function deleteSubtree(weave, nodeId) {
   return true;
 }
 
-export function pruneUnusedMedia(weave) {
+function pruneUnusedMedia(weave) {
   const referenced = new Set();
   for (const node of Object.values(weave.nodes)) {
     for (const block of node.blocks || []) {

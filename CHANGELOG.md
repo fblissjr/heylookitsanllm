@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.385] - 2026-12-10
+
+Sync `keepAlive` applets with `ctx.server` on reactivation, release idle iOS audio/mic hardware on suspend/hide, and tighten internal Loom exports (`frontend/core/{shell,applet}.js`, `frontend/applets/chat/{index,voice}.js`, `frontend/applets/loom/{index,runner,substrates,weave}.js`, `frontend/applets/anatomy/index.js`, `frontend/js/{audio-client,pages/audio}.js`, `tests/e2e/audio-client.test.mjs`):
+- Exposed `ctx.shell.requestDrawerRebuild()` on the shell host and synced served model lists from `ctx.server.getModels()` on `activate()` across all three `keepAlive` applets (`Chat`, `Loom`, and `Audio`) while preserving active voice/model selections in `initChatVoiceModels`, so newly scanned models or edited `model.heylook.toml` defaults appear immediately without a page reload.
+- Fixed two iPhone Safari battery drains in `keepAlive` audio paths: `createPcmStreamPlayer` now suspends its idle unlocked `AudioContext` (`idleSuspendMs = 1500` after playback/stop, immediately via `suspend()` on `ctx.onHide()`) and auto-resumes on the next `speak()`, and `audio.js` / `chat/index.js` cancel active mic recorders and `150ms` timers on `onSuspend` and `onHide`.
+- Hid `capture-thinking-wrap` in Anatomy's Live Capture modal when no MLX model is loaded and removed the 7 internal-only `export` keywords in `frontend/applets/loom/{runner,substrates,weave}.js` (`0` unused exports across `frontend/core/` and `frontend/applets/`). Verified with 57/57 Node unit tests, 114/114 frontend guard pytest tests, and 45/45 Chrome CDP E2E checks.
+
 ## [2.0.384] - 2026-12-10
 
 Fix live Anatomy router/template detection, remove hardcoded thinking overrides, add armed capture deletion, sync all pages with `ctx.server`, and prune dead singleton/CSS shims (`src/heylook_llm/applets/{anatomy_api,anatomy_capture}.py`, `frontend/applets/anatomy/index.js`, `frontend/applets/chat/{attachments,stream,thread,voice}.js`, `frontend/applets/chat/chat.css`, `frontend/core/ui/settings-panel.js`, `frontend/js/{settings,preset-bar}.js`, `frontend/js/pages/{models,audio,presets}.js`, `frontend/css/{primitives,app}.css`, `docs/wiki/frontend_core.md`, `.agents/skills/steering-anatomy/SKILL.md`, `tests/`):
