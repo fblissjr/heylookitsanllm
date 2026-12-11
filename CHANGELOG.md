@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.415] - 2026-12-11
+
+Embeddings: move MLX OOM cache clear onto the pinned worker thread under `_gen_gate` (`src/heylook_llm/providers/base.py`, `src/heylook_llm/embeddings_api.py`, `tests/contract/test_embeddings.py`, `tests/unit/test_coreai_embeddings.py`).
+- **Metal thread-safety:** `clear_mlx_cache_best_effort()` on MLX `/v1/embeddings` OOM now runs inside `BaseProvider.embed`'s `except` block on the pinned MLX worker thread **before** releasing `_gen_gate` (matching `mlx_provider.py`'s teardown invariant), rather than on the asyncio event loop after the gate was released.
+- **CoreAI ANE isolation:** ANE embedding OOMs (`AudioWorkerError`) return retryable HTTP `503` + `Retry-After: 2` without sweeping Python's MLX allocator from the event loop while a resident MLX LLM may be mid-decode.
+- **Tests:** pinned thread identity, `_gen_gate.busy`, and `active_generations > 0` during MLX OOM cleanup in `tests/contract/test_embeddings.py` and verified zero MLX cache clear on CoreAI ANE OOM in `tests/unit/test_coreai_embeddings.py` (`45 passed`).
+
 ## [2.0.414] - 2026-12-11
 
 Frontend & auth bug batch (`FB-35`, `FB-36`, `FB-39`, `FB-44`, `FB-50`, `FB-57`, `FB-59`, `FB-67`, `FB-68`, `FB-70`):

@@ -108,14 +108,28 @@ def test_limits_reported_to_clients_are_the_ones_the_schema_enforces(tmp_path):
 
 
 def test_oom_on_mlx_embeddings_clears_cache_and_returns_retryable_503(embedding_client):
+    import threading
     client, provider = embedding_client
+    clear_state: list[tuple[bool, int, int]] = []
+    worker_tid: list[int] = []
+
+    def fail_on_worker(*args, **kwargs):
+        worker_tid.append(threading.get_ident())
+        raise MemoryError("Metal out of memory")
+
+    def record_clear():
+        clear_state.append((provider._gen_gate.busy, provider.active_generations, threading.get_ident()))
+
     with (
-        patch("heylook_llm.providers.mlx_embeddings.embed", side_effect=MemoryError("Metal out of memory")),
-        patch("heylook_llm.embeddings_api.clear_mlx_cache_best_effort") as mock_clear,
+        patch("heylook_llm.providers.mlx_embeddings.embed", side_effect=fail_on_worker),
+        patch("heylook_llm.providers.common.embedding.clear_mlx_cache_best_effort", side_effect=record_clear),
     ):
         response = client.post("/v1/embeddings", json={"model": "embed", "input": "hello"})
     assert response.status_code == 503, response.text
     assert response.headers.get("Retry-After") == "2"
     assert "cache cleared" in response.json()["detail"].lower()
-    mock_clear.assert_called_once()
+    # Must run on the pinned worker thread while holding _gen_gate and active_generations > 0.
+    assert len(clear_state) == 1
+    gate_busy, active_count, clear_tid = clear_state[0]
+    assert gate_busy is True and active_count > 0 and clear_tid == worker_tid[0]
     assert not provider._gen_gate.busy and provider.active_generations == 0

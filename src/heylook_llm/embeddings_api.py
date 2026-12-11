@@ -11,7 +11,7 @@ from .embedding_models import embedding_info, is_coreai_embedding
 from .capabilities import config_dict
 from .providers.abort import AbortEvent
 from .providers.base import InvalidGenerationRequest
-from .providers.common.embedding import clear_mlx_cache_best_effort, is_oom_error
+from .providers.common.embedding import is_oom_error
 from .providers.common.generation_gate import GenerationCancelled, ModelBusyError
 from .request_registry import resolve_request_id, track_request
 from .schema.embeddings import EmbeddingRequest, EmbeddingResult
@@ -116,11 +116,12 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
                 )
         except AudioWorkerError as exc:
             if is_oom_error(exc):
-                clear_mlx_cache_best_effort()
-                logging.warning("embeddings %s (coreai-ane): OOM detected, cleared cache: %s", request_id, exc.detail)
+                # Do not sweep Python's MLX Metal cache from the asyncio event loop
+                # while a resident MLX LLM may be mid-decode in another thread.
+                logging.warning("embeddings %s (coreai-ane): OOM detected: %s", request_id, exc.detail)
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Memory exhausted during embedding; cache cleared, retry: {exc.detail}",
+                    detail=f"Memory exhausted during ANE embedding; retry: {exc.detail}",
                     headers={"Retry-After": "2"},
                 ) from exc
             status = 409 if exc.status_code == 499 else exc.status_code
@@ -211,8 +212,9 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         raise
     except Exception as exc:
         if is_oom_error(exc):
-            clear_mlx_cache_best_effort()
-            logging.warning("embeddings %s: OOM detected, cleared MLX cache: %s", request_id, exc)
+            # MLX allocator cleanup already ran on the pinned worker thread under
+            # _gen_gate inside BaseProvider.embed before releasing the gate.
+            logging.warning("embeddings %s: OOM detected (cache cleared on worker): %s", request_id, exc)
             raise HTTPException(
                 status_code=503,
                 detail=f"Memory exhausted during embedding; cache cleared, retry: {exc}",

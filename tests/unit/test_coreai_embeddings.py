@@ -652,12 +652,13 @@ def test_tier2_vision_tokens_audio_windows_and_oom_503_on_ane(tmp_path: Path):
         "seconds": 10.0, "stride": 5.0,
     }
 
-    # Transient OOM from worker -> clears MLX cache and returns retryable 503 with Retry-After.
+    # Transient OOM from ANE worker -> returns retryable 503 with Retry-After
+    # without touching Python's MLX allocator from the asyncio event loop.
     mock_coreai.embed = AsyncMock(
         side_effect=AudioWorkerError(500, "kMTLCommandBufferErrorOutOfMemory while running ANE")
     )
-    with patch("heylook_llm.embeddings_api.clear_mlx_cache_best_effort") as mock_clear:
+    with patch("heylook_llm.providers.common.embedding.clear_mlx_cache_best_effort") as mock_clear:
         r503 = client.post("/v1/embeddings", json={"model": ane_dir.name, "input": "hi"})
     assert r503.status_code == 503
     assert r503.headers.get("Retry-After") == "2"
-    mock_clear.assert_called_once()
+    mock_clear.assert_not_called()

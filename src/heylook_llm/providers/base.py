@@ -406,7 +406,13 @@ class BaseProvider(ABC):
 
     def embed(self, request, abort_event=None):
         """Execute one bounded embedding request under the existing GPU gate."""
-        from .common.embedding import check_cancel, resolved_items, finish
+        from .common.embedding import (
+            check_cancel,
+            clear_mlx_cache_best_effort,
+            finish,
+            is_oom_error,
+            resolved_items,
+        )
         if not self.embedding:
             raise InvalidGenerationRequest(f"{self.model_id} is not a supported embedding model")
         if request.dimensions is not None and request.dimensions not in self.embedding["dimensions"]:
@@ -435,6 +441,13 @@ class BaseProvider(ABC):
                         from .gguf_embeddings import embed
                         vectors, tokens = embed(self, items, abort_event)
                     return finish(request, self.embedding, vectors, tokens)
+            except Exception as exc:
+                # Sweep MLX's Metal allocator on the pinned worker thread BEFORE
+                # releasing _gen_gate so cleanup completes before the next waiter
+                # enters (matches mlx_provider.py's teardown invariant).
+                if self.provider_name == "mlx" and is_oom_error(exc):
+                    clear_mlx_cache_best_effort()
+                raise
             finally:
                 self._gen_gate.release()
 
