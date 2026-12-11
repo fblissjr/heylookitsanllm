@@ -622,6 +622,76 @@ def _attention_looks_compatible(attn) -> bool:
     return True
 
 
+def _try_fuse_attention_qkv(attn) -> bool:
+    """Concatenate sibling bias-free QuantizedLinear Q/K(/V) weights into one buffer.
+
+    Re-points each child projection's ``weight``, ``scales``, and ``biases`` to
+    zero-copy slices of the fused buffer so peak weight memory stays flat while
+    ``shared_kv is None`` runs a single ``mx.quantized_matmul`` instead of 2-3.
+    """
+    if getattr(attn, "kv_shared_only", False) or not hasattr(attn, "k_proj"):
+        return False
+    mods = (
+        (attn.q_proj, attn.k_proj)
+        if getattr(attn, "use_k_eq_v", False)
+        else (attn.q_proj, attn.k_proj, getattr(attn, "v_proj", None))
+    )
+    if any(m is None for m in mods):
+        return False
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    if not all(isinstance(m, nn.QuantizedLinear) and not _has_additive_bias(m) for m in mods):
+        return False
+    bits0 = getattr(mods[0], "bits", None)
+    gs0 = getattr(mods[0], "group_size", None)
+    mode0 = getattr(mods[0], "mode", None)
+    if bits0 is None or gs0 is None or mode0 is None:
+        return False
+    if any(
+        getattr(m, "bits", None) != bits0
+        or getattr(m, "group_size", None) != gs0
+        or getattr(m, "mode", None) != mode0
+        for m in mods[1:]
+    ):
+        return False
+    weights = [getattr(m, "weight", None) for m in mods]
+    scales = [getattr(m, "scales", None) for m in mods]
+    biases = [getattr(m, "biases", None) for m in mods]
+    if any(w is None or s is None or getattr(w, "ndim", 0) != 2 or getattr(s, "ndim", 0) != 2 for w, s in zip(weights, scales)):
+        return False
+    has_biases = all(b is not None and getattr(b, "ndim", 0) == 2 for b in biases)
+    if not has_biases and any(b is not None for b in biases):
+        return False
+    in_cols = int(weights[0].shape[1])
+    if any(int(w.shape[1]) != in_cols for w in weights[1:]):
+        return False
+
+    fw = mx.concatenate(weights, axis=0)
+    fs = mx.concatenate(scales, axis=0)
+    fb = mx.concatenate(biases, axis=0) if has_biases else None
+    if fb is not None:
+        mx.eval(fw, fs, fb)
+    else:
+        mx.eval(fw, fs)
+
+    splits = []
+    offset = 0
+    for idx, m in enumerate(mods):
+        rows = int(weights[idx].shape[0])
+        m.weight = fw[offset : offset + rows]
+        m.scales = fs[offset : offset + rows]
+        if fb is not None:
+            m.biases = fb[offset : offset + rows]
+        offset += rows
+        if idx < len(mods) - 1:
+            splits.append(offset)
+
+    attn._heylook_qkv_fused = (fw, fs, fb, tuple(splits), int(gs0), int(bits0), str(mode0))
+    return True
+
+
 def _bind_attention_subclass(attn, *, window_size: Optional[int] = None) -> bool:
     if not _attention_looks_compatible(attn):
         return False
@@ -633,6 +703,8 @@ def _bind_attention_subclass(attn, *, window_size: Optional[int] = None) -> bool
         and window_size > 0
         else 0
     )
+    if not hasattr(attn, "_heylook_qkv_fused"):
+        _try_fuse_attention_qkv(attn)
     if getattr(attn, "_heylook_gemma4_attn", False):
         return True
 
@@ -653,23 +725,38 @@ def _bind_attention_subclass(attn, *, window_size: Optional[int] = None) -> bool
                 offset=None,
             ):
                 batch_size, seq_len, _ = x.shape
-                queries = self.q_proj(x).reshape(
-                    batch_size, seq_len, self.n_heads, self.head_dim
+                fused_qkv = (
+                    getattr(self, "_heylook_qkv_fused", None)
+                    if shared_kv is None
+                    else None
                 )
-                queries = self.q_norm(queries)
-
-                if shared_kv is not None:
-                    keys, values = shared_kv
-                else:
-                    keys = self.k_proj(x).reshape(
+                if fused_qkv is not None:
+                    fw, fs, fb, splits, gs, bits, mode = fused_qkv
+                    qkv = mx.quantized_matmul(
+                        x,
+                        fw,
+                        scales=fs,
+                        biases=fb,
+                        transpose=True,
+                        group_size=gs,
+                        bits=bits,
+                        mode=mode,
+                    )
+                    parts = mx.split(qkv, splits, axis=-1)
+                    queries = parts[0].reshape(
+                        batch_size, seq_len, self.n_heads, self.head_dim
+                    )
+                    queries = self.q_norm(queries)
+                    keys = parts[1].reshape(
                         batch_size, seq_len, self.n_kv_heads, self.head_dim
                     )
-                    if self.use_k_eq_v:
-                        values = keys
-                    else:
-                        values = self.v_proj(x).reshape(
+                    values = (
+                        keys
+                        if self.use_k_eq_v
+                        else parts[2].reshape(
                             batch_size, seq_len, self.n_kv_heads, self.head_dim
                         )
+                    )
                     offset = _scalar_rope_offset(cache)
 
                     keys = self.k_norm(keys).transpose(0, 2, 1, 3)
@@ -678,6 +765,32 @@ def _bind_attention_subclass(attn, *, window_size: Optional[int] = None) -> bool
                     values = self.v_norm(values).transpose(0, 2, 1, 3)
                     if cache is not None:
                         keys, values = cache.update_and_fetch(keys, values)
+                else:
+                    queries = self.q_proj(x).reshape(
+                        batch_size, seq_len, self.n_heads, self.head_dim
+                    )
+                    queries = self.q_norm(queries)
+
+                    if shared_kv is not None:
+                        keys, values = shared_kv
+                    else:
+                        keys = self.k_proj(x).reshape(
+                            batch_size, seq_len, self.n_kv_heads, self.head_dim
+                        )
+                        if self.use_k_eq_v:
+                            values = keys
+                        else:
+                            values = self.v_proj(x).reshape(
+                                batch_size, seq_len, self.n_kv_heads, self.head_dim
+                            )
+                        offset = _scalar_rope_offset(cache)
+
+                        keys = self.k_norm(keys).transpose(0, 2, 1, 3)
+                        keys = self.rope(keys, offset=offset)
+
+                        values = self.v_norm(values).transpose(0, 2, 1, 3)
+                        if cache is not None:
+                            keys, values = cache.update_and_fetch(keys, values)
 
                 queries = queries.transpose(0, 2, 1, 3)
                 queries = self.rope(queries, offset=offset)
@@ -1376,6 +1489,13 @@ def bind_gemma4_drafter(
                 )
                 if not callable(spec_probs):
                     spec_probs = None
+                sparse_spec_probs = (
+                    None
+                    if eff_greedy
+                    else getattr(sampler, "_heylook_sparse_spec_probs", None)
+                )
+                if not callable(sparse_spec_probs):
+                    sparse_spec_probs = None
 
                 for _ in range(block_size - 1):
                     tok_embed = self._input_embed(tok) * self._input_embed_scale
@@ -1411,7 +1531,31 @@ def bind_gemma4_drafter(
                             if self._lm_head_fn is not None
                             else self.model.embed_tokens.as_linear(h)
                         )
-                        if spec_probs is not None:
+                        if sparse_spec_probs is not None:
+                            flat_logits = logits[:, 0, :]
+                            sparse = sparse_spec_probs(
+                                flat_logits, already_logprobs=False
+                            )
+                            if sparse is not None:
+                                from .samplers import SparseDraftProbs
+
+                                q_idx, q_p, q_scaled = sparse
+                                local = mx.random.categorical(q_scaled)
+                                tok = mx.take_along_axis(
+                                    q_idx, local[..., None], axis=-1
+                                ).astype(token_dtype)
+                                q_rows.append(
+                                    SparseDraftProbs(q_idx, q_p, int(flat_logits.shape[-1]))
+                                )
+                            else:
+                                q_p, q_scaled = spec_probs(
+                                    flat_logits, already_logprobs=False
+                                )
+                                tok = mx.random.categorical(q_scaled)[:, None].astype(
+                                    token_dtype
+                                )
+                                q_rows.append(q_p)
+                        elif spec_probs is not None:
                             q_p, q_scaled = spec_probs(
                                 logits[:, 0, :], already_logprobs=False
                             )
@@ -1425,9 +1569,11 @@ def bind_gemma4_drafter(
 
                 out_toks = mx.concatenate(tokens, axis=1)
                 if q_rows:
-                    q_mat = mx.concatenate(q_rows, axis=0)
-                    mx.async_eval(q_mat)
-                    sampler._heylook_pending_draft = (out_toks, q_mat)
+                    from .samplers import stack_captured_q
+
+                    q_mat = stack_captured_q(q_rows)
+                    if q_mat is not None:
+                        sampler._heylook_pending_draft = (out_toks, q_mat)
                 return out_toks
 
         _HeylookGemma4DraftModel.__name__ = base_cls.__name__

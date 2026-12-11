@@ -158,3 +158,106 @@ class TestTemperatureBeforeTruncation:
         open_s, _ = build({"temperature": 1.0, "top_p": 1.0, "min_p": 0.0, "top_k": 50})
         p_open, _ = open_s._heylook_spec_probs(logits, already_logprobs=False)
         assert all(v > 0.0 for v in p_open[0].tolist())
+
+
+class TestSparseTopKSamplerAndLeviathan:
+    """Exact sparse top-K truncation and O(K^2) Leviathan verification parity."""
+
+    @pytest.mark.parametrize(
+        "temp,top_p,min_p,top_k",
+        [
+            (1.0, 0.95, 0.0, 8),
+            (1.0, 0.95, 0.05, 8),
+            (1.4, 0.9, 0.02, 6),
+            (0.4, 1.0, 0.0, 5),
+            (1.0, 0.5, 0.0, 4),
+        ],
+    )
+    def test_sparse_top_k_matches_full_vocab_truncation_exactly(
+        self, temp, top_p, min_p, top_k
+    ):
+        from mlx_vlm.sample_utils import apply_min_p, apply_top_k, apply_top_p
+        from heylook_llm.providers.common.samplers import build
+
+        mx.random.seed(99)
+        logits = mx.random.normal((3, 64), dtype=mx.float32) * 2.5
+        logits = logits.at[:, :4].add(mx.array([6.0, 5.5, 5.0, 4.5], dtype=mx.float32))
+        mx.eval(logits)
+
+        # Reference dense pipeline: temp -> logsumexp -> top_p -> min_p -> top_k
+        ref = logits * (1.0 / temp)
+        if 0.0 < top_p < 1.0:
+            ref = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
+            ref = apply_top_p(ref, top_p)
+        if min_p != 0.0:
+            ref = apply_min_p(ref, min_p, 1)
+        ref = apply_top_k(ref, top_k)
+        ref_probs = mx.softmax(ref, axis=-1)
+
+        sampler, _ = build(
+            {"temperature": temp, "top_p": top_p, "min_p": min_p, "top_k": top_k}
+        )
+        assert callable(getattr(sampler, "_heylook_sparse_spec_probs", None))
+
+        p_dense, _ = sampler._heylook_spec_probs(logits, already_logprobs=False)
+        s_idx, s_probs, _ = sampler._heylook_sparse_spec_probs(
+            logits, already_logprobs=False
+        )
+        reconstructed = mx.put_along_axis(
+            mx.zeros_like(ref_probs), s_idx, s_probs, axis=-1
+        )
+        mx.eval(ref_probs, p_dense, reconstructed)
+
+        assert float(mx.max(mx.abs(ref_probs - p_dense)).item()) < 1e-6
+        assert float(mx.max(mx.abs(ref_probs - reconstructed)).item()) < 1e-6
+
+    def test_leviathan_verify_sparse_matches_dense_accept_and_residual(self):
+        from heylook_llm.providers.common.samplers import (
+            SparseDraftProbs,
+            build,
+            leviathan_verify_sparse,
+            stack_captured_q,
+        )
+
+        sampler, _ = build({"temperature": 1.0, "top_p": 0.95, "min_p": 0.0, "top_k": 4})
+        # 2 draft steps + 1 bonus position, vocab=16
+        mx.random.seed(7)
+        d0 = mx.array([[5.0, 4.0, 3.0, 2.0] + [-5.0] * 12], dtype=mx.float32)
+        d1 = mx.array([[-5.0] * 4 + [6.0, 4.0, 2.0, 1.0] + [-5.0] * 8], dtype=mx.float32)
+        q_rows = []
+        for row in (d0, d1):
+            qi, qp, _ = sampler._heylook_sparse_spec_probs(row, already_logprobs=False)
+            q_rows.append(SparseDraftProbs(qi, qp, 16))
+        q_stacked = stack_captured_q(q_rows)
+        assert isinstance(q_stacked, SparseDraftProbs)
+        assert q_stacked.shape == (2, 16)
+
+        # Target matches d0 on pos 0, disagrees completely on pos 1 (tokens 8..11)
+        target_logits = mx.array(
+            [
+                [5.0, 4.0, 3.0, 2.0] + [-5.0] * 12,
+                [-5.0] * 8 + [7.0, 6.0, 5.0, 4.0] + [-5.0] * 4,
+                [-5.0] * 12 + [9.0, 1.0, 0.0, -1.0],
+            ],
+            dtype=mx.float32,
+        )
+        p_idx, p_val, _ = sampler._heylook_sparse_spec_probs(
+            target_logits, already_logprobs=False
+        )
+        proposals = mx.array([0, 4], dtype=mx.int32)
+        acc_idx, bonus = leviathan_verify_sparse(proposals, p_idx, p_val, q_stacked)
+        mx.eval(acc_idx, bonus)
+        # Pos 0 has p==q -> always accepted; pos 1 has p(4)==0 -> always rejected,
+        # bonus must come from target pos 1 support {8, 9, 10, 11}.
+        assert int(acc_idx.item()) == 1
+        assert int(bonus.item()) in {8, 9, 10, 11}
+
+        # When both draft tokens are accepted (identical distributions), bonus comes from row 2 ({12..15})
+        target_agree = mx.concatenate([d0, d1, target_logits[2:3]], axis=0)
+        p_idx2, p_val2, _ = sampler._heylook_sparse_spec_probs(
+            target_agree, already_logprobs=False
+        )
+        acc2, bonus2 = leviathan_verify_sparse(proposals, p_idx2, p_val2, q_stacked)
+        mx.eval(acc2, bonus2)
+        assert int(acc2.item()) == 2
+        assert int(bonus2.item()) in {12, 13, 14, 15}

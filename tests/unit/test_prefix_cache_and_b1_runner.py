@@ -2754,5 +2754,147 @@ def test_b1_runner_populates_spec_report_drafted_rounds_and_hist_wire_neutral(mo
     assert wire["draft_share"] == pytest.approx(2 / 6)
 
 
+@pytest.mark.unit
+def test_gemma4_qkv_load_time_fusion_bit_exact_and_shared_kv_safe():
+    """Load-time Q/K(/V) fusion on Gemma 4 quantized Attention is bit-exact and preserves shared_kv."""
+    import copy
+    import mlx.nn as nn
+    from mlx_vlm.models.cache import KVCache, RotatingKVCache
+    from mlx_vlm.models.gemma4.config import TextConfig
+    from mlx_vlm.models.gemma4.language import LanguageModel
+    from heylook_llm.providers.common.gemma4_runtime import bind_gemma4_runtime
+
+    mx.random.seed(31)
+    cfg = TextConfig(
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=1,
+        head_dim=32,
+        global_head_dim=32,
+        vocab_size=64,
+        hidden_size_per_layer_input=0,
+        sliding_window=8,
+        sliding_window_pattern=2,
+        num_kv_shared_layers=0,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+        rope_parameters={
+            "sliding_attention": {"rope_theta": 10000.0},
+            "full_attention": {"rope_theta": 10000.0},
+        },
+        final_logit_softcapping=30.0,
+    )
+    lm_up = LanguageModel(cfg)
+    nn.quantize(lm_up, group_size=32, bits=4)
+    mx.eval(lm_up.parameters())
+    lm_bd = copy.deepcopy(lm_up)
+    mx.eval(lm_bd.parameters())
+
+    assert bind_gemma4_runtime(SimpleNamespace(language_model=lm_bd)) is True
+    for layer in lm_bd.model.layers:
+        assert hasattr(layer.self_attn, "_heylook_qkv_fused")
+
+    # Verify bit-exact parity across T=1 and T=4 (MTP verify) on both sliding (Q+K+V) and full (Q+K).
+    for seq_len in (1, 4):
+        x = mx.random.normal((1, seq_len, 64), dtype=mx.float32)
+        mx.eval(x)
+        for idx in (0, 1):
+            c_up = RotatingKVCache(8, keep=0) if idx == 0 else KVCache()
+            c_bd = RotatingKVCache(8, keep=0) if idx == 0 else KVCache()
+            mask = None if seq_len == 1 else "causal"
+            o_up, kv_up, _ = lm_up.model.layers[idx].self_attn(x, mask=mask, cache=c_up)
+            o_bd, kv_bd, _ = lm_bd.model.layers[idx].self_attn(x, mask=mask, cache=c_bd)
+            mx.eval(o_up, o_bd, kv_up[0], kv_bd[0], kv_up[1], kv_bd[1])
+            assert float(mx.max(mx.abs(o_up - o_bd)).item()) < 1e-5
+            assert float(mx.max(mx.abs(kv_up[0] - kv_bd[0])).item()) < 1e-5
+            assert float(mx.max(mx.abs(kv_up[1] - kv_bd[1])).item()) < 1e-5
+
+            # Also verify shared_kv path still runs cleanly through sliced q_proj.
+            o_sh_up, _, _ = lm_up.model.layers[idx].self_attn(x, mask=None, shared_kv=kv_up, offset=seq_len)
+            o_sh_bd, _, _ = lm_bd.model.layers[idx].self_attn(x, mask=None, shared_kv=kv_bd, offset=seq_len)
+            mx.eval(o_sh_up, o_sh_bd)
+            assert float(mx.max(mx.abs(o_sh_up - o_sh_bd)).item()) < 1e-5
+
+
+@pytest.mark.unit
+def test_b1_runner_non_rope_media_suffix_only_skips_vision_and_reports_cached_images():
+    """Pure-text suffix after a cached image prefix on non-MRoPE VLMs (Gemma 4) skips pixel_values."""
+    from mlx_vlm.models.base import InputEmbeddingsFeatures
+
+    model, _ = _make_toy_vlm(vocab_size=32, window_size=8)
+    model.config = SimpleNamespace(image_token_id=29)
+    embed_calls: list[tuple[int, bool]] = []
+    orig_get_emb = model.get_input_embeddings
+
+    def _spy_embed(input_ids, pixel_values=None, **kwargs):
+        embed_calls.append((int(input_ids.shape[1]), pixel_values is not None))
+        return orig_get_emb(input_ids, pixel_values, **kwargs)
+
+    model.get_input_embeddings = _spy_embed
+
+    apc = _make_fake_apc()
+    # Turn 1: prompt containing an image span [29, 29] + text [3, 4]
+    ids1 = mx.array([[1, 29, 29, 3, 4]], dtype=mx.int32)
+    raw1 = {
+        "input_ids": ids1,
+        "pixel_values": mx.ones((1, 4, 4, 3), dtype=mx.float32),
+        "image_position_ids": mx.zeros((1, 2, 2), dtype=mx.int32),
+        "mm_token_type_ids": mx.array([[0, 1, 1, 0, 0]], dtype=mx.int32),
+    }
+    list(
+        vlm_engine.generate(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=ids1,
+            raw_inputs=raw1,
+            sampler=None,
+            processors=[],
+            stop_tokens=[31],
+            max_tokens=2,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+            embed_extras={"_image_key": "img-key-1", "_per_image_keys": ("img-key-1",)},
+        )
+    )
+    assert embed_calls[-1] == (5, True)
+
+    # Turn 2: same image prefix + new pure-text follow-up tokens [5, 6]
+    embed_calls.clear()
+    ids2 = mx.array([[1, 29, 29, 3, 4, 5, 6]], dtype=mx.int32)
+    raw2 = {
+        "input_ids": ids2,
+        "pixel_values": mx.ones((1, 4, 4, 3), dtype=mx.float32),
+        "image_position_ids": mx.zeros((1, 2, 2), dtype=mx.int32),
+        "mm_token_type_ids": mx.array([[0, 1, 1, 0, 0, 0, 0]], dtype=mx.int32),
+    }
+    chunks2 = list(
+        vlm_engine.generate(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=ids2,
+            raw_inputs=raw2,
+            sampler=None,
+            processors=[],
+            stop_tokens=[31],
+            max_tokens=2,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+            embed_extras={"_image_key": "img-key-1", "_per_image_keys": ("img-key-1",)},
+        )
+    )
+    # Suffix-only embed ran on just the 2 new text tokens with pixel_values=None!
+    assert embed_calls == [(2, False)]
+    cache_rep = next((c.cache for c in reversed(chunks2) if c.cache is not None), None)
+    assert cache_rep is not None
+    assert cache_rep.vision_cached_images == 1
+    assert cache_rep.vision_total_images == 1
+
+
+
 
 

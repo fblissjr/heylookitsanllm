@@ -22,10 +22,97 @@ only direct callers (warmup, scripts) ever reach a fallback.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import mlx.core as mx
 from mlx_vlm.sample_utils import make_sampler, make_logits_processors
 
 from ...samplers import GLOBAL_SAMPLER_FLOOR
+
+
+@dataclass(frozen=True)
+class SparseDraftProbs:
+    """Compact top-K draft probability distribution for lossless Leviathan sampling.
+
+    Stores only the ``K`` surviving token indices and probabilities per step
+    (shape ``(n_steps, K)``) instead of scattering into a full-vocab
+    ``(n_steps, V)`` float32 buffer.
+    """
+
+    indices: mx.array
+    probs: mx.array
+    vocab_size: int
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self.indices.shape[0]), int(self.vocab_size))
+
+
+def stack_captured_q(q_rows: list):
+    """Stack per-step captured draft distributions (dense arrays or SparseDraftProbs)."""
+    if not q_rows:
+        return None
+    if all(isinstance(r, SparseDraftProbs) for r in q_rows):
+        vocab = q_rows[0].vocab_size
+        if all(r.vocab_size == vocab for r in q_rows):
+            idx = mx.concatenate([r.indices for r in q_rows], axis=0)
+            probs = mx.concatenate([r.probs for r in q_rows], axis=0)
+            mx.async_eval(idx, probs)
+            return SparseDraftProbs(idx, probs, vocab)
+    dense_rows = []
+    for r in q_rows:
+        if isinstance(r, SparseDraftProbs):
+            row = mx.zeros((int(r.indices.shape[0]), r.vocab_size), dtype=r.probs.dtype)
+            row = mx.put_along_axis(row, r.indices, r.probs, axis=-1)
+            dense_rows.append(row)
+        else:
+            dense_rows.append(r)
+    q_mat = mx.concatenate(dense_rows, axis=0)
+    mx.async_eval(q_mat)
+    return q_mat
+
+
+def leviathan_verify_sparse(
+    proposals_1d: mx.array,
+    p_idx: mx.array,
+    p_val: mx.array,
+    q_sparse: SparseDraftProbs,
+) -> tuple[mx.array, mx.array]:
+    """Exact Leviathan rejection + residual bonus sampling on top-K support.
+
+    ``proposals_1d`` has shape ``(n_draft,)``; ``p_idx``/``p_val`` have shape
+    ``(n_draft + 1, K)``; ``q_sparse`` has shape ``(n_draft, K)``. Because
+    ``max(p(x) - q(x), 0) == 0`` wherever ``p(x) == 0``, the residual
+    distribution's support is always a subset of ``p_idx[acc_idx]``.
+    """
+    n_draft = int(proposals_1d.shape[0])
+    d1 = proposals_1d.astype(p_idx.dtype)
+    q_idx = q_sparse.indices.astype(p_idx.dtype)
+    q_val = q_sparse.probs
+    k_width = int(q_idx.shape[1])
+
+    p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
+    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_val, 0.0), axis=-1)
+    u = mx.random.uniform(shape=(n_draft,))
+    rej = (u * q_sel) >= p_sel
+    acc_idx = mx.argmax(mx.concatenate([rej, mx.array([True])]).astype(mx.int32))
+
+    p_row_idx = p_idx[acc_idx]
+    p_row_val = p_val[acc_idx]
+    q_idx_pad = mx.concatenate([q_idx, mx.zeros((1, k_width), dtype=q_idx.dtype)], axis=0)
+    q_val_pad = mx.concatenate([q_val, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_row_idx = q_idx_pad[acc_idx]
+    q_row_val = q_val_pad[acc_idx]
+
+    q_at_p = mx.sum(
+        mx.where(p_row_idx[:, None] == q_row_idx[None, :], q_row_val[None, :], 0.0),
+        axis=-1,
+    )
+    res = mx.maximum(p_row_val - q_at_p, 0.0)
+    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
+    local_bonus = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    bonus_tok = p_row_idx[local_bonus]
+    return acc_idx, bonus_tok
 
 
 def _apply_presence_penalty(logits: mx.array, tokens: mx.array, penalty: float) -> mx.array:
@@ -120,8 +207,47 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         use_top_p = 0.0 < top_p < 1.0
         use_min_p = min_p != 0.0
         use_top_k = top_k > 0
+        min_p_log = mx.log(mx.array(min_p, dtype=mx.float32)) if use_min_p else None
+
+        def _sparse_top_k(x: mx.array):
+            """Exact top-k/top-p/min-p truncation on only the top ``top_k`` tokens.
+
+            Mathematically identical to ``apply_top_p -> apply_min_p -> apply_top_k``
+            because ``top_p`` uses the full-vocab ``logsumexp`` while tokens outside
+            the top-k prefix would be masked to ``-inf`` by ``apply_top_k`` anyway.
+            Returns ``(sorted_idx, sorted_vals)`` of shape ``(..., top_k)`` without
+            sorting or allocating a full-vocab ``-inf`` array.
+            """
+            scaled = x.astype(mx.float32)
+            if inv_temp != 1.0:
+                scaled = scaled * inv_temp
+            log_z = mx.logsumexp(scaled, axis=-1, keepdims=True) if use_top_p else None
+            part_idx = mx.argpartition(-scaled, kth=top_k - 1, axis=-1)[..., :top_k]
+            top_vals = mx.take_along_axis(scaled, part_idx, axis=-1)
+            order = mx.argsort(top_vals, axis=-1)
+            sorted_idx = mx.take_along_axis(part_idx, order, axis=-1)
+            sorted_vals = mx.take_along_axis(top_vals, order, axis=-1)
+            if log_z is not None:
+                sorted_lp = sorted_vals - log_z
+                sorted_probs = mx.exp(sorted_lp)
+                mass_above = mx.cumsum(
+                    sorted_probs, axis=-1, reverse=True, inclusive=False
+                )
+                num_dropped = (mass_above >= top_p).sum(axis=-1, keepdims=True)
+                threshold = mx.take_along_axis(sorted_lp, num_dropped, axis=-1)
+                sorted_vals = mx.where(sorted_lp < threshold, -mx.inf, sorted_lp)
+            if min_p_log is not None:
+                max_lp = sorted_vals[..., -1:]
+                sorted_vals = mx.where(
+                    sorted_vals < max_lp + min_p_log, -mx.inf, sorted_vals
+                )
+            return sorted_idx, sorted_vals
 
         def _scale_and_truncate(x: mx.array) -> mx.array:
+            if use_top_k and top_k < x.shape[-1]:
+                sorted_idx, sorted_vals = _sparse_top_k(x)
+                out = mx.full(x.shape, -mx.inf, dtype=mx.float32)
+                return mx.put_along_axis(out, sorted_idx, sorted_vals, axis=-1)
             scaled = x.astype(mx.float32)
             if inv_temp != 1.0:
                 scaled = scaled * inv_temp
@@ -137,8 +263,23 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                 scaled = apply_top_k(scaled, top_k)
             return scaled
 
+        def _sparse_spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
+            del already_logprobs
+            if not (use_top_k and top_k < logits_or_lp.shape[-1]):
+                return None
+            sorted_idx, sorted_vals = _sparse_top_k(logits_or_lp)
+            return sorted_idx, mx.softmax(sorted_vals, axis=-1), sorted_vals
+
         def _spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
             del already_logprobs
+            if use_top_k and top_k < logits_or_lp.shape[-1]:
+                sorted_idx, sorted_vals = _sparse_top_k(logits_or_lp)
+                top_probs = mx.softmax(sorted_vals, axis=-1)
+                probs = mx.zeros(logits_or_lp.shape, dtype=mx.float32)
+                probs = mx.put_along_axis(probs, sorted_idx, top_probs, axis=-1)
+                scaled = mx.full(logits_or_lp.shape, -mx.inf, dtype=mx.float32)
+                scaled = mx.put_along_axis(scaled, sorted_idx, sorted_vals, axis=-1)
+                return probs, scaled
             scaled = _scale_and_truncate(logits_or_lp)
             return mx.softmax(scaled, axis=-1), scaled
 
@@ -147,12 +288,25 @@ def build(params: dict) -> tuple[callable, list[callable]]:
             if isinstance(captured, list):
                 is_col3 = getattr(x, "ndim", 0) == 3 and x.shape[1] == 1
                 flat = x[:, 0, :] if is_col3 else x
+                sparse = _sparse_spec_probs(flat, already_logprobs=False)
+                if sparse is not None:
+                    q_idx, q_p, q_scaled = sparse
+                    local = mx.random.categorical(q_scaled)
+                    tok = mx.take_along_axis(q_idx, local[..., None], axis=-1).squeeze(-1)
+                    if is_col3:
+                        tok = tok[:, None]
+                    captured.append(SparseDraftProbs(q_idx, q_p, int(flat.shape[-1])))
+                    return tok
                 q_p, q_scaled = _spec_probs(flat, already_logprobs=False)
                 tok = mx.random.categorical(q_scaled)
                 if is_col3:
                     tok = tok[:, None]
                 captured.append(q_p)
                 return tok
+            if use_top_k and top_k < x.shape[-1]:
+                sorted_idx, sorted_vals = _sparse_top_k(x)
+                local = mx.random.categorical(sorted_vals)
+                return mx.take_along_axis(sorted_idx, local[..., None], axis=-1).squeeze(-1)
             return mx.random.categorical(_scale_and_truncate(x))
 
         sampler._heylook_greedy = False
@@ -160,6 +314,8 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         sampler._heylook_captured_q = None
         sampler._heylook_mtp_penalties = None
         sampler._heylook_spec_probs = _spec_probs
+        if use_top_k:
+            sampler._heylook_sparse_spec_probs = _sparse_spec_probs
 
     # An OFF knob builds NO processor. mlx-vlm's make_logits_processors adds a
     # repetition processor for any value but 0, and the floor's "off" is 1.0

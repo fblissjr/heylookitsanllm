@@ -351,9 +351,11 @@ def bind_mtp_drafter(drafter) -> bool:
                 and len(q_rows) == int(out_toks.shape[1])
                 and int(out_toks.shape[1]) > 0
             ):
-                q_mat = mx.concatenate(q_rows, axis=0)
-                mx.async_eval(q_mat)
-                sampler._heylook_pending_draft = (out_toks, q_mat)
+                from .samplers import stack_captured_q
+
+                q_mat = stack_captured_q(q_rows)
+                if q_mat is not None:
+                    sampler._heylook_pending_draft = (out_toks, q_mat)
             return out_toks
 
         attrs["draft_block"] = draft_block
@@ -1113,15 +1115,36 @@ def _install_mtp_walk_fast_path(mtp, mx) -> bool:
                         if sample_target is not None
                         else getattr(sampler, "_heylook_spec_probs", None)
                     )
-                    if (
-                        callable(spec_probs)
-                        and isinstance(pending, tuple)
-                        and len(pending) == 2
-                        and getattr(pending[0], "shape", None) == draft_tokens.shape
-                        and getattr(pending[1], "ndim", 0) == 2
-                        and int(pending[1].shape[0]) == n_draft
-                    ):
-                        _, q_probs = pending
+                    from .samplers import SparseDraftProbs, leviathan_verify_sparse
+
+                    sparse_spec_probs = (
+                        None
+                        if sample_target is not None
+                        else getattr(sampler, "_heylook_sparse_spec_probs", None)
+                    )
+                    pending_q = (
+                        pending[1]
+                        if (
+                            isinstance(pending, tuple)
+                            and len(pending) == 2
+                            and getattr(pending[0], "shape", None) == draft_tokens.shape
+                        )
+                        else None
+                    )
+                    valid_q = (
+                        (
+                            isinstance(pending_q, SparseDraftProbs)
+                            and int(pending_q.indices.shape[0]) == n_draft
+                        )
+                        or (
+                            pending_q is not None
+                            and not isinstance(pending_q, SparseDraftProbs)
+                            and getattr(pending_q, "ndim", 0) == 2
+                            and int(pending_q.shape[0]) == n_draft
+                        )
+                    )
+                    if callable(spec_probs) and valid_q:
+                        q_probs = pending_q
                         draft_1d = draft_tokens[0].astype(mx.int32)
                         with mx.stream(mtp.generation_stream):
                             logits = mtp._mtp_logits_from_hidden(
@@ -1132,16 +1155,46 @@ def _install_mtp_walk_fast_path(mtp, mx) -> bool:
                             logits = _apply_mtp_penalties(
                                 mx, logits, draft_list, mtp_penalties
                             )
-                            logprobs = logits - mx.logsumexp(
-                                logits, axis=-1, keepdims=True
+                            if (
+                                isinstance(q_probs, SparseDraftProbs)
+                                and callable(sparse_spec_probs)
+                                and q_probs.vocab_size == int(logits.shape[-1])
+                            ):
+                                sparse_p = sparse_spec_probs(
+                                    logits, already_logprobs=False
+                                )
+                                if sparse_p is not None:
+                                    p_idx, p_val, _ = sparse_p
+                                    acc_idx, bonus_tok = leviathan_verify_sparse(
+                                        draft_tokens[0], p_idx, p_val, q_probs
+                                    )
+                                    mx.eval(acc_idx, bonus_tok)
+                                    accepted = int(acc_idx.item())
+                                    bonus = int(bonus_tok.item())
+                                    new_tokens = draft_list[:accepted]
+                                    if len(new_tokens) < budget:
+                                        new_tokens.append(bonus)
+                                    return [accepted], [new_tokens[:budget]]
+                            q_dense = (
+                                mx.put_along_axis(
+                                    mx.zeros(
+                                        (int(q_probs.indices.shape[0]), q_probs.vocab_size),
+                                        dtype=q_probs.probs.dtype,
+                                    ),
+                                    q_probs.indices,
+                                    q_probs.probs,
+                                    axis=-1,
+                                )
+                                if isinstance(q_probs, SparseDraftProbs)
+                                else q_probs
                             )
-                            p_probs, _ = spec_probs(logprobs, already_logprobs=True)
-                            if q_probs.shape[1] == p_probs.shape[1]:
+                            p_probs, _ = spec_probs(logits, already_logprobs=False)
+                            if q_dense.shape[1] == p_probs.shape[1]:
                                 p_sel = mx.take_along_axis(
                                     p_probs[:n_draft], draft_1d[:, None], axis=-1
                                 ).squeeze(-1)
                                 q_sel = mx.take_along_axis(
-                                    q_probs, draft_1d[:, None], axis=-1
+                                    q_dense, draft_1d[:, None], axis=-1
                                 ).squeeze(-1)
                                 u = mx.random.uniform(shape=(n_draft,))
                                 rej = (u * q_sel) >= p_sel
@@ -1151,7 +1204,7 @@ def _install_mtp_walk_fast_path(mtp, mx) -> bool:
                                 acc_idx = mx.argmax(rej_padded.astype(mx.int32))
                                 q_padded = mx.concatenate(
                                     [
-                                        q_probs,
+                                        q_dense,
                                         mx.zeros(
                                             (1, p_probs.shape[1]), dtype=p_probs.dtype
                                         ),

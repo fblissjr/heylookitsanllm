@@ -814,12 +814,28 @@ def generate_b1(
                 raw_inputs.get(k) is not None
                 for k in ("audio_features", "input_features")
             )
-            qwen_media_suffix_only = (
-                has_media
+            suffix_has_no_media = (
+                cached > 0
+                and has_media
                 and not has_audio_media
-                and restored_rd is not None
                 and bool(media_ids)
                 and not any(t in media_ids for t in prompt_list[cached:])
+            )
+            non_rope_media_suffix_only = (
+                suffix_has_no_media
+                and not hasattr(lm, "get_rope_index")
+                and set(data)
+                <= {
+                    "image_position_ids",
+                    "video_position_ids",
+                    "pixel_values_videos",
+                    "mm_token_type_ids",
+                }
+                and set(clean_embed_extras) <= {"vision_cache", "_image_key", "_video_key"}
+            )
+            qwen_media_suffix_only = (
+                suffix_has_no_media
+                and restored_rd is not None
                 and set(data)
                 <= {
                     "image_grid_thw",
@@ -830,7 +846,8 @@ def generate_b1(
                 }
                 and set(clean_embed_extras) <= {"vision_cache", "_image_key"}
             )
-            if can_suffix_embed:
+            used_media_suffix_only = False
+            if can_suffix_embed or non_rope_media_suffix_only:
                 embed = model.get_input_embeddings(suffix_ids, None, mask=None)
                 emb_dict = {
                     k: v for k, v in embed.to_dict().items() if v is not None
@@ -841,6 +858,7 @@ def generate_b1(
                     suffix_embeds = emb_dict.pop("inputs_embeds")
                     rem_kwargs = dict(emb_dict)
                     gen_kwargs = dict(emb_dict)
+                    used_media_suffix_only = non_rope_media_suffix_only
             elif (
                 cached > 0
                 and supports_qwen_suffix_embed
@@ -859,18 +877,20 @@ def generate_b1(
                 )
                 rem_kwargs = {"rope_deltas": rd}
                 gen_kwargs = {"rope_deltas": rd}
-                if qwen_media_suffix_only:
-                    vis_total = (
-                        len(salt_plan.spans)
-                        if (salt_plan is not None and salt_plan.spans)
-                        else (
-                            (len(per_image_keys) if per_image_keys else 0)
-                            + (len(per_video_keys) if per_video_keys else 0)
-                        )
+                used_media_suffix_only = qwen_media_suffix_only
+
+            if used_media_suffix_only:
+                vis_total = (
+                    len(salt_plan.spans)
+                    if (salt_plan is not None and salt_plan.spans)
+                    else (
+                        (len(per_image_keys) if per_image_keys else 0)
+                        + (len(per_video_keys) if per_video_keys else 0)
                     )
-                    if vis_total > 0:
-                        vision_cached_images = vis_total
-                        vision_total_images = vis_total
+                )
+                if vis_total > 0:
+                    vision_cached_images = vis_total
+                    vision_total_images = vis_total
 
             if suffix_embeds is None:
                 vis_cache = clean_embed_extras.get("vision_cache")

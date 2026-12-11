@@ -102,6 +102,8 @@ _STRUCTURAL_TOKEN_STRINGS: tuple[str, ...] = (
     "</think>",
     "<|thought>",
     "<thought|>",
+    "<|channel>",
+    "<channel|>",
     "<|im_start|>",
     "<|im_end|>",
     "<|endoftext|>",

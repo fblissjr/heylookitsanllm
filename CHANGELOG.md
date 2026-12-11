@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.386] - 2026-12-10
+
+Cross-model MLX speculative sampling, Gemma 4 load-time Q/K/V fusion, and pure-text-after-media suffix embedding (`src/heylook_llm/providers/common/{samplers,speculative_session,mlx_vlm_patches,gemma4_runtime,b1_runner,steering_axes}.py`, `docs/wiki/performance_optimizations.md`, `tests/unit/{test_samplers,test_prefix_cache_and_b1_runner}.py`):
+- Added exact sparse top-K truncation and Leviathan verification (`SparseDraftProbs`, `stack_captured_q`, `leviathan_verify_sparse`) in `samplers.py`, `speculative_session.py`, `mlx_vlm_patches.py`, and `gemma4_runtime.py`: when `top_k > 0`, `top_p` (using the full-vocab `logsumexp`), `min_p`, `softmax`, `categorical`, and Leviathan rejection/residual sampling run on the `K`-wide partition without full-vocab sorting or `-inf` scatters, and removed a redundant full-vocab `logsumexp` before `spec_probs` across all stochastic Leviathan runs.
+- Added zero-extra-RAM load-time Q/K(/V) weight fusion (`_try_fuse_attention_qkv`) in `gemma4_runtime.py` across Gemma 4 quantized sliding and full-attention layers, re-pointing child `.weight`/`.scales`/`.biases` to zero-copy slices so `shared_kv` stays intact while non-shared attention executes one `mx.quantized_matmul` instead of two or three.
+- Generalized `b1_runner.py`'s pure-text-after-media suffix shortcut (`non_rope_media_suffix_only`) to non-`get_rope_index` VLMs (Gemma 4 26B MoE & 31B Dense), skipping `vision_tower` and full-prompt `get_input_embeddings` when a cached prefix already holds all media spans, and added `<|channel>` / `<channel|>` to `steering_axes._STRUCTURAL_TOKEN_STRINGS`. Verified with `2,207` unit and contract tests passing (`tests/unit/` + `tests/contract/`).
+
 ## [2.0.385] - 2026-12-10
 
 Sync `keepAlive` applets with `ctx.server` on reactivation, release idle iOS audio/mic hardware on suspend/hide, and tighten internal Loom exports (`frontend/core/{shell,applet}.js`, `frontend/applets/chat/{index,voice}.js`, `frontend/applets/loom/{index,runner,substrates,weave}.js`, `frontend/applets/anatomy/index.js`, `frontend/js/{audio-client,pages/audio}.js`, `tests/e2e/audio-client.test.mjs`):
