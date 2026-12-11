@@ -78,11 +78,11 @@ on, and both of these found checks that could not.
   back to a releasable state after a day of audit work and a parallel session:
   the tree, the smoke standard the repo already sets, the changelog, and the
   parallel-session protocol. Explicitly ends rather than becoming a programme.
-- [project/plan_distributed_inference.md](./project/plan_distributed_inference.md) --
-  PROPOSED: joining two Macs over Thunderbolt
-  via `llama.cpp` `ggml-rpc` (`--rpc` + `--tensor-split`) and model-agnostic
-  asymmetric MLX pipeline parallelism (`inner.layers` boundary wrappers +
-  selective `.safetensors` loading).
+- Distributed inference (two Macs over Thunderbolt: `llama.cpp` `ggml-rpc`
+  and asymmetric MLX pipeline parallelism) shipped in v2.0.208 - v2.0.210; how
+  it works is [wiki/distributed_inference.md](./wiki/distributed_inference.md).
+  Its plan was written around the owner's machines and moved out of the tracked
+  tree on 2026-12-11 (git history, and the local `internal/archive/`).
 
 ## Research / design
 - [research/2026-11-23_qwen38_svd_erasure_and_steering.md](./research/2026-11-23_qwen38_svd_erasure_and_steering.md) --

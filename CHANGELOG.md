@@ -5,11 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.397] - 2026-12-11
+
+Docs only (`CHANGELOG.md`, `docs/README.md`, `docs/project/plan_distributed_inference.md` removed):
+- **The distributed-inference plan left the tracked tree.** It was written around the owner's two machines (a spec table and per-machine capacities throughout); the feature shipped in v2.0.208 - v2.0.210 and `docs/wiki/distributed_inference.md` describes how it works. The plan is in git history and the local `internal/archive/plan_distributed_inference_2026-12-11.md`.
+- **Old changelog entries no longer name the owner's machines.** Six lines in earlier entries said which Mac a figure came from; they now say "the owner's host" or use the memory size as a generic example. Git history keeps the original wording.
+
 ## [2.0.396] - 2026-12-11
 
 Docs and comments only; no behaviour change.
 - **`TODO.md` split** (`docs/project/{TODO,BACKLOG,CURRENT}.md`, `AGENTS.md`, `docs/{loops,README}.md`). Every section dated 2026-10-05 or earlier, and the P2/P3 lists, moved unchanged to `docs/project/BACKLOG.md`, which sessions search before starting work in an area rather than read at start. Every original line is in one of the two files; the one edit marks a pointer to the archived `CURRENT.md` handoff. Item 1.3 (`mlx >= 0.32.5`) gained a status line: `uv.lock` resolves 0.32.5 from PyPI and `build_mlx.py` was verified at v2.0.367; adopting the upstream kernels is still open.
-- **The owner's machine models out of tracked files** (`apps/{optloop-lib,steering-lab}`, `docs/`, `model.heylook.example.toml`, `scripts/`, code comments in `config.py`, `ram_fit.py`, `mlx_pipeline.py`, `llama_server_provider.py`, and three unit tests). Chip and product names that described the owner's hosts became neutral ("the owner's host", "a larger primary and a smaller worker"); benchmark write-ups point to local notes for the hardware. A bare memory size stays only in three comments that use it as a generic worked example. Not swept: old `CHANGELOG.md` entries and `docs/project/plan_distributed_inference.md`, which is written around the two machines.
+- **The owner's machine models out of tracked files** (`apps/{optloop-lib,steering-lab}`, `docs/`, `model.heylook.example.toml`, `scripts/`, code comments in `config.py`, `ram_fit.py`, `mlx_pipeline.py`, `llama_server_provider.py`, and three unit tests). Chip and product names that described the owner's hosts became neutral ("the owner's host", "a larger primary and a smaller worker"); benchmark write-ups point to local notes for the hardware. A bare memory size stays only in three comments that use it as a generic worked example. Not swept here: old `CHANGELOG.md` entries and `docs/project/plan_distributed_inference.md` (both handled in v2.0.397).
 
 ## [2.0.395] - 2026-12-11
 
@@ -1965,7 +1971,7 @@ Owned Qwen 3.5 / 3.8 runtime and shared per-`T` adaptive 8-bit QMV dispatch (Sli
 - **Model-agnostic asymmetric MLX pipeline sharding (`src/heylook_llm/providers/common/mlx_pipeline.py`, `scripts/mlx_pipeline_worker.py`, `MLXModelConfig.pipeline_ratios`, `MLXModelConfig.pipeline_peers`) and fast Metal sync.**
   - `enable_fast_metal_synch`, `configure_manual_ring`, and `init_pipeline_group`: sets `MLX_METAL_FAST_SYNCH=1` (using 4-byte shared-memory atomic fences instead of `MTLSharedEvent` command-buffer splits for cross-stream `mx.distributed` handoffs), optional `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`, and SSH-free multi-Mac TCP ring setup (`pipeline_peers` / `--peers` + `--rank`) with automatic connection retry when a worker rank starts before Rank 0.
   - `selective_safetensors_load_scope` and `selective_pipeline_load`: intercepts `mx.load` during `mlx_vlm.utils.load(..., lazy=True, strict=False)` so off-rank `.safetensors` shards and off-rank weight keys (`should_keep_weight_key`) are dropped before `sanitize_weights` runs, preventing worker ranks from materializing Rank 0's weights.
-  - `compute_asymmetric_layer_split` and `apply_asymmetric_pipeline`: partitions any `mlx-vlm` decoder's `layers` list asymmetrically (e.g. `pipeline_ratios = [0.8, 0.2]` across a 192 GB M2 Ultra and a 48 GB M4 Pro), replaces off-rank layers with zero-parameter `_PassThroughLayer`s (preserving `rotary_emb` stubs) before `mx.eval`, replaces worker `embed_tokens`/`norm`/`lm_head` with `_IdentityEmbed`, repoints `fa_idx`/`ssm_idx`/`swa_idx` to the rank's owned layer slice, wraps off-rank cache slots in batch- and APC-checkpoint-compatible zero-byte `_OffsetStubCache`s, and ties `mx.distributed.send(h)` / `recv_like` into the MLX DAG via `mx.depends` (`attach_send_dependency` and `_FinalStageRecvWrapper`).
+  - `compute_asymmetric_layer_split` and `apply_asymmetric_pipeline`: partitions any `mlx-vlm` decoder's `layers` list asymmetrically (e.g. `pipeline_ratios = [0.8, 0.2]` across a larger primary and a smaller worker), replaces off-rank layers with zero-parameter `_PassThroughLayer`s (preserving `rotary_emb` stubs) before `mx.eval`, replaces worker `embed_tokens`/`norm`/`lm_head` with `_IdentityEmbed`, repoints `fa_idx`/`ssm_idx`/`swa_idx` to the rank's owned layer slice, wraps off-rank cache slots in batch- and APC-checkpoint-compatible zero-byte `_OffsetStubCache`s, and ties `mx.distributed.send(h)` / `recv_like` into the MLX DAG via `mx.depends` (`attach_send_dependency` and `_FinalStageRecvWrapper`).
   - `install_rank0_step_coordinator`, `run_pipeline_worker_loop`, `scripts/mlx_pipeline_worker.py`, and `scripts/distributed_probe.py`: broadcasts an 8-int32 control header (plus M-RoPE `position_ids` / `rope_deltas`) from Rank 0 before each `language_model` forward pass so worker ranks execute their layer slice in lockstep and receive `CMD_SHUTDOWN` on model unload, with preflight, 2-rank loopback parity (`mlx-local`), cluster (`mlx-cluster`), and `ggml-rpc` (`gguf-rpc`) diagnostics in `scripts/distributed_probe.py` and operator docs in `docs/wiki/distributed_inference.md`.
 - **8-row packed Gated DeltaNet Metal kernel (`src/heylook_llm/providers/common/mlx_vlm_patches.py` `PATCH_GDN_PACKED` & `forks/mlx-vlm/mlx_vlm/models/gated_delta.py`).** Carries `_make_gated_delta_packed_kernel` from `mlx-lm` into the active `mlx-vlm` runtime for scalar-gated `Dk=128, Dv % 8 == 0` recurrence (Qwen3.5 / Qwen3.8), guarded by a retirement test in `tests/contract/test_mlxvlm_surface.py`.
 - Verified: `tests/unit/` + `tests/contract/` (1595 passed), `bun run e2e:render` (105/105), `scripts/build_llama.py` (`llama-server` + `ggml-rpc-server` at `2280f0fd1`), 2-rank `mlx.launch -n 2` greedy parity on `Qwen3.5-0.8B-MLX-8bit`, and live 2-Mac Thunderbolt Bridge smoke across both GGUF `ggml-rpc` (`unsloth_Qwen3.8-27B-UD-Q8_K_XL`, `--tensor-split 20,80`) and MLX asymmetric ring pipeline (`Qwen3.5-0.8B-MLX-8bit`, `ratios=[0.8, 0.2]`). NOT run: `tests/smoke/`, `tests/eval/`, live browser `e2e:chat` / `e2e:pages`.
@@ -1974,7 +1980,7 @@ Owned Qwen 3.5 / 3.8 runtime and shared per-`T` adaptive 8-bit QMV dispatch (Sli
 
 ### Added
 
-- **First-class GGUF prompt-cache and checkpoint fields (`checkpoint_min_step`, `ctx_checkpoints`, `cache_reuse`) and automatic 192 GB RAM sizing (`cache_ram_mb`).**
+- **First-class GGUF prompt-cache and checkpoint fields (`checkpoint_min_step`, `ctx_checkpoints`, `cache_reuse`) and automatic large-memory RAM sizing (`cache_ram_mb`).**
   - `checkpoint_min_step` (`--checkpoint-min-step`): auto-defaults to `256` on `hybrid_recurrent` and `sliding_window` models so user-turn checkpoints are not skipped or evicted within `llama-server`'s 8,192-token default spacing during multi-turn edits and regenerations.
   - `ctx_checkpoints` (`--ctx-checkpoints`): configurable per model in `GGUFModelConfig` and the Models page Configure panel (`ui="advanced"`), defaulting to `llama-server`'s 32 per slot.
   - `cache_reuse` (`--cache-reuse`): auto-defaults to `256` on text-only `full_attention` models for KV-shift chunk reuse after mid-prompt edits, and reports `not_applicable` when `mmproj_path` is set or on `hybrid_recurrent` / `sliding_window` models.
@@ -7781,7 +7787,7 @@ the names.
 
 - **gguf spawns with `-ub 2048` by default; new `n_ubatch`/`n_batch` fields.**
   Prompted by an audit of what llama-server actually runs with on the
-  192 GiB M2 Ultra. What the audit found already right, verified from a
+  owner's host. What the audit found already right, verified from a
   verbose spawn log rather than assumed: the KV cache is **f16 for both K
   and V** (nothing sets `cache_type_k/v`, so nothing is quantized -- the
   fields stay available, default off); flash attention's `auto` resolves
@@ -12944,7 +12950,7 @@ backend suite 1310 green, E2E chat 40/40 + pages 39/39.
   new `GGUFModelConfig` fields, each reaching `llama-server` argv:
   - `n_gpu_layers_draft` (`-ngld`) -- separate GPU offload for the drafter.
     The pair can exceed the GPU budget when the target alone does not: on a
-    192 GiB M2 Ultra the Metal residency recommendation is ~161 GiB, so a
+    192 GiB machine the Metal residency recommendation is ~161 GiB, so a
     144 GiB target plus a 10 GiB drafter is over it while either alone is
     under. `0` keeps the drafter off the GPU.
   - `sleep_idle_seconds` (`--sleep-idle-seconds`) -- llama-server's own idle
@@ -12974,7 +12980,7 @@ backend suite 1310 green, E2E chat 40/40 + pages 39/39.
 
 - **`scripts/ram_report.py` -- memory pre-flight.** Reports what is holding
   RAM (RSS rolled up by app) and, more usefully, the ceilings that actually
-  refuse a load. Total RAM is the wrong number: on a 192 GB M2 Ultra the
+  refuse a load. Total RAM is the wrong number: on a 192 GB machine the
   Metal `max_recommended_working_set_size` is ~161 GB, so a 155 GB model
   fits with ~6 GB for KV cache and a 10 GB drafter beside it does not --
   a refusal that is invisible if you only look at free memory. With
@@ -15277,7 +15283,7 @@ J-space code-review fixes (xhigh review of the feature branch):
 
 ### Changed
 
-- **Import-time KV-cache defaults are now RAM-relative, and `max_kv_size` is never defaulted.** `get_smart_defaults` quantized the KV cache for any model over an absolute weight threshold (>13GB: 8-bit KV; >30GB: 8-bit KV *plus* `max_kv_size = 2048`) -- sized for a small-RAM machine and wrong on a 192GB Studio, where 11 of 14 configured models had auto-quantized KV and 6 carried the 2048 cap. The cap is the worst offender: it creates a RotatingKVCache that **silently drops context** beyond 2048 tokens (and rotating caches have known correctness limits with the radix prefix cache). Now: quantize only when weights exceed ~35% of total unified memory (`psutil`), and never emit `max_kv_size` -- context truncation is an explicit user choice. Existing `models.toml` entries are local data and were migrated by hand on this machine (standard cache below the threshold, quantized-but-uncapped above it).
+- **Import-time KV-cache defaults are now RAM-relative, and `max_kv_size` is never defaulted.** `get_smart_defaults` quantized the KV cache for any model over an absolute weight threshold (>13GB: 8-bit KV; >30GB: 8-bit KV *plus* `max_kv_size = 2048`) -- sized for a small-RAM machine and wrong on the owner's large-memory host, where 11 of 14 configured models had auto-quantized KV and 6 carried the 2048 cap. The cap is the worst offender: it creates a RotatingKVCache that **silently drops context** beyond 2048 tokens (and rotating caches have known correctness limits with the radix prefix cache). Now: quantize only when weights exceed ~35% of total unified memory (`psutil`), and never emit `max_kv_size` -- context truncation is an explicit user choice. Existing `models.toml` entries are local data and were migrated by hand on this machine (standard cache below the threshold, quantized-but-uncapped above it).
 
 ## [1.31.2]
 
