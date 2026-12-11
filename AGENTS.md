@@ -7,8 +7,7 @@ only while editing one area live in .claude/rules/ (table below) and load when a
 matching file is read. The why and the incident history behind every rule is
 docs/architecture/sharp_edges.md. -->
 
-Personal MLX inference server on Apple Silicon (primary host: Mac Studio M2 Ultra,
-192 GB unified memory): a FastAPI backend (`src/heylook_llm/`) with two providers,
+Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_llm/`) with two providers,
 MLX (mlx-vlm, text and vision) and gguf (one llama-server subprocess per loaded
 model), and a vanilla-JS frontend (`frontend/`, served at `/`).
 

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.395] - 2026-12-11
+
+Docs only (`AGENTS.md`, `docs/project/CURRENT.md`, `.claude/rules/{frontend,gguf}.md`):
+- **`CURRENT.md` cut to what a session needs at start.** It had grown to a per-release verification table plus handoffs and v1.x history, read at every session start. It now holds a dated "Start here" (open owner calls, the overdue smoke arms, the v2.0.393 known gaps, the stale shell wiki page), the newest verification rows and a smoke last-run row. The older rows, handoffs and history are in git (`git show 761f2c89:docs/project/CURRENT.md`) and in the local `internal/archive/current_2026-12-11.md`.
+- **Machine specs out of the session-start guide.** `AGENTS.md` and `.claude/rules/gguf.md` no longer name the owner's host model or memory size.
+- **Notebook references gone from the frontend rule.** Loom is what speaks `/v1/messages`, and each applet mount builds its own settings bag (`createSettingsBag()`), so the "sampler cache shared by chat and notebook" and `hydrateDocParams` wording was stale.
+
 ## [2.0.394] - 2026-12-11
 
 - **The NaN-to-`null` guarantee of `json_codec` is tested** (`tests/unit/test_messages_api.py`). The store, SSE wire and logs share `json_codec.dumps`, whose docstring calls writing non-finite floats as `null` load-bearing (a bare `NaN` breaks the browser's `JSON.parse`), and no test held it. Test only; no behaviour change.
