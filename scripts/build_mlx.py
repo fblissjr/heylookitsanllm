@@ -41,6 +41,7 @@ Examples:
   uv run scripts/build_mlx.py --verify-compile        # full Metal compile of the staged rev; stages nothing
   uv run scripts/build_mlx.py --with transformers     # also track transformers main alongside mlx-vlm + mlx
   uv run scripts/build_mlx.py --remove mlx-vlm        # remove one overlay (or `--remove` / `--remove all`)
+  uv run scripts/build_mlx.py --prune-wheels          # prune old mlx-*.whl files (keeps 2 newest + active)
   uv run scripts/build_mlx.py --upgrade-pypi          # opt-in `uv lock --upgrade && uv sync` before syncing
 """
 
@@ -67,6 +68,7 @@ HOME_SUBDIR = (".heylook", "mlx")
 OVERLAYS_SUBDIR = (".heylook", "overlays")
 
 DEFAULT_MLX_REV = "main"
+DEFAULT_KEEP_WHEELS = 2
 # #4890 merged into upstream main on 2026-11-21; #4826 was closed unmerged
 # upstream on 2026-11-23 and conflicts with later quantized.cpp changes on main.
 # `apply_prs` checks `git merge-base --is-ancestor` and tree equivalence, so any
@@ -606,6 +608,45 @@ def build_wheel(
     return built
 
 
+def prune_wheels(
+    dist_dir: Path,
+    *,
+    keep: int = DEFAULT_KEEP_WHEELS,
+    protect: Path | None = None,
+) -> list[Path]:
+    """Delete older ``mlx-*.whl`` files in ``dist_dir``, keeping ``keep`` newest plus ``protect``."""
+    if keep < 1:
+        raise ValueError("keep must be >= 1")
+    if not dist_dir.is_dir():
+        return []
+    candidates = list(dist_dir.glob("mlx-*.whl"))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+
+    kept: list[Path] = []
+    if protect is not None:
+        protect_res = protect.resolve()
+        for c in candidates:
+            if c.resolve() == protect_res:
+                kept.append(c)
+                break
+    for c in candidates:
+        if len(kept) >= keep:
+            break
+        if c not in kept:
+            kept.append(c)
+
+    kept_set = {p.resolve() for p in kept}
+    removed = sorted(
+        (c for c in candidates if c.resolve() not in kept_set),
+        key=lambda p: p.name,
+    )
+    for p in removed:
+        p.unlink(missing_ok=True)
+    return removed
+
+
 def _atomic_replace_dir(staging: Path, target_dir: Path) -> None:
     backup = target_dir.parent / f".{target_dir.name}.old"
     if backup.exists():
@@ -1060,6 +1101,12 @@ def print_status(
         wheel = manifest.get("wheel", "")
         if wheel:
             print(f"  wheel    {dim(wheel)}")
+        dist_dir = path / "dist"
+        if dist_dir.is_dir():
+            cached_whls = sorted(dist_dir.glob("mlx-*.whl"))
+            if cached_whls:
+                total_mib = sum(w.stat().st_size for w in cached_whls) // (1024 * 1024)
+                print(f"  wheels   {len(cached_whls)} cached ({total_mib} MiB) in {dim(str(dist_dir))}")
         if "has_window_size_sdpa" in manifest:
             print(f"  sdpa_ws  {manifest['has_window_size_sdpa']}")
     canonical_overlay = path / "overlay"
@@ -1167,6 +1214,7 @@ def sync_mlx(
     offline: bool,
     install: bool,
     cmake_args: list[str],
+    keep_wheels: int = DEFAULT_KEEP_WHEELS,
 ) -> dict:
     fresh = not (path / ".git").exists()
     print(
@@ -1201,6 +1249,15 @@ def sync_mlx(
                     f"(pass --rebuild to force)"
                 )
             )
+            active_wheel = Path(existing["wheel"]) if existing.get("wheel") else None
+            pruned = prune_wheels(path / "dist", keep=keep_wheels, protect=active_wheel)
+            if pruned:
+                print(
+                    dim(
+                        f"  pruned  {len(pruned)} old wheel(s) from {path / 'dist'} "
+                        f"(keeping {keep_wheels})"
+                    )
+                )
             return existing
 
     wheel = build_wheel(
@@ -1233,6 +1290,15 @@ def sync_mlx(
         "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
     manifest_path(path).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    pruned = prune_wheels(path / "dist", keep=keep_wheels, protect=wheel)
+    if pruned:
+        print(
+            dim(
+                f"  pruned  {len(pruned)} old wheel(s) from {path / 'dist'} "
+                f"(keeping {keep_wheels})"
+            )
+        )
 
     print(f"\n  built   {green(str(wheel))}")
     print(f"  overlay {green(str(overlay_dir))}")
@@ -1568,7 +1634,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="with --verify-compile, keep the scratch worktree and wheel for inspection",
     )
+    ap.add_argument(
+        "--keep-wheels",
+        type=int,
+        default=DEFAULT_KEEP_WHEELS,
+        metavar="N",
+        help=(
+            f"number of built mlx wheels to retain in <dir>/dist "
+            f"(default: {DEFAULT_KEEP_WHEELS}; active manifest wheel is always protected)"
+        ),
+    )
+    ap.add_argument(
+        "--prune-wheels",
+        action="store_true",
+        help="prune old mlx-*.whl files in <dir>/dist (keeping --keep-wheels newest plus the active manifest wheel) and exit",
+    )
     args = ap.parse_args(argv)
+
+    if args.keep_wheels < 1:
+        die("--keep-wheels must be >= 1")
 
     mlx_path = mlx_dir(args.dir)
     py_root = overlays_dir(args.overlays_dir)
@@ -1590,6 +1674,30 @@ def main(argv: list[str] | None = None) -> int:
             mlx_overlay_dir=overlay_dir,
             overlays_root=py_root,
         )
+        return 0
+
+    if args.prune_wheels:
+        dist_dir = mlx_path / "dist"
+        manifest = read_manifest(mlx_path)
+        active_wheel = Path(manifest["wheel"]) if manifest and manifest.get("wheel") else None
+        before_bytes = (
+            sum(w.stat().st_size for w in dist_dir.glob("mlx-*.whl"))
+            if dist_dir.is_dir()
+            else 0
+        )
+        removed = prune_wheels(dist_dir, keep=args.keep_wheels, protect=active_wheel)
+        remaining = list(dist_dir.glob("mlx-*.whl")) if dist_dir.is_dir() else []
+        after_bytes = sum(w.stat().st_size for w in remaining)
+        freed_mib = max(0, before_bytes - after_bytes) // (1024 * 1024)
+        if removed:
+            print(
+                green(
+                    f"pruned {len(removed)} wheel(s) ({freed_mib} MiB freed) from {dist_dir}; "
+                    f"{len(remaining)} kept"
+                )
+            )
+        else:
+            print(dim(f"nothing to prune in {dist_dir} ({len(remaining)} wheel(s) kept)"))
         return 0
 
     if args.keep and not args.verify_compile:
@@ -1663,6 +1771,7 @@ def main(argv: list[str] | None = None) -> int:
                 offline=args.offline,
                 install=args.install,
                 cmake_args=args.cmake_arg,
+                keep_wheels=args.keep_wheels,
             )
         else:
             preset = PYTHON_PRESETS.get(pkg, {})

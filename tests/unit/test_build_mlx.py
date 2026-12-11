@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -709,3 +710,97 @@ class TestVerifyCompile:
         with pytest.raises(SystemExit) as exc:
             build_mlx.main(["--dir", str(tmp_path / "mlx"), "--keep"])
         assert exc.value.code == 1
+
+
+@pytest.mark.unit
+class TestPruneWheels:
+    @staticmethod
+    def _touch_wheel(dist: Path, name: str, mtime: int, size: int = 1024) -> Path:
+        p = dist / name
+        p.write_bytes(b"w" * size)
+        os.utime(p, (mtime, mtime))
+        return p
+
+    def test_prune_wheels_keeps_newest_and_ignores_other_files(self, tmp_path: Path):
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        w1 = self._touch_wheel(dist, "mlx-0.32.5.dev1+aaaa-cp314-arm64.whl", 1000)
+        w2 = self._touch_wheel(dist, "mlx-0.32.5.dev2+bbbb-cp314-arm64.whl", 2000)
+        w3 = self._touch_wheel(dist, "mlx-0.33.0.dev3+cccc-cp314-arm64.whl", 3000)
+        w4 = self._touch_wheel(dist, "mlx-0.33.0.dev4+dddd-cp314-arm64.whl", 4000)
+        other_whl = self._touch_wheel(dist, "other-1.0.0-py3-none-any.whl", 500)
+        notes = dist / "notes.txt"
+        notes.write_text("keep me", encoding="utf-8")
+
+        removed = build_mlx.prune_wheels(dist, keep=2)
+        assert removed == sorted([w1, w2], key=lambda p: p.name)
+        assert not w1.exists() and not w2.exists()
+        assert w3.exists() and w4.exists()
+        assert other_whl.exists() and notes.exists()
+
+    def test_prune_wheels_always_protects_active_wheel(self, tmp_path: Path):
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        oldest = self._touch_wheel(dist, "mlx-0.32.5.dev1+aaaa-cp314-arm64.whl", 1000)
+        middle = self._touch_wheel(dist, "mlx-0.33.0.dev2+bbbb-cp314-arm64.whl", 2000)
+        newest = self._touch_wheel(dist, "mlx-0.33.0.dev3+cccc-cp314-arm64.whl", 3000)
+
+        removed = build_mlx.prune_wheels(dist, keep=2, protect=oldest)
+        assert removed == [middle]
+        assert oldest.exists() and newest.exists()
+        assert not middle.exists()
+
+    def test_cli_prune_wheels_and_keep_wheels_validation(self, tmp_path: Path):
+        mlx_dir = tmp_path / "mlx"
+        dist = mlx_dir / "dist"
+        dist.mkdir(parents=True)
+        w1 = self._touch_wheel(dist, "mlx-0.32.5.dev1+aaaa-cp314-arm64.whl", 1000)
+        w2 = self._touch_wheel(dist, "mlx-0.32.5.dev2+bbbb-cp314-arm64.whl", 2000)
+        w3 = self._touch_wheel(dist, "mlx-0.33.0.dev3+cccc-cp314-arm64.whl", 3000)
+        w4 = self._touch_wheel(dist, "mlx-0.33.0.dev4+dddd-cp314-arm64.whl", 4000)
+
+        manifest = build_mlx.manifest_path(mlx_dir)
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"wheel": str(w1)}), encoding="utf-8")
+
+        rc = build_mlx.main(["--dir", str(mlx_dir), "--prune-wheels", "--keep-wheels", "2"])
+        assert rc == 0
+        assert w1.exists() and w4.exists()
+        assert not w2.exists() and not w3.exists()
+
+        with pytest.raises(SystemExit) as exc:
+            build_mlx.main(["--dir", str(mlx_dir), "--prune-wheels", "--keep-wheels", "0"])
+        assert exc.value.code == 1
+
+    def test_sync_mlx_prunes_old_wheels_when_up_to_date(
+        self, mlx_clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        dist = mlx_clone / "dist"
+        dist.mkdir()
+        w1 = self._touch_wheel(dist, "mlx-0.32.5.dev1+aaaa-cp314-arm64.whl", 1000)
+        w2 = self._touch_wheel(dist, "mlx-0.32.5.dev2+bbbb-cp314-arm64.whl", 2000)
+        w3 = self._touch_wheel(dist, "mlx-0.33.0.dev3+cccc-cp314-arm64.whl", 3000)
+
+        monkeypatch.setattr(build_mlx, "ensure_checkout", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            build_mlx,
+            "mlx_is_up_to_date",
+            lambda *_a, **_kw: {"version": "0.33.0", "wheel": str(w3)},
+        )
+        result = build_mlx.sync_mlx(
+            path=mlx_clone,
+            overlay_dir=mlx_clone / "overlay",
+            target_py=Path(sys.executable),
+            rev="v0.32.5",
+            prs_to_apply=[],
+            jobs=2,
+            clean=False,
+            rebuild=False,
+            offline=True,
+            install=False,
+            cmake_args=[],
+            keep_wheels=2,
+        )
+        assert result["wheel"] == str(w3)
+        assert not w1.exists()
+        assert w2.exists() and w3.exists()

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.404] - 2026-12-11
+
+MLX overlay wheel retention (`scripts/build_mlx.py`, `scripts/README.md`, `tests/unit/test_build_mlx.py`):
+- **Automatic wheel pruning (`prune_wheels`, `--keep-wheels`, `--prune-wheels`):** `scripts/build_mlx.py` now retains the newest `2` built `mlx-*.whl` files in `~/.heylook/mlx/dist` (current + rollback, configurable via `--keep-wheels N`) while always protecting the active wheel recorded in the build manifest. Pruning runs automatically after a verified build or up-to-date sync, and on demand via `uv run scripts/build_mlx.py --prune-wheels`; `--status` now reports cached wheel count and total MiB in `dist/`.
+
 ## [2.0.403] - 2026-12-11
 
 Remove unused LLM activation `steering_axes` and `cot_thermostat` plumbing (owner decision):
