@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.402] - 2026-12-11
+
+Gated DeltaNet (`providers/common/qwen3_5_runtime.py`):
+- **`PATCH_GDN_PACKED_STATES` is removed** (owner decision), and with it `HEYLOOK_GDN_PACKED_STATES`. The carry replaced mlx-vlm's `qwen3_5.gated_delta.gated_delta_update_with_states` with a packed 8-row Metal kernel on MTP verify for Qwen 3.5, 3.8 and 4. Two drafted Qwen4 35B-A3B 8-bit `perf_ab` runs, carry on against off, read noise on every metric, and no clean round of either run put the carry ahead. Neither run got a formal verdict: one round of each was flagged, the first by another server starting and the second by desktop GPU load over the 5% bar, and in both the flagged round was no slower than the clean one. Records: `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-134000.json` and `..._20261211-145156.json`. Both gated-delta carries are now gone, so Qwen gated-delta layers run mlx-vlm's own kernels; the Gemma 4 Experts T=1 kernel stays on its own A/B.
+- The rule file's custom-kernel bar names this case: a carry that only ties upstream goes too.
+
 ## [2.0.401] - 2026-12-11
 
 Guardrails (`tests/unit/test_status_doc_size.py`, `.claude/rules/mlx.md`, `scripts/perf_ab.py`):

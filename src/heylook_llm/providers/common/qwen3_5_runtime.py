@@ -2,9 +2,6 @@
 
 Speeds up dense and MoE Qwen 3.5/3.8 checkpoints (with or without MTP) without
 maintaining a fork of mlx-vlm:
-- Packed 8-row ``gated_delta_with_states`` Metal kernel: mirrors upstream's
-  packed 8-value-row Dk=128 kernel while emitting bounded speculative state
-  snapshots ``(B, StateT, Hv, Dv, Dk)`` for verify transactions.
 - Fast B=1 speculative verify path: replaces upstream's ``T``-step SDPA
   concat loop with a single batched ``mask="causal"`` SDPA call (`sdpa_split`
   on Metal) and dispatches 8-bit affine projections adaptively per ``T`` via
@@ -17,8 +14,8 @@ maintaining a fork of mlx-vlm:
   avoids ``mx.split``/``mx.concatenate`` on single-image inputs.
 
 Qwen4 (``qwen4_exp`` / ``qwen4_moe``) subclasses Qwen 3.5's gated-delta layers
-and the Qwen3-VL vision tower, so it takes the vision fast path and the packed
-kernel from here. Its decoder layout differs (hyper-connection streams, sparse
+and the Qwen3-VL vision tower, so it takes the vision fast path from here
+(the gated-delta layers run mlx-vlm's own kernels). Its decoder layout differs (hyper-connection streams, sparse
 attention with an indexer, an n-gram embedding layer), so the verify binding
 and the suffix-embed shortcut are never attempted on it: see
 ``_bind_qwen4_shared``. Its own verify and decode path get five guarded
@@ -37,24 +34,17 @@ from dataclasses import dataclass
 from functools import lru_cache
 import inspect
 import logging
-import os
 from typing import Any, Optional
 
 from .gemma4_runtime import (
     MAX_VERIFY_T,
     MIN_VERIFY_T,
-    _OFF_WORDS,
     _has_additive_bias,
     gemma4_qmv_fused,
     gemma4_qmv_multi,
     native_8bit_qmv_beats_hoisted_for_t,
 )
 
-PATCH_GDN_PACKED_STATES = "heylook#qwen3_5-gdn-packed-states"
-# A/B switch: "off" leaves mlx-vlm's own with-states kernel in place, so
-# perf_ab (`--arm-env`) can measure what the carry buys. Read at install
-# (model load); a process that already installed it keeps it.
-ENV_GDN_PACKED_STATES = "HEYLOOK_GDN_PACKED_STATES"
 _PATCH_VERIFY = "heylook#qwen3_5-verify"
 _PATCH_LOGITS = "heylook#qwen3_5-logits"
 _PATCH_ARGMAX = "heylook#qwen3_5-argmax"
@@ -89,20 +79,6 @@ QWEN4_ATTN_PARAMS = (
     "position_embeddings",
 )
 
-GDN_WITH_STATES_PARAMS = (
-    "q",
-    "k",
-    "v",
-    "a",
-    "b",
-    "A_log",
-    "dt_bias",
-    "state",
-    "mask",
-    "use_kernel",
-    "state_steps",
-)
-
 _QWEN_LM_MODULES = (
     ".qwen3_5.",
     ".qwen3_5_moe.",
@@ -121,241 +97,10 @@ _QWEN_VISION_MODULES = (
 ) + _QWEN4_VISION_MODULES
 
 _VISION_CLASSES: dict[type, type] = {}
-_PACKED_GDN_WITH_STATES_KERNEL = None
-_PACKED_GDN_WITH_STATES_CHECKED = False
 
 
 def _is_mock(obj: Any) -> bool:
     return obj is None or "unittest.mock" in type(obj).__module__
-
-
-def _make_gated_delta_packed_with_states_kernel():
-    """Packed 8-row scalar-gate Dk=128 Metal kernel retaining ``StateT`` snapshots."""
-    global _PACKED_GDN_WITH_STATES_KERNEL, _PACKED_GDN_WITH_STATES_CHECKED
-    if _PACKED_GDN_WITH_STATES_CHECKED:
-        return _PACKED_GDN_WITH_STATES_KERNEL
-    _PACKED_GDN_WITH_STATES_CHECKED = True
-
-    import mlx.core as mx
-
-    if not mx.metal.is_available():
-        return None
-
-    source = r"""
-        constexpr int lanes_per_row = 4;
-        constexpr int rows_per_simdgroup = 32 / lanes_per_row;
-        constexpr int values_per_lane = Dk / lanes_per_row;
-        constexpr int partials_per_lane = values_per_lane / 4;
-
-        auto n = thread_position_in_grid.z;
-        auto b_idx = n / Hv;
-        auto hv_idx = n % Hv;
-        auto hk_idx = hv_idx / (Hv / Hk);
-
-        auto lane = thread_index_in_simdgroup;
-        auto row_in_simdgroup = lane / lanes_per_row;
-        auto lane_in_row = lane & (lanes_per_row - 1);
-        auto row_group = thread_position_in_grid.y;
-        auto dv_idx = row_group * rows_per_simdgroup + row_in_simdgroup;
-
-        auto q_ = q + (b_idx * T * Hk + hk_idx) * Dk + lane_in_row * values_per_lane;
-        auto k_ = k + (b_idx * T * Hk + hk_idx) * Dk + lane_in_row * values_per_lane;
-
-        auto v_ = v + (b_idx * T * Hv + hv_idx) * Dv;
-        y += (b_idx * T * Hv + hv_idx) * Dv;
-
-        auto i_state = state_in + (n * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
-        auto o_state = state_out + (n * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
-        auto states_ = states + (((b_idx * StateT) * Hv + hv_idx) * Dv + dv_idx) * Dk +
-            lane_in_row * values_per_lane;
-
-        float state[values_per_lane];
-        for (int i = 0; i < values_per_lane; ++i) {
-          state[i] = static_cast<float>(i_state[i]);
-        }
-
-        auto g_ = g + b_idx * T * Hv;
-        auto beta_ = beta + b_idx * T * Hv;
-
-        for (int t = 0; t < T; ++t) {
-          float gt = static_cast<float>(g_[hv_idx]);
-
-          float part[partials_per_lane];
-          for (int pb = 0; pb < partials_per_lane; ++pb) {
-            float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-              int e = pb * 4 + i;
-              state[e] = state[e] * gt;
-              acc += state[e] * static_cast<float>(k_[e]);
-            }
-            part[pb] = acc;
-          }
-          float kv_mem =
-              ((part[0] + part[1]) + (part[2] + part[3])) +
-              ((part[4] + part[5]) + (part[6] + part[7]));
-          kv_mem += simd_shuffle_xor(kv_mem, 1);
-          kv_mem += simd_shuffle_xor(kv_mem, 2);
-
-          auto delta =
-              (static_cast<float>(v_[dv_idx]) - kv_mem) *
-              static_cast<float>(beta_[hv_idx]);
-
-          for (int pb = 0; pb < partials_per_lane; ++pb) {
-            float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-              int e = pb * 4 + i;
-              state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-              acc += state[e] * static_cast<float>(q_[e]);
-            }
-            part[pb] = acc;
-          }
-          float out =
-              ((part[0] + part[1]) + (part[2] + part[3])) +
-              ((part[4] + part[5]) + (part[6] + part[7]));
-          out += simd_shuffle_xor(out, 1);
-          out += simd_shuffle_xor(out, 2);
-          if (lane_in_row == 0) {
-            y[dv_idx] = static_cast<InT>(out);
-          }
-
-          if (t < StateT) {
-            for (int i = 0; i < values_per_lane; ++i) {
-              states_[i] = static_cast<StT>(state[i]);
-            }
-            states_ += Hv * Dv * Dk;
-          }
-
-          q_ += Hk * Dk;
-          k_ += Hk * Dk;
-          v_ += Hv * Dv;
-          y += Hv * Dv;
-          g_ += Hv;
-          beta_ += Hv;
-        }
-
-        for (int i = 0; i < values_per_lane; ++i) {
-          o_state[i] = static_cast<StT>(state[i]);
-        }
-    """
-    _PACKED_GDN_WITH_STATES_KERNEL = mx.fast.metal_kernel(
-        name="qwen3_5_gated_delta_with_states_packed_btree",
-        input_names=["q", "k", "v", "g", "beta", "state_in", "T"],
-        output_names=["y", "state_out", "states"],
-        source=source,
-    )
-    return _PACKED_GDN_WITH_STATES_KERNEL
-
-
-def install_qwen3_5_packed_gdn_with_states() -> bool:
-    """Install packed 8-row ``gated_delta_update_with_states`` on ``qwen3_5.gated_delta``."""
-    try:
-        import mlx.core as mx
-        from mlx_vlm.models.qwen3_5 import gated_delta as gd
-    except ImportError:
-        return False
-
-    if (os.environ.get(ENV_GDN_PACKED_STATES) or "").strip().lower() in _OFF_WORDS:
-        logging.info("%s off (%s)", PATCH_GDN_PACKED_STATES, ENV_GDN_PACKED_STATES)
-        return False
-    if hasattr(gd, "_gated_delta_with_states_kernel_packed"):
-        return True
-
-    upstream = getattr(gd, "gated_delta_update_with_states", None)
-    if getattr(upstream, "_heylook_patch", None) == PATCH_GDN_PACKED_STATES:
-        return True
-    if (
-        not callable(upstream)
-        or tuple(inspect.signature(upstream).parameters) != GDN_WITH_STATES_PARAMS
-        or not callable(getattr(gd, "_compute_g_beta", None))
-    ):
-        logging.warning(
-            "%s stood down: qwen3_5.gated_delta.gated_delta_update_with_states signature changed",
-            PATCH_GDN_PACKED_STATES,
-        )
-        return False
-
-    compute_g_beta = gd._compute_g_beta
-    kernel_packed = _make_gated_delta_packed_with_states_kernel()
-    if kernel_packed is None:
-        return False
-
-    def gated_delta_update_with_states(
-        q,
-        k,
-        v,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        state=None,
-        mask=None,
-        use_kernel: bool = True,
-        state_steps: Optional[int] = None,
-    ):
-        B, T, Hk, Dk = k.shape
-        Hv, Dv = v.shape[-2:]
-        eff_steps = T if state_steps is None else int(state_steps)
-        if (
-            mask is None
-            and use_kernel
-            and T > 1
-            and 0 < eff_steps <= T
-            and Dk == 128
-            and Dv % 8 == 0
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
-        ):
-            g, beta = compute_g_beta(A_log, a, b, dt_bias)
-            eff_state = (
-                mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
-                if state is None
-                else state
-            )
-            if (
-                g.ndim == 3
-                and g.dtype == mx.float32
-                and eff_state.dtype == mx.float32
-            ):
-                input_type = q.dtype
-                state_type = eff_state.dtype
-                return kernel_packed(
-                    inputs=[q, k, v, g, beta, eff_state, T],
-                    template=[
-                        ("InT", input_type),
-                        ("StT", state_type),
-                        ("Dk", Dk),
-                        ("Dv", Dv),
-                        ("Hk", Hk),
-                        ("Hv", Hv),
-                        ("StateT", eff_steps),
-                    ],
-                    grid=(32, Dv // 8, B * Hv),
-                    threadgroup=(32, 2, 1),
-                    output_shapes=[
-                        (B, T, Hv, Dv),
-                        eff_state.shape,
-                        (B, eff_steps, Hv, Dv, Dk),
-                    ],
-                    output_dtypes=[input_type, state_type, state_type],
-                )
-        return upstream(
-            q,
-            k,
-            v,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            state=state,
-            mask=mask,
-            use_kernel=use_kernel,
-            state_steps=state_steps,
-        )
-
-    setattr(gated_delta_update_with_states, "_heylook_patch", PATCH_GDN_PACKED_STATES)
-    setattr(gated_delta_update_with_states, "_heylook_upstream", upstream)
-    gd.gated_delta_update_with_states = gated_delta_update_with_states
-    return True
 
 
 def _is_8bit_affine_unbiased(linear, x_dtype) -> bool:
@@ -1888,13 +1633,10 @@ def _bind_qwen4_shared(model, lm) -> bool:
     """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own Wave 1
     decode/verify bindings, and nothing else.
 
-    The vision tower subclasses Qwen3-VL's, and the gated-delta layers call the
-    same ``gated_delta_update_with_states`` this module replaces, which only
-    runs when a speculative verify asks for state snapshots. The Qwen 3.5
+    The vision tower subclasses Qwen3-VL's. The Qwen 3.5
     verify binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's
     decoder layout and stay off.
     """
-    gdn_ok = install_qwen3_5_packed_gdn_with_states()
     vision_ok = bind_qwen3_5_vision(model)
     hc_ok = bind_qwen4_hc_verify(lm)
     hc_fused_ok = bind_qwen4_hc_fused_down_inject(lm)
@@ -1912,8 +1654,7 @@ def _bind_qwen4_shared(model, lm) -> bool:
     if suffix_ok:
         lm._heylook_qwen4_suffix_embed = True
     bound = bool(
-        gdn_ok
-        or vision_ok
+        vision_ok
         or hc_ok
         or hc_fused_ok
         or trim_ok
@@ -1942,7 +1683,6 @@ def bind_qwen3_5_runtime(model) -> bool:
     if not any(tag in lm_mod for tag in _QWEN_LM_MODULES):
         return False
 
-    gdn_ok = install_qwen3_5_packed_gdn_with_states()
     verify_ok = _bind_qwen3_5_verify(lm)
     vision_ok = bind_qwen3_5_vision(model)
 
@@ -1955,7 +1695,7 @@ def bind_qwen3_5_runtime(model) -> bool:
     ):
         lm._heylook_qwen3_5_suffix_embed = True
 
-    bound = bool(gdn_ok or verify_ok or vision_ok)
+    bound = bool(verify_ok or vision_ok)
     if bound:
         lm._heylook_qwen3_5_runtime = True
     return bound

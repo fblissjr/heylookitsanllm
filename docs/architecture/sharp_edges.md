@@ -2456,8 +2456,13 @@ after an MLX rebuild could not be measured until a switch was added
 one of four routed experts dropped (v2.0.391): a loose absolute tolerance, and
 no check that the fused path ran. A single-kernel timing script could not
 separate the with-states carry from upstream at verify widths, which is why the
-bar asks for `perf_ab`. Records: `CURRENT.md` verification rows for v2.0.398
-and v2.0.399.
+bar asks for `perf_ab`. Two drafted Qwen4 runs then showed no gain on any
+workload, and the carry was removed in v2.0.402 (owner decision). Neither run
+got a formal verdict: one round of each was flagged, once by another server
+starting and once by ordinary desktop GPU load (WindowServer, an IDE window)
+over the 5% bar, and in both the flagged round was no slower than the clean
+one. A drafted A/B on this machine needs the displays idle as well as no other
+server. Records: `CURRENT.md` verification rows for v2.0.398 to v2.0.402.
 
 ## Repo conventions
 
