@@ -554,3 +554,110 @@ def test_multifunction_ane_text_metadata_derives_2048_tokens_and_13s_windows(tmp
     assert status["towers"]["EmbeddingGemma2TextANE"]["functions"] == [
         "seq_128", "seq_256", "seq_512", "seq_1024", "seq_2048",
     ]
+
+
+def test_tier2_vision_tokens_audio_windows_and_oom_503_on_ane(tmp_path: Path):
+    from unittest.mock import patch
+
+    ane_dir = _make_fake_ane_embedding_bundle(tmp_path, "embeddinggemma-2-ane")
+    # Populate EmbeddingGemma2VisionANE metadata.json with the 6 real enumerated shapes (140 & 280 tokens).
+    (ane_dir / "coreml" / "EmbeddingGemma2VisionANE.mlmodelc" / "metadata.json").write_text(
+        json.dumps([
+            {
+                "inputSchema": [
+                    {
+                        "name": "image",
+                        "shape": "[1, 3, 480, 672]",
+                        "enumeratedShapes": (
+                            "[1, 3, 480, 672], [1, 3, 672, 480], [1, 3, 528, 528], "
+                            "[1, 3, 672, 960], [1, 3, 960, 672], [1, 3, 768, 768]"
+                        ),
+                    }
+                ]
+            }
+        ]),
+        encoding="utf-8",
+    )
+    mlx_dir = _make_fake_ane_embedding_bundle(
+        tmp_path, "embeddinggemma-2-MLX-BF16", with_safetensors=True
+    )
+    no_audio_dir = _make_fake_ane_embedding_bundle(
+        tmp_path, "embeddinggemma-2-ane-no-audio", with_audio=False
+    )
+
+    ane_info = embedding_info("mlx", {"model_path": str(ane_dir)})
+    mlx_info = embedding_info("mlx", {"model_path": str(mlx_dir)})
+    no_audio_info = embedding_info("mlx", {"model_path": str(no_audio_dir)})
+    assert ane_info is not None and mlx_info is not None and no_audio_info is not None
+
+    assert ane_info["vision_tokens"] == [140, 280]
+    assert mlx_info["vision_tokens"] == [70, 140, 280, 560, 1120]
+    assert ane_info["audio_windows"] == {"max_seconds": 30.0, "supports_stride": True, "max_windows": 256}
+    assert mlx_info["audio_windows"] == {"max_seconds": 30.0, "supports_stride": True, "max_windows": 256}
+    assert no_audio_info["audio_windows"] is None
+
+    mc = ModelConfig(id=ane_dir.name, provider="mlx", config={"model_path": str(ane_dir)})
+    mock_coreai = MagicMock()
+    mock_coreai.embed = AsyncMock(
+        return_value={
+            "object": "list",
+            "model": ane_dir.name,
+            "dimensions": 768,
+            "data": [{"index": 0, "embedding": [0.1] * 768, "prompt_name": None}],
+            "input_tokens": 12,
+        }
+    )
+    mock_coreai.cancel_request_sync = MagicMock(return_value=True)
+    router = MagicMock()
+    router.app_config.get_model_config.side_effect = lambda mid: mc if mid == ane_dir.name else None
+    router.coreai_router = mock_coreai
+
+    app = FastAPI()
+    app.state.router_instance = router
+    app.state.coreai_router = mock_coreai
+    app.include_router(embeddings_router)
+    client = TestClient(app)
+
+    # Unsupported vision_tokens on ANE -> 400 before calling worker.
+    r400 = client.post("/v1/embeddings", json={"model": ane_dir.name, "vision_tokens": 560, "input": "hi"})
+    assert r400.status_code == 400
+    assert "vision_tokens" in r400.json()["detail"]
+    mock_coreai.embed.assert_not_awaited()
+
+    # Invalid types for vision_tokens -> 422.
+    assert client.post("/v1/embeddings", json={"model": ane_dir.name, "vision_tokens": True, "input": "hi"}).status_code == 422
+    assert client.post("/v1/embeddings", json={"model": ane_dir.name, "vision_tokens": 0, "input": "hi"}).status_code == 422
+
+    # Valid vision_tokens=280 forwarded to worker payload.
+    r200 = client.post("/v1/embeddings", json={"model": ane_dir.name, "vision_tokens": 280, "input": "hi"})
+    assert r200.status_code == 200
+    assert mock_coreai.embed.await_args.kwargs["payload"]["vision_tokens"] == 280
+
+    # Audio windows validation: sampling forbidden (422), seconds > 30 (400), paired with text (422), valid (200).
+    aud = {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "eA=="}}
+    assert client.post("/v1/embeddings", json={
+        "model": ane_dir.name, "input": [{"content": [{**aud, "windows": {"seconds": 10.0, "sampling": "fps"}}]}]
+    }).status_code == 422
+    assert client.post("/v1/embeddings", json={
+        "model": ane_dir.name, "input": [{"content": [{**aud, "windows": {"seconds": 35.0}}]}]
+    }).status_code == 400
+    assert client.post("/v1/embeddings", json={
+        "model": ane_dir.name, "input": [{"content": [{"type": "text", "text": "a"}, {**aud, "windows": {"seconds": 10.0}}]}]
+    }).status_code == 422
+    r_aud = client.post("/v1/embeddings", json={
+        "model": ane_dir.name, "input": [{"content": [{**aud, "windows": {"seconds": 10.0, "stride": 5.0}}]}]
+    })
+    assert r_aud.status_code == 200
+    assert mock_coreai.embed.await_args.kwargs["payload"]["input"][0]["content"][0]["windows"] == {
+        "seconds": 10.0, "stride": 5.0,
+    }
+
+    # Transient OOM from worker -> clears MLX cache and returns retryable 503 with Retry-After.
+    mock_coreai.embed = AsyncMock(
+        side_effect=AudioWorkerError(500, "kMTLCommandBufferErrorOutOfMemory while running ANE")
+    )
+    with patch("heylook_llm.embeddings_api.clear_mlx_cache_best_effort") as mock_clear:
+        r503 = client.post("/v1/embeddings", json={"model": ane_dir.name, "input": "hi"})
+    assert r503.status_code == 503
+    assert r503.headers.get("Retry-After") == "2"
+    mock_clear.assert_called_once()

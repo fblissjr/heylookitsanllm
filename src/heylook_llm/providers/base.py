@@ -411,6 +411,14 @@ class BaseProvider(ABC):
             raise InvalidGenerationRequest(f"{self.model_id} is not a supported embedding model")
         if request.dimensions is not None and request.dimensions not in self.embedding["dimensions"]:
             raise InvalidGenerationRequest(f"Unsupported dimensions: {request.dimensions}")
+        vision_tokens = getattr(request, "vision_tokens", None)
+        if vision_tokens is not None:
+            allowed_vt = self.embedding.get("vision_tokens") or []
+            if vision_tokens not in allowed_vt:
+                raise InvalidGenerationRequest(
+                    f"Unsupported vision_tokens: {vision_tokens}; choose {allowed_vt}"
+                    if allowed_vt else f"{self.model_id} does not support vision_tokens"
+                )
         self.check_capacity()
         with self.generation_active():
             self._gen_gate.acquire(cancel_check=abort_event.is_set if abort_event is not None else None)
@@ -419,9 +427,13 @@ class BaseProvider(ABC):
                 with resolved_items(request, self.embedding, abort_event) as items:
                     if self.provider_name == "mlx":
                         from .mlx_embeddings import embed
+                        if vision_tokens is not None:
+                            vectors, tokens = embed(self, items, abort_event, vision_tokens=vision_tokens)
+                        else:
+                            vectors, tokens = embed(self, items, abort_event)
                     else:
                         from .gguf_embeddings import embed
-                    vectors, tokens = embed(self, items, abort_event)
+                        vectors, tokens = embed(self, items, abort_event)
                     return finish(request, self.embedding, vectors, tokens)
             finally:
                 self._gen_gate.release()

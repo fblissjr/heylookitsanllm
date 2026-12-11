@@ -94,10 +94,16 @@ def _messages(prompt, parts):
     return messages
 
 
-def _render(provider, conversations):
+def _render(provider, conversations, *, vision_tokens=None):
+    extra = (
+        {"processor_kwargs": {"images_kwargs": {"max_soft_tokens": vision_tokens}}}
+        if vision_tokens is not None
+        else {}
+    )
     return provider.processor.apply_chat_template(
         conversations, tokenize=True, return_dict=True, return_tensors="mlx",
         padding=True, truncation=False, load_audio_from_video=False,
+        **extra,
     )
 
 
@@ -106,10 +112,11 @@ def _too_long(provider, index, length):
         f"input[{index}]: expanded input has {length} tokens; limit is {provider.context_length}")
 
 
-def _embed_one(provider, index, item, vectors):
+def _embed_one(provider, index, item, vectors, *, vision_tokens=None):
     import mlx.core as mx
+    item_vt = vision_tokens if (vision_tokens is not None and any(p["type"] == "image" for p in item[1])) else None
     try:
-        inputs = _render(provider, _messages(*item))
+        inputs = _render(provider, _messages(*item), vision_tokens=item_vt)
         length = int(inputs["input_ids"].shape[-1])
         if length > provider.context_length:
             raise _too_long(provider, index, length)
@@ -119,6 +126,31 @@ def _embed_one(provider, index, item, vectors):
         raise InvalidGenerationRequest(f"input[{index}]: {exc}") from exc
     vectors[index] = output[0].tolist()
     return length
+
+
+def _embed_audio_windows(provider, index, prompt, part, vectors, abort):
+    """Slice an audio item into sliding <=30s windows with optional stride.
+
+    For clips <= 30s returns whole-clip primary embedding plus per-window vectors
+    (reusing the single window when one window covers the clip). For clips > 30s
+    returns the L2-normalized mean of window vectors as the primary embedding.
+    """
+    import mlx.core as mx
+    from .audio_windows import embed_audio_windows
+
+    def forward(inputs):
+        out = provider.model(**trim_visual_padding(inputs)).text_embeds
+        mx.eval(out)
+        return out[0].tolist()
+
+    try:
+        primary, windows, tokens = embed_audio_windows(
+            provider, prompt, part, lambda: check_cancel(abort),
+            lambda length: _too_long(provider, index, length), forward)
+    except (ValueError, TypeError) as exc:
+        raise InvalidGenerationRequest(f"input[{index}]: {exc}") from exc
+    vectors[index] = {"embedding": primary, "windows": windows}
+    return tokens
 
 
 def _embed_video_windows(provider, index, prompt, part, vectors, abort):
@@ -181,7 +213,7 @@ def _embed_text_rows(provider, rows, items, vectors, abort):
     return sum(lengths)
 
 
-def embed(provider, items, abort):
+def embed(provider, items, abort, *, vision_tokens=None):
     import mlx.core as mx
     from mlx_vlm.generate.common import generation_stream
     vectors, tokens = [None] * len(items), 0
@@ -198,9 +230,12 @@ def embed(provider, items, abort):
             if index in text_set:
                 continue
             check_cancel(abort)
-            tokens += _embed_one(provider, index, item, vectors)
             windowed = [p for p in item[1] if p.get("windows") is not None]
-            if windowed:
-                tokens += _embed_video_windows(provider, index, item[0], windowed[0], vectors, abort)
+            if windowed and windowed[0]["type"] == "audio":
+                tokens += _embed_audio_windows(provider, index, item[0], windowed[0], vectors, abort)
+            else:
+                tokens += _embed_one(provider, index, item, vectors, vision_tokens=vision_tokens)
+                if windowed:
+                    tokens += _embed_video_windows(provider, index, item[0], windowed[0], vectors, abort)
             check_cancel(abort)
     return vectors, tokens

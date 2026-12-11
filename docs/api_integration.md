@@ -1068,10 +1068,15 @@ same request schema.
 }
 ```
 
-Choose prompt names and dimensions from `engine.embedding`, not this example.
-The body is strict where `/v1/messages` is lenient: any field beyond `model`,
-`input` and `dimensions` is a 422 (a sampler knob included), and an unknown
-model is a **404**, not the 400 the generation route answers.
+Choose prompt names, widths, and optional `vision_tokens` budgets from
+`engine.embedding`, not this example. The body is strict where `/v1/messages` is
+lenient: any field beyond `model`, `input`, `dimensions` and `vision_tokens` is
+a 422 (a sampler knob included), and an unknown model is a **404**, not the 400
+the generation route answers.
+Pass `vision_tokens` (e.g. `140` or `280` on `coreai-ane`, or `[70, 140, 280, 560, 1120]`
+on MLX `EmbeddingGemma 2`; check `engine.embedding.vision_tokens`) to pin the
+per-image soft-token budget across runtimes or resolutions; unsupported values
+return `400`.
 Omit `prompt_name` for no prefix. On `EmbeddingGemma 2`, `task:` prompt names
 (`SearchQuery`, `Document`, `Classification`, `Clustering`, `SentenceSimilarity`,
 etc.) belong on **text-only** items; omit `prompt_name` on single-media items and
@@ -1097,9 +1102,18 @@ Frames inside a window are chosen at the model's fixed rate (`"fps"`) by default
 `"sampling": "content"` to keep evenly spaced anchors plus the frames that differ most
 from them within the window's frame budget, which catches brief moments a fixed 1 fps grid
 steps over.
-A windowed item holds only that video. A video block is capped at 256 MiB (image
+A windowed item holds only that media block (video or audio). Long audio clips
+(including clips exceeding the `30.0 s` single-window audio cap) support
+symmetric `"windows": {"seconds": 30, "stride": 15}` on audio blocks (MLX and
+CoreAI ANE; check `engine.embedding.audio_windows`; `sampling` is video-only and
+rejected with `422` on audio). Audio windows return `frame_times: []`; clips
+longer than `30.0 s` return the L2-normalized mean of their window vectors as
+the item's primary `embedding`. A video block is capped at 256 MiB (image
 and audio blocks at 32 MiB; 256 MiB of media per request), so a very long or
 high-bitrate video may need re-encoding before upload.
+
+Transient Metal or ANE out-of-memory errors trigger a best-effort MLX cache
+clear and return a retryable HTTP `503` with `Retry-After`.
 
 Read `data[].embedding` in `index` order. Vectors are L2-normalized after optional
 supported dimension truncation. Scores from their dot product are cosine

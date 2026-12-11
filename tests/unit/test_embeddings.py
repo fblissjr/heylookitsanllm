@@ -372,3 +372,89 @@ def test_embedding_gemma2_tf5_processor_shim_builds_processor_without_global_mut
     assert proc.chat_template == "{{ messages }}"
     assert attached == [proc]
     assert set(EmbeddingGemma2Processor.__dict__.keys()) == before_dict_keys
+
+
+def test_audio_windows_sliding_sscp_and_long_clip_mean_pooling():
+    import numpy as np
+    from types import SimpleNamespace
+    from heylook_llm.providers.audio_windows import AUDIO_SSCP_STRIDE_SAMPLES, embed_audio_windows
+
+    seen_clips: list[np.ndarray] = []
+
+    class _FakeProc:
+        feature_extractor = SimpleNamespace(sampling_rate=16_000)
+
+        def apply_chat_template(self, messages, tokenize=False):
+            return "<aud>"
+
+        def __call__(self, text, audio, sampling_rate, return_tensors):
+            seen_clips.append(audio[0])
+            return {"input_ids": np.zeros((1, 8), dtype=np.int32), "clip_idx": len(seen_clips) - 1}
+
+    provider = SimpleNamespace(processor=_FakeProc(), context_length=2048)
+
+    # 35.999s clip (> 30s ceiling, non-multiple of 640) with 20s windows and 16s stride
+    # -> 2 windows [0, 20] and [16, 35.999]; primary is L2-normalized mean of window embeddings.
+    wav_36s = np.ones(36 * 16_000 - 13, dtype=np.float32) * 0.1
+    vecs = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
+    with patch("mlx_vlm.utils.load_audio", return_value=wav_36s):
+        primary, windows, tokens = embed_audio_windows(
+            provider, "", {"path": "/tmp/a.wav", "windows": {"seconds": 20.0, "stride": 16.0}},
+            lambda: None, lambda n: RuntimeError(str(n)), lambda inp: vecs[inp["clip_idx"]],
+        )
+    assert len(windows) == 2
+    assert [(w["start"], w["end"]) for w in windows] == [(0.0, 20.0), (16.0, 35.999)]
+    assert all(w["frame_times"] == [] for w in windows)
+    assert all(len(c) % AUDIO_SSCP_STRIDE_SAMPLES == 0 for c in seen_clips)
+    assert tokens == 16
+    assert math.isclose(primary[0], math.sqrt(0.5), rel_tol=1e-6)
+    assert math.isclose(primary[1], math.sqrt(0.5), rel_tol=1e-6)
+
+    # 10.0s clip covered by one 12s window -> reuses window 0 as primary with zero extra forward pass.
+    seen_clips.clear()
+    wav_10s = np.ones(10 * 16_000 + 7, dtype=np.float32) * 0.1
+    with patch("mlx_vlm.utils.load_audio", return_value=wav_10s):
+        primary_s, windows_s, tokens_s = embed_audio_windows(
+            provider, "", {"path": "/tmp/b.wav", "windows": {"seconds": 12.0}},
+            lambda: None, lambda n: RuntimeError(str(n)), lambda inp: [0.6, 0.8, 0.0, 0.0],
+        )
+    assert len(seen_clips) == 1
+    assert len(windows_s) == 1
+    assert primary_s == [0.6, 0.8, 0.0, 0.0]
+    assert tokens_s == 8
+
+
+def test_vision_tokens_passed_to_mlx_render_and_gguf_rejects_audio_windows(info):
+    from types import SimpleNamespace
+    from heylook_llm.providers import mlx_embeddings
+    from heylook_llm.providers.gguf_embeddings import embed as gguf_embed
+
+    captured_kwargs: list[dict] = []
+
+    class _Proc:
+        def apply_chat_template(self, conversations, **kwargs):
+            captured_kwargs.append(kwargs)
+            return {"input_ids": SimpleNamespace(shape=(1, 4))}
+
+    import numpy as np
+
+    class _Model:
+        def __call__(self, **kwargs):
+            return SimpleNamespace(text_embeds=np.ones((1, 768), dtype=np.float32))
+
+    provider = SimpleNamespace(processor=_Proc(), model=_Model(), context_length=2048)
+    vectors = [None, None]
+    with patch("mlx.core.eval"):
+        mlx_embeddings._embed_one(
+            provider, 0, ("", [{"type": "image", "path": "/tmp/x.png"}]), vectors, vision_tokens=140
+        )
+        mlx_embeddings._embed_one(
+            provider, 1, ("", [{"type": "audio", "path": "/tmp/x.wav"}]), vectors, vision_tokens=140
+        )
+    assert captured_kwargs[0].get("processor_kwargs") == {"images_kwargs": {"max_soft_tokens": 140}}
+    assert "processor_kwargs" not in captured_kwargs[1]
+
+    # GGUF rejects audio windows cleanly.
+    gguf_provider = Provider("embed", {}, False)
+    with pytest.raises(InvalidGenerationRequest, match="audio windows"):
+        gguf_embed(gguf_provider, [("", [{"type": "audio", "path": "/tmp/a.wav", "windows": {"seconds": 10.0}}])], None)

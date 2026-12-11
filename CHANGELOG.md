@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.413] - 2026-12-11
+
+Embeddings: capability-gated `vision_tokens`, symmetric sliding `audio_windows`, and retryable OOM `503` (`src/heylook_llm/schema/embeddings.py`, `src/heylook_llm/embedding_models.py`, `src/heylook_llm/embeddings_api.py`, `src/heylook_llm/providers/audio_windows.py`, `src/heylook_llm/providers/mlx_embeddings.py`, `src/heylook_llm/providers/gguf_embeddings.py`, `src/heylook_llm/providers/base.py`, `src/heylook_llm/providers/common/embedding.py`, `scripts/embedding_ane_parity_probe.py`, `docs/api_integration.md`, `tests/unit/test_coreai_embeddings.py`, `tests/unit/test_embeddings.py`, `tests/contract/test_embeddings.py`).
+- **Capability-gated `vision_tokens`:** `GET /v1/models` advertises `engine.embedding.vision_tokens` derived from compiled `EmbeddingGemma2VisionANE.mlmodelc/metadata.json` shapes on `coreai-ane` (`[140, 280]`) and `[70, 140, 280, 560, 1120]` on MLX `EmbeddingGemma 2` (`null` on gguf/image-less models). `POST /v1/embeddings` accepts optional top-level `vision_tokens` (strict positive int; bool/non-positive -> `422`, unsupported budget -> `400`), pinning ANE vision bucket selection and forwarding `images_kwargs={"max_soft_tokens": vision_tokens}` to MLX's `EmbeddingGemma2Processor` so compact images align across runtimes.
+- **Symmetric `audio_windows` (`{seconds, stride}`):** `GET /v1/models` advertises `engine.embedding.audio_windows` (`{max_seconds: 30.0, supports_stride: true, max_windows: 256}`) on MLX and `coreai-ane` models with audio support (`null` on gguf). Audio blocks accept `windows: {seconds?, stride?}` (standalone block only; `sampling` rejected with `422`; `seconds > 30.0` or count `> 256` rejected with `400`), tail-padding each window to `640`-sample SSCP multiples, returning `frame_times: []`, and mean-pooling window vectors (L2-normalized) as the primary embedding for clips longer than `30.0 s`.
+- **Transient OOM recovery:** Metal/ANE out-of-memory exceptions on `/v1/embeddings` (both MLX/gguf and CoreAI ANE proxy paths) trigger a best-effort MLX cache clear (`clear_mlx_cache_best_effort`) and return retryable HTTP `503` with `Retry-After: 2`.
+- **Verification:** `tests/unit/` and `tests/contract/` green (`2220 passed`), syntax check clean, and live `scripts/embedding_ane_parity_probe.py` green across all 12 ANE vs. MLX-BF16 cases including pinned `vision_tokens` (`140`/`280`), `26 s` windowed audio, and `36 s` (`> 30 s`) windowed audio.
+
 ## [2.0.412] - 2026-12-11
 
 Audio: the Qwen3-TTS runtime overlay guards every name it calls (`src/heylook_llm/audio_runtime.py`, `tests/unit/test_audio.py`, `docs/frontend_v3_spec.md`).

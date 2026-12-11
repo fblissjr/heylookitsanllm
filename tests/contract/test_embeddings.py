@@ -76,6 +76,10 @@ def test_endpoint_preserves_joint_items_and_returns_normalized_vectors(embedding
     ({"input": [{"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "eA=="}, "windows": {}}]}]}, 422),
     ({"input": [{"content": [{"type": "text", "text": "x"}, {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "eA=="}, "windows": {}}]}]}, 422),
     ({"input": [{"content": [{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "eA=="}, "windows": {}}]}]}, 400),
+    ({"input": [{"content": [{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "eA=="}, "windows": {"seconds": 10.0, "sampling": "fps"}}]}]}, 422),
+    ({"input": [{"content": [{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "eA=="}, "windows": {"seconds": 35.0}}]}]}, 400),
+    ({"vision_tokens": 999}, 400),
+    ({"vision_tokens": True}, 422),
 ])
 def test_bad_requests_never_execute(embedding_client, change, status):
     client, _ = embedding_client
@@ -101,3 +105,17 @@ def test_limits_reported_to_clients_are_the_ones_the_schema_enforces(tmp_path):
     assert limits["media_bytes"] == schema.MEDIA_BYTES_BY_TYPE and limits["request_media_bytes"] == schema.MAX_REQUEST_MEDIA_BYTES
     assert limits["items"] == schema.EmbeddingRequest.model_fields["input"].metadata[1].max_length
     assert limits["blocks_per_item"] == schema.EmbeddingItem.model_fields["content"].metadata[1].max_length
+
+
+def test_oom_on_mlx_embeddings_clears_cache_and_returns_retryable_503(embedding_client):
+    client, provider = embedding_client
+    with (
+        patch("heylook_llm.providers.mlx_embeddings.embed", side_effect=MemoryError("Metal out of memory")),
+        patch("heylook_llm.embeddings_api.clear_mlx_cache_best_effort") as mock_clear,
+    ):
+        response = client.post("/v1/embeddings", json={"model": "embed", "input": "hello"})
+    assert response.status_code == 503, response.text
+    assert response.headers.get("Retry-After") == "2"
+    assert "cache cleared" in response.json()["detail"].lower()
+    mock_clear.assert_called_once()
+    assert not provider._gen_gate.busy and provider.active_generations == 0

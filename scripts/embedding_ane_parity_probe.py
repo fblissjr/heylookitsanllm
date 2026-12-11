@@ -173,6 +173,9 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
         f"Segment {i}: Apple Neural Engine executes static CoreML graphs while Metal handles unified memory GPU workloads."
         for i in range(65)
     )
+    compact_jpg = _make_synthetic_jpeg_b64(672, 480, seed=1)
+    wav_26s = _make_synthetic_wav_b64(26.0)
+    wav_36s = _make_synthetic_wav_b64(36.0)
     cases: list[dict[str, Any]] = [
         {
             "name": "text_short_search_query",
@@ -200,7 +203,41 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
                         "source": {
                             "type": "base64",
                             "media_type": "image/jpeg",
-                            "data": _make_synthetic_jpeg_b64(672, 480, seed=1),
+                            "data": compact_jpg,
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "image_compact_vt140",
+            "modality": "image",
+            "vision_tokens": 140,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "image_compact_vt280",
+            "modality": "image",
+            "vision_tokens": 280,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
                         },
                     }
                 ]
@@ -264,7 +301,41 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
                         "source": {
                             "type": "base64",
                             "media_type": "audio/wav",
-                            "data": _make_synthetic_wav_b64(26.0),
+                            "data": wav_26s,
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "audio_26s_windowed",
+            "modality": "audio",
+            "item": {
+                "content": [
+                    {
+                        "type": "audio",
+                        "windows": {"seconds": 12.0, "stride": 6.0},
+                        "source": {
+                            "type": "base64",
+                            "media_type": "audio/wav",
+                            "data": wav_26s,
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "audio_36s_windowed",
+            "modality": "audio",
+            "item": {
+                "content": [
+                    {
+                        "type": "audio",
+                        "windows": {"seconds": 20.0, "stride": 16.0},
+                        "source": {
+                            "type": "base64",
+                            "media_type": "audio/wav",
+                            "data": wav_36s,
                         },
                     }
                 ]
@@ -330,14 +401,18 @@ def _embed_one(
     item: dict[str, Any],
     dimensions: int,
     *,
+    vision_tokens: int | None = None,
     auth_headers: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], float]:
     t0 = time.perf_counter()
+    payload: dict[str, Any] = {"model": model, "dimensions": dimensions, "input": [item]}
+    if vision_tokens is not None:
+        payload["vision_tokens"] = vision_tokens
     resp = _http_json(
         base_url,
         "POST",
         "/v1/embeddings",
-        {"model": model, "dimensions": dimensions, "input": [item]},
+        payload,
         auth_headers=auth_headers,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -370,8 +445,13 @@ def main(argv: list[str] | None = None) -> int:
     all_ok = True
 
     for case in cases:
-        ane_row, ane_ms = _embed_one(args.server, ane_model, case["item"], args.dimensions, auth_headers=auth_headers)
-        mlx_row, mlx_ms = _embed_one(args.server, mlx_model, case["item"], args.dimensions, auth_headers=auth_headers)
+        vt = case.get("vision_tokens")
+        ane_row, ane_ms = _embed_one(
+            args.server, ane_model, case["item"], args.dimensions, vision_tokens=vt, auth_headers=auth_headers
+        )
+        mlx_row, mlx_ms = _embed_one(
+            args.server, mlx_model, case["item"], args.dimensions, vision_tokens=vt, auth_headers=auth_headers
+        )
         ane_vec = ane_row["embedding"]
         mlx_vec = mlx_row["embedding"]
         ane_vecs[case["name"]] = ane_vec
@@ -380,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         max_diff = _max_abs_diff(ane_vec, mlx_vec)
         ane_norm = _norm(ane_vec)
         mlx_norm = _norm(mlx_vec)
-        # Note: compact <=672px images intentionally run in ANE's 140-token bucket while MLX uses 280 tokens.
+        # Note: compact <=672px images intentionally run in ANE's 140-token bucket by default while MLX uses 280 tokens.
         case_min_cos = 0.97 if case["name"] == "image_compact_140tok" else (0.985 if case["modality"] == "video" else args.min_cosine)
         passed = (
             cos >= case_min_cos
@@ -389,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         win_cos: float | None = None
         if ane_row.get("windows") and mlx_row.get("windows"):
+            if len(ane_row["windows"]) != len(mlx_row["windows"]):
+                passed = False
             win_cos = _cosine(ane_row["windows"][0]["embedding"], mlx_row["windows"][0]["embedding"])
             passed = passed and (win_cos >= case_min_cos)
         if not passed:

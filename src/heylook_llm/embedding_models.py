@@ -7,7 +7,13 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from .schema.embeddings import MAX_VIDEO_WINDOWS, request_limits
+from .schema.embeddings import (
+    GEMMA2_VISION_TOKENS,
+    MAX_AUDIO_WINDOW_SECONDS,
+    MAX_AUDIO_WINDOWS,
+    MAX_VIDEO_WINDOWS,
+    request_limits,
+)
 
 EMBEDDING_GEMMA2 = {"mlx": "embedding_gemma2", "gguf": "gemma-embedding2"}
 # Published Matryoshka training contract, not inferred from the hidden width.
@@ -128,6 +134,59 @@ def _ane_text_max_tokens(root: Path) -> int:
     return ANE_GEMMA2_CONTEXT
 
 
+def _ane_vision_token_buckets(root: Path) -> list[int]:
+    """Derive canonical EmbeddingGemma 2 vision_tokens tiers from EmbeddingGemma2VisionANE metadata."""
+    for rel in _ANE_VISION_SENTINELS:
+        sentinel = root / rel
+        if not sentinel.is_file():
+            continue
+        meta_path = sentinel.parent / "metadata.json"
+        if not meta_path.is_file():
+            return [140, 280]
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [140, 280]
+        entries = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+        shapes: list[tuple[int, int]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for inp in entry.get("inputSchema") or ():
+                if not isinstance(inp, dict) or inp.get("name") != "pixels":
+                    continue
+                found_enum = False
+                enum_str = inp.get("enumeratedShapes")
+                if isinstance(enum_str, str):
+                    try:
+                        parsed = json.loads(enum_str)
+                        if isinstance(parsed, list):
+                            for s in parsed:
+                                if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
+                                    shapes.append((s[2], s[3]))
+                                    found_enum = True
+                    except ValueError:
+                        pass
+                if not found_enum:
+                    shape_str = inp.get("shape")
+                    if isinstance(shape_str, str):
+                        try:
+                            s = json.loads(shape_str)
+                            if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
+                                shapes.append((s[2], s[3]))
+                        except ValueError:
+                            pass
+        tiers: set[int] = set()
+        for h, w in shapes:
+            toks = (h // 48) * (w // 48)
+            for tier in GEMMA2_VISION_TOKENS:
+                if tier >= toks:
+                    tiers.add(tier)
+                    break
+        return sorted(tiers) if tiers else [140, 280]
+    return []
+
+
 def is_coreai_embedding_dir(path: Path | str) -> bool:
     """True for a standalone CoreML ANE EmbeddingGemma 2 bundle directory.
 
@@ -204,6 +263,9 @@ def embedding_info(provider, config):
             if cfg.get("audio_config") is not None:
                 modalities.append("audio")
     prompts = read_json(root / "config_sentence_transformers.json").get("prompts", {})
+    vision_tokens: list[int] | None = None
+    if provider == "mlx" and "image" in modalities:
+        vision_tokens = _ane_vision_token_buckets(root) if is_ane else list(GEMMA2_VISION_TOKENS)
     info = {
         "modalities": modalities, "dimensions": list(GEMMA2_DIMENSIONS),
         "native_dimensions": GEMMA2_DIMENSIONS[-1], "max_input_tokens": max_input_tokens,
@@ -212,12 +274,25 @@ def embedding_info(provider, config):
         "video_windows": _video_windows(
             provider, root, modalities, is_ane=is_ane, ane_max_tokens=max_input_tokens
         ),
+        "audio_windows": _audio_windows(provider, modalities),
+        "vision_tokens": vision_tokens,
         "limits": request_limits(),
         "provenance": "model_files_and_architecture_contract",
     }
     if is_ane:
         info["compute"] = "ane"
     return info
+
+
+def _audio_windows(provider, modalities):
+    """Windowed audio embedding is MLX/CoreAI-only (30s per window, sliding stride)."""
+    if provider != "mlx" or "audio" not in modalities:
+        return None
+    return {
+        "max_seconds": MAX_AUDIO_WINDOW_SECONDS,
+        "supports_stride": True,
+        "max_windows": MAX_AUDIO_WINDOWS,
+    }
 
 
 def _video_windows(provider, root, modalities, *, is_ane: bool = False, ane_max_tokens: int = ANE_GEMMA2_CONTEXT):

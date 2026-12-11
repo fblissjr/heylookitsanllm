@@ -5,6 +5,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model
 
 MAX_ITEMS = 16
 MAX_VIDEO_WINDOWS = 256
+MAX_AUDIO_WINDOWS = 256
+MAX_AUDIO_WINDOW_SECONDS = 30.0
+GEMMA2_VISION_TOKENS = (70, 140, 280, 560, 1120)
 MAX_MEDIA_BYTES = 32 * 1024 * 1024            # image and audio blocks
 MAX_VIDEO_BYTES = 256 * 1024 * 1024           # video blocks: windowing decodes one window at a time (v2.0.235)
 MAX_REQUEST_MEDIA_BYTES = 256 * 1024 * 1024
@@ -68,18 +71,52 @@ class VideoWindows(BaseModel):
     sampling: Literal["content", "fps"] = "fps"
 
 
+class AudioWindows(BaseModel):
+    """Opt-in: embed an audio clip as sliding windows across time, one vector each.
+
+    ``seconds`` omitted defaults to ``engine.embedding.audio_windows.max_seconds``
+    (30.0 s on EmbeddingGemma 2). ``stride`` omitted defaults to ``seconds``
+    (non-overlapping); setting ``stride < seconds`` produces overlapping windows
+    up to ``max_windows``. Clips longer than ``max_seconds`` on ANE return the
+    L2-normalized mean of their window vectors as the item-level embedding.
+    """
+    model_config = ConfigDict(extra="forbid")
+    seconds: StrictFloat | StrictInt | None = Field(default=None, gt=0)
+    stride: StrictFloat | StrictInt | None = Field(default=None, gt=0)
+
+
 class EmbeddingMedia(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["image", "audio", "video"]
     source: EmbeddingSource
-    windows: VideoWindows | None = None
+    windows: VideoWindows | AudioWindows | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_windows_by_type(cls, value):
+        if isinstance(value, dict) and value.get("windows") is not None:
+            raw_win = value["windows"]
+            kind = value.get("type")
+            if kind == "video":
+                if not isinstance(raw_win, VideoWindows):
+                    value = dict(value)
+                    value["windows"] = VideoWindows.model_validate(raw_win)
+            elif kind == "audio":
+                if isinstance(raw_win, VideoWindows):
+                    raise ValueError("audio windows do not accept sampling")
+                if not isinstance(raw_win, AudioWindows):
+                    value = dict(value)
+                    value["windows"] = AudioWindows.model_validate(raw_win)
+            else:
+                raise ValueError("windows applies to video or audio blocks only")
+        return value
 
     @model_validator(mode="after")
     def mime_matches(self):
         if not self.source.media_type.startswith(self.type + "/"):
             raise ValueError("media_type must match the content block type")
-        if self.windows is not None and self.type != "video":
-            raise ValueError("windows applies to video blocks only")
+        if self.windows is not None and self.type not in ("video", "audio"):
+            raise ValueError("windows applies to video or audio blocks only")
         cap = MEDIA_BYTES_BY_TYPE[self.type]
         if self.source.data is not None and len(self.source.data) > base64_chars(cap):
             raise ValueError(f"{self.type} data exceeds {cap // (1024 * 1024)} MiB")
@@ -95,10 +132,11 @@ class EmbeddingItem(BaseModel):
     prompt_name: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
-    def windowed_video_stands_alone(self):
-        # Window times belong to one video; another block would make them ambiguous.
-        if any(getattr(b, "windows", None) is not None for b in self.content) and len(self.content) != 1:
-            raise ValueError("an item with video windows must contain only that video block")
+    def windowed_media_stands_alone(self):
+        # Window times belong to one video or audio clip; another block would make them ambiguous.
+        windowed = [b for b in self.content if getattr(b, "windows", None) is not None]
+        if windowed and len(self.content) != 1:
+            raise ValueError(f"an item with {windowed[0].type} windows must contain only that {windowed[0].type} block")
         return self
 
 
@@ -107,6 +145,7 @@ class EmbeddingRequest(BaseModel):
     model: str = Field(min_length=1)
     input: list[EmbeddingItem] = Field(min_length=1, max_length=MAX_ITEMS)
     dimensions: int | None = Field(default=None, gt=0, strict=True)
+    vision_tokens: StrictInt | None = Field(default=None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -127,7 +166,7 @@ class EmbeddingRequest(BaseModel):
 class EmbeddingWindow(BaseModel):
     start: float
     end: float
-    frame_times: list[float]        # seconds of the frames this window's vector saw
+    frame_times: list[float] = Field(default_factory=list)  # video frame timestamps ([] for audio windows)
     embedding: list[float]
 
 

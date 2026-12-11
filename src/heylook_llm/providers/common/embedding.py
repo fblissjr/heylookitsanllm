@@ -116,3 +116,43 @@ def validate_embedding_result(result: EmbeddingResult, *, expected_items: int, e
         if row.windows is not None:
             for w_idx, win in enumerate(row.windows):
                 _check_vec(f"input[{row.index}].windows[{w_idx}]", win.embedding)
+
+
+_OOM_NEEDLES = (
+    "out of memory",
+    "kmtlcommandbuffererroroutofmemory",
+    "insufficient memory",
+    "unable to allocate",
+    "failed to allocate",
+    "iogpu",
+)
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """True when an exception chain indicates transient Metal/ANE/host memory exhaustion."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, MemoryError) or type(cur).__name__ == "OutOfMemoryError":
+            return True
+        msg = str(cur).lower()
+        if any(needle in msg for needle in _OOM_NEEDLES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def clear_mlx_cache_best_effort() -> None:
+    """Release MLX Metal allocator cache after transient OOM without importing MLX if unused."""
+    import sys
+
+    mx = sys.modules.get("mlx.core")
+    if mx is None:
+        return
+    clear_fn = getattr(mx, "clear_cache", None)
+    if callable(clear_fn):
+        try:
+            clear_fn()
+        except Exception:
+            pass

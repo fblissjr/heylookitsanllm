@@ -11,6 +11,7 @@ from .embedding_models import embedding_info, is_coreai_embedding
 from .capabilities import config_dict
 from .providers.abort import AbortEvent
 from .providers.base import InvalidGenerationRequest
+from .providers.common.embedding import clear_mlx_cache_best_effort, is_oom_error
 from .providers.common.generation_gate import GenerationCancelled, ModelBusyError
 from .request_registry import resolve_request_id, track_request
 from .schema.embeddings import EmbeddingRequest, EmbeddingResult
@@ -27,9 +28,11 @@ embeddings_router = APIRouter(prefix="/v1", tags=["Embeddings"])
         "Compute L2-normalized pooled embeddings (one vector per input item) "
         "on MLX, gguf, or non-evicting Apple Neural Engine (`coreai-ane`) "
         "embedding models. Supports mixed text/image/audio/video items, "
-        "Matryoshka `dimensions`, model-advertised `prompt_name`, and sliding "
-        "`video_windows` (`seconds`, `stride`, `sampling`: `'fps' | 'content'`). "
-        "Strict schema (`extra='forbid'`); unknown model returns 404."
+        "Matryoshka `dimensions`, capability-gated `vision_tokens`, "
+        "model-advertised `prompt_name`, sliding `video_windows` (`seconds`, "
+        "`stride`, `sampling`: `'fps' | 'content'`), and sliding `audio_windows` "
+        "(`seconds`, `stride`). Strict schema (`extra='forbid'`); unknown model "
+        "returns 404; transient Metal/ANE OOM clears cache and returns retryable 503."
     ),
 )
 async def create_embeddings(body: EmbeddingRequest, request: Request, response: Response):
@@ -43,18 +46,43 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         raise HTTPException(status_code=400, detail="Model does not support embeddings")
     if body.dimensions is not None and body.dimensions not in info["dimensions"]:
         raise HTTPException(status_code=400, detail=f"Unsupported dimensions; choose {info['dimensions']}")
+    if body.vision_tokens is not None:
+        allowed_vt = info.get("vision_tokens") or []
+        if body.vision_tokens not in allowed_vt:
+            detail = (
+                f"Unsupported vision_tokens; choose {allowed_vt}"
+                if allowed_vt
+                else "Model does not support vision_tokens"
+            )
+            raise HTTPException(status_code=400, detail=detail)
     for index, item in enumerate(body.input):
         if item.prompt_name is not None and item.prompt_name not in info["prompts"]:
             raise HTTPException(status_code=400, detail=f"input[{index}]: unknown prompt_name")
         if any(block.type not in info["modalities"] for block in item.content):
             raise HTTPException(status_code=400, detail=f"input[{index}]: unsupported modality")
-        windows = [w for b in item.content if (w := getattr(b, "windows", None)) is not None]
-        if windows:
-            offered = info.get("video_windows")
-            if not offered:
-                raise HTTPException(status_code=400, detail=f"input[{index}]: video windows run on MLX/CoreAI embedding models only")
-            if windows[0].seconds is not None and windows[0].seconds > offered["max_seconds"]:
-                raise HTTPException(status_code=400, detail=f"input[{index}]: windows.seconds exceeds {offered['max_seconds']}")
+        windowed_blocks = [b for b in item.content if getattr(b, "windows", None) is not None]
+        if windowed_blocks:
+            block = windowed_blocks[0]
+            win = block.windows
+            if block.type == "audio":
+                offered = info.get("audio_windows")
+                if not offered:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"input[{index}]: audio windows run on MLX/CoreAI embedding models only",
+                    )
+            else:
+                offered = info.get("video_windows")
+                if not offered:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"input[{index}]: video windows run on MLX/CoreAI embedding models only",
+                    )
+            if win.seconds is not None and win.seconds > offered["max_seconds"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"input[{index}]: windows.seconds exceeds {offered['max_seconds']}",
+                )
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="emb")
     response.headers["X-Request-ID"] = request_id
@@ -87,6 +115,14 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
                     payload=payload,
                 )
         except AudioWorkerError as exc:
+            if is_oom_error(exc):
+                clear_mlx_cache_best_effort()
+                logging.warning("embeddings %s (coreai-ane): OOM detected, cleared cache: %s", request_id, exc.detail)
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Memory exhausted during embedding; cache cleared, retry: {exc.detail}",
+                    headers={"Retry-After": "2"},
+                ) from exc
             status = 409 if exc.status_code == 499 else exc.status_code
             raise HTTPException(status_code=status, detail=exc.detail) from exc
         except asyncio.CancelledError:
@@ -172,4 +208,14 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except asyncio.CancelledError:
         abort.set()
+        raise
+    except Exception as exc:
+        if is_oom_error(exc):
+            clear_mlx_cache_best_effort()
+            logging.warning("embeddings %s: OOM detected, cleared MLX cache: %s", request_id, exc)
+            raise HTTPException(
+                status_code=503,
+                detail=f"Memory exhausted during embedding; cache cleared, retry: {exc}",
+                headers={"Retry-After": "2"},
+            ) from exc
         raise
