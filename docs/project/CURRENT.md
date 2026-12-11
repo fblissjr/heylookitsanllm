@@ -13,16 +13,26 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.397)
+## Start here (2026-12-11, v2.0.398)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
 - Open owner calls from that review:
   - whether the `steering_axes` and `cot_thermostat` plumbing stays, now that
     the packs are gone (v2.0.387, v2.0.388);
-  - retiring the custom kernels that `mx.fast.gated_delta_update` and newer MLX
-    builds cover, only after `scripts/perf_ab.py` and `scripts/chain_probe.py`
-    have run on both;
+  - the kernel pass ran at v2.0.398 on the rebuilt overlay (mlx `245dac14`,
+    with `#5100`, `#5113`, `#5114`; rows below). Kept on evidence: the Gemma 4
+    Experts T=1 kernel. Two calls left:
+    - delete `PATCH_GDN_PACKED`: no registered MLX model reaches it (Qwen
+      3.5/3.8/4 use `qwen3_5`'s own packed kernel; a real Qwen3.5 forward made
+      zero calls into the patched function), and on Qwen shapes it timed slower
+      than mlx-vlm's own kernel at prefill lengths on two of three head counts;
+    - `PATCH_GDN_PACKED_STATES` does run (MTP verify on Qwen 3.5/3.8/4), but
+      timed level with mlx-vlm's kernel and `mx.fast` at verify widths, where a
+      single-kernel timing is mostly launch and sync. Settling it needs an off
+      switch and a drafted Qwen4 `perf_ab`; if that is noise, it can go too.
+    `mx.fast.gated_delta_update` matched mlx-vlm's kernels in output and time
+    and nothing upstream calls it yet, so routing to it gains nothing today;
   - triage of [BACKLOG.md](./BACKLOG.md), the TODO sections dated 2026-10-05 and
     earlier, moved unchanged on 2026-12-11.
 - Smoke ran green on all three chat arms, mlx-vision thinking depth and the
@@ -47,6 +57,9 @@ rather than carried forward as green.
 | Suite | Result | As of |
 |---|---|---|
 | v2.0.391 - v2.0.394 review fixes (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2221 passed at v2.0.394; `node --test tests/e2e/*.test.mjs` 57/57 and `tests/e2e/run.mjs` 45/45 with 1 skipped (the CoT thermostat panel: no thermostat-configured model) at v2.0.393. NOT run: `tests/smoke/`, `tests/eval/`, `scripts/chain_probe.py`, `scripts/perf_ab.py`, `scripts/vlm_parity_probe.py` | v2.0.394 |
+| `scripts/perf_ab.py` new overlay (`245dac14`) vs old (`c22548bf`, `--arm-env HEYLOOK_MLX_OVERLAY`) | Gemma 4 26B-A4B 4-bit, drafting off: new vs old noise on decode and TTFT; Experts T=1 kernel off (`HEYLOOK_GEMMA4_EXPERTS_T1=off`) worse on decode, so the kernel stays. Qwen4 35B-A3B 8-bit with its drafter, all four workloads: no change beyond noise. No contamination in either. Records: `internal/claude/perf/ab_gemma-4-26B-A4B-it-qat-4bit-g32_20261211-130517.json`, `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-131001.json` | v2.0.398 |
+| `scripts/chain_probe.py` on the new overlay | Gemma 4 26B-A4B 4-bit and Qwen3.5 0.8B: every hop matches and restored. Records `internal/claude/perf/chain_*_20261211-*.json` | v2.0.398 |
+| gated-delta kernel timing (`internal/claude/perf/gdn_bench_2026-12-11.py`, a spot check, not `perf_ab`) | mlx-vlm's kernel, heylook's two packed carries and `mx.fast.gated_delta_update` on Qwen head counts: outputs agree; timings in `internal/claude/perf/gdn_bench_245dac14_2026-12-11.log`. Reach check (`internal/claude/perf/gdn_reach_2026-12-11.py`): a Qwen3.5 forward never calls the function `PATCH_GDN_PACKED` patches | v2.0.398 |
 | `tests/smoke/run.py --arm mlx-text --arm mlx-vision --arm gguf` | PASS 94/94, 5 skipped, on an isolated `scripts/dev_server.sh` server, each arm on its smallest model (mlx-text Qwen3 0.6B, mlx-vision Qwen3.5 0.8B, gguf Qwen3.8 27B). Uncovered: thinking depth on both MLX arms (neither model offers `reasoning_effort`), the two image rows on mlx-text (no vision), and the gguf audio-accepted half (no audio modality). The previous full three-arm run was v2.0.261 | v2.0.397 |
 | `tests/smoke/run.py --arm mlx-vision --arm audio --model mlx-vision=<Qwen3.8 27B 4-bit>` | PASS 57/57, 0 skipped. mlx-vision on a depth-capable model: thinking depth accepted at an offered value and a 400 naming the values for one it does not offer, plus every reuse, walk-away, stop and unload row. Audio: STT on the CoreAI ANE worker (Cohere transcribe nano), TTS on the MLX audio worker (Qwen3-TTS 1.7B CustomVoice): streaming PCM cold then warm voice cache, prosody trajectory keeping the prefix hit, WAV, voice register and delete. This is the first live run of the v2.0.391 audio-stream and v2.0.393 worker-start changes | v2.0.397 |
 | v2.0.377 Pure-`min_p` bundled creative presets (`top_k: 0`), `#/presets` steering placeholder refresh, live Qwen4 HTTP & Chrome E2E verification, and topic-deconfounded Qwen4 MoE + `shared_expert` (`L#S#`) anatomy probe (`src/heylook_llm/data/presets/*.md`, `frontend/js/pages/presets.js`, `scripts/{probe_qwen4_moe_anatomy.py,README.md}`, `tests/unit/test_steering_axes.py`, `docs/sampling_and_steering_recipes.md`) | `tests/unit/` + `tests/contract/` `2154 passed, 2 subtests passed`; `apps/steering-lab/tests/test_anatomy.py` `14/14`; `node --test tests/e2e/{preset-io,decoding-visibility}.test.mjs` `18/18` + `node --check frontend/js/pages/presets.js`; live Chrome 158 `node tests/e2e/run.mjs` `41/41` (`1 skipped`: no `cot_thermostat_path` model, zero page errors); live isolated `scripts/dev_server.sh` HTTP check on `Qwen4-35B-A3B-MLX-8bit-e4bit` verified `/v1/models` `top_k: 0` / `min_p: 0.05` / `draft_block_size: 3` / `L27` `pre_gr_write_attn` EGV contract, bit-exact `<think>` bypass with active `entropy` steering and live `qwen4_exp_mtp` drafting, and `PrefixCacheStore` reuse across changing `steering` weights (and caught/removed stale `weight_patch_*` keys in `Inkling-2-Mini/model.heylook.toml`); Metal `L27` vs `L31` EGV check confirmed `L27` wins on all three axes including `brevity`; deconfounded twin+clause Qwen4 probe emitted validated `apps/steering-lab/data/anatomy/qwen4_safety_think_anatomy_v1.json` and confirmed via blind held-out evaluation that neither router bias nor `shared_expert` clamping warrants a runtime hook (full records in `internal/log/log_2026-12-10.md`). `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and `scripts/vendor_frontend.py --check` clean. NOT run: `tests/smoke/`, `tests/eval/`, `scripts/perf_ab.py` | 2026-12-10 |
