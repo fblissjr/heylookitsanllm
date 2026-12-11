@@ -2,13 +2,13 @@
 
 last updated: 2026-11-24
 
-This page maps the document side of the chat page (`frontend/js/pages/chat.js`): what runs from the first line of `setup` until the page shows a conversation, the conversation list and its row controls, opening, creating, cloning, renaming and deleting a conversation, the resume re-adoption, per-conversation composer drafts, the two browser-stored keys, and the no-conversation state up to the point where the first Send hands off to generation. It sits below [frontend_core.md](../frontend_core.md), which explains the store-mirror model in general; it does not repeat that. Generation, the message list, the model bar and settings, and attachments are mapped on their sibling pages and named here only where a flow calls into them.
+This page maps the document side of the chat applet (`frontend/applets/chat/index.js`): what runs from the first line of `setup` until the applet shows a conversation, the conversation list and its row controls, opening, creating, cloning, renaming and deleting a conversation, the resume re-adoption, per-conversation composer drafts, the two browser-stored keys, and the no-conversation state up to the point where the first Send hands off to generation. It sits below [frontend_core.md](../frontend_core.md), which explains the store-mirror model in general; it does not repeat that. Generation, the message list, the model bar and settings, and attachments are mapped on their sibling pages and named here only where a flow calls into them.
 
 ## Files and what each owns
 
 | File | What it owns for this area |
 |---|---|
-| `frontend/js/pages/chat.js` | `setup`; `buildSkeleton` (the sidebar, the New button, the `Chats` toggle, the status line); `renderConvList`, `startRename`, `newConversation`, `cloneConversation`, `deleteConversation`, `selectConversation`; `adoptConversationMeta`; `refreshAfterResume` and `convListFingerprint`; `stashComposerDraft`, `restoreComposerDraft` and the `NO_DOC` key; `readDraftPrompt`, `writeDraftPrompt` and `DRAFT_PROMPT_KEY`; `LAST_CONV_KEY`; `setSystemPrompt`, `setAppliedPreset`, `putSystemPrompt`, `buildPromptSection`; `refuseWhileStreaming`; `paintSysPromptChip`; the first-create branch of `send`. |
+| `frontend/applets/chat/index.js` | `setup`; `buildSkeleton` (the sidebar, the New button, the `Chats` toggle, the status line); `renderConvList`, `startRename`, `newConversation`, `cloneConversation`, `deleteConversation`, `selectConversation`; `adoptConversationMeta`; `refreshAfterResume` and `convListFingerprint`; `stashComposerDraft`, `restoreComposerDraft` and the `NO_DOC` key; `readDraftPrompt`, `writeDraftPrompt` and `DRAFT_PROMPT_KEY`; `LAST_CONV_KEY`; `setSystemPrompt`, `setAppliedPreset`, `putSystemPrompt`, `buildPromptSection`; `refuseWhileStreaming`; `paintSysPromptChip`; the first-create branch of `send`. |
 | `frontend/js/document-writer.js` | `createDocumentWriter`: the serialised system-prompt PUT chain (`putSystemPrompt`, with a `keepalive` write dispatched ahead of the chain) and the unchained stamp write (`setAppliedPreset`). Shared with notebook. |
 | `frontend/js/storage.js` | `STORAGE_KEYS` (`CHAT_DRAFT_PROMPT`, `CHAT_LAST_CONVERSATION`), `STORAGE_REGISTRY`, `lsRead` and `lsWrite` under `LS_PREFIX` (`heylook.`), `assertRegisteredKey`, and `sweepRetiredStorage` (its `MOVED_KEYS` entry moves the old `heylook.v3.chat.draft-prompt` key). |
 | `frontend/js/api.js` | The `ROUTES` entries this area calls (`listConversations`, `createConversation`, `getConversation`, `cloneConversation`, `updateConversation`, `deleteConversation`, `listModels`, `listPresets`), `request`, and `httpError` (the error's `message`, `status`, `code`). |
@@ -17,7 +17,7 @@ This page maps the document side of the chat page (`frontend/js/pages/chat.js`):
 | `src/heylook_llm/conversation_generate_api.py` | `is_generating`, `active_conversation_ids`, `GenerationInProgress` and `generation_in_progress_response` (the 409 envelope). |
 | `src/heylook_llm/db.py` | The row shapes: `_CONV_NAMES`, `_CONV_LIST_NAMES` (the list leaves out `system_prompt` and `params`), the dict `create_conversation` returns, and the "Copy of" title in `clone_conversation`. |
 
-Called from here and mapped elsewhere: `frontend/js/preset-bar.js`, `frontend/js/prompt-section.js`, `frontend/js/settings.js`, `frontend/js/settings-drawer.js`, `frontend/js/utils.js` (`armedConfirm`, `setStatus`), `frontend/js/page.js`, `frontend/js/app.js`.
+Called from here and mapped elsewhere: `frontend/js/preset-bar.js`, `frontend/js/prompt-section.js`, `frontend/js/settings.js`, `frontend/core/drawer.js`, `frontend/js/utils.js` (`armedConfirm`, `setStatus`), `frontend/core/applet.js`, `frontend/core/shell.js`.
 
 ## State
 
@@ -56,8 +56,8 @@ Called from here and mapped elsewhere: `frontend/js/preset-bar.js`, `frontend/js
 | Double-clicks a row title, or taps the pencil | `renderConvList` -> `startRename` | Rename |
 | Taps the copy icon | `renderConvList` -> `cloneConversation` | Clone |
 | Taps the bin, then taps it again while it reads `Confirm?` | `utils.js` `armedConfirm` -> `deleteConversation` | Delete |
-| The tab becomes visible, or a bfcache `pageshow` | `page.js` `onResume` -> `ctx.guard(refreshAfterResume)` | Resume |
-| The tab hides, or `pagehide` | `page.js` `onHide` -> the prompt section's and `bindDocumentParams`' own flushes | Parked draft, and the hide note under Resume |
+| The tab becomes visible, or a bfcache `pageshow` | `core/applet.js` `onResume` -> `ctx.guard(refreshAfterResume)` | Resume |
+| The tab hides, or `pagehide` | `core/applet.js` `onHide` -> the prompt section's and `bindDocumentParams`' own flushes | Parked draft, and the hide note under Resume |
 | Types in the composer, then opens another conversation | `selectConversation` -> `stashComposerDraft`, `restoreComposerDraft` | Composer drafts |
 | Types in the drawer's system-prompt box with no conversation open | `prompt-section.js` `edited` -> chat's adapter `set` -> `writeDraftPrompt` | Parked draft |
 | Applies a preset with no conversation open | `preset-bar.js` -> `setPrompt` (`setSystemPrompt`) and `setStamp` (`setAppliedPreset`) | Parked draft, No-conversation state |
@@ -69,7 +69,7 @@ Called from here and mapped elsewhere: `frontend/js/preset-bar.js`, `frontend/js
 
 ### Boot: setup to first paint
 
-Trigger: `app.js` `navigate` unmounts the previous page, empties `main`, imports the chat module and awaits `currentPage.mount(main)`, which runs `createPage`'s `mount` and awaits `setup(ctx)`. `sweepRetiredStorage` ran once at module load of `app.js`, before any page. Shell behaviour is mapped in [shell-and-lifecycle.md](shell-and-lifecycle.md).
+Trigger: `core/shell.js` `navigate` imports `applets/chat/index.js` (with `chat.css`) and awaits `instance.mount(pane, host)`, which runs `createApplet`'s `mount` and awaits `setup(ctx)`. `sweepRetiredStorage` ran once at shell boot before any applet mounted. Shell behaviour is mapped in [shell-and-lifecycle.md](shell-and-lifecycle.md).
 
 Guards: none refuse. `if (!ctx.alive) return` after the first await ends setup quietly when the user has already navigated away.
 
@@ -320,7 +320,7 @@ Awaits and what is re-checked after each: the stop is followed by nothing. The D
 
 ### Resume: ctx.onResume to refreshAfterResume
 
-Trigger: `page.js` `onResume`: `visibilitychange` to visible, or `pageshow` with `persisted`. On desktop that includes every return to the tab. Wrapped in `ctx.guard`.
+Trigger: `core/applet.js` `onResume`: `visibilitychange` to visible, or `pageshow` with `persisted`. On desktop that includes every return to the tab. Wrapped in `ctx.guard`.
 
 Guards: `if (s.resumeSync) return`, so a burst of events is one resume. Why this exists at all: [sharp_edges.md, Store mirror and resume](../../architecture/sharp_edges.md#store-mirror-and-resume).
 
@@ -548,13 +548,12 @@ Other surfaces:
 
 | Function | Mapped on |
 |---|---|
-| `app.js` `navigate`, `page.js` `createPage` (`ctx.onResume`, `ctx.onHide`, `ctx.guard`, `ctx.signal`), `settings-drawer.js` open, close and modality, `hotkeys.js` `registerPageHotkeys`, `storage.js` `sweepRetiredStorage`, the nav dot fed by `notifyChatActivity` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/shell.js` `navigate`, `core/applet.js` `createApplet` (`ctx.onResume`, `ctx.onHide`, `ctx.guard`, `ctx.signal`), `core/drawer.js` open, close and modality, `hotkeys.js` `registerPageHotkeys`, `storage.js` `sweepRetiredStorage`, the busy dot fed by `ctx.shell.setBusy` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `abortStream` (its unwind: `releaseStream`, `finishGenerate`, `handleStreamError`), `setRemoteGenerating`, `watchRemoteRun`, `stopRemoteWatch`, `stopRemote`, `resyncMessages`, `streaming.js` `stopGenerate`, `send` after the create (`api.addMessage`, `startStream`) and its guards | [chat-generation.md](chat-generation.md) |
 | `renderMessages`, `mergeServerRows`, `scrollMessages`, `carryEditorDraft` | [chat-messages.md](chat-messages.md) |
 | `fillModelSelect`, `refreshLoadedIds`, `refreshLoadFields`, `refreshLoadBtn`, `refreshThinkBtn`, `refreshAttachBtn`, `commitModelSwitch`, `clearSwitchWarning`, `settings.js` (`hydrateDocParams`, `reconcileSettings`, `droppedNote`, `snapshotSettings`, `bindDocumentParams`, `documentScopeNote`), `preset-bar.js` (`refresh`, `syncIndicator`, `presetForNewDoc`, `promptState`, `buildSection`), `prompt-section.js` `createPromptSection`, `drawer.requestRebuild` | [chat-model-and-settings.md](chat-model-and-settings.md) |
 | `clearPendingAttachments`, `buildContentBlocks` | [chat-attachments.md](chat-attachments.md) |
 | `closePromptPreview`, `previewNextPrompt` | not assigned in this set's brief; [chat-model-and-settings.md](chat-model-and-settings.md) is the likeliest |
-| The resume skeleton shared with `notebook.js` `refreshAfterResume`, and notebook's prompt draft | [notebook.md](notebook.md) |
 
 ## Open bugs touching this area
 
@@ -570,7 +569,7 @@ From [frontend_open_bugs.md](../../project/frontend_open_bugs.md):
 
 ## Not mapped, or not sure
 
-State of the tree: mapped from the working tree at HEAD `7181110f`. `frontend/js/pages/chat.js`, `document-writer.js`, `storage.js`, `api.js` and `src/heylook_llm/conversation_api.py` had no uncommitted changes when read. `src/heylook_llm/db.py` and `tests/e2e/run.mjs` did (another session); the `db.py` hunks are in the store's connection and schema code, not in the conversation functions whose shapes this page cites, and the e2e check names above are as on disk.
+State of the tree: originally mapped at HEAD `7181110f` and updated for the modular v4 `frontend/applets/chat/` layout (`index.js`, `thread.js`, `attachments.js`, `stream.js`, `voice.js`).
 
 Not sure:
 

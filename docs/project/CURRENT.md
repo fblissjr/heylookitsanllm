@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.403, `main`.
+Last updated: 2026-12-11, v2.0.408, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -13,7 +13,7 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.405)
+## Start here (2026-12-11, v2.0.408)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
@@ -45,10 +45,7 @@ at the time, not current status.
   mlx-text. No text-only MLX model that offers `reasoning_effort` is
   registered locally (the README's gpt-oss 20B pin is gone), so that row needs
   one added before it can run.
-- The shell wiki page (`docs/wiki/frontend/shell-and-lifecycle.md`) still maps
-  the v3 `js/app.js` router and `createPage`; the v4 shell is
-  `frontend/core/shell.js` and `frontend/core/applet.js`. Only its unmount
-  section describes v4.
+- The v4 applet migration is complete (`v2.0.406`–`v2.0.408`): all 8 applets run natively on `createApplet` with scoped `@layer applet` + `@scope` CSS, `wrapLegacyPage` / `frontend/js/pages/` / `page.js` / `settings-drawer.js` are retired, `docs/wiki/frontend/shell-and-lifecycle.md` is rewritten for v4, `notebook.md` is deleted, and `docs/wiki/` has zero remaining v3 page/facade references.
 
 ## Verification state
 
@@ -57,6 +54,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.406 - v2.0.408 v4 applet migration & wiki rewrite (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2209 passed, `node --test tests/e2e/*.test.mjs` 54/54, and `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors) at v2.0.407; docs/wiki link + zero-legacy-ref + status-doc-size checks passed at v2.0.408. | v2.0.408 |
 | v2.0.391 - v2.0.394 review fixes (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2221 passed at v2.0.394; `node --test tests/e2e/*.test.mjs` 57/57 and `tests/e2e/run.mjs` 45/45 with 1 skipped (the CoT thermostat panel: no thermostat-configured model) at v2.0.393. NOT run: `tests/smoke/`, `tests/eval/`, `scripts/chain_probe.py`, `scripts/perf_ab.py`, `scripts/vlm_parity_probe.py` | v2.0.394 |
 | `scripts/perf_ab.py` new overlay (`245dac14`) vs old (`c22548bf`, `--arm-env HEYLOOK_MLX_OVERLAY`) | Gemma 4 26B-A4B 4-bit, drafting off: new vs old noise on decode and TTFT; Experts T=1 kernel off (`HEYLOOK_GEMMA4_EXPERTS_T1=off`) worse on decode, so the kernel stays. Qwen4 35B-A3B 8-bit with its drafter, all four workloads: no change beyond noise. No contamination in either. Records: `internal/claude/perf/ab_gemma-4-26B-A4B-it-qat-4bit-g32_20261211-130517.json`, `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-131001.json` | v2.0.398 |
 | `scripts/perf_ab.py` with-states carry on vs off (`--arm-env upstream:HEYLOOK_GDN_PACKED_STATES=off`) | Qwen4 35B-A3B 8-bit with its drafter, all four workloads. CONTAMINATED, no verdict: another heylookllm server started during the last arm's round. Both arms ran rev `.`, so later rounds also picked up uncommitted router and audio edits that do not touch the Qwen4 text path. Rerun with both arms pinned to a commit and no other inference process. Record: `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-134000.json` | v2.0.399 |

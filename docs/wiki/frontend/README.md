@@ -1,6 +1,6 @@
 # Frontend flow maps
 
-last updated: 2026-11-24
+last updated: 2026-12-11
 
 These pages map what the frontend does, flow by flow: for each thing a person
 or the browser can do, which functions run in which order, what each reads and
@@ -15,16 +15,15 @@ flow, or when something misbehaves and you need to know what ran.
 
 | Page | What it maps |
 |---|---|
-| [shell-and-lifecycle.md](shell-and-lifecycle.md) | Cold boot, routing, the `createPage` contract, one API call end to end, sign in and out, browser storage, the settings drawer shell, the hotkeys, and the shared primitives in `utils.js`. Every other page stands on this one. |
+| [shell-and-lifecycle.md](shell-and-lifecycle.md) | Cold boot, `core/shell.js` routing & `keepAlive`, the `createApplet` lifecycle, `core/server.js`, `core/switcher.js`, `core/drawer.js`, one API call end to end, sign in and out, browser storage, hotkeys, and the shared primitives in `utils.js`. Every other page stands on this one. |
 | [chat-documents.md](chat-documents.md) | The chat page from boot to an open conversation: the list, select, new, clone, rename, delete, the resume sync, composer drafts, the remembered conversation, and the no-conversation state. |
 | [chat-generation.md](chat-generation.md) | One message from Send to a saved reply: `send`, `startStream`, the event stream, the painter, every branch of `finishGenerate`, Stop in both forms, abandoning a run, a run the page is not subscribed to, and a table of every way a run ends. |
 | [chat-messages.md](chat-messages.md) | The message list: rendering and node reuse, the anatomy of a row, the scroll functions, Copy, the editor and its three saves, Regenerate and Delete. |
 | [chat-model-and-settings.md](chat-model-and-settings.md) | Which model a conversation uses and how it loads, the engine chip and readout, the sampler settings from the panel to the wire, the system prompt, presets as chat uses them, and the prompt preview. |
 | [chat-attachments.md](chat-attachments.md) | Images and audio: the three ways in, every gate, image preparation, cost and Fit, how a staged file becomes a stored block, media inside the editor, and what a model switch does to each. |
-| [notebook.md](notebook.md) | *(Retired in v2.0.364; kept for sibling cross-references)* Historical flow map of the removed `#/notebook` page. |
-| [models-and-config.md](models-and-config.md) | The Models page and the per-model config editor: load, unload and reload, the schema-driven fields, drafts and Save, the fit meter and gate, the chat-template panel, and the engine, load-panel and context-select components. |
-| [presets-and-perf.md](presets-and-perf.md) | The Presets page with import and export, and the Perf page with its observability settings and log viewer. |
-| [embeddings.md](embeddings.md) | The Embeddings page: Compare, the Embedding Lab, and every function in `embed-kit.js`. |
+| [models-and-config.md](models-and-config.md) | The Models applet and the per-model config editor: load, unload and reload, the schema-driven fields, drafts and Save, the fit meter and gate, the chat-template panel, and the engine, load-panel and context-select components. |
+| [presets-and-perf.md](presets-and-perf.md) | The Presets applet with import and export, and the Perf applet with its observability settings and log viewer. |
+| [embeddings.md](embeddings.md) | The Embeddings applet: Compare, the Embedding Lab, and every function in `embed-kit.js`. |
 
 ## Where to look for a given action
 

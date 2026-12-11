@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.408] - 2026-12-11
+
+v4 frontend wiki rewrite & link sweep (`docs/wiki/frontend/`, `docs/wiki/frontend_core.md`, `docs/wiki/performance_optimizations.md`):
+- **Rewrote `docs/wiki/frontend/shell-and-lifecycle.md`** against the v4 applet shell (`core/{shell,applet,drawer,switcher,server}.js`, `js/{api,storage,hotkeys,utils,login}.js`, `frontend_static.py`, `auth.py`, `auth_api.py`), covering manifest discovery, lazy `@scope` CSS, `keepAlive` suspend/reactivate, entry-scoped `dispose`, reactive `core/server.js`, swipe-native `core/switcher.js`, and top-layer `core/drawer.js`.
+- **Swept dead v3 frontend links across `docs/wiki/`:** Fixed six dead links and `createPage` wording in `docs/wiki/frontend_core.md`, updated `docs/wiki/frontend/README.md` and `docs/wiki/performance_optimizations.md`, repointed the five `docs/wiki/frontend/chat-*.md` flow maps to `frontend/applets/chat/`, `core/applet.js`, `core/drawer.js`, and `core/shell.js`, deleted the retired `docs/wiki/frontend/notebook.md`, and closed the v4 applet shell item in `TODO.md` / `CURRENT.md`.
+
 ## [2.0.407] - 2026-12-11
 
 v4 applet migration Pass 2 (`frontend/applets/{audio,presets}/`, `frontend/core/applet.js`, `frontend/css/app.css`, `docs/wiki/frontend/`):

@@ -8,7 +8,7 @@ This page maps the chat thread once its rows are on screen: how `renderMessages`
 
 | File | What this area uses from it |
 |---|---|
-| `frontend/js/pages/chat.js` | `renderMessages`, `msgKey`, `msgSignature`, `blockFingerprint`, `reconcileChildren`, `carryEditorDraft`, `buildMessageEl`, `buildThinkingEl`, `formatStats`, `buildActions`, `buildEditEl` (with its inner `cancel`, `save`, preview handler, `growCap`, `thinkCap`), `editedContentBlocks`, `encodeMediaEntry`, `renderMediaStrip` (shared with the composer), `hasBlocks`, `hasMediaBlocks`, `blockSourceUrl`, `scrollMessages`, `followingTail`, `pinToTail`, `keepRowInView`, `regenerate`, `deleteMessage`, `mergeServerRows`, `refuseWhileStreaming`, `showStatus`, the constant `STICK_SLACK_PX` |
+| `frontend/applets/chat/thread.js`, `frontend/applets/chat/index.js` | `renderMessages`, `msgKey`, `msgSignature`, `blockFingerprint`, `reconcileChildren`, `carryEditorDraft`, `buildMessageEl`, `buildThinkingEl`, `formatStats`, `buildActions`, `buildEditEl` (with its inner `cancel`, `save`, preview handler, `growCap`, `thinkCap`), `editedContentBlocks`, `encodeMediaEntry`, `renderMediaStrip` (shared with the composer), `hasBlocks`, `hasMediaBlocks`, `blockSourceUrl`, `scrollMessages`, `followingTail`, `pinToTail`, `keepRowInView`, `regenerate`, `deleteMessage`, `mergeServerRows`, `refuseWhileStreaming`, `showStatus`, the constant `STICK_SLACK_PX` |
 | `frontend/js/markdown.js` | `renderMarkdown` (assistant content only), `escapeHtml` |
 | `frontend/js/utils.js` | `createEl`, `autoGrow`, `armedConfirm` (Delete's two-tap arm), `setStatus`, `formatTokens`, `causeWords` |
 | `frontend/js/api.js` | `ROUTES` entries `updateMessage`, `deleteMessage`, `previewPrompt`, `getConversation`; `request` and `httpError` (an error's `message` is the envelope's `error.message`, else FastAPI's `detail`) |
@@ -538,7 +538,7 @@ Staging refusals inside an editor (`This model does not take ${kind.label}s -- p
 | `selectConversation`, `refreshAfterResume`, `adoptConversationMeta`, `deleteConversation` | [chat-documents.md](chat-documents.md) |
 | `addFiles`, `addPendingFiles`, `composerTarget`, `wirePasteAttach`, `wireDropAttach`, `renderAttachStrip`, `priceStagedImages` | [chat-attachments.md](chat-attachments.md) |
 | `currentCaps`, `currentProvider`, `currentModel`, `refreshLoadedIds`, `commitModelSwitch`, `paintReadout`, `settings.js` `samplerParams` | [chat-model-and-settings.md](chat-model-and-settings.md) |
-| `createPage`, `ctx.alive`, `hotkeys.js` `registerPageHotkeys` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `createApplet`, `ctx.alive`, `hotkeys.js` `registerPageHotkeys` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `markdown-stream.js` `MarkdownStream` (the live row's renderer) | [chat-generation.md](chat-generation.md) |
 
 ## Open bugs touching this area

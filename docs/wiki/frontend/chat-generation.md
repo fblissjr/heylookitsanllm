@@ -8,12 +8,12 @@ This page maps one chat message from the moment Send is pressed to the moment th
 
 | File | What it owns here |
 |---|---|
-| `frontend/js/pages/chat.js` | `send`, `startStream`, `paintStream`, `finishGenerate`, `handleStreamError`, `releaseStream`, `stopStream`, `stopRemote`, `resyncUntilSettled`, `abortStream` with `ABANDON` and `ABANDON_RANK`, `adoptSavedRows`, `resyncMessages`, `mergeServerRows`, `setRemoteGenerating`, `watchRemoteRun`, `stopRemoteWatch`, `setSendButton`, `paintSendBtn`, `refuseWhileStreaming`, `notifyChatActivity`, `noteRunState`, `abandonNote`, `isCold`, the scroll helpers `followingTail`, `pinToTail` and `scrollMessages`, and `buildThinkingEl` (the placeholder's thinking box). Constants: `PAINT_INTERVAL_MS`, `REMOTE_WATCH_MIN_MS`, `REMOTE_WATCH_MAX_MS`, `STICK_SLACK_PX`, `GENERATING_PREFIX`. |
+| `frontend/applets/chat/stream.js`, `frontend/applets/chat/index.js`, `frontend/applets/chat/thread.js` | `send`, `startStream`, `paintStream`, `finishGenerate`, `handleStreamError`, `releaseStream`, `stopStream`, `stopRemote`, `resyncUntilSettled`, `abortStream` with `ABANDON` and `ABANDON_RANK`, `adoptSavedRows`, `resyncMessages`, `mergeServerRows`, `setRemoteGenerating`, `watchRemoteRun`, `stopRemoteWatch`, `setSendButton`, `paintSendBtn`, `refuseWhileStreaming`, `notifyChatActivity`, `noteRunState`, `abandonNote`, `isCold`, the scroll helpers `followingTail`, `pinToTail` and `scrollMessages`, and `buildThinkingEl` (the placeholder's thinking box). Constants: `PAINT_INTERVAL_MS`, `REMOTE_WATCH_MIN_MS`, `REMOTE_WATCH_MAX_MS`, `STICK_SLACK_PX`, `GENERATING_PREFIX`. |
 | `frontend/js/streaming.js` | `streamTypedSSE` (the POST, the busy retry, the SSE parser), `streamGenerate` (the generate event dispatch), `stopGenerate`, `endReasoningGenerate`, `MAX_BUSY_RETRIES`. `streamMessages` is notebook's and is not used here. |
 | `frontend/js/markdown-stream.js` | `MarkdownStream` (incremental render of the reply text), `appendPlainText` (the thinking box). |
 | `frontend/js/markdown.js` | `renderMarkdown`, the one text-to-HTML path (marked, then DOMPurify), and `escapeHtml`. |
 | `frontend/js/utils.js` | `throttleToInterval` (the painter's throttle), `setStatus` (the status line), `createUnloadGuard` (the leave-site dialog), `debounce` (whose `.flush` the pre-launch flush reaches). |
-| `frontend/js/page.js` | `ctx.throttleTime`, `ctx.linkedController`, `ctx.signal`, `ctx.alive`. |
+| `frontend/core/applet.js` | `ctx.throttleTime`, `ctx.linkedController`, `ctx.signal`, `ctx.alive`. |
 | `frontend/js/api.js` | `request`, `httpError` (`status`, `code`, `retryAfter`, `message`), `requestId`, and the `ROUTES` entries this area calls. |
 | `frontend/js/settings.js`, `frontend/js/prompt-section.js`, `frontend/js/document-writer.js` | `bindDocumentParams` and its `.flush`, the prompt section's `flush`, `putSystemPrompt`: what the pre-launch flush awaits. |
 | `frontend/js/app.js` | The `heylook:chat-activity` listener that toggles `.nav-item--busy` on the Chat nav link. |
@@ -28,7 +28,7 @@ This page maps one chat message from the moment Send is pressed to the moment th
 | `s.stream` | chat page state | `startStream` sets it; `releaseStream` nulls it | `refuseWhileStreaming`, the Send button click, the page hotkeys, `renderMessages`, `paintStream`, `stopStream`, `setRemoteGenerating`, `resyncMessages`, `finishGenerate`, `resyncUntilSettled`, `watchRemoteRun`, `notifyChatActivity`, `selectConversation`, `deleteConversation`, `cloneConversation`, `commitModelSwitch`, `loadModelNow`, `refreshAfterResume` | `releaseStream`, on every ending; nothing else nulls it |
 | `s.remoteGenerating` | chat page state | `setRemoteGenerating`; `startStream` writes `false` directly | `refuseWhileStreaming`, the Send button click, the page hotkeys, `releaseStream`, `notifyChatActivity`, `watchRemoteRun`, `loadModelNow` | `startStream`; `setRemoteGenerating(ctx, false)` |
 | `s.remoteWatch` (`{ convId, timer, delay }`) | chat page state | `watchRemoteRun` | its own `tick` | `stopRemoteWatch` (teardown, `setRemoteGenerating(ctx, false)`, a new watch); `tick` nulls it when its question no longer holds, the tab is hidden, or the answer is false |
-| `s.paint` | chat page state, built in `setup` with `ctx.throttleTime` | `setup` | `onToken`, `onThinking` in `startStream` | cancelled at teardown by `page.js` |
+| `s.paint` | chat applet state, built in `setup` with `ctx.throttleTime` | `setup` | `onToken`, `onThinking` in `startStream` | cancelled at teardown by `core/applet.js` |
 | `s.loadingId` | chat page state | `selectConversation` | `refuseWhileStreaming` | `selectConversation`'s `finally`, for its own id only |
 | `s.activeId` | chat page state | `send` (first send), `selectConversation`, `deleteConversation` | every identity check below | conversation select or delete |
 | `s.messages` | chat page state | `send` (pushes the user row), `adoptSavedRows`, `mergeServerRows`, `regenerate` and the editor's save (hide the tail visually) | `renderMessages`, `adoptSavedRows`, `paintReadout` | conversation select or delete |
@@ -79,7 +79,7 @@ The stream object, `s.stream`, built by `startStream`:
 | An SSE event arrives | `streaming.js` `streamGenerate`, `onEvent` | streamGenerate and streamTypedSSE |
 | Opens another conversation mid-run | `chat.js` `selectConversation`, which calls `abortStream(ctx, ABANDON.CONVERSATION)` ([chat-documents.md](chat-documents.md)) | abortStream |
 | Deletes the conversation that is streaming | `chat.js` `deleteConversation`: awaits `stopGenerate`, then `abortStream` ([chat-documents.md](chat-documents.md)) | abortStream |
-| Leaves the Chat page | `page.js` `unmount` aborts `ctx.signal`; the stream's linked controller aborts with it ([shell-and-lifecycle.md](shell-and-lifecycle.md)) | Every ending |
+| Tears down the Chat applet | `core/applet.js` `dispose` aborts `ctx.signal`; the stream's linked controller aborts with it ([shell-and-lifecycle.md](shell-and-lifecycle.md)); normal navigation suspends (`keepAlive`) without aborting | Every ending |
 | Switches model mid-reply | `chat.js` `commitModelSwitch`, which leaves the stream alone ([chat-model-and-settings.md](chat-model-and-settings.md)) | Every ending |
 | The tab comes back | `chat.js` `refreshAfterResume` via `ctx.onResume`, which calls `setRemoteGenerating` with the list row's flag ([chat-documents.md](chat-documents.md)) | A run the page is not subscribed to |
 | The remote watch timer fires | `chat.js` `watchRemoteRun`, `tick` | A run the page is not subscribed to |
@@ -379,7 +379,7 @@ Awaits: the DELETE (re-checked: `ctx.alive`, `s.activeId`); each timer (re-check
 | `ABANDON.CONVERSATION` (`'switch-conversation'`) | middle | the run detaches and finishes on the server | `selectConversation`, whenever a stream exists |
 | `ABANDON.DELETE` (`'delete'`) | highest | the run really ended on the server | `deleteConversation` after the stop DELETE answered with a status, and again after the conversation DELETE succeeds for the open conversation |
 
-Leaving the page does not call `abortStream`: `page.js` aborts `ctx.signal` and the linked controller aborts the stream with no reason recorded. A model switch does not touch the stream at all. The only reader of `abandonReason` is `releaseStream`'s `!ctx.alive` branch; `finishGenerate` decides its line from the server's answer instead.
+Tearing down the applet does not call `abortStream`: `core/applet.js` `dispose` aborts `ctx.signal` and the linked controller aborts the stream with no reason recorded (normal applet switches suspend `keepAlive` Chat without aborting). A model switch does not touch the stream at all. The only reader of `abandonReason` is `releaseStream`'s `!ctx.alive` branch; `finishGenerate` decides its line from the server's answer instead.
 
 ### releaseStream
 
@@ -581,8 +581,7 @@ Status line strings, unless the row says otherwise. Error colour is `setStatus`'
 | `selectConversation`, `deleteConversation`, `cloneConversation`, `newConversation`, `refreshAfterResume`, `adoptConversationMeta`, `renderConvList`, `stashComposerDraft`, `restoreComposerDraft`; the no-conversation state before the first Send | [chat-documents.md](chat-documents.md) |
 | `commitModelSwitch`, `refreshLoadedIds` (which feeds `isCold`), `currentCaps`, `currentModel`, `samplerParams`, `snapshotSettings`, `bindDocumentParams` and its params write, `buildPromptSection`, the prompt section's `flush`, `putSystemPrompt` and `createDocumentWriter`, `paintReadout`, `loadModelNow`, `closePromptPreview`, `drawer.requestRebuild`, `s.presetBar.syncIndicator` | [chat-model-and-settings.md](chat-model-and-settings.md) |
 | `buildContentBlocks`, `renderAttachStrip`, `clearPendingAttachments` | [chat-attachments.md](chat-attachments.md) |
-| `createPage` (`ctx.throttleTime`, `ctx.linkedController`, unmount), `createUnloadGuard`, `registerPageHotkeys`, the `app.js` `heylook:chat-activity` listener, `api.js` `request` and `httpError` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
-| `streamMessages` (the stateless wire) | [notebook.md](notebook.md) |
+| `createApplet` (`ctx.throttleTime`, `ctx.linkedController`, `dispose`), `createUnloadGuard`, `registerPageHotkeys`, `ctx.shell.setBusy`, `api.js` `request` and `httpError` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 
 ## Open bugs touching this area
 

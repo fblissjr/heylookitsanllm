@@ -8,13 +8,13 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 
 | File | What it owns in this area |
 |---|---|
-| `frontend/js/pages/chat.js` | The model bar (`buildSkeleton`, `fillModelSelect`, the select's `change` listener), residency (`refreshLoadedIds`, `isCold`), the option schema (`refreshLoadFields`), the Load control (`refreshLoadBtn`, `loadModelNow`), the switch flow (`switchWarnings`, `showSwitchWarning`, `clearSwitchWarning`, `commitModelSwitch`), the engine chip, decoding chip, panel and phone readout (`paintEngineChip`, `paintEnginePanel`, `paintDecodingChip`, `currentDecodingSummary`, `paintReadout`, `setBarPanelOpen`), the thinking button (`refreshThinkBtn`, `effectiveThinking`), the model-row readers (`currentModelRow`, `currentModel`, `currentThinking`, `currentThinkingDefault`, `currentCaps`, `currentProvider`), the drawer contribution (`drawer.registerSettings` in `setup`), the system-prompt adapters (`buildPromptSection`, `setSystemPrompt`, `putSystemPrompt`, `setAppliedPreset`, `readDraftPrompt`, `writeDraftPrompt`, `paintSysPromptChip`), the preset bar's adapter, and the composer preview (`previewNextPrompt`, `closePromptPreview`). |
+| `frontend/applets/chat/index.js` | The model bar (`buildSkeleton`, `fillModelSelect`, the select's `change` listener), residency (`refreshLoadedIds`, `isCold`), the option schema (`refreshLoadFields`), the Load control (`refreshLoadBtn`, `loadModelNow`), the switch flow (`switchWarnings`, `showSwitchWarning`, `clearSwitchWarning`, `commitModelSwitch`), the engine chip, decoding chip, panel and phone readout (`paintEngineChip`, `paintEnginePanel`, `paintDecodingChip`, `currentDecodingSummary`, `paintReadout`, `setBarPanelOpen`), the thinking button (`refreshThinkBtn`, `effectiveThinking`), the model-row readers (`currentModelRow`, `currentModel`, `currentThinking`, `currentThinkingDefault`, `currentCaps`, `currentProvider`), the drawer contribution (`ctx.shell.registerDrawer` in `setup`), the system-prompt adapters (`buildPromptSection`, `setSystemPrompt`, `putSystemPrompt`, `setAppliedPreset`, `readDraftPrompt`, `writeDraftPrompt`, `paintSysPromptChip`), the preset bar's adapter, and the composer preview (`previewNextPrompt`, `closePromptPreview`). |
 | `frontend/js/settings.js` | `PARAM_META`; the module-level sampler `cache` and its listeners (`getSetting`, `setSetting`, `setSettings`, `applySettings`, `resetSettings`, `onSettingsChange`, `snapshotSettings`); the one model rule (`rowModel`, `inapplicable`, `withoutInapplicable`, `reconcileSettings`, `droppedNote`, `samplerParams`, `depthOffered`, `thinkingChoice`, `rowThinking`); the per-document binding (`bindDocumentParams`, `hydrateDocParams`, `unrepresentableNote`, `documentScopeNote`); the drawer's sampler panel (`buildSettingsPanel`, `bindControl`, `bindThinkingControl`, `bindDepthControl`, `commitAsTyped`). |
 | `frontend/js/preset-bar.js` | `createPresetBar`: the preset list cache, `provenance`, `promptState`, `presetForNewDoc`, `syncIndicator`, `updateProvenance`, the drawer section (`buildSection`: the provenance line, the Apply sheet, the Save sheet), `apply`, `saveAsNew`, `updateStamped`; and `paintPresetChip`. |
 | `frontend/js/prompt-section.js` | `createPromptSection`: the drawer's system-prompt textarea, its debounced persist, `flush`, `release`, Clear, and its own teardown and hide hooks. |
 | `frontend/js/prompt-preview.js` | `paintPromptPreview`, `paintPromptPreviewError`, `highlightSpecials`: rendering a `POST /v1/conversations/{id}/prompt` answer into a host chat owns. |
 | `frontend/js/document-writer.js` | `createDocumentWriter`: the serialized system-prompt PUT chain (`putSystemPrompt`, keepalive dispatch ahead of the chain) and the unchained stamp write (`setAppliedPreset`). |
-| `frontend/js/settings-drawer.js` | The singleton drawer chat contributes to: `registerSettings`, `requestRebuild` (and its focus guard `isEditingInDrawer`), `openSettings` (`open`), `close`, `render`. |
+| `frontend/core/drawer.js` | The top-layer modal drawer chat contributes to via `ctx.shell.registerDrawer`: `registerSettings`, `requestRebuild` (and its focus guard `isEditingInDrawer`), `openSettings`, `closeSettings`, `render`. |
 | `frontend/js/load-panel.js` | `createLoadPanel`: one control per `load_setting` field, `changed`, `choicesToSend`, `describe`, `setEnabled`. |
 | `frontend/js/context-select.js` | `createContextSelect` and `ctxStepsFor`: the gguf context ladder, Custom entry, `changed`, `choiceToSend`. |
 | `frontend/js/engine.js` | What chat reads from it: `readFact`, `contextCeiling`, `contextRunning`, `renderEngineCompact`, `activeDecodingSummary`, `formatDecodingStats`. |
@@ -56,7 +56,7 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 | `advancedOpen` | `settings.js` module scope | the Advanced `<details>` `toggle` | `buildSettingsPanel` | Page session only. |
 | `presets`, `provEl`, `syncUpdate` | `preset-bar.js` closure | `load` (`refresh`, `updateStamped`), `saveAsNew`, `updateStamped`, `buildSection` | `provenance`, `promptState`, `presetForNewDoc`, the sheets | `provEl` and `syncUpdate` drop when the line is detached at the next settings change. |
 | Parked draft prompt | `localStorage` key `heylook.chat.draft-prompt` (`LS_PREFIX` plus `STORAGE_KEYS.CHAT_DRAFT_PROMPT`) | `writeDraftPrompt` from the prompt section's `set` and from `setSystemPrompt`, both only with no active conversation | `readDraftPrompt` in `setup` | `writeDraftPrompt(null)` after a successful `selectConversation`, `newConversation` or first-send create. |
-| `current`, `isOpen` | `settings-drawer.js` module scope | `registerSettings`, `open`, `close` | `render`, `requestRebuild` | Unregistered at chat teardown. |
+| `contributions`, `isOpen` | `core/drawer.js` module scope | `registerSettings`, `openSettings`, `closeSettings` | `render`, `requestRebuild` | Unregistered at chat teardown. |
 | `s.promptPreviewEl` | DOM `.prompt-preview.chat__prompt-preview` | `paintPromptPreview`, `paintPromptPreviewError` | the user | `closePromptPreview` (send, conversation select, model commit, its Close); Escape hides it without clearing. |
 
 ## Entry points
@@ -71,7 +71,7 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 | Taps the engine chip | `chat.js` `buildSkeleton`, engine chip `click` then `setBarPanelOpen` | Engine chip, panel and readout |
 | Taps the readout line (phone) | `chat.js` `buildSkeleton`, readout `click` then `setBarPanelOpen` | Engine chip, panel and readout |
 | Presses the thinking button | `chat.js` `buildSkeleton`, `thinkBtn` `click` | Thinking button |
-| Opens the drawer (bar gear, nav gear, preset chip, system-prompt chip) | `settings-drawer.js` `open` via `drawer.openSettings`; chat's `onOpen` is `presetBar.onDrawerOpen` | Drawer render for chat; Preset list refresh |
+| Opens the drawer (bar gear, preset chip, system-prompt chip) | `core/drawer.js` `openSettings` via `ctx.shell.openDrawer`; chat's `onOpen` is `presetBar.onDrawerOpen` | Drawer render for chat; Preset list refresh |
 | Types in, resets or clears a sampler control | `settings.js` `bindControl`, `commitAsTyped`, the row reset and "Clear all overrides" in `buildSettingsPanel` | Sampler edit and the params write |
 | Types in the system-prompt box, or presses Clear | `prompt-section.js` `edited`, the Clear `armedConfirm` | System prompt edit |
 | Opens the Apply sheet, presses Apply | `preset-bar.js` `buildSection` (`pickBtn`), `buildOption` (`armedConfirm`), `apply` | Preset list refresh; Apply a preset |
@@ -79,15 +79,15 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 | Presses "Overwrite X with this conversation's prompt and settings" | `preset-bar.js` `buildSection` (`armedConfirm`), `updateStamped` | Overwrite the stamped preset |
 | Presses the eye button in the composer | `chat.js` `previewNextPrompt` | Composer prompt preview |
 | Presses Escape | `hotkeys.js` `registerPageHotkeys`, chat's `onEscape` in `setup` | Engine chip, panel and readout; Composer prompt preview |
-| Hides the tab (visibilitychange hidden, pagehide) | `page.js` `onHide`, registered by `bindDocumentParams` and `createPromptSection` | Sampler edit and the params write; System prompt edit |
-| Returns to the tab | `chat.js` `refreshAfterResume` (owned by [chat-documents.md](chat-documents.md)) | Resume: this area's part |
-| Leaves the page | `page.js` `unmount` running chat's teardown hooks | Sampler edit and the params write; System prompt edit |
+| Hides the tab (visibilitychange hidden, pagehide) | `core/applet.js` `onHide`, registered by `bindDocumentParams` and `createPromptSection` | Sampler edit and the params write; System prompt edit |
+| Returns to the tab | `applets/chat/index.js` `refreshAfterResume` (owned by [chat-documents.md](chat-documents.md)) | Resume: this area's part |
+| Leaves / tears down the applet | `core/applet.js` `dispose` running chat's teardown hooks | Sampler edit and the params write; System prompt edit |
 
 ## Flows
 
 ### Mount: models, residency, schema, presets
 
-Trigger: the router mounts chat and `page.js` runs `chat.js` `setup`.
+Trigger: the shell mounts chat and `core/applet.js` runs `applets/chat/index.js` `setup`.
 
 Guards: `ctx.alive` after the parallel fetch.
 
@@ -368,7 +368,7 @@ Awaits: none.
 
 ### Drawer render for chat
 
-Trigger: `settings-drawer.js` `open`, `requestRebuild` (skipped while focus is inside `.drawer__body` unless `force`), and `registerSettings` while open.
+Trigger: `core/drawer.js` `openSettings`, `requestRebuild` (skipped while focus is inside `.drawer__body` unless `force`), and `registerSettings` while open.
 
 Guards: `requestRebuild` is a no-op while closed.
 
@@ -745,7 +745,7 @@ The conversation PUT (`conversation_api.update_conversation`) does not call `_re
 | `chat.js` `send`, `startStream`, `stopStream`, `stopRemote`, `setRemoteGenerating` | [chat-generation.md](chat-generation.md) |
 | `chat.js` `renderMessages`, `buildEditEl` (the editor's own preview) | [chat-messages.md](chat-messages.md) |
 | `chat.js` `refreshAttachBtn`, `priceStagedImages` | [chat-attachments.md](chat-attachments.md) |
-| `settings-drawer.js` `mountSettingsDrawer`, the gear openers, `page.js` `createPage` hooks | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/drawer.js` `mountDrawer`, the gear opener, `core/applet.js` `createApplet` hooks | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `engine.js` `renderEngineCompact` internals, `model-config.js`, the Models page Configure and Engine panels | [models-and-config.md](models-and-config.md) |
 | `pages/presets.js` (edit, rename, duplicate, delete; `#/presets`) | [presets-and-perf.md](presets-and-perf.md) |
 

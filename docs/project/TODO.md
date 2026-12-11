@@ -10,7 +10,7 @@ to [BACKLOG.md](./BACKLOG.md) on 2026-12-11. A reference elsewhere to an item
 
 ## From the 2026-12-11 review (v2.0.391 - v2.0.399)
 
-- [ ] **Finish the v4 applet shell.** All 8 applets now run natively on `createApplet` with scoped `@layer applet` + `@scope` CSS (`wrapLegacyPage`, `frontend/js/pages/`, `frontend/js/page.js`, and `frontend/js/settings-drawer.js` retired in v2.0.406–v2.0.407). Remaining: rewrite `docs/wiki/frontend/shell-and-lifecycle.md` against `frontend/core/shell.js`, `applet.js`, `drawer.js`, `switcher.js`, and `server.js` (apart from its unmount section it still maps the v3 `js/app.js` router and `createPage`).
+- [x] **Finish the v4 applet shell.** All 8 applets run natively on `createApplet` with scoped `@layer applet` + `@scope` CSS (`wrapLegacyPage`, `frontend/js/pages/`, `frontend/js/page.js`, and `frontend/js/settings-drawer.js` retired in `v2.0.406`–`v2.0.407`); `docs/wiki/frontend/shell-and-lifecycle.md` is rewritten for v4, `notebook.md` is deleted, and all remaining `docs/wiki/` links/references are swept (`v2.0.408`).
 
 ## From the 2026-12-09 Multimodal, Audio Prosody, CoreAI ANE & Steering Milestone (v2.0.346 - v2.0.364)
 
