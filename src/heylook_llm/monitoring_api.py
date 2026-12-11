@@ -106,16 +106,15 @@ async def get_performance_profile(time_range: str):
 @monitoring_router.get("/v1/capabilities",
     summary="Get Server Capabilities",
     description="""
-Get detailed information about server capabilities and optimization options.
+Get detailed information about server capabilities.
 
 **Returns:**
-- Available performance optimizations
+- Metal device information
 - Supported features and endpoints
 - Optimal usage recommendations
 - API extensions
 
 **Use this endpoint to:**
-- Check which optimizations are active
 - Get recommendations for best performance
 - Understand server limits and capabilities
 
@@ -128,15 +127,11 @@ Clients should query this endpoint on startup to discover:
 Generation is serialized through ONE process-wide queue, so concurrent
 requests wait their turn whatever model they name.
     """,
-    response_description="Server capabilities and optimization details",
+    response_description="Server capabilities",
 )
 async def get_capabilities(request: Request):
-    """Get server capabilities and optimization options."""
+    """Get server capabilities."""
     from heylook_llm import __version__ as server_version
-    from heylook_llm.optimizations.status import get_optimization_summary
-
-    # Get optimization status
-    optimizations = get_optimization_summary()
 
     # Check Metal availability
     try:
@@ -204,7 +199,6 @@ async def get_capabilities(request: Request):
 
     capabilities = {
         "server_version": server_version,
-        "optimizations": optimizations,
         "metal": metal_info,
         "endpoints": endpoints,
         "features": {

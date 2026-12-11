@@ -327,12 +327,12 @@ Reads `results.tsv`, per-run JSONs, and cycle JSONs. Output includes: experiment
 ### Reading cycle JSONs programmatically
 
 ```python
-import orjson
+import json
 from pathlib import Path
 
 cycles = sorted(Path("apps/optloop-lib/data/cycles").glob("cycle_*.json"))
 for path in cycles:
-    cycle = orjson.loads(path.read_bytes())
+    cycle = json.loads(path.read_bytes())
     decision = cycle["decision"]
     desc = cycle["optimizer"]["description"]
     text_score = cycle["results"]["text"]["composite_score"]

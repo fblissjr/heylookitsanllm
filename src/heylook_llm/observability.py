@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import orjson
+from heylook_llm import json_codec
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +129,7 @@ def record_event(
         }
         path = _log_dir / stream
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = orjson.dumps(record) + b"\n"
+        line = json_codec.dumpb(record) + b"\n"
         with open(path, "ab") as f:
             f.write(line)
     except Exception:

@@ -3,7 +3,6 @@ paths:
   - "src/heylook_llm/providers/{mlx_provider,mlx_describe,mlx_embeddings}.py"
   - "src/heylook_llm/providers/common/**"
   - "src/heylook_llm/{reasoning_parser,thinking_parser,streaming_utils,perf_collector,memory}.py"
-  - "src/heylook_llm/optimizations/**"
   - "scripts/{chain_probe,vlm_parity_probe,perf_ab}.py"
 ---
 

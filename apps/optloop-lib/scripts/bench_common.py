@@ -8,6 +8,7 @@ for multi-repo optimization of mlx-lm and mlx-vlm internals.
 """
 
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -16,8 +17,6 @@ import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-
-import orjson
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +461,7 @@ def load_baseline(bench_dir: Path) -> dict | None:
         return None
     try:
         with open(path, "rb") as f:
-            return orjson.loads(f.read())
+            return json.loads(f.read())
     except (ValueError, OSError) as exc:
         print(f"WARNING: corrupt baseline file {path}: {exc}", file=sys.stderr)
         return None
@@ -474,7 +473,7 @@ def save_baseline(bench_dir: Path, data: dict):
     path = bench_dir / "baseline.json"
     tmp = path.with_suffix(".json.tmp")
     with open(tmp, "wb") as f:
-        f.write(orjson.dumps(data, option=orjson.OPT_INDENT_2))
+        f.write(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
     tmp.rename(path)
 
 
@@ -484,7 +483,7 @@ def save_run(bench_dir: Path, data: dict, timestamp: str):
     path = bench_dir / f"run_{timestamp}.json"
     tmp = path.with_suffix(".json.tmp")
     with open(tmp, "wb") as f:
-        f.write(orjson.dumps(data, option=orjson.OPT_INDENT_2))
+        f.write(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
     tmp.rename(path)
 
 
@@ -583,7 +582,7 @@ def save_cycle(cycle_id: int, data: dict):
     path = CYCLES_DIR / f"cycle_{cycle_id:04d}.json"
     tmp = path.with_suffix(".json.tmp")
     with open(tmp, "wb") as f:
-        f.write(orjson.dumps(data, option=orjson.OPT_INDENT_2))
+        f.write(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"))
     tmp.rename(path)
 
 
@@ -594,7 +593,7 @@ def load_cycles() -> list[dict]:
     for path in sorted(CYCLES_DIR.glob("cycle_*.json")):
         try:
             with open(path, "rb") as f:
-                cycles.append(orjson.loads(f.read()))
+                cycles.append(json.loads(f.read()))
         except (ValueError, OSError) as exc:
             print(f"WARNING: skipping corrupt cycle file {path.name}: {exc}", file=sys.stderr)
     return cycles

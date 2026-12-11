@@ -14,12 +14,12 @@ presets (``/v1/presets``). Wire contract: docs/frontend_v3_spec.md §4.
 """
 
 from collections import deque
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Literal
 
-import orjson
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
 
@@ -237,7 +237,7 @@ def _read_jsonl_tail(path: Path, limit: int) -> list[dict]:
     records: list[dict] = []
     for raw in reversed(tail):
         try:
-            obj = orjson.loads(raw)
+            obj = json.loads(raw)
         except Exception:  # noqa: BLE001
             continue
         if isinstance(obj, dict):

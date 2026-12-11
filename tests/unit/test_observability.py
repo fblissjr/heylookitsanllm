@@ -8,9 +8,9 @@ an explicit `fields` dict so arbitrary caller keys can't collide with the
 reserved kwargs/record keys.
 """
 
+import json
 import os
 
-import orjson
 import pytest
 
 from heylook_llm import observability as obs
@@ -24,7 +24,7 @@ def logs(tmp_path):
 
 
 def _read(path):
-    return [orjson.loads(line) for line in path.read_bytes().splitlines() if line]
+    return [json.loads(line) for line in path.read_bytes().splitlines() if line]
 
 
 class TestRecord:

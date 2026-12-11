@@ -10,10 +10,9 @@ Usage:
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
-
-import orjson
 
 from bench_common import DATA_DIR, RESULTS_TSV, TEXT_DIR, VLM_DIR, load_cycles
 
@@ -55,7 +54,7 @@ def load_json_runs(bench_dir: Path) -> list[dict]:
     for path in sorted(bench_dir.glob("run_*.json")):
         try:
             with open(path, "rb") as f:
-                runs.append(orjson.loads(f.read()))
+                runs.append(json.loads(f.read()))
         except (ValueError, OSError) as exc:
             print(f"WARNING: skipping corrupt run file {path.name}: {exc}", file=sys.stderr)
     return runs

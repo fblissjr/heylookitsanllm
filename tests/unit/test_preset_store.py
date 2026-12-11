@@ -94,10 +94,11 @@ class TestPresetValidation:
 
     @pytest.mark.asyncio
     async def test_unserializable_params_raise_value_error(self, conn):
-        # orjson refuses ints beyond 64 bits with TypeError; the boundary must
-        # turn that into ValueError so the router 400s instead of 500ing.
+        # json refuses a value it cannot represent (here a set) with TypeError;
+        # the boundary must turn that into ValueError so the router 400s
+        # instead of 500ing.
         with pytest.raises(ValueError):
-            await db.create_preset(conn, name="big", params={"seed": 2**64})
+            await db.create_preset(conn, name="bad", params={"seed": {1, 2}})
 
 
 class TestPresetIsolation:

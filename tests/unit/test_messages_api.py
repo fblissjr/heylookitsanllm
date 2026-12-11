@@ -259,8 +259,8 @@ class TestStreamingEventTranslator:
     def test_message_start_event(self, translator):
         event = translator.message_start_event()
         assert "event: message_start" in event
-        # orjson produces compact JSON (no spaces after colons)
-        assert '"type":"message_start"' in event or '"type": "message_start"' in event
+        # json_codec writes compact JSON (no spaces after colons)
+        assert '"type":"message_start"' in event
         assert "test-model" in event
 
     def test_text_only_event_sequence(self, translator):
@@ -319,7 +319,6 @@ class TestStreamingEventTranslator:
         events += translator.flush()
 
         # Check that we see index 0 and index 1
-        # orjson may produce "index":0 (no space) or "index": 0
         indices_seen = set()
         for e in events:
             if '"index"' in e:

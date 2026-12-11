@@ -62,7 +62,7 @@ from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, tr
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES, truncate as truncate_at_stop
 from heylook_llm.schema.converters import to_stop_reason
 from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS
-from heylook_llm.optimizations import fast_json as json
+from heylook_llm import json_codec
 from heylook_llm.perf_collector import (
     ChunkTelemetry,
     RequestEvent,
@@ -180,7 +180,7 @@ async def _pump(conv_id: str, run: _Run, agen) -> None:
         # connection error rather than a GenerationFailed the saga can shape.
         logger.warning(f"[CONV-GEN {conv_id[:8]}] generation task failed", exc_info=True)
         if not run.detached:
-            payload = json.dumps({
+            payload = json_codec.dumps({
                 "type": "error",
                 "error": {"type": "api_error",
                           "message": str(exc) or exc.__class__.__name__},
@@ -1108,7 +1108,7 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
         }
         if error_message:
             payload["error"] = error_message
-        yield f"event: heylook_saved\ndata: {json.dumps(payload)}\n\n"
+        yield f"event: heylook_saved\ndata: {json_codec.dumps(payload)}\n\n"
 
         _record_perf(perf_ctx, translator, telemetry, model_id)
     finally:

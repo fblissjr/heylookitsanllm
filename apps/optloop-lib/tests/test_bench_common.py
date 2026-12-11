@@ -5,11 +5,10 @@ suspicion detection, fingerprinting, config extraction, and coderef helpers.
 """
 
 import importlib
+import json
 from pathlib import Path
 
 import pytest
-
-import orjson
 
 from bench_common import (
     REPOS_DIR,
@@ -528,7 +527,7 @@ class TestLoadBaseline:
 
     def test_valid_file_returns_dict(self, tmp_path):
         data = {"gen_tps": 50.0, "ttft_ms": 100.0}
-        (tmp_path / "baseline.json").write_bytes(orjson.dumps(data))
+        (tmp_path / "baseline.json").write_bytes(json.dumps(data).encode())
         result = load_baseline(tmp_path)
         assert result == data
 

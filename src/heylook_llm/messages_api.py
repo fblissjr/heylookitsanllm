@@ -24,7 +24,7 @@ from heylook_llm.providers.abort import AbortEvent
 from heylook_llm.providers.base import GenerationFailed, InvalidGenerationRequest
 from heylook_llm.busy_response import model_busy_response
 from heylook_llm.providers.common.generation_gate import ModelBusyError
-from heylook_llm.optimizations import fast_json as json
+from heylook_llm import json_codec
 from heylook_llm.request_registry import resolve_request_id, track_request, tracked_stream
 from heylook_llm.router import ModelNotFound
 from heylook_llm.schema.converters import (
@@ -117,7 +117,7 @@ class StreamingEventTranslator:
 
     @staticmethod
     def _sse(event_type: str, data: dict) -> str:
-        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+        return f"event: {event_type}\ndata: {json_codec.dumps(data)}\n\n"
 
     # -- Public API ---------------------------------------------------------
 
@@ -266,7 +266,7 @@ class StreamingEventTranslator:
                 "index": self.block_index,
                 "delta": {
                     "type": "input_json_delta",
-                    "partial_json": json.dumps(anth["input"]),
+                    "partial_json": json_codec.dumps(anth["input"]),
                 },
             }))
             events.append(self._block_stop())

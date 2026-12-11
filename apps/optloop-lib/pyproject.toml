@@ -8,7 +8,6 @@ dependencies = [
     "mlx-lm",
     "mlx-vlm",
     "transformers",
-    "orjson",
     "Pillow",
     "numpy",
     "huggingface-hub",

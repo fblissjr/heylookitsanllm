@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.390] - 2026-12-11
+
+Drop `orjson` for stdlib `json` everywhere (`src/heylook_llm/{json_codec,db,auth_api,config_api,memory,observability,messages_api,conversation_generate_api,monitoring_api,server}.py`, `src/heylook_llm/providers/common/template_info.py`, `scripts/{benchmark,export_openapi}.py`, `apps/{batch-labeler,optloop-lib}/`, `pyproject.toml`, `uv.lock`, `tests/unit/`):
+- Why: Trail of Bits and OpenAI disclosed unpatched vulnerabilities in `orjson` on 2026-12-10, covering the locked 3.13.0 and all of 3.12.x, 3.11.x and back to at least 3.10.6. One is a weak hash in the `loads` key cache that lets crafted input poison it, rewriting what later, separate `loads` calls in the same process return. The other is code execution when `dumps` serializes untrusted data. heylook parsed the unauthenticated `POST /login` body with `orjson.loads`, so a crafted login request could have rewritten later reads of stored message blocks, preset and conversation params, and JSONL log tails. Before removal, only heylook's own manifest listed `orjson` in `uv.lock`; no transitive dependency pulls it in, so `uv sync` uninstalls it outright.
+- Added `json_codec.dumps`/`dumpb`, the one encoder for the SQLite store, the SSE wire, auth responses and JSONL logs. It keeps the output orjson produced: compact separators, UTF-8 written as-is, and NaN/Infinity written as `null`, where stdlib would emit the non-JSON token `NaN` that the browser's `JSON.parse` rejects. Decoding calls `json.loads` directly.
+- Removed `heylook_llm/optimizations/` (`fast_json`, `status`), which existed only to report orjson availability. `GET /v1/capabilities` no longer returns an `optimizations` key; no frontend code read it, and spec §4 never listed it. The startup log line about orjson is gone too.
+- Behaviour change at the preset/params boundary: integers wider than 64 bits now store instead of 400ing (that refusal was orjson's limit, not a rule of ours). Values JSON cannot represent (a set, an arbitrary object) still raise `ValueError`, so the router still answers 400 rather than 500. `test_preset_store` now checks that with a set.
+- `apps/batch-labeler` now rejects `NaN`/`Infinity` tokens in model output as invalid JSON, matching what orjson did; stdlib `json.loads` accepts them by default.
+- Not run: live smoke and e2e. Serialization is not on a provider, loader or template path, and the stored and streamed bytes keep their shape.
+
 ## [2.0.389] - 2026-12-10
 
 Fix hidden mobile `Chats` drawer `New` button and add direct one-tap mobile compose button in Chat (`frontend/applets/chat/{index.js,chat.css}`, `tests/e2e/run.mjs`):

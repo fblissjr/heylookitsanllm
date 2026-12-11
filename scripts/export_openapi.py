@@ -7,10 +7,9 @@ Usage:
     uv run python scripts/export_openapi.py --stats       # just print endpoint count and size
 """
 import argparse
+import json
 import sys
 from pathlib import Path
-
-import orjson
 
 
 def get_schema() -> dict:
@@ -20,7 +19,7 @@ def get_schema() -> dict:
 
 
 def write_json(schema: dict, path: Path) -> int:
-    data = orjson.dumps(schema, option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS)
+    data = json.dumps(schema, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
     path.write_bytes(data)
     return len(data)
 
@@ -52,7 +51,7 @@ def print_stats(schema: dict) -> None:
                 for tag in tags:
                     by_tag.setdefault(tag, []).append(f"{method.upper():6s} {path}")
 
-    raw_size = len(orjson.dumps(schema))
+    raw_size = len(json.dumps(schema, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     print(f"Endpoints: {endpoint_count}")
     print(f"Spec size: {raw_size:,} bytes ({raw_size / 1024:.1f} KB)")
     print(f"Schemas:   {len(schema.get('components', {}).get('schemas', {}))}")

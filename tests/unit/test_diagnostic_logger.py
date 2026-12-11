@@ -7,7 +7,8 @@ flattened onto the record (queryable top-level keys), request_id + the diag
 verbosity gate.
 """
 
-import orjson
+import json
+
 import pytest
 
 from heylook_llm import diagnostic_logger as dl
@@ -25,7 +26,7 @@ def _read_events(tmp_path):
     p = tmp_path / "events.jsonl"
     if not p.exists():
         return []
-    return [orjson.loads(line) for line in p.read_bytes().splitlines() if line]
+    return [json.loads(line) for line in p.read_bytes().splitlines() if line]
 
 
 class TestDiagEventDelegates:

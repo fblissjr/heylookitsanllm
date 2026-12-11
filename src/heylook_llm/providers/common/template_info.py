@@ -23,13 +23,12 @@ tokens in the model's OWN template file, not because we invented them.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-
-import orjson
 
 
 AUTO = "auto"
@@ -606,8 +605,8 @@ def _read_json(path: Path):
     if not path.is_file():
         return None
     try:
-        return orjson.loads(path.read_bytes())
-    except (OSError, orjson.JSONDecodeError) as exc:
+        return json.loads(path.read_bytes())
+    except (OSError, json.JSONDecodeError) as exc:
         logging.warning("template_info: cannot parse %s: %s", path, exc)
         return None
 

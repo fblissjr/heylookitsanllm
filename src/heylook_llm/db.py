@@ -22,6 +22,7 @@ directory, overridable with the ``HEYLOOK_DB_PATH`` environment variable.
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -32,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import orjson
+from heylook_llm import json_codec
 
 logger = logging.getLogger(__name__)
 
@@ -595,7 +596,7 @@ async def get_system_media_blobs(
 async def set_message_stats(db: Store, conv_id: str, message_id: str, stats: dict) -> None:
     """Keep one assistant message's generation stats (replacing any earlier
     run's: a continuation's latest run is the one described)."""
-    payload = orjson.dumps(stats).decode()
+    payload = json_codec.dumps(stats)
     now = _now_iso()
 
     def op(conn):
@@ -611,8 +612,8 @@ async def set_message_stats(db: Store, conv_id: str, message_id: str, stats: dic
 def _message_row_to_dict(names: list[str], row) -> dict:
     d = dict(zip(names, row))
     if "stats" in d:
-        d["stats"] = orjson.loads(d["stats"]) if d["stats"] else None
-    blocks = orjson.loads(d.pop("content_blocks"))
+        d["stats"] = json.loads(d["stats"]) if d["stats"] else None
+    blocks = json.loads(d.pop("content_blocks"))
     d["content"] = flatten_blocks(blocks)
     d["content_blocks"] = blocks
     return d
@@ -808,8 +809,8 @@ _MSG_READ_COLS = (_MSG_COLS + ", (SELECT s.stats FROM message_stats s "
 def _decode_params(d: dict) -> dict:
     """JSON-decode the ``params`` blob on a conversation/preset row dict."""
     try:
-        d["params"] = orjson.loads(d["params"]) if d.get("params") else {}
-    except (orjson.JSONDecodeError, TypeError):
+        d["params"] = json.loads(d["params"]) if d.get("params") else {}
+    except (json.JSONDecodeError, TypeError):
         d["params"] = {}
     return d
 
@@ -819,8 +820,8 @@ def _encode_params(params) -> str:
     if not isinstance(params, dict):
         raise ValueError("'params' must be an object")
     try:
-        return orjson.dumps(params).decode()
-    except TypeError as e:
+        return json_codec.dumps(params)
+    except (TypeError, ValueError) as e:  # a set, an arbitrary object, a cycle
         raise ValueError(f"'params' is not JSON-serializable: {e}")
 
 
@@ -1066,7 +1067,7 @@ async def clone_conversation(
                         continue
                 rewritten_blocks.append(b)
 
-            blocks_json = orjson.dumps(rewritten_blocks).decode("utf-8")
+            blocks_json = json_codec.dumps(rewritten_blocks)
 
             conn.execute(
                 "INSERT INTO messages (id, conversation_id, role, content_blocks, thinking, model_id, position, created_at, updated_at) "
@@ -1149,7 +1150,7 @@ async def append_message(
         conn.execute(
             "INSERT INTO messages (id, conversation_id, role, content_blocks, thinking, model_id, position, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (msg_id, conv_id, role, orjson.dumps(stored).decode(), thinking, model_id, position, now, now),
+            (msg_id, conv_id, role, json_codec.dumps(stored), thinking, model_id, position, now, now),
         )
         _touch_conversation(conn, conv_id, now)
         return position, stored
@@ -1199,7 +1200,7 @@ async def update_message(
             return None
         if new_blocks is not None:
             stored = _externalize_media(conn, conv_id, new_blocks, now)
-            col_updates["content_blocks"] = orjson.dumps(stored).decode()
+            col_updates["content_blocks"] = json_codec.dumps(stored)
         set_clause = ", ".join(f"{k}=?" for k in col_updates)
         values = list(col_updates.values()) + [now, msg_id]
         conn.execute(f"UPDATE messages SET {set_clause}, updated_at=? WHERE id=?", values)
@@ -1309,7 +1310,7 @@ async def replace_tail_with_message(
         conn.execute(
             "INSERT INTO messages (id, conversation_id, role, content_blocks, thinking, model_id, position, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (msg_id, conv_id, role, orjson.dumps(stored).decode(), thinking, model_id, position, now, now),
+            (msg_id, conv_id, role, json_codec.dumps(stored), thinking, model_id, position, now, now),
         )
         _touch_conversation(conn, conv_id, now)
         _gc_orphans(conn, conv_id)  # the truncated tail may have held the last references
@@ -1366,7 +1367,7 @@ async def replace_tail_with_update(
             (conv_id, after_position),
         )
         stored = _externalize_media(conn, conv_id, blocks, now)
-        col_updates: dict = {"content_blocks": orjson.dumps(stored).decode()}
+        col_updates: dict = {"content_blocks": json_codec.dumps(stored)}
         if thinking is not None:
             col_updates["thinking"] = thinking
         set_clause = ", ".join(f"{k}=?" for k in col_updates)
@@ -1415,15 +1416,15 @@ def _validate_preset_fields(fields: dict) -> dict:
         if not isinstance(out["params"], dict):
             raise ValueError("Preset 'params' must be an object")
         try:
-            orjson.dumps(out["params"])
-        except TypeError as e:  # e.g. int beyond orjson's 64-bit range
+            json_codec.dumps(out["params"])
+        except (TypeError, ValueError) as e:  # a set, an arbitrary object, a cycle
             raise ValueError(f"Preset 'params' is not JSON-serializable: {e}")
     return out
 
 
 def _preset_row_to_dict(row) -> dict:
     d = dict(zip(_PRESET_NAMES, row))
-    d["params"] = orjson.loads(d["params"])
+    d["params"] = json.loads(d["params"])
     return d
 
 
@@ -1469,7 +1470,7 @@ async def create_preset(
             "INSERT INTO presets (id, name, system_prompt, params, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (preset_id, fields["name"], system_prompt,
-             orjson.dumps(fields["params"]).decode(), now, now),
+             json_codec.dumps(fields["params"]), now, now),
         )
         return _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
     stored_media = await db.run(op)
@@ -1496,7 +1497,7 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
     norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
     updates = _validate_preset_fields(updates)
     if "params" in updates:
-        updates["params"] = orjson.dumps(updates["params"]).decode()
+        updates["params"] = json_codec.dumps(updates["params"])
 
     now = _now_iso()
     def op(conn):

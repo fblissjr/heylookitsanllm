@@ -31,7 +31,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import orjson
 import psutil
 
 try:
@@ -43,7 +42,7 @@ except ImportError:
     mx_utils = None  # type: ignore[assignment]
     HAS_MLX = False
 
-
+from heylook_llm import json_codec
 
 # Runtime telemetry lives under logs/ (gitignored), NOT internal/log/ (human
 # session diaries). Overridable via HEYLOOK_LOGS_DIR (shared with the spine).
@@ -442,7 +441,7 @@ class MemoryManager:
     def _append_jsonl(self, path: Path, record: dict) -> None:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            line = orjson.dumps(record) + b"\n"
+            line = json_codec.dumpb(record) + b"\n"
             with open(path, "ab") as f:
                 f.write(line)
         except Exception as exc:

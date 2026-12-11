@@ -55,7 +55,7 @@ from ..thinking_controls import depth_variable, detect as detect_thinking
 from .common.generation_gate import GenerationCancelled, get_process_gate
 # ONE filename for both engines, imported rather than re-spelled -- a second
 # copy of a literal filename is a second place for the editor to write
-# somewhere the loader does not look. template_info is stdlib+orjson only, so
+# somewhere the loader does not look. template_info is stdlib only, so
 # this keeps the gguf provider's no-MLX-import property.
 from .common.template_info import HEYLOOK_OVERRIDE, HEYLOOK_TEMPLATE_FILENAME
 from .llama_cache_witness import CacheWitness, fingerprint

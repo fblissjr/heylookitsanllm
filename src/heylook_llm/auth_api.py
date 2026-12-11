@@ -11,13 +11,13 @@ and clears the cookie.
 
 from __future__ import annotations
 
+import json
 import urllib.parse
 
-import orjson
 from fastapi import APIRouter, Request
 from starlette.responses import RedirectResponse, Response
 
-from heylook_llm import observability
+from heylook_llm import json_codec, observability
 from heylook_llm.auth import (
     check_cookie_csrf,
     extract_session_cookies,
@@ -82,7 +82,7 @@ async def login_submit(request: Request) -> Response:
         log_auth_failure(request.scope, reason=f"cross_origin_login:{csrf_reason}")
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({
+                content=json_codec.dumpb({
                     "detail": "Cross-origin login request refused (Origin must match Host).",
                     "type": "error",
                     "error": {
@@ -106,7 +106,7 @@ async def login_submit(request: Request) -> Response:
     if not state.enabled:
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({"status": "ok", "gate": "off", "next": query_next}),
+                content=json_codec.dumpb({"status": "ok", "gate": "off", "next": query_next}),
                 status_code=200,
                 media_type="application/json",
                 headers={"Cache-Control": "no-store"},
@@ -117,7 +117,7 @@ async def login_submit(request: Request) -> Response:
         msg = f"Server access key is misconfigured: {state.error}"
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({"detail": msg}),
+                content=json_codec.dumpb({"detail": msg}),
                 status_code=503,
                 media_type="application/json",
                 headers={"Cache-Control": "no-store"},
@@ -138,7 +138,7 @@ async def login_submit(request: Request) -> Response:
         msg = f"Too many failed sign-in attempts. Try again in {retry_after} seconds."
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({
+                content=json_codec.dumpb({
                     "detail": msg,
                     "type": "error",
                     "error": {
@@ -166,7 +166,7 @@ async def login_submit(request: Request) -> Response:
         if total > _MAX_LOGIN_BODY_BYTES:
             log_auth_failure(request.scope, reason="login_body_too_large")
             return Response(
-                content=orjson.dumps({"detail": "Login payload too large."}),
+                content=json_codec.dumpb({"detail": "Login payload too large."}),
                 status_code=413,
                 media_type="application/json",
                 headers={"Cache-Control": "no-store"},
@@ -179,7 +179,7 @@ async def login_submit(request: Request) -> Response:
     raw_next: str | None = request.query_params.get("next")
     if "application/json" in ctype:
         try:
-            parsed = orjson.loads(raw_body) if raw_body else {}
+            parsed = json.loads(raw_body) if raw_body else {}
         except Exception:
             parsed = {}
         if isinstance(parsed, dict):
@@ -205,7 +205,7 @@ async def login_submit(request: Request) -> Response:
         log_auth_failure(request.scope, reason="invalid_login_key")
         if _prefers_json(request):
             return Response(
-                content=orjson.dumps({
+                content=json_codec.dumpb({
                     "detail": "Invalid API key.",
                     "type": "error",
                     "error": {
@@ -238,7 +238,7 @@ async def login_submit(request: Request) -> Response:
 
     if _prefers_json(request):
         return Response(
-            content=orjson.dumps({"status": "ok", "next": next_path}),
+            content=json_codec.dumpb({"status": "ok", "next": next_path}),
             status_code=200,
             media_type="application/json",
             headers={
@@ -274,7 +274,7 @@ def logout_submit(request: Request) -> Response:
 
     if _prefers_json(request) or request.headers.get("x-request-id"):
         return Response(
-            content=orjson.dumps({"status": "logged_out"}),
+            content=json_codec.dumpb({"status": "logged_out"}),
             status_code=200,
             media_type="application/json",
             headers={

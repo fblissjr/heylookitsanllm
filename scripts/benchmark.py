@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -25,20 +26,6 @@ import requests
 from heylook_llm.auth import client_auth_headers
 
 _HTTP = requests.Session()
-
-try:
-    import orjson
-
-    def json_loads(data):
-        return orjson.loads(data)
-
-    def json_dumps(data):
-        return orjson.dumps(data).decode()
-except ImportError:
-    import json
-
-    json_loads = json.loads
-    json_dumps = json.dumps
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +103,7 @@ def discover_model(base_url: str) -> str:
     try:
         resp = _HTTP.get(f"{base_url}/v1/models", timeout=5)
         resp.raise_for_status()
-        data = json_loads(resp.content)
+        data = json.loads(resp.content)
         models = data.get("data", [])
         if models:
             model_id = models[0]["id"]
@@ -131,7 +118,7 @@ def get_memory_snapshot(base_url: str) -> dict | None:
     try:
         resp = _HTTP.get(f"{base_url}/v1/system/metrics?force_refresh=true", timeout=10)
         resp.raise_for_status()
-        return json_loads(resp.content)
+        return json.loads(resp.content)
     except Exception:
         return None
 
@@ -172,7 +159,7 @@ def run_openai_streaming(base_url: str, model: str, prompt: PromptSet, config: B
         if data_str == "[DONE]":
             break
         try:
-            chunk = json_loads(data_str)
+            chunk = json.loads(data_str)
         except Exception:
             continue
 
@@ -230,7 +217,7 @@ def run_openai_non_streaming(base_url: str, model: str, prompt: PromptSet, confi
     resp = _HTTP.post(f"{base_url}/v1/chat/completions", json=payload, timeout=120)
     resp.raise_for_status()
     total_time = (time.perf_counter() - start) * 1000
-    data = json_loads(resp.content)
+    data = json.loads(resp.content)
 
     usage = data.get("usage", {})
     prompt_tokens = usage.get("prompt_tokens", 0)
@@ -290,7 +277,7 @@ def run_messages_streaming(base_url: str, model: str, prompt: PromptSet, config:
             continue
         data_str = line[6:]
         try:
-            chunk = json_loads(data_str)
+            chunk = json.loads(data_str)
         except Exception:
             continue
 
@@ -335,7 +322,7 @@ def run_messages_non_streaming(base_url: str, model: str, prompt: PromptSet, con
     resp = _HTTP.post(f"{base_url}/v1/messages", json=payload, timeout=120)
     resp.raise_for_status()
     total_time = (time.perf_counter() - start) * 1000
-    data = json_loads(resp.content)
+    data = json.loads(resp.content)
 
     usage = data.get("usage", {})
     prompt_tokens = usage.get("input_tokens", 0)

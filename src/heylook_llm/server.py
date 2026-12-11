@@ -336,11 +336,6 @@ def main():
             f"(max recommended working set)"
         )
 
-    # Log all optimization statuses
-    from heylook_llm.optimizations.status import log_all_optimization_status
-
-    log_all_optimization_status()
-
     # Initialize the router and store it in the app's state
     from heylook_llm.router import CONFIG_FILENAME, HAS_MLX, ModelRouter
 

@@ -8,13 +8,13 @@ Subcommands:
 """
 
 import argparse
+import json
 import os
 import sys
 import time
 from pathlib import Path
 
 import httpx
-import orjson
 from rich.console import Console
 from rich.panel import Panel
 from rich.markup import escape
@@ -375,9 +375,9 @@ def cmd_try(args, console: Console) -> int:
             console.print("[yellow]Output is not valid JSON:[/yellow]")
             console.print(Panel(Text(result.content), title="raw output"))
         else:
-            parsed = orjson.loads(label_json)
+            parsed = json.loads(label_json)
             console.print(Panel(
-                Text(orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode()),
+                Text(json.dumps(parsed, indent=2, ensure_ascii=False)),
                 title="label",
             ))
             missing = missing_required_keys(parsed, task)
@@ -435,7 +435,7 @@ def cmd_run(args, console: Console) -> int:
 
         if args.dry_run:
             console.print(Panel(
-                Text(orjson.dumps(settings, option=orjson.OPT_INDENT_2).decode()),
+                Text(json.dumps(settings, indent=2, ensure_ascii=False)),
                 title="resolved settings (dry run)",
             ))
             return 0
@@ -498,7 +498,7 @@ def cmd_run(args, console: Console) -> int:
                             record["parse_ok"] = False
                             invalid_json += 1
                         else:
-                            parsed = orjson.loads(label_json)
+                            parsed = json.loads(label_json)
                             record["label"] = parsed
                             record["parse_ok"] = True
                             missing = missing_required_keys(parsed, task)

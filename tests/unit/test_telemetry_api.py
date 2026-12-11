@@ -5,7 +5,8 @@ Frontend client events are appended to the observability events stream with
 source='frontend-v3', level-gated, batch- and field-size-bounded.
 """
 
-import orjson
+import json
+
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -27,7 +28,7 @@ async def client(tmp_path):
 
 def _events(tmp_path):
     p = tmp_path / "events.jsonl"
-    return [orjson.loads(line) for line in p.read_bytes().splitlines() if line] if p.exists() else []
+    return [json.loads(line) for line in p.read_bytes().splitlines() if line] if p.exists() else []
 
 
 @pytest.mark.unit

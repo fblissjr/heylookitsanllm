@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import orjson
 import pytest
 
 from heylook_llm.memory import (
@@ -43,7 +43,7 @@ def _assert_no_forbidden_keys(node, path=""):
 
 def _read_jsonl(path: Path) -> list[dict]:
     assert path.exists(), f"{path} should exist"
-    return [orjson.loads(line) for line in path.read_text().splitlines() if line]
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
 
 
 def _make_app_config(**overrides):

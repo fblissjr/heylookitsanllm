@@ -1,8 +1,22 @@
 """JSONL append-only storage with resume support for batch labeling results."""
 
+import json
 from pathlib import Path
 
-import orjson
+
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _loads(data):
+    """Strict JSON: stdlib accepts NaN/Infinity tokens by default; model output
+    carrying them is not valid JSON and must not count as a label."""
+    return json.loads(data, parse_constant=_reject_constant)
+
+
+def _dumps(obj) -> str:
+    """Compact, UTF-8 as-is (the shape the JSONL files have always had)."""
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def extract_json(text: str) -> str | None:
@@ -23,9 +37,9 @@ def extract_json(text: str) -> str | None:
 
     # Try parsing as-is
     try:
-        parsed = orjson.loads(text)
-        return orjson.dumps(parsed).decode()
-    except (orjson.JSONDecodeError, ValueError, TypeError):
+        parsed = _loads(text)
+        return _dumps(parsed)
+    except (ValueError, TypeError):
         pass
 
     # Try finding JSON object boundaries
@@ -33,9 +47,9 @@ def extract_json(text: str) -> str | None:
     end = text.rfind('}')
     if start != -1 and end > start:
         try:
-            parsed = orjson.loads(text[start:end + 1])
-            return orjson.dumps(parsed).decode()
-        except (orjson.JSONDecodeError, ValueError, TypeError):
+            parsed = _loads(text[start:end + 1])
+            return _dumps(parsed)
+        except (ValueError, TypeError):
             pass
 
     # Try finding JSON array boundaries
@@ -43,9 +57,9 @@ def extract_json(text: str) -> str | None:
     end = text.rfind(']')
     if start != -1 and end > start:
         try:
-            parsed = orjson.loads(text[start:end + 1])
-            return orjson.dumps(parsed).decode()
-        except (orjson.JSONDecodeError, ValueError, TypeError):
+            parsed = _loads(text[start:end + 1])
+            return _dumps(parsed)
+        except (ValueError, TypeError):
             pass
 
     return None
@@ -55,7 +69,6 @@ def load_processed(output_path: str) -> set[str]:
     """Read existing JSONL file, return set of file hashes for resume.
 
     Streams line-by-line to avoid loading the entire file into memory.
-    Uses binary mode so orjson.loads can skip the UTF-8 decode.
     """
     path = Path(output_path)
     if not path.exists():
@@ -68,10 +81,10 @@ def load_processed(output_path: str) -> set[str]:
             if not line:
                 continue
             try:
-                record = orjson.loads(line)
+                record = _loads(line)
                 if h := record.get('file_hash'):
                     hashes.add(h)
-            except (orjson.JSONDecodeError, ValueError, TypeError):
+            except (ValueError, TypeError):
                 continue
     return hashes
 
@@ -79,5 +92,5 @@ def load_processed(output_path: str) -> set[str]:
 def append_result(output_path: str, result: dict) -> None:
     """Append one JSON line to the output file."""
     with open(output_path, 'ab') as f:
-        f.write(orjson.dumps(result))
+        f.write(_dumps(result).encode('utf-8'))
         f.write(b'\n')
