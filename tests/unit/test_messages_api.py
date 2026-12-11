@@ -250,6 +250,25 @@ class TestFromResponseConversion:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.unit
+def test_json_codec_writes_non_finite_floats_as_null():
+    """The store, SSE wire and logs share `json_codec`; a NaN or Infinity
+    anywhere in a payload must come out as `null`. Stdlib writes a bare `NaN`
+    token, which is not JSON and breaks the browser's `JSON.parse` mid-stream."""
+    import json
+
+    from heylook_llm import json_codec
+
+    payload = {"a": float("nan"), "b": (1.5, float("inf"), {"c": float("-inf")}), "d": "é"}
+
+    def _reject(token):
+        raise AssertionError(f"non-JSON token {token!r} in output")
+
+    out = json_codec.dumps(payload)
+    assert json.loads(out, parse_constant=_reject) == {"a": None, "b": [1.5, None, {"c": None}], "d": "é"}
+    assert json_codec.dumpb(payload) == out.encode("utf-8")
+
+
+@pytest.mark.unit
 class TestStreamingEventTranslator:
     @pytest.fixture
     def translator(self):

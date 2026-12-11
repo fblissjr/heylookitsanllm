@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.394] - 2026-12-11
+
+- **The NaN-to-`null` guarantee of `json_codec` is tested** (`tests/unit/test_messages_api.py`). The store, SSE wire and logs share `json_codec.dumps`, whose docstring calls writing non-finite floats as `null` load-bearing (a bare `NaN` breaks the browser's `JSON.parse`), and no test held it. Test only; no behaviour change.
+
 ## [2.0.393] - 2026-12-11
 
 - **Worker starts no longer stall the event loop** (`audio_router.py`, `coreai_router.py`, `tests/unit/test_coreai_audio.py`). Both routers held their state lock across spawning a worker and waiting for it to answer (up to `ready_timeout_s`), while model status, unload, voice invalidation and request cancel take that lock on the event loop, so a status poll during a worker start froze every stream. Starts now hold a separate `_spawn_lock`, taken only off the loop, and publish the socket path or port once the worker answers.
