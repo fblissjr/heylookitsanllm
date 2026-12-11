@@ -14,6 +14,7 @@ Drop `orjson` for stdlib `json` everywhere (`src/heylook_llm/{json_codec,db,auth
 - Behaviour change at the preset/params boundary: integers wider than 64 bits now store instead of 400ing (that refusal was orjson's limit, not a rule of ours). Values JSON cannot represent (a set, an arbitrary object) still raise `ValueError`, so the router still answers 400 rather than 500. `test_preset_store` now checks that with a set.
 - `apps/batch-labeler` now rejects `NaN`/`Infinity` tokens in model output as invalid JSON, matching what orjson did; stdlib `json.loads` accepts them by default.
 - Not run: live smoke and e2e. Serialization is not on a provider, loader or template path, and the stored and streamed bytes keep their shape.
+- `[tool.uv] exclude-dependencies = ["orjson"]` in `pyproject.toml`: a future dependency that asks for orjson does not get it installed. Libraries that treat orjson as optional fall back to stdlib `json`; one that requires it fails at import.
 
 ## [2.0.389] - 2026-12-10
 

@@ -107,6 +107,11 @@ version = { attr = "heylook_llm.__version__" }
 # Replaces every transformers constraint in the graph (strips the upper bounds
 # mlx-vlm pins). Keep equal to the [project.dependencies] floor.
 override-dependencies = ["transformers>=5.15.0"]
+# orjson never installs, even if a future dependency asks for it (dropped
+# 2026-12-11 over unpatched loads/dumps vulnerabilities; see CHANGELOG 2.0.390).
+# A library that treats it as optional falls back to stdlib json; one that
+# requires it fails at import, which is the signal to look.
+exclude-dependencies = ["orjson"]
 # Public pyproject.toml / uv.lock stay on clean PyPI releases (zero external git
 # SHAs). Local bleeding-edge builds live outside the repo under ~/.heylook/ via
 # scripts/build_llama.py and scripts/build_mlx.py.
