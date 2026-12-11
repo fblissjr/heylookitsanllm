@@ -98,7 +98,12 @@ class AudioRouter:
     ):
         self._ready_timeout_s = ready_timeout_s
         self._log_config = dict(log_config) if log_config else {}
+        # `_lock` guards worker state and is taken on the event loop (status,
+        # unload, cancel), so it is only ever held briefly. `_spawn_lock`
+        # serializes starts and is held across the readiness wait; it is only
+        # taken off the loop (`asyncio.to_thread`).
         self._lock = threading.Lock()
+        self._spawn_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._socket_dir: Optional[str] = None
         self._socket_path: Optional[str] = None
@@ -124,57 +129,67 @@ class AudioRouter:
                 "Audio runtime requires mlx-audio>=0.6.9 on macOS. Install with: uv sync",
             )
 
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._socket_path:
-                return self._socket_path
+        with self._spawn_lock:
+            with self._lock:
+                if self._proc is not None and self._proc.poll() is None and self._socket_path:
+                    return self._socket_path
 
-            # Clean up any dead worker state before spawning fresh.
-            self._cleanup_socket_dir_locked()
-            self._loaded_models.clear()
+                # Clean up any dead worker state before spawning fresh. A live
+                # process here never answered its readiness ping (a startup
+                # that raised); stop it rather than leave it orphaned.
+                if self._proc is not None:
+                    self._terminate_locked()
+                else:
+                    self._cleanup_socket_dir_locked()
+                self._loaded_models.clear()
 
-            sock_dir = tempfile.mkdtemp(prefix="heylook-audio-")
-            os.chmod(sock_dir, 0o700)
-            sock_path = os.path.join(sock_dir, "worker.sock")
+                sock_dir = tempfile.mkdtemp(prefix="heylook-audio-")
+                os.chmod(sock_dir, 0o700)
+                sock_path = os.path.join(sock_dir, "worker.sock")
 
-            from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
+                from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
 
-            env = os.environ.copy()
-            for secret_key in CHILD_ENV_STRIPPED_SECRETS:
-                env.pop(secret_key, None)
-            env["TOKENIZERS_PARALLELISM"] = "false"
-            if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
-                console_lvl = self._log_config.get("console_level")
-                if not console_lvl:
-                    console_lvl = logging.getLevelName(logging.getLogger().getEffectiveLevel())
-                env["HEYLOOK_AUDIO_LOG_LEVEL"] = str(console_lvl or "INFO").upper()
-            file_lvl = self._log_config.get("file_level")
-            file_path = self._log_config.get("file_path")
-            if file_lvl and file_path:
-                env["HEYLOOK_AUDIO_FILE_LOG_LEVEL"] = str(file_lvl).upper()
-                env["HEYLOOK_AUDIO_LOG_FILE"] = str(file_path)
-            else:
-                env.pop("HEYLOOK_AUDIO_FILE_LOG_LEVEL", None)
-                env.pop("HEYLOOK_AUDIO_LOG_FILE", None)
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
-                env=env,
-                start_new_session=True,
-                stdin=subprocess.PIPE,
-            )
-            with _ACTIVE_AUDIO_PROCS_LOCK:
-                _ACTIVE_AUDIO_PROCS.add(proc)
+                env = os.environ.copy()
+                for secret_key in CHILD_ENV_STRIPPED_SECRETS:
+                    env.pop(secret_key, None)
+                env["TOKENIZERS_PARALLELISM"] = "false"
+                if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
+                    console_lvl = self._log_config.get("console_level")
+                    if not console_lvl:
+                        console_lvl = logging.getLevelName(logging.getLogger().getEffectiveLevel())
+                    env["HEYLOOK_AUDIO_LOG_LEVEL"] = str(console_lvl or "INFO").upper()
+                file_lvl = self._log_config.get("file_level")
+                file_path = self._log_config.get("file_path")
+                if file_lvl and file_path:
+                    env["HEYLOOK_AUDIO_FILE_LOG_LEVEL"] = str(file_lvl).upper()
+                    env["HEYLOOK_AUDIO_LOG_FILE"] = str(file_path)
+                else:
+                    env.pop("HEYLOOK_AUDIO_FILE_LOG_LEVEL", None)
+                    env.pop("HEYLOOK_AUDIO_LOG_FILE", None)
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
+                    env=env,
+                    start_new_session=True,
+                    stdin=subprocess.PIPE,
+                )
+                with _ACTIVE_AUDIO_PROCS_LOCK:
+                    _ACTIVE_AUDIO_PROCS.add(proc)
 
-            self._proc = proc
-            self._socket_dir = sock_dir
-            self._socket_path = sock_path
+                self._proc = proc
+                self._socket_dir = sock_dir
+                # Published only once the worker answers, so a reader never
+                # connects to a worker that is still starting.
+                self._socket_path = None
 
-            # Wait for UDS readiness (outside holding anything else, but under
-            # self._lock so concurrent callers share the single spawn).
+            # Wait for UDS readiness under `_spawn_lock` only, so concurrent
+            # callers share the single spawn and the event loop never waits.
             deadline = time.monotonic() + self._ready_timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     rc = proc.returncode
-                    self._cleanup_dead_locked()
+                    with self._lock:
+                        if self._proc is proc:
+                            self._cleanup_dead_locked()
                     raise AudioWorkerError(
                         503, f"Audio worker exited during startup (returncode={rc})"
                     )
@@ -186,6 +201,12 @@ class AudioRouter:
                             send_json_sync(s, FRAME_JSON, {"op": "ping"})
                             ftype, _ = recv_frame_sync(s)
                             if ftype == FRAME_DONE:
+                                with self._lock:
+                                    if self._proc is not proc:
+                                        raise AudioWorkerError(
+                                            503, "Audio worker was stopped while it was starting"
+                                        )
+                                    self._socket_path = sock_path
                                 logger.info(
                                     "[AUDIO] Supervised audio worker ready (pid=%d, sock=%s)",
                                     proc.pid, sock_path,
@@ -195,7 +216,9 @@ class AudioRouter:
                         pass
                 time.sleep(0.05)
 
-            self._terminate_locked()
+            with self._lock:
+                if self._proc is proc:
+                    self._terminate_locked()
             raise AudioWorkerError(503, "Timed out waiting for audio worker subprocess to start")
 
     def _cleanup_socket_dir_locked(self) -> None:

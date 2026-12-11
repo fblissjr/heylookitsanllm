@@ -230,7 +230,7 @@ Awaits: `spec.setup(ctx)`; on a throw, this mount's disposer.
 
 Trigger: `navigate` step 4, or `mount` after a throwing setup. The v4 shell (`core/shell.js`) ends an entry through the disposer its own mount handed back (`entry.dispose`), never `instance.unmount()`: the applet instance is a module singleton, and `unmount()` ends whichever mount is current, which after A -> B -> A with the first A's setup still pending is the newer A.
 
-Guards: a disposed mount is a no-op, so a second call does nothing; `unmount()` disposes the current mount, if any.
+Guards: a disposed mount is a no-op, so a second call does nothing; `unmount()` disposes the current mount, if any. An entry left before `mount` was called has no disposer and the shell ends nothing for it. A leaving keepAlive entry is removed from the shell's cache only while it is still the cached entry, so a newer mount of the same applet that cached itself during the teardown stays.
 
 Steps:
 1. Mark the mount disposed, and clear `current` only if it is this mount.

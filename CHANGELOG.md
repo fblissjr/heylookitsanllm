@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.393] - 2026-12-11
+
+- **Worker starts no longer stall the event loop** (`audio_router.py`, `coreai_router.py`, `tests/unit/test_coreai_audio.py`). Both routers held their state lock across spawning a worker and waiting for it to answer (up to `ready_timeout_s`), while model status, unload, voice invalidation and request cancel take that lock on the event loop, so a status poll during a worker start froze every stream. Starts now hold a separate `_spawn_lock`, taken only off the loop, and publish the socket path or port once the worker answers.
+- **CoreAI restarts wait for requests in flight** (`coreai_router.py`). Using a model the running CoreAI worker was not started with restarts it, which killed any embedding or transcription in flight. Requests are counted together with getting the worker URL, and a restart waits for them to finish (503 if they do not within `ready_timeout_s`).
+- **Client-URL downloads have a wall-clock deadline** (`utils.py`, `tests/unit/test_image_loading.py`). `requests`' timeout bounds each read, so a server sending a byte at a time held a worker thread indefinitely; the whole download, redirects included, now ends at `REMOTE_MEDIA_DEADLINE_S`.
+- **Two more shell mount races** (`frontend/core/shell.js`). An entry left before its `mount` was called no longer falls back to the singleton's `unmount()` (which reached whatever mount was current), and a keepAlive entry's teardown evicts the shell's cached entry only if it is still that entry.
+
+Found by an outside review of v2.0.391; the router items were open in the v2.0.303 to v2.0.390 review.
+
 ## [2.0.392] - 2026-12-11
 
 - **Client-URL fetches fall back across a dual-stack name's addresses** (`utils.py`, `tests/unit/test_image_loading.py`). v2.0.391's connect-time guard checked every address a host resolved to but dialed only the first, so a name whose first answer was unreachable (an AAAA on a host with no IPv6 route) failed where `urlopen` had fallen back to the next. `_resolve_public_addresses` returns all checked addresses and the connection tries each in resolver order, raising the last failure; the single-lookup check is unchanged. Found by an outside review of v2.0.391.

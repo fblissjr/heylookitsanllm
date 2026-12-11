@@ -767,7 +767,8 @@ Three always-on browser defenses apply regardless of whether a key is set:
   across up to 3 redirects, capped at 25 MiB (v2.0.319). The address checked is
   the address dialed, and the same guard covers video clips, embedding media
   and `ref_audio` URLs (v2.0.391). Tailnet addresses (100.64.0.0/10) are
-  refused like LAN ones (v2.0.392). Call the API
+  refused like LAN ones (v2.0.392). A URL download that runs past
+  `utils.REMOTE_MEDIA_DEADLINE_S` in total fails (v2.0.393). Call the API
   server-side, or serve the page from the same origin.
 
 Send `X-Request-ID` on every request, and **make it unique per request** — a

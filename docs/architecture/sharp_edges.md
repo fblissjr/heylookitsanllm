@@ -938,7 +938,10 @@ ignored, since a proxy would make its own resolution. Every client-URL fetch
 goes through it. v2.0.392: the first version dialed only the first checked
 address, which lost the fallback `socket.create_connection` gives a dual-stack
 name (an unreachable AAAA answer ended the fetch); it now tries every checked
-address in resolver order. 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses) is
+address in resolver order. `requests`' `timeout` bounds each socket read, not
+the download, so a server dripping a byte just inside it held a worker thread
+indefinitely; since v2.0.393 the whole download, redirects included, ends at
+`utils.REMOTE_MEDIA_DEADLINE_S`. 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses) is
 neither private nor global to `ipaddress`, so the `is_private` predicate let it
 through; since v2.0.392 `_is_disallowed_ip` also refuses anything not
 `is_global`, and a tailnet host is refused like a LAN one (owner decision). The
@@ -1698,6 +1701,12 @@ and calls it, and `unmount()` only ever disposes the current mount. Related:
 a keepAlive applet suspended while a mic permission prompt was open stayed
 `alive`, and its suspend hook had already run, so the recorder started in a
 hidden pane with nothing to stop it; the start sites check `ctx.active` too.
+Two more edges of the same race closed in v2.0.393: an entry left before its
+`mount` was ever called fell back to `instance.unmount()`, which reached
+whatever mount was current, so it now disposes nothing; and a keepAlive
+entry's teardown deleted `mountedEntries[id]` unconditionally, evicting a
+newer mount of the same applet that had cached itself meanwhile, so it now
+deletes only its own entry.
 
 ## MLX engine
 
@@ -2948,6 +2957,26 @@ a DONE frame (worker death, a dropped reader) returned normally from the
 router and a worker error was logged and swallowed by the route, so the HTTP
 body ended with a clean terminating chunk and the client kept truncated audio
 as if it were whole. Both now raise, which aborts the chunked body.
+
+## Worker routers: a worker start held the lock the event loop takes (v2.0.393)
+
+`AudioRouter` and `CoreAIRouter` each kept one `threading.Lock` for their
+state and held it across spawning the worker and polling it for readiness,
+up to `ready_timeout_s`. The spawn ran in a thread, but model status
+(`get_loaded_model_ids`), unload, voice invalidation and the abort callback
+behind `DELETE /v1/requests/{id}` (`cancel_request_sync`) take that lock on
+the event loop, so a status poll during a worker start froze every SSE stream
+until the worker answered. Each router now has a separate `_spawn_lock` that
+serializes starts and is the only lock held across the wait; it is only taken
+off the loop. The socket path or port is published only once the worker
+answers, so a reader in the meantime sees no worker rather than one that
+cannot answer. Related, on CoreAI: using a model the running worker was not
+started with restarts it, and the restart killed any embedding or
+transcription in flight. A request is now counted under `_spawn_lock` together
+with getting the worker's URL (`_start_counted`), and a restart waits for the
+count to drain (503 if it does not within `ready_timeout_s`). Not changed:
+`_terminate_locked` still waits for the old process to exit while holding
+`_lock`, a shorter stall.
 
 ## transformers >= 5.0 `_resolve_subprocessors` vs `EmbeddingGemma2Processor`
 

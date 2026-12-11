@@ -185,3 +185,36 @@ def test_remote_image_enforces_max_download_size(monkeypatch):
 
     with pytest.raises(ValueError, match="exceeds"):
         load_image("https://public.example/huge.png")
+
+
+@pytest.mark.unit
+def test_remote_media_slow_drip_hits_the_wall_clock_deadline(monkeypatch):
+    """`requests`' timeout bounds each read, not the download: a body arriving a
+    byte at a time just inside it must still end at `REMOTE_MEDIA_DEADLINE_S`."""
+    from heylook_llm import utils
+
+    clock = iter(range(0, 10_000))
+    monkeypatch.setattr(utils.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(utils, "REMOTE_MEDIA_DEADLINE_S", 5.0)
+
+    class _DripResp:
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size=65536):
+            while True:
+                yield b"x"
+
+    monkeypatch.setattr(utils, "_public_session", lambda: _FakeSession(_DripResp()))
+
+    with pytest.raises(ValueError, match="took longer than"):
+        utils._download_remote_media_bytes("https://public.example/drip.wav")

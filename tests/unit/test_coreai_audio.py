@@ -653,5 +653,128 @@ def test_coreai_router_bounds_cancelled_requests():
     assert f"late-req-{_MAX_CANCELLED_IDS + 149}" in router._cancelled_requests
 
 
+class _UnreadyProc:
+    """A worker process that stays alive and never answers its readiness probe."""
+
+    pid = 999999
+    returncode = None
+    stdin = None
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
 
 
+@pytest.mark.parametrize("kind", ["audio", "coreai"])
+def test_worker_spawn_wait_leaves_the_state_lock_free(kind, tmp_path: Path, monkeypatch):
+    """Status, unload and cancel take the routers' state lock on the event loop.
+
+    The readiness wait (up to ``ready_timeout_s``) must hold only the spawn
+    lock, or every SSE stream stalls while a worker starts. The socket path or
+    port is not published until the worker answers.
+    """
+    from heylook_llm import audio_router as ar_mod
+    from heylook_llm import coreai_router as cr_mod
+
+    if kind == "audio":
+        monkeypatch.setattr(ar_mod, "audio_runtime_available", lambda: True)
+        monkeypatch.setattr(ar_mod.subprocess, "Popen", lambda *a, **kw: _UnreadyProc())
+        router = ar_mod.AudioRouter(ready_timeout_s=0.6)
+        start = router._ensure_worker_started
+    else:
+        fake_bin = tmp_path / "fake-worker"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        monkeypatch.setattr(cr_mod.subprocess, "Popen", lambda *a, **kw: _UnreadyProc())
+        router = CoreAIRouter(worker_bin=fake_bin, ready_timeout_s=0.6)
+        start = lambda: router._ensure_worker_started("m1", str(tmp_path))  # noqa: E731
+
+    errors: list[BaseException] = []
+
+    def _run():
+        try:
+            start()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=_run)
+    t.start()
+    try:
+        for _ in range(100):
+            if router._proc is not None:
+                break
+            threading.Event().wait(0.005)
+        assert router._proc is not None and t.is_alive()
+        got = router._lock.acquire(timeout=0.2)
+        assert got, "readiness wait is holding the state lock"
+        router._lock.release()
+        assert router.get_loaded_model_ids() == set()
+        assert router.cancel_request_sync("req-1") is False
+    finally:
+        t.join(timeout=5)
+        router.shutdown()
+    assert len(errors) == 1 and isinstance(errors[0], AudioWorkerError)
+    assert errors[0].status_code == 503
+
+
+def test_coreai_restart_for_a_new_model_waits_for_inflight_requests(tmp_path: Path, monkeypatch):
+    """Adding a model restarts the CoreAI worker; it must not kill a request in flight.
+
+    With a request counted, the restart waits (and answers 503 if it never
+    drains) and the running worker is untouched; once the request finishes,
+    the restart goes ahead.
+    """
+    from heylook_llm import coreai_router as cr_mod
+
+    fake_bin = tmp_path / "fake-worker"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    spawned: list[_UnreadyProc] = []
+
+    def _popen(*a, **kw):
+        spawned.append(_UnreadyProc())
+        return spawned[-1]
+
+    class _ReadyConn:
+        def __init__(self, *a, **kw):
+            pass
+
+        def request(self, *a, **kw):
+            pass
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda: b"{}")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cr_mod.subprocess, "Popen", _popen)
+    monkeypatch.setattr(cr_mod.http.client, "HTTPConnection", _ReadyConn)
+
+    m1 = tmp_path / "m1"
+    m1.mkdir()
+    router = CoreAIRouter(worker_bin=fake_bin, ready_timeout_s=0.2)
+    router._ensure_worker_started("m1", str(m1))
+    live = router._proc
+    router._start_counted("m1", str(m1), "req-1")
+    assert router._proc is live and len(spawned) == 1
+
+    with pytest.raises(AudioWorkerError) as exc_info:
+        router._ensure_worker_started("m2", str(tmp_path / "m2"))
+    assert exc_info.value.status_code == 503 and "busy" in exc_info.value.detail
+    assert router._proc is live and len(spawned) == 1
+
+    router._ready_timeout_s = 5.0
+    result: list[str] = []
+    t = threading.Thread(target=lambda: result.append(router._ensure_worker_started("m2", str(tmp_path / "m2"))))
+    t.start()
+    try:
+        t.join(timeout=0.2)
+        assert t.is_alive() and router._proc is live and len(spawned) == 1
+        router._uncount("m1", "req-1")
+        t.join(timeout=5)
+        assert not t.is_alive() and result and len(spawned) == 2 and router._proc is spawned[1]
+    finally:
+        router.shutdown()

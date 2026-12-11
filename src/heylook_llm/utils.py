@@ -22,6 +22,10 @@ from dataclasses import dataclass
 MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_REMOTE_VIDEO_BYTES = 64 * 1024 * 1024
 _MAX_REMOTE_IMAGE_REDIRECTS = 3
+# Wall-clock bound on one client-URL download, redirects and body included.
+# `requests`' `timeout` bounds each socket read, so without this a server
+# sending a byte just inside it holds a worker thread indefinitely.
+REMOTE_MEDIA_DEADLINE_S = 120.0
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 # Optional psutil import for system monitoring
@@ -209,8 +213,17 @@ def _download_remote_media(
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
     }
     current_url = _validate_remote_image_url(source_str)
+    deadline = time.monotonic() + REMOTE_MEDIA_DEADLINE_S
+
+    def _check_deadline() -> None:
+        if time.monotonic() > deadline:
+            raise ValueError(
+                f"Remote {label} took longer than {REMOTE_MEDIA_DEADLINE_S:g} s to download"
+            )
+
     with _public_session() as session:
         for _ in range(_MAX_REMOTE_IMAGE_REDIRECTS + 1):
+            _check_deadline()
             with session.get(
                 current_url,
                 headers=headers,
@@ -242,6 +255,7 @@ def _download_remote_media(
                     if not chunk:
                         continue
                     buf.extend(chunk)
+                    _check_deadline()
                     if len(buf) > max_bytes:
                         raise ValueError(
                             f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"

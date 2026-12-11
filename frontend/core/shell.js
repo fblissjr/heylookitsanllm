@@ -241,8 +241,11 @@ export async function mountShell() {
 
   // End this entry's own mount, never whichever mount of the same applet is
   // current: the instance is a module singleton shared by every navigation.
+  // An entry left before `mount` was called has nothing to end; calling the
+  // singleton's `unmount` then would reach another entry's mount.
   function disposeEntry(entry) {
-    return entry.dispose ? entry.dispose() : entry.instance?.unmount?.();
+    if (entry.dispose) return entry.dispose();
+    return entry.mountCalled ? entry.instance?.unmount?.() : undefined;
   }
 
   async function leaveEntry(entry) {
@@ -259,7 +262,9 @@ export async function mountShell() {
       console.error(`applet "${entry.id}" failed to unmount`, err);
     }
     entry.pane?.remove();
-    mountedEntries.delete(entry.id);
+    // A newer mount of the same keepAlive applet may have cached itself while
+    // this one was tearing down; evict only this entry.
+    if (mountedEntries.get(entry.id) === entry) mountedEntries.delete(entry.id);
   }
 
   async function navigate() {
@@ -348,6 +353,7 @@ export async function mountShell() {
         instance,
         headerNodes: [],
         mounted: false,
+        mountCalled: false,
         dispose: null,
       };
       activeEntry = entry;
@@ -360,6 +366,7 @@ export async function mountShell() {
         return;
       }
 
+      entry.mountCalled = true;
       await instance.mount(pane, makeHost(entry, intent));
       if (token !== navToken) {
         await disposeEntry(entry);

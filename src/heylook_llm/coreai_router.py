@@ -195,8 +195,14 @@ class CoreAIRouter:
     ):
         self._ready_timeout_s = ready_timeout_s
         self._worker_bin = worker_bin
+        # `_lock` guards worker state and is taken on the event loop (status,
+        # unload, cancel), so it is only ever held briefly. `_spawn_lock`
+        # serializes start/restart and is held across the readiness wait; it is
+        # only taken off the loop (`asyncio.to_thread`).
         self._lock = threading.Lock()
+        self._spawn_lock = threading.RLock()
         self._inflight_lock = threading.Lock()
+        self._inflight_cv = threading.Condition(self._inflight_lock)
         self._proc: Optional[subprocess.Popen] = None
         self._port: Optional[int] = None
         self._work_dir: Optional[str] = None
@@ -258,49 +264,70 @@ class CoreAIRouter:
             )
 
         resolved_path = str(Path(model_path).expanduser().resolve())
-        with self._lock:
-            if (
-                self._proc is not None
-                and self._proc.poll() is None
-                and self._port is not None
-                and self._active_worker_models.get(model_id) == resolved_path
-            ):
-                return f"http://127.0.0.1:{self._port}"
+        with self._spawn_lock:
+            with self._lock:
+                if (
+                    self._proc is not None
+                    and self._proc.poll() is None
+                    and self._port is not None
+                    and self._active_worker_models.get(model_id) == resolved_path
+                ):
+                    return f"http://127.0.0.1:{self._port}"
+                self._registered_models[model_id] = resolved_path
+                restarting = self._proc is not None and self._proc.poll() is None
 
-            self._registered_models[model_id] = resolved_path
-            if self._proc is not None:
-                self._terminate_locked()
-            else:
-                self._cleanup_work_dir_locked()
-                self._loaded_models.clear()
+            if restarting:
+                # A restart kills every request on the worker. Wait for the
+                # counted ones to finish; no new one can start meanwhile, since
+                # `_start_counted` needs `_spawn_lock`.
+                with self._inflight_cv:
+                    drained = self._inflight_cv.wait_for(
+                        lambda: not any(self._requests_active.values()),
+                        timeout=self._ready_timeout_s,
+                    )
+                if not drained:
+                    raise AudioWorkerError(
+                        503,
+                        f"CoreAI worker is busy; it restarts to add '{model_id}' once "
+                        "in-flight requests finish. Retry shortly.",
+                    )
 
-            work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
-            os.chmod(work_dir, 0o700)
-            worker_models = dict(self._registered_models)
-            toml_path = _write_worker_toml(work_dir, worker_models)
-            stderr_path = os.path.join(work_dir, "worker.stderr.log")
-            port = _pick_free_port()
-            env = self._build_worker_env(work_dir, toml_path)
+            with self._lock:
+                if self._proc is not None:
+                    self._terminate_locked()
+                else:
+                    self._cleanup_work_dir_locked()
+                    self._loaded_models.clear()
 
-            # File-backed stderr (never subprocess.PIPE): an undrained pipe
-            # would deadlock the worker once macOS's 64 KB buffer fills.
-            with open(stderr_path, "wb") as stderr_fh:
-                proc = subprocess.Popen(
-                    [str(worker_bin), "serve", str(port)],
-                    env=env,
-                    cwd=work_dir,
-                    start_new_session=True,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr_fh,
-                )
-            with _ACTIVE_COREAI_PROCS_LOCK:
-                _ACTIVE_COREAI_PROCS.add(proc)
+                work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
+                os.chmod(work_dir, 0o700)
+                worker_models = dict(self._registered_models)
+                toml_path = _write_worker_toml(work_dir, worker_models)
+                stderr_path = os.path.join(work_dir, "worker.stderr.log")
+                port = _pick_free_port()
+                env = self._build_worker_env(work_dir, toml_path)
 
-            self._proc = proc
-            self._port = port
-            self._work_dir = work_dir
-            self._active_worker_models = worker_models
+                # File-backed stderr (never subprocess.PIPE): an undrained pipe
+                # would deadlock the worker once macOS's 64 KB buffer fills.
+                with open(stderr_path, "wb") as stderr_fh:
+                    proc = subprocess.Popen(
+                        [str(worker_bin), "serve", str(port)],
+                        env=env,
+                        cwd=work_dir,
+                        start_new_session=True,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=stderr_fh,
+                    )
+                with _ACTIVE_COREAI_PROCS_LOCK:
+                    _ACTIVE_COREAI_PROCS.add(proc)
+
+                self._proc = proc
+                # `_port` is published only once the worker answers, so a
+                # reader never connects to a worker that is still starting.
+                self._port = None
+                self._work_dir = work_dir
+                self._active_worker_models = worker_models
 
             base_url = f"http://127.0.0.1:{port}"
             deadline = time.monotonic() + self._ready_timeout_s
@@ -313,7 +340,9 @@ class CoreAIRouter:
                         stderr_tail = raw_err.decode("utf-8", errors="replace")[-400:].strip()
                     except Exception:
                         pass
-                    self._cleanup_dead_locked()
+                    with self._lock:
+                        if self._proc is proc:
+                            self._cleanup_dead_locked()
                     detail = f"CoreAI worker exited during startup (returncode={rc})"
                     if stderr_tail:
                         detail = f"{detail}: {stderr_tail}"
@@ -325,6 +354,12 @@ class CoreAIRouter:
                         resp = conn.getresponse()
                         resp.read()
                         if resp.status == 200:
+                            with self._lock:
+                                if self._proc is not proc:
+                                    raise AudioWorkerError(
+                                        503, "CoreAI worker was stopped while it was starting"
+                                    )
+                                self._port = port
                             logger.info(
                                 "[COREAI] Supervised CoreAI ANE worker ready (pid=%d, port=%d)",
                                 proc.pid, port,
@@ -332,12 +367,40 @@ class CoreAIRouter:
                             return base_url
                     finally:
                         conn.close()
+                except AudioWorkerError:
+                    raise
                 except Exception:
                     pass
                 time.sleep(0.05)
 
-            self._terminate_locked()
+            with self._lock:
+                if self._proc is proc:
+                    self._terminate_locked()
             raise AudioWorkerError(503, "Timed out waiting for CoreAI ANE worker subprocess to start")
+
+    def _start_counted(self, model_id: str, model_path: str, request_id: str) -> str:
+        """Start the worker if needed and count one request against it, atomically.
+
+        Counting under `_spawn_lock` closes the window between getting the URL
+        and being counted, in which a restart for another model would kill the
+        request without waiting for it.
+        """
+        with self._spawn_lock:
+            base_url = self._ensure_worker_started(model_id, model_path)
+            with self._inflight_lock:
+                self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
+                self._cancelled_requests.pop(request_id, None)
+            return base_url
+
+    def _uncount(self, model_id: str, request_id: str) -> None:
+        with self._inflight_cv:
+            cur = self._requests_active.get(model_id, 1) - 1
+            if cur <= 0:
+                self._requests_active.pop(model_id, None)
+            else:
+                self._requests_active[model_id] = cur
+            self._cancelled_requests.pop(request_id, None)
+            self._inflight_cv.notify_all()
 
     def _cleanup_work_dir_locked(self) -> None:
         if self._work_dir:
@@ -627,11 +690,7 @@ class CoreAIRouter:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         """Forward ``POST /v1/embeddings`` to the non-evicting CoreAI ANE worker."""
-        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
-        with self._inflight_lock:
-            self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
-            self._cancelled_requests.pop(request_id, None)
-
+        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
         try:
             resp = await asyncio.to_thread(
                 self._http_json,
@@ -642,13 +701,7 @@ class CoreAIRouter:
                 request_id=request_id,
             )
         finally:
-            with self._inflight_lock:
-                cur = self._requests_active.get(model_id, 1) - 1
-                if cur <= 0:
-                    self._requests_active.pop(model_id, None)
-                else:
-                    self._requests_active[model_id] = cur
-                self._cancelled_requests.pop(request_id, None)
+            self._uncount(model_id, request_id)
 
         with self._lock:
             self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
@@ -699,11 +752,7 @@ class CoreAIRouter:
         wav_bytes: bytes,
         language: Optional[str] = None,
     ) -> dict[str, Any]:
-        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
-        with self._inflight_lock:
-            self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
-            self._cancelled_requests.pop(request_id, None)
-
+        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
         t0 = time.perf_counter()
         try:
             payload = {
@@ -720,13 +769,7 @@ class CoreAIRouter:
                 request_id=request_id,
             )
         finally:
-            with self._inflight_lock:
-                cur = self._requests_active.get(model_id, 1) - 1
-                if cur <= 0:
-                    self._requests_active.pop(model_id, None)
-                else:
-                    self._requests_active[model_id] = cur
-                self._cancelled_requests.pop(request_id, None)
+            self._uncount(model_id, request_id)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))
