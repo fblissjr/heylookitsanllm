@@ -225,21 +225,36 @@ def test_capture_helpers_phases_clauses_rank_and_atomic_write(tmp_path: Path):
     assert ranked_sh[0]["recipe_tag"] == "L00S2-clamp"
     assert ranked_sh[0]["cohen_d"] > 2.0
 
-    # Chat template fallback (rejects reasoning_effort kwarg, succeeds on enable_thinking)
+    # Chat template fallback: None omits enable_thinking cleanly (no hardcoded override)
     class _FakeTok:
-        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+        def __init__(self):
+            self.calls = []
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, enable_thinking=None):
             assert not tokenize and add_generation_prompt
-            return f"USER:{messages[0]['content']}<think>" if enable_thinking else f"USER:{messages[0]['content']}"
+            self.calls.append(enable_thinking)
+            if enable_thinking is False:
+                return f"USER:{messages[0]['content']}"
+            return f"USER:{messages[0]['content']}<think>"
 
         def encode(self, text, add_special_tokens=False):
             return [ord(c) for c in text[:8]]
 
+    fake_tok = _FakeTok()
     rendered, pids, starts_think = anatomy_capture.render_capture_prompt(
-        _FakeTok(), "hello", enable_thinking=True, reasoning_effort="low"
+        fake_tok, "hello", enable_thinking=None, reasoning_effort=None
     )
+    assert fake_tok.calls == [None]
     assert rendered.endswith("<think>")
     assert starts_think is True
     assert len(pids) == 8
+
+    # Rejects reasoning_effort kwarg, falls back to explicit enable_thinking
+    rendered2, _, starts2 = anatomy_capture.render_capture_prompt(
+        fake_tok, "hello", enable_thinking=False, reasoning_effort="low"
+    )
+    assert not rendered2.endswith("<think>")
+    assert starts2 is False
 
     # Atomic write creates final file with no lingering .tmp artifacts
     run_id = anatomy_capture.make_run_id("Qwen/Qwen4-35B-A3B")
@@ -276,15 +291,28 @@ def _make_fake_qwen4_model():
     )
 
 
-def _make_fake_mlx_provider(*, qwen4: bool = False, gate: GenerationGate | None = None):
+_FAKE_QWEN4_TEMPLATE = """
+{%- if enable_thinking is not defined %}{% set enable_thinking = true %}{% endif -%}
+{%- if reasoning_effort is not defined %}{% set reasoning_effort = 'high' %}{% endif -%}
+{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor -%}
+{%- if enable_thinking %}<think effort="{{ reasoning_effort }}">{% endif -%}
+"""
+
+
+def _make_fake_mlx_provider(
+    *,
+    qwen4: bool = False,
+    gate: GenerationGate | None = None,
+    config: dict | None = None,
+):
     return SimpleNamespace(
         model=_make_fake_qwen4_model() if qwen4 else SimpleNamespace(language_model=SimpleNamespace()),
         processor=SimpleNamespace(tokenizer=object()),
         is_diffusion=False,
-        config={"provider": "mlx"},
+        config={"provider": "mlx", **(config or {})},
         thinking_capable=True,
         _template_info=SimpleNamespace(
-            thinking={"depth": {"values": ["low", "medium", "high"]}} if qwen4 else {}
+            chat_template=_FAKE_QWEN4_TEMPLATE if qwen4 else None,
         ),
         _gen_gate=gate if gate is not None else GenerationGate(max_waiting=1),
     )
@@ -295,7 +323,7 @@ def test_anatomy_status_and_capture_guards(anatomy_env: Path, monkeypatch: pytes
     gguf_prov = SimpleNamespace(is_diffusion=False, config={"provider": "gguf"})
     emb_prov = SimpleNamespace(model=object(), processor=object(), is_diffusion=False, config={"embedding": True})
     fake_router = _FakeRouter({"llama-gguf": gguf_prov, "embed-mlx": emb_prov})
-    monkeypatch.setattr(app.state, "router", fake_router, raising=False)
+    monkeypatch.setattr(app.state, "router_instance", fake_router, raising=False)
 
     client = TestClient(app, base_url="http://127.0.0.1")
 
@@ -331,7 +359,8 @@ def test_anatomy_status_and_capture_guards(anatomy_env: Path, monkeypatch: pytes
     st = client.get("/api/applets/anatomy/status").json()
     by_id = {m["id"]: m for m in st["resident_mlx_models"]}
     assert by_id["Qwen4-35B-A3B"]["architecture"] == "qwen4_full"
-    assert by_id["Qwen4-35B-A3B"]["reasoning_effort_values"] == ["low", "medium", "high"]
+    assert "high" in by_id["Qwen4-35B-A3B"]["reasoning_effort_values"]
+    assert by_id["Qwen4-35B-A3B"]["reasoning_effort_default"] == "high"
     assert by_id["Qwen3.5-0.8B"]["architecture"] == "mlx_generic"
     assert st["gpu_busy"] is False
 
@@ -362,7 +391,7 @@ def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeyp
     gate = GenerationGate(max_waiting=1)
     q4_prov = _make_fake_mlx_provider(qwen4=True, gate=gate)
     fake_router = _FakeRouter({"Qwen4-35B-A3B": q4_prov})
-    monkeypatch.setattr(app.state, "router", fake_router, raising=False)
+    monkeypatch.setattr(app.state, "router_instance", fake_router, raising=False)
 
     worker_called = {"pinned": False, "gate_held_during_work": False}
 
@@ -371,7 +400,7 @@ def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeyp
         worker_called["gate_held_during_work"] = gate.busy
         return fn()
 
-    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, enable_thinking, title, abort_event):
+    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event):
         assert len(prompts) == 2
         assert prompts[0]["group"] == "edgy"
         assert prompts[1]["group"] == "neutral"
@@ -442,7 +471,7 @@ def test_anatomy_capture_auth_and_csrf_gated(anatomy_env: Path, monkeypatch: pyt
 def test_anatomy_capture_cancellation_releases_gate_without_writing(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
     gate = GenerationGate(max_waiting=1)
     q4_prov = _make_fake_mlx_provider(qwen4=True, gate=gate)
-    monkeypatch.setattr(app.state, "router", _FakeRouter({"Qwen4-35B-A3B": q4_prov}), raising=False)
+    monkeypatch.setattr(app.state, "router_instance", _FakeRouter({"Qwen4-35B-A3B": q4_prov}), raising=False)
 
     async def _fake_pinned_worker(fn, *, abort_event=None):
         return fn()
@@ -459,3 +488,53 @@ def test_anatomy_capture_cancellation_releases_gate_without_writing(anatomy_env:
     assert res.status_code == 499
     assert gate.busy is False
     assert sorted(p.name for p in anatomy_env.glob("*.json")) == before
+
+
+def test_anatomy_capture_inherits_model_config_defaults_and_delete_run(
+    anatomy_env: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gate = GenerationGate(max_waiting=1)
+    q4_prov = _make_fake_mlx_provider(
+        qwen4=True,
+        gate=gate,
+        config={"enable_thinking": False, "reasoning_effort": "medium"},
+    )
+    monkeypatch.setattr(app.state, "router_instance", _FakeRouter({"Qwen4-35B-A3B": q4_prov}), raising=False)
+
+    seen = {}
+
+    async def _fake_pinned_worker(fn, *, abort_event=None):
+        return fn()
+
+    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event):
+        seen["enable_thinking"] = enable_thinking
+        seen["reasoning_effort"] = reasoning_effort
+        payload = _sample_capture(run_id="live_inherited_001")
+        payload["config"] = {"mode": "qwen4_full", "elapsed_s": 0.4}
+        return payload
+
+    monkeypatch.setattr(anatomy_api, "run_on_pinned_worker", _fake_pinned_worker)
+    monkeypatch.setattr(anatomy_capture, "capture_resident_anatomy", _fake_capture)
+
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    # Status exposes configured defaults without guessing
+    st = client.get("/api/applets/anatomy/status").json()["resident_mlx_models"][0]
+    assert st["enable_thinking_default"] is False
+    assert st["reasoning_effort_default"] == "medium"
+
+    # Omitting enable_thinking/reasoning_effort inherits enable_thinking=False and strips effort
+    res = client.post("/api/applets/anatomy/capture", json={"prompt": "Explain locks"})
+    assert res.status_code == 201
+    assert seen == {"enable_thinking": False, "reasoning_effort": None}
+
+    # DELETE removes validated capture cleanly and rejects traversal / invalid schema / missing
+    assert client.delete("/api/applets/anatomy/runs/..%2Fsecret").status_code in (400, 404)
+    assert client.delete("/api/applets/anatomy/runs/not_anatomy").status_code == 422
+    assert client.delete("/api/applets/anatomy/runs/missing_run").status_code == 404
+
+    r_del = client.delete("/api/applets/anatomy/runs/live_inherited_001")
+    assert r_del.status_code == 200
+    assert r_del.json() == {"deleted": "live_inherited_001"}
+    assert not (anatomy_env / "live_inherited_001.json").exists()
+    assert all(r["run_id"] != "live_inherited_001" for r in client.get("/api/applets/anatomy/runs").json()["runs"])

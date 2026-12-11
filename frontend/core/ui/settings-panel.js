@@ -7,7 +7,7 @@
 import { createEl } from '../../js/utils.js';
 import {
   PARAM_META,
-  defaultSettingsBag,
+  createSettingsBag,
   keyOffered,
   defaultText,
   thinkingChoice,
@@ -248,7 +248,7 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, steering,
 }
 
 export function createSettingsPanel({
-  bag = defaultSettingsBag,
+  bag = createSettingsBag(),
   caps = [],
   scope = null,
   modelDefaults = {},
@@ -393,4 +393,4 @@ export function createSettingsPanel({
   return panel;
 }
 
-export { createSettingsPanel as buildSettingsPanel, formatSteeringSummary };
+export { formatSteeringSummary };

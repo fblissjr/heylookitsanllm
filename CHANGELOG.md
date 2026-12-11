@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.384] - 2026-12-10
+
+Fix live Anatomy router/template detection, remove hardcoded thinking overrides, add armed capture deletion, sync all pages with `ctx.server`, and prune dead singleton/CSS shims (`src/heylook_llm/applets/{anatomy_api,anatomy_capture}.py`, `frontend/applets/anatomy/index.js`, `frontend/applets/chat/{attachments,stream,thread,voice}.js`, `frontend/applets/chat/chat.css`, `frontend/core/ui/settings-panel.js`, `frontend/js/{settings,preset-bar}.js`, `frontend/js/pages/{models,audio,presets}.js`, `frontend/css/{primitives,app}.css`, `docs/wiki/frontend_core.md`, `.agents/skills/steering-anatomy/SKILL.md`, `tests/`):
+- Fixed `anatomy_api.py` reading `app.state.router` instead of `app.state.router_instance` and reading a nonexistent `_template_info.thinking` attribute instead of calling `thinking_controls.detect(_template_info.chat_template)` + `depth_variable()`, removing hardcoded `enable_thinking=True` overrides so live capture inherits the resident model's configured/template thinking and effort defaults when omitted.
+- Added `DELETE /api/applets/anatomy/runs/{run_id}` (path/schema-validated, cache-evicting, auth/CSRF-gated) and a two-tap `armedConfirm` **Delete** button in `#/anatomy`, and verified a real live `Qwen3.5-0.8B-MLX-8bit` capture + auto-open + armed Delete round-trip in Chrome CDP E2E (`45/45` passing).
+- Routed `models.js`, `audio.js`, and `presets.js` through `ctx.server` (`getAdminModels` / `getModels`) so loading, unloading, reloading, or rescanning models on `#/models` updates the Applet Switcher's resident-model status bar immediately.
+- Removed `defaultSettingsBag`, all 14 legacy singleton wrappers from `frontend/js/settings.js`, and the circular import between `settings.js` and `core/ui/settings-panel.js` (updating Node tests to use `createSettingsBag()` + `createSettingsPanel()`), dropped redundant `export` keywords from internal-only Chat helpers, removed unused `.data-chip` CSS and hardcoded applet field selectors from `@layer overrides` in `primitives.css`, moved leftover `.chat__*` / `.message-edit--dragover` rules out of `app.css` into `@scope` `chat.css`, and updated `.agents/skills/steering-anatomy/SKILL.md` for `:8000` `/#/anatomy`.
+
 ## [2.0.383] - 2026-12-10
 
 Add opt-in live resident-model capture to the v4 Steering Anatomy applet (`src/heylook_llm/applets/{anatomy_api,anatomy_capture}.py`, `frontend/applets/anatomy/{index.js,anatomy.css}`, `frontend/DESIGN.md`, `docs/wiki/frontend_core.md`, `.claude/rules/frontend.md`, `tests/unit/test_anatomy_api.py`, `tests/e2e/run.mjs`):

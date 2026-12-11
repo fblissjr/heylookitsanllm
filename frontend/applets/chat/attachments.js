@@ -126,7 +126,7 @@ export function wireDropAttach(ctx, el) {
   window.addEventListener('drop', swallow, { signal: ctx.signal });
 }
 
-export function composerTarget(ctx) {
+function composerTarget(ctx) {
   return {
     role: 'user',
     list: (kind) => ctx.state[kind.stateKey],
@@ -150,7 +150,7 @@ export function addFiles(ctx, files, target = composerTarget(ctx)) {
   }
 }
 
-export async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
+async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
   if (!files.length) return;
   if (!ctx.chat.currentCaps().includes(kind.cap)) {
     ctx.chat.showStatus(`This model does not take ${kind.label}s -- pick a model that does.`, true);

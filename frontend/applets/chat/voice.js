@@ -43,7 +43,7 @@ export function refreshMicBtn(ctx) {
   }
 }
 
-export function syncSpeakButtons(ctx) {
+function syncSpeakButtons(ctx) {
   const s = ctx.state;
   const activeKey = s.voice?.speakingMsgId ?? null;
   for (const btn of s.messagesInner?.querySelectorAll?.('.message__speak-btn') ?? []) {

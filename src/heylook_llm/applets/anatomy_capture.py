@@ -364,8 +364,9 @@ def render_capture_prompt(
     tok: Any,
     prompt_text: str,
     *,
-    enable_thinking: bool = True,
+    enable_thinking: Optional[bool] = None,
     reasoning_effort: Optional[str] = None,
+    depth_variable: str = "reasoning_effort",
 ) -> tuple[str, list[int], bool]:
     """Apply the tokenizer's chat template cleanly with graceful fallback across templates."""
     messages = [{"role": "user", "content": prompt_text}]
@@ -375,9 +376,12 @@ def render_capture_prompt(
         attempts: list[dict[str, Any]] = []
         base_kw: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
         if reasoning_effort:
-            attempts.append({**base_kw, "enable_thinking": enable_thinking, "reasoning_effort": reasoning_effort})
-            attempts.append({**base_kw, "reasoning_effort": reasoning_effort})
-        attempts.append({**base_kw, "enable_thinking": enable_thinking})
+            depth_key = depth_variable or "reasoning_effort"
+            if enable_thinking is not None:
+                attempts.append({**base_kw, "enable_thinking": enable_thinking, depth_key: reasoning_effort})
+            attempts.append({**base_kw, depth_key: reasoning_effort})
+        if enable_thinking is not None:
+            attempts.append({**base_kw, "enable_thinking": enable_thinking})
         attempts.append(base_kw)
         for kw in attempts:
             try:
@@ -425,8 +429,9 @@ def _greedy_rollout(
     prompt_text: str,
     *,
     max_tokens: int,
-    enable_thinking: bool,
+    enable_thinking: Optional[bool],
     reasoning_effort: Optional[str],
+    depth_variable: str,
     stop_ids: set[int],
     abort_event: Optional[threading.Event],
 ) -> tuple[list[int], list[int], bool]:
@@ -441,6 +446,7 @@ def _greedy_rollout(
         prompt_text,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
+        depth_variable=depth_variable,
     )
     gen_ids: list[int] = []
     for tok_id, _lp in generate_step(
@@ -527,7 +533,8 @@ def capture_resident_anatomy(
     prompts: Sequence[dict[str, str]],
     max_tokens: int = 256,
     reasoning_effort: Optional[str] = None,
-    enable_thinking: bool = True,
+    depth_variable: str = "reasoning_effort",
+    enable_thinking: Optional[bool] = None,
     title: Optional[str] = None,
     run_id: Optional[str] = None,
     abort_event: Optional[threading.Event] = None,
@@ -551,6 +558,7 @@ def capture_resident_anatomy(
                 prompts=prompts,
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
+                depth_variable=depth_variable,
                 enable_thinking=enable_thinking,
                 think_open_id=think_open_id,
                 think_close_id=think_close_id,
@@ -567,6 +575,7 @@ def capture_resident_anatomy(
                 prompts=prompts,
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
+                depth_variable=depth_variable,
                 enable_thinking=enable_thinking,
                 think_open_id=think_open_id,
                 think_close_id=think_close_id,
@@ -590,7 +599,8 @@ def _capture_generic_resident(
     prompts: Sequence[dict[str, str]],
     max_tokens: int,
     reasoning_effort: Optional[str],
-    enable_thinking: bool,
+    depth_variable: str,
+    enable_thinking: Optional[bool],
     think_open_id: Optional[int],
     think_close_id: Optional[int],
     stop_ids: set[int],
@@ -616,6 +626,7 @@ def _capture_generic_resident(
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            depth_variable=depth_variable,
             stop_ids=stop_ids,
             abort_event=abort_event,
         )
@@ -749,7 +760,8 @@ def _capture_qwen4_resident(
     prompts: Sequence[dict[str, str]],
     max_tokens: int,
     reasoning_effort: Optional[str],
-    enable_thinking: bool,
+    depth_variable: str,
+    enable_thinking: Optional[bool],
     think_open_id: Optional[int],
     think_close_id: Optional[int],
     stop_ids: set[int],
@@ -806,6 +818,7 @@ def _capture_qwen4_resident(
             max_tokens=max_tokens,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            depth_variable=depth_variable,
             stop_ids=stop_ids,
             abort_event=abort_event,
         )

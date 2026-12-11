@@ -73,7 +73,7 @@ globalThis.document = {
   createTextNode: (t) => String(t),
 };
 
-const { createSettingsBag, defaultSettingsBag } = await import('../../frontend/js/settings.js');
+const { createSettingsBag } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 
@@ -106,7 +106,6 @@ test('isolated SettingsBags do not leak across concurrent panels (Chat vs Loom)'
   chatTemp.dispatch('input');
   assert.equal(chatBag.get('temperature'), 0.6);
   assert.equal(loomBag.get('temperature'), null);
-  assert.equal(defaultSettingsBag.get('temperature'), null);
   assert.equal(chatEvents, 1);
   assert.equal(loomEvents, 0);
 

@@ -151,8 +151,7 @@
 }
 .sysprompt__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
 .sysprompt--dragover,
-.preset-edit--dragover,
-.message-edit--dragover {
+.preset-edit--dragover {
   outline: 2px dashed var(--accent);
   outline-offset: 3px;
   border-radius: var(--r-card);
@@ -245,32 +244,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* System-prompt chip: what prompt is in force. Unlike the preset chip this
-   one is ALWAYS present -- "no system prompt" is an answer the user needs,
-   and a hidden chip is indistinguishable from a broken one. Three looks:
-   set (brand tint, inherited), empty (quiet -- a fact, not a warning), and
-   modified-from-its-preset (a marked edge, the only state carrying a claim
-   the user might want to reconcile). Every state is spelled out in the chip's
-   TEXT, so none of it rests on colour alone -- which is what keeps it honest
-   under forced-colors, where this file defines no overrides and the system
-   palette replaces these borders outright. */
-.chat__sysprompt-chip--empty {
-  background: transparent;
-  border-style: dashed;
-  color: var(--ink-muted);
-}
-
-.chat__sysprompt-chip--modified {
-  border-color: var(--accent);
-  font-weight: 550;
-}
-
-.chat__decoding-chip {
-  border-color: var(--accent);
-  font-weight: 550;
-  max-width: 18rem;
 }
 
 /* ================= keyboard shortcuts modal ================= */
@@ -460,13 +433,6 @@ html, #main, textarea { overflow-anchor: none; }
 .engine-row--not_applicable .engine-row__value,
 .engine-prov--unknown,
 .engine-prov--not_applicable { color: var(--ink-muted); }
-.chat__engine-panel {
-  border-bottom: 1px solid var(--line);
-  background: var(--surface);
-  padding: var(--space-1) var(--space-4) var(--space-2);
-  max-height: 40dvh;
-  overflow-y: auto;
-}
 @container applet (max-width: 767px) {
   .engine-row__label { min-width: 6.5rem; }
 }
@@ -1568,33 +1534,6 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   .steering-axis-row,
   .steering-axis__slider {
     min-height: var(--ctrl-h-touch);
-  }
-}
-
-/* ================= themed model picker (desktop) ================= */
-
-/* Safari 27 and current Chrome can style the OPEN picker of a <select>
-   (appearance: base-select). Pointer devices only: the phone keeps the native
-   wheel, which is the right control for a thumb. The closed select keeps the
-   .input styling above. The option labels still carry their text residency
-   marks, so nothing depends on this block being honoured. */
-@supports (appearance: base-select) {
-  @media (pointer: fine) {
-    .chat__bar > select,
-    .chat__bar > select::picker(select) { appearance: base-select; }
-    .chat__bar > select::picker(select) {
-      background: var(--surface);
-      color: var(--ink);
-      border: 1px solid var(--line-strong);
-      border-radius: var(--r-card);
-      padding: var(--space-1);
-    }
-    .chat__bar > select option {
-      padding: 0.375rem var(--space-2);
-      border-radius: var(--r-ctl);
-    }
-    .chat__bar > select option:hover { background: var(--surface-2); }
-    .chat__bar > select option:checked { background: var(--brand-tint); }
   }
 }
 

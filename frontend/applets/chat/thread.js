@@ -613,7 +613,7 @@ export function pinToTail(ctx) {
   ctx.state.pinnedTop = el.scrollTop;
 }
 
-export function keepRowInView(ctx, msg) {
+function keepRowInView(ctx, msg) {
   const aim = () => {
     if (!ctx.alive) return;
     ctx.state.msgNodes?.get(msgKey(msg))?.node?.scrollIntoView({ block: 'nearest' });

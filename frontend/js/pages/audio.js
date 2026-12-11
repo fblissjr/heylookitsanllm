@@ -869,9 +869,8 @@ export default createPage({
     async function refreshModels({ preserveSelection = false } = {}) {
       const prevTts = ttsModelSelect.value;
       const prevStt = sttModelSelect.value;
-      const res = await api.listModels({ signal: ctx.signal });
+      const all = await ctx.server.getModels({ force: preserveSelection, signal: ctx.signal });
       if (!ctx.alive) return;
-      const all = res?.data ?? [];
       s.ttsModels = all.filter(isTtsModel);
       s.sttModels = all.filter(isSttModel);
 

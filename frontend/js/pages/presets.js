@@ -215,11 +215,11 @@ async function fetchPresets(ctx) {
 async function load(ctx) {
   const s = ctx.state;
   try {
-    const [presets, snapRes, adminRes, modelsRes] = await Promise.all([
+    const [presets, snapRes, adminRows, modelRows] = await Promise.all([
       fetchPresets(ctx),
       api.listPresetSnapshots({ signal: ctx.signal }).catch(() => ({ snapshots: [] })),
-      api.adminListModels({ signal: ctx.signal }).catch(() => ({ models: [] })),
-      api.listModels({ signal: ctx.signal }).catch(() => ({ data: [] })),
+      ctx.server.getAdminModels({ force: true, signal: ctx.signal }).catch(() => []),
+      ctx.server.getModels({ signal: ctx.signal }).catch(() => []),
     ]);
     s.presets = presets;
     s.snapshotsByPreset = new Map();
@@ -228,9 +228,9 @@ async function load(ctx) {
       list.push(snap);
       s.snapshotsByPreset.set(snap.preset_id, list);
     }
-    s.loadedMlxModels = (adminRes?.models ?? []).filter((m) => m.loaded && m.provider === 'mlx');
+    s.loadedMlxModels = adminRows.filter((m) => m.loaded && m.provider === 'mlx');
     const axisSet = new Set();
-    for (const row of [...(adminRes?.models ?? []), ...(modelsRes?.data ?? [])]) {
+    for (const row of [...adminRows, ...modelRows]) {
       for (const ax of (row?.engine?.steering?.axes ?? [])) {
         if (typeof ax === 'string' && ax) axisSet.add(ax);
       }
@@ -1073,12 +1073,12 @@ async function openAssistDialog(ctx) {
   let models = [];
   let freshPresets = s.presets;
   try {
-    const [mRes, pRes] = await Promise.all([
-      api.listModels({ signal: ctx.signal }),
+    const [modelRows, pRes] = await Promise.all([
+      ctx.server.getModels({ signal: ctx.signal }),
       fetchPresets(ctx),
     ]);
     if (!ctx.alive) return;
-    models = toolCapableModels(mRes?.data ?? []);
+    models = toolCapableModels(modelRows);
     freshPresets = pRes;
   } catch (err) {
     if (ctx.alive) status(ctx, `Could not open preset assistant: ${err.message}`, true);

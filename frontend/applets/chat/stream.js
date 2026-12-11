@@ -31,7 +31,7 @@ export function isCold(ctx, id) {
   return Boolean(s.loadedKnown && id && !s.loadedIds.has(id));
 }
 
-export function abandonNote() {
+function abandonNote() {
   return `${GENERATING_PREFIX} — the reply will be saved to this conversation and will appear here when it finishes.`;
 }
 

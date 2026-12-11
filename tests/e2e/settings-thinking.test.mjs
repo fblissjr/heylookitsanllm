@@ -59,16 +59,11 @@ globalThis.document = {
 };
 
 const {
-  buildSettingsPanel,
+  createSettingsBag,
   defaultDepthIsOff,
   defaultOnDepthLevel,
-  messagesParams,
-  reconcileSettings,
-  resetSettings,
-  samplerParams,
-  setSetting,
-  snapshotSettings,
 } = await import('../../frontend/js/settings.js');
+const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 
 function optionPairs(panel) {
   const sel = panel.find((n) => n.id === 'set-enable_thinking');
@@ -80,8 +75,9 @@ function optionPairs(panel) {
 }
 
 test('depth-only closed-enum model (Inkling 2 Mini) labels template default, not off', () => {
-  resetSettings();
-  const panel = buildSettingsPanel({
+  const bag = createSettingsBag();
+  const panel = createSettingsPanel({
+    bag,
     caps: ['chat', 'vision', 'reasoning_effort', 'tools', 'thinking_budget'],
     // Server always sends thinking_default=false when `thinking` cap is absent.
     modelDefaults: { enable_thinking: false },
@@ -125,8 +121,8 @@ test('switch + depth model still respects enable_thinking default false and true
     off: [],
   };
 
-  resetSettings();
-  const offPanel = buildSettingsPanel({
+  const offPanel = createSettingsPanel({
+    bag: createSettingsBag(),
     caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
     modelDefaults: { enable_thinking: false },
     thinking: { origin: 'chat_template.jinja', depth },
@@ -141,8 +137,8 @@ test('switch + depth model still respects enable_thinking default false and true
   const offSub = offPanel.find((n) => n.className.includes('settings-row--sub'));
   assert.equal(offSub.hidden, true);
 
-  resetSettings();
-  const onPanel = buildSettingsPanel({
+  const onPanel = createSettingsPanel({
+    bag: createSettingsBag(),
     caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
     modelDefaults: { enable_thinking: true },
     thinking: { origin: 'chat_template.jinja', depth },
@@ -159,14 +155,16 @@ test('switch + depth model still respects enable_thinking default false and true
 });
 
 test('loop_contrast is capability-gated, flows onto /v1/messages, and reconciles off non-looped models', () => {
-  resetSettings();
-  const plainPanel = buildSettingsPanel({
+  const bag = createSettingsBag();
+  const plainPanel = createSettingsPanel({
+    bag,
     caps: ['chat', 'thinking'],
     modelDefaults: {},
   });
   assert.equal(plainPanel.find((n) => n.id === 'set-loop_contrast'), null);
 
-  const loopedPanel = buildSettingsPanel({
+  const loopedPanel = createSettingsPanel({
+    bag,
     caps: ['chat', 'reasoning_effort', 'loop_contrast'],
     modelDefaults: {},
   });
@@ -174,28 +172,30 @@ test('loop_contrast is capability-gated, flows onto /v1/messages, and reconciles
   assert.ok(input, 'expected #set-loop_contrast on looped model');
   assert.equal(input.placeholder, 'off');
 
-  setSetting('loop_contrast', 0.85);
+  bag.set('loop_contrast', 0.85);
   const loopedModel = { caps: ['chat', 'loop_contrast'], thinking: null };
   const plainModel = { caps: ['chat'], thinking: null };
-  assert.equal(samplerParams(loopedModel).loop_contrast, 0.85);
-  assert.equal(messagesParams(loopedModel).loop_contrast, 0.85);
-  assert.equal(samplerParams(plainModel).loop_contrast, undefined);
+  assert.equal(bag.samplerParams(loopedModel).loop_contrast, 0.85);
+  assert.equal(bag.messagesParams(loopedModel).loop_contrast, 0.85);
+  assert.equal(bag.samplerParams(plainModel).loop_contrast, undefined);
 
-  const dropped = reconcileSettings(plainModel);
+  const dropped = bag.reconcile(plainModel);
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].key, 'loop_contrast');
-  assert.equal(samplerParams(loopedModel).loop_contrast, undefined);
+  assert.equal(bag.samplerParams(loopedModel).loop_contrast, undefined);
 });
 
 test('layer_contrast is capability-gated, flows onto /v1/messages, and reconciles off unsupported models', () => {
-  resetSettings();
-  const plainPanel = buildSettingsPanel({
+  const bag = createSettingsBag();
+  const plainPanel = createSettingsPanel({
+    bag,
     caps: ['chat', 'thinking'],
     modelDefaults: {},
   });
   assert.equal(plainPanel.find((n) => n.id === 'set-layer_contrast'), null);
 
-  const dolaPanel = buildSettingsPanel({
+  const dolaPanel = createSettingsPanel({
+    bag,
     caps: ['chat', 'thinking', 'layer_contrast'],
     modelDefaults: {},
   });
@@ -203,22 +203,22 @@ test('layer_contrast is capability-gated, flows onto /v1/messages, and reconcile
   assert.ok(input, 'expected #set-layer_contrast on layer_contrast-capable model');
   assert.equal(input.placeholder, 'off');
 
-  setSetting('layer_contrast', 0.75);
+  bag.set('layer_contrast', 0.75);
   const dolaModel = { caps: ['chat', 'layer_contrast'], thinking: null };
   const plainModel = { caps: ['chat'], thinking: null };
-  assert.equal(samplerParams(dolaModel).layer_contrast, 0.75);
-  assert.equal(messagesParams(dolaModel).layer_contrast, 0.75);
-  assert.equal(samplerParams(plainModel).layer_contrast, undefined);
+  assert.equal(bag.samplerParams(dolaModel).layer_contrast, 0.75);
+  assert.equal(bag.messagesParams(dolaModel).layer_contrast, 0.75);
+  assert.equal(bag.samplerParams(plainModel).layer_contrast, undefined);
 
-  const dropped = reconcileSettings(plainModel);
+  const dropped = bag.reconcile(plainModel);
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].key, 'layer_contrast');
-  assert.equal(samplerParams(dolaModel).layer_contrast, undefined);
+  assert.equal(bag.samplerParams(dolaModel).layer_contrast, undefined);
 });
 
 test('model.heylook.toml reasoning_effort overrides template default in Thinking dropdown and source badge', () => {
-  resetSettings();
-  const panel = buildSettingsPanel({
+  const panel = createSettingsPanel({
+    bag: createSettingsBag(),
     caps: ['chat', 'vision', 'reasoning_effort', 'tools', 'loop_contrast'],
     modelDefaults: { enable_thinking: false },
     samplerDefaults: { temperature: 1.0, reasoning_effort: 'low', loop_contrast: 1.0, enable_thinking: false },
@@ -252,8 +252,9 @@ test('model.heylook.toml reasoning_effort overrides template default in Thinking
     `expected "model file default" source badge, got ${JSON.stringify(notes.map((n) => n.textContent))}`);
 
   // Also verify a model-config reasoning_effort matching depth.off labels Default (off) and hides budget sub-row.
-  resetSettings();
-  const offDepthPanel = buildSettingsPanel({
+  const offBag = createSettingsBag();
+  const offDepthPanel = createSettingsPanel({
+    bag: offBag,
     caps: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
     modelDefaults: { enable_thinking: true },
     samplerDefaults: { reasoning_effort: 'none', enable_thinking: true },
@@ -299,5 +300,5 @@ test('model.heylook.toml reasoning_effort overrides template default in Thinking
     .find((c) => c.id === 'set-enable_thinking');
   offSel.value = 'on';
   for (const fn of offSel.listeners.change || []) fn();
-  assert.deepEqual(snapshotSettings(), { enable_thinking: true, reasoning_effort: 'high' });
+  assert.deepEqual(offBag.snapshot(), { enable_thinking: true, reasoning_effort: 'high' });
 });

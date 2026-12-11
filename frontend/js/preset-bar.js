@@ -69,7 +69,7 @@
 
 import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
-import { defaultSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from './settings.js';
+import { createSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from './settings.js';
 import { paramValuesEqual } from './preset-io.js';
 import * as drawer from './settings-drawer.js';
 
@@ -101,7 +101,7 @@ const countWord = (n) => COUNT_WORDS[n] ?? String(n);
 // saving on one model and applying on another removes what the second cannot
 // use, named on the status line, rather than keeping it silently unused.
 export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator, getStamp, setStamp,
-                                       model = () => null, noun = 'document', bag = defaultSettingsBag }) {
+                                       model = () => null, noun = 'document', bag = createSettingsBag() }) {
   let presets = [];
   let provEl = null;  // latest built section's provenance line; detached writes are harmless
   let drawerStatusEl = null; // in-drawer status line so phone users read feedback (FB-02)

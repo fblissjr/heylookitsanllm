@@ -157,19 +157,6 @@
     font-size: var(--text-ui);
     margin: var(--space-2) 0;
   }
-
-  /* Data-strength chip (DESIGN.md §2): color via --chip-bg or mix of token stops. */
-  .data-chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.08rem 0.32rem;
-    border-radius: 4px;
-    font-family: var(--mono);
-    font-size: var(--text-xs);
-    line-height: 1.35;
-    color: var(--data-chip-ink);
-    background: color-mix(in oklch, var(--data-chip-hi) calc(var(--t, 0.5) * 100%), var(--data-chip-low));
-  }
 }
 
 @layer overrides {
@@ -198,13 +185,11 @@
     .sysprompt__actions .btn--sm { min-height: var(--ctrl-h-touch); }
   }
 
-  /* On touch, 1rem tracks iOS Dynamic Type Text Size. */
+  /* On touch, 1rem tracks iOS Dynamic Type Text Size; @layer overrides beats
+     every lower-layer field font-size without hardcoding applet selectors. */
   @media (pointer: coarse) {
     html { font: -apple-system-body; font-family: var(--font); }
-    .input, select, textarea, .sysprompt-input,
-    .chat__bar > select, .chat__load-select, .chat__ctx-select, .chat__ctx-custom,
-    .cfg-tmpl__body, .chat__composer textarea, .message-edit textarea,
-    .switcher__search {
+    .input, select, textarea {
       font-size: max(16px, 1rem);
     }
   }

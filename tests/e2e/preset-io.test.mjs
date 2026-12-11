@@ -600,29 +600,28 @@ test('preset JSON, Markdown, and diffPreset round-trip multi-axis steering objec
     /Forbidden param key/,
   );
 
-  // settings.js reconcileSettings & withoutInapplicable validate steering capability and offered axes
+  // settings.js SettingsBag reconcile & withoutInapplicable validate steering capability and offered axes
   const {
-    applySettings,
-    reconcileSettings,
+    createSettingsBag,
     droppedNote,
     rowModel,
-    samplerParams,
   } = await import('../../frontend/js/settings.js');
 
+  const bag = createSettingsBag();
   const modelWithAxes = rowModel({
     capabilities: ['steering'],
     engine: { steering: { axes: ['warm', 'concise'] } },
   });
-  applySettings({ steering: { warm: 0.5, concise: -0.3 } }, { silent: true });
-  assert.deepEqual(samplerParams(modelWithAxes), { steering: { warm: 0.5, concise: -0.3 } });
-  assert.deepEqual(reconcileSettings(modelWithAxes), []);
+  bag.apply({ steering: { warm: 0.5, concise: -0.3 } }, { silent: true });
+  assert.deepEqual(bag.samplerParams(modelWithAxes), { steering: { warm: 0.5, concise: -0.3 } });
+  assert.deepEqual(bag.reconcile(modelWithAxes), []);
 
   // Model offering different axes drops incompatible steering cleanly with named reason
   const modelOtherAxes = rowModel({
     capabilities: ['steering'],
     engine: { steering: { axes: ['socratic'] } },
   });
-  const dropped = reconcileSettings(modelOtherAxes);
+  const dropped = bag.reconcile(modelOtherAxes);
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].key, 'steering');
   assert.match(droppedNote(dropped), /Activation steering "warm \+0\.5, concise -0\.3" \(this model offers socratic\)/);

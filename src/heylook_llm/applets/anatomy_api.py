@@ -340,6 +340,36 @@ def api_get_anatomy_token(
     return JSONResponse(payload, headers=_NO_CACHE)
 
 
+@anatomy_router.delete("/runs/{run_id}")
+def api_delete_anatomy_run(run_id: str) -> JSONResponse:
+    """Delete one validated ``heylook_anatomy_v1`` capture file from disk."""
+    try:
+        path = resolve_anatomy_path(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Anatomy run '{run_id}' not found")
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        validate_anatomy_payload(raw, fallback_run_id=path.stem)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read capture: {exc}") from exc
+
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete capture: {exc}") from exc
+
+    with _META_CACHE_LOCK:
+        _META_CACHE.pop(path.resolve(), None)
+
+    return JSONResponse({"deleted": str(raw.get("run_id") or path.stem)}, headers=_NO_CACHE)
+
+
 class AnatomyCaptureRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=8192)
     contrast_prompt: str | None = Field(default=None, max_length=8192)
@@ -347,7 +377,7 @@ class AnatomyCaptureRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     max_tokens: int = Field(default=256, ge=16, le=1024)
     reasoning_effort: str | None = Field(default=None, max_length=32)
-    enable_thinking: bool = Field(default=True)
+    enable_thinking: bool | None = Field(default=None)
 
 
 def _is_resident_mlx_generative(provider: Any) -> bool:
@@ -382,29 +412,55 @@ def _provider_gpu_busy(providers: dict[str, Any]) -> bool:
     return False
 
 
+def _provider_thinking_defaults(prov: Any) -> dict[str, Any]:
+    """Read configured and detected template thinking controls from a resident MLX provider."""
+    from heylook_llm.thinking_controls import depth_variable, detect as detect_thinking
+
+    cfg = getattr(prov, "config", None)
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    tmpl = getattr(prov, "_template_info", None)
+    chat_tmpl = getattr(tmpl, "chat_template", None) if tmpl is not None else None
+    controls = detect_thinking(chat_tmpl) if isinstance(chat_tmpl, str) and chat_tmpl else None
+    depth = controls.get("depth") if isinstance(controls, dict) and isinstance(controls.get("depth"), dict) else {}
+    depth_vals = [str(v) for v in (depth.get("values") or [])]
+
+    cfg_think = cfg_dict.get("enable_thinking")
+    enable_thinking_default: bool | None = cfg_think if isinstance(cfg_think, bool) else None
+
+    raw_effort = cfg_dict.get("reasoning_effort") or depth.get("default")
+    reasoning_effort_default = str(raw_effort) if raw_effort else None
+
+    return {
+        "thinking_capable": bool(getattr(prov, "thinking_capable", False)),
+        "enable_thinking_default": enable_thinking_default,
+        "reasoning_effort_values": depth_vals,
+        "reasoning_effort_default": reasoning_effort_default,
+        "depth_variable": depth_variable(controls),
+    }
+
+
+def _get_router(request: Request) -> Any:
+    return getattr(request.app.state, "router_instance", None)
+
+
 @anatomy_router.get("/status")
 def api_anatomy_status(request: Request) -> JSONResponse:
     """Report currently resident MLX models eligible for zero-reload live capture."""
     from .anatomy_capture import is_qwen4_architecture
 
-    router = getattr(request.app.state, "router", None)
+    router = _get_router(request)
     mlx_loaded = _resident_mlx_models(router)
     rows = []
     for mid, prov in mlx_loaded.items():
-        tmpl = getattr(prov, "_template_info", None)
-        depth_vals: list[str] = []
-        if tmpl is not None:
-            thinking = getattr(tmpl, "thinking", None)
-            if isinstance(thinking, dict):
-                depth = thinking.get("depth") or {}
-                vals = depth.get("values") or []
-                depth_vals = [str(v) for v in vals]
+        defaults = _provider_thinking_defaults(prov)
         rows.append(
             {
                 "id": mid,
                 "architecture": "qwen4_full" if is_qwen4_architecture(prov.model) else "mlx_generic",
-                "thinking_capable": bool(getattr(prov, "thinking_capable", False)),
-                "reasoning_effort_values": depth_vals,
+                "thinking_capable": defaults["thinking_capable"],
+                "enable_thinking_default": defaults["enable_thinking_default"],
+                "reasoning_effort_values": defaults["reasoning_effort_values"],
+                "reasoning_effort_default": defaults["reasoning_effort_default"],
             }
         )
     return JSONResponse(
@@ -430,7 +486,7 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
         write_capture_atomic,
     )
 
-    router = getattr(request.app.state, "router", None)
+    router = _get_router(request)
     if router is None or not hasattr(router, "get_loaded_models"):
         raise HTTPException(status_code=503, detail="Model router is not initialized")
 
@@ -507,6 +563,18 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
                 return
             await asyncio.sleep(0.25)
 
+    defaults = _provider_thinking_defaults(provider)
+    eff_thinking = (
+        body.enable_thinking
+        if body.enable_thinking is not None
+        else defaults["enable_thinking_default"]
+    )
+    eff_effort = (
+        body.reasoning_effort
+        if body.reasoning_effort is not None
+        else (None if eff_thinking is False else defaults["reasoning_effort_default"])
+    )
+
     watcher = asyncio.create_task(_watch_disconnect())
     try:
         def _work() -> dict[str, Any]:
@@ -516,8 +584,9 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
                 model_id=target_id,
                 prompts=specs,
                 max_tokens=body.max_tokens,
-                reasoning_effort=body.reasoning_effort,
-                enable_thinking=body.enable_thinking,
+                reasoning_effort=eff_effort,
+                depth_variable=defaults["depth_variable"],
+                enable_thinking=eff_thinking,
                 title=body.title.strip() if body.title and body.title.strip() else None,
                 abort_event=abort_event,
             )

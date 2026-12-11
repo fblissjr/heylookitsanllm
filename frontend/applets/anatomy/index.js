@@ -7,7 +7,7 @@
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
-import { createEl } from '../../js/utils.js';
+import { armedConfirm, createEl } from '../../js/utils.js';
 
 const METRICS = {
   ple_gate:    { label: 'PLE Gate',          tone: 'ple',       desc: 'Layer-1 Per-Layer Embedding gate magnitude' },
@@ -531,6 +531,7 @@ export default createApplet({
           <button type="button" class="btn btn--sm" data-ref="btn-refresh">Refresh</button>
           <button type="button" class="btn btn--sm" data-ref="btn-copy-link">Copy Link</button>
           <button type="button" class="btn btn--sm" data-ref="btn-raw-json">Raw JSON</button>
+          <button type="button" class="btn btn--sm btn--danger" data-ref="btn-delete-run" disabled>Delete</button>
         </div>
       </div>
 
@@ -759,10 +760,11 @@ export default createApplet({
                 <option value="512">512</option>
               </select>
             </label>
-            <label class="capture-label">
+            <label class="capture-label" data-ref="capture-thinking-wrap">
               <span>Thinking</span>
               <select class="input" data-ref="capture-thinking">
-                <option value="on" selected>Enabled</option>
+                <option value="" selected>Auto (model default)</option>
+                <option value="on">Enabled</option>
                 <option value="off">Disabled</option>
               </select>
             </label>
@@ -853,6 +855,7 @@ export default createApplet({
     function renderSummary() {
       const run = s.primaryRun;
       const pill = ref('status-pill');
+      ref('btn-delete-run').disabled = !run;
       if (!run) {
         pill.textContent = 'No captures loaded';
         pill.className = 'anatomy-pill';
@@ -1720,6 +1723,7 @@ export default createApplet({
 
     // Wire controls
     ref('select-run').addEventListener('change', (e) => {
+      ref('btn-delete-run').disarm?.();
       s.runId = e.target.value;
       loadPrimaryAndCompare({ preservePrompt: true }).catch((err) => {
         if (!ctx.alive) return;
@@ -1804,12 +1808,46 @@ export default createApplet({
     }
 
     // Live resident-model capture dialog (never cold-loads weights)
+    const deleteRunBtn = ref('btn-delete-run');
+    armedConfirm(
+      deleteRunBtn,
+      async () => {
+        const runId = s.runId;
+        if (!runId) return;
+        const res = await fetch(`/api/applets/anatomy/runs/${encodeURIComponent(runId)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+          signal: ctx.signal,
+        });
+        if (res.status === 401) {
+          location.assign('/login');
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!ctx.alive) return;
+        if (!res.ok) {
+          ref('status-pill').textContent = `Delete error: ${data.detail || `HTTP ${res.status}`}`;
+          ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
+          return;
+        }
+        if (s.compareId === runId) s.compareId = '';
+        s.runId = '';
+        await refreshRuns();
+      },
+      'Confirm delete?',
+      null,
+      () => s.runId || null,
+    );
+    ctx.onTeardown(() => deleteRunBtn.disarm?.());
+
     const captureDlg = ref('capture-dialog');
     const captureForm = ref('capture-form');
     const captureModelSel = ref('capture-model');
     const capturePromptEl = ref('capture-prompt');
     const captureContrastEl = ref('capture-contrast');
     const captureMaxTokSel = ref('capture-max-tokens');
+    const captureThinkWrap = ref('capture-thinking-wrap');
     const captureThinkSel = ref('capture-thinking');
     const captureEffortWrap = ref('capture-effort-wrap');
     const captureEffortSel = ref('capture-effort');
@@ -1870,9 +1908,23 @@ export default createApplet({
 
     function syncCaptureModelOptions() {
       const selected = captureModels.find((m) => m.id === captureModelSel.value) || captureModels[0] || null;
+      const canThink = Boolean(selected?.thinking_capable);
+      const thinkDef = selected?.enable_thinking_default;
+      const autoThinkLabel = thinkDef === true
+        ? 'Auto (on)'
+        : thinkDef === false
+          ? 'Auto (off)'
+          : 'Auto (model default)';
+      const autoOpt = captureThinkSel.querySelector('option[value=""]');
+      if (autoOpt) autoOpt.textContent = autoThinkLabel;
+      captureThinkWrap.hidden = !canThink;
+      if (!canThink) captureThinkSel.value = '';
+
       const efforts = selected?.reasoning_effort_values || [];
       if (efforts.length) {
-        captureEffortSel.replaceChildren(createEl('option', { value: '' }, ['Default']));
+        const effDef = selected?.reasoning_effort_default;
+        const autoEff = effDef ? `Auto (${effDef})` : 'Auto (model default)';
+        captureEffortSel.replaceChildren(createEl('option', { value: '' }, [autoEff]));
         for (const v of efforts) {
           captureEffortSel.append(createEl('option', { value: v }, [v]));
         }
@@ -1999,14 +2051,15 @@ export default createApplet({
 
       const contrastText = captureContrastEl.value.trim();
       const titleText = captureTitleEl.value.trim();
+      const thinkVal = captureThinkWrap.hidden ? '' : captureThinkSel.value;
       const effortVal = captureEffortWrap.hidden ? '' : captureEffortSel.value;
       const body = {
         prompt: promptText,
         contrast_prompt: contrastText || null,
         model_id: captureModelSel.value || null,
         title: titleText || null,
-        max_tokens: Number(captureMaxTokSel.value) || 256,
-        enable_thinking: captureThinkSel.value !== 'off',
+        max_tokens: Number(captureMaxTokSel.value),
+        enable_thinking: thinkVal === '' ? null : thinkVal === 'on',
         reasoning_effort: effortVal || null,
       };
 

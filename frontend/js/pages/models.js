@@ -226,11 +226,13 @@ function clearError(ctx) {
 async function fetchModels(ctx, { keepStatus = false } = {}) {
   const s = ctx.state;
   try {
-    const data = await api.adminListModels({ signal: ctx.signal });
+    const rows = await ctx.server.getAdminModels({ force: true, signal: ctx.signal });
     if (!ctx.alive) return;
-    s.models = data.models ?? [];
+    s.models = rows ?? [];
     s.modelsLoaded = true;
     if (!keepStatus) clearError(ctx);
+    // Keep /v1/models capability cache in sync after rescans or config edits.
+    if (keepStatus) ctx.server.getModels({ force: true, signal: ctx.signal }).catch(() => {});
   } catch (err) {
     if (!ctx.alive) return;
     s.modelsLoaded = true;

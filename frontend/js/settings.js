@@ -8,10 +8,7 @@
 // Each applet creates its own isolated bag via createSettingsBag() and passes
 // it to createSettingsPanel() (core/ui/settings-panel.js) and createPresetBar()
 // so Chat, Loom, and future workbenches never leak sampler state across each
-// other. The module-level wrappers below delegate to defaultSettingsBag for
-// backwards compatibility with existing unit tests and utilities.
-
-import { createSettingsPanel } from '../core/ui/settings-panel.js';
+// other.
 
 export const PARAM_META = {
   // THREE states, not a checkbox (v1.79.62): null = the model's own default
@@ -210,7 +207,7 @@ export function droppedNote(dropped) {
   return `Removed settings this model can't use: ${items.join('; ')}.`;
 }
 
-export function thinkingChoice(thinking, values = defaultSettingsBag.raw()) {
+export function thinkingChoice(thinking, values = {}) {
   const depth = thinking?.depth ?? null;
   const off = new Set(depth?.off ?? []);
   const stored = values.reasoning_effort ?? null;
@@ -355,24 +352,4 @@ export function createSettingsBag(initial = null) {
     onChange,
     bindDocument,
   };
-}
-
-// Legacy singleton bag delegated to by module-level wrappers & existing tests.
-export const defaultSettingsBag = createSettingsBag();
-
-export function getSetting(key) { return defaultSettingsBag.get(key); }
-export function onSettingsChange(cb) { return defaultSettingsBag.onChange(cb); }
-export function setSettings(values) { defaultSettingsBag.setMany(values); }
-export function setSetting(key, value) { defaultSettingsBag.set(key, value); }
-export function resetSettings() { defaultSettingsBag.reset(); }
-export function snapshotSettings() { return defaultSettingsBag.snapshot(); }
-export function applySettings(params, opts) { return defaultSettingsBag.apply(params, opts); }
-export function reconcileSettings(model) { return defaultSettingsBag.reconcile(model); }
-export function samplerParams(model = null) { return defaultSettingsBag.samplerParams(model); }
-export function messagesParams(model = null) { return defaultSettingsBag.messagesParams(model); }
-export function bindDocumentParams(opts) { return defaultSettingsBag.bindDocument(opts); }
-export function hydrateDocParams(doc) { return defaultSettingsBag.hydrate(doc); }
-
-export function buildSettingsPanel(opts = {}) {
-  return createSettingsPanel({ bag: defaultSettingsBag, ...opts });
 }

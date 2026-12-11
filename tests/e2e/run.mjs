@@ -2301,12 +2301,14 @@ async function main() {
       }
     });
 
-    await suite.check('v4 Phase 4: Anatomy Live Capture modal reflects resident MLX status on desktop + phone', async () => {
+    await suite.check('v4 Phase 4: Anatomy Live Capture runs real resident MLX capture, opens trace, and armed-deletes cleanly', async () => {
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
       await route(page, 'anatomy');
 
       const statusRes = await api('GET', '/api/applets/anatomy/status');
       assert(Array.isArray(statusRes.resident_mlx_models), `unexpected anatomy status: ${JSON.stringify(statusRes)}`);
+      assert(statusRes.resident_mlx_models.length >= 1,
+        `expected resident ${MODEL} for live capture check, got ${JSON.stringify(statusRes)}`);
 
       await page.js(() => { document.querySelector('[data-ref="btn-live-capture"]')?.click(); });
       await page.waitFor(
@@ -2319,7 +2321,7 @@ async function main() {
         const dlg = document.querySelector('.capture-dialog');
         const sel = document.querySelector('[data-ref="capture-model"]');
         const submit = document.querySelector('[data-ref="capture-submit"]');
-        const residency = document.querySelector('[data-ref="capture-residency"]')?.textContent?.trim() ?? '';
+        const thinkVal = document.querySelector('[data-ref="capture-thinking"]')?.value;
         const det = document.querySelector('[data-ref="capture-contrast-details"]');
         if (det) det.open = true;
         const contrastVisible = Boolean(document.querySelector('[data-ref="capture-contrast"]')?.offsetHeight);
@@ -2328,20 +2330,16 @@ async function main() {
           open: Boolean(dlg?.open),
           options: [...(sel?.options || [])].map((o) => o.value).filter(Boolean),
           submitDisabled: Boolean(submit?.disabled),
-          residency,
+          thinkVal,
           contrastVisible,
         };
       });
       assert(modalState.open, 'expected capture dialog to be open');
       assert(modalState.contrastVisible, 'expected optional contrast textarea to expand inside <details>');
-      if (statusRes.resident_mlx_models.length > 0) {
-        assert(modalState.options.includes(statusRes.resident_mlx_models[0].id),
-          `expected resident MLX model in select, got ${JSON.stringify(modalState)}`);
-        assert(!modalState.submitDisabled, 'expected Run Capture submit enabled when MLX model is resident');
-      } else {
-        assert(modalState.submitDisabled && modalState.residency.includes('never cold-loads'),
-          `expected honest disabled empty state when unloaded, got ${JSON.stringify(modalState)}`);
-      }
+      assert(modalState.options.includes(statusRes.resident_mlx_models[0].id),
+        `expected resident MLX model in select, got ${JSON.stringify(modalState)}`);
+      assert(!modalState.submitDisabled, 'expected Run Capture submit enabled when MLX model is resident');
+      assert(modalState.thinkVal === '', `expected Auto (empty) thinking default, got "${modalState.thinkVal}"`);
 
       // Phone touch check while Live Capture dialog is open (iOS zoom floor + 44px buttons)
       await page.emulate({ width: 390, height: 844, scale: 3, touch: true });
@@ -2363,9 +2361,59 @@ async function main() {
       assert(phoneModal.submitH >= 44 && phoneModal.cancelH >= 44,
         `capture dialog action buttons < 44px touch floor: submit=${phoneModal.submitH} cancel=${phoneModal.cancelH}`);
 
-      await page.js(() => { document.querySelector('[data-ref="capture-cancel"]')?.click(); });
-      await page.waitFor(() => !document.querySelector('.capture-dialog[open]'), 'capture dialog to close on Cancel');
+      // Run a real, fast live capture on the resident 0.8B MLX model and clean up in finally
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
+      let createdRunId = null;
+      try {
+        await page.js(() => {
+          const p = document.querySelector('[data-ref="capture-prompt"]');
+          const mt = document.querySelector('[data-ref="capture-max-tokens"]');
+          const th = document.querySelector('[data-ref="capture-thinking"]');
+          const ti = document.querySelector('[data-ref="capture-title"]');
+          p.value = 'Reply with the single word ok.';
+          mt.value = '64';
+          if (th) th.value = 'off';
+          ti.value = 'E2E Live Smoke';
+          document.querySelector('[data-ref="capture-submit"]').click();
+        });
+        await page.waitFor(
+          () => !document.querySelector('.capture-dialog[open]')
+            && (document.querySelector('[data-ref="run-title"]')?.textContent ?? '') === 'E2E Live Smoke',
+          'real live MLX capture to complete and load into Anatomy Explorer',
+          { timeout: 60000 },
+        );
+        const liveResult = await page.js(() => ({
+          runId: document.querySelector('[data-ref="select-run"]')?.value ?? '',
+          metric: document.querySelector('[data-ref="select-metric"]')?.value ?? '',
+          tokCount: document.querySelectorAll('.anat-tok').length,
+          inspectorHasLogits: (document.querySelector('[data-ref="inspector-content"]')?.textContent ?? '').includes('%'),
+        }));
+        createdRunId = liveResult.runId;
+        assert(createdRunId.startsWith('live_'), `expected live_ run_id, got "${createdRunId}"`);
+        assert(liveResult.metric === 'entropy', `expected auto-switch to entropy on generic MLX capture, got "${liveResult.metric}"`);
+        assert(liveResult.tokCount > 0, `expected rendered token chips from live capture, got ${liveResult.tokCount}`);
+        assert(liveResult.inspectorHasLogits, 'expected top-logit percentages in inspector on live capture');
+
+        // Two-tap armed Delete removes the live capture cleanly from disk & UI
+        await page.js(() => { document.querySelector('[data-ref="btn-delete-run"]')?.click(); });
+        const armedLabel = await page.js(() => document.querySelector('[data-ref="btn-delete-run"]')?.textContent?.trim() ?? '');
+        assert(armedLabel === 'Confirm delete?', `expected armed confirm label, got "${armedLabel}"`);
+        await page.js(() => { document.querySelector('[data-ref="btn-delete-run"]')?.click(); });
+        await page.waitFor(
+          (id) => (document.querySelector('[data-ref="select-run"]')?.value ?? '') !== id,
+          'deleted live capture to disappear from Anatomy run selector',
+          { args: [createdRunId] },
+        );
+        createdRunId = null;
+      } finally {
+        if (createdRunId) {
+          await api('DELETE', `/api/applets/anatomy/runs/${encodeURIComponent(createdRunId)}`).catch(() => {});
+        }
+        await page.js(() => {
+          const dlg = document.querySelector('.capture-dialog');
+          if (dlg?.open) dlg.close();
+        }).catch(() => {});
+      }
     });
 
     await suite.check('no page error across the whole run', async () => {
