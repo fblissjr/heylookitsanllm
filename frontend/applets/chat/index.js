@@ -419,6 +419,15 @@ function buildSkeleton(ctx) {
   const convsToggle = createEl('button', { type: 'button', class: 'btn btn--sm chat__convs-toggle' }, ['Chats']);
   convsToggle.addEventListener('click', () => s.rootEl.classList.toggle('chat--convs-open'));
 
+  const newChatBarBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--icon chat__new-btn',
+    title: 'New conversation',
+    'aria-label': 'New conversation',
+  });
+  newChatBarBtn.innerHTML = ICON_NEW_CHAT;
+  newChatBarBtn.addEventListener('click', () => newConversation(ctx));
+
   s.messagesInner = createEl('div', { class: 'chat__messages-inner' });
   s.messagesEl = createEl('div', { class: 'chat__messages' }, [s.messagesInner]);
 
@@ -577,6 +586,7 @@ function buildSkeleton(ctx) {
   s.barEl = createEl('header', { class: 'chat__bar' }, [
     convsToggle,
     s.modelSelect,
+    newChatBarBtn,
     s.readoutBtn,
     createEl('div', { class: 'chat__bar-detail' }, [
       createEl('div', { class: 'chat__bar-load' }, [s.loadPanel.element, s.loadNowBtn]),
@@ -607,6 +617,11 @@ function buildSkeleton(ctx) {
   ctx.el.append(s.rootEl);
 }
 
+const ICON_NEW_CHAT =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
+  + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>'
+  + '<path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>';
 const ICON_IMAGE =
   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
   + 'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'

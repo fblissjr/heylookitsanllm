@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.389] - 2026-12-10
+
+Fix hidden mobile `Chats` drawer `New` button and add direct one-tap mobile compose button in Chat (`frontend/applets/chat/{index.js,chat.css}`, `tests/e2e/run.mjs`):
+- Changed `.chat__convs` and `.chat--convs-open::before` at `@container applet (max-width: 767px)` from `position: fixed` to `position: absolute` inside `.chat` (`position: relative`) and dropped the redundant `safe-area-inset-top` offset on `.chat__convs-head`, fixing the v4 stacking-context bug where `#main`'s `view-transition-name: applet-stage` trapped `.chat__convs` beneath `#shell-bar` (`z-index: 10`) and completely hid `Conversations` + `New` behind the top bar on mobile.
+- Added a direct one-tap mobile compose button (`.chat__new-btn`, `44px` touch target on coarse pointers, hidden on desktop `>= 768px` where the sidebar `New` button is always visible) beside the model selector in `.chat__bar`.
+- Added mobile `elementFromPoint` hit-test coverage in `tests/e2e/run.mjs` verifying both that `.chat__convs-head`'s `New` button sits cleanly below `#shell-bar` and that tapping `.chat__new-btn` creates and selects a new conversation (`45/45` Chrome CDP E2E and `96/96` CSS/storage guards passing).
+
 ## [2.0.388] - 2026-12-10
 
 Gemma 4 `T=1` fused Metal `Experts` kernel and single-stream `post_layer` EGV builder support (`src/heylook_llm/providers/common/gemma4_runtime.py`, `scripts/build_egv_steering_pack.py`, `scripts/README.md`, `docs/wiki/{performance_optimizations,providers_architecture}.md`, `tests/unit/{test_prefix_cache_and_b1_runner,test_steering_axes}.py`):

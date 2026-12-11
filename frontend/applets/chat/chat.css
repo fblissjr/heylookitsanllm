@@ -7,6 +7,7 @@
     /* ================= chat ================= */
 
     .chat {
+      position: relative;
       display: grid;
       grid-template-columns: 240px 1fr;
       height: 100%;
@@ -128,7 +129,8 @@
        of the dropdown reads as a replacement for it rather than a companion. */
     .chat__ctx-custom { max-width: 6.5rem; }
     .chat__bar-spacer { flex: 1; }
-    .chat__convs-toggle { display: none; }
+    .chat__convs-toggle,
+    .chat__new-btn { display: none; }
     .chat__readout { display: none; }
     /* Desktop: the detail group is invisible to layout (see chat.js); the phone
        block below turns it into the bar's expandable panel under the readout line. */
@@ -626,13 +628,14 @@
 
     @container applet (max-width: 767px) {
       .chat { grid-template-columns: 1fr; }
+      /* Positioned inside .chat (below #shell-bar) so #main's view-transition
+         stacking context never lets #shell-bar cover .chat__convs-head / New. */
       .chat__convs {
         display: none;
-        position: fixed;
-        inset: 0 20% env(safe-area-inset-bottom, 0px) 0;
+        position: absolute;
+        inset: 0 20% 0 0;
         z-index: var(--z-drawer);
         border-right: 1px solid var(--line-strong);
-        padding-left: env(safe-area-inset-left, 0px);   /* fixed to the left edge */
       }
       .chat--convs-open .chat__convs { display: flex; }
       /* The pane leaves a strip of the page showing, and that strip was live: the
@@ -643,21 +646,42 @@
          pane; nothing beneath it is reached. */
       .chat--convs-open::before {
         content: '';
-        position: fixed;
+        position: absolute;
         inset: 0;
         z-index: calc(var(--z-drawer) - 1);
         background: var(--scrim);
       }
       .chat__convs-head {
-        padding: calc(var(--space-2) + env(safe-area-inset-top, 0px)) var(--space-3) var(--space-2);
+        padding: var(--space-2) var(--space-3);
       }
       .chat__convs-toggle {
-        display: inline-block;
+        display: inline-flex;
+        align-items: center;
         min-height: 40px;
         padding: var(--space-1) 0.65rem;
         font-size: var(--text-sm);
         font-weight: 550;
         border-radius: var(--r-ctl);
+      }
+      .chat__new-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        min-width: 40px;
+        min-height: 40px;
+        padding: var(--space-1);
+        border-radius: var(--r-ctl);
+        color: var(--ink);
+      }
+      @media (pointer: coarse) {
+        .chat__convs-toggle,
+        .chat__new-btn {
+          min-height: var(--ctrl-h-touch);
+        }
+        .chat__new-btn {
+          min-width: var(--ctrl-h-touch);
+        }
       }
       .message-bubble { max-width: 92%; }
       /* §7 touch targets for the bar's selects, Load button + the switch-warning actions. */

@@ -1544,6 +1544,22 @@ async function main() {
       await typeComposer(page, 'not to be sent');
       await page.js(() => document.querySelector('.chat__convs-toggle').click());
       await page.waitFor(() => document.querySelector('.chat').classList.contains('chat--convs-open'), 'the conversation pane to open');
+      const drawerNewHit = await page.js(() => {
+        const barBottom = document.getElementById('shell-bar')?.getBoundingClientRect().bottom ?? 0;
+        const btn = document.querySelector('.chat__convs-head button');
+        const r = btn?.getBoundingClientRect();
+        if (!r) return null;
+        const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          barBottom,
+          top: r.top,
+          height: r.height,
+          hit: topEl === btn || Boolean(btn.contains(topEl)),
+          what: topEl?.id || topEl?.className || topEl?.tagName,
+        };
+      });
+      assert(drawerNewHit && drawerNewHit.top >= drawerNewHit.barBottom - 1 && drawerNewHit.hit,
+        `mobile Chats drawer New button obscured by #shell-bar: ${JSON.stringify(drawerNewHit)}`);
       const hit = await page.js(() => {
         const send = document.querySelector('.chat__composer .btn--primary').getBoundingClientRect();
         const x = send.left + send.width / 2;
@@ -1559,6 +1575,41 @@ async function main() {
       assert(messagePosts(mark).length === 0, 'the tap that closed the pane also sent the message');
       assert((await composerValue(page)) === 'not to be sent', 'the composer text changed');
       await typeComposer(page, '');
+
+      // Direct one-tap New conversation button on the mobile chat bar
+      const barNew = await page.js(() => {
+        const btn = document.querySelector('.chat__new-btn');
+        const r = btn?.getBoundingClientRect();
+        if (!r) return null;
+        const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          width: r.width,
+          height: r.height,
+          hit: topEl === btn || Boolean(btn.contains(topEl)),
+        };
+      });
+      assert(barNew && barNew.width >= 40 && barNew.height >= 40 && barNew.hit,
+        `expected tappable mobile .chat__new-btn on bar, got ${JSON.stringify(barNew)}`);
+      const beforeIds = new Set((await api('GET', '/v1/conversations')).conversations.map((c) => c.id));
+      const prevConv = await page.js(() => {
+        const el = document.querySelector('.conv-item--active');
+        return {
+          id: el?.dataset?.id ?? '',
+          title: el?.querySelector('.conv-item__title')?.textContent ?? '',
+        };
+      });
+      await page.js(() => document.querySelector('.chat__new-btn').click());
+      await page.waitFor(
+        (prev) => (document.querySelector('.conv-item--active')?.dataset?.id ?? '') !== prev,
+        'mobile .chat__new-btn to create and select a new conversation',
+        { args: [prevConv.id] },
+      );
+      const createdId = await page.js(() => document.querySelector('.conv-item--active')?.dataset?.id ?? '');
+      assert(createdId && !beforeIds.has(createdId), `expected newly created conversation, got "${createdId}"`);
+      // Restore active conversation so subsequent touch checks still see messages in the thread
+      await selectConv(page, prevConv);
+      await api('DELETE', `/v1/conversations/${createdId}`);
+      await page.js((id) => document.querySelector(`.conv-item[data-id="${id}"]`)?.remove(), createdId);
     });
 
     // The small action buttons keep their size on screen and take taps over
