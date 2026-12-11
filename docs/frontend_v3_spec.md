@@ -770,7 +770,8 @@ so a request can override a vendor or model-file default).
 `context_length` and `context_running`. Same keys on every engine:
 `{runtime, context:{length, running}, template:{origin, path, sha256, running_sha256, prefix_stable},
 settings:{<name>: {value, configured, auto, reason, provenance, effect}},
-cache, thinking, speculative, decoding, vision, embedding, audio, image, steering}`.
+cache, thinking, speculative, decoding, vision, embedding, audio, image}`. (`steering`, plan W14's
+slot, was removed with LLM activation steering in v2.0.403.)
 - Every leaf of `runtime`, `context` and `template` is a Fact
   `{value, provenance, source}`. `provenance` is `derived | configured | observed |
   observed_cached | unknown | not_applicable`; a value whose provenance is `unknown` or
@@ -840,8 +841,7 @@ cache, thinking, speculative, decoding, vision, embedding, audio, image, steerin
   reads; null = every sampler field), and on loaded autoregressive MLX models
   `runner` (`b1_runner` for heylook's thin B=1 runner, or `batch_generator` with the exact
   fallback blocker reason, v2.0.261), plus optional observed `pipeline` (asymmetric distributed
-  pipeline rank summary), `cot_thermostat` (loaded `heylook_cot_thermostat_v1` basename and live scale),
-  `steering_axes` (loaded `heylook_steering_axes_v1` pack), and
+  pipeline rank summary) and
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
   diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and
@@ -853,7 +853,7 @@ cache, thinking, speculative, decoding, vision, embedding, audio, image, steerin
   end tags per request with its own chat parser and exposes no static answer, so the
   panel's budget row says the cap may not be enforced.
 - `vision` (v2.0.347): derived vision capability and patch-grid geometry on served vision models (null elsewhere): `{supports_system_media, supports_video, patch_align_px, min_pixels, max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens}`. Derived statically from MLX preprocessor/config files or GGUF `mmproj` `clip.vision.*` keys plus the runtime template probe (`template_supports_system_media`), matching the `"system_media"` entry in `capabilities`.
-- `image`, `steering` are explicit nulls until W4 and W14 report them.
+- `image` is an explicit null until W4 reports it.
 - No absolute path appears anywhere in `engine` (LAN clients read `/v1/models`); paths
   are basenames. The admin row's `config` still carries full paths.
 - Checked through both routes by `tests/contract/test_engine_contract.py`.

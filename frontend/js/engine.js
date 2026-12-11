@@ -4,8 +4,8 @@
 // {value, provenance, source}; settings are {value, configured, auto,
 // reason, provenance, effect}. Read values through readFact so no page
 // grows its own notion of where a value lives, and render through
-// renderEngine so a slot a later workstream fills (cache, thinking, image,
-// steering) appears with no page-specific code.
+// renderEngine so a slot a later workstream fills (cache, thinking, image)
+// appears with no page-specific code.
 
 import { createEl, formatBytes, formatTokens } from './utils.js';
 
@@ -248,7 +248,7 @@ export function renderEngine(engine, { fields = null } = {}) {
   sections.push(factSection('Chat template', templateRows));
   sections.push(factSection('Thinking', thinkingRows(engine.thinking)));
 
-  // Later workstreams' slots (cache, thinking, image, steering): shown as
+  // Later workstreams' slots (cache, thinking, image): shown as
   // soon as the server fills one, with no code here naming it.
   for (const [key, slot] of Object.entries(engine)) {
     if (TOP_FACTS.has(key) || slot == null || typeof slot !== 'object') continue;

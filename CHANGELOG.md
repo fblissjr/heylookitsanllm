@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.409] - 2026-12-11
+
+Docs: drop the removed LLM steering, CoT thermostat and weight patch from the contract and wiki (`docs/frontend_v3_spec.md`, `docs/wiki/`, `frontend/js/engine.js` comments). No code change.
+- **Spec §4:** the `engine` key list no longer names `steering`, and `engine.decoding` no longer lists `cot_thermostat` or `steering_axes`. `EngineDescription` lost the `steering` field in v2.0.403, so the server has not sent any of the three since then; the spec now matches `EngineDescription.model_fields`.
+- **`providers_architecture.md`:** removed the steering-pack and thermostat bullets (their three links pointed at deleted files) and pointed the `layer_contrast` thinking gate at `layer_cd.make_phase_session`, where it lives now. The pointer to `scripts/build_tts_prosody_pack.py`, which is live for Qwen3-TTS, moved to the CustomVoice bullet in `architecture_overview.md`.
+- **Frontend wiki:** `chat-model-and-settings.md`, `chat-messages.md` and `models-and-config.md` no longer describe the thermostat panel, the `CoT thermo` and `weight patch` chip labels and stats stamps, or a `steering` engine slot. Weight patch was removed in v2.0.376.
+
 ## [2.0.408] - 2026-12-11
 
 v4 frontend wiki rewrite & link sweep (`docs/wiki/frontend/`, `docs/wiki/frontend_core.md`, `docs/wiki/performance_optimizations.md`):
