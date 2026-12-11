@@ -5,7 +5,7 @@
   "group": "inspect",
   "order": 20,
   "entry": "./index.js",
-  "styles": [],
+  "styles": ["./embeddings.css"],
   "layout": "workspace",
   "keepAlive": false,
   "requiresCapabilities": ["embedding"],

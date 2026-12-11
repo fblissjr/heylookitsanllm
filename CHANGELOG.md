@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.406] - 2026-12-11
+
+v4 applet migration Pass 1 (`frontend/applets/{perf,models,embeddings}/`, `frontend/css/app.css`, `tests/e2e/run.mjs`):
+- **Ported `perf`, `models`, and `embeddings` off `wrapLegacyPage` to native `createApplet`:** Moved `frontend/js/pages/{perf,models,embeddings}.js` into `frontend/applets/{perf,models,embeddings}/index.js` using `ctx.shell.registerDrawer({ samplers: 'hidden' })` (plus `ctx.shell.setBusy` on `embeddings` runs) and deleted the three legacy page files. Only `audio` and `presets` remain on `wrapLegacyPage`.
+- **Extracted scoped applet stylesheets:** Added `perf.css`, `models.css`, and `embeddings.css` under `@layer applet` + `@scope (.applet[data-applet="<id>"])` (registered in each applet's `manifest.json`), trimming ~500 lines from `frontend/css/app.css` while keeping shared `.engine-panel*`, `.engine-row*`, `.cfg-section*`, and `.cfg-actions` rules in `app.css` for Chat and Presets.
+- **Browser verification:** Added a Chrome E2E check in `tests/e2e/run.mjs` verifying lazy stylesheet loading and scoped container rules for all three applets.
+
 ## [2.0.405] - 2026-12-11
 
 Polish from the 2026-12-11 review (`utils.py`, `auth.py`, `json_codec.py`, `sharp_edges.md`):

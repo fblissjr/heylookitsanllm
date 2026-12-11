@@ -10,7 +10,7 @@ to [BACKLOG.md](./BACKLOG.md) on 2026-12-11. A reference elsewhere to an item
 
 ## From the 2026-12-11 review (v2.0.391 - v2.0.399)
 
-- [ ] **Finish the v4 applet shell.** Five applets still mount a v3 page through `wrapLegacyPage` (`frontend/core/applet.js`): `audio`, `embeddings`, `presets`, `models`, `perf` (`frontend/applets/*/index.js`). Port each to a native `createApplet`, then rewrite `docs/wiki/frontend/shell-and-lifecycle.md` against `frontend/core/shell.js` and `applet.js`: apart from its unmount section it still maps the v3 `js/app.js` router and `createPage`. `git grep wrapLegacyPage -- frontend/applets` empty is the done check.
+- [ ] **Finish the v4 applet shell.** Two applets still mount a v3 page through `wrapLegacyPage` (`frontend/core/applet.js`): `audio`, `presets` (`frontend/applets/*/index.js`; `perf`, `models`, and `embeddings` were ported to native `createApplet` + scoped CSS in Pass 1). Port the remaining two to native `createApplet`, then rewrite `docs/wiki/frontend/shell-and-lifecycle.md` against `frontend/core/shell.js` and `applet.js`: apart from its unmount section it still maps the v3 `js/app.js` router and `createPage`. `git grep wrapLegacyPage -- frontend/applets` empty is the done check.
 
 ## From the 2026-12-09 Multimodal, Audio Prosody, CoreAI ANE & Steering Milestone (v2.0.346 - v2.0.364)
 

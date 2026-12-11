@@ -1,0 +1,196 @@
+/* Performance applet stylesheet (v4).
+   Scoped inside @layer applet; uses only tokens.css OKLCH variables (zero literals). */
+
+@layer applet {
+  @scope (.applet[data-applet="perf"]) {
+    /* Admin surface: quiet, typographic, no cards/gradients/chart-lib look.
+       Rows read like a definition list; the only "chart" is a hairline
+       inline usage bar at low emphasis. */
+
+    .perf {
+      height: 100%;
+      overflow-y: auto;
+      padding: var(--space-5) var(--space-5) var(--space-10);
+      width: 100%;
+      max-width: 46rem;
+      margin: 0 auto;
+    }
+
+    .perf__header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      margin-bottom: var(--space-5);
+    }
+    .perf__header-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+    }
+    .perf__updated { white-space: nowrap; }
+
+    .perf__section { margin-bottom: var(--space-8); }
+    .perf__section-title {
+      color: var(--ink-muted);
+      font-weight: 550;
+      margin-bottom: var(--space-2);
+    }
+    .perf__section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+      margin-bottom: var(--space-2);
+    }
+    .perf__range-buttons { display: flex; gap: 0.3rem; }
+    .perf__range-btn--active {
+      background: var(--brand-tint);
+      border-color: var(--brand-tint);
+      color: var(--ink);
+      font-weight: 550;
+    }
+    .perf__range-btn--active:hover { background: var(--brand-tint); }
+
+    /* ---- system rows ---- */
+
+    .perf__rows { margin-bottom: var(--space-3); }
+    .perf-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: 0.4rem 0;
+      border-bottom: 1px solid var(--line);
+      font-size: var(--text-ui);
+    }
+    .perf-row:last-child { border-bottom: none; }
+    .perf-row__value { font-family: var(--mono); }
+
+    /* ---- per-model rows ---- */
+
+    .perf__models { margin-top: var(--space-1); }
+
+    .perf-model {
+      padding: var(--space-2) 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .perf-model:last-child { border-bottom: none; }
+    .perf-model__head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+    .perf-model__id {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      overflow-wrap: anywhere;
+    }
+    .perf-model__mem { font-family: var(--mono); white-space: nowrap; }
+    .perf-model__bar-row { margin: 0.35rem 0; }
+    .perf-model__meta {
+      display: flex;
+      gap: var(--space-4);
+      flex-wrap: wrap;
+      font-family: var(--mono);
+    }
+
+    /* ---- thin inline usage bar (not a chart lib) ---- */
+
+    .perf-bar {
+      position: relative;
+      height: 5px;
+      border-radius: 3px;
+      background: var(--line);
+      overflow: hidden;
+    }
+    .perf-bar__fill {
+      height: 100%;
+      width: 0;
+      background: var(--brand);
+      opacity: 0.55;
+      border-radius: 3px;
+    }
+    .perf-bar--sm {
+      height: 4px;
+      width: 4rem;
+      flex: none;
+    }
+
+    /* ---- profile tables ---- */
+
+    .perf__profile-body h3 { color: var(--ink-muted); margin: 0 0 0.35rem; }
+    .perf__profile-body h3:not(:first-child) { margin-top: var(--space-5); }
+
+    .perf-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+    }
+    .perf-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-sm);
+    }
+    .perf-table th, .perf-table td {
+      text-align: left;
+      padding: 0.35rem 0.6rem;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    .perf-table tbody tr:last-child th,
+    .perf-table tbody tr:last-child td { border-bottom: none; }
+    .perf-table th {
+      color: var(--ink-muted);
+      font-weight: 550;
+    }
+    .perf-table__num { font-family: var(--mono); text-align: right; }
+    .perf-table__mono { font-family: var(--mono); }
+    .perf-table__pct-cell {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    .perf-table__pct-text { font-family: var(--mono); white-space: nowrap; }
+
+    /* ---- access & observability sections ---- */
+
+    .perf__access-note { margin-top: var(--space-2); }
+
+    .perf__obs-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--space-3);
+      margin-bottom: var(--space-3);
+    }
+    .perf__obs-field {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    .perf__obs-select { min-height: var(--ctrl-h-sm); padding: 0.15rem var(--space-2); }
+    .perf__obs-retention { width: 5.5rem; min-height: var(--ctrl-h-sm); padding: 0.15rem var(--space-2); }
+    .perf__obs-status { min-height: 1.2rem; }
+    .perf__obs-summary {
+      max-width: 34rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    @container applet (max-width: 767px) {
+      .perf { padding: var(--space-4) var(--space-4) var(--space-10); }
+    }
+
+    @container applet (max-width: 480px) {
+      .perf { padding: var(--space-4) 0.85rem var(--space-8); }
+      .perf__header { flex-wrap: wrap; }
+      .perf-model__meta { gap: 0.6rem; }
+      .perf-table { font-size: 0.7rem; }
+      .perf-table th, .perf-table td { padding: 0.3rem 0.4rem; }
+      .perf-bar--sm { width: 3rem; }
+    }
+  }
+}

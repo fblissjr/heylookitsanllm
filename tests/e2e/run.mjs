@@ -250,6 +250,28 @@ async function main() {
       assert(seen.every((u) => u.includes('stream=metrics')), `requested ${seen.join(', ')}`);
     });
 
+    await suite.check('v4 applets: perf, models, and embeddings load scoped stylesheets cleanly', async () => {
+      for (const [id, sel] of [['perf', '.perf'], ['models', '.models'], ['embeddings', '.embeddings']]) {
+        await route(page, id);
+        const state = await page.js((appletId, selector) => {
+          const href = `/applets/${appletId}/${appletId}.css`;
+          const link = document.querySelector(`link[rel="stylesheet"][href="${href}"]`);
+          const el = document.querySelector(`.applet[data-applet="${appletId}"] ${selector}`);
+          const cs = el ? getComputedStyle(el) : null;
+          return {
+            hasLink: Boolean(link),
+            hasEl: Boolean(el),
+            overflowY: cs?.overflowY ?? null,
+            maxWidthPx: cs ? Number.parseFloat(cs.maxWidth) : 0,
+          };
+        }, id, sel);
+        assert(state.hasLink, `${id}: missing stylesheet link`);
+        assert(state.hasEl, `${id}: missing root ${sel}`);
+        assert(state.overflowY === 'auto', `${id}: expected overflow-y: auto, got ${state.overflowY}`);
+        assert(Number.isFinite(state.maxWidthPx) && state.maxWidthPx > 0, `${id}: expected positive max-width, got ${state.maxWidthPx}`);
+      }
+    });
+
     // Presets page: AI preset assistant dialog opens with model picker & instruction box,
     // and Escape does not silently discard a dirty preset editor (FB-34).
     await suite.check('presets: Assist with AI dialog opens and Escape protects dirty edits', async () => {

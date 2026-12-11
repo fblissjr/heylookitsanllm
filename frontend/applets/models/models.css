@@ -1,0 +1,279 @@
+/* Models admin applet stylesheet (v4).
+   Scoped inside @layer applet; uses only tokens.css OKLCH variables (zero literals).
+   Shared .engine-panel/.engine-row/.cfg-section/.cfg-actions rules stay in app.css
+   because Chat and Presets also render them outside .applet[data-applet="models"]. */
+
+@layer applet {
+  @scope (.applet[data-applet="models"]) {
+    .models {
+      height: 100%;
+      overflow-y: auto;
+      max-width: 44rem;
+      margin: 0 auto;
+      padding: var(--space-6) var(--space-4) var(--space-12);
+      width: 100%;
+    }
+
+    .models__status:empty { margin: 0; }
+
+    .models__section { margin-top: var(--space-7); }
+    .models__section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      flex-wrap: wrap;
+      margin-bottom: var(--space-2);
+    }
+    .models__section-head h2 {
+      color: var(--ink-muted);
+      font-weight: 550;
+      font-size: var(--text-ui);
+    }
+
+    .models__list .empty-state {
+      text-align: left;
+      padding: var(--space-4) 0;
+    }
+
+    /* ---- model rows ---- */
+
+    .model-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: var(--space-3) 0;
+      border-bottom: 1px solid var(--line);
+      flex-wrap: wrap;
+    }
+    .model-row:last-child { border-bottom: none; }
+
+    .model-row__main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+    .model-row__title {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .model-row__title strong { font-size: var(--text-ui); overflow-wrap: break-word; }
+    .model-row__meta, .model-row__desc { overflow-wrap: break-word; }
+    /* Non-default load options chip line -- config keys are token-literals. */
+    .model-row__conf {
+      font-family: var(--mono);
+      color: var(--ink-muted);
+      overflow-wrap: break-word;
+    }
+    /* Saved-but-not-applied marker; persists until a reload/unload clears it. */
+    .model-row__stale { color: var(--accent); }
+    .model-row__actions { flex-shrink: 0; }
+
+    .model-badge {
+      display: inline-block;
+      font-size: var(--text-sm);
+      line-height: 1.4;
+      padding: 0.1rem 0.55rem;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--ink-muted);
+    }
+    .model-badge--loaded { background: var(--brand-tint); color: var(--ink); }
+
+    /* Warm-load timing. Reserves its line so the list doesn't jump when a load
+       finishes; the shared status area above stays reserved for errors. */
+    .models__list-note { margin-top: 0.6rem; min-height: 1.2rem; }
+
+    /* ---- per-model config editor (model-config.js) ---- */
+
+    /* A pinned-detail card in the document flow (§3 grammar), opened under its
+       model row. Controls are schema-generated; the grid keeps the toml key, the
+       control, and the hint on one scanline each on desktop. */
+    .model-config {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+      padding: 0.9rem var(--space-4);
+      margin: var(--space-1) 0 0.9rem;
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-4);
+    }
+
+    .cfg-field {
+      display: grid;
+      grid-template-columns: minmax(9rem, 14rem) minmax(7rem, 12rem);
+      grid-template-areas: "label control" "hint hint";
+      align-items: center;
+      column-gap: var(--space-3);
+      row-gap: 0.15rem;
+    }
+    /* Config keys are toml literals -> mono (the token-literal rule). */
+    .cfg-field__label {
+      grid-area: label;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      overflow-wrap: break-word;
+      min-width: 0;
+    }
+    .cfg-field > .input, .cfg-field > select, .cfg-field > textarea { grid-area: control; text-align: left; }
+    /* Array fields: one element per line (elements may contain commas/spaces). */
+    .cfg-field__lines { font-family: var(--mono); resize: vertical; }
+    .cfg-field__hint { grid-area: hint; }
+    .cfg-field__arg { font-family: var(--mono); }
+    .cfg-field--fixed .cfg-field__label { color: var(--ink-muted); }
+
+    /* Memory fit meter (design doc §5). Measured numbers in plain mono; the
+       verdict is the one element that changes register (amber warn / red fail). */
+    .cfg-fit__rows { display: flex; flex-direction: column; gap: 0.15rem; }
+    .cfg-fit__row { display: flex; gap: 0.6rem; align-items: baseline; }
+    .cfg-fit__label { min-width: 10.5rem; color: var(--ink-muted); font-size: var(--text-sm); }
+    .cfg-fit__value { font-family: var(--mono); }
+    .cfg-fit__row--danger .cfg-fit__value { color: var(--danger); }
+    .cfg-fit__note { padding-left: 11.1rem; }
+    .cfg-fit__verdict { min-height: 1.2rem; font-size: var(--text-sm); color: var(--ink-muted); }
+    .cfg-fit__verdict--warn {
+      color: var(--warn);
+      background: var(--warn-tint);
+      border-radius: var(--r-ctl);
+      padding: 0.35rem var(--space-2);
+    }
+    .cfg-fit__verdict--fail {
+      color: var(--danger);
+      background: var(--danger-tint);
+      border-radius: var(--r-ctl);
+      padding: 0.35rem var(--space-2);
+    }
+    .cfg-fit__sysctl code { font-family: var(--mono); user-select: all; }
+
+    /* Chat template editor. A monospace body box plus one status line, reusing
+       the fit meter's warn/error register so "this will not take effect" reads
+       the same way "this will not fit" does. The body scrolls INSIDE its box --
+       templates run to hundreds of lines and the panel must not grow the page. */
+    .cfg-tmpl__inner { display: flex; flex-direction: column; gap: var(--space-2); }
+    .cfg-tmpl__origin { font-family: var(--mono); }
+    /* the override is hiding a template file the model ships (model-config.js) */
+    .cfg-tmpl__origin--warn { color: var(--warn); }
+    .cfg-tmpl__sources {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    /* One box per template copy, so its button reads as ITS button: unboxed, each
+       row's button sat directly above the next row's name (2026-09-26). */
+    .cfg-tmpl__source {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.4rem;
+      overflow-wrap: anywhere;
+      padding: var(--space-2) 0.6rem;
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+    }
+    .cfg-tmpl__source--in-force { border-color: var(--accent); }
+    .cfg-tmpl__source-name { font-family: var(--mono); }
+    .cfg-tmpl__source--in-force .cfg-tmpl__source-name { font-weight: 600; }
+    .cfg-tmpl__label { font-size: var(--text-sm); color: var(--ink-muted); }
+    .cfg-tmpl__body {
+      width: 100%;
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      line-height: 1.45;
+      white-space: pre;
+      overflow: auto;
+      resize: vertical;
+      padding: var(--space-2);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    .cfg-tmpl__body:disabled { opacity: 0.6; }
+    .cfg-tmpl__status { min-height: 1.2rem; font-size: var(--text-sm); color: var(--ink-muted); }
+    .cfg-tmpl__status--warn {
+      color: var(--warn);
+      background: var(--warn-tint);
+      border-radius: var(--r-ctl);
+      padding: 0.35rem var(--space-2);
+    }
+    .cfg-tmpl__status--error {
+      color: var(--danger);
+      background: var(--danger-tint);
+      border-radius: var(--r-ctl);
+      padding: 0.35rem var(--space-2);
+    }
+    .cfg-note { min-height: 1.2rem; flex: 1; min-width: 12rem; }
+
+    /* ---- scan panel ---- */
+
+    /* Scan sources: a folder list + the HF cache toggle. Label above the field
+       (not beside it) so a long path gets the full width on a phone. */
+    .scan-controls {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      margin-bottom: var(--space-4);
+    }
+    .scan-controls__row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+    .scan-controls__row label { color: var(--ink-muted); font-size: var(--text-sm); }
+    .scan-controls .input { width: 100%; text-align: left; }
+
+    .scan-controls textarea.input { resize: vertical; min-height: 4.5rem; font-family: var(--mono); }
+
+    /* Disclosure above the config editor for a model that has no models.toml
+       entry yet. Muted on purpose -- it states a consequence, it is not a
+       warning, and nothing is lost by saving. */
+    .config-panel__note {
+      padding: var(--space-2) var(--space-3);
+      border-left: 2px solid var(--line);
+    }
+
+    /* ---- danger zone ---- */
+
+    .models__danger {
+      margin-top: var(--space-10);
+      padding-top: var(--space-5);
+      border-top: 1px solid var(--line);
+    }
+    .models__danger h2 {
+      color: var(--ink-muted);
+      font-weight: 550;
+      font-size: var(--text-ui);
+      margin-bottom: var(--space-2);
+    }
+    .models__danger-result { margin-top: var(--space-2); min-height: 1.2rem; }
+
+    @container applet (max-width: 767px) {
+      .models { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .model-row { padding: 0.85rem 0; }
+      .model-row__actions .btn,
+      .models__section-head .btn,
+      .models__danger .btn {
+        min-height: var(--ctrl-h-touch);
+        padding: 0.55rem 0.9rem;
+      }
+      .scan-controls .input { min-height: var(--ctrl-h-touch); }
+      /* Config editor stacks label-over-control on the phone; §7 touch targets. */
+      .cfg-field {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label" "control" "hint";
+        align-items: stretch;
+      }
+      .cfg-field > .input, .cfg-field > select { min-height: var(--ctrl-h-touch); }
+      .cfg-actions .btn { min-height: var(--ctrl-h-touch); padding: 0.55rem 0.9rem; }
+    }
+  }
+}
