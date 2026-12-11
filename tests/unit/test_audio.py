@@ -566,6 +566,55 @@ class TestWave1AudioAdditions:
         assert bind_parakeet_runtime(object())["applied"] is False
         assert bind_qwen3_tts_runtime(object())["applied"] is False
 
+    def test_qwen3_tts_bind_guard_covers_every_model_read(self):
+        """The overlay must guard every name it reads off the model, and the installed
+        mlx-audio Qwen3-TTS Model must define each guarded name: an upstream rename
+        then stands the overlay down at bind instead of failing per request."""
+        import ast
+        import importlib.util
+        import inspect
+        from types import SimpleNamespace
+
+        from heylook_llm import audio_runtime
+
+        required = set(audio_runtime.QWEN3_TTS_REQUIRED_ATTRS)
+        tree = ast.parse(inspect.getsource(audio_runtime.bind_qwen3_tts_runtime))
+        reads = {
+            n.attr
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "model"
+            and isinstance(n.ctx, ast.Load)
+            and not n.attr.startswith("_heylook")
+        }
+        assert {"talker", "_decode_chunk"} <= reads  # the walk found the overlay body
+        unguarded = reads - required - {"speaker_encoder"}  # graft target, see the tuple
+        assert not unguarded, f"overlay reads {sorted(unguarded)} without guarding them"
+
+        # A Qwen3-TTS-shaped model missing one name stands down and says which.
+        partial = SimpleNamespace(**{a: None for a in required - {"_sample_token"}})
+        result = audio_runtime.bind_qwen3_tts_runtime(partial)
+        assert result == {"applied": False, "reason": "missing_attrs", "missing": ["_sample_token"]}
+
+        spec = importlib.util.find_spec("mlx_audio")
+        if spec is None or not spec.submodule_search_locations:
+            pytest.skip("mlx-audio not installed")
+        pkg = Path(next(iter(spec.submodule_search_locations)))
+        module = ast.parse((pkg / "tts/models/qwen3_tts/qwen3_tts.py").read_text())
+        cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "Model")
+        defined = {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        defined |= {
+            n.attr
+            for n in ast.walk(cls)
+            if isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "self"
+            and isinstance(n.ctx, ast.Store)
+        }
+        missing = required - defined
+        assert not missing, f"installed mlx-audio Qwen3-TTS Model no longer defines {sorted(missing)}"
+
     def test_load_model_warm_supports_voice_design_and_custom_voice_instruct(self):
         from types import SimpleNamespace
 

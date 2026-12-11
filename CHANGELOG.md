@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.412] - 2026-12-11
+
+Audio: the Qwen3-TTS runtime overlay guards every name it calls (`src/heylook_llm/audio_runtime.py`, `tests/unit/test_audio.py`, `docs/frontend_v3_spec.md`).
+- **Bind guard:** `bind_qwen3_tts_runtime` checked five model names but its overlay calls more, including the private `_decode_chunk`, `_resolve_generation_options` and `_sample_token`. It now requires every name the overlay reads (`QWEN3_TTS_REQUIRED_ATTRS`; `speaker_encoder` stays out as the graft target). If an mlx-audio bump renames or removes one, the overlay stands down at bind with a warning naming what is missing, so the v2.0.411 runtime capability report and 503 apply, instead of binding and failing on every request. All names exist in the pinned mlx-audio 0.6.10 and at upstream tip, so nothing changes today.
+- **Test:** derives the overlay's reads from the source and fails on any read the tuple does not cover, checks that a Qwen3-TTS-shaped model missing one name stands down and reports it, and checks that the installed mlx-audio Qwen3-TTS `Model` defines every required name, so a bump that renames one fails here first.
+- **Spec §4:** the `/v1/audio/speech` contract now says that a loaded TTS model's `supports_ref_audio`, `supports_prosody` and `prosody_axes` report what bound at load (v2.0.411), and when a request gets `422` versus `503`.
+
 ## [2.0.411] - 2026-12-11
 
 Audio: enforce runtime capability truthfulness on the MLX TTS worker and `/v1/models`, and run live eval bank + Qwen4 sampling profile.

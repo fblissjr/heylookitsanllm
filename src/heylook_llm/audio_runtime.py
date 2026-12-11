@@ -1232,6 +1232,30 @@ def _talker_prosody_step(
             layers[li] = orig_layer
 
 
+# Every name the Qwen3-TTS overlay below reads directly off the model, plus the
+# ICL entry points and `generate` that identify a Qwen3-TTS Model (the worker's
+# stock fallback calls `generate`). If upstream mlx-audio renames or removes one,
+# the overlay stands down at bind, so the worker reports the runtime capabilities
+# honestly, instead of binding and failing per request. `speaker_encoder` is left
+# out: it is the graft target. tests/unit/test_audio.py derives the overlay's reads
+# from this module's source and checks both this tuple and the installed Model.
+QWEN3_TTS_REQUIRED_ATTRS = (
+    "_decode_chunk",
+    "_generate_icl",
+    "_prepare_icl_generation_inputs",
+    "_resolve_generation_options",
+    "_sample_token",
+    "config",
+    "extract_speaker_embedding",
+    "generate",
+    "sample_rate",
+    "speech_tokenizer",
+    "supported_speakers",
+    "talker",
+    "tokenizer",
+)
+
+
 def bind_qwen3_tts_runtime(
     model: Any,
     *,
@@ -1243,14 +1267,17 @@ def bind_qwen3_tts_runtime(
 
     Stands down cleanly on non-Qwen3-TTS or mock models.
     """
-    required = (
-        "talker",
-        "speech_tokenizer",
-        "_prepare_icl_generation_inputs",
-        "_generate_icl",
-        "generate",
-    )
-    if not all(hasattr(model, a) for a in required):
+    missing = [a for a in QWEN3_TTS_REQUIRED_ATTRS if not hasattr(model, a)]
+    if missing:
+        if hasattr(model, "talker") and hasattr(model, "speech_tokenizer"):
+            # A Qwen3-TTS model whose upstream class changed under the overlay.
+            logger.warning(
+                "[AUDIO-RUNTIME] Qwen3-TTS overlay skipped: %s lacks %s "
+                "(renamed or removed in mlx-audio); stock generation only",
+                type(model).__name__,
+                missing,
+            )
+            return {"applied": False, "reason": "missing_attrs", "missing": missing}
         logger.debug(
             "[AUDIO-RUNTIME] Qwen3-TTS overlay skipped for %s",
             type(model).__name__,
