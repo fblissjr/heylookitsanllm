@@ -11,29 +11,37 @@ export function createDocumentWriter({ update, onError }) {
   // The PUT chain, owned here rather than parked on a page's state object.
   // Serialising writes is what stops an older value landing after a newer one.
   let chain = null;
-  let activeCtrl = null;
+  let seq = 0;
+  const keepaliveSeqByDoc = new Map();
+  let activePut = null;
 
   return {
     // Write the document's system prompt.
     //
     // A hide-time flush (`keepalive`) cannot wait its turn: the page may be
     // unloading, and a request still queued behind an in-flight PUT is never
-    // sent at all. Abort any in-flight non-keepalive PUT first so the older
-    // write cannot race and overwrite the newer keepalive value, then dispatch
-    // the keepalive PUT immediately.
+    // sent at all. Record its per-document sequence number, abort only an
+    // in-flight non-keepalive PUT for the SAME document, and skip any queued
+    // older writes for that document when their turn arrives.
     putSystemPrompt(docId, value, { keepalive = false } = {}) {
-      if (keepalive && activeCtrl) {
-        activeCtrl.abort();
-        activeCtrl = null;
+      const mySeq = ++seq;
+      if (keepalive) {
+        keepaliveSeqByDoc.set(docId, mySeq);
+        if (activePut && activePut.docId === docId) {
+          activePut.ctrl.abort();
+          activePut = null;
+        }
       }
       const put = () => {
-        if (keepalive) return update(docId, { system_prompt: value }, { keepalive: true });
+        if (keepalive) return Promise.resolve(update(docId, { system_prompt: value }, { keepalive: true }));
+        if ((keepaliveSeqByDoc.get(docId) ?? 0) > mySeq) return Promise.resolve();
         const ctrl = new AbortController();
-        activeCtrl = ctrl;
+        const entry = { docId, ctrl };
+        activePut = entry;
         return Promise.resolve(
           update(docId, { system_prompt: value }, { keepalive: false, signal: ctrl.signal }),
         ).finally(() => {
-          if (activeCtrl === ctrl) activeCtrl = null;
+          if (activePut === entry) activePut = null;
         });
       };
       const next = keepalive ? put() : (chain ?? Promise.resolve()).then(put);

@@ -3,7 +3,7 @@
 last updated: 2026-12-11
 
 Defects found by the 2026-11-24 review of `frontend/` that are still open. What
-that review fixed is in `CHANGELOG.md` (2.0.279, 2.0.281, 2.0.282, 2.0.283, 2.0.284, 2.0.285, 2.0.414) and is not
+that review fixed is in `CHANGELOG.md` (2.0.279, 2.0.281, 2.0.282, 2.0.283, 2.0.284, 2.0.285, 2.0.414, 2.0.416) and is not
 repeated here.
 
 The entries in the first four tables (FB-01 to FB-33) were re-checked against
@@ -37,15 +37,3 @@ layout ideas and the checks still to port. Those are in `docs/project/TODO.md`
 |---|---|---|---|---|
 | FB-17 | The home-screen manifest hard-codes the dark theme colours, while `index.html` carries a light and a dark pair that a unit test checks. | `frontend/manifest.json` | confirmed; what the launch screen shows in light mode needs a device | Derive it, or accept one colour and say so in the manifest's neighbour comment. |
 | FB-19 | A phone held sideways is wider than the phone breakpoint and gets the desktop layout: sidebar, list pane and a thread narrower than in portrait. | `app.css`, the `(max-width: 767px)` breakpoint | needs a device | Add a height condition to the phone breakpoint. The value is repeated across the file, so this is several edits. |
-
-## Found while mapping the flows
-
-Writing the flow maps in `docs/wiki/frontend/` turned up these. Each was read
-from the code by the page's writer and none was run; treat them as leads. The
-page named in the last column maps the flow each one sits in.
-
-Embeddings:
-
-| ID | Claim | Where | Page |
-|---|---|---|---|
-| FB-95 | Neither mode checks the model's text-length limit before sending. | `frontend/applets/embeddings/index.js`; `frontend/js/embed-kit.js`, `planBatches` | embeddings.md |

@@ -50,6 +50,52 @@ test('FB-35: keepalive putSystemPrompt aborts an in-flight non-keepalive PUT wit
   void rejectSlow;
 });
 
+test('FB-35: keepalive skips queued older writes for same doc and never aborts a different doc', async () => {
+  const sent = [];
+  const errors = [];
+  let releaseDocA;
+  const writer = createDocumentWriter({
+    update: (docId, body, opts) => {
+      sent.push({ docId, prompt: body.system_prompt, keepalive: opts.keepalive, signal: opts.signal });
+      if (!opts.keepalive && docId === 'doc-a' && body.system_prompt === 'a1') {
+        return new Promise((res, rej) => {
+          releaseDocA = res;
+          opts.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            rej(err);
+          });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    },
+    onError: (msg) => errors.push(msg),
+  });
+
+  // 1. Start a1 (in-flight), queue a2 behind it, then fire keepalive a3.
+  const p1 = writer.putSystemPrompt('doc-a', 'a1');
+  const p2 = writer.putSystemPrompt('doc-a', 'a2');
+  await Promise.resolve();
+  const p3 = writer.putSystemPrompt('doc-a', 'a3', { keepalive: true });
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(
+    sent.map((c) => `${c.docId}:${c.prompt}:${c.keepalive}`),
+    ['doc-a:a1:false', 'doc-a:a3:true'],
+    'queued older write a2 must be skipped once keepalive a3 fired',
+  );
+  assert.equal(sent[0].signal.aborted, true);
+
+  // 2. Start a1 on doc-a, then fire keepalive on doc-b: doc-a must NOT be aborted.
+  sent.length = 0;
+  const pa = writer.putSystemPrompt('doc-a', 'a1');
+  await Promise.resolve();
+  const pb = writer.putSystemPrompt('doc-b', 'b-hide', { keepalive: true });
+  assert.equal(sent[0].signal.aborted, false, 'keepalive on doc-b must not abort doc-a');
+  releaseDocA({ ok: true });
+  await Promise.all([pa, pb]);
+  assert.deepEqual(errors, []);
+});
+
 test('FB-59: isOffDepth catches off-depth values even when enable_thinking is already false', () => {
   const thinking = {
     switch: true,

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildPlan, cosine, evaluateCase, maxBytesFor, planBatches, scoreItem, summarize,
+  buildPlan, cosine, evaluateCase, maxBytesFor, maxTextCharsFor, planBatches, scoreItem, summarize,
 } from '../../frontend/js/embed-kit.js';
 import {
   RETIRED_DATABASES, STORAGE_KEYS, STORAGE_REGISTRY,
@@ -107,8 +107,19 @@ test('buildPlan accepts video windows ("fps" or "content") and scoreItem scores 
 
 test('maxBytesFor and planBatches fail closed when limits are missing', () => {
   assert.throws(() => maxBytesFor({}, 'image'), /Missing media_bytes limit/);
+  assert.throws(() => maxTextCharsFor({}), /Missing text_chars limit/);
   assert.throws(() => planBatches([{ bytes: 10 }], {}), /Missing embedding request limits/);
   assert.equal(maxBytesFor({ limits: { media_bytes: { image: 1024 } } }, 'image'), 1024);
+  assert.equal(maxTextCharsFor({ limits: { text_chars: 131072 } }), 131072);
+});
+
+test('FB-95: planBatches rejects entries exceeding text_chars limit', () => {
+  const limits = { items: 4, request_media_bytes: 1024 * 1024, text_chars: 100 };
+  assert.equal(planBatches([{ bytes: 1, textChars: 100 }], limits).length, 1);
+  assert.throws(
+    () => planBatches([{ bytes: 1, textChars: 101 }], limits),
+    /100-character limit/,
+  );
 });
 
 test('storage registry enforces registered keys and sweeps retired databases', async () => {

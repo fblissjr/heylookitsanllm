@@ -86,6 +86,13 @@ export async function send(ctx) {
   ctx.chat.showStatus('');
   ctx.chat.closePromptPreview();
   let home = s.activeId ?? null;
+  const draftCreate = home ? null : {
+    model_id: s.modelSelect.value || undefined,
+    system_prompt: s.systemPrompt,
+    system_media: s.systemMedia?.length ? [...s.systemMedia] : undefined,
+    params: s.settingsBag.snapshot(),
+    applied_preset_id: s.appliedPresetId || undefined,
+  };
   const revokeAll = () => {
     for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
     for (const clip of audio) { if (clip.previewUrl) URL.revokeObjectURL(clip.previewUrl); }
@@ -99,25 +106,28 @@ export async function send(ctx) {
       revokeAll();
       return;
     }
-    if (!s.activeId) {
-      const promptBeforeCreate = s.systemPrompt;
+    if (!home) {
+      const promptBeforeCreate = draftCreate.system_prompt;
       const conv = await api.createConversation({
         title,
-        model_id: s.modelSelect.value || undefined,
-        system_prompt: s.systemPrompt || undefined,
-        system_media: s.systemMedia?.length ? s.systemMedia : undefined,
-        params: s.settingsBag.snapshot(),
-        applied_preset_id: s.appliedPresetId || undefined,
+        model_id: draftCreate.model_id,
+        system_prompt: promptBeforeCreate || undefined,
+        system_media: draftCreate.system_media,
+        params: draftCreate.params,
+        applied_preset_id: draftCreate.applied_preset_id,
       });
       if (!ctx.alive) {
         revokeAll();
         return;
       }
+      home = conv.id;
+      ctx.chat.writeDraftPrompt(null);
       s.conversations.unshift(conv);
       ctx.chat.renderConvList();
       if (s.activeId) {
-        // User opened another conversation while createConversation was in
-        // flight; do not overwrite it or write its prompt onto the new one.
+        // User opened another conversation while attachments encoded or
+        // createConversation was in flight; do not overwrite it or write its
+        // prompt onto the new one.
         await api.addMessage(conv.id, { role: 'user', content });
         revokeAll();
         if (ctx.alive) {
@@ -126,11 +136,9 @@ export async function send(ctx) {
         }
         return;
       }
-      ctx.chat.writeDraftPrompt(null);
       s.appliedPresetId = conv.applied_preset_id ?? null;
       s.systemMedia = conv.system_media ?? [];
       s.activeId = conv.id;
-      home = conv.id;
       lsWrite(LAST_CONV_KEY, conv.id);
       s.messages = [];
       if (s.systemPrompt !== promptBeforeCreate) {
@@ -142,11 +150,11 @@ export async function send(ctx) {
       s.presetBar.syncIndicator();
       ctx.chat.renderConvList();
     } else {
-      const conv = s.conversations.find((c) => c.id === s.activeId);
-      if (conv && conv.title === 'New conversation' && !s.messages.length) {
+      const conv = s.conversations.find((c) => c.id === home);
+      if (s.activeId === home && conv && conv.title === 'New conversation' && !s.messages.length) {
         const prevTitle = conv.title;
         conv.title = title;
-        api.updateConversation(s.activeId, { title: conv.title }).catch((err) => {
+        api.updateConversation(home, { title: conv.title }).catch((err) => {
           conv.title = prevTitle;
           if (ctx.alive) {
             ctx.chat.renderConvList();
@@ -157,7 +165,7 @@ export async function send(ctx) {
       }
     }
 
-    const convId = s.activeId;
+    const convId = home;
     const msg = await api.addMessage(convId, { role: 'user', content });
     revokeAll();
     if (!ctx.alive) return;
@@ -343,10 +351,20 @@ export function paintStream(ctx) {
   if (following) pinToTail(ctx);
 }
 
-export function stopStream(ctx) {
+export async function stopStream(ctx) {
   const stream = ctx.state.stream;
-  if (!stream) return;
-  stopGenerate(stream.targetConvId).then((status) => {
+  if (!stream || stream.stopInFlight) return;
+  stream.stopInFlight = true;
+  try {
+    let status = await stopGenerate(stream.targetConvId);
+    if (status === 404 && stream.launched && ctx.state.stream === stream && !stream.sawEvent) {
+      for (const delayMs of [100, 200, 400]) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (ctx.state.stream !== stream || stream.sawEvent) return;
+        status = await stopGenerate(stream.targetConvId);
+        if (status !== 404) break;
+      }
+    }
     if (status === 404 && ctx.state.stream === stream && !stream.sawEvent) {
       stream.userStopped = true;
       stream.stoppedOn404 = true;
@@ -356,7 +374,9 @@ export function stopStream(ctx) {
     if (status === null && ctx.state.stream === stream) {
       ctx.chat.showStatus('Could not reach the server to stop it — still generating.', true);
     }
-  });
+  } finally {
+    stream.stopInFlight = false;
+  }
 }
 
 function releaseStream(ctx, stream) {

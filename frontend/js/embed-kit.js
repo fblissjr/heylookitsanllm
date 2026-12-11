@@ -12,6 +12,12 @@ export function maxBytesFor(info, kind) {
   return cap;
 }
 
+export function maxTextCharsFor(info) {
+  const cap = info?.limits?.text_chars;
+  if (!Number.isInteger(cap) || cap <= 0) throw new Error('Missing text_chars limit');
+  return cap;
+}
+
 const EXT_MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
   gif: 'image/gif', bmp: 'image/bmp', avif: 'image/avif',
@@ -82,11 +88,17 @@ export function planBatches(entries, limits) {
   if (!Number.isInteger(maxItems) || maxItems <= 0 || !Number.isInteger(reqBytes) || reqBytes <= 0) {
     throw new Error('Missing embedding request limits');
   }
+  const maxTextChars = Number.isInteger(limits?.text_chars) && limits.text_chars > 0 ? limits.text_chars : null;
   // 0.75 leaves headroom for 4/3 base64 expansion plus JSON framing under request_media_bytes.
   const maxBytes = Math.floor(reqBytes * 0.75);
   const batches = [];
   let current = [], bytes = 0;
   for (const entry of entries) {
+    if (maxTextChars !== null && typeof entry.textChars === 'number' && entry.textChars > maxTextChars) {
+      throw new Error(
+        `Text exceeds the ${maxTextChars.toLocaleString()}-character limit (${entry.textChars.toLocaleString()} chars).`,
+      );
+    }
     if (current.length && (current.length >= maxItems || bytes + entry.bytes > maxBytes)) {
       batches.push(current); current = []; bytes = 0;
     }

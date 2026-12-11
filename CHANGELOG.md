@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.416] - 2026-12-11
+
+Frontend: harden `FB-35`/`FB-39`/`FB-50` edge cases and close `FB-95` text-length precheck (`frontend/applets/chat/stream.js`, `frontend/js/document-writer.js`, `frontend/js/embed-kit.js`, `frontend/applets/embeddings/index.js`, `docs/project/frontend_open_bugs.md`).
+- **`FB-39` (`frontend/applets/chat/stream.js`):** `send` now captures `home` and draft creation metadata before `await buildContentBlocks(...)` and targets `home` across both the new-conversation and existing-conversation branches, sets `home = conv.id`, and clears `writeDraftPrompt(null)` immediately after create so switching conversations during attachment encoding cannot send into the wrong conversation or leak draft state.
+- **`FB-35` (`frontend/js/document-writer.js`):** `putSystemPrompt` tracks a per-document keepalive sequence number and aborts only an in-flight non-keepalive PUT for the same `docId`, skipping any queued older non-keepalive writes for that document once the keepalive save fires (`tests/e2e/frontend-fixes.test.mjs`).
+- **`FB-50` (`frontend/applets/chat/stream.js`):** `stopStream` retries `stopGenerate` with short bounded delays (`100`/`200`/`400` ms) when a launched stream gets `404` before its first SSE event, falling back to local abort only when retries still return `404` (or before launch).
+- **`FB-95` (`frontend/js/embed-kit.js`, `frontend/applets/embeddings/index.js`):** Added `maxTextCharsFor` and `textChars` validation in `planBatches`, Compare (`execute`), and Embedding Lab (`labEmbedAll`) against `engine.embedding.limits.text_chars` (`tests/e2e/embed-kit.test.mjs`). All desktop-fixable rows in `docs/project/frontend_open_bugs.md` are now closed.
+- **Verification:** `node --test tests/e2e/*.test.mjs` `61/61`, Chrome CDP `tests/e2e/run.mjs` `45/45` (0 skips, 0 page errors), and `tests/unit/` + `tests/contract/` green.
+
 ## [2.0.415] - 2026-12-11
 
 Embeddings: move MLX OOM cache clear onto the pinned worker thread under `_gen_gate` (`src/heylook_llm/providers/base.py`, `src/heylook_llm/embeddings_api.py`, `tests/contract/test_embeddings.py`, `tests/unit/test_coreai_embeddings.py`).

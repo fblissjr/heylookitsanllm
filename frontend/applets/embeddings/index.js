@@ -4,7 +4,7 @@ import { createEl as el } from "../../js/utils.js";
 import { api, requestId, httpError } from "../../js/api.js";
 import {
   buildPlan, buildSampleDataset, embedWithRetry,
-  evaluateCase, fileToBase64, kindOf, maxBytesFor, mediaBlock, mimeOf,
+  evaluateCase, fileToBase64, kindOf, maxBytesFor, maxTextCharsFor, mediaBlock, mimeOf,
   planBatches, summarize, textBlock, thumbnail,
 } from "../../js/embed-kit.js";
 
@@ -287,12 +287,22 @@ export default createApplet({
 
     async function labEmbedAll(items, prompt, cfg) {
       const info = s.models.find((m) => m.id === cfg.model).engine.embedding;
+      const textCap = maxTextCharsFor(info);
       for (const item of items) {
+        if (item.text && item.text.length > textCap) {
+          throw new Error(
+            `${cfg.model}: text exceeds the ${textCap.toLocaleString()}-character limit (${item.text.length.toLocaleString()} chars).`,
+          );
+        }
         const kind = item.file && kindOf(s.labFiles.get(item.file));
         if (kind && !info.modalities.includes(kind)) throw new Error(`${cfg.model} does not take ${kind} (${item.file}).`);
         if (item.windows && !info.video_windows) throw new Error(`${cfg.model} does not support video windows (${item.file}).`);
       }
-      const entries = items.map((item) => ({ item, bytes: item.file ? s.labFiles.get(item.file).size : 1 }));
+      const entries = items.map((item) => ({
+        item,
+        bytes: item.file ? s.labFiles.get(item.file).size : 1,
+        textChars: item.text ? item.text.length : 0,
+      }));
       const vectors = [];
       for (const batch of planBatches(entries, info.limits)) {
         const input = [];
@@ -586,6 +596,7 @@ export default createApplet({
         if (!s.items.length) throw new Error("Add at least one item.");
         const info = selected().engine.embedding;
         const reqCap = requireLimits().request_media_bytes;
+        const textCap = maxTextCharsFor(info);
         let bytes = 0;
         const input = [];
         const labels = s.items.map((item, i) => item.name.value.trim() || `Item ${i + 1}`);
@@ -593,7 +604,15 @@ export default createApplet({
           const content = [];
           for (const block of item.blocks) {
             if (!info.modalities.includes(block.kind)) throw new Error(`This model does not support ${block.kind}.`);
-            if (!block.file) { if (block.text.trim()) content.push({ type: "text", text: block.text }); continue; }
+            if (!block.file) {
+              if (block.text.length > textCap) {
+                throw new Error(
+                  `${labels[index]}: text exceeds the ${textCap.toLocaleString()}-character limit (${block.text.length.toLocaleString()} chars).`,
+                );
+              }
+              if (block.text.trim()) content.push({ type: "text", text: block.text });
+              continue;
+            }
             bytes += block.file.size;
             if (bytes > reqCap) throw new Error("Combined media exceeds the request size limit.");
             const data = await fileToBase64(block.file);

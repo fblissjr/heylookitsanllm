@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.414, `main`.
+Last updated: 2026-12-11, v2.0.416, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -13,7 +13,7 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.414)
+## Start here (2026-12-11, v2.0.416)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
@@ -56,7 +56,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
-| v2.0.414 frontend bug batch (`FB-35/36/39/44/50/57/59/67/68/70`, `CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green (incl. `test_access_gate.py` 89/89), `node --test tests/e2e/*.test.mjs` 59/59 (5 new unit tests), and Chrome CDP `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors). | v2.0.414 |
+| v2.0.414 & v2.0.416 frontend bug batch (`FB-35/36/39/44/50/57/59/67/68/70/95`, `CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green (incl. `test_access_gate.py` 89/89), `node --test tests/e2e/*.test.mjs` 61/61, and Chrome CDP `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors). All desktop-fixable rows in `frontend_open_bugs.md` are now closed; only the 5 iPhone-only rows remain. | v2.0.416 |
 | v2.0.412 Qwen3-TTS overlay bind guard (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2211 passed (1 skip: `forks/mlx-vlm` absent) in a worktree with HEAD plus the change; the new guard test caught all three mutations (old five-name guard, no warning branch, a required name upstream lacks). No live TTS run: nothing changes on mlx-audio 0.6.10, where every required name exists. | v2.0.412 |
 | v2.0.409 - v2.0.411 docs cleanup, ANE parity guard, `mlx >= 0.32.5` floor (`31ec9ffa`), & audio capability truthfulness (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green; `tests/eval/run.py` PASS 24/24 on isolated `:8991` server (`Qwen3.5-0.8B-MLX-8bit` 12/12, `Qwen4-35B-A3B-MLX-8bit` 12/12; record `internal/eval_2026-12-11.jsonl`); `scripts/mlx_profile.py` ran on `Qwen4-35B-A3B-MLX-8bit` (`--both-thinking`; record `internal/claude/perf/profile_qwen4_2026-12-11.json`). | v2.0.411 |
 | v2.0.406 - v2.0.408 v4 applet migration & wiki rewrite (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2209 passed, `node --test tests/e2e/*.test.mjs` 54/54, and `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors) at v2.0.407; docs/wiki link + zero-legacy-ref + status-doc-size checks passed at v2.0.408. | v2.0.408 |
