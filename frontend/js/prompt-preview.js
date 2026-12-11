@@ -38,7 +38,7 @@ export function highlightSpecials(text, markers = []) {
 }
 
 // Render a preview response into `host` (a .prompt-preview container).
-export function paintPromptPreview(host, body, onClose) {
+export function paintPromptPreview(host, body, onClose, { stagedMedia } = {}) {
   const closeBtn = createEl('button', { class: 'btn btn--sm btn--ghost' }, ['Close']);
   closeBtn.addEventListener('click', onClose);
   const what = body.continuation === 'thinking'
@@ -85,6 +85,17 @@ export function paintPromptPreview(host, body, onClose) {
   if (lost.length) {
     children.push(createEl('div', { class: 'prompt-preview__note muted small', role: 'note' }, [
       `${lost.join(' and ')} not sent — this model cannot read them.`,
+    ]));
+  }
+  const st = stagedMedia ?? {};
+  const staged = [
+    st.images ? `${st.images} image${st.images === 1 ? '' : 's'}` : null,
+    st.audio ? `${st.audio} audio clip${st.audio === 1 ? '' : 's'}` : null,
+    st.video ? `${st.video} video clip${st.video === 1 ? '' : 's'}` : null,
+  ].filter(Boolean);
+  if (staged.length) {
+    children.push(createEl('div', { class: 'prompt-preview__note muted small', role: 'note' }, [
+      `${staged.join(' and ')} staged in the composer are not included in this preview.`,
     ]));
   }
   children.push(pre);

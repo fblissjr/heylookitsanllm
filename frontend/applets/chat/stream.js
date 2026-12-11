@@ -109,11 +109,26 @@ export async function send(ctx) {
         params: s.settingsBag.snapshot(),
         applied_preset_id: s.appliedPresetId || undefined,
       });
-      if (!ctx.alive) return;
+      if (!ctx.alive) {
+        revokeAll();
+        return;
+      }
+      s.conversations.unshift(conv);
+      ctx.chat.renderConvList();
+      if (s.activeId) {
+        // User opened another conversation while createConversation was in
+        // flight; do not overwrite it or write its prompt onto the new one.
+        await api.addMessage(conv.id, { role: 'user', content });
+        revokeAll();
+        if (ctx.alive) {
+          ctx.chat.showStatus('Your message was saved to the new conversation you left, '
+            + 'but no reply was started — switch back and regenerate if you still want one.');
+        }
+        return;
+      }
       ctx.chat.writeDraftPrompt(null);
       s.appliedPresetId = conv.applied_preset_id ?? null;
       s.systemMedia = conv.system_media ?? [];
-      s.conversations.unshift(conv);
       s.activeId = conv.id;
       home = conv.id;
       lsWrite(LAST_CONV_KEY, conv.id);
@@ -334,6 +349,7 @@ export function stopStream(ctx) {
   stopGenerate(stream.targetConvId).then((status) => {
     if (status === 404 && ctx.state.stream === stream && !stream.sawEvent) {
       stream.userStopped = true;
+      stream.stoppedOn404 = true;
       stream.controller.abort();
       return;
     }
@@ -367,7 +383,12 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
   const s = ctx.state;
   releaseStream(ctx, stream);
 
-  if (!ctx.alive || s.activeId !== stream.targetConvId) return;
+  if (!ctx.alive || s.activeId !== stream.targetConvId) {
+    if (stream.userStopped && stream.stoppedOn404 && !saved) {
+      stopGenerate(stream.targetConvId).catch(() => {});
+    }
+    return;
+  }
 
   let serverState = null;
   if (saved?.messages?.length) {
@@ -377,6 +398,12 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
   } else {
     serverState = await ctx.chat.resyncMessages(stream.targetConvId);
     if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+    if (serverState === 'generating' && stream.userStopped) {
+      await stopGenerate(stream.targetConvId).catch(() => null);
+      if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+      serverState = await ctx.chat.resyncMessages(stream.targetConvId);
+      if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+    }
   }
   scrollMessages(ctx);
 

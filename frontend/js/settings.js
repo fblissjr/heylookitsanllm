@@ -160,13 +160,18 @@ export function thinkingChoice(thinking, values = {}) {
   return '';
 }
 
+export function isOffDepth(thinking, raw) {
+  const depth = thinking?.depth ?? null;
+  if (!depth || raw == null) return false;
+  const canon = depth.aliases?.[raw] ?? raw;
+  return (depth.off ?? []).includes(canon);
+}
+
 export function defaultDepthIsOff(thinking, samplerDefaults) {
   const depth = thinking?.depth ?? null;
   if (!depth) return false;
   const raw = samplerDefaults?.reasoning_effort ?? depth.default ?? null;
-  if (raw === null) return false;
-  const canon = depth.aliases?.[raw] ?? raw;
-  return (depth.off ?? []).includes(canon);
+  return isOffDepth(thinking, raw);
 }
 
 export function defaultOnDepthLevel(thinking) {

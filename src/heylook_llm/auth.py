@@ -853,8 +853,16 @@ class AccessGateMiddleware:
         if not state.enabled:
             return await self.app(scope, receive, send_out)
 
-        # /health stays up even when the key file is misconfigured, revealing nothing.
-        if scope_type == "http" and (path, method) in {("/health", "GET"), ("/health", "HEAD")}:
+        # /health stays up even when the key file is misconfigured, revealing nothing;
+        # /login reaches auth_api's own fail-closed 503 HTML/JSON handlers so browsers
+        # see a readable error page instead of raw JSON.
+        if scope_type == "http" and (path, method) in {
+            ("/health", "GET"),
+            ("/health", "HEAD"),
+            ("/login", "GET"),
+            ("/login", "HEAD"),
+            ("/login", "POST"),
+        }:
             return await self.app(scope, receive, send_out)
 
         # Fail closed when a key file exists with bad permissions or is empty.

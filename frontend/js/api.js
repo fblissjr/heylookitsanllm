@@ -3,6 +3,7 @@
 
 let activeSession = false;
 const sessionListeners = new Set();
+const beforeLogoutHooks = new Set();
 
 function markSession(present) {
   const next = Boolean(present);
@@ -20,7 +21,29 @@ export function onSessionChange(fn) {
   return () => sessionListeners.delete(fn);
 }
 
+export function onBeforeLogout(fn) {
+  beforeLogoutHooks.add(fn);
+  return () => beforeLogoutHooks.delete(fn);
+}
+
 export async function logoutSession() {
+  // Flush pending hide-time saves while the session cookie is still valid,
+  // before POST /logout revokes it on the server.
+  if (beforeLogoutHooks.size) {
+    const pending = [];
+    for (const fn of [...beforeLogoutHooks]) {
+      try {
+        const res = fn();
+        if (res && typeof res.then === 'function') pending.push(res);
+      } catch { /* never block sign-out on a flusher error */ }
+    }
+    if (pending.length) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
+    }
+  }
   try {
     await fetch('/logout', {
       method: 'POST',

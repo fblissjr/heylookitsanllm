@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.414] - 2026-12-11
+
+Frontend & auth bug batch (`FB-35`, `FB-36`, `FB-39`, `FB-44`, `FB-50`, `FB-57`, `FB-59`, `FB-67`, `FB-68`, `FB-70`):
+- **Shell, writer, auth, and E2E harness (`frontend/js/document-writer.js`, `frontend/js/api.js`, `frontend/core/applet.js`, `frontend/core/shell.js`, `src/heylook_llm/auth.py`, `tests/e2e/lib/server.mjs`):**
+  - `FB-35`: `createDocumentWriter.putSystemPrompt` aborts any in-flight non-keepalive PUT before dispatching a `keepalive` hide-time save (suppressing `AbortError` from `onError`).
+  - `FB-67`: `logoutSession` runs and awaits registered `onBeforeLogout` hooks (wired automatically inside `createApplet`'s `ctx.onHide`) before `POST /logout` revokes the session cookie.
+  - `FB-68`: `shell.js` `diagnoseLoadError` distinguishes offline, server-down, and session-expired (`401`) module load failures instead of always blaming a stale cached module.
+  - `FB-70`: `AccessGateMiddleware` allows `GET`/`HEAD`/`POST /login` through to `auth_api.py`'s fail-closed 503 HTML/JSON handlers when the access key file is misconfigured (`tests/contract/test_access_gate.py`).
+  - `FB-36`: `tests/e2e/lib/server.mjs` spawns `uv` in its own process group (`detached: true`) and signals `-proc.pid` on `SIGTERM`/`SIGKILL` so child `heylookllm` processes are never orphaned.
+- **Chat applet (`frontend/applets/chat/index.js`, `frontend/applets/chat/stream.js`, `frontend/js/settings.js`, `frontend/js/prompt-preview.js`):**
+  - `FB-39`: `send` checks `s.activeId` after `createConversation` resolves so switching conversations during creation never overwrites the open conversation or its prompt.
+  - `FB-44`: `newConversation` from the no-conversation draft preserves staged attachments alongside typed text.
+  - `FB-50`: `finishGenerate` issues a follow-up `stopGenerate` when a `404`-aborted Stop finds the server generation started anyway.
+  - `FB-57`: `previewNextPrompt` flushes pending prompt and settings writes before requesting the preview and discloses staged composer attachments in `paintPromptPreview`.
+  - `FB-59`: exported `isOffDepth` in `settings.js` so the Chat thinking toggle clears a stored off-depth value on the first press even when `enable_thinking` was already `false`.
+- **Verification:** `node --test tests/e2e/*.test.mjs` `59/59` (5 new tests in `tests/e2e/frontend-fixes.test.mjs`), Chrome CDP `tests/e2e/run.mjs` `45/45` (0 skips, 0 page errors), and `tests/unit/` + `tests/contract/` green; closed all 10 rows in `docs/project/frontend_open_bugs.md`.
+
 ## [2.0.413] - 2026-12-11
 
 Embeddings: capability-gated `vision_tokens`, symmetric sliding `audio_windows`, and retryable OOM `503` (`src/heylook_llm/schema/embeddings.py`, `src/heylook_llm/embedding_models.py`, `src/heylook_llm/embeddings_api.py`, `src/heylook_llm/providers/audio_windows.py`, `src/heylook_llm/providers/mlx_embeddings.py`, `src/heylook_llm/providers/gguf_embeddings.py`, `src/heylook_llm/providers/base.py`, `src/heylook_llm/providers/common/embedding.py`, `scripts/embedding_ane_parity_probe.py`, `docs/api_integration.md`, `tests/unit/test_coreai_embeddings.py`, `tests/unit/test_embeddings.py`, `tests/contract/test_embeddings.py`).

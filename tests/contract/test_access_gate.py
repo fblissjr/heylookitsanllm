@@ -774,3 +774,31 @@ class TestAlwaysOnOriginAndFramingGuards:
         )
         assert ok_json.status_code == 200
         assert ok_json.json() == {"status": "ok", "next": "/loom"}
+
+
+    def test_misconfigured_key_reaches_login_503_html_and_fails_closed(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """FB-70: /login reaches auth_api's fail-closed 503 HTML/JSON handlers while API stays JSON 503."""
+        bad_key_file = tmp_path / "api_key"
+        bad_key_file.write_text("secret-key-value\n", encoding="utf-8")
+        bad_key_file.chmod(0o644)  # group/other readable -> AccessGate must fail closed
+        monkeypatch.delenv("HEYLOOK_API_KEY", raising=False)
+        monkeypatch.setenv("HEYLOOK_API_KEY_FILE", str(bad_key_file))
+
+        api_res = client.get("/v1/models")
+        assert api_res.status_code == 503
+        assert api_res.json()["error"]["code"] == "auth_misconfigured"
+
+        login_get = client.get("/login")
+        assert login_get.status_code == 503
+        assert "text/html" in login_get.headers["content-type"]
+        assert "misconfigured" in login_get.text.lower()
+
+        login_post = client.post(
+            "/login",
+            json={"api_key": "secret-key-value"},
+            headers={"Origin": "http://testserver", "Accept": "application/json"},
+        )
+        assert login_post.status_code == 503
+        assert "misconfigured" in login_post.json()["detail"].lower()

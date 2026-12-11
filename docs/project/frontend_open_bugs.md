@@ -1,9 +1,9 @@
 # Frontend: open bugs
 
-last updated: 2026-11-24
+last updated: 2026-12-11
 
 Defects found by the 2026-11-24 review of `frontend/` that are still open. What
-that review fixed is in `CHANGELOG.md` (2.0.279, 2.0.281, 2.0.282, 2.0.283, 2.0.284, 2.0.285) and is not
+that review fixed is in `CHANGELOG.md` (2.0.279, 2.0.281, 2.0.282, 2.0.283, 2.0.284, 2.0.285, 2.0.414) and is not
 repeated here.
 
 The entries in the first four tables (FB-01 to FB-33) were re-checked against
@@ -44,36 +44,8 @@ Writing the flow maps in `docs/wiki/frontend/` turned up these. Each was read
 from the code by the page's writer and none was run; treat them as leads. The
 page named in the last column maps the flow each one sits in.
 
-Chat:
-
-| ID | Claim | Where | Page |
-|---|---|---|---|
-| FB-39 | After the first send creates a conversation, the page takes it as the open one without checking that nothing else was opened during the create. A conversation opened in that moment is overridden, and its prompt can be written onto the new one. | `chat.js`, `send`, after `createConversation` | chat-generation.md |
-| FB-44 | New from the no-conversation state carries the typed text and drops staged attachments without saying so. | `chat.js`, `newConversation` | chat-documents.md |
-| FB-50 | Stop's local abort on a "no active run" answer assumes the generate request never reached the server. If it did, the run continues detached. | `chat.js`, `stopStream` | chat-generation.md |
-| FB-57 | The composer's prompt preview leaves staged attachments out without saying so, and does not flush pending settings or prompt writes first. | `chat.js`, `previewNextPrompt` | chat-model-and-settings.md |
-| FB-59 | With thinking off and a depth level that means off, the first press of the thinking button leaves thinking off. Latent. | `chat.js`, the thinking button's click handler | chat-model-and-settings.md |
-
-Shell and shared modules:
-
-| ID | Claim | Where | Page |
-|---|---|---|---|
-| FB-67 | Sign out revokes the session before the page's hide-time saves run, so a write still pending at that moment is refused. Inferred from the order of the code. | `frontend/js/api.js`, `logoutSession` | shell-and-lifecycle.md |
-| FB-68 | The "stale cached module" hint is shown even when the page's module failed to load because of a sign-in refusal or a server that is down. | `frontend/js/app.js`, `staleModuleHint` | shell-and-lifecycle.md |
-| FB-70 | The sign-in page's "misconfigured key" branches cannot be reached, because the gate answers first. | `src/heylook_llm/auth_api.py`, `login_page`, `login_submit` | shell-and-lifecycle.md |
-
 Embeddings:
 
 | ID | Claim | Where | Page |
 |---|---|---|---|
-| FB-95 | Neither mode checks the model's text-length limit before sending. | `embeddings.js`; `frontend/js/embed-kit.js`, `planBatches` | embeddings.md |
-
-## Reported by a reviewer, not re-checked
-
-These came from the review and were not confirmed against the current tree,
-either because the file has changed since or because they depend on timing.
-
-| ID | Claim | Where to look |
-|---|---|---|
-| FB-35 | A hide-time save is dispatched ahead of the save chain, so an older save already in flight can land after it and win. | `frontend/js/document-writer.js`, `putSystemPrompt` |
-| FB-36 | Stopping the e2e server with `SIGKILL` signals `uv`, which may leave its Python child running. | `tests/e2e/lib/server.mjs`, `stop` |
+| FB-95 | Neither mode checks the model's text-length limit before sending. | `frontend/applets/embeddings/index.js`; `frontend/js/embed-kit.js`, `planBatches` | embeddings.md |

@@ -93,6 +93,7 @@ export async function startServer({ port, dbPath, modelId, repoRoot, logPath }) 
   ];
   const proc = spawn('uv', args, {
     cwd: repoRoot,
+    detached: true,
     // Read-only model config: model folders and models.toml are the owner's.
     // Isolate the access gate so an operator's ~/.heylook/api_key never makes
     // unauthenticated e2e page boots fail with 401.
@@ -121,11 +122,21 @@ export async function startServer({ port, dbPath, modelId, repoRoot, logPath }) 
   const base = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 300000; // model load can be slow (large weights)
 
+  const killGroup = (sig) => {
+    try {
+      process.kill(-proc.pid, sig);
+    } catch (err) {
+      if (err?.code !== 'ESRCH') {
+        try { proc.kill(sig); } catch { /* already gone */ }
+      }
+    }
+  };
+
   const stop = async () => {
     if (exited) return;
-    proc.kill('SIGTERM');
+    killGroup('SIGTERM');
     for (let i = 0; i < 40 && !exited; i++) await sleep(250);
-    if (!exited) proc.kill('SIGKILL');
+    if (!exited) killGroup('SIGKILL');
     log.end();
   };
 

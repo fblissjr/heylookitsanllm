@@ -29,14 +29,44 @@ function ensureStyle(href) {
   });
 }
 
-function staleModuleHint(err) {
+const STALE_MODULE_HINT = 'This usually means the browser is serving a stale cached copy of one of the '
+  + 'frontend modules. A normal reload will not clear it -- hard-reload the page '
+  + '(Cmd-Shift-R / Ctrl-Shift-R). If it survives that, it is a real bug.';
+
+export function isMixedVersionError(err) {
   const msg = String(err?.message ?? '');
-  const mixedVersions = /is not a (function|constructor)|undefined is not an object/.test(msg);
-  const moduleFetch = /dynamically imported module|Importing a module script failed|Failed to load module/.test(msg);
-  if (!mixedVersions && !moduleFetch) return null;
-  return 'This usually means the browser is serving a stale cached copy of one of the '
-    + 'frontend modules. A normal reload will not clear it -- hard-reload the page '
-    + '(Cmd-Shift-R / Ctrl-Shift-R). If it survives that, it is a real bug.';
+  return /is not a (function|constructor)|undefined is not an object/.test(msg);
+}
+
+export function isModuleFetchError(err) {
+  const msg = String(err?.message ?? '');
+  return /dynamically imported module|Importing a module script failed|Failed to load module/.test(msg);
+}
+
+export async function diagnoseLoadError(err, entryUrl = null, { fetchImpl = globalThis.fetch, online = globalThis.navigator?.onLine } = {}) {
+  if (isMixedVersionError(err)) return STALE_MODULE_HINT;
+  if (!isModuleFetchError(err)) return null;
+  if (online === false) {
+    return 'The browser appears to be offline. Reconnect and reload.';
+  }
+  if (typeof fetchImpl === 'function') {
+    try {
+      await fetchImpl('/health', { cache: 'no-store' });
+    } catch {
+      return 'The server is not responding. Check that heylook is running and reload.';
+    }
+    if (entryUrl) {
+      try {
+        const res = await fetchImpl(entryUrl, { method: 'HEAD', cache: 'no-store' });
+        if (res.status === 401) {
+          return 'Your session has expired. Sign in again to load this applet.';
+        }
+      } catch {
+        return 'The server is not responding. Check that heylook is running and reload.';
+      }
+    }
+  }
+  return STALE_MODULE_HINT;
 }
 
 function parseHash(rawHash = location.hash) {
@@ -383,9 +413,11 @@ export async function mountShell() {
       console.error(`applet "${manifest.id}" failed to mount`, err);
       if (activeEntry?.pane) activeEntry.pane.remove();
       activeEntry = null;
+      const hint = await diagnoseLoadError(err, manifest.entry);
+      if (token !== navToken) return;
       main.append(createEl('div', { class: 'error-note', role: 'alert' }, [
         `This applet failed to load (${err.message}). `,
-        staleModuleHint(err) ?? 'Navigation still works -- pick another applet or reload.',
+        hint ?? 'Navigation still works -- pick another applet or reload.',
       ]));
     }
   }

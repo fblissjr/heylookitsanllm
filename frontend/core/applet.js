@@ -4,6 +4,7 @@
 // fail-safe teardown, shell integration (setHeader, setBusy, registerDrawer,
 // openDrawer), cross-applet bus intents, and keepAlive suspend/activate hooks.
 
+import { onBeforeLogout } from '../js/api.js';
 import { throttleToFrame, throttleToInterval } from '../js/utils.js';
 import { server as defaultServer } from './server.js';
 
@@ -107,11 +108,16 @@ export function createApplet(spec) {
         },
         onHide(fn) {
           const ac = ctx.linkedController();
+          const offLogout = onBeforeLogout(fn);
+          ac.signal.addEventListener('abort', offLogout, { once: true });
           document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') fn();
           }, { signal: ac.signal });
           window.addEventListener('pagehide', () => fn(), { signal: ac.signal });
-          return () => ac.abort();
+          return () => {
+            ac.abort();
+            offLogout();
+          };
         },
         onResume(fn) {
           const ac = ctx.linkedController();

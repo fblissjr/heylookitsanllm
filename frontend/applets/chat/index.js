@@ -11,7 +11,7 @@ import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-cl
 import { stopGenerate } from '../../js/streaming.js';
 import {
   createSettingsBag, rowThinking, rowModel, unrepresentableNote,
-  droppedNote, defaultDepthIsOff, defaultOnDepthLevel, documentScopeNote, PARAM_META,
+  droppedNote, defaultDepthIsOff, defaultOnDepthLevel, isOffDepth, documentScopeNote, PARAM_META,
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { createPresetBar, paintPresetChip } from '../../js/preset-bar.js';
@@ -473,7 +473,7 @@ function buildSkeleton(ctx) {
       s.settingsBag.set('enable_thinking', false);
     } else if (defaultDepthIsOff(thinking, rowDefaults)) {
       s.settingsBag.setMany({ enable_thinking: true, reasoning_effort: defaultOnDepthLevel(thinking) });
-    } else if (s.settingsBag.thinkingChoice(thinking) === 'off' && s.settingsBag.get('enable_thinking') !== false) {
+    } else if (isOffDepth(thinking, s.settingsBag.get('reasoning_effort'))) {
       s.settingsBag.setMany({ enable_thinking: true, reasoning_effort: null });
     } else {
       s.settingsBag.set('enable_thinking', true);
@@ -1043,14 +1043,24 @@ async function previewNextPrompt(ctx) {
   const convId = s.activeId;
   const model = s.modelSelect.value;
   const current = () => ctx.alive && s.activeId === convId && s.modelSelect.value === model;
+  const stagedMedia = {
+    images: s.pendingImages.length,
+    audio: s.pendingAudio.length,
+    video: (s.pendingVideo ?? []).length,
+  };
   try {
+    await Promise.all([
+      s.promptSection?.flush?.(),
+      s.paramsBinder?.flush?.(),
+    ]);
+    if (!current()) return;
     const body = await api.previewPrompt(convId, {
       mode: 'append',
       user_content: draft || undefined,
       overrides: { model, ...s.settingsBag.samplerParams(currentModel(ctx)) },
     });
     if (!current()) return;
-    paintPromptPreview(host, body, close);
+    paintPromptPreview(host, body, close, { stagedMedia });
   } catch (err) {
     if (current()) paintPromptPreviewError(host, err.message, close);
   }
@@ -1302,9 +1312,9 @@ async function newConversation(ctx) {
   const s = ctx.state;
   if (s.newInFlight) return;
   s.newInFlight = true;
-  clearPendingAttachments(ctx);
+  const draft = !s.activeId;
+  if (!draft) clearPendingAttachments(ctx);
   try {
-    const draft = !s.activeId;
     const preset = s.presetBar.presetForNewDoc();
     const conv = await api.createConversation({
       title: 'New conversation',
@@ -1319,7 +1329,7 @@ async function newConversation(ctx) {
     if (!ctx.alive) return;
     writeDraftPrompt(null);
     s.conversations.unshift(conv);
-    await selectConversation(ctx, conv.id);
+    await selectConversation(ctx, conv.id, { preserveAttachments: draft });
     s.rootEl.classList.remove('chat--convs-open');
     s.textarea.focus();
   } catch (err) {
@@ -1406,7 +1416,7 @@ async function cloneConversation(ctx, convId) {
   }
 }
 
-async function selectConversation(ctx, convId) {
+async function selectConversation(ctx, convId, { preserveAttachments = false } = {}) {
   const s = ctx.state;
   if (s.activeId === convId && s.messages.length) return;
   const leaving = s.stream?.launched
@@ -1429,7 +1439,7 @@ async function selectConversation(ctx, convId) {
   s.editingId = null;
   s.orphanEditorId = null;
   s.msgNodes = new Map();
-  clearPendingAttachments(ctx);
+  if (!preserveAttachments) clearPendingAttachments(ctx);
   closePromptPreview(ctx);
   clearSwitchWarning(ctx);
   showStatus(ctx, '');

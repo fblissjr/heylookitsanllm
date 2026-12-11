@@ -11,20 +11,36 @@ export function createDocumentWriter({ update, onError }) {
   // The PUT chain, owned here rather than parked on a page's state object.
   // Serialising writes is what stops an older value landing after a newer one.
   let chain = null;
+  let activeCtrl = null;
 
   return {
     // Write the document's system prompt.
     //
     // A hide-time flush (`keepalive`) cannot wait its turn: the page may be
     // unloading, and a request still queued behind an in-flight PUT is never
-    // sent at all. Dispatch it NOW -- keepalive is what lets it outlive the
-    // document -- and make the chain wait on it instead. It carries the newest
-    // value, so landing ahead of an older in-flight PUT is the right order,
-    // not a race.
+    // sent at all. Abort any in-flight non-keepalive PUT first so the older
+    // write cannot race and overwrite the newer keepalive value, then dispatch
+    // the keepalive PUT immediately.
     putSystemPrompt(docId, value, { keepalive = false } = {}) {
-      const put = () => update(docId, { system_prompt: value }, { keepalive });
+      if (keepalive && activeCtrl) {
+        activeCtrl.abort();
+        activeCtrl = null;
+      }
+      const put = () => {
+        if (keepalive) return update(docId, { system_prompt: value }, { keepalive: true });
+        const ctrl = new AbortController();
+        activeCtrl = ctrl;
+        return Promise.resolve(
+          update(docId, { system_prompt: value }, { keepalive: false, signal: ctrl.signal }),
+        ).finally(() => {
+          if (activeCtrl === ctrl) activeCtrl = null;
+        });
+      };
       const next = keepalive ? put() : (chain ?? Promise.resolve()).then(put);
-      chain = next.catch((err) => onError(`System prompt save failed: ${err.message}`));
+      chain = next.catch((err) => {
+        if (err?.name === 'AbortError') return;
+        onError(`System prompt save failed: ${err.message}`);
+      });
       // Handed back so a caller can AWAIT the write. Already `.catch`ed, so it
       // settles rather than rejecting -- a failed save must not stop a send.
       return chain;
