@@ -17,7 +17,7 @@ This file is part of AGENTS.md for any loop run. Where it and a loop prompt disa
 |---|---|
 | Status and the handoff | `docs/project/CURRENT.md` |
 | Plans and design records | `docs/project/`, `docs/architecture/` |
-| Backlog | `docs/project/TODO.md` |
+| Backlog | `docs/project/TODO.md`, and `docs/project/BACKLOG.md` for older open items |
 | Settled decisions and their reasons | AGENTS.md, `.claude/rules/`, `docs/architecture/sharp_edges.md` |
 | Sharp edges and incident history | `docs/architecture/sharp_edges.md`, `docs/architecture/postmortems/` |
 | The owner's files (read fresh, never edit) | `VISION.md`, `PRODUCT.md` (before any UI work), the owner's answers in `internal/claude/improve/answers.md` (created by the owner when there are any) |

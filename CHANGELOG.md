@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.396] - 2026-12-11
+
+Docs and comments only; no behaviour change.
+- **`TODO.md` split** (`docs/project/{TODO,BACKLOG,CURRENT}.md`, `AGENTS.md`, `docs/{loops,README}.md`). Every section dated 2026-10-05 or earlier, and the P2/P3 lists, moved unchanged to `docs/project/BACKLOG.md`, which sessions search before starting work in an area rather than read at start. Every original line is in one of the two files; the one edit marks a pointer to the archived `CURRENT.md` handoff. Item 1.3 (`mlx >= 0.32.5`) gained a status line: `uv.lock` resolves 0.32.5 from PyPI and `build_mlx.py` was verified at v2.0.367; adopting the upstream kernels is still open.
+- **The owner's machine models out of tracked files** (`apps/{optloop-lib,steering-lab}`, `docs/`, `model.heylook.example.toml`, `scripts/`, code comments in `config.py`, `ram_fit.py`, `mlx_pipeline.py`, `llama_server_provider.py`, and three unit tests). Chip and product names that described the owner's hosts became neutral ("the owner's host", "a larger primary and a smaller worker"); benchmark write-ups point to local notes for the hardware. A bare memory size stays only in three comments that use it as a generic worked example. Not swept: old `CHANGELOG.md` entries and `docs/project/plan_distributed_inference.md`, which is written around the two machines.
+
 ## [2.0.395] - 2026-12-11
 
 Docs only (`AGENTS.md`, `docs/project/CURRENT.md`, `.claude/rules/{frontend,gguf}.md`):

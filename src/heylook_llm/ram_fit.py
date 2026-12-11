@@ -118,7 +118,7 @@ def reclaimable_gb() -> Optional[float]:
 THIN_HEADROOM_GB = 24.0
 
 # What a suggested wired limit must leave for the OS and everything that is
-# not the model. 192 GiB minus this is the most the suggestion will ask for.
+# not the model. Total RAM minus this is the most the suggestion will ask for.
 OS_RESERVE_GB = 12.0
 
 
@@ -153,7 +153,7 @@ def usable_gb() -> float:
 def sysctl_wired_limit_mb() -> Optional[int]:
     """`iogpu.wired_limit_mb`, the SYSTEM-wide GPU wired ceiling.
 
-    0 means "OS default" (~84% of total on a 192 GiB M2 Ultra). The only
+    0 means "OS default" (~84% of total on a 192 GiB machine). The only
     lever that RAISES the Metal working set; heylook's own
     ``mx.set_wired_limit`` consumes that budget, it does not enlarge it,
     and it has no effect on a llama-server subprocess. None if unreadable.

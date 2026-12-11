@@ -692,7 +692,7 @@ class LlamaServerProvider(BaseProvider):
     LLAMA_DEFAULT_CACHE_RAM_MIB = 8192
     LLAMA_DEFAULT_CTX_CHECKPOINTS = 32
     LLAMA_DEFAULT_CHECKPOINT_MIN_STEP = 8192
-    # heylook's auto prompt-cache defaults for 192 GB unified memory:
+    # heylook's auto prompt-cache defaults for large unified memory:
     # - 256-token checkpoint spacing on hybrid/recurrent and sliding-window
     #   models so turn edits/regenerations do not lose checkpoints within
     #   8192 tokens of an earlier turn;

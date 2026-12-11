@@ -23,7 +23,8 @@ at the time, not current status.
   - retiring the custom kernels that `mx.fast.gated_delta_update` and newer MLX
     builds cover, only after `scripts/perf_ab.py` and `scripts/chain_probe.py`
     have run on both;
-  - triage of the TODO.md sections dated before the 2026-10-30 roadmap.
+  - triage of [BACKLOG.md](./BACKLOG.md), the TODO sections dated 2026-10-05 and
+    earlier, moved unchanged on 2026-12-11.
 - Overdue: `tests/smoke/` on the mlx-text and gguf arms (row below).
 - Known open since v2.0.393 (`sharp_edges.md`, Worker routers): stopping an
   audio or CoreAI worker still holds the router's state lock while the old

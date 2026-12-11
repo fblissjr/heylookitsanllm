@@ -4,7 +4,7 @@ Combines the proven distributed mechanisms from upstream `mlx` and `mlx-lm`
 (`muse_spark.py`, `qwen3_5.py`, `pipeline.py`) with non-invasive in-place layer
 wrapping so any `mlx-vlm` model (text or vision, full-attention or hybrid
 Gated DeltaNet) can split its decoder layers asymmetrically across two or more
-Macs (e.g. 80/20 across a 192 GB M2 Ultra and a 48 GB M4 Pro):
+Macs (e.g. 80/20 across a larger and a smaller Mac):
 
 1. `MLX_METAL_FAST_SYNCH=1` (`enable_fast_metal_synch`): switches Metal
    cross-stream fences (`mlx/backend/metal/fence.cpp`) from `MTLSharedEvent`
@@ -1557,7 +1557,7 @@ def apply_asymmetric_pipeline(
     ratios: Sequence[float] = (0.8, 0.2),
 ) -> PipelineAssignment:
     """Partition `model`'s decoder layers in-place across `group` according to
-    `ratios` (e.g. `(0.8, 0.2)` for 192 GB M2 Ultra + 48 GB M4 Pro).
+    `ratios` (e.g. `(0.8, 0.2)` for a larger primary and a smaller worker).
 
     Call this *before* `mx.eval(model.parameters())` when loading lazily so
     off-rank layer weights are dereferenced prior to Metal buffer evaluation.

@@ -1,5 +1,5 @@
 # Eval configuration for the library-level inference optimization loop.
-# Target hardware: Mac Studio M2 Ultra, 192GB unified memory.
+# Target hardware: the owner's Apple Silicon host (its specs are in local notes, not tracked).
 # This file is OFF-LIMITS to the optimizer agent.
 
 [bench]

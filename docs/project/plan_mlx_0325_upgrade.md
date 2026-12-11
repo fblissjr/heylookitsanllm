@@ -25,7 +25,7 @@ Related backlog: [TODO.md](./TODO.md) Track 1.3 & Gemma 4 parked items (`#2b`, `
 
 ### 2.2 `mlx#4719` (merged `2026-10-19`): `float16` `head_dim=256` `TK=1` SDPA Vector Kernel on M1/M2
 
-- Adds a `TK=1` fallback route in Metal SDPA for `float16` `head_dim=256` on M1/M2 where larger threadgroups hit device limits (`Qwen3.8 27B`, M1/M2 Ultra). Relevant primarily to `float16` inputs; verify M2 Ultra parity alongside `#4723`.
+- Adds a `TK=1` fallback route in Metal SDPA for `float16` `head_dim=256` on M1/M2 where larger threadgroups hit device limits (`Qwen3.8 27B`, M1/M2-generation GPUs). Relevant primarily to `float16` inputs; verify parity on the host alongside `#4723`.
 
 ### 2.3 `mlx#4723` (merged `2026-10-25`): `sdpa_split` for Multi-Token Speculative Verification (`#4808` Closed Non-Bug)
 
@@ -44,7 +44,7 @@ Related backlog: [TODO.md](./TODO.md) Track 1.3 & Gemma 4 parked items (`#2b`, `
 
 - **`#4787` (`affine qmv_mma` for 3-16 rows)**: `use_qmv_mma` skips Ultra dies (`d.get_architecture().back() == 'd'`).
 - **Upstream Metal PRs evaluated via `scripts/build_mlx.py --pr`**:
-  - **`ml-explore/mlx#4890`** (merged `2026-11-21`): *[Metal] Use affine qmv_mma on M1 and M2 Ultra from 4 rows* -- directly targets M2 Ultra speculative verification (`N >= 4`) across all quantized linear projections (`q/k/v/o`, `gate/up/down`, LM head); benchmark on M2 Ultra with and without `gemma4_runtime._hoisted_8bit_qmv_kernel` before changing Ultra defaults.
+  - **`ml-explore/mlx#4890`** (merged `2026-11-21`): (Metal: affine `qmv_mma` from 4 rows on M1/M2-generation GPUs) -- targets the host's GPU class for speculative verification (`N >= 4`) across all quantized linear projections (`q/k/v/o`, `gate/up/down`, LM head); benchmark on the host with and without `gemma4_runtime._hoisted_8bit_qmv_kernel` before changing those defaults.
   - **`ml-explore/mlx#4826`** (closed unmerged `2026-11-23`): *[Metal] Use 64x64 tiles for large affine QMM* -- declined upstream for binary-size/heuristic maintenance cost and later conflicted with `quantized.cpp` changes on `main`; removed from `RECOMMENDED_MLX_PRS` in `v2.0.352`.
   - **`ml-explore/mlx#4893`** (open): *Use fused SDPA for causal head_dim 256 with 512 to 1023 query rows* -- targets `Qwen3.8 27B` mid-length prefill chunks.
 

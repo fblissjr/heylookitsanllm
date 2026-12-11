@@ -750,12 +750,12 @@ class MLXModelConfig(BaseModel):
             "file and no config at all."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD})
     # Asymmetric distributed pipeline split ratios across MLX ranks (e.g.
-    # [0.8, 0.2] for a 192 GB M2 Ultra + 48 GB M4 Pro).
+    # [0.8, 0.2] for a larger primary and a smaller worker).
     pipeline_ratios: Optional[List[float]] = Field(
         default=None,
         description=(
             "Per-rank decoder layer split ratios for distributed MLX pipeline "
-            "parallelism (e.g. `[0.8, 0.2]` across a 192 GB primary and 48 GB "
+            "parallelism (e.g. `[0.8, 0.2]` across a larger primary and a smaller "
             "worker). Unset = single-node unless `mx.distributed.init().size() > 1`, "
             "in which case `[0.8, 0.2]` is used for a 2-rank group."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
@@ -1313,7 +1313,7 @@ class GGUFModelConfig(BaseModel):
                            "ui": "advanced"},
     )
     # Draft-model GPU offload (-ngld). Its own knob because the pair can exceed
-    # the GPU budget when the target alone does not: on a 192 GiB M2 Ultra the
+    # the GPU budget when the target alone does not: on a 192 GiB machine the
     # Metal residency recommendation is ~161 GiB, so a 144 GiB target plus a
     # 10 GiB drafter is over it while either alone is under. `0` keeps the
     # drafter off the GPU. None = inherit llama-server's own default.

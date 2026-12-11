@@ -16,10 +16,10 @@ Connect a Thunderbolt 4 or Thunderbolt 5 cable between the primary Mac (Rank 0 /
 Assign static `/24` IPv4 addresses on the `Thunderbolt Bridge` interface (`bridge0`) so discovery does not depend on mDNS or link-local addressing:
 
 ```bash
-# On the primary Mac (e.g., Mac Studio):
+# On the primary Mac:
 sudo networksetup -setmanual "Thunderbolt Bridge" <primary-ip> 255.255.255.0
 
-# On the secondary Mac (e.g., MacBook Pro):
+# On the secondary Mac:
 sudo networksetup -setmanual "Thunderbolt Bridge" <worker-ip> 255.255.255.0
 ```
 

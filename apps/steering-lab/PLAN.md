@@ -19,7 +19,7 @@ If any operator or vector pack eventually earns a place in daily chat, its `.saf
    - **`3:1` Gated DeltaNet (`48`) + Full-Attention (`16`) hybrid (`L00..L63`):** Probes where concepts actually live across layer depths and layer types (GDN recurrent state vs. FA layers vs. terminal `L63`).
    - **Native `<think>` + `content` phases:** Splits inner reasoning from visible answers (e.g., cold rigorous `<think>` with stylized `content`, or vice versa).
    - **Native Vision (`<|image_pad|>` tokens):** Enables VLM Dual-Lock experiments — masking interventions strictly to visual patch tokens, prompt text tokens, `<think>` tokens, or visible `content` tokens.
-   - **Fast 8-bit + MTP execution:** Practical for live multi-arm sweeps and interactive token-level microscopy on 192 GB unified RAM.
+   - **Fast 8-bit + MTP execution:** Practical for live multi-arm sweeps and interactive token-level microscopy on a large-memory host.
 
 ---
 

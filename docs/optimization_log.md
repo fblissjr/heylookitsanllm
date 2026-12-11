@@ -30,7 +30,7 @@ via direct library calls and remain valid for optloop-lib comparisons.
 | 2026-07-07 | gemma-4-31b-it-8bit-mlx (VLM) | 15.3 | 1428.4 | 167.5 | 33.3 | FIRST real-vision baseline. mlx-vlm 0.6.5/mlx-lm 0.31.3; 14 prompts (2 text + 3 synthetic + 9 real photos), avg vision-encode 1592ms. Dense = bandwidth-bound. |
 | 2026-07-07 | gemma-4-26b-a4b-it-8bit-mlx (VLM) | 48.1 | 483.4 | 494.7 | 27.3 | Same suite/date. MoE (~4B active): 3.1x faster decode + 3x faster vision-encode (524ms) than the dense 31B despite similar total params -- dispatch-bound, not bandwidth-bound. |
 
-## Performance Ceilings (M2 Ultra 192GB, ~800 GB/s bandwidth)
+## Performance Ceilings (the owner's host; its bandwidth figure is in local notes)
 
 - Gemma-3-27B bf16 (~54GB): theoretical max = 14.8 gen_tps. Current 11.7 = 79%
 - Qwen3.5-27B mxfp8 (~27.5GB): theoretical max = 29.1 gen_tps. Current 21.0 = 72%
@@ -72,7 +72,7 @@ Findings:
   CANNOT certify a speculative run; spec-decode needs a distributional/quality
   gate instead.
 - **Verdict:** classic 1B->27B draft speculative decoding does not beat plain
-  decode on this bandwidth-bound bf16 target on M2 Ultra (11.7 gen_tps = 79% of
+  decode on this bandwidth-bound bf16 target on the owner's host (11.7 gen_tps = 79% of
   the ~14.8 bandwidth ceiling -- little headroom for a draft to exploit). It can
   help short-generation/short-context calls at num_draft>=4. This matches the
   Direction thesis: the real decode win is verification-based decoding
@@ -150,4 +150,4 @@ mechanism but baselines were recorded WITH patches active, so no before/after de
 - mx.compile on decode step
 - Shape bucketing for variable-length prefill
 - Custom Metal kernels for fused attention
-- KV cache memory layout optimization for M2 Ultra bandwidth characteristics
+- KV cache memory layout optimization for the host's bandwidth characteristics

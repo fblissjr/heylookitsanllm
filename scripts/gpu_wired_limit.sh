@@ -3,7 +3,7 @@
 #
 # `iogpu.wired_limit_mb` is the SYSTEM ceiling on GPU-wired memory. At its OS
 # default (0) Metal reports a recommended working set of roughly 84% of RAM on
-# a 192 GiB M2 Ultra (~161 GiB), and that number is what both engines size
+# a 192 GiB machine (~161 GiB), and that number is what both engines size
 # against: MLX refuses above it (heylook's mx.set_wired_limit is set TO it)
 # and llama-server's --fit shrinks unset arguments (context first) to stay
 # under it. A 145 GiB model at a 1M-token context lives inside the last

@@ -270,7 +270,7 @@ Before v1.31.3, KV quantization triggered on an absolute weight-size
 threshold (`>13GB` -> 8-bit KV; `>30GB` -> also `max_kv_size = 2048`).
 This is wrong on any machine whose unified memory isn't implicitly
 assumed by the threshold: a 40GB model is "large" on a 64GB laptop and
-trivial on a 192GB Studio. On a 192GB machine, this threshold had
+trivial on a large-memory host. On the owner's host, this threshold had
 auto-quantized the KV cache for 11 of 14 configured models, 6 of which
 also carried the 2048 cap -- silently, because both defaults were applied
 at import with no user-visible warning.

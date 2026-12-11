@@ -35,7 +35,7 @@ Model paths resolve in this order: CLI arg > `bench_config.toml` model id > the 
 ## Prerequisites
 
 ### Hardware
-- Apple Silicon Mac (MLX requires Metal). Target hardware for the shipped configs: Mac Studio M2 Ultra, 192GB unified memory.
+- Apple Silicon Mac (MLX requires Metal). The shipped configs were tuned on the owner's host; retune them for yours.
 - 64GB+ unified memory recommended for the default 27B bench models (~30GB peak).
 
 ### Software
@@ -237,7 +237,7 @@ For autoregressive text generation, each token requires reading all model weight
 max_gen_tps = memory_bandwidth / model_size_bytes
 ```
 
-For M2 Ultra (192GB, ~800 GB/s bandwidth):
+For the shipped configs' target host:
 
 | Model | Size | Theoretical Max | Typical Baseline | Utilization |
 |-------|------|-----------------|------------------|-------------|

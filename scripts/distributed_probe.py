@@ -268,7 +268,7 @@ def cmd_gguf_rpc(args: argparse.Namespace) -> int:
     fit_single = fit_for_config(single_cfg, hard_working_set=False)
     fit_dist = fit_for_config(dist_cfg, hard_working_set=False)
 
-    print("[1/3] Local Memory Fit Comparison (Mac Studio primary):")
+    print("[1/3] Local Memory Fit Comparison (primary):")
     print(
         f"  Single-node:  weights={fit_single.weights_gb:.2f} GiB | "
         f"kv_headroom={fit_single.kv_headroom_gb or 0.0:.2f} GiB | verdict={fit_single.verdict.upper()}"

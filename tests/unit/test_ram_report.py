@@ -27,7 +27,7 @@ from heylook_llm import ram_fit as ram_report
 GB = 1024 ** 3
 
 # Real `vm_stat` output shape, trimmed. Values are the ones measured on the
-# 192 GiB M2 Ultra right after a 127 GiB model unloaded -- the state in which
+# owner's host right after a 127 GiB model unloaded -- the state in which
 # the old free+inactive figure wrongly refused a 138 GiB load.
 _VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                  131072.

@@ -52,7 +52,7 @@ on, and both of these found checks that could not.
 - [project/plan_2026-07.md](./project/plan_2026-07.md) -- the phased roadmap (0-7; Phase 0 is the
   decisions block, and the 2026-07-28 re-plan re-cut Phases 1-5 into Waves 1-5)
 - [project/CURRENT.md](./project/CURRENT.md) -- graded done/left status
-- [project/TODO.md](./project/TODO.md) -- backlog
+- [project/TODO.md](./project/TODO.md) -- backlog; older open items in [project/BACKLOG.md](./project/BACKLOG.md)
 - [project/frontend_open_bugs.md](./project/frontend_open_bugs.md) -- open frontend
   defects from the 2026-11-24 review, each with its location, status and smallest fix
 - [project/plan_engine_coverage.md](./project/plan_engine_coverage.md) -- why
@@ -79,7 +79,7 @@ on, and both of these found checks that could not.
   the tree, the smoke standard the repo already sets, the changelog, and the
   parallel-session protocol. Explicitly ends rather than becoming a programme.
 - [project/plan_distributed_inference.md](./project/plan_distributed_inference.md) --
-  PROPOSED: joining the M2 Ultra (192 GB) and M4 Pro (48 GB) over Thunderbolt
+  PROPOSED: joining two Macs over Thunderbolt
   via `llama.cpp` `ggml-rpc` (`--rpc` + `--tensor-split`) and model-agnostic
   asymmetric MLX pipeline parallelism (`inner.layers` boundary wrappers +
   selective `.safetensors` loading).

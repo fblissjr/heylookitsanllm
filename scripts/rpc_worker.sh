@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start the llama.cpp ggml-rpc worker daemon (`ggml-rpc-server`) on a peer Mac
-# (e.g. MacBook Pro M4 Pro over Thunderbolt Bridge).
+# (e.g. a second Mac over Thunderbolt Bridge).
 #
 # Usage:
 #   scripts/rpc_worker.sh [--host <worker-ip>] [--port 50052] [--no-cache]

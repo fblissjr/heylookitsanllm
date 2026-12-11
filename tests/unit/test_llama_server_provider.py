@@ -1499,7 +1499,7 @@ def test_a_drafter_load_failure_costs_one_retry_not_the_model(monkeypatch, draft
 
 
 def test_flash_attn_is_on_unless_set_and_the_report_says_what_the_spawn_did():
-    """Unset flash_attn is ON (owner, 2026-10-24; perf_ab verified on M2 Ultra).
+    """Unset flash_attn is ON (owner, 2026-10-24; perf_ab verified on the owner's host).
     The spawn's argv and the row come from one decision, so they cannot
     disagree. An explicit `auto` is llama-server's to resolve; the row shows
     what it resolved to, read from its log. `setting.auto` always carries the

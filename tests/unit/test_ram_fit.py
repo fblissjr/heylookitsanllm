@@ -399,7 +399,7 @@ class TestSizing:
             mp,
             "probe_worker_ceilings",
             lambda _peers, **kw: {
-                "device": "Apple M4 Pro",
+                "device": "Apple GPU",
                 "working_set_gb": 36.0,
                 "max_buffer_gb": 24.0,
                 "reclaimable_gb": 40.0,
@@ -411,7 +411,7 @@ class TestSizing:
         assert w_line.verdict == "pass"
         assert w_line.need_gb == pytest.approx(24.0)
         assert w_line.have_gb == pytest.approx(36.0)
-        assert any("worker Apple M4 Pro: 36.0 GiB working set" in n for n in r_pass.sizing_notes)
+        assert any("worker Apple GPU: 36.0 GiB working set" in n for n in r_pass.sizing_notes)
 
         # 2. Worker only has 16 GiB working set -> 24 GiB > 16 GiB -> fail!
         monkeypatch.setattr(

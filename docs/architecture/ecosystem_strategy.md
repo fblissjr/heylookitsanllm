@@ -34,7 +34,7 @@ The distilled message to any session working on performance right now:
 
 **Posture: the Python MLX stack is the right rail, but treat it as maintenance-mode infrastructure, not a living upstream.** mlx-lm is release-starved (20+ unreleased commits, 259 open PRs, HF quietly co-maintaining) while Apple's feature frontier ships in mlx-swift-lm. So the operating rules are: SHA-pin rather than wait for PyPI releases, check the open-PR backlog before writing any workaround, and expect new capabilities (spec decoding especially) to arrive via sidecar packages like dflash-mlx — never via an mlx-lm release.
 
-**For perf work specifically, the ordering logic is:** fix measurement first (the recorded numbers are quantized and queue-inflated — optimizing against them is theater), then the dormant draft-model path (biggest lossless win, already wired, text-only), then prefix-cache hit-rate (attacks MLX's real weakness on our prefix-heavy workloads), then memory-budget admission and batched decode (the 192GB box is underscheduled). Everything else stays evidence-gated. And keep the two regimes separate: the VLM pre-filled-cache path is incompatible with both radix and speculative prefill, so vision perf lives in the feature cache, not decode tricks.
+**For perf work specifically, the ordering logic is:** fix measurement first (the recorded numbers are quantized and queue-inflated — optimizing against them is theater), then the dormant draft-model path (biggest lossless win, already wired, text-only), then prefix-cache hit-rate (attacks MLX's real weakness on our prefix-heavy workloads), then memory-budget admission and batched decode (the host is underscheduled). Everything else stays evidence-gated. And keep the two regimes separate: the VLM pre-filled-cache path is incompatible with both radix and speculative prefill, so vision perf lives in the feature cache, not decode tricks.
 
 **The one invariant worth protecting above all: `run_generation()` as the single chokepoint and the provider seam in config.py.** That seam is why none of this ecosystem turbulence forces a rewrite — it converts backend risk into a config entry, whether the future is a DFlash sidecar, a Swift shim, or llama-server for coverage gaps.
 
@@ -47,7 +47,7 @@ The doc also carries the tripwires (next `mlx` core wheel is the load-bearing si
   Foundation Models framework (open-sourcing "later this summer"), Metal 4
   support, RDMA-over-Thunderbolt. M5 GPU Neural Accelerators are hardware
   co-designed for MLX compute patterns (~4x TTFT vs M4 — note: does NOT reach
-  our M2 Ultra). NVIDIA contributes NVFP4 + CUDA-backend work.
+  our host). NVIDIA contributes NVFP4 + CUDA-backend work.
 - **Awni Hannun left Apple 2026-02-27 (→ Anthropic).** Team remains:
   angeloskath, davidkoski, jagrit06, Cheng Zhao, Ronan Collobert.
 - **mlx-lm (Python) is in maintenance mode, not abandoned.** Last release
@@ -122,7 +122,7 @@ The doc also carries the tripwires (next `mlx` core wheel is the load-bearing si
      our workloads (agents, RLM, shared system prompts) are prefix-heavy.
      Extends existing machinery; SSD persistence tier only with evidence of
      re-prefill pain from request_events.jsonl.
-  3. *Memory-budget admission + batched decode.* 192GB box, max_loaded_models
+  3. *Memory-budget admission + batched decode.* Large-memory host, max_loaded_models
      is count-based; evolve to fits-in-budget. Batched decode for homogeneous
      same-model traffic (ComfyUI captioning). Note upstream `batch_generate`
      on main now returns logprobs/token_ids (unreleased — SHA pin to use it).

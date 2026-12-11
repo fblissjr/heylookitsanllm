@@ -665,7 +665,7 @@ scaffold; positions skipped only 4 leading tokens where the reference implementa
   gemma-2-2b lens/oracle set + README remain, pending a future gemma real-weights parity gate; the
   repo's `.gitignore` had committed merge-conflict markers, now resolved.
 
-**Upstream mlx-lm GDN differentiability (measured 2026-07-12 on the M2 Ultra, isolated venvs;
+**Upstream mlx-lm GDN differentiability (measured 2026-07-12 on the owner's host, isolated venvs;
 baseline `main@15b522f`, PR#1389@`6fc3a29`, PR#1217@`29706ad`, mlx 0.32.0).**
 - PR #1389 (chunk-parallel differentiable gated-delta ops) and PR #1217 (Metal VJP kernel for
   `gated_delta_update` + a `training=` kwarg) are BOTH numerically correct: three-way

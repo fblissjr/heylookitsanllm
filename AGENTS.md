@@ -15,7 +15,7 @@ model), and a vanilla-JS frontend (`frontend/`, served at `/`).
 
 - [VISION.md](./VISION.md): what the project is for. It breaks ties when a design choice is unclear; it carries no status and no plan. A change that conflicts with it is raised with the owner before it is built, naming the principle; the vision changes by an explicit edit, never by drift.
 - [docs/wiki/](./docs/wiki/README.md): how the system works end to end. Start here to learn a subsystem.
-- [docs/project/CURRENT.md](./docs/project/CURRENT.md) and [TODO.md](./docs/project/TODO.md): status and backlog. Read before starting.
+- [docs/project/CURRENT.md](./docs/project/CURRENT.md) and [TODO.md](./docs/project/TODO.md): status and backlog. Read before starting. Older open items are in [BACKLOG.md](./docs/project/BACKLOG.md): not read at start, searched before starting work in an area.
 - [docs/architecture/sharp_edges.md](./docs/architecture/sharp_edges.md): why each rule here and in `.claude/rules/` exists. Read an area's section before changing it, and the [postmortems](./docs/architecture/postmortems/) before touching providers.
 - [docs/frontend_v3_spec.md](./docs/frontend_v3_spec.md) §4: the authoritative API contract.
 - Loops (`/improve`, `/optimize`, `/design-scoreboard`): [docs/loops.md](./docs/loops.md) holds this repo's North star, Where things live, How to work, Other sessions, Measurement, Reporting and Loop state sections. It counts as part of this file; read it before any loop run.

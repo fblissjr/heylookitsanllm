@@ -495,7 +495,7 @@ probe), and `null` on `/reload` resets to the default.
 
 llama-server's built-in prompt-cache defaults (`cache_ram_mib = 8192`,
 `checkpoint_min_step = 8192`, `n_cache_reuse = 0` in `common/common.h`) are
-tuned for smaller machines and cause three silent misses on 192 GB unified
+tuned for smaller machines and cause three silent misses on large unified
 memory:
 
 1. **Host-RAM prompt cache (`-cram`, `cache_ram_mb`).** `server_prompt_cache::alloc`

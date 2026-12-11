@@ -6,7 +6,7 @@ Benchmark protocol for mlx-lm and mlx-vlm fork experiments. Fork repos are clone
 
 This is first a MANUAL benchmark tool (run a bench, make a change, run it again, keep or revert); the agent-driven loop below is an optional way to drive it. Orientation and honesty constraints: `CLAUDE.md` in this directory.
 
-Target hardware: Mac Studio M2 Ultra, 192GB unified memory.
+Target hardware: the owner's Apple Silicon host (its specs are in local notes, not tracked).
 
 > **Agent invocation**: Use `/optloop-lib <run-tag>` in Claude Code. The skill handles setup,
 > pre-flight reads, and references loading automatically. This file is the human-readable

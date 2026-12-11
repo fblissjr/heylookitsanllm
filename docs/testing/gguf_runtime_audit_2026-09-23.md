@@ -2,8 +2,8 @@
 
 **A dated record, not a living document.** Investigated on 2026-09-23, against
 heylook `2edeb2a` (v2.0.64) and llama.cpp `4e416ee73` (build 11138, the
-canonical build from `scripts/build_llama.py --rev master`), on an M2 Ultra
-with 192 GB running macOS 27.0 and Xcode 27.0. The llama.cpp source read was
+canonical build from `scripts/build_llama.py --rev master`), on the owner's host
+(hardware in local notes) running macOS 27.0 and Xcode 27.0. The llama.cpp source read was
 `42916d83f`; `git log 4e416ee73..42916d83f -- ggml/ tools/` touches nothing
 this record depends on.
 
@@ -54,7 +54,7 @@ checkpoint event are trace-level: vision encode time is the gap between the
 - **bf16.** Detected at runtime and on for apple8; `GGML_METAL_USE_BF16` was
   removed upstream (#15995) and must not be re-added.
 - **Metal tensor API / "neural accelerators".** Gated to M5 and A19 or newer
-  by GPU name. Upstream's comment records the M2 Ultra as slower with it
+  by GPU name. Upstream's comment records this host's GPU class as slower with it
   forced on (`GGML_METAL_TENSOR_ENABLE=1`).
 - **CPU flags.** `GGML_NATIVE` reaches only the `ggml-cpu` target. The
   compiled-in options for CPU-resident work (`GGML_LLAMAFILE`,
@@ -71,8 +71,8 @@ checkpoint event are trace-level: vision encode time is the gap between the
     `MUL_MAT_ID` is not a BLAS op.
 - **Flash-attention tuning.** The Metal flash-attention decode tuning table
   was re-keyed from SKU to GPU family on the day of this record (#29075). The
-  M2 Ultra no longer has rows of its own, and uses rows pooled from the other
-  M2 chips. Unmeasured.
+  host's GPU no longer has rows of its own, and uses rows pooled from the rest
+  of its chip family. Unmeasured.
 - **Toolchain state.** No OS or Xcode updates pending; cmake, ninja and ccache
   current. After an Xcode or macOS update, `scripts/build_llama.py --rebuild`
   rebuilds the same commit with the new toolchain.
@@ -93,7 +93,7 @@ Memory bandwidth is the limit, not idle silicon.
 **Does not apply here:**
 
 - **ANE for LLMs.** Published ANE LLM work tops out around 8B and loses to the
-  GPU at every size tested. The one study measured on an M2 Ultra found the GPU
+  GPU at every size tested. The one study measured on this host's GPU class found the GPU
   several times faster on dense kernels.
 - **MLX.** Has no ANE backend, and the maintainers declined it (closed API).
 - **ANE for the vision encoder.** An mtmd Core ML backend exists only as a

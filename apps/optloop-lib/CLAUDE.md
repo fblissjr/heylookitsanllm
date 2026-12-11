@@ -17,7 +17,7 @@ in `repos/`).
 - `program.md` -- benchmark protocol and (optional) agent-driven loop.
 - `docs/optimization_log.md` (repo root) -- cross-session knowledge base:
   baselines, ceilings, what worked/failed. READ IT FIRST; update at
-  session end. Key prior findings: M2 Ultra ceilings put Gemma-3-27B bf16
+  session end. Key prior findings: the target host's ceilings put Gemma-3-27B bf16
   at 79% and Qwen3.5-27B mxfp8 at 72% of bandwidth-bound max; Python
   overhead is <0.1% of per-token time -- real gains require reducing GPU
   work, not Python tuning.
