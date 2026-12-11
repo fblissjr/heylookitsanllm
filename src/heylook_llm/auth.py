@@ -36,8 +36,8 @@ Accepted credentials (any one suffices):
 
 There are NO source-IP exemptions (loopback and LAN proxies forward external
 clients from ``127.0.0.1`` and LAN addresses). The ONLY unauthenticated routes
-when the key is set are ``EXEMPT_ROUTES``: ``/login``, the four static assets
-it loads, and ``/health`` (which returns only ``{"status": "ok"}``).
+when the key is set are ``EXEMPT_ROUTES``: ``/login``, the static assets it
+loads, and ``/health`` (which returns only ``{"status": "ok"}``).
 
 ``HEYLOOK_ADMIN_TOKEN`` (header ``X-Heylook-Admin-Token``) stays as an optional
 extra factor on admin routes plus ``/v1/data/clear`` and ``/v1/cache/clear``

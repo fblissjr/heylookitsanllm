@@ -166,12 +166,16 @@ class _PublicHTTPSConnection(urllib3.connection.HTTPSConnection):
         return _public_new_conn(self)
 
 
+# The ignores are urllib3's typing, not ours: its own HTTPConnection is not
+# assignable to its BaseHTTPConnection protocol under pyright (a Final
+# `default_socket_options` against the protocol's mutable one), so no subclass
+# is either. urllib3 makes the same assignment in connectionpool.py.
 class _PublicHTTPConnectionPool(urllib3.connectionpool.HTTPConnectionPool):
-    ConnectionCls = _PublicHTTPConnection
+    ConnectionCls = _PublicHTTPConnection  # pyright: ignore[reportAssignmentType]
 
 
 class _PublicHTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
-    ConnectionCls = _PublicHTTPSConnection
+    ConnectionCls = _PublicHTTPSConnection  # pyright: ignore[reportAssignmentType]
 
 
 class _PublicOnlyAdapter(requests.adapters.HTTPAdapter):

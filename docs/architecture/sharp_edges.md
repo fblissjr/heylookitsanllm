@@ -2952,10 +2952,14 @@ Two bugs compounded:
   `prosody`) whenever `prosody` or `prosody_end` is active on non-VoiceDesign
   models.
 - **Non-streaming `Base` ICL `speech_tokenizer.decode` transpose (`v2.0.351`)**:
-  upstream `generate_icl` passed `[B, Q, T]` codes directly to
-  `speech_tokenizer.decode`, which expects `[B, T, Q]` (unlike streaming
-  `decode_streaming`), corrupting `stream=False` ICL WAV synthesis until
-  transposed in `audio_runtime.py`.
+  heylook's own copy of the ICL loop (`_generate_icl_cached` in
+  `audio_runtime.py`) concatenated the `[B, Q, T]` reference codes onto the
+  generated codes without transposing them, while `speech_tokenizer.decode`
+  expects `[B, T, Q]` (unlike streaming `decode_streaming`), corrupting
+  `stream=False` ICL WAV synthesis until v2.0.351 transposed them. Upstream
+  mlx-audio's `generate_icl` transposes first, at the version heylook copied
+  (0.6.10): the bug was in the copy. When a copied upstream loop misbehaves,
+  diff it against upstream before blaming upstream.
 - **Keep `tts_eos` unsteered and cap decode horizon when `prosody` is active (`v2.0.373`)**:
   steering `tts_eos` (`out[:, -2:-1, :]`) during suffix prefill, keeping a long
   cubic decay horizon (`frames_per_text_token`), and leaving `max_tokens` at
@@ -3029,7 +3033,9 @@ slicing and sliding masks are stripped out of the traced graph (`v2.0.372`).
 Merging separate static-shape per-bucket functions (`seq_128`, `seq_256`,
 `seq_512`, `seq_1024`, `seq_2048`) into a single deduplicated CoreML
 Multi-Function MLProgram (`ct.utils.MultiFunctionDescriptor` +
-`ct.utils.save_multifunction`, built by `scripts/build_ane_embeddings.py`)
+`ct.utils.save_multifunction`, built by `scripts/build_ane_embeddings.py`;
+Apple's coreai-models EmbeddingGemma 2 export already did the same with static
+`len{L}_b{B}` functions in `b3376e2`, 2026-11-04, before `v2.0.372`)
 shares one FP16 weight blob on disk, keeps every function on the ANE with zero
 GPU or CPU fallback, omits the sliding-window band mask whenever `T <= 512`,
 and applies the exact inclusive `|i - j| <= 512` local-window mask on

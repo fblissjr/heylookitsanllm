@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.405] - 2026-12-11
+
+Polish from the 2026-12-11 review (`utils.py`, `auth.py`, `json_codec.py`, `sharp_edges.md`):
+- **Pyright is clean on `utils.py` again.** v2.0.391's public-only connection pools assign their connection classes to `ConnectionCls`, which Pyright rejects because urllib3's own `HTTPConnection` does not satisfy urllib3's `BaseHTTPConnection` protocol (a `Final` `default_socket_options`). The two assignments carry a narrow `reportAssignmentType` ignore with that reason. No runtime change.
+- **`auth.py` no longer counts the login page's exempt assets** ("four"; `EXEMPT_ROUTES` has six). It names the set instead.
+- **`json_codec` documents its one unguarded input:** non-string dict keys. Stdlib writes an int key as its string, so `{1: ..., "1": ...}` would encode a duplicate key; nothing builds such a dict, and a guard would walk every payload.
+- **`sharp_edges.md` attributions corrected.** The v2.0.351 ICL transpose bug was in heylook's own copy of the loop (`_generate_icl_cached`), not upstream `generate_icl`, which transposes first at the version copied. Apple's coreai-models exported EmbeddingGemma 2 as static per-length functions in one bundle (`b3376e2`, 2026-11-04) before `scripts/build_ane_embeddings.py` did.
+
+Verification: `tests/smoke/run.py --arm audio` passed 25/25 twice at v2.0.404 around a live unload of both audio models (`CURRENT.md` row), the first live run of v2.0.400's worker stop and CoreAI load counting.
+
 ## [2.0.404] - 2026-12-11
 
 MLX overlay wheel retention (`scripts/build_mlx.py`, `scripts/README.md`, `tests/unit/test_build_mlx.py`):

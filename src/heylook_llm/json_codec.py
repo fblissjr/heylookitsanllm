@@ -14,6 +14,10 @@ lines did not change with the swap:
   bare token ``NaN``, which is not JSON and breaks the browser's
   ``JSON.parse`` mid-stream.
 
+Dict keys must be strings. Stdlib writes an int key as its string, so
+``{1: ..., "1": ...}`` encodes a duplicate key (orjson raised instead). Nothing
+here builds such a dict, and guarding it would walk every payload.
+
 Decoding needs no wrapper: call ``json.loads`` directly (it takes str or bytes).
 """
 
