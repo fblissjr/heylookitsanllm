@@ -577,7 +577,6 @@ def generate_b1(
         mx.reset_peak_memory()
     started = time.perf_counter()
 
-    mlx_vlm_patches.install_gated_delta_packed_kernel()
     mlx_vlm_patches.install_mtp_single_row_fast_paths()
 
     data = {

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.399] - 2026-12-11
+
+Gated DeltaNet carries (`providers/common/mlx_vlm_patches.py`, `b1_runner.py`, `qwen3_5_runtime.py`, `docs/wiki/distributed_inference.md`):
+- **`PATCH_GDN_PACKED` is removed.** It replaced the shared `mlx_vlm.models.gated_delta.gated_delta_kernel`, which no registered MLX model calls: Qwen 3.5, 3.8 and 4 run `mlx_vlm.models.qwen3_5.gated_delta`, which has carried its own packed kernel since mlx-vlm `d13bd3cc`, and a real Qwen3.5 forward made zero calls into the patched function. Its contract test and the wiki section that described it as serving Qwen3.5 go with it. Evidence: `CURRENT.md`, the v2.0.398 verification rows.
+- **`HEYLOOK_GDN_PACKED_STATES=off`** leaves mlx-vlm's own `gated_delta_update_with_states` in place of heylook's packed with-states carry, read when the carry installs at model load. It exists so `perf_ab` can measure whether the carry still buys anything on MTP verify; unset keeps today's behaviour.
+
 ## [2.0.398] - 2026-12-11
 
 Measurement tooling for the MLX build and kernel retirement pass (`scripts/perf_ab.py`, `providers/common/gemma4_runtime.py`, `scripts/README.md`):

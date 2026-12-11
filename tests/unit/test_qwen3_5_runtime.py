@@ -59,6 +59,19 @@ def _tiny_qwen3_5_configs(*, num_layers: int = 4, hidden_size: int = 512, vocab_
 
 
 @pytest.mark.unit
+def test_packed_gdn_with_states_off_switch_leaves_upstream(monkeypatch):
+    """HEYLOOK_GDN_PACKED_STATES=off (the perf_ab arm) must not install the carry."""
+    from mlx_vlm.models.qwen3_5 import gated_delta as gd
+
+    current = gd.gated_delta_update_with_states
+    upstream = getattr(current, "_heylook_upstream", current)
+    monkeypatch.setattr(gd, "gated_delta_update_with_states", upstream)
+    monkeypatch.setenv(qwen3_5_runtime.ENV_GDN_PACKED_STATES, "off")
+    assert qwen3_5_runtime.install_qwen3_5_packed_gdn_with_states() is False
+    assert gd.gated_delta_update_with_states is upstream
+
+
+@pytest.mark.unit
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_packed_gdn_with_states_bit_exact_and_fallback():
     from mlx_vlm.models.qwen3_5 import gated_delta as gd

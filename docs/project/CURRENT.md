@@ -23,10 +23,11 @@ at the time, not current status.
   - the kernel pass ran at v2.0.398 on the rebuilt overlay (mlx `245dac14`,
     with `#5100`, `#5113`, `#5114`; rows below). Kept on evidence: the Gemma 4
     Experts T=1 kernel. Two calls left:
-    - delete `PATCH_GDN_PACKED`: no registered MLX model reaches it (Qwen
-      3.5/3.8/4 use `qwen3_5`'s own packed kernel; a real Qwen3.5 forward made
-      zero calls into the patched function), and on Qwen shapes it timed slower
-      than mlx-vlm's own kernel at prefill lengths on two of three head counts;
+    - `PATCH_GDN_PACKED` was removed in v2.0.399: no registered MLX model
+      reached it (Qwen 3.5/3.8/4 use `qwen3_5`'s own packed kernel; a real
+      Qwen3.5 forward made zero calls into the patched function), and on Qwen
+      shapes it timed slower than mlx-vlm's own kernel at prefill lengths on
+      two of three head counts;
     - `PATCH_GDN_PACKED_STATES` does run (MTP verify on Qwen 3.5/3.8/4), but
       timed level with mlx-vlm's kernel and `mx.fast` at verify widths, where a
       single-kernel timing is mostly launch and sync. Settling it needs an off

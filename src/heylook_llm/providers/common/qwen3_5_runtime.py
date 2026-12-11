@@ -37,11 +37,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 import inspect
 import logging
+import os
 from typing import Any, Optional
 
 from .gemma4_runtime import (
     MAX_VERIFY_T,
     MIN_VERIFY_T,
+    _OFF_WORDS,
     _has_additive_bias,
     gemma4_qmv_fused,
     gemma4_qmv_multi,
@@ -49,6 +51,10 @@ from .gemma4_runtime import (
 )
 
 PATCH_GDN_PACKED_STATES = "heylook#qwen3_5-gdn-packed-states"
+# A/B switch: "off" leaves mlx-vlm's own with-states kernel in place, so
+# perf_ab (`--arm-env`) can measure what the carry buys. Read at install
+# (model load); a process that already installed it keeps it.
+ENV_GDN_PACKED_STATES = "HEYLOOK_GDN_PACKED_STATES"
 _PATCH_VERIFY = "heylook#qwen3_5-verify"
 _PATCH_LOGITS = "heylook#qwen3_5-logits"
 _PATCH_ARGMAX = "heylook#qwen3_5-argmax"
@@ -248,6 +254,9 @@ def install_qwen3_5_packed_gdn_with_states() -> bool:
     except ImportError:
         return False
 
+    if (os.environ.get(ENV_GDN_PACKED_STATES) or "").strip().lower() in _OFF_WORDS:
+        logging.info("%s off (%s)", PATCH_GDN_PACKED_STATES, ENV_GDN_PACKED_STATES)
+        return False
     if hasattr(gd, "_gated_delta_with_states_kernel_packed"):
         return True
 

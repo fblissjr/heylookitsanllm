@@ -728,33 +728,6 @@ class TestCarriedPatches:
         assert patches.bind_qwen4_moe_mtp_target(SimpleNamespace()) is False
         assert patches.bind_qwen4_moe_mtp_target(None) is False
 
-    def test_gdn_packed_kernel_carry_and_retirement(self):
-        """Contract & stand-down test for PATCH_GDN_PACKED:
-        1. If upstream mlx-vlm already defines _gated_delta_kernel_packed,
-           install_gated_delta_packed_kernel() stands down cleanly (returns False).
-        2. Otherwise, verify install_gated_delta_packed_kernel() binds cleanly to
-           mlx_vlm.models.gated_delta.gated_delta_kernel."""
-        import mlx.core as mx
-        from mlx_vlm.models import gated_delta as gd
-        from heylook_llm.providers.common import mlx_vlm_patches
-
-        if hasattr(gd, "_gated_delta_kernel_packed"):
-            assert not mlx_vlm_patches.install_gated_delta_packed_kernel()
-            return
-
-        if not mx.metal.is_available():
-            pytest.skip("Metal required to compile packed Gated DeltaNet kernel")
-
-        orig = getattr(gd.gated_delta_kernel, "_heylook_upstream", gd.gated_delta_kernel)
-        try:
-            gd.gated_delta_kernel = orig
-            assert mlx_vlm_patches.install_gated_delta_packed_kernel()
-            assert getattr(gd.gated_delta_kernel, "_heylook_patch", None) == mlx_vlm_patches.PATCH_GDN_PACKED
-            # Idempotent second call
-            assert mlx_vlm_patches.install_gated_delta_packed_kernel()
-        finally:
-            gd.gated_delta_kernel = orig
-
     def test_store_checkpoint_carry_trims_rotating_and_preserves_semantics(self, caplog):
         """PATCH_STORE_CHECKPOINT binds per checkpoint generator (drafted and
         undrafted), trims RotatingKVCache/BatchRotatingKVCache to max_size,

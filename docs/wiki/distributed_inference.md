@@ -156,9 +156,3 @@ Instead, [`src/heylook_llm/providers/common/mlx_pipeline.py`](../../src/heylook_
      --model <mlx-model-id-or-path> \
      --ratios 0.8,0.2
    ```
-
----
-
-## 4. Runtime Gated DeltaNet 8-Row Packed Metal Kernel
-
-For Qwen3.5 and Qwen3.8 hybrid-recurrent models on MLX, [`src/heylook_llm/providers/common/mlx_vlm_patches.py`](../../src/heylook_llm/providers/common/mlx_vlm_patches.py) (`PATCH_GDN_PACKED`) carries the 8-row packed Gated DeltaNet Metal kernel (`_make_gated_delta_packed_kernel`) into the active `mlx-vlm` runtime whenever scalar-gated `Dk = 128, Dv % 8 == 0` recurrence is invoked, guarded by a retirement check in [`tests/contract/test_mlxvlm_surface.py`](../../tests/contract/test_mlxvlm_surface.py).

@@ -2540,7 +2540,8 @@ red-test in `TestCarriedPatches` driving the unpatched upstream path; on
 2026-11-15 (v2.0.247, owner decision), those upstream PR retirement red-tests
 were removed so routine pin bumps do not fail on fixed upstream PRs, while
 keeping signature, binding, call-site, and behavioral checks (plus clean
-stand-down warnings) for carries (`PATCH_2356`, `PATCH_GDN_PACKED`) and
+stand-down warnings) for carries (`PATCH_2356`; `PATCH_GDN_PACKED` until its
+removal in v2.0.399) and
 generator-scoped MTP single-row fast paths (`PATCH_MTP_B1_WALK`,
 `PATCH_MTP_LEFT_PADDING`). This is not the "no mlx-vlm fork" decision in
 `.claude/rules/mlx.md`, which is about carrying assistant-turn image support.
