@@ -245,29 +245,18 @@ class TestLayerContrastCapabilitiesAndGuards:
         # Empty report returns None
         assert build_decoding_report(model=fake_model) is None
 
-        # Active DoLa + CoT thermostat (when session enabled) + weight patch
+        # Active DoLa
         rep = build_decoding_report(
             model=fake_model,
             layer_contrast=1.0,
-            cot_thermostat=SimpleNamespace(scale=1.0),
-            ct_session=SimpleNamespace(enabled=True),
             draft_blocked="layer_contrast",
         )
         assert rep is not None
         assert rep.to_wire() == {
             "layer_contrast": 1.0,
             "layer_contrast_ref_layer": 29,
-            "cot_thermostat_scale": 1.0,
             "draft_blocked": "layer_contrast",
         }
-
-        # CoT thermostat is NOT reported when thinking session is disabled
-        rep_no_think = build_decoding_report(
-            model=fake_model,
-            cot_thermostat=SimpleNamespace(scale=1.0),
-            ct_session=SimpleNamespace(enabled=False),
-        )
-        assert rep_no_think is None
 
     def test_wrap_language_model_is_noop_when_off(self):
         lm = _FakeLM()
@@ -508,8 +497,7 @@ class TestLayerContrastRuntimeMLX:
     def test_in_thinking_gating_bypasses_dola_during_cot_and_activates_after_close(self):
         mx = self._require_mlx()
         from mlx_vlm.models.base import LanguageModelOutput
-        from heylook_llm.providers.common.cot_thermostat import make_phase_session
-        from heylook_llm.providers.common.layer_cd import wrap_language_model
+        from heylook_llm.providers.common.layer_cd import make_phase_session, wrap_language_model
 
         events = []
         raw_logits = mx.array([[[1.8, 2.0, 0.1, 0.1]]], dtype=mx.float32)

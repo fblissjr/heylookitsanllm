@@ -349,7 +349,7 @@ embedding models (`engine.embedding`), and isolated STT/TTS audio models
 **Use this endpoint to:**
 - Discover install-local model IDs and which pool/runtime serves each model
 - Gate client features on `capabilities` and inspect `engine` (`thinking`,
-  `vision`, `steering`, `decoding`, `embedding`, `audio`)
+  `vision`, `decoding`, `embedding`, `audio`)
 - Read resolved `sampler_defaults` and `sampler_sources` per chat model
 
 **Returns:**

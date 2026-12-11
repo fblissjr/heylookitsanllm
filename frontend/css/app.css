@@ -1476,63 +1476,13 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   margin-top: var(--space-1);
 }
 
-/* ================= multi-axis activation steering ================= */
-
-.settings-row:has(.steering-control),
-.preset-edit__row:has(.steering-control) {
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--space-2);
-}
-.settings-row:has(.steering-control) .settings-row__control {
-  width: 100%;
-  align-items: flex-start;
-}
-.steering-control {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  flex: 1 1 auto;
-  min-width: 0;
-  width: 100%;
-}
-.steering-axis-row {
-  display: grid;
-  grid-template-columns: minmax(4.5rem, auto) 1fr 3.5rem;
-  align-items: center;
-  gap: var(--space-2);
-}
-.steering-axis__name {
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.steering-axis__slider {
-  width: 100%;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-.steering-axis__val {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-muted);
-}
-.settings-panel .steering-custom-input,
-.preset-edit__row .steering-custom-input {
-  width: 100%;
-  text-align: left;
-}
-
 @media (hover: none), (max-width: 767px) {
   .audio-page { padding-top: var(--space-4); }
   .audio-page .btn, .audio-page .input, .audio-page select { min-height: var(--ctrl-h-touch); }
   .auth-form__input,
   .auth-form__toggle,
   .auth-form__submit,
-  .drawer__logout,
-  .steering-axis-row,
-  .steering-axis__slider {
+  .drawer__logout {
     min-height: var(--ctrl-h-touch);
   }
 }

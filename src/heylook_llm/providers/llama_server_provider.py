@@ -1900,14 +1900,6 @@ class LlamaServerProvider(BaseProvider):
                 "set it to 0."
             )
 
-        steering = merged.get("steering")
-        if steering:
-            raise InvalidGenerationRequest(
-                f"Model '{self.model_id}' is served by gguf (llama-server), which "
-                "does not support mid-layer activation steering. Omit steering or "
-                "use a steering-capable MLX model."
-            )
-
         if any(
             isinstance(m.content, list)
             and any(getattr(p, "type", None) == "input_video" for p in m.content)

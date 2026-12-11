@@ -12,10 +12,8 @@ import {
   defaultText,
   thinkingChoice,
   defaultOnDepthLevel,
-  formatSteeringSummary,
 } from '../../js/settings.js';
 
-const STEERING_ZERO_EPS = 1e-6;
 const SMALL_THINKING_CAP = 64;
 const SOURCE_LABEL = {
   model: 'model file default',
@@ -26,11 +24,6 @@ const SOURCE_LABEL = {
 // Track Advanced <details> open state per bag so each applet remembers its
 // own disclosure state across drawer repaints without leaking across applets.
 const advancedOpenByBag = new WeakMap();
-
-function fmtSteeringNum(n) {
-  const rounded = Number(Number(n).toFixed(3));
-  return `${rounded >= 0 ? '+' : ''}${rounded}`;
-}
 
 function depthNote(thinking) {
   const notes = [];
@@ -146,76 +139,9 @@ function bindThinkingControl(bag, lookup, thinking, caps, idPrefix) {
   return sel;
 }
 
-function bindSteeringControl(bag, key, meta, steering, idPrefix) {
-  const currentVal = bag.get(key);
-  const axes = [...new Set([
-    ...(Array.isArray(steering?.axes) ? steering.axes : []),
-    ...Object.keys(currentVal ?? {}),
-  ])];
-  if (!axes.length) {
-    const empty = createEl('div', { id: `${idPrefix}-${key}`, class: 'steering-control muted small' }, [
-      'No steering axes configured.',
-    ]);
-    empty.resetControl = () => {};
-    return empty;
-  }
-  const sliders = new Map();
-  const readCurrent = () => {
-    const next = {};
-    for (const [ax, { slider }] of sliders.entries()) {
-      const num = Number(slider.value);
-      if (Number.isFinite(num) && Math.abs(num) >= STEERING_ZERO_EPS) {
-        next[ax] = Number(num.toFixed(4));
-      }
-    }
-    return Object.keys(next).length ? next : null;
-  };
-  const rows = axes.map((ax, idx) => {
-    const initVal = Number(currentVal?.[ax] ?? 0);
-    const sliderId = idx === 0 ? `${idPrefix}-${key}` : `${idPrefix}-${key}-${ax}`;
-    const slider = createEl('input', {
-      id: sliderId,
-      class: 'steering-axis__slider',
-      type: 'range',
-      min: meta.min ?? -2,
-      max: meta.max ?? 2,
-      step: meta.step ?? 0.05,
-      value: Number.isFinite(initVal) ? initVal : 0,
-      'aria-label': `Steering ${ax}`,
-    });
-    const outEl = createEl('output', {
-      class: 'steering-axis__val mono small',
-      for: sliderId,
-    }, [Math.abs(initVal) >= STEERING_ZERO_EPS ? fmtSteeringNum(initVal) : '0']);
-    const onMove = () => {
-      const n = Number(slider.value);
-      outEl.textContent = Number.isFinite(n) && Math.abs(n) >= STEERING_ZERO_EPS ? fmtSteeringNum(n) : '0';
-      bag.set(key, readCurrent());
-    };
-    slider.addEventListener('input', onMove);
-    slider.addEventListener('change', onMove);
-    sliders.set(ax, { slider, outEl });
-    return createEl('div', { class: 'steering-axis-row' }, [
-      createEl('span', { class: 'steering-axis__name small' }, [ax]),
-      slider,
-      outEl,
-    ]);
-  });
-  const wrap = createEl('div', { class: 'steering-control', dataset: { key } }, rows);
-  wrap.id = '';
-  wrap.resetControl = () => {
-    for (const { slider, outEl } of sliders.values()) {
-      slider.value = '0';
-      outEl.textContent = '0';
-    }
-  };
-  return wrap;
-}
-
-function bindControl(bag, key, meta, lookup, thinking, caps, describe, steering, idPrefix) {
+function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix) {
   if (meta.type === 'thinking') return bindThinkingControl(bag, lookup, thinking, caps, idPrefix);
   if (meta.type === 'depth') return bindDepthControl(bag, key, lookup, thinking, idPrefix);
-  if (meta.type === 'steering') return bindSteeringControl(bag, key, meta, steering, idPrefix);
   if (meta.type === 'select') {
     const shown = describe(key);
     const sel = createEl('select', { id: `${idPrefix}-${key}`, class: 'input' }, [
@@ -255,14 +181,13 @@ export function createSettingsPanel({
   samplerDefaults = null,
   samplerSources = null,
   thinking = null,
-  steering = null,
   requestFields = null,
   disabled = false,
   idPrefix = 'set',
 } = {}) {
   const rows = { thinking: [], core: [], advanced: [] };
   const controls = [];
-  const model = { caps, thinking, steering };
+  const model = { caps, thinking };
 
   const lookup = (key) => {
     if (key === 'enable_thinking') return caps.includes('thinking') ? (modelDefaults[key] ?? null) : null;
@@ -278,7 +203,7 @@ export function createSettingsPanel({
       .filter(([, m]) => m.foldedInto === key).map(([k]) => k)];
     if (!keys.some((k) => keyOffered(k, model))) continue;
     if (Array.isArray(requestFields) && !keys.some((k) => requestFields.includes(k))) continue;
-    const control = bindControl(bag, key, meta, lookup, thinking, caps, describe, steering, idPrefix);
+    const control = bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix);
     const noteText = meta.type === 'thinking' ? () => thinkingNote(thinking)
       : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key)) : () => meta.note ?? null;
     const noteEl = createEl('span', { class: 'settings-row__note muted small' });
@@ -309,7 +234,7 @@ export function createSettingsPanel({
       return overridden;
     };
     control.addEventListener('change', () => { syncAll(); if (key === 'enable_thinking') syncDefaults(); });
-    if ((control.tagName === 'INPUT' && control.type !== 'checkbox') || meta.type === 'steering') {
+    if (control.tagName === 'INPUT' && control.type !== 'checkbox') {
       control.addEventListener('input', syncAll);
     }
     reset.addEventListener('click', () => {
@@ -392,5 +317,3 @@ export function createSettingsPanel({
   }
   return panel;
 }
-
-export { formatSteeringSummary };

@@ -45,7 +45,6 @@ def _fully_measured() -> ChunkTelemetry:
     t.decoding = DecodingReport(
         layer_contrast=1.0,
         layer_contrast_ref_layer=27,
-        cot_thermostat_scale=1.0,
         draft_blocked="layer_contrast",
     )
     return t

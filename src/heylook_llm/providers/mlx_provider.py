@@ -664,9 +664,6 @@ class UnifiedTextStrategy:
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
-            cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
-            steering_axes=getattr(self.owner, "_steering_axes_handle", None),
-            steering_weights=effective_request.get('steering'),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -1080,9 +1077,6 @@ class VLMVisionStrategy:
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
-            cot_thermostat=getattr(self.owner, "_cot_thermostat_handle", None),
-            steering_axes=getattr(self.owner, "_steering_axes_handle", None),
-            steering_weights=effective_request.get('steering'),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -1281,10 +1275,6 @@ class MLXProvider(BaseProvider):
         # (drafter_skipped says why).
         self._draft = None
         self.drafter_skipped = None
-        self._cot_thermostat_handle = None
-        self._cot_thermostat_report = None
-        self._steering_axes_handle = None
-        self._steering_axes_report = None
         self._prefix_snapshot_report = None
         self._stop_tokens = frozenset()
         self._context_used = None  # the last request's context; None until one ran
@@ -1388,32 +1378,6 @@ class MLXProvider(BaseProvider):
                     else f"mlx-vlm BatchGenerator fallback: {b1_blocker}"
                 ),
             )
-        ct = getattr(self, "_cot_thermostat_report", None)
-        if ct is not None:
-            layer_list = ",".join(f"L{i}" for i in ct.layer_indices)
-            decoding["cot_thermostat"] = Fact(
-                value=f"{ct.filename} (x{ct.scale:g})",
-                provenance="observed",
-                source=(
-                    f"floor-safe CoT thermostat active inside thinking on {layer_list} "
-                    f"(0.0 bypass once thinking closes)"
-                    if ct.scale > 0.0
-                    else f"validated {ct.filename} on {layer_list} with scale=0 (bypassed)"
-                ),
-            )
-        st = getattr(self, "_steering_axes_report", None)
-        if st is not None:
-            layer_list = ",".join(f"L{i}" for i in st.layer_indices)
-            site_note = (
-                f", write_site={st.write_site}"
-                if getattr(st, "write_site", "post_layer") != "post_layer"
-                else ""
-            )
-            decoding["steering_axes"] = Fact(
-                value=", ".join(st.axes),
-                provenance="observed",
-                source=f"post-prefix steering pack ({st.source}{site_note}) attached on {layer_list}",
-            )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
             backend_label = (
@@ -1510,18 +1474,6 @@ class MLXProvider(BaseProvider):
             bind_position_gather(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
-            self._cot_thermostat_handle = None
-            self._cot_thermostat_report = None
-            thermostat_path = self.config.get("cot_thermostat_path")
-            if thermostat_path:
-                from .common.cot_thermostat import prepare_cot_thermostat
-                thermostat_scale = self.config.get("cot_thermostat_scale")
-                self._cot_thermostat_handle = prepare_cot_thermostat(
-                    self.model,
-                    thermostat_path,
-                    scale=1.0 if thermostat_scale is None else float(thermostat_scale),
-                )
-                self._cot_thermostat_report = self._cot_thermostat_handle.report
 
             # Stop-token completeness: raw HF tokenizers on the mlx-vlm path
             # don't absorb generation_config's eos list (gemma-4: <turn|>
@@ -1533,19 +1485,6 @@ class MLXProvider(BaseProvider):
             # declared specials from ROUTED text themselves (strip_tokens).
             from .common.stop_tokens import extend_eos_from_generation_config
             extend_eos_from_generation_config(self.get_tokenizer(), model_path)
-
-            self._steering_axes_handle = None
-            self._steering_axes_report = None
-            if not self.is_diffusion and model_path:
-                from .common.steering_axes import prepare_steering_axes, resolve_mlx_steering_axes_source
-                steering_src = resolve_mlx_steering_axes_source(model_path)
-                if steering_src is not None:
-                    self._steering_axes_handle = prepare_steering_axes(
-                        self.model,
-                        steering_src,
-                        tokenizer=self.get_tokenizer(),
-                    )
-                    self._steering_axes_report = self._steering_axes_handle.report
 
             # Prime the detokenizer source HERE, where model_path is known:
             # streaming_detokenizer hands vlm_engine this source's streaming
@@ -2240,28 +2179,6 @@ class MLXProvider(BaseProvider):
                             )
                             effective_request.pop("layer_contrast", None)
 
-                    steering_weights = effective_request.get("steering")
-                    if steering_weights:
-                        st_handle = getattr(self, "_steering_axes_handle", None)
-                        if self.is_diffusion or st_handle is None:
-                            if request.steering:
-                                raise InvalidGenerationRequest(
-                                    f"Model '{self.model_id}' does not support activation steering "
-                                    "(no steering_axes/ pack configured on this checkpoint)."
-                                )
-                            logging.warning(
-                                "stored steering=%s ignored on unsupported model '%s'",
-                                steering_weights,
-                                self.model_id,
-                            )
-                            effective_request.pop("steering", None)
-                        else:
-                            effective_request["steering"] = st_handle.validate_weights(
-                                steering_weights, model_id=self.model_id
-                            ) or None
-                            if not effective_request["steering"]:
-                                effective_request.pop("steering", None)
-
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.
                     if self.is_diffusion:
@@ -2673,27 +2590,6 @@ class MLXProvider(BaseProvider):
             finally:
                 self._gen_gate.release()
 
-    def set_cot_thermostat_scale(self, scale: Optional[float]) -> Any:
-        """Live-adjust the active CoT thermostat scale without reloading the model.
-
-        Clears in-memory prefix caches when the effective scale changes so
-        cached KV states from an earlier scale are never mixed with a new gain.
-        """
-        handle = getattr(self, "_cot_thermostat_handle", None)
-        if handle is None:
-            return None
-        target = 1.0 if scale is None else float(scale)
-        if abs(handle.scale - target) < 1e-9:
-            return handle.report
-        self._gen_gate.acquire()
-        try:
-            report = handle.set_scale(target)
-            self._cot_thermostat_report = report
-            self.clear_cache()
-            return report
-        finally:
-            self._gen_gate.release()
-
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty APC store and an
         empty vision feature cache. (Until 2026-09-24 the vision features
@@ -2805,20 +2701,6 @@ class MLXProvider(BaseProvider):
         self._strategies.clear()
         self._apc = None
         self._draft = None
-        if getattr(self, "_steering_axes_handle", None) is not None:
-            try:
-                self._steering_axes_handle.detach()
-            except Exception:  # noqa: BLE001
-                pass
-        self._steering_axes_handle = None
-        self._steering_axes_report = None
-        if getattr(self, "_cot_thermostat_handle", None) is not None:
-            try:
-                self._cot_thermostat_handle.detach()
-            except Exception:  # noqa: BLE001
-                pass
-        self._cot_thermostat_handle = None
-        self._cot_thermostat_report = None
         self._prefix_snapshot_report = None
 
         if drain and getattr(self, "_pipeline_group", None) is not None:

@@ -8,7 +8,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
-from heylook_llm.config import SEED_MAX, SteeringWeights, ThinkingDepth
+from heylook_llm.config import SEED_MAX, ThinkingDepth
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES
 from heylook_llm.schema.content_blocks import (
     InputContentBlock,
@@ -167,13 +167,6 @@ class MessageCreateRequest(BaseModel):
                     "enabled and contrasts the final layer against an upper-middle premature "
                     "layer on visible output tokens; disables speculative drafting while active. "
                     "A non-zero value on an unsupported model returns 400.",
-    )
-    steering: Optional[SteeringWeights] = Field(
-        default=None,
-        description="Continuous post-prefix mid-layer activation steering weights (`{axis: float}` "
-                    "in `[-2.0, 2.0]`) for MLX models advertising `steering` in `capabilities` and "
-                    "axes in `engine.steering.axes`. Preserves `PrefixCacheStore` hits and MTP "
-                    "speculative drafting. Unknown axes or unsupported models return 400.",
     )
     seed: Optional[int] = Field(
         default=None,
@@ -342,6 +335,13 @@ class MessageCreateRequest(BaseModel):
                 "nothing on Qwen-family MLX models): cap image cost by the "
                 "pixels you send, and ask POST /v1/models/{id}/image-plan what "
                 "an image of a given size costs this model"
+            )
+        if "steering" in data:
+            raise ValueError(
+                "LLM activation `steering` was removed in v2.0.403: use samplers "
+                "(temperature, min_p, presence_penalty), `layer_contrast`, or "
+                "`thinking.budget_tokens` instead. TTS `prosody` steering on "
+                "/v1/audio/speech is unaffected."
             )
         return data
 

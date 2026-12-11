@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.403] - 2026-12-11
+
+Remove unused LLM activation `steering_axes` and `cot_thermostat` plumbing (owner decision):
+- **Shared thinking-phase tracker extracted (`providers/common/layer_cd.py`):** Moved `ThinkingPhaseSession` and `make_phase_session` from `cot_thermostat.py` into `layer_cd.py`, keeping `<think>...</think>` passthrough intact for `layer_contrast` (DoLa) across `b1_runner.py` and `vlm_engine.py`.
+- **Deleted runtime modules and archived research builders:** Removed `providers/common/{cot_thermostat,steering_axes}.py`, `tests/unit/{test_cot_thermostat,test_steering_axes}.py`, and `tests/e2e/cot-thermostat-panel.test.mjs`; moved `scripts/{build_egv_steering_pack,build_llm_steering_pack}.py` to `internal/research/`.
+- **API, schema, provider, and UI cleanup:** Removed `steering` from `ChatRequest`, `MessageCreateRequest`, `SamplerParams`, `EngineDescription`, `DecodingReport`/`DecodingInfo`, `capabilities`, `mlx_describe`, `mlx_provider`, `llama_server_provider`, `conversation_generate_api`, and frontend settings/drawer/presets/engine/CSS (`cot_thermostat_path`/`cot_thermostat_scale` and `buildCotThermostatPanel` removed alongside). `POST /v1/messages` now refuses `steering` with `422` via `reject_retired_request_fields`.
+- **Unchanged:** TTS `prosody` / `prosody_end` steering (`/v1/audio/speech`), `#/anatomy` live/passive explorer (`anatomy_api.py`, `anatomy_capture.py`), and `apps/steering-lab/` remain completely intact.
+
 ## [2.0.402] - 2026-12-11
 
 Gated DeltaNet (`providers/common/qwen3_5_runtime.py`):

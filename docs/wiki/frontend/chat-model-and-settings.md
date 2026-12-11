@@ -17,7 +17,7 @@ This page maps, on the chat page, which model a conversation uses, how that mode
 | `frontend/js/settings-drawer.js` | The singleton drawer chat contributes to: `registerSettings`, `requestRebuild` (and its focus guard `isEditingInDrawer`), `openSettings` (`open`), `close`, `render`. |
 | `frontend/js/load-panel.js` | `createLoadPanel`: one control per `load_setting` field, `changed`, `choicesToSend`, `describe`, `setEnabled`. |
 | `frontend/js/context-select.js` | `createContextSelect` and `ctxStepsFor`: the gguf context ladder, Custom entry, `changed`, `choiceToSend`. |
-| `frontend/js/engine.js` | What chat reads from it: `readFact`, `contextCeiling`, `contextRunning`, `renderEngineCompact` (including observed `cot_thermostat` and `steering_axes` rows), `activeDecodingSummary`, `formatDecodingStats`. |
+| `frontend/js/engine.js` | What chat reads from it: `readFact`, `contextCeiling`, `contextRunning`, `renderEngineCompact`, `activeDecodingSummary`, `formatDecodingStats`. |
 | `frontend/js/storage.js` | `STORAGE_KEYS.CHAT_DRAFT_PROMPT`, `lsRead`, `lsWrite` (a null, undefined or empty value removes the key). |
 | `frontend/js/utils.js` | `armedConfirm` (arm, `target()` re-check, `disarm`), `debounce` (`flush` returns the wrapped function's value), `setStatus`, `formatTokens`. |
 | `frontend/js/api.js` | The route table these flows call (`ROUTES`), `request` (the `keepalive` option), `httpError` (what `err.message` holds). |
@@ -376,7 +376,7 @@ Steps (`render`):
 1. `sections()`: `[s.presetBar.buildSection(), buildPromptSection(ctx).element]`. `buildPromptSection` first calls `s.promptSection?.release()` on the section it replaces.
 2. `buildSettingsPanel` with chat's getters: `caps` = `currentCaps`; `scope` = `documentScopeNote('conversation', Boolean(s.activeId))`, which reads `Applies to this conversation — changes save as you make them.` or `The next conversation you start is created with these. Not saved until then.`; `modelDefaults` = `{ enable_thinking: thinking_default }` from the `/v1/models` row; `samplerDefaults` and `samplerSources` from the same row; `thinking` = `rowThinking(row)` (`engine.thinking` plus `engine.template.origin`); `requestFields` = `engine.decoding.request_fields` from the admin row, else the `/v1/models` row.
 3. The panel: heading "Generation", the scope note, the thinking row(s), core rows, an "Advanced" `<details>` (open per `advancedOpen`, summary `Advanced · ${n} changed` when overridden rows sit inside), and "Clear all overrides". A row is built when any of its keys is offered (`keyOffered`) and, with a `requestFields` list, read by the engine path.
-4. `extras()`: for an MLX `adminRow`, mounts `model-config.js` `buildCotThermostatPanel` (when `config.cot_thermostat_path` is set) and `buildPrefixSnapshotPanel`, wired so `onSaved` updates `s.adminRows`, shows the status note, repaints the engine/decoding chips and readout, and calls `drawer.requestRebuild({ force: true })`.
+4. `extras()`: for an MLX `adminRow`, mounts `model-config.js` `buildPrefixSnapshotPanel`, wired so `onSaved` updates `s.adminRows`, shows the status note, repaints the engine/decoding chips and readout, and calls `drawer.requestRebuild({ force: true })`.
 5. The drawer adds the `Embeddings workbench` link and, with a session, `Sign out`.
 6. `open` also focuses the header's Close (outside `.drawer__body`, so the focus guard is not tripped) and calls `onOpen` (`presetBar.onDrawerOpen`).
 

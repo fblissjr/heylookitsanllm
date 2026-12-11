@@ -88,14 +88,12 @@ test('isolated SettingsBags do not leak across concurrent panels (Chat vs Loom)'
   const chatPanel = createSettingsPanel({
     bag: chatBag,
     idPrefix: 'chat-set',
-    caps: ['thinking', 'steering'],
-    steering: { axes: ['warm', 'concise'] },
+    caps: ['thinking', 'layer_contrast'],
   });
   const loomPanel = createSettingsPanel({
     bag: loomBag,
     idPrefix: 'loom-set',
-    caps: ['thinking', 'steering'],
-    steering: { axes: ['warm', 'concise'] },
+    caps: ['thinking', 'layer_contrast'],
   });
 
   const chatTemp = chatPanel.querySelector('#chat-set-temperature');
@@ -115,11 +113,11 @@ test('isolated SettingsBags do not leak across concurrent panels (Chat vs Loom)'
   assert.equal(chatBag.get('temperature'), 0.6);
   assert.equal(loomEvents, 1);
 
-  const loomWarm = loomPanel.querySelector('#loom-set-steering');
-  loomWarm.value = '0.8';
-  loomWarm.dispatch('input');
-  assert.deepEqual(loomBag.get('steering'), { warm: 0.8 });
-  assert.equal(chatBag.get('steering'), null);
+  const loomDola = loomPanel.querySelector('#loom-set-layer_contrast');
+  loomDola.value = '0.8';
+  loomDola.dispatch('input');
+  assert.equal(loomBag.get('layer_contrast'), 0.8);
+  assert.equal(chatBag.get('layer_contrast'), null);
 
   loomBag.reset();
   assert.deepEqual(loomBag.snapshot(), {});

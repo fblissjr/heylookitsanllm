@@ -10,10 +10,10 @@ import { api } from '../../js/api.js';
 import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-client.js';
 import { stopGenerate } from '../../js/streaming.js';
 import {
-  createSettingsBag, rowThinking, rowSteering, rowModel, unrepresentableNote,
+  createSettingsBag, rowThinking, rowModel, unrepresentableNote,
   droppedNote, defaultDepthIsOff, defaultOnDepthLevel, documentScopeNote, PARAM_META,
 } from '../../js/settings.js';
-import { buildCotThermostatPanel, buildPrefixSnapshotPanel } from '../../js/model-config.js';
+import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { createPresetBar, paintPresetChip } from '../../js/preset-bar.js';
 import { createPromptSection } from '../../js/prompt-section.js';
 import { createDocumentWriter } from '../../js/document-writer.js';
@@ -175,7 +175,6 @@ export default createApplet({
       samplerDefaults: () => currentModelRow(ctx)?.sampler_defaults ?? null,
       samplerSources: () => currentModelRow(ctx)?.sampler_sources ?? null,
       thinking: () => currentThinking(ctx),
-      steering: () => rowSteering(currentModelRow(ctx)),
       requestFields: () => readFact(
         (s.adminRows.get(s.modelSelect.value) ?? currentModelRow(ctx))?.engine?.decoding?.request_fields),
       extras: () => {
@@ -195,7 +194,6 @@ export default createApplet({
           };
           const onError = (msg) => showStatus(ctx, msg, true);
           items.push(
-            buildCotThermostatPanel({ model: adminRow, onSaved, onError }),
             buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
           );
         }
@@ -759,7 +757,6 @@ function currentDecodingSummary(ctx) {
     params: {
       layer_contrast: s.settingsBag.get('layer_contrast'),
       loop_contrast: s.settingsBag.get('loop_contrast'),
-      steering: s.settingsBag.get('steering'),
     },
     adminRow: id ? s.adminRows?.get(id) ?? null : null,
     thinkingActive: effectiveThinking(ctx),

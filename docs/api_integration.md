@@ -44,7 +44,7 @@ themselves.)
   "engine": { "runtime": {...}, "context": {...}, "template": {...},
               "settings": {...}, "cache": {...}, "thinking": {...},
               "decoding": {...}, "speculative": {...},
-              "image": null, "steering": null, "embedding": null,
+              "image": null, "embedding": null,
               "audio": null } }
 ```
 
@@ -65,16 +65,8 @@ Four slots a client reads directly:
 - `engine.decoding`: `mode` (autoregressive, or diffusion for a
   masked-diffusion checkpoint), `request_fields` (the sampler fields that
   engine path reads; null = all of them — hide a control whose field is not
-  listed), and on loaded MLX models observed `runner`, plus optional `pipeline`,
-  `cot_thermostat`, `steering_axes`, and `prefix_snapshot`.
-- `engine.steering` (v2.0.368): null unless an MLX generation checkpoint has a
-  resolved `heylook_steering_axes_v1` pack (`<model_dir>/steering_axes/`
-  `"sidecar"` or architecture- and dimension-matched `"sibling"`), in which case
-  the row advertises `"steering"` in `capabilities` and reports
-  `{source, pack: "steering_axes/model.safetensors", axes: [...], min_weight: -2.0, max_weight: 2.0, layers: [...], apply_in_thinking: bool}`
-  (axis names are pack-defined — e.g. `["entropy", "anti_loop", "brevity"]` for
-  pre-`GR Write` EGV packs on Qwen4 in v2.0.376+; loaded rows also surface
-  `engine.decoding.steering_axes`, including `write_site` when non-default).
+  listed), and on loaded MLX models observed `runner`, plus optional `pipeline`
+  and `prefix_snapshot`.
 - `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](#10-embeddings)).
   An embedding model's `capabilities` lists `embedding` and its input
@@ -515,10 +507,7 @@ On models advertising `"system_media"` (`engine.vision.supports_system_media == 
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
 `repetition_context_size`, `presence_penalty`, `loop_contrast` (disables
 speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
-`<think>` spans, disables speculative drafting while active), `steering`
-(`{axis: float}` in `[-2.0, 2.0]` on models advertising `"steering"` /
-`engine.steering`; post-prefix decode steering that bypasses `<think>` spans by
-default and preserves prefix cache hits and speculative drafting), `seed`
+`<think>` spans, disables speculative drafting while active), `seed`
 (an integer `0..4294967294`, the same on both engines: llama-server reserves
 `4294967295` for a random seed),
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
@@ -671,7 +660,7 @@ a `thinking` block, closes it, then opens a `text` block. Key on
 Besides `heylook_progress`, one heylook extension rides the same stream: extra
 telemetry merged into `message_stop.performance` — `prompt_tps`,
 `generation_tps` (both since v1.79.54), `peak_memory_gb`,
-`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast`, `loop_contrast`, `cot_thermostat_scale`, `steering`, or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
+`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast`, `loop_contrast`, or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
 null** here at the top level of `performance` (a nested `cache` or
 `speculative` object can still carry `null` fields); the non-streaming response spells the same absence as an
 explicit `null`, because its fields are declared on a model. Treat missing
@@ -1321,7 +1310,7 @@ rather than a guarantee, for reasons the closing note gives:
 - **Extensions**: some request fields have no Anthropic equivalent —
   the sampling and decoding knobs (`min_p`, `repetition_penalty`,
   `repetition_context_size`, `presence_penalty`, `loop_contrast`,
-  `layer_contrast`, `steering`, `seed`), plus
+  `layer_contrast`, `seed`), plus
   `reasoning_effort` and `response_format` (OpenAI's shape). All are listed
   under [Knobs](#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT

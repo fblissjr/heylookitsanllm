@@ -325,13 +325,10 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
             mp = str(raw_mp)
             from heylook_llm.providers.common.loop_cd import checkpoint_supports_loop_contrast
             from heylook_llm.providers.common.layer_cd import checkpoint_supports_layer_contrast
-            from heylook_llm.providers.common.steering_axes import resolve_mlx_steering_axes_source
             if checkpoint_supports_loop_contrast(mp):
                 capabilities.append("loop_contrast")
             elif checkpoint_supports_layer_contrast(mp):
                 capabilities.append("layer_contrast")
-            if not _is_diffusion_checkpoint(mp) and resolve_mlx_steering_axes_source(mp) is not None:
-                capabilities.append("steering")
 
     # GGUF via llama-server subprocess. Thinking and depth come from the
     # IN-FORCE template (plan W2), which is not always the embedded one

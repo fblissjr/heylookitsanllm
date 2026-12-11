@@ -111,14 +111,6 @@ class DecodingInfo(BaseModel):
     loop_contrast: Optional[float] = Field(
         default=None, description="Active LoopCD loop-contrast strength for this request"
     )
-    cot_thermostat_scale: Optional[float] = Field(
-        default=None,
-        description="Active CoT thermostat scale (reported only when thinking was enabled for this request)",
-    )
-    steering: Optional[Dict[str, float]] = Field(
-        default=None,
-        description="Active per-request activation steering axis weights applied during decode",
-    )
     draft_blocked: Optional[DraftBlockedReason] = Field(
         default=None,
         description="Why a loaded speculative drafter was skipped on this request",

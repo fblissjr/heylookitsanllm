@@ -303,10 +303,6 @@ export function renderEngineCompact(engine) {
   if (spec) rows.push(factRow('spec decode', spec.word, spec.provenance, spec.reason));
   const dist = distributedState(engine);
   if (dist) rows.push(factRow(dist.label, dist.word, dist.provenance, dist.reason));
-  const ct = engine.decoding?.cot_thermostat;
-  if (ct && readFact(ct) != null) {
-    rows.push(factRow('cot thermostat', ct.value, ct.provenance, ct.source));
-  }
   return createEl('div', { class: 'engine-panel__body engine-panel__body--compact' }, [
     ...rows,
     createEl('a', { href: '#/models', class: 'small' }, ['Every setting and why: Models page']),
@@ -315,10 +311,6 @@ export function renderEngineCompact(engine) {
 
 function fmtScale(n) {
   return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(3)));
-}
-
-function fmtSignedScale(n) {
-  return `${n >= 0 ? '+' : ''}${fmtScale(n)}`;
 }
 
 // Per-reply decoding stamps from `stats.decoding` (DecodingInfo).
@@ -341,19 +333,6 @@ export function formatDecodingStats(decoding) {
     const bits = [];
     if (decoding.draft_blocked === 'loop_contrast') bits.push('draft off');
     parts.push(`LoopCD x${fmtScale(loopC)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
-  }
-  if (decoding.steering && typeof decoding.steering === 'object' && !Array.isArray(decoding.steering)) {
-    const stBits = Object.entries(decoding.steering)
-      .map(([ax, raw]) => [ax, Number(raw)])
-      .filter(([, w]) => Number.isFinite(w) && Math.abs(w) >= 1e-6)
-      .map(([ax, w]) => `${ax} ${fmtSignedScale(w)}`);
-    if (stBits.length) {
-      parts.push(`steer ${stBits.join(', ')}`);
-    }
-  }
-  const ct = Number(decoding.cot_thermostat_scale);
-  if (Number.isFinite(ct) && ct > 0) {
-    parts.push(`CoT thermo x${fmtScale(ct)}`);
   }
   if (decoding.draft_blocked) {
     if (decoding.draft_blocked === 'max_context') {
@@ -397,33 +376,6 @@ export function activeDecodingSummary({
     labels.push(`LoopCD x${fmtScale(loopC)}`);
     details.push(`Loop contrast (LoopCD) x${fmtScale(loopC)} — contrasts final vs early loop logits (disables speculative drafting).`);
     if (!focusSelector) focusSelector = '#set-loop_contrast';
-  }
-  if (capSet.has('steering') && params?.steering && typeof params.steering === 'object' && !Array.isArray(params.steering)) {
-    const stBits = Object.entries(params.steering)
-      .map(([ax, raw]) => [ax, Number(raw)])
-      .filter(([, w]) => Number.isFinite(w) && Math.abs(w) >= 1e-6)
-      .map(([ax, w]) => `${ax} ${fmtSignedScale(w)}`);
-    if (stBits.length) {
-      labels.push(`steer ${stBits.join(', ')}`);
-      details.push(
-        thinkingActive
-          ? `Activation steering (${stBits.join(', ')}) — post-prefix decode residual steering (bypasses thinking, preserves prefix cache and speculative drafting).`
-          : `Activation steering (${stBits.join(', ')}) — post-prefix decode residual steering (preserves prefix cache and speculative drafting).`,
-      );
-      if (!focusSelector) focusSelector = '#set-steering';
-    }
-  }
-
-  const cfg = adminRow?.config;
-  if (adminRow?.provider === 'mlx' && cfg) {
-    if (cfg.cot_thermostat_path) {
-      const ct = Number(cfg.cot_thermostat_scale ?? 1.0);
-      if (Number.isFinite(ct) && ct > 0 && thinkingActive) {
-        labels.push(`CoT thermo x${fmtScale(ct)}`);
-        details.push(`CoT thermostat x${fmtScale(ct)} — active inside thinking, 0.0 bypass once thinking closes.`);
-        if (!focusSelector) focusSelector = 'input[aria-label="CoT thermostat scale"]';
-      }
-    }
   }
 
   return { labels, details, focusSelector };

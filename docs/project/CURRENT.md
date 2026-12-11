@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.397, `main`.
+Last updated: 2026-12-11, v2.0.403, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -13,13 +13,16 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.402)
+## Start here (2026-12-11, v2.0.403)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
-- Open owner calls from that review:
-  - whether the `steering_axes` and `cot_thermostat` plumbing stays, now that
-    the packs are gone (v2.0.387, v2.0.388);
+- Completed owner calls from that review:
+  - `steering_axes` and `cot_thermostat` were removed in v2.0.403 (owner
+    decision; `ThinkingPhaseSession` / `make_phase_session` moved into
+    `layer_cd.py`, `steering` on `/v1/messages` is now a 422 retired field,
+    research builders archived under `internal/research/`, TTS `prosody` and
+    `#/anatomy` untouched);
   - the kernel pass ran at v2.0.398 on the rebuilt overlay (mlx `245dac14`,
     with `#5100`, `#5113`, `#5114`; rows below). Kept on evidence: the Gemma 4
     Experts T=1 kernel. Both gated-delta carries are gone:

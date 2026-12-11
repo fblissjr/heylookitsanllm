@@ -1083,9 +1083,6 @@ def build_decoding_report(
     model: Any = None,
     layer_contrast: Optional[float] = None,
     loop_contrast: Optional[float] = None,
-    cot_thermostat: Any = None,
-    ct_session: Any = None,
-    steering: Optional[dict[str, float]] = None,
     draft_blocked: Optional[str] = None,
 ) -> Optional[DecodingReport]:
     """Build a content-free ``DecodingReport`` for this request, or None if nothing is active."""
@@ -1107,21 +1104,10 @@ def build_decoding_report(
         else None
     )
 
-    ct_scale: Optional[float] = None
-    if (
-        cot_thermostat is not None
-        and float(getattr(cot_thermostat, "scale", 0.0) or 0.0) > 0.0
-        and ct_session is not None
-        and bool(getattr(ct_session, "enabled", False))
-    ):
-        ct_scale = float(cot_thermostat.scale)
-
     rep = DecodingReport(
         layer_contrast=lc,
         layer_contrast_ref_layer=ref_layer,
         loop_contrast=loop_c,
-        cot_thermostat_scale=ct_scale,
-        steering=dict(steering) if steering else None,
         draft_blocked=draft_blocked,
     )
     return rep if rep.has_any else None
@@ -1159,9 +1145,6 @@ def generate(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
-    cot_thermostat: Any = None,
-    steering_axes: Any = None,
-    steering_weights: Optional[dict[str, float]] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """One request, start to finish, yielding GenerationChunks.
 
@@ -1253,9 +1236,6 @@ def generate(
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
-            cot_thermostat=cot_thermostat,
-            steering_axes=steering_axes,
-            steering_weights=steering_weights,
         )
         return
 
@@ -1282,11 +1262,9 @@ def generate(
         raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
         sampler._heylook_mtp_penalties = (raw_procs, mtp_gen_tokens)
         bg_kwargs["greedy_sampling"] = False
-    from contextlib import nullcontext
-    from . import cot_thermostat as _cot_thermostat
     from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
-    ct_session: Any = None
+    phase_session: Any = None
     bg_lm = _loop_cd.wrap_language_model(
         model.language_model, strength=loop_contrast, processor=processor
     )
@@ -1295,8 +1273,8 @@ def generate(
         strength=layer_contrast,
         processor=processor,
         in_thinking_fn=lambda: bool(
-            ct_session is not None
-            and ct_session.in_thinking
+            phase_session is not None
+            and phase_session.in_thinking
             and (
                 thinking_budget is None
                 or bool(getattr(thinking_budget, "in_thinking", True))
@@ -1307,36 +1285,16 @@ def generate(
     detok = None
     salt, boundaries = None, []
     phase_criteria = thinking_budget or end_thinking_criteria
-    if cot_thermostat is not None:
-        ct_ctx = cot_thermostat.session_from_criteria(phase_criteria)
-    elif (
+    if (
         phase_criteria is not None
         and layer_contrast is not None
         and float(layer_contrast) > 0.0
     ):
-        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
-    elif steering_axes is not None and steering_weights:
-        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
-    else:
-        ct_ctx = nullcontext(None)
-    ct_session = ct_ctx.__enter__()
-    st_ctx = (
-        steering_axes.request_session(
-            steering_weights,
-            phase_session=ct_session,
-            model_id=model_id or "",
-        )
-        if (steering_axes is not None and steering_weights and not warm_only)
-        else nullcontext({})
-    )
-    active_steering = st_ctx.__enter__()
+        phase_session = _layer_cd.make_phase_session(phase_criteria)
     decoding_rep = build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
         loop_contrast=loop_contrast,
-        cot_thermostat=cot_thermostat,
-        ct_session=ct_session,
-        steering=active_steering or None,
         draft_blocked=draft_blocked,
     )
     try:
@@ -1397,11 +1355,7 @@ def generate(
             mask=raw_inputs.get("attention_mask"), **data, **clean_embed_extras)
         gen_kwargs = {**data, **{k: v for k, v in embed.to_dict().items() if v is not None}}
         if apc_manager is not None:
-            salt = _cot_thermostat.mix_thermostat_salt(
-                semantic_hash(raw_inputs, model, processor),
-                cot_thermostat,
-                ct_session,
-            )
+            salt = semantic_hash(raw_inputs, model, processor)
             gen_kwargs["_apc_semantic_hash"] = salt
         insert_processors = [[]] if mtp_gen_tokens is not None else [active]
         (uid,) = bg.insert([prompt_list], max_tokens=1 if warm_only else max_tokens, prompt_kwargs=[gen_kwargs],
@@ -1440,8 +1394,8 @@ def generate(
                         vision_total_images=vision_total_images,
                     )
                     prefill_done_at = time.perf_counter()
-                    if ct_session is not None:
-                        ct_session.phase = "decode"
+                    if phase_session is not None:
+                        phase_session.phase = "decode"
             if warm_only and prefill_done_at is not None:
                 bg.remove(uid)
                 yield GenerationChunk(
@@ -1486,8 +1440,8 @@ def generate(
                         finish = "stop"
                     else:
                         toks.append(tok)
-                        if ct_session is not None:
-                            ct_session.observe_token(tok)
+                        if phase_session is not None:
+                            phase_session.observe_token(tok)
                         if end_thinking_criteria is not None and end_thinking_criteria is not thinking_budget:
                             if (not end_thinking_criteria.in_thinking
                                     and getattr(end_thinking_criteria, "thinking_start_token_id", None) is not None
@@ -1564,8 +1518,6 @@ def generate(
             if finish is not None:
                 return
     finally:
-        st_ctx.__exit__(None, None, None)
-        ct_ctx.__exit__(None, None, None)
         if hasattr(sampler, "_heylook_mtp_penalties"):
             sampler._heylook_mtp_penalties = None
         if salt is not None and boundaries:

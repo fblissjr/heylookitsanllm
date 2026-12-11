@@ -532,3 +532,67 @@ def wrap_language_model(
         exempt_token_ids=exempt,
         in_thinking_fn=in_thinking_fn,
     )
+
+
+class ThinkingPhaseSession:
+    """Per-request thinking phase tracker for reasoning-bypass decoding controls."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        starts_inside_thinking: bool,
+        think_open_id: int | None,
+        think_close_id: int | None,
+    ) -> None:
+        self.enabled: bool = bool(enabled)
+        self.starts_inside_thinking: bool = bool(starts_inside_thinking)
+        self.in_thinking: bool = bool(enabled and starts_inside_thinking)
+        self.phase: str = "prefill"
+        self.think_open_id: int | None = (
+            int(think_open_id) if isinstance(think_open_id, int) else None
+        )
+        self.think_close_id: int | None = (
+            int(think_close_id) if isinstance(think_close_id, int) else None
+        )
+
+    def finish_prefill(self, first_tok: int | None = None) -> None:
+        """Transition from prompt prefill into decode and observe ``first_tok``."""
+        self.phase = "decode"
+        if first_tok is not None:
+            self.observe_token(first_tok)
+
+    def observe_token(self, tok: int) -> None:
+        """Update ``in_thinking`` after a generated token is committed."""
+        if not self.enabled:
+            return
+        tok_i = int(tok)
+        if self.in_thinking:
+            if self.think_close_id is not None and tok_i == self.think_close_id:
+                self.in_thinking = False
+        elif self.think_open_id is not None and tok_i == self.think_open_id:
+            self.in_thinking = True
+
+    def observe_tokens(self, toks: Iterable[int]) -> None:
+        """Observe a sequence of committed tokens in emission order."""
+        if not self.enabled:
+            return
+        for tok in toks:
+            self.observe_token(tok)
+
+
+def make_phase_session(criteria: Any) -> ThinkingPhaseSession:
+    """Build a standalone per-request thinking phase tracker from ``criteria``."""
+    if criteria is None:
+        return ThinkingPhaseSession(
+            enabled=False,
+            starts_inside_thinking=False,
+            think_open_id=None,
+            think_close_id=None,
+        )
+    return ThinkingPhaseSession(
+        enabled=bool(getattr(criteria, "enable_thinking", True)),
+        starts_inside_thinking=bool(getattr(criteria, "in_thinking", False)),
+        think_open_id=getattr(criteria, "thinking_start_token_id", None),
+        think_close_id=getattr(criteria, "thinking_end_token_id", None),
+    )

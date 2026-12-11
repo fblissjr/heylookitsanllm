@@ -173,8 +173,6 @@ class EngineDescription(BaseModel):
                     "(the draft type llama.cpp runs), and `in_force` (whether "
                     "the running process drafts, and why not when it does not: "
                     "the drafter did not fit, did not load, or is unset).")
-    steering: Optional[Dict[str, Any]] = Field(
-        default=None, description="Activation steering (plan W14). Null until reported.")
 
 
 @dataclass

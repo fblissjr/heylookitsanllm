@@ -214,7 +214,7 @@ class GracefulThinkingBudgetCriteria:
 
     Drop-in replacement for ``mlx_vlm.utils.ThinkingBudgetCriteria`` exposing
     all attributes and methods consumed by ``b1_runner``, ``SpeculativeSession``,
-    ``BatchGenerator``, ``vlm_engine``, and ``cot_thermostat``.
+    ``BatchGenerator``, ``vlm_engine``, and ``layer_cd``.
     """
 
     def __init__(

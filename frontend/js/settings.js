@@ -42,43 +42,9 @@ export const PARAM_META = {
   layer_contrast:          { label: 'Layer contrast', type: 'number', min: 0, max: 2, step: 0.05, section: 'advanced',
                              requiresCap: 'layer_contrast', blank: 'off',
                              note: 'Adaptive DoLa contrast between final and upper-middle layers (try 0.5–1.2) to sharpen voice and factuality; bypasses thinking when enabled and disables speculative drafting while active.' },
-  steering:                { label: 'Activation steering', type: 'steering', min: -2, max: 2, step: 0.05, section: 'advanced',
-                             requiresCap: 'steering', blank: 'off',
-                             note: 'Continuous post-prefix residual steering (-2 to +2 per axis); bypasses thinking and preserves prefix cache and speculative drafting.' },
   // max is the server's config.SEED_MAX (llama-server reserves 0xFFFFFFFF for a random seed).
   seed:                    { label: 'Seed', type: 'number', min: 0, max: 4294967294, step: 1, section: 'advanced' },
 };
-
-const STEERING_AXIS_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const STEERING_ZERO_EPS = 1e-6;
-
-function fmtSteeringNum(n) {
-  const rounded = Number(Number(n).toFixed(3));
-  return `${rounded >= 0 ? '+' : ''}${rounded}`;
-}
-
-export function formatSteeringSummary(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
-  return Object.entries(value)
-    .filter(([, v]) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) >= STEERING_ZERO_EPS)
-    .map(([k, v]) => `${k} ${fmtSteeringNum(v)}`)
-    .join(', ');
-}
-
-export function normalizeSteeringObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const out = {};
-  for (const [k, raw] of Object.entries(value)) {
-    if (!STEERING_AXIS_RE.test(k)) return null;
-    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
-    if (Math.abs(raw) >= STEERING_ZERO_EPS) {
-      out[k] = Number(raw.toFixed(4));
-    }
-  }
-  const keys = Object.keys(out);
-  if (!keys.length || keys.length > 32) return null;
-  return out;
-}
 
 function emptySettings() {
   return Object.fromEntries(Object.keys(PARAM_META).map((k) => [k, null]));
@@ -94,18 +60,6 @@ function valid(key, v) {
   if (meta.type === 'thinking') return v === true || v === false;
   if (meta.type === 'select') return meta.options.includes(v);
   if (meta.type === 'depth') return typeof v === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(v);
-  if (meta.type === 'steering') {
-    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
-    const entries = Object.entries(v);
-    if (!entries.length || entries.length > 32) return false;
-    return entries.every(([ax, w]) => (
-      STEERING_AXIS_RE.test(ax)
-      && typeof w === 'number'
-      && Number.isFinite(w)
-      && w >= -2
-      && w <= 2
-    ));
-  }
   if (meta.type === 'checkbox') return typeof v === 'boolean';
   return true;
 }
@@ -118,7 +72,7 @@ function mergeKnown(src) {
     if (!(k in out)) { unknown.push(k); continue; }
     if (v === null || v === undefined) continue;
     if (valid(k, v)) {
-      out[k] = PARAM_META[k].type === 'steering' ? normalizeSteeringObject(v) : v;
+      out[k] = v;
     } else unusable.push(k);
   }
   return { values: out, unusable, unknown };
@@ -135,12 +89,7 @@ export function defaultText(v) {
   if (v === null || v === undefined) return null;
   if (v === true) return 'on';
   if (v === false) return 'off';
-  if (typeof v === 'object' && !Array.isArray(v)) return formatSteeringSummary(v) || 'off';
   return String(v);
-}
-
-export function rowSteering(row) {
-  return row?.engine?.steering ?? null;
 }
 
 export function rowThinking(row) {
@@ -150,7 +99,7 @@ export function rowThinking(row) {
 
 export function rowModel(row) {
   return row
-    ? { caps: row.capabilities ?? [], thinking: rowThinking(row), steering: rowSteering(row) }
+    ? { caps: row.capabilities ?? [], thinking: rowThinking(row) }
     : null;
 }
 
@@ -183,14 +132,6 @@ export function inapplicable(values, model) {
       out.push({ key, value, why: offered.length
         ? `this model's template offers ${offered.join(', ')}`
         : "this model's template has no thinking depth" });
-    } else if (key === 'steering' && Array.isArray(model.steering?.axes)) {
-      const offered = model.steering.axes;
-      const missing = Object.keys(value ?? {}).filter((ax) => !offered.includes(ax));
-      if (missing.length) {
-        out.push({ key, value, why: offered.length
-          ? `this model offers ${offered.join(', ')}`
-          : 'this model offers no steering axes' });
-      }
     }
   }
   return out;

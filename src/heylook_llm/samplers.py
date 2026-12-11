@@ -76,9 +76,9 @@ EFFECTIVE_SAMPLER_KEYS = (
     'enable_thinking', 'reasoning_effort', 'loop_contrast', 'layer_contrast',
 )
 # MLX-only sampler keys (no gguf config counterpart; gguf refuses non-zero values).
-MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast', 'layer_contrast', 'steering'})
+MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast', 'layer_contrast'})
 # Request-only: no model or vendor layer supplies these.
-REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed', 'thinking_budget_tokens', 'steering')
+REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed', 'thinking_budget_tokens')
 
 
 def resolve_effective_sampling(request: Any, model_config: dict,

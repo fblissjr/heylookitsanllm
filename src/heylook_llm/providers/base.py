@@ -97,8 +97,6 @@ class DecodingReport:
     layer_contrast: Optional[float] = None
     layer_contrast_ref_layer: Optional[int] = None
     loop_contrast: Optional[float] = None
-    cot_thermostat_scale: Optional[float] = None
-    steering: Optional[Dict[str, float]] = None
     draft_blocked: Optional[str] = None
 
     @property
@@ -108,8 +106,6 @@ class DecodingReport:
             for v in (
                 self.layer_contrast,
                 self.loop_contrast,
-                self.cot_thermostat_scale,
-                self.steering if self.steering else None,
                 self.draft_blocked,
             )
         )
@@ -122,10 +118,6 @@ class DecodingReport:
             out["layer_contrast_ref_layer"] = self.layer_contrast_ref_layer
         if self.loop_contrast is not None:
             out["loop_contrast"] = self.loop_contrast
-        if self.cot_thermostat_scale is not None:
-            out["cot_thermostat_scale"] = self.cot_thermostat_scale
-        if self.steering:
-            out["steering"] = dict(self.steering)
         if self.draft_blocked is not None:
             out["draft_blocked"] = self.draft_blocked
         return out

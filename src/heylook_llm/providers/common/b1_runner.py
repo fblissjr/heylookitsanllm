@@ -541,12 +541,8 @@ def generate_b1(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
-    cot_thermostat: Any = None,
-    steering_axes: Any = None,
-    steering_weights: Optional[dict[str, float]] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
-    from . import cot_thermostat as _cot_thermostat
     from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
     from . import vlm_engine as _ve
@@ -562,7 +558,7 @@ def generate_b1(
         )
 
     lm = model.language_model
-    ct_session: Any = None
+    phase_session: Any = None
     decode_lm = _loop_cd.wrap_language_model(
         lm, strength=loop_contrast, processor=processor
     )
@@ -570,7 +566,7 @@ def generate_b1(
         decode_lm,
         strength=layer_contrast,
         processor=processor,
-        in_thinking_fn=lambda: bool(ct_session is not None and ct_session.in_thinking),
+        in_thinking_fn=lambda: bool(phase_session is not None and phase_session.in_thinking),
     )
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
@@ -646,36 +642,16 @@ def generate_b1(
     spec_session: Optional[SpeculativeSession] = None
 
     phase_criteria = thinking_budget or end_thinking_criteria
-    if cot_thermostat is not None:
-        ct_ctx = cot_thermostat.session_from_criteria(phase_criteria)
-    elif (
+    if (
         phase_criteria is not None
         and layer_contrast is not None
         and float(layer_contrast) > 0.0
     ):
-        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
-    elif steering_axes is not None and steering_weights:
-        ct_ctx = nullcontext(_cot_thermostat.make_phase_session(phase_criteria))
-    else:
-        ct_ctx = nullcontext(None)
-    ct_session = ct_ctx.__enter__()
-    st_ctx = (
-        steering_axes.request_session(
-            steering_weights,
-            phase_session=ct_session,
-            model_id=model_id or "",
-        )
-        if (steering_axes is not None and steering_weights and max_tokens > 0)
-        else nullcontext({})
-    )
-    active_steering = st_ctx.__enter__()
+        phase_session = _layer_cd.make_phase_session(phase_criteria)
     decoding_rep = _ve.build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
         loop_contrast=loop_contrast,
-        cot_thermostat=cot_thermostat,
-        ct_session=ct_session,
-        steering=active_steering or None,
         draft_blocked=draft_blocked,
     )
     try:
@@ -707,9 +683,6 @@ def generate_b1(
                     media_ids=media_ids,
                     per_image_keys=per_image_keys,
                     per_video_keys=per_video_keys,
-                    salt_mixer=lambda h: _cot_thermostat.mix_thermostat_salt(
-                        h, cot_thermostat, ct_session
-                    ),
                 )
                 if salt_plan.allows_media_suffix and salt_plan.spans:
                     start_delims, end_delims = _ve.media_delimiter_token_ids(
@@ -1214,8 +1187,8 @@ def generate_b1(
                 )
                 mx.eval(first_y, [c.state for c in prompt_cache], *_prefiller_eval_extras())
                 first_tok = int(first_y.item())
-                if ct_session is not None:
-                    ct_session.finish_prefill(first_tok)
+                if phase_session is not None:
+                    phase_session.finish_prefill(first_tok)
 
             if b1_cache is not None and has_recurrent:
                 prompt_drafter_kw = (
@@ -1390,8 +1363,8 @@ def generate_b1(
                             pending_forced = forced_after
                     elif end_thinking_criteria is not None:
                         _track_end_thinking_criteria(end_thinking_criteria, tok)
-                    if ct_session is not None:
-                        ct_session.observe_token(tok)
+                    if phase_session is not None:
+                        phase_session.observe_token(tok)
 
                     is_last = generated + 1 >= max_tokens
                     if is_last:
@@ -1480,8 +1453,8 @@ def generate_b1(
                     if active_crit is None and end_thinking_criteria is not None:
                         for tok in toks:
                             _track_end_thinking_criteria(end_thinking_criteria, tok)
-                    if ct_session is not None and toks:
-                        ct_session.observe_tokens(toks)
+                    if phase_session is not None and toks:
+                        phase_session.observe_tokens(toks)
 
                     steps: list[Optional[int]] = toks if toks else [None]
                     for idx, step_tok in enumerate(steps):
@@ -1498,8 +1471,6 @@ def generate_b1(
                         if is_final:
                             return
     finally:
-        st_ctx.__exit__(None, None, None)
-        ct_ctx.__exit__(None, None, None)
         if b1_cache is not None:
             if salt_plan is not None and boundaries:
                 b1_cache.touch(prompt_list, boundaries, extra_hash_fn=salt_plan)

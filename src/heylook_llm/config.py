@@ -1,5 +1,5 @@
 # src/heylook_llm/config.py
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 # Default API port. 8000 is the OpenAI-compatible-server convention
 # (uvicorn/FastAPI/vLLM), chosen for familiarity over uniqueness -- it CAN
@@ -10,37 +10,6 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 # service_manager install defaults, and the OpenAPI servers entry.
 DEFAULT_PORT = 8000
 from typing import Annotated, Any, ClassVar, List, Literal, Optional, Union, Dict
-import math
-import re as _re
-
-_STEERING_AXIS_RE = _re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-
-def _validate_steering_weights(value: Any) -> Optional[Dict[str, float]]:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise ValueError("steering must be an object mapping axis names to weights in [-2.0, 2.0]")
-    if len(value) > 32:
-        raise ValueError("steering supports at most 32 axes per request")
-    out: Dict[str, float] = {}
-    for raw_axis, raw_w in value.items():
-        if not isinstance(raw_axis, str):
-            raise ValueError("steering axis names must be strings")
-        axis = raw_axis.strip()
-        if not _STEERING_AXIS_RE.match(axis):
-            raise ValueError(f"Invalid steering axis name {raw_axis!r}")
-        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
-            raise ValueError(f"steering[{axis!r}] must be a finite number in [-2.0, 2.0]")
-        w = float(raw_w)
-        if not math.isfinite(w) or w < -2.0 or w > 2.0:
-            raise ValueError(f"steering[{axis!r}]={raw_w} out of bounds [-2.0, 2.0]")
-        if abs(w) > 1e-6:
-            out[axis] = round(w, 6)
-    return out or None
-
-
-SteeringWeights = Annotated[Dict[str, float], AfterValidator(_validate_steering_weights)]
 
 class ImageUrl(BaseModel):
     url: str
@@ -184,13 +153,6 @@ class ChatRequest(BaseModel):
                     "layer on visible output tokens using adaptive plausibility-floored "
                     "weighting; disables speculative drafting while active. Refused with 400 "
                     "on models that do not support it.",
-    )
-    steering: Optional[SteeringWeights] = Field(
-        default=None,
-        description="Continuous post-prefix mid-layer activation steering weights (`{axis: float}` "
-                    "in `[-2.0, 2.0]`) for MLX models carrying a `steering_axes/` pack (`steering` "
-                    "capability / `engine.steering.axes`). Preserves prefix cache hits and "
-                    "speculative drafting. Refused with 400 on models or axes that do not exist.",
     )
 
     # Structured output: the JSON schema the REPLY must match (the Messages
@@ -569,24 +531,6 @@ class MLXModelConfig(BaseModel):
             "Ignored with a warning on unsupported models; a request field overrides this "
             "(send 0 to disable and keep speculative drafting active)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
-    cot_thermostat_path: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional path to a `heylook_cot_thermostat_v1` `.safetensors` "
-            "floor-safe Chain-of-Thought activation thermostat applied only "
-            "while inside a thinking block (exact 0.0 bypass once thinking "
-            "closes or when thinking is off). Relative paths in "
-            "model.heylook.toml resolve against the model folder; changing "
-            "this requires reload."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
-    cot_thermostat_scale: Optional[float] = Field(
-        default=None, ge=0.0, le=2.0,
-        description=(
-            "Live gain multiplier applied to `cot_thermostat_path` "
-            "(unset = 1.0, 0 = off / stock forward pass). Applies immediately "
-            "on a loaded model without reloading weights (clears prefix cache "
-            "on change); inert without `cot_thermostat_path`."),
-        json_schema_extra={"effect": EFFECT_APPLIES_LIVE, "ui": "advanced"})
     prefix_snapshot_path: Optional[str] = Field(
         default=None,
         description=(

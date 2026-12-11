@@ -214,10 +214,6 @@ async function main() {
     const otherModel = chatModels[0]?.id ?? null;
     const blindModel = chatModels.find((m) => !(m.capabilities ?? []).includes('vision'))?.id ?? null;
     const loopModel = chatModels.find((m) => (m.capabilities ?? []).includes('loop_contrast'))?.id ?? null;
-    const adminModels = (await api('GET', '/v1/admin/models')).models ?? [];
-    const thermostatModel = adminModels.find(
-      (m) => m.provider === 'mlx' && m.config?.cot_thermostat_path && m.id !== MODEL,
-    )?.id ?? null;
     const convA = await api('POST', '/v1/conversations', { title: 'A check', model_id: MODEL, params: PARAMS });
     await api('POST', `/v1/conversations/${convA.id}/messages`, { role: 'user', content: 'first in A' });
 
@@ -721,36 +717,6 @@ async function main() {
       const reconciled = await api('GET', `/v1/conversations/${convB.id}`);
       assert(!('loop_contrast' in (reconciled.params ?? {})),
         `loop_contrast survived switch to non-looped model: ${JSON.stringify(reconciled.params)}`);
-    });
-
-    await suite.check('settings: CoT thermostat panel renders only on thermostat-configured MLX models', async () => {
-      await selectConv(page, convB);
-      await page.js(() => document.querySelector('#shell-gear-btn').click());
-      await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open');
-      const hiddenOnPlain = await page.js(() => !document.querySelector('.drawer input[aria-label="CoT thermostat scale"]'));
-      assert(hiddenOnPlain, `CoT thermostat panel appeared on unconfigured model ${MODEL}`);
-      await page.press('Escape');
-      await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
-
-      if (!thermostatModel) skip('no cot_thermostat_path MLX model is configured on this server');
-      await chooseModel(page, thermostatModel);
-      await page.js(() => document.querySelector('#shell-gear-btn').click());
-      await page.waitFor(() => Boolean(document.querySelector('.drawer--open')), 'the drawer to open on thermostat model');
-      const panelInfo = await page.js(() => {
-        const input = document.querySelector('.drawer input[aria-label="CoT thermostat scale"]');
-        if (!input) return null;
-        const details = input.closest('details');
-        const summary = details?.querySelector('summary')?.textContent?.trim() ?? '';
-        const buttons = [...(details?.querySelectorAll('button') ?? [])].map((b) => b.textContent.trim());
-        return { summary, buttons, min: input.min, max: input.max };
-      });
-      assert(panelInfo !== null, `CoT thermostat panel missing on ${thermostatModel}`);
-      assert(panelInfo.summary.startsWith('CoT thermostat'), `unexpected summary: ${panelInfo.summary}`);
-      assert(panelInfo.buttons.includes('Off (0)') && panelInfo.buttons.includes('1.0') && panelInfo.buttons.includes('Apply'),
-        `missing thermostat buttons: ${JSON.stringify(panelInfo.buttons)}`);
-      await page.press('Escape');
-      await page.waitFor(() => !document.querySelector('.drawer--open'), 'the drawer to close');
-      await chooseModel(page, MODEL);
     });
 
     await suite.check('the prompt preview closes when the conversation changes', async () => {
@@ -1354,45 +1320,6 @@ async function main() {
       } finally {
         await api('DELETE', `/v1/conversations/${pasteConv.id}`).catch(() => {});
         await api('DELETE', `/v1/presets/${pastePreset.id}`).catch(() => {});
-      }
-    });
-
-    await suite.check('presets: author, save, readout, and round-trip multi-axis activation steering', async () => {
-      const steerPreset = await api('POST', '/v1/presets', {
-        name: 'E2E Steering Preset',
-        system_prompt: 'Steer tone cleanly.',
-      });
-      try {
-        await route(page, 'presets');
-        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Steering Preset"]')),
-          'E2E Steering Preset card');
-        await page.js(() => {
-          const card = document.querySelector('.preset-card[data-name="E2E Steering Preset"]');
-          const editBtn = [...(card?.querySelectorAll('button') ?? [])].find((b) => b.textContent.trim() === 'Edit');
-          editBtn?.click();
-        });
-        await page.waitFor(() => Boolean(document.querySelector('.steering-custom-input')),
-          'preset activation steering input');
-        await page.js(() => {
-          const input = document.querySelector('.steering-custom-input');
-          input.value = 'warm=0.65, concise=-0.35';
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-        });
-        await clickText(page, '.preset-edit__buttons button', 'Save');
-        await page.waitFor(() => !document.querySelector('.preset-edit'),
-          'steering preset editor to save and close');
-        const readout = await page.js(() => (
-          document.querySelector('.preset-card[data-name="E2E Steering Preset"] .preset-card__knobs')?.textContent ?? ''
-        ));
-        assert(readout.includes('activation steering (warm +0.65, concise -0.35)'),
-          `expected preset readout to list activation steering, got ${JSON.stringify(readout)}`);
-        const stored = (await api('GET', '/v1/presets')).presets.find((p) => p.id === steerPreset.id);
-        assert(stored?.params?.steering?.warm === 0.65 && stored?.params?.steering?.concise === -0.35,
-          `expected stored steering {warm: 0.65, concise: -0.35}, got ${JSON.stringify(stored?.params)}`);
-      } finally {
-        await api('DELETE', `/v1/presets/${steerPreset.id}`).catch(() => {});
-        await route(page, 'chat');
       }
     });
 

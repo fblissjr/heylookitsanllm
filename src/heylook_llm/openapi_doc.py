@@ -53,8 +53,8 @@ top-level `system` (string, or ordered text/image blocks on `"system_media"`
 models), typed content blocks (including user-turn `video` frame bursts/clips
 on `"video"` MLX models and engine-neutral Anthropic `tools` / `tool_choice`),
 block-structured SSE ending at `message_stop` with no `[DONE]`, plus
-documented heylook extensions (`heylook_progress`, `steering` post-prefix
-activation axes, `POST /v1/cache/warm`, `X-Request-ID` cancellation). This
+documented heylook extensions (`heylook_progress`, `POST /v1/cache/warm`,
+`X-Request-ID` cancellation). This
 is the wire the bundled frontend speaks. Media blocks use Anthropic's
 nested `source`
 (`{{"type":"image","source":{{"type":"base64","media_type":...,"data":...}}}}`);

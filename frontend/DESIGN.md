@@ -163,7 +163,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 
 1. **`core/applet.js` (`createApplet`):** Evolves `createPage` with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `registerDrawer`, `openDrawer`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
 2. **`core/server.js`:** Single `EventTarget`-backed reactive cache for `/v1/models`, `/v1/admin/models` residency, auth session state, and active GPU generation ownership across applets. Invalidates cleanly on `onResume` without polling.
-3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned parameter bag** (no module-global singleton cache). Accepts `{ values, model, onChange }` so `Chat`, `Presets`, `Loom` per-arm lenses, and `Anatomy`/steering labs can mount identical capability-gated sampler, thinking, and EGV steering controls simultaneously without colliding.
+3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned parameter bag** (no module-global singleton cache). Accepts `{ values, model, onChange }` so `Chat`, `Presets`, and `Loom` per-arm lenses can mount identical capability-gated sampler and thinking controls simultaneously without colliding.
 4. **`js/storage.js`:** Single sanctioned module for `localStorage` and `indexedDB` (enforced by `tests/unit/test_frontend_storage_guard.py`), backed by `STORAGE_REGISTRY` with startup retirement sweeps.
 5. **Native UI before Custom Elements:** Use native `<button>`, `<dialog>`, `[popover]`, `<details>`, and CSS Anchor Positioning first. Introduce lightweight Custom Elements (`<hl-*>`, `attachShadow({ mode: 'open' })` or light DOM) only when an interactive widget with encapsulated state is reused across 3+ applets (e.g. `<hl-model-picker>`, `<hl-markdown-stream>`).
 
@@ -179,7 +179,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 - **Presets & override-box contract:**
   - What a model runs is one bag (the document's own prompt + samplers); a preset is a copy, never a live link.
   - Empty preset prompt = unclaimed (never blanks an existing system prompt).
-  - `reconcileSettings(model)` strips capabilities/depths/steering axes the selected model cannot honor and reports what was dropped.
+  - `reconcileSettings(model)` strips capabilities and depths the selected model cannot honor and reports what was dropped.
   - Destructive writes (`Overwrite X`, delete conversation/weave/preset) always sit below safe actions and use `armedConfirm` with target-drift re-arming.
 
 ---

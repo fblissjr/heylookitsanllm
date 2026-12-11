@@ -77,22 +77,20 @@ Heylook folds `enable_thinking` and `reasoning_effort` into one **Thinking** sel
 
 ---
 
-## 5. Advanced Contrastive Decoding & Live Model Steering
+## 5. Advanced Contrastive Decoding, Prefix Snapshots & TTS Prosody Steering
 
-Heylook provides two complementary steering layers on MLX: **model-level weight/activation sidecars** (live-scalable across the loaded checkpoint) and **per-request contrastive decoding & activation steering** (saved per conversation or preset).
+Heylook provides per-request contrastive decoding (`layer_contrast` / `loop_contrast`), preloaded KV prefix snapshots, and continuous TTS `prosody` steering on MLX:
 
 | Mechanism | Scope & Where Configured | Runtime Cost & MTP Drafting | Prefix Cache Impact | Best Used For |
 | :--- | :--- | :--- | :--- | :--- |
-| **`steering`** (`heylook_steering_axes_v1` / EGV) | Per-request / preset / conversation (`Advanced` drawer & API; MLX with `steering_axes/`) | Single-layer pre-`GR Write` decode addition; **MTP drafting stays 100% active** | **100% preserved** across weight changes (bypasses prefill & `<think>`) | Orthogonal functional control (`entropy`, `anti_loop`, `brevity` on Qwen4 via [`scripts/build_egv_steering_pack.py`](../scripts/build_egv_steering_pack.py)) without mutating weights or distorting grammar. |
 | **`layer_contrast`** (DoLa, `0.0–2.0`) | Per-request / preset / conversation (`Advanced` drawer & `/loom` lens; non-looped MLX) | Single forward pass (zero extra layers), **disables MTP drafting** for that turn | **100% preserved** across toggles (non-mutating proxy) | Sharpening visible prose diction, reducing RLHF clichés, and grounding factual specificity. Automatically **bypasses `<think>...</think>` (`0.0` passthrough)** when thinking is enabled. |
 | **`loop_contrast`** (LoopCD, `0.0–2.0`) | Per-request / preset / conversation (`Advanced` drawer & `/loom` lens; looped MLX only) | Runs 1 extra coda reference pass (`R - 1`), **disables drafting** for that turn | **100% preserved** via speculative cache rollback | Sharpening voice and multi-step reasoning on looped-transformer architectures (`loop_config.num_passes > 1`). |
-| **`cot_thermostat_scale`** (`heylook_cot_thermostat_v1`) | Model-level (`model.heylook.toml` + live dial when configured) | Negligible per-layer vector projection inside `<think>`; **MTP stays active** | Salted during active thinking prefill; flushed on scale change | Floor-safe residual activation clamping inside `<think>` on single-stream residual models. |
 | **`prefix_snapshot_path` / KV Cartridges** | Model-level pin or `#/presets` **Cache prefix** / `heylook cartridge build` | Eliminates cold prefill on matching system prompts / distilled corpora | Preloads directly into `PrefixCacheStore` / APC | Long recurring system prompts or large reference corpora distilled offline into compact virtual KV prefixes. |
 | **TTS `instruct` + `prosody` / `prosody_end`** | Per-request on `POST /v1/audio/speech` (`#audio` & API; `Qwen3-TTS`) | Post-prefix residual addition; **zero extra forwards** | **`TalkerPrefixCache` stays hot** across `prosody` mood shifts | Continuous 8-axis emotional steering (`warm`, `whisper`, `energetic`, `urgent`, `amused`, `tender`, `sigh`, `stern`) and intra-clause `prosody -> prosody_end` trajectories on built-in or cloned voices. |
 
-### Combining `steering` + `layer_contrast` + `temperature`
+### Combining `layer_contrast` + `temperature`
 - When dialing `layer_contrast` above `1.1`, keep `temperature <= 1.05` and `min_p >= 0.05`: contrastive decoding already amplifies informative mid-rank tokens over generic high-prior filler, so stacking extreme temperature on top of high DoLa can push prose from vivid into eccentric.
-- For everyday creative steering with full MTP speed, prefer `min_p = 0.05, top_k = 0` plus mild `presence_penalty` (`0.3–0.5`, keeping `repetition_penalty = 1.0`), adding `steering` only on models carrying a verified `steering_axes/` pack.
+- For everyday creative control with full MTP speed, prefer `min_p = 0.05, top_k = 0` plus mild `presence_penalty` (`0.3–0.5`, keeping `repetition_penalty = 1.0`).
 
 ---
 
@@ -105,7 +103,6 @@ Heylook provides two complementary steering layers on MLX: **model-level weight/
   - Switch to **`low`** for shorter plans, or **`Off`** for immediate creative flow.
   - On open-ended single-turn creative, vision, or biography prompts where Qwen4 occasionally pre-drafts whole scenes inside `<think>`, pair concise thinking guidance with **`thinking_budget_tokens`** (e.g. `256–384`): MLX's `GracefulThinkingBudgetCriteria` closes cleanly at a sentence or paragraph boundary in the final 15% of the cap while keeping MTP drafting active.
 - **Vendor `top_k = 20` ceiling vs pure `min_p`**: Qwen4's `generation_config.json` publishes `temperature = 1.0, top_p = 0.95, top_k = 20`. For expressive creative prose that still follows system/user instructions tightly, override `top_k = 0` with `min_p = 0.05` (`top_p = 1.0`) in `model.heylook.toml` rather than letting `top_k = 20` clip open-ended lexical choices, and use `presence_penalty` (`0.35–0.45`) when you want anti-repetition.
-- **Experimental EGV `steering_axes/` builder**: [`scripts/build_egv_steering_pack.py`](../scripts/build_egv_steering_pack.py) can extract optional `pre_gr_write_attn` EGV packs (`entropy`, `anti_loop`, `brevity`) with content-only `selfrep`, next-QSA SKOP focus-key pullback, and per-axis KL calibration (`layer_scales`). On Qwen4's 4-stream GR + 256-expert MoE architecture, safe-KL single-layer `L27` vectors stay subtle next to plain `presence_penalty` / `temperature` at `temp = 1.0, min_p = 0.05`, so Qwen4 checkpoints do not ship an active `steering_axes/` sidecar by default.
 
 ### `Gemma 4` (`26B-A4B` MoE & `31B` Dense MLX + MTP Drafter)
 - **Thinking control**: Uses Gemma's native `thought` / `content` channel delimiters (`GemmaChannelParser`) with a boolean **Thinking** On/Off switch rather than named `reasoning_effort` depth tiers. To bound reasoning length on creative or latency-sensitive turns without turning thinking off completely, use **Thinking token cap** (`thinking_budget_tokens`, e.g. `256–512` as in `creative-sketch`) or the live **End thinking** button — both keep MTP speculative drafting active.
@@ -115,7 +112,7 @@ Heylook provides two complementary steering layers on MLX: **model-level weight/
 
 ### `Muse-Glimmer-30B` (`Muse-Glimmer-30B-gguf` on `llama-server` & `Muse-Glimmer-30B-8bit` on MLX)
 - **Recipient channels & direct mode**: Uses `to=self` / `to=user` recipient headers (`RecipientChannelParser`). `Muse-Glimmer-30B-gguf` sets `enable_thinking = false` in its `model.heylook.toml`, while `Muse-Glimmer-30B-8bit` derives `enable_thinking: false` automatically from its template for immediate creative prose.
-- **Engine scope**: On the GGUF checkpoint (`llama-server`), MLX-only hooks (`layer_contrast`, `loop_contrast`, `steering`) are not offered (`reconcileSettings` strips them automatically when switching from an MLX model); shape GGUF voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail). The MLX `-8bit` checkpoint supports `layer_contrast` (DoLa) directly.
+- **Engine scope**: On the GGUF checkpoint (`llama-server`), MLX-only hooks (`layer_contrast`, `loop_contrast`) are not offered (`reconcileSettings` strips them automatically when switching from an MLX model); shape GGUF voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail). The MLX `-8bit` checkpoint supports `layer_contrast` (DoLa) directly.
 
 ### Looped Transformers (`loop_config.num_passes > 1`, MLX)
 - **Depth-only thinking**: Looped checkpoints with message-frame reasoning (`MessageFrameParser`) expose `reasoning_effort` tiers (`none` through `xhigh`) with no separate boolean `enable_thinking` toggle (`none` folds into `Off` in the UI).

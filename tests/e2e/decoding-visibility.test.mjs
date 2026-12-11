@@ -36,7 +36,7 @@ const {
   renderEngineCompact,
 } = await import('../../frontend/js/engine.js');
 
-test('formatDecodingStats renders DoLa, CoT thermostat, and draft-blocked stamps', () => {
+test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () => {
   assert.deepEqual(formatDecodingStats(null), []);
   assert.deepEqual(formatDecodingStats({}), []);
 
@@ -44,10 +44,9 @@ test('formatDecodingStats renders DoLa, CoT thermostat, and draft-blocked stamps
     formatDecodingStats({
       layer_contrast: 1.0,
       layer_contrast_ref_layer: 27,
-      cot_thermostat_scale: 1.0,
       draft_blocked: 'layer_contrast',
     }),
-    ['DoLa x1 (L27, draft off)', 'CoT thermo x1'],
+    ['DoLa x1 (L27, draft off)'],
   );
 
   assert.deepEqual(
@@ -67,79 +66,26 @@ test('formatDecodingStats renders DoLa, CoT thermostat, and draft-blocked stamps
     formatDecodingStats({ draft_blocked: 'logits_processor' }),
     ['draft off (processor)'],
   );
-
-  assert.deepEqual(
-    formatDecodingStats({ steering: { warm: 0.5, concise: -0.25, idle: 0 } }),
-    ['steer warm +0.5, concise -0.25'],
-  );
 });
 
-test('activeDecodingSummary gates modifiers on capabilities, scale, and thinkingActive', () => {
-  const mlxRow = {
-    provider: 'mlx',
-    config: {
-      cot_thermostat_path: '/models/qwen4_cot_thermostat_v1.safetensors',
-      cot_thermostat_scale: 1.0,
-    },
-  };
-
-  // All armed when thinking is active
+test('activeDecodingSummary gates modifiers on capabilities and thinkingActive', () => {
   const all = activeDecodingSummary({
     caps: ['layer_contrast', 'thinking'],
     params: { layer_contrast: 1.0 },
-    adminRow: mlxRow,
+    adminRow: null,
     thinkingActive: true,
   });
-  assert.deepEqual(all.labels, ['DoLa x1', 'CoT thermo x1']);
+  assert.deepEqual(all.labels, ['DoLa x1']);
   assert.equal(all.focusSelector, '#set-layer_contrast');
   assert.match(all.details[0], /bypasses thinking/);
-
-  // CoT thermostat hidden when thinking is off
-  const noThink = activeDecodingSummary({
-    caps: ['thinking'],
-    params: {},
-    adminRow: mlxRow,
-    thinkingActive: false,
-  });
-  assert.deepEqual(noThink.labels, []);
-  assert.equal(noThink.focusSelector, null);
 
   // Capability gate drops layer_contrast if model lacks capability
   const noCap = activeDecodingSummary({
     caps: [],
-    params: { layer_contrast: 1.0, steering: { warm: 0.5 } },
+    params: { layer_contrast: 1.0 },
     adminRow: null,
     thinkingActive: false,
   });
   assert.deepEqual(noCap.labels, []);
   assert.equal(noCap.focusSelector, null);
-
-  // Multi-axis steering chip & focus target when model offers 'steering'
-  const steered = activeDecodingSummary({
-    caps: ['steering', 'thinking'],
-    params: { steering: { warm: 0.6, direct: -0.4 } },
-    adminRow: null,
-    thinkingActive: true,
-  });
-  assert.deepEqual(steered.labels, ['steer warm +0.6, direct -0.4']);
-  assert.equal(steered.focusSelector, '#set-steering');
-  assert.match(steered.details[0], /preserves prefix cache and speculative drafting/);
-});
-
-test('renderEngineCompact shows cot thermostat row when present', () => {
-  const el = renderEngineCompact({
-    runtime: { value: 'mlx-vlm', provenance: 'observed', source: 'mlx' },
-    context: {},
-    template: { origin: { value: 'jinja', provenance: 'observed', source: 'template' } },
-    decoding: {
-      cot_thermostat: {
-        value: 'qwen4_cot_thermostat_v1.safetensors (x1)',
-        provenance: 'observed',
-        source: 'floor-safe CoT thermostat active inside thinking',
-      },
-    },
-  });
-  const text = el.text();
-  assert.match(text, /cot thermostat/);
-  assert.match(text, /qwen4_cot_thermostat_v1\.safetensors \(x1\)/);
 });

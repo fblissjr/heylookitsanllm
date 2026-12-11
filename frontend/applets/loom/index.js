@@ -6,7 +6,7 @@ import { createApplet } from '../../core/applet.js';
 import { armedConfirm, createEl, fillOptions, setStatus } from '../../js/utils.js';
 import { api } from '../../js/api.js';
 import {
-  createSettingsBag, rowModel, rowThinking, rowSteering, droppedNote,
+  createSettingsBag, rowModel, rowThinking, droppedNote,
 } from '../../js/settings.js';
 import * as drawer from '../../core/drawer.js';
 import { createPresetBar } from '../../js/preset-bar.js';
@@ -105,7 +105,6 @@ export default createApplet({
       bag: s.settingsBag,
       caps: () => selectedModelRow(ctx)?.capabilities ?? [],
       thinking: () => rowThinking(selectedModelRow(ctx)),
-      steering: () => rowSteering(selectedModelRow(ctx)),
       requestFields: () => selectedModelRow(ctx)?.engine?.decoding?.request_fields?.value ?? null,
       modelDefaults: () => ({ enable_thinking: selectedModelRow(ctx)?.thinking_default ?? null }),
       samplerDefaults: () => selectedModelRow(ctx)?.sampler_defaults ?? null,
