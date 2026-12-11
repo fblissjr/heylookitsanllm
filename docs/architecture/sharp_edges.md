@@ -2442,6 +2442,23 @@ stream on the worker, and writes its file there. The preset snapshot warm and
 import paths had the same gap and are counted as well; `set_cot_thermostat_scale`
 runs no forward and was left alone.
 
+### Custom kernels: reach, a switch, and a test that can fail (v2.0.398, v2.0.399)
+
+The 2026-12-11 kernel pass found each failure the kernel bar in
+`.claude/rules/mlx.md` now names. `PATCH_GDN_PACKED` had been re-verified and
+kept for months on the strength of its own A/B, but it patched the shared
+`mlx_vlm.models.gated_delta` module, and every registered gated-delta model
+(Qwen 3.5, 3.8, 4) runs the `qwen3_5` module, which had carried its own packed
+kernel since mlx-vlm `d13bd3cc`. A real forward made zero calls into it. The
+Gemma 4 Experts kernel had no way to be turned off, so whether it still paid
+after an MLX rebuild could not be measured until a switch was added
+(`HEYLOOK_GEMMA4_EXPERTS_T1`); it did still pay. Its unit test had passed with
+one of four routed experts dropped (v2.0.391): a loose absolute tolerance, and
+no check that the fused path ran. A single-kernel timing script could not
+separate the with-states carry from upstream at verify widths, which is why the
+bar asks for `perf_ab`. Records: `CURRENT.md` verification rows for v2.0.398
+and v2.0.399.
+
 ## Repo conventions
 
 ### Hand-copied constant lists

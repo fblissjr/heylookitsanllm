@@ -32,6 +32,9 @@ HOW IT KEEPS AN A/B HONEST
   worker prints the mlx it imported too; an arm that pinned an overlay and got
   another build stops the run, and an arm whose rounds saw two builds (the
   canonical overlay rebuilt mid-run) is contaminated.
+- Rev `.` is read when each arm process starts, so edits made while a run is
+  going land in its later rounds. To keep editing during a run, name a commit
+  (`--arm a=HEAD --arm b=HEAD` with `--arm-env`) instead of `.`.
 - Every request is cold (a nonce leads the prompt) unless the workload says
   follow-up, which measures a reused prefix on purpose.
 - The first request in each process is warmup and is dropped.

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.401] - 2026-12-11
+
+Guardrails (`tests/unit/test_status_doc_size.py`, `.claude/rules/mlx.md`, `scripts/perf_ab.py`):
+- **`CURRENT.md` and `TODO.md` have size caps** that the backend suite checks. Every session reads both at start, and by 2026-12-11 they had grown large enough to need cutting by hand (2.0.395, 2.0.396). The failure message says where finished history goes: `BACKLOG.md` for old TODO sections, `internal/archive/` for an old handoff.
+- **The MLX rule file states the bar a custom Metal kernel clears:** upstream and reach checked first, an off switch from day one, a `perf_ab` win, and a test that asserts the kernel launched against a ULP-relative tolerance. `sharp_edges.md` records the kernel-pass findings behind each bar.
+- **`perf_ab`'s header says rev `.` is read when each arm process starts**, so editing during a run reaches later rounds; to keep working while it runs, pin the arms to a commit.
+
+Tracking (`docs/project/TODO.md`): one item for the five applets still mounted through `wrapLegacyPage` (`audio`, `embeddings`, `presets`, `models`, `perf`) and the shell wiki rewrite.
+
 ## [2.0.400] - 2026-12-11
 
 Worker routers (`audio_router.py`, `coreai_router.py`):
