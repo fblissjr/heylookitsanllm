@@ -13,6 +13,10 @@ can point at a file instead of standing alone.
     uv run python scripts/perf_ab.py run --model <gguf-id> \\
         --arm f16=. --arm 'q8=.:{"cache_type_k":"q8_0","cache_type_v":"q8_0"}'
 
+    # one version, two MLX builds (an unpacked wheel folder vs the canonical
+    # overlay); env reaches only that arm's processes
+    uv run python scripts/perf_ab.py run --model <mlx-id> --arm old=. --arm new=. \\
+        --arm-env old:HEYLOOK_MLX_OVERLAY=<dir holding mlx/>
     uv run python scripts/perf_ab.py report internal/claude/perf/ab_<...>.json
 
 HOW IT KEEPS AN A/B HONEST
@@ -23,7 +27,11 @@ HOW IT KEEPS AN A/B HONEST
   PRINTS the heylook_llm it imported, which is checked against the arm: an
   editable install resolves to this checkout from anywhere, so "I ran the old
   code" is verified, never assumed (AGENTS.md, git-archive rule). All arms
-  share this checkout's venv: a dependency change is not what this compares.
+  share this checkout's venv: a dependency change is not what this compares,
+  except the MLX build, which `--arm-env HEYLOOK_MLX_OVERLAY=` selects. The
+  worker prints the mlx it imported too; an arm that pinned an overlay and got
+  another build stops the run, and an arm whose rounds saw two builds (the
+  canonical overlay rebuilt mid-run) is contaminated.
 - Every request is cold (a nonce leads the prompt) unless the workload says
   follow-up, which measures a reused prefix on purpose.
 - The first request in each process is warmup and is dropped.
@@ -59,6 +67,7 @@ import re
 import statistics
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from pathlib import Path
@@ -422,6 +431,12 @@ def worker(args) -> None:
 
     activate_all_overlays(log=False)
     print(f"HEYLOOK_FILE {heylook_llm.__file__}", flush=True)
+    try:
+        import mlx.core as mx
+
+        print(f"MLX_BUILD {mx.__version__} {Path(mx.__file__).resolve()}", flush=True)
+    except ImportError:
+        pass
     overrides = json.loads(args.overrides or "{}")
     if getattr(args, "base_config", None):
         provider_name, cfg = _apply_base_config(
@@ -597,6 +612,36 @@ def _arm_source(spec: str, scratch: Path, created: list[Path]) -> tuple[str, str
     return str(tree / "src"), sha, False, overrides
 
 
+def parse_arm_env(specs: list[str], arm_names) -> dict[str, dict[str, str]]:
+    """`--arm-env NAME:KEY=VALUE` into one env dict per arm."""
+    out: dict[str, dict[str, str]] = {n: {} for n in arm_names}
+    for spec in specs:
+        name, sep, assign = spec.partition(":")
+        key, eq, value = assign.partition("=")
+        if not sep or not eq or not key or name not in out:
+            sys.exit(f"--arm-env {spec!r}: expected NAME:KEY=VALUE with NAME one of {sorted(out)}")
+        out[name][key] = value
+    return out
+
+
+# The values mlx_overlay reads as "use the venv's PyPI mlx".
+_OVERLAY_OFF = ("0", "off", "false", "no", "none", "pypi", "disabled")
+
+
+def overlay_mismatch(env: dict, mlx_file: str, platlib: str) -> str | None:
+    """When an arm sets $HEYLOOK_MLX_OVERLAY, the mlx it imported must come
+    from that folder (or, for a disable word, from the venv): the MLX build an
+    arm ran is checked like the heylook_llm it ran, never assumed."""
+    raw = (env.get("HEYLOOK_MLX_OVERLAY") or "").strip()
+    if not raw:
+        return None
+    want = Path(platlib if raw.lower() in _OVERLAY_OFF else raw).expanduser().resolve()
+    got = Path(mlx_file).resolve()
+    if got.is_relative_to(want):
+        return None
+    return f"imported mlx from {got}, expected under {want}"
+
+
 def _conditions() -> dict:
     def sh(*cmd):
         try:
@@ -692,6 +737,8 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
         src, sha, dirty, overrides = _arm_source(source, scratch, created)
         arms[name] = {"spec": source, "src": src, "commit": sha, "dirty": dirty,
                       "overrides": overrides, "runs": []}
+    for name, env in parse_arm_env(args.arm_env, arms).items():
+        arms[name]["env"] = env
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = Path(args.out or REPO / "internal" / "claude" / "perf" /
                f"ab_{args.model}_{stamp}.json")
@@ -765,7 +812,7 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
                  "pid": os.getpid(), "model": args.model, "phase": "starting_arm"},
                 perf_dir=out.parent,
             )
-            env = {**os.environ, "PYTHONPATH": arm["src"]}
+            env = {**os.environ, **arm["env"], "PYTHONPATH": arm["src"]}
             cmd = [sys.executable, "-u", __file__, "_worker", "--model", args.model,
                    "--workloads", args.workloads, "--reps", str(args.reps),
                    "--interval", str(args.interval), "--nonce-base", str(nonce),
@@ -782,9 +829,19 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
             if not imported or not imported.group(1).startswith(expect):
                 sys.exit(f"arm {name}: imported {imported.group(1) if imported else '?'}, "
                          f"expected under {expect}\n{proc.stderr[-2000:]}")
+            build = re.search(r"MLX_BUILD (\S+) (.+)", proc.stdout)
+            mlx_build = {"version": build.group(1), "file": build.group(2)} if build else None
+            if mlx_build:
+                bad = overlay_mismatch(arm["env"], mlx_build["file"],
+                                       sysconfig.get_paths()["platlib"])
+                if bad:
+                    sys.exit(f"arm {name}: {bad}")
+            elif arm["env"].get("HEYLOOK_MLX_OVERLAY"):
+                sys.exit(f"arm {name}: sets HEYLOOK_MLX_OVERLAY but reported no MLX build")
             if proc.returncode != 0 or not part.exists():
                 sys.exit(f"arm {name} failed:\n{proc.stderr[-3000:]}")
-            arm["runs"].append({"round": rnd, "quiet_wait": quiet, **json.loads(part.read_text())})
+            arm["runs"].append({"round": rnd, "quiet_wait": quiet, "mlx_build": mlx_build,
+                                **json.loads(part.read_text())})
             completed_steps += 1
             out.write_text(json.dumps(record, indent=1))
     record["status"] = "done"
@@ -914,6 +971,11 @@ def contamination(record: dict) -> list[str]:
                              f"{len(run.get('foreign_end') or [])} at end)")
             if (run.get("idle_gpu_util") or 0) > gpu_max:
                 notes.append(f"{name} round {run['round']}: GPU {run['idle_gpu_util']}% busy before load")
+        # The canonical overlay can be rebuilt under a long run; an arm whose
+        # rounds ran different MLX builds is not one arm.
+        builds = sorted({v for r in arm["runs"] if (v := (r.get("mlx_build") or {}).get("version"))})
+        if len(builds) > 1:
+            notes.append(f"{name}: MLX build changed between rounds ({', '.join(builds)})")
     return notes
 
 
@@ -960,6 +1022,12 @@ def report_text(record: dict) -> str:
         lines.append(f"  {wl:9s} {field:18s} " + "  ".join(cells) + "  (info)")
     for n in names:
         runs = record["arms"][n].get("runs") or []
+        build = next((r["mlx_build"] for r in runs if r.get("mlx_build")), None)
+        env = record["arms"][n].get("env") or {}
+        if build or env:
+            env_txt = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+            lines.append(f"  build {n}: mlx {build['version'] if build else '?'}"
+                         + (f"  env {env_txt}" if env_txt else ""))
         b = next((r.get("bindings") for r in runs if isinstance(r.get("bindings"), dict)), None)
         if b:
             parts = []
@@ -1010,6 +1078,10 @@ def main() -> None:
     r.add_argument("--model", required=True)
     r.add_argument("--arm", action="append", required=True,
                    help="name=rev[:json-overrides]; rev '.' is the working tree")
+    r.add_argument("--arm-env", action="append", default=[],
+                   help="NAME:KEY=VALUE set in that arm's processes; repeatable. "
+                        "HEYLOOK_MLX_OVERLAY=<dir> compares MLX builds (checked "
+                        "against the mlx each arm imported)")
     r.add_argument("--workloads", default="short,long,followup,vision")
     r.add_argument("--reps", type=int, default=3)
     r.add_argument("--rounds", type=int, default=2)

@@ -2945,6 +2945,12 @@ def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(hidden
     exp_bd = copy.deepcopy(exp_up)
     mx.eval(exp_bd.parameters())
 
+    # The perf_ab switch leaves the module on upstream SwitchGLU.
+    monkeypatch.setenv("HEYLOOK_GEMMA4_EXPERTS_T1", "off")
+    assert _bind_experts_subclass(exp_bd) is False
+    assert getattr(exp_bd, "_heylook_gemma4_experts", False) is False
+    monkeypatch.delenv("HEYLOOK_GEMMA4_EXPERTS_T1")
+
     assert _bind_experts_subclass(exp_bd) is True
     assert getattr(exp_bd, "_heylook_gemma4_experts", False) is True
 

@@ -56,6 +56,23 @@ _NATIVE_8BIT_QMV_FASTER_CACHE: dict[tuple[int, str, int, int], bool] = {}
 _NATIVE_8BIT_QMV_FOR_T_CACHE: dict[tuple[int, str, int, int, int], bool] = {}
 ENV_GEMMA4_8BIT_QMV = "HEYLOOK_GEMMA4_8BIT_QMV"
 ENV_8BIT_QMV = "HEYLOOK_8BIT_QMV"
+# A/B switch for the fused T=1 Experts kernel: "off" leaves every Experts
+# module on upstream SwitchGLU, so perf_ab can measure what the kernel buys
+# against a given MLX build (`--arm-env`). Read at bind time (model load).
+ENV_GEMMA4_EXPERTS_T1 = "HEYLOOK_GEMMA4_EXPERTS_T1"
+_OFF_WORDS = ("off", "0", "false", "no", "upstream")
+_experts_t1_off_logged = False
+
+
+def _experts_t1_disabled() -> bool:
+    global _experts_t1_off_logged
+    mode = (os.environ.get(ENV_GEMMA4_EXPERTS_T1) or "").strip().lower()
+    if mode not in _OFF_WORDS:
+        return False
+    if not _experts_t1_off_logged:
+        logging.info("gemma4 Experts T=1 kernel off (%s=%s)", ENV_GEMMA4_EXPERTS_T1, mode)
+        _experts_t1_off_logged = True
+    return True
 
 
 def _parse_8bit_qmv_override(*env_names: str) -> Optional[bool]:
@@ -1274,6 +1291,8 @@ def _bind_experts_subclass(experts) -> bool:
     """
     if getattr(experts, "_heylook_gemma4_experts", False):
         return True
+    if _experts_t1_disabled():
+        return False
     spec = _experts_t1_spec(experts)
     if spec is None:
         return False

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.398] - 2026-12-11
+
+Measurement tooling for the MLX build and kernel retirement pass (`scripts/perf_ab.py`, `providers/common/gemma4_runtime.py`, `scripts/README.md`):
+- **`perf_ab` can compare MLX builds and kernel switches.** `--arm-env NAME:KEY=VALUE` sets environment variables in one arm's processes. The worker now prints the mlx it imported; when an arm sets `HEYLOOK_MLX_OVERLAY` (a folder, or a disable word for the venv's PyPI mlx), a run that imported a different build stops, the way a wrong `heylook_llm` import already did. Each run records `mlx_build`, the report prints it per arm, and an arm whose rounds saw two builds (the canonical overlay rebuilt under a long run) is contaminated and gets no verdict.
+- **`HEYLOOK_GEMMA4_EXPERTS_T1=off`** leaves Gemma 4's Experts modules on upstream `SwitchGLU` instead of the fused T=1 kernel, read at model load. It exists so `perf_ab` can measure what the kernel still buys on a given MLX build; unset keeps today's behaviour.
+
 ## [2.0.397] - 2026-12-11
 
 Docs only (`CHANGELOG.md`, `docs/README.md`, `docs/project/plan_distributed_inference.md` removed):

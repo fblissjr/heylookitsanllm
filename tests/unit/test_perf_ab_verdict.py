@@ -377,3 +377,29 @@ def test_apply_base_config_drops_unknown_newer_keys():
     assert "another_unknown_override" not in cfg
 
 
+
+
+@pytest.mark.unit
+def test_mlx_build_is_checked_and_a_mid_run_rebuild_contaminates(tmp_path):
+    """An arm that pins an MLX overlay must have imported that build, and an
+    arm whose rounds saw two builds (the canonical overlay rebuilt under a
+    long run) gets no verdict."""
+    old, venv = tmp_path / "old", tmp_path / "venv"
+    env = perf_ab.parse_arm_env([f"old:HEYLOOK_MLX_OVERLAY={old}"], ["old", "new"])
+    assert env == {"old": {"HEYLOOK_MLX_OVERLAY": str(old)}, "new": {}}
+    with pytest.raises(SystemExit):
+        perf_ab.parse_arm_env(["typo:K=V"], ["old"])
+
+    assert perf_ab.overlay_mismatch(env["old"], str(old / "mlx/core.so"), str(venv)) is None
+    assert perf_ab.overlay_mismatch(env["old"], str(venv / "mlx/core.so"), str(venv))
+    pypi = {"HEYLOOK_MLX_OVERLAY": "pypi"}
+    assert perf_ab.overlay_mismatch(pypi, str(venv / "mlx/core.so"), str(venv)) is None
+    assert perf_ab.overlay_mismatch(pypi, str(old / "mlx/core.so"), str(venv))
+    assert perf_ab.overlay_mismatch({}, str(old / "mlx/core.so"), str(venv)) is None
+
+    runs = [{"round": 0, "mlx_build": {"version": "0.33.0.dev1+a"}},
+            {"round": 1, "mlx_build": {"version": "0.33.0.dev2+b"}}]
+    record = {"arms": {"new": {"runs": runs}}}
+    assert any("MLX build changed" in n for n in perf_ab.contamination(record))
+    runs[1]["mlx_build"] = {"version": "0.33.0.dev1+a"}
+    assert perf_ab.contamination(record) == []
