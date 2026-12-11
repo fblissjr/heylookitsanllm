@@ -547,7 +547,7 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
         )
 
     gate = getattr(provider, "_gen_gate", None)
-    if gate is not None and not gate.try_acquire():
+    if gate is not None and gate.busy:
         raise ModelBusyError("MODEL_BUSY: GPU is busy with an active generation; retry when idle.")
 
     abort_event = threading.Event()
@@ -575,24 +575,45 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
         else (None if eff_thinking is False else defaults["reasoning_effort_default"])
     )
 
+    def _work() -> dict[str, Any]:
+        # Everything that touches the model lives on the worker, for exactly
+        # as long as the worker runs it. The router's unload and eviction
+        # paths ask only the active count (`router._is_generating`), never
+        # the gate, so the count is what keeps the weights alive; and
+        # `run_on_pinned_worker` can return while a worker it quarantined is
+        # still computing, so neither count nor gate may be held by the route.
+        import mlx.core as mx
+        from mlx_vlm.generate.common import generation_stream
+
+        with provider.generation_active():
+            if gate is not None and not gate.try_acquire():
+                raise ModelBusyError("MODEL_BUSY: GPU is busy with an active generation; retry when idle.")
+            try:
+                if getattr(provider, "model", None) is None:
+                    raise HTTPException(status_code=409, detail=f"Model '{target_id}' was unloaded before the capture started.")
+                with mx.stream(generation_stream):
+                    payload = capture_resident_anatomy(
+                        provider.model,
+                        provider.processor,
+                        model_id=target_id,
+                        prompts=specs,
+                        max_tokens=body.max_tokens,
+                        reasoning_effort=eff_effort,
+                        depth_variable=defaults["depth_variable"],
+                        enable_thinking=eff_thinking,
+                        title=body.title.strip() if body.title and body.title.strip() else None,
+                        abort_event=abort_event,
+                    )
+            finally:
+                if gate is not None:
+                    gate.release()
+        # A capture is several MB of indented JSON: written here, off the event loop.
+        write_capture_atomic(payload)
+        return payload
+
     watcher = asyncio.create_task(_watch_disconnect())
     try:
-        def _work() -> dict[str, Any]:
-            return capture_resident_anatomy(
-                provider.model,
-                provider.processor,
-                model_id=target_id,
-                prompts=specs,
-                max_tokens=body.max_tokens,
-                reasoning_effort=eff_effort,
-                depth_variable=defaults["depth_variable"],
-                enable_thinking=eff_thinking,
-                title=body.title.strip() if body.title and body.title.strip() else None,
-                abort_event=abort_event,
-            )
-
         payload = await run_on_pinned_worker(_work, abort_event=abort_event)
-        write_capture_atomic(payload)
     except AnatomyCaptureCancelled as exc:
         raise HTTPException(status_code=499, detail=str(exc)) from exc
     finally:
@@ -602,8 +623,6 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
             await watcher
         except asyncio.CancelledError:
             pass
-        if gate is not None:
-            gate.release()
 
     run_id = str(payload["run_id"])
     return JSONResponse(

@@ -3,7 +3,6 @@ import base64
 import binascii
 import math
 import tempfile
-import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,6 +10,7 @@ from heylook_llm.schema.embeddings import (
     EmbeddingResult, EmbeddingVector, EmbeddingWindow, MEDIA_BYTES_BY_TYPE, MAX_REQUEST_MEDIA_BYTES,
 )
 from heylook_llm.providers.base import InvalidGenerationRequest
+from heylook_llm.utils import _download_remote_media_bytes
 from .generation_gate import GenerationCancelled
 
 
@@ -44,10 +44,9 @@ def resolved_items(request, info, abort):
                     if source.type == "base64":
                         data = base64.b64decode(source.data, validate=True)
                     else:
-                        with urllib.request.urlopen(source.url, timeout=30) as response:
-                            if response.url.split(":", 1)[0] not in ("http", "https"):
-                                raise ValueError("media redirect must use HTTP(S)")
-                            data = response.read(cap + 1)
+                        data = _download_remote_media_bytes(
+                            source.url, max_bytes=cap, label=block.type, timeout=30
+                        )
                 except (ValueError, OSError, binascii.Error) as exc:
                     raise InvalidGenerationRequest(f"input[{index}]: cannot read {block.type}: {exc}") from exc
                 total += len(data)

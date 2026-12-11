@@ -389,6 +389,22 @@ class TestLoginRateLimiter:
         limiter.record_success("10.0.0.1")
         assert limiter.check("10.0.0.1", now=203.0) is None
 
+    def test_login_throttle_key_reads_forwarded_for_only_behind_a_loopback_proxy(self):
+        """Behind a local proxy every client shares 127.0.0.1; the proxy-appended
+        (rightmost) X-Forwarded-For entry separates them. A non-loopback peer's
+        header is ignored, so a LAN client cannot pick its own bucket."""
+        from heylook_llm.auth import login_throttle_key
+
+        def scope(client, xff=None):
+            headers = [(b"x-forwarded-for", xff.encode())] if xff else []
+            return {"client": (client, 5000), "headers": headers}
+
+        assert login_throttle_key(scope("127.0.0.1", "198.51.100.7")) == "forwarded:198.51.100.7"
+        assert login_throttle_key(scope("::1", "203.0.113.9, 198.51.100.8")) == "forwarded:198.51.100.8"
+        assert login_throttle_key(scope("127.0.0.1")) == "127.0.0.1"
+        assert login_throttle_key(scope("127.0.0.1", "not-an-ip")) == "127.0.0.1"
+        assert login_throttle_key(scope("192.0.2.50", "198.51.100.7")) == "192.0.2.50"
+
     def test_server_passes_proxy_headers_false_to_uvicorn(self):
         import inspect
         from heylook_llm import server

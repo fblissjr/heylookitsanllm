@@ -58,6 +58,22 @@ def test_remote_image_refuses_non_public_and_credentialed_urls(url):
         load_image(url)
 
 
+class _FakeSession:
+    """Stands in for `utils._public_session()`: every get returns ``resp``."""
+
+    def __init__(self, resp):
+        self._resp = resp
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def get(self, *a, **kw):
+        return self._resp
+
+
 @pytest.mark.unit
 def test_remote_image_refuses_redirect_to_loopback(monkeypatch):
     import socket
@@ -79,10 +95,46 @@ def test_remote_image_refuses_redirect_to_loopback(monkeypatch):
             return False
 
     monkeypatch.setattr(utils.socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(utils.requests, "get", lambda *a, **kw: _FakeResp())
+    monkeypatch.setattr(utils, "_public_session", lambda: _FakeSession(_FakeResp()))
 
     with pytest.raises(ValueError, match="non-public address"):
         load_image("https://public.example/start.png")
+
+
+@pytest.mark.unit
+def test_remote_media_dials_only_the_address_it_validated(monkeypatch):
+    """The address check runs at connect time, on the one resolution the socket uses.
+
+    A name resolving to loopback is refused with no socket opened; a public
+    name is dialed at the validated address, the URL's hostname left for TLS
+    and the Host header. One lookup per connection, so a rebinding DNS answer
+    cannot differ between check and use.
+    """
+    import socket
+    from heylook_llm import utils
+
+    lookups, dialed = [], []
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        lookups.append(host)
+        ip = "93.184.216.34" if host == "public.example" else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    def fake_create_connection(address, *args, **kwargs):
+        dialed.append(address)
+        raise OSError("stop before any bytes")
+
+    monkeypatch.setattr(utils.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(utils.urllib3.util.connection, "create_connection", fake_create_connection)
+
+    with pytest.raises(ValueError, match="non-public address"):
+        utils._download_remote_media_bytes("http://rebind.example/a.wav")
+    assert dialed == [] and lookups == ["rebind.example"]
+
+    lookups.clear()
+    with pytest.raises(OSError):
+        utils._download_remote_media_bytes("http://public.example/a.wav")
+    assert dialed == [("93.184.216.34", 80)] and lookups == ["public.example"]
 
 
 @pytest.mark.unit
@@ -114,7 +166,7 @@ def test_remote_image_enforces_max_download_size(monkeypatch):
             yield b"a" * 600
             yield b"b" * 600
 
-    monkeypatch.setattr(utils.requests, "get", lambda *a, **kw: _HugeResp())
+    monkeypatch.setattr(utils, "_public_session", lambda: _FakeSession(_HugeResp()))
 
     with pytest.raises(ValueError, match="exceeds"):
         load_image("https://public.example/huge.png")

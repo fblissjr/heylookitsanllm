@@ -28,7 +28,7 @@ from heylook_llm.auth import (
     get_session_store,
     is_https_scope,
     log_auth_failure,
-    peer_ip_from_scope,
+    login_throttle_key,
     render_login_html,
     resolve_access_key,
     safe_next_path,
@@ -129,9 +129,9 @@ async def login_submit(request: Request) -> Response:
             headers={"Cache-Control": "no-store"},
         )
 
-    peer_ip = peer_ip_from_scope(request.scope)
+    client_key = login_throttle_key(request.scope)
     limiter = get_login_rate_limiter()
-    retry_after = limiter.check(peer_ip)
+    retry_after = limiter.check(client_key)
     if retry_after is not None:
         log_auth_failure(request.scope, reason="login_rate_limited")
         headers = {"Cache-Control": "no-store", "Retry-After": str(retry_after)}
@@ -201,7 +201,7 @@ async def login_submit(request: Request) -> Response:
     next_path = safe_next_path(raw_next)
 
     if not verify_api_key(submitted.strip(), state.key):
-        limiter.record_failure(peer_ip)
+        limiter.record_failure(client_key)
         log_auth_failure(request.scope, reason="invalid_login_key")
         if _prefers_json(request):
             return Response(
@@ -225,7 +225,7 @@ async def login_submit(request: Request) -> Response:
             headers={"Cache-Control": "no-store"},
         )
 
-    limiter.record_success(peer_ip)
+    limiter.record_success(client_key)
     session_token = get_session_store().create(state.key)
     secure = is_https_scope(request.scope)
     cookie_header = format_session_cookie(session_token, secure=secure).decode("latin-1")

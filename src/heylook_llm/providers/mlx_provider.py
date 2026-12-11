@@ -2586,25 +2586,42 @@ class MLXProvider(BaseProvider):
 
         from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
 
-        self._gen_gate.acquire()
-        try:
-            with mx.stream(vlm_generation_stream):
-                caches = lm.make_cache()
-                pos = 0
-                while pos < len(prefix_ids):
-                    chunk = prefix_ids[pos : pos + step_size]
-                    inp = mx.array([chunk], dtype=mx.int32)
-                    lm(inputs=inp, cache=caches)
-                    mx.eval([c.state for c in caches if hasattr(c, "state")])
-                    pos += len(chunk)
+        # Counted, not only gated: unload and router eviction wait on the
+        # active count and gate waiters, never on the gate holder.
+        with self.generation_active():
+            self._gen_gate.acquire()
+            try:
+                with mx.stream(vlm_generation_stream):
+                    caches = lm.make_cache()
+                    pos = 0
+                    while pos < len(prefix_ids):
+                        chunk = prefix_ids[pos : pos + step_size]
+                        inp = mx.array([chunk], dtype=mx.int32)
+                        lm(inputs=inp, cache=caches)
+                        mx.eval([c.state for c in caches if hasattr(c, "state")])
+                        pos += len(chunk)
 
-                if b1_blocker is None:
-                    store = b1_runner.get_or_create_b1_cache(self._apc)
-                    if store is None:
-                        raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
-                    if not store.store(prefix_ids, caches):
-                        raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
-                    exported = store.export_snapshot(
+                    if b1_blocker is None:
+                        store = b1_runner.get_or_create_b1_cache(self._apc)
+                        if store is None:
+                            raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
+                        if not store.store(prefix_ids, caches):
+                            raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
+                        exported = store.export_snapshot(
+                            out_path,
+                            token_ids=prefix_ids,
+                            model_id=self.model_id,
+                            model_type=model_type,
+                            template_sha256=tpl_sha,
+                            extra_manifest=extra_meta,
+                        )
+                        exported["backend"] = "cow_prefix"
+                        return exported
+
+                    if not self._apc.store_exact_cache(prefix_ids, caches):
+                        raise ValueError("Prefix snapshot was rejected by APC exact cache")
+                    return prefix_cache.export_apc_exact_snapshot(
+                        self._apc,
                         out_path,
                         token_ids=prefix_ids,
                         model_id=self.model_id,
@@ -2612,22 +2629,8 @@ class MLXProvider(BaseProvider):
                         template_sha256=tpl_sha,
                         extra_manifest=extra_meta,
                     )
-                    exported["backend"] = "cow_prefix"
-                    return exported
-
-                if not self._apc.store_exact_cache(prefix_ids, caches):
-                    raise ValueError("Prefix snapshot was rejected by APC exact cache")
-                return prefix_cache.export_apc_exact_snapshot(
-                    self._apc,
-                    out_path,
-                    token_ids=prefix_ids,
-                    model_id=self.model_id,
-                    model_type=model_type,
-                    template_sha256=tpl_sha,
-                    extra_manifest=extra_meta,
-                )
-        finally:
-            self._gen_gate.release()
+            finally:
+                self._gen_gate.release()
 
     def import_prefix_snapshot(self, snap_path: Path | str) -> Dict[str, Any]:
         """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
@@ -2645,26 +2648,29 @@ class MLXProvider(BaseProvider):
         )
         from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
 
-        self._gen_gate.acquire()
-        try:
-            with mx.stream(vlm_generation_stream):
-                if b1_blocker is None:
-                    store = b1_runner.get_or_create_b1_cache(self._apc)
-                    if store is None:
-                        raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
-                    return store.import_snapshot(
+        # Counted, not only gated: unload and router eviction wait on the
+        # active count and gate waiters, never on the gate holder.
+        with self.generation_active():
+            self._gen_gate.acquire()
+            try:
+                with mx.stream(vlm_generation_stream):
+                    if b1_blocker is None:
+                        store = b1_runner.get_or_create_b1_cache(self._apc)
+                        if store is None:
+                            raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+                        return store.import_snapshot(
+                            snap_path,
+                            expected_model_type=model_type,
+                            expected_template_sha256=tpl_sha,
+                        )
+                    return prefix_cache.import_apc_exact_snapshot(
+                        self._apc,
                         snap_path,
                         expected_model_type=model_type,
                         expected_template_sha256=tpl_sha,
                     )
-                return prefix_cache.import_apc_exact_snapshot(
-                    self._apc,
-                    snap_path,
-                    expected_model_type=model_type,
-                    expected_template_sha256=tpl_sha,
-                )
-        finally:
-            self._gen_gate.release()
+            finally:
+                self._gen_gate.release()
 
     def set_cot_thermostat_scale(self, scale: Optional[float]) -> Any:
         """Live-adjust the active CoT thermostat scale without reloading the model.

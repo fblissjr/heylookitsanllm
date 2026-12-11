@@ -15,7 +15,6 @@ import mimetypes
 import os
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +40,7 @@ from .observability import record_event
 from .perf_collector import AudioEvent, get_perf_collector
 from .providers.abort import AbortEvent
 from .request_registry import get_request_registry, resolve_request_id, track_request
+from .utils import _download_remote_media
 from .schema.audio import (
     MAX_REF_AUDIO_BYTES,
     MAX_REF_TEXT_CHARS,
@@ -96,12 +96,10 @@ def _resolve_ref_audio_bytes(source: AudioRefSource) -> tuple[bytes, str]:
             data = base64.b64decode(source.data or "", validate=True)
             mime = source.media_type or "audio/wav"
         else:
-            url = source.url or ""
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                if resp.url.split(":", 1)[0].lower() not in ("http", "https"):
-                    raise ValueError("ref_audio redirect must use http or https")
-                data = resp.read(MAX_REF_AUDIO_BYTES + 1)
-                mime = source.media_type or resp.headers.get_content_type() or "audio/wav"
+            data, fetched_type = _download_remote_media(
+                source.url or "", max_bytes=MAX_REF_AUDIO_BYTES, label="ref_audio", timeout=30
+            )
+            mime = source.media_type or fetched_type or "audio/wav"
     except (ValueError, OSError, binascii.Error) as exc:
         raise ValueError(f"cannot read ref_audio: {exc}") from exc
 
@@ -553,6 +551,11 @@ async def create_speech(body: SpeechRequest, request: Request):
                 raise
             except AudioWorkerError as exc:
                 logger.warning("[AUDIO] TTS stream error (%s): %s", request_id, exc.detail)
+                if not abort.is_set():
+                    # The 200 and part of the audio are already sent. Raising
+                    # aborts the chunked body (no terminating chunk), so the
+                    # client sees a truncated stream, not finished audio.
+                    raise
             finally:
                 try:
                     await events.aclose()

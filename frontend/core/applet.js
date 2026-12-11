@@ -26,6 +26,24 @@ const NOOP_BUS = Object.freeze({
 export function createApplet(spec) {
   let current = null;
 
+  // Tear down ONE mount: its own controller, cleanups and spec.teardown.
+  // Idempotent. It clears `current` only while this mount still is current,
+  // so cleaning up a superseded mount (A -> B -> A while the first setup is
+  // still pending) never reaches the newer mount of the same applet.
+  async function dispose(m) {
+    if (!m || m.disposed) return;
+    m.disposed = true;
+    if (current === m) current = null;
+    const { ctx, controller, cleanups } = m;
+    ctx.active = false;
+    ctx.alive = false;
+    controller.abort();
+    for (const fn of cleanups.reverse()) {
+      try { fn(); } catch (err) { console.error('teardown cleanup failed', err); }
+    }
+    try { await spec.teardown?.(ctx); } catch (err) { console.error('teardown failed', err); }
+  }
+
   const applet = {
     async mount(el, host = {}) {
       const controller = new AbortController();
@@ -106,14 +124,19 @@ export function createApplet(spec) {
         },
       };
 
-      const mine = { ctx, controller, cleanups, suspendHooks, activateHooks };
+      const mine = { ctx, controller, cleanups, suspendHooks, activateHooks, disposed: false };
       current = mine;
+      // The host gets this mount's own disposer before setup awaits anything,
+      // so it can end exactly this mount even while setup is still pending.
+      const disposeMine = () => dispose(mine);
+      host.onMountHandle?.(disposeMine);
       try {
         await spec.setup(ctx);
       } catch (err) {
-        if (current === mine) await applet.unmount();
+        await disposeMine();
         throw err;
       }
+      return disposeMine;
     },
 
     suspend() {
@@ -139,16 +162,7 @@ export function createApplet(spec) {
     },
 
     async unmount() {
-      if (!current) return;
-      const { ctx, controller, cleanups } = current;
-      current = null;
-      ctx.active = false;
-      ctx.alive = false;
-      controller.abort();
-      for (const fn of cleanups.reverse()) {
-        try { fn(); } catch (err) { console.error('teardown cleanup failed', err); }
-      }
-      try { await spec.teardown?.(ctx); } catch (err) { console.error('teardown failed', err); }
+      await dispose(current);
     },
   };
   return applet;
@@ -165,6 +179,7 @@ export function wrapLegacyPage(page) {
         shell: ctx.shell,
         bus: ctx.bus,
         server: ctx.server,
+        onMountHandle(disposePage) { ctx.state.disposePage = disposePage; },
       });
     },
     activate(_ctx, intent) {
@@ -173,8 +188,9 @@ export function wrapLegacyPage(page) {
     suspend() {
       page.suspend?.();
     },
-    async teardown() {
-      await page.unmount();
+    async teardown(ctx) {
+      const disposePage = ctx.state.disposePage;
+      await (disposePage ? disposePage() : page.unmount());
     },
   });
 }

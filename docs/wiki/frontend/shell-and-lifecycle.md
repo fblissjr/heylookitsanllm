@@ -1,6 +1,6 @@
 # The app shell and page lifecycle
 
-last updated: 2026-11-24
+last updated: 2026-12-11
 
 This page maps what every page stands on: the document and how it is served, the boot of `frontend/js/app.js`, the hash router, the `createPage` lifecycle in `frontend/js/page.js`, the JSON API layer in `frontend/js/api.js`, sign in and sign out, browser storage, the settings drawer shell, the hotkeys and the shared primitives in `frontend/js/utils.js`. It starts at the browser's first request for `/` and stops at each page's `setup(ctx)`: what a page does inside its setup, and what it puts inside the drawer, is mapped on that page's own sheet. The overview this goes below is [frontend_core.md](../frontend_core.md); the history behind the rules is in [sharp_edges.md](../../architecture/sharp_edges.md), section "Frontend".
 
@@ -200,9 +200,9 @@ Guards: none.
 
 Steps:
 1. A new `AbortController` and an empty `cleanups` list.
-2. `ctx` is built (table below) and `current = { ctx, controller, cleanups }` is set before setup runs.
+2. `ctx` is built (table below) and `current = { ctx, controller, cleanups }` is set before setup runs. The mount's own disposer is handed to the host (`host.onMountHandle`) before setup awaits anything, and `mount` resolves to the same disposer.
 3. `await spec.setup(ctx)`. Pages build their skeleton before their first await, then fetch; they check `ctx.alive` after awaits.
-4. On a throw: if this mount is still the current one (`current === mine`), `await page.unmount()` (so listeners, hooks and the drawer contribution registered before the throw are removed and `ctx.alive` turns false); then the error is rethrown to `navigate`. A mount that was already unmounted, and possibly replaced by a newer mount of the same page, is left alone.
+4. On a throw: this mount's own disposer runs (so listeners, hooks and the drawer contribution registered before the throw are removed and `ctx.alive` turns false); then the error is rethrown to `navigate`. The disposer ends only this mount: a newer mount of the same page is left alone.
 
 What `ctx` offers:
 
@@ -224,16 +224,16 @@ Ends when: setup resolves (then `navigate` marks `data-mounted`) or throws after
 
 Failure paths: a throw in setup, after teardown, reaches `navigate`'s failure path.
 
-Awaits: `spec.setup(ctx)`; on a throw, `page.unmount()`, after re-checking that this mount is still the current one.
+Awaits: `spec.setup(ctx)`; on a throw, this mount's disposer.
 
 ### Page unmount (teardown)
 
-Trigger: `navigate` step 4, or `mount` after a throwing setup.
+Trigger: `navigate` step 4, or `mount` after a throwing setup. The v4 shell (`core/shell.js`) ends an entry through the disposer its own mount handed back (`entry.dispose`), never `instance.unmount()`: the applet instance is a module singleton, and `unmount()` ends whichever mount is current, which after A -> B -> A with the first A's setup still pending is the newer A.
 
-Guards: `if (!current) return`, so a second call is a no-op.
+Guards: a disposed mount is a no-op, so a second call does nothing; `unmount()` disposes the current mount, if any.
 
 Steps:
-1. Take `current` and set it to null.
+1. Mark the mount disposed, and clear `current` only if it is this mount.
 2. `ctx.alive = false`.
 3. `controller.abort()`: `ctx.signal`'s abort event fires; every linked controller aborts (which removes the `onHide` and `onResume` listeners); every fetch given `ctx.signal` or a linked signal rejects with an `AbortError` in its caller.
 4. `cleanups` run in reverse registration order, each in its own try/catch that logs `teardown cleanup failed`. Typical entries: the drawer unregister, the page hotkeys' `removeEventListener`, the unload guard's disarm, throttle cancels, debounced writers' teardown flushes.

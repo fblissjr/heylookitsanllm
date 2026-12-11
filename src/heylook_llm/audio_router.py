@@ -522,8 +522,10 @@ class AudioRouter:
                 while True:
                     try:
                         ftype, payload = await read_frame_async(reader)
-                    except asyncio.IncompleteReadError:
-                        return
+                    except asyncio.IncompleteReadError as exc:
+                        # No DONE frame: the worker died, dropped a stalled
+                        # client, or was cancelled. Never a normal end.
+                        raise AudioWorkerError(502, "audio worker closed the speech stream before it finished") from exc
                     if ftype == FRAME_BYTES:
                         yield ("chunk", payload)
                     elif ftype == FRAME_DONE:

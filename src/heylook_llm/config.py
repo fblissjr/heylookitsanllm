@@ -107,6 +107,11 @@ class ChatMessage(BaseModel):
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict]] = None
 
+# One seed range for both engines. llama-server reads `seed` as uint32 and
+# treats 0xFFFFFFFF (LLAMA_DEFAULT_SEED) as "pick a random seed"; MLX takes
+# uint64. Below that sentinel a seed means the same thing on both.
+SEED_MAX = 0xFFFFFFFE
+
 # Thinking depth on the wire: a bounded word, not a list of levels (plan W2,
 # owner rule: no hardcoded levels). What a model accepts is its template's
 # own list (thinking_controls.detect), checked in the sampler cascade. The
@@ -127,7 +132,7 @@ class ChatRequest(BaseModel):
     repetition_context_size: Optional[int] = Field(default=None, ge=1)
     max_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
-    seed: Optional[int] = None
+    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX)
     # The batch-processing knobs (processing_mode & co.) and the server-side
     # image-resize knobs (resize_max & co.) left with the OpenAI chat route
     # (v1.79.66): nothing that remains read them, and /v1/messages has no

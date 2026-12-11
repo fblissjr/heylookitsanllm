@@ -665,8 +665,10 @@ export default createPage({
       }
       try {
         s.recordedVoiceBlob = null;
-        s.voiceRecorder = await startMicRecorder({ targetSampleRate: 16000 });
-        if (!ctx.alive) { await s.voiceRecorder.cancel(); return; }
+        const rec = await startMicRecorder({ targetSampleRate: 16000 });
+        // Suspended (keepAlive) while the permission prompt was up: cancelActiveRecorders already ran.
+        if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+        s.voiceRecorder = rec;
         voiceRecBtn.setAttribute('aria-pressed', 'true');
         voiceRecBtn.classList.add('btn--recording');
         voiceRecBtn.textContent = 'Stop recording';
@@ -819,8 +821,10 @@ export default createPage({
         return;
       }
       try {
-        s.recorder = await startMicRecorder({ targetSampleRate: 16000 });
-        if (!ctx.alive) { await s.recorder.cancel(); return; }
+        const rec = await startMicRecorder({ targetSampleRate: 16000 });
+        // Suspended (keepAlive) while the permission prompt was up: cancelActiveRecorders already ran.
+        if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+        s.recorder = rec;
         sttRecBtn.setAttribute('aria-pressed', 'true');
         sttRecBtn.classList.add('btn--recording');
         sttRecBtn.textContent = 'Stop & transcribe';

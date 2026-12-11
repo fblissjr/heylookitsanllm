@@ -2896,22 +2896,41 @@ def test_b1_runner_non_rope_media_suffix_only_skips_vision_and_reports_cached_im
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bits,gs", [(4, 32), (8, 64)])
-def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(bits, gs):
-    """Fused 2-launch T=1 Gemma 4 MoE Experts matches upstream on 4-bit g32 and 8-bit g64."""
+@pytest.mark.parametrize(
+    "hidden,n_mid,top_k,bits,gs",
+    [(256, 128, 4, 4, 32), (256, 128, 4, 8, 64), (2816, 704, 8, 4, 64)],  # last: Gemma 4 26B-A4B's shape
+)
+def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(hidden, n_mid, top_k, bits, gs, monkeypatch):
+    """Fused 2-launch T=1 Gemma 4 MoE Experts matches upstream; T=4 stays on upstream.
+
+    The bound is in bf16 ulps of the output's own magnitude: the fused kernel
+    lands within one ulp of upstream, while dropping one routed expert moves
+    the output by tens of ulps (an absolute 5e-3 let that pass)."""
     import copy
+    import math
     import mlx.nn as nn
     from mlx_vlm.models.gemma4.config import TextConfig
     from mlx_vlm.models.gemma4.language import Experts
+    from heylook_llm.providers.common import gemma4_runtime
     from heylook_llm.providers.common.gemma4_runtime import _bind_experts_subclass
 
+    launches = {"n": 0}
+    real_kernel = gemma4_runtime._gemma4_t1_geglu_kernel
+
+    def _counting_kernel(*args, **kwargs):
+        launches["n"] += 1
+        return real_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(gemma4_runtime, "_gemma4_t1_geglu_kernel", _counting_kernel)
+
+    num_experts = 16
     mx.random.seed(19)
     cfg = TextConfig(
-        hidden_size=256,
-        intermediate_size=256,
-        moe_intermediate_size=128,
-        num_experts=16,
-        top_k_experts=4,
+        hidden_size=hidden,
+        intermediate_size=n_mid,
+        moe_intermediate_size=n_mid,
+        num_experts=num_experts,
+        top_k_experts=top_k,
         enable_moe_block=True,
         num_hidden_layers=1,
         num_attention_heads=4,
@@ -2929,19 +2948,23 @@ def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(bits, 
     assert _bind_experts_subclass(exp_bd) is True
     assert getattr(exp_bd, "_heylook_gemma4_experts", False) is True
 
-    # T=1 exercises the fused 2-launch Metal kernel; T=4 falls through to upstream SwitchGLU.
-    for seq_len in (1, 4):
-        x = mx.random.normal((1, seq_len, 256)).astype(mx.bfloat16) * 0.25
-        scores = mx.random.normal((1, seq_len, 16))
-        idx = mx.argpartition(scores, kth=-4, axis=-1)[..., -4:].astype(mx.int32)
+    # T=1 must take the fused 2-launch Metal kernel; T=4 falls through to upstream SwitchGLU.
+    for seq_len, expected_launches in ((1, 1), (4, 1)):
+        x = mx.random.normal((1, seq_len, hidden)).astype(mx.bfloat16) * 0.25
+        scores = mx.random.normal((1, seq_len, num_experts))
+        idx = mx.argpartition(scores, kth=-top_k, axis=-1)[..., -top_k:].astype(mx.int32)
         w = mx.softmax(mx.take_along_axis(scores, idx, axis=-1), axis=-1).astype(mx.bfloat16)
         mx.eval(x, idx, w)
 
         out_up = exp_up(x, idx, w)
         out_bd = exp_bd(x, idx, w)
         mx.eval(out_up, out_bd)
+        assert launches["n"] == expected_launches, f"T={seq_len}: fused kernel launches {launches['n']}"
+        ref_max = float(mx.max(mx.abs(out_up.astype(mx.float32))).item())
+        assert ref_max > 0
+        bf16_ulp = 2.0 ** (math.floor(math.log2(ref_max)) - 7)
         max_d = float(mx.max(mx.abs(out_up.astype(mx.float32) - out_bd.astype(mx.float32))).item())
-        assert max_d < 5e-3
+        assert max_d <= 4 * bf16_ulp, f"T={seq_len}: max|diff| {max_d:.3g} > 4 bf16 ulps ({4 * bf16_ulp:.3g})"
 
 
 

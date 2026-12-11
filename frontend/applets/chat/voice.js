@@ -164,8 +164,12 @@ export async function toggleChatMic(ctx) {
   }
 
   try {
-    s.micRecorder = await startMicRecorder({ targetSampleRate: 16000 });
-    if (!ctx.alive) { await s.micRecorder.cancel(); return; }
+    const rec = await startMicRecorder({ targetSampleRate: 16000 });
+    // The permission prompt can outlast the pane: a suspended keepAlive pane
+    // is still alive, and its suspend hook has already run, so nothing would
+    // stop a recorder started now.
+    if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+    s.micRecorder = rec;
     s.micBtn.setAttribute('aria-pressed', 'true');
     s.micBtn.classList.add('btn--recording');
     refreshMicBtn(ctx);

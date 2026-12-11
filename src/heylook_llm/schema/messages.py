@@ -8,7 +8,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
-from heylook_llm.config import SteeringWeights, ThinkingDepth
+from heylook_llm.config import SEED_MAX, SteeringWeights, ThinkingDepth
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES
 from heylook_llm.schema.content_blocks import (
     InputContentBlock,
@@ -175,7 +175,13 @@ class MessageCreateRequest(BaseModel):
                     "axes in `engine.steering.axes`. Preserves `PrefixCacheStore` hits and MTP "
                     "speculative drafting. Unknown axes or unsupported models return 400.",
     )
-    seed: Optional[int] = None
+    seed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=SEED_MAX,
+        description="Sampling seed, `0` to `4294967294`. The same value means the same thing on "
+                    "MLX and gguf (llama-server reserves `4294967295` for a random seed).",
+    )
     stream: bool = False
     # No stream_options (removed 2026-09-25): include_usage was copied onto
     # the provider request and read by nothing, and a stream always carries

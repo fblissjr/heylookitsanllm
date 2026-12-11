@@ -261,3 +261,22 @@ class TestSparseTopKSamplerAndLeviathan:
         mx.eval(acc2, bonus2)
         assert int(acc2.item()) == 2
         assert int(bonus2.item()) in {12, 13, 14, 15}
+
+        # Residual on overlapping supports, where `q_at_p` decides the answer.
+        # Above, p and q either agree (no residual) or share no token (residual
+        # == p), so a residual that ignored q would still pass. Here the draft
+        # proposes a (p(a) = 0: always rejected); p = {b: .5, c: .5} and
+        # q = {a: .5, b: .5}, so max(p - q, 0) = {c: .5} and the bonus is c on
+        # every draw. Subtracting nothing would give b about half the time.
+        a, b, c, d = 0, 1, 2, 3
+        q_one = SparseDraftProbs(
+            mx.array([[a, b]], dtype=mx.int32), mx.array([[0.5, 0.5]], dtype=mx.float32), 4
+        )
+        p_idx3 = mx.array([[b, c], [d, c]], dtype=mx.int32)
+        p_val3 = mx.array([[0.5, 0.5], [1.0, 0.0]], dtype=mx.float32)
+        for draw in range(16):
+            mx.random.seed(100 + draw)
+            acc3, bonus3 = leviathan_verify_sparse(mx.array([a], dtype=mx.int32), p_idx3, p_val3, q_one)
+            mx.eval(acc3, bonus3)
+            assert int(acc3.item()) == 0
+            assert int(bonus3.item()) == c, f"draw {draw}: residual sampled {int(bonus3.item())}, only c has mass"

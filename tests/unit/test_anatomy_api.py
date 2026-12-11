@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import Counter
 import json
 from pathlib import Path
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -305,6 +306,16 @@ def _make_fake_mlx_provider(
     gate: GenerationGate | None = None,
     config: dict | None = None,
 ):
+    active = {"n": 0}
+
+    @contextmanager
+    def generation_active():
+        active["n"] += 1
+        try:
+            yield
+        finally:
+            active["n"] -= 1
+
     return SimpleNamespace(
         model=_make_fake_qwen4_model() if qwen4 else SimpleNamespace(language_model=SimpleNamespace()),
         processor=SimpleNamespace(tokenizer=object()),
@@ -315,6 +326,8 @@ def _make_fake_mlx_provider(
             chat_template=_FAKE_QWEN4_TEMPLATE if qwen4 else None,
         ),
         _gen_gate=gate if gate is not None else GenerationGate(max_waiting=1),
+        generation_active=generation_active,
+        _active=active,
     )
 
 
@@ -393,14 +406,17 @@ def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeyp
     fake_router = _FakeRouter({"Qwen4-35B-A3B": q4_prov})
     monkeypatch.setattr(app.state, "router_instance", fake_router, raising=False)
 
-    worker_called = {"pinned": False, "gate_held_during_work": False}
+    worker_called = {"pinned": False, "gate_held_during_work": False, "counted_during_work": False}
 
     async def _fake_pinned_worker(fn, *, abort_event=None):
         worker_called["pinned"] = True
-        worker_called["gate_held_during_work"] = gate.busy
         return fn()
 
     def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event):
+        # Held on the worker for the whole forward: the gate (no generation
+        # interleaves) and the active count (what eviction and unload ask).
+        worker_called["gate_held_during_work"] = gate.busy
+        worker_called["counted_during_work"] = q4_prov._active["n"] == 1
         assert len(prompts) == 2
         assert prompts[0]["group"] == "edgy"
         assert prompts[1]["group"] == "neutral"
@@ -434,8 +450,9 @@ def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeyp
     assert body["model_id"] == "Qwen4-35B-A3B"
     assert body["mode"] == "qwen4_full"
     assert body["elapsed_s"] == 1.25
-    assert worker_called == {"pinned": True, "gate_held_during_work": True}
+    assert worker_called == {"pinned": True, "gate_held_during_work": True, "counted_during_work": True}
     assert gate.busy is False
+    assert q4_prov._active["n"] == 0
     assert fake_router.cold_load_calls == 0
 
     # Immediately discoverable and readable through the read endpoints

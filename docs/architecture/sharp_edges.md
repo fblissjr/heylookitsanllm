@@ -26,6 +26,8 @@ to it, so the headings stay stable as anchors.
   [explicit entries](#explicit-entries-get-no-derived-fields),
   [effect classes](#config-effect-classes), [toml comments](#toml-comments)
 - API and store: [routers](#app-assembly-and-routers), [one wire](#one-inference-wire),
+  [client URLs](#client-urls-are-dialed-at-the-address-that-was-checked-v20391),
+  [login throttle](#login-throttle-behind-a-same-host-proxy-v20391),
   [Messages conformance](#messages-wire-conformance), [cancellation](#cancellation),
   [DuckDB store](#duckdb-store), [observability](#observability)
 - Frontend: [static serving](#static-serving-no-fallback-no-catch-all),
@@ -37,7 +39,8 @@ to it, so the headings stay stable as anchors.
   [a send's home](#a-send-belongs-to-the-conversation-it-was-sent-from),
   [model switch and lost runs](#a-model-switch-leaves-the-reply-alone-and-a-lost-run-is-watched),
   [presets](#presets-and-the-system-prompt),
-  [model switching](#model-switching-and-the-config-editor)
+  [model switching](#model-switching-and-the-config-editor),
+  [superseded mounts](#a-superseded-mount-ends-only-itself-v20391)
 - MLX engine: [media placement](#media-placement), [vision prefill](#vision-prefill),
   [penalty scope](#penalty-scope), [preview and media](#prompt-preview-and-media),
   [loader routing](#loader-routing), [prompt cache](#prompt-cache),
@@ -46,13 +49,15 @@ to it, so the headings stay stable as anchors.
   [template ladders](#template-ladders), [latency checks](#streaming-latency-checks),
   [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache),
   [Qwen4 verify](#qwen4-hyper-connection-verify),
-  [MLX activation & CoT steering hooks](#mlx-activation--cot-steering-hooks-cot_thermostatpy-v20308)
+  [MLX activation & CoT steering hooks](#mlx-activation--cot-steering-hooks-cot_thermostatpy-v20308),
+  [counted gated work](#gated-work-outside-generate-is-counted-too-v20391)
 - Repo conventions: [hand-copied lists](#hand-copied-constant-lists),
   [enforced rules](#enforced-rules-and-the-claude-allowlist), [docs layout](#docs-layout),
   [engine pins](#engine-pins-and-dependencies)
 - Tests: [no fail-first rule](#no-make-it-fail-first-rule),
   [live smoke](#live-smoke-and-the-ram-pre-flight), [browser E2E](#browser-e2e),
   [assertions on strings](#assertions-aimed-at-strings-the-code-never-emits),
+  [tolerances and reachable branches](#a-tolerance-sized-to-the-signal-a-case-that-reaches-the-branch-v20391),
   [MLX mocks](#mlx-mocks-and-teardown-crashes),
   [git archive](#git-archive-is-not-isolation)
 
@@ -696,6 +701,16 @@ Which template the levels come from is the engine's own ladder, reported as
 `engine.thinking.template`: a jinja beside a GGUF decides over the embedded
 one, never a merge of the two.
 
+A stored depth with thinking off (v2.0.391). v2.0.316 dropped an inherited
+`reasoning_effort` whenever thinking resolved off on a model with a switch,
+so a stored default could not break a thinking-off call on Qwen4, whose
+template raises on depth with `enable_thinking=false`. `check_depth` already
+reports that conflict from the rendered template (`off_rejects_depth`), so
+the special case also dropped values templates without that rule accept.
+The cascade now asks `check_depth` alone; a stored value held back only
+because thinking is off is dropped at debug level, and one the template does
+not offer at all still warns.
+
 ### Vendor sampling layer
 
 The vendor layer is the per-model answer and should normally win (v2.0.23,
@@ -906,6 +921,35 @@ Three traps shaped its design:
 The OpenAPI drift guard (`generated-api.ts`, `scripts/check_openapi_sync.sh`,
 the pre-commit block, `/openapi-regen`) was retired 2026-07-09 with the legacy
 React app that consumed the generated TS types; v3 hand-writes `api.js`.
+
+### Client URLs are dialed at the address that was checked (v2.0.391)
+
+The image guard (v2.0.319) resolved the host, refused non-public addresses,
+then handed the URL to `requests`, which resolved it again to connect. A name
+that answers a public address first and loopback second passed the check and
+reached the loopback service. Two more paths never had the guard:
+`embedding.py` and the speech route's `ref_audio` called `urlopen` on the
+client's URL directly, following redirects to anywhere. `utils._download_remote_media`
+now resolves once in a urllib3 connection override, refuses the fetch if any
+address is non-public, and connects to the address it checked; the hostname
+stays on the connection, so TLS, SNI, certificate checks and `Host` are
+unchanged (a wrong-host certificate still fails). Environment proxies are
+ignored, since a proxy would make its own resolution. Every client-URL fetch
+goes through it. 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses) is
+neither private nor global to `ipaddress`, so the `is_private` predicate lets
+it through; whether to block it is the owner's call.
+
+### Login throttle behind a same-host proxy (v2.0.391)
+
+`POST /login` throttled per socket peer with uvicorn's `proxy_headers` off.
+Behind Caddy or `tailscale serve` on the same host every client arrives from
+loopback, so one stranger's failed logins locked the owner out too.
+`auth.login_throttle_key` reads `X-Forwarded-For` only when the peer is
+loopback, and takes the last entry: the one the local proxy appended, which a
+client cannot choose. A LAN client talking to the port directly cannot spoof
+a key, because a non-loopback peer's header is never read. Whether
+`tailscale serve` sets the header was not checked on this host; if it does
+not, its clients still share one key.
 
 ### One inference wire
 
@@ -1637,6 +1681,19 @@ All browser-local persistence in `frontend/js/` lives behind a single module,
   deletes retired IndexedDB databases (`RETIRED_DATABASES`, including
   `embed-kit:media-finder` and `heylook` now that browser Media Finder is retired).
 
+### A superseded mount ends only itself (v2.0.391)
+
+An applet instance is a module singleton, and `createApplet` kept one
+`current` mount. Navigating A -> B -> A while the first A's setup was still
+pending left the shell's stale-token cleanup calling `instance.unmount()`,
+which ended the current mount: the second, live A. Its signal aborted and
+`ctx.alive` went false under a pane still on screen. Each mount now hands its
+own disposer to the host before setup awaits, the shell keeps it on the entry
+and calls it, and `unmount()` only ever disposes the current mount. Related:
+a keepAlive applet suspended while a mic permission prompt was open stayed
+`alive`, and its suspend hook had already run, so the recorder started in a
+hidden pane with nothing to stop it; the start sites check `ctx.active` too.
+
 ## MLX engine
 
 ### Media placement
@@ -2359,6 +2416,18 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
 - **Active prefill steering must salt the prefix cache.** On thinking models, an `enable_thinking=True` prompt and an `enable_thinking=False` prompt can share the exact token prefix up to `<think>`. Without salting, an edgy prompt cached with the thermostat active in prefill would be reused by a later non-thinking turn. `mix_thermostat_salt` folds `(filename, scale)` into `extra_hash` only when `session.active_in_prefill` is true, keeping thinking-on hits intact while isolating them from non-thinking or `scale == 0` prefixes.
 - **Retirement of `weight_patch.py` / multi-layer `AlphaEdit` on Qwen4 in favor of single-site `pre_gr_write_attn` EGV steering.** Multi-layer output-space rank-4 `AlphaEdit` weight reflection across 56 Qwen4 matrices (`L12..L39`) shifted weights aggressively enough to flip greedy top-1 tokens and regress coding benchmarks, and contrastive 6-prompt residual `steering_axes/` tiled identically across all 4 Qwen4 Gated Residual branches fought Qwen4's branch-selective `GR Write` gates. The `weight_patch` loader and `scripts/build_qwen4_alphaedit_patch.py` were removed on 2026-12-10; Qwen4 steering now injects a single `D`-dim band-filtered EGV vector into the QSA attention `branch` right before `GR Write` (`write_site = "pre_gr_write_attn"`, `scripts/build_egv_steering_pack.py`) so Qwen4's own scalar branch gates `s_0..s_3` route the edit cleanly while leaving silent residual highways untouched. When hooking `Qwen4ExpBatchInvariantForward._qsa_attention`, guard recursion depth so `T > 2` sparse verification splits do not double-apply the delta.
 
+### Gated work outside generate is counted too (v2.0.391)
+
+Anatomy live capture ran its forwards holding only the generation gate.
+Unload and router eviction wait on the active count and the gate's waiters,
+never on its holder, so a chat request for another model could evict the
+captured model mid-forward. `run_on_pinned_worker` can also return while a
+worker it quarantined is still computing, so a count held by the route ends
+too early. The capture now takes the gate, the count and the generation
+stream on the worker, and writes its file there. The preset snapshot warm and
+import paths had the same gap and are counted as well; `set_cot_thermostat_scale`
+runs no forward and was left alone.
+
 ## Repo conventions
 
 ### Hand-copied constant lists
@@ -2682,6 +2751,19 @@ match". The owner confirmed the same day that a self-administered red "never
 works" here, and the optional-tool carve-out was removed as well. The remedy
 for a check that asserts on the wrong string is an independent review pass.
 
+### A tolerance sized to the signal, a case that reaches the branch (v2.0.391)
+
+The Gemma 4 fused Experts check compared against upstream with an absolute
+`5e-3` on outputs whose own magnitude was about twice that; a kernel that
+dropped a routed expert moved the output by less than the tolerance and
+passed. It now bounds the error in bf16 ulps of the output's magnitude and
+counts fused-kernel launches, so a guard change that silently falls back to
+upstream also fails. The sparse Leviathan check used one position where draft
+and target agreed (no residual) and one where their supports were disjoint
+(residual equals the target), so subtracting nothing from the residual passed
+both. A case with overlapping supports now fixes the only valid bonus token.
+Both were confirmed red under the matching mutation.
+
 ### MLX mocks and teardown crashes
 
 A module-level `.start()` of an MLX `sys.modules` mock leaks mocks across the
@@ -2848,6 +2930,19 @@ Two bugs compounded:
   `frames_per_text_token` to `DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN` (`2.2`,
   even for older sidecars written with `3.2`), and `_prosody_safe_max_tokens`
   applies a generous text-scaled frame ceiling whenever `prosody` is active.
+
+## Audio worker: a reader that stopped reading held every audio request (v2.0.391)
+
+The worker sends streamed PCM while holding `_infer_lock`, which every STT and
+TTS request takes. `sendall` on a socket whose reader stopped blocks forever,
+and a cancel only set a flag the loop read between chunks. One stalled speech
+client therefore stalled all audio. `send_frame_cancellable` sends in polled
+slices, gives up on the cancel flag, and drops a reader that accepts nothing
+for `TTS_CLIENT_STALL_TIMEOUT_S`. The other half: a stream that ended without
+a DONE frame (worker death, a dropped reader) returned normally from the
+router and a worker error was logged and swallowed by the route, so the HTTP
+body ended with a clean terminating chunk and the client kept truncated audio
+as if it were whole. Both now raise, which aborts the chunked body.
 
 ## transformers >= 5.0 `_resolve_subprocessors` vs `EmbeddingGemma2Processor`
 

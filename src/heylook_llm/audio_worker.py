@@ -50,6 +50,53 @@ def send_frame_sync(sock: socket.socket, frame_type: int, payload: bytes) -> Non
     sock.sendall(FRAME_HEADER.pack(frame_type, len(payload)) + payload)
 
 
+# A streamed PCM frame is sent in polled slices so a reader that stops reading
+# cannot hold `_infer_lock` (every STT and TTS request) indefinitely: each poll
+# checks the request's cancel flag, and a peer that accepts nothing for
+# TTS_CLIENT_STALL_TIMEOUT_S is dropped as if it had disconnected.
+TTS_SEND_POLL_S = 0.25
+TTS_CLIENT_STALL_TIMEOUT_S = 30.0
+
+
+def send_frame_cancellable(
+    sock: socket.socket,
+    frame_type: int,
+    payload: bytes,
+    cancel_ev: threading.Event,
+    *,
+    poll_s: float = TTS_SEND_POLL_S,
+    stall_s: float = TTS_CLIENT_STALL_TIMEOUT_S,
+) -> None:
+    """Send one frame, giving up when the request is cancelled or the peer stalls.
+
+    Raises ``ConnectionAbortedError`` (an ``OSError``) either way, possibly
+    after part of the frame went out: the caller must treat the connection as
+    finished and send nothing more on it.
+    """
+    data = memoryview(FRAME_HEADER.pack(frame_type, len(payload)) + payload)
+    previous = sock.gettimeout()
+    sock.settimeout(poll_s)
+    try:
+        sent = 0
+        idle = 0.0
+        while sent < len(data):
+            if cancel_ev.is_set():
+                raise ConnectionAbortedError("speech request cancelled mid-send")
+            try:
+                n = sock.send(data[sent:])
+            except TimeoutError:
+                idle += poll_s
+                if idle >= stall_s:
+                    raise ConnectionAbortedError(
+                        f"speech client accepted no audio for {stall_s:.0f}s"
+                    ) from None
+                continue
+            sent += n
+            idle = 0.0
+    finally:
+        sock.settimeout(previous)
+
+
 def send_json_sync(sock: socket.socket, frame_type: int, obj: dict[str, Any]) -> None:
     send_frame_sync(sock, frame_type, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
@@ -765,8 +812,9 @@ class AudioWorkerEngine:
                                         total_samples += len(pcm_bytes) // 2
                                         chunk_count += 1
                                         try:
-                                            send_frame_sync(sock, FRAME_BYTES, pcm_bytes)
-                                        except (BrokenPipeError, ConnectionResetError, OSError):
+                                            send_frame_cancellable(sock, FRAME_BYTES, pcm_bytes, cancel_ev)
+                                        except OSError as exc:
+                                            logging.info("[AUDIO-WORKER] TTS %s stream ended: %s", request_id, exc)
                                             cancelled = True
                                             break
                                         if cancel_ev.is_set():

@@ -380,6 +380,30 @@ class TestAudioWorkerFramingAndOutOfBandCancel:
                 srv.shutdown()
                 srv.server_close()
 
+    def test_pcm_send_to_a_reader_that_stopped_reading_ends_on_cancel_or_stall(self):
+        """A client that stops reading must not hold the worker's inference lock:
+        the frame send gives up on the cancel flag or after the stall bound."""
+        from heylook_llm.audio_worker import FRAME_BYTES, send_frame_cancellable
+
+        a, b = socket.socketpair()
+        try:
+            a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            big = b"\x00" * (4 * 1024 * 1024)  # far beyond what the socket buffers hold; b never reads
+            cancel = threading.Event()
+
+            t0 = time.monotonic()
+            with pytest.raises(ConnectionAbortedError, match="accepted no audio"):
+                send_frame_cancellable(a, FRAME_BYTES, big, cancel, poll_s=0.02, stall_s=0.1)
+            assert time.monotonic() - t0 < 5
+
+            threading.Timer(0.05, cancel.set).start()
+            with pytest.raises(ConnectionAbortedError, match="cancelled"):
+                send_frame_cancellable(a, FRAME_BYTES, big, cancel, poll_s=0.02, stall_s=60)
+            assert a.gettimeout() is None  # the socket's own mode is restored
+        finally:
+            a.close()
+            b.close()
+
     def test_audio_worker_exits_on_parent_stdin_eof(self):
         """Even if the parent dies via SIGKILL, closing stdin cleanly terminates the worker."""
         import subprocess

@@ -218,11 +218,15 @@ def test_mlx_provider_warm_and_export_prefix_snapshot_real_method(tmp_path):
     from heylook_llm.providers.common.template_info import ModelTemplateInfo
     from heylook_llm.providers.mlx_provider import MLXProvider
 
+    active_during_forward = []
+
     class _FakeLM:
         def make_cache(self):
             return [KVCache()]
 
         def __call__(self, inputs, cache=None):
+            # Unload and eviction read this count, not the gate holder.
+            active_during_forward.append(prov._active_generations)
             t = int(inputs.shape[1])
             k = mx.ones((1, 2, t, 4), dtype=mx.float16)
             v = mx.ones((1, 2, t, 4), dtype=mx.float16)
@@ -272,4 +276,6 @@ def test_mlx_provider_warm_and_export_prefix_snapshot_real_method(tmp_path):
     assert res["tokens"] >= 16
     assert res["backend"] == "cow_prefix"
     assert any(kw.get("reasoning_effort") == "low" for kw in fake_tok.seen_kwargs)
+    assert active_during_forward and set(active_during_forward) == {1}
+    assert prov._active_generations == 0
 

@@ -431,6 +431,39 @@ def peer_ip_from_scope(scope: dict[str, Any]) -> str:
     return "unknown"
 
 
+def login_throttle_key(scope: dict[str, Any]) -> str:
+    """The client a ``POST /login`` attempt is counted against.
+
+    The socket peer, except when that peer is loopback and the request carries
+    ``X-Forwarded-For``: then a reverse proxy on this machine (Caddy,
+    ``tailscale serve``) accepted the connection, every client arrives from its
+    address, and keying on the peer would make one bucket for everyone (one
+    stranger's failures would lock the owner out). The client is then the
+    address the proxy appended, the rightmost entry. A non-loopback peer's
+    header is never read: any LAN client can write one. uvicorn still runs with
+    ``proxy_headers=False``; only this key reads the header.
+    """
+    peer = peer_ip_from_scope(scope)
+    try:
+        if not ipaddress.ip_address(peer).is_loopback:
+            return peer
+    except ValueError:
+        return peer
+    entries = [
+        part.strip()
+        for k, v in scope.get("headers") or ()
+        if k.lower() == b"x-forwarded-for"
+        for part in v.decode("latin-1").split(",")
+        if part.strip()
+    ]
+    if not entries:
+        return peer
+    try:
+        return f"forwarded:{ipaddress.ip_address(entries[-1].strip('[]'))}"
+    except ValueError:
+        return peer
+
+
 def _header_first(scope: dict[str, Any], name_lower: bytes) -> str | None:
     for k, v in scope.get("headers") or ():
         if k.lower() == name_lower:

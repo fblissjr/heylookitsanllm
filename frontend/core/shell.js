@@ -233,7 +233,16 @@ export async function mountShell() {
       },
       bus,
       server,
+      onMountHandle(dispose) {
+        entry.dispose = dispose;
+      },
     };
+  }
+
+  // End this entry's own mount, never whichever mount of the same applet is
+  // current: the instance is a module singleton shared by every navigation.
+  function disposeEntry(entry) {
+    return entry.dispose ? entry.dispose() : entry.instance?.unmount?.();
   }
 
   async function leaveEntry(entry) {
@@ -245,7 +254,7 @@ export async function mountShell() {
       return;
     }
     try {
-      await entry.instance?.unmount?.();
+      await disposeEntry(entry);
     } catch (err) {
       console.error(`applet "${entry.id}" failed to unmount`, err);
     }
@@ -339,6 +348,7 @@ export async function mountShell() {
         instance,
         headerNodes: [],
         mounted: false,
+        dispose: null,
       };
       activeEntry = entry;
 
@@ -352,7 +362,7 @@ export async function mountShell() {
 
       await instance.mount(pane, makeHost(entry, intent));
       if (token !== navToken) {
-        await instance.unmount?.();
+        await disposeEntry(entry);
         pane.remove();
         return;
       }

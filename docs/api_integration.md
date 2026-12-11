@@ -518,7 +518,9 @@ speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 `<think>` spans, disables speculative drafting while active), `steering`
 (`{axis: float}` in `[-2.0, 2.0]` on models advertising `"steering"` /
 `engine.steering`; post-prefix decode steering that bypasses `<think>` spans by
-default and preserves prefix cache hits and speculative drafting), `seed`,
+default and preserves prefix cache hits and speculative drafting), `seed`
+(an integer `0..4294967294`, the same on both engines: llama-server reserves
+`4294967295` for a random seed),
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
@@ -757,11 +759,14 @@ Three always-on browser defenses apply regardless of whether a key is set:
   sends no CORS headers and sets `Content-Security-Policy: frame-ancestors 'self'`,
   `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and
   `Referrer-Policy: same-origin` on every response (plus `X-Accel-Buffering: no`
-  on SSE and streaming PCM routes). `POST /login` is per-peer rate-limited
-  (`429` + `Retry-After` after 10 failures in 60 s) and honours only safe
+  on SSE and streaming PCM routes). `POST /login` is rate-limited per client
+  (`429` + `Retry-After` after 10 failures in 60 s): the socket peer, or the
+  last `X-Forwarded-For` hop when the peer is a loopback reverse proxy and honours only safe
   same-origin `?next=` return paths (v2.0.333). Remote `http(s)` image URLs on
   `/v1/messages` refuse private/loopback/link-local IPs and embedded credentials
-  across up to 3 redirects, capped at 25 MiB (v2.0.319). Call the API
+  across up to 3 redirects, capped at 25 MiB (v2.0.319). The address checked is
+  the address dialed, and the same guard covers video clips, embedding media
+  and `ref_audio` URLs (v2.0.391). Call the API
   server-side, or serve the page from the same origin.
 
 Send `X-Request-ID` on every request, and **make it unique per request** — a

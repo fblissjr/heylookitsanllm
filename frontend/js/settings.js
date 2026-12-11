@@ -45,7 +45,8 @@ export const PARAM_META = {
   steering:                { label: 'Activation steering', type: 'steering', min: -2, max: 2, step: 0.05, section: 'advanced',
                              requiresCap: 'steering', blank: 'off',
                              note: 'Continuous post-prefix residual steering (-2 to +2 per axis); bypasses thinking and preserves prefix cache and speculative drafting.' },
-  seed:                    { label: 'Seed', type: 'number', min: 0, max: Number.MAX_SAFE_INTEGER, step: 1, section: 'advanced' },
+  // max is the server's config.SEED_MAX (llama-server reserves 0xFFFFFFFF for a random seed).
+  seed:                    { label: 'Seed', type: 'number', min: 0, max: 4294967294, step: 1, section: 'advanced' },
 };
 
 const STEERING_AXIS_RE = /^[A-Za-z0-9_-]{1,64}$/;

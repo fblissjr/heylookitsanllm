@@ -7,7 +7,13 @@ import logging
 import socket
 import urllib.parse
 import requests
+import requests.adapters
 import time
+import urllib3
+import urllib3.connection
+import urllib3.connectionpool
+import urllib3.exceptions
+import urllib3.util.connection
 import os
 from PIL import Image
 from typing import Dict, Any, Optional
@@ -42,46 +48,192 @@ def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
 
 
 def _validate_remote_image_url(url: str) -> str:
-    """Validate an http(s) image URL and block non-public IP destinations (SSRF guard)."""
+    """Refuse a remote media URL on its shape alone (scheme, credentials, IP literal).
+
+    A hostname is NOT resolved here: the address check that counts runs at
+    connect time, in `_resolve_public_address`, on the one resolution the
+    socket then uses. Resolving here too would be a second lookup a DNS
+    rebinding answer can differ on.
+    """
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported image URL scheme {scheme!r}; only http and https are allowed")
+        raise ValueError(f"Unsupported media URL scheme {scheme!r}; only http and https are allowed")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Image URLs with embedded credentials are not allowed")
+        raise ValueError("Media URLs with embedded credentials are not allowed")
     hostname = parsed.hostname
     if not hostname:
-        raise ValueError("Image URL is missing a hostname")
-    port = parsed.port or (443 if scheme == "https" else 80)
+        raise ValueError("Media URL is missing a hostname")
 
     try:
-        literal = ipaddress.ip_address(hostname)
+        literal = ipaddress.ip_address(hostname.split("%", 1)[0])
     except ValueError:
         literal = None
+    if literal is not None and _is_disallowed_ip(literal):
+        raise ValueError(f"Refusing to fetch media from non-public address {literal}")
+    return url
 
+
+def _resolve_public_address(host: str, port: int) -> str:
+    """Resolve ``host`` once and return an address to connect to, or raise ValueError.
+
+    Every address the name resolves to must be public: a name with one
+    private answer is refused outright rather than raced. The caller connects
+    to the returned address itself, so nothing is sent to a host this check
+    did not see (no second lookup, no packet to a refused address).
+    """
+    host = host.rstrip(".")
+    try:
+        literal = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+    except ValueError:
+        literal = None
     if literal is not None:
         if _is_disallowed_ip(literal):
-            raise ValueError(f"Refusing to fetch image from non-public address {literal}")
-        return url
+            raise ValueError(f"Refusing to fetch media from non-public address {literal}")
+        return str(literal)
 
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise ValueError(f"Could not resolve image host {hostname!r}: {exc}") from exc
+        raise ValueError(f"Could not resolve media host {host!r}: {exc}") from exc
     if not infos:
-        raise ValueError(f"Image host {hostname!r} resolved to no addresses")
-
+        raise ValueError(f"Media host {host!r} resolved to no addresses")
+    addrs = []
     for info in infos:
-        sockaddr = info[4]
-        raw_ip = sockaddr[0]
-        # Strip IPv6 zone identifier if present (e.g. fe80::1%en0).
-        ip_str = raw_ip.split("%", 1)[0]
-        addr = ipaddress.ip_address(ip_str)
+        # Strip an IPv6 zone identifier if present (e.g. fe80::1%en0).
+        addr = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         if _is_disallowed_ip(addr):
             raise ValueError(
-                f"Refusing to fetch image from {hostname!r}: resolves to non-public address {addr}"
+                f"Refusing to fetch media from {host!r}: resolves to non-public address {addr}"
             )
-    return url
+        addrs.append(str(addr))
+    return addrs[0]
+
+
+def _public_new_conn(conn: urllib3.connection.HTTPConnection) -> socket.socket:
+    """Open ``conn``'s socket to a validated public address (`_resolve_public_address`).
+
+    `conn.host` (and so TLS SNI, certificate verification and the Host
+    header) stays the URL's hostname; only the address the socket dials is
+    pinned. Mirrors urllib3's own `HTTPConnection._new_conn` error mapping.
+    """
+    address = _resolve_public_address(conn._dns_host, conn.port)
+    try:
+        return urllib3.util.connection.create_connection(
+            (address, conn.port),
+            conn.timeout,
+            source_address=conn.source_address,
+            socket_options=conn.socket_options,
+        )
+    except socket.timeout as exc:
+        raise urllib3.exceptions.ConnectTimeoutError(
+            conn, f"Connection to {conn.host} timed out. (connect timeout={conn.timeout})"
+        ) from exc
+    except OSError as exc:
+        raise urllib3.exceptions.NewConnectionError(
+            conn, f"Failed to establish a new connection: {exc}"
+        ) from exc
+
+
+class _PublicHTTPConnection(urllib3.connection.HTTPConnection):
+    def _new_conn(self) -> socket.socket:
+        return _public_new_conn(self)
+
+
+class _PublicHTTPSConnection(urllib3.connection.HTTPSConnection):
+    def _new_conn(self) -> socket.socket:
+        return _public_new_conn(self)
+
+
+class _PublicHTTPConnectionPool(urllib3.connectionpool.HTTPConnectionPool):
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+class _PublicOnlyAdapter(requests.adapters.HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _PublicHTTPConnectionPool,
+            "https": _PublicHTTPSConnectionPool,
+        }
+
+
+def _public_session() -> requests.Session:
+    """A requests session whose every connection goes through the address check.
+
+    `trust_env` is off: through an environment proxy the proxy would resolve
+    the name, and the check would see only the proxy's address.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _PublicOnlyAdapter(max_retries=0)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+def _download_remote_media(
+    source_str: str,
+    *,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+    label: str = "image",
+    timeout: int = 10,
+) -> tuple[bytes, Optional[str]]:
+    """Fetch caller-supplied http(s) media: public addresses only, capped, redirects re-checked.
+
+    Returns the bytes and the response's media type (None when absent). Every
+    remote fetch of a URL a client sent goes through here.
+    """
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+    }
+    current_url = _validate_remote_image_url(source_str)
+    with _public_session() as session:
+        for _ in range(_MAX_REMOTE_IMAGE_REDIRECTS + 1):
+            with session.get(
+                current_url,
+                headers=headers,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,
+            ) as response:
+                if response.status_code in _REDIRECT_STATUSES:
+                    location = response.headers.get("Location") or response.headers.get("location")
+                    if not location:
+                        raise ValueError(f"{label.capitalize()} URL redirect ({response.status_code}) missing Location header")
+                    current_url = _validate_remote_image_url(urllib.parse.urljoin(current_url, location))
+                    continue
+
+                response.raise_for_status()
+                raw_len = response.headers.get("Content-Length") or response.headers.get("content-length")
+                if raw_len is not None:
+                    try:
+                        declared = int(raw_len.strip())
+                    except ValueError:
+                        declared = 0
+                    if declared > max_bytes:
+                        raise ValueError(
+                            f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
+                        )
+
+                buf = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(
+                            f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
+                        )
+                content_type = response.headers.get("Content-Type") or response.headers.get("content-type")
+                media_type = content_type.split(";", 1)[0].strip().lower() if content_type else None
+                return bytes(buf), (media_type or None)
+
+    raise ValueError(f"Remote {label} exceeded maximum redirect limit ({_MAX_REMOTE_IMAGE_REDIRECTS})")
 
 
 def _download_remote_media_bytes(
@@ -91,49 +243,7 @@ def _download_remote_media_bytes(
     label: str = "image",
     timeout: int = 10,
 ) -> bytes:
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
-    }
-    current_url = _validate_remote_image_url(source_str)
-    for _ in range(_MAX_REMOTE_IMAGE_REDIRECTS + 1):
-        with requests.get(
-            current_url,
-            headers=headers,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=False,
-        ) as response:
-            if response.status_code in _REDIRECT_STATUSES:
-                location = response.headers.get("Location") or response.headers.get("location")
-                if not location:
-                    raise ValueError(f"{label.capitalize()} URL redirect ({response.status_code}) missing Location header")
-                current_url = _validate_remote_image_url(urllib.parse.urljoin(current_url, location))
-                continue
-
-            response.raise_for_status()
-            raw_len = response.headers.get("Content-Length") or response.headers.get("content-length")
-            if raw_len is not None:
-                try:
-                    declared = int(raw_len.strip())
-                except ValueError:
-                    declared = 0
-                if declared > max_bytes:
-                    raise ValueError(
-                        f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
-                    )
-
-            buf = bytearray()
-            for chunk in response.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise ValueError(
-                        f"Remote {label} exceeds {max_bytes // (1024 * 1024)} MiB limit"
-                    )
-            return bytes(buf)
-
-    raise ValueError(f"Remote {label} exceeded maximum redirect limit ({_MAX_REMOTE_IMAGE_REDIRECTS})")
+    return _download_remote_media(source_str, max_bytes=max_bytes, label=label, timeout=timeout)[0]
 
 
 def _download_remote_image_bytes(source_str: str) -> bytes:
