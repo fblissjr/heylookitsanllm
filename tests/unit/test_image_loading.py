@@ -50,6 +50,8 @@ def test_a_local_file_path_is_refused_even_when_readable(tmp_path):
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/img.png",
         "http://[::ffff:127.0.0.1]/img.png",
+        "http://100.64.0.1/img.png",
+        "http://[::ffff:100.100.100.100]/img.png",
         "http://user:pass@93.184.216.34/img.png",
     ],
 )
@@ -108,15 +110,22 @@ def test_remote_media_dials_only_the_address_it_validated(monkeypatch):
     A name resolving to loopback is refused with no socket opened; a public
     name is dialed at the validated address, the URL's hostname left for TLS
     and the Host header. One lookup per connection, so a rebinding DNS answer
-    cannot differ between check and use.
+    cannot differ between check and use. A dual-stack name falls back past an
+    unreachable first answer to the next validated one.
     """
     import socket
     from heylook_llm import utils
 
     lookups, dialed = [], []
+    v6 = "2606:2800:220:1:248:1893:25c8:1946"
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
         lookups.append(host)
+        if host == "dual.example":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (v6, port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            ]
         ip = "93.184.216.34" if host == "public.example" else "127.0.0.1"
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
 
@@ -135,6 +144,12 @@ def test_remote_media_dials_only_the_address_it_validated(monkeypatch):
     with pytest.raises(OSError):
         utils._download_remote_media_bytes("http://public.example/a.wav")
     assert dialed == [("93.184.216.34", 80)] and lookups == ["public.example"]
+
+    lookups.clear()
+    dialed.clear()
+    with pytest.raises(OSError):
+        utils._download_remote_media_bytes("http://dual.example/a.wav")
+    assert dialed == [(v6, 80), ("93.184.216.34", 80)] and lookups == ["dual.example"]
 
 
 @pytest.mark.unit

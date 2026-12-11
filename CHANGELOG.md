@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.392] - 2026-12-11
+
+- **Client-URL fetches fall back across a dual-stack name's addresses** (`utils.py`, `tests/unit/test_image_loading.py`). v2.0.391's connect-time guard checked every address a host resolved to but dialed only the first, so a name whose first answer was unreachable (an AAAA on a host with no IPv6 route) failed where `urlopen` had fallen back to the next. `_resolve_public_addresses` returns all checked addresses and the connection tries each in resolver order, raising the last failure; the single-lookup check is unchanged. Found by an outside review of v2.0.391.
+- **Tailnet addresses are refused for client URLs** (`utils.py`, `tests/unit/test_image_loading.py`). `_is_disallowed_ip` adds `not is_global`, which covers 100.64.0.0/10 (carrier-grade NAT, the Tailscale range) that `is_private` misses; an image, video, embedding-media or `ref_audio` URL pointing at a tailnet host now fails like a LAN one (owner decision). Send such media inline instead.
+
 ## [2.0.391] - 2026-12-11
 
 Fixes from a review of v2.0.303 to v2.0.390 (`utils.py`, `providers/common/embedding.py`, `audio_api.py`, `audio_router.py`, `audio_worker.py`, `auth.py`, `auth_api.py`, `applets/anatomy_api.py`, `providers/mlx_provider.py`, `config.py`, `schema/messages.py`, `samplers.py`, `frontend/core/{applet,shell}.js`, `frontend/applets/chat/voice.js`, `frontend/js/{pages/audio,settings}.js`, `tests/unit/`):

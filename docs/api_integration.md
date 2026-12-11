@@ -766,7 +766,8 @@ Three always-on browser defenses apply regardless of whether a key is set:
   `/v1/messages` refuse private/loopback/link-local IPs and embedded credentials
   across up to 3 redirects, capped at 25 MiB (v2.0.319). The address checked is
   the address dialed, and the same guard covers video clips, embedding media
-  and `ref_audio` URLs (v2.0.391). Call the API
+  and `ref_audio` URLs (v2.0.391). Tailnet addresses (100.64.0.0/10) are
+  refused like LAN ones (v2.0.392). Call the API
   server-side, or serve the page from the same origin.
 
 Send `X-Request-ID` on every request, and **make it unique per request** — a

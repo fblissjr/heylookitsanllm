@@ -935,9 +935,14 @@ address is non-public, and connects to the address it checked; the hostname
 stays on the connection, so TLS, SNI, certificate checks and `Host` are
 unchanged (a wrong-host certificate still fails). Environment proxies are
 ignored, since a proxy would make its own resolution. Every client-URL fetch
-goes through it. 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses) is
-neither private nor global to `ipaddress`, so the `is_private` predicate lets
-it through; whether to block it is the owner's call.
+goes through it. v2.0.392: the first version dialed only the first checked
+address, which lost the fallback `socket.create_connection` gives a dual-stack
+name (an unreachable AAAA answer ended the fetch); it now tries every checked
+address in resolver order. 100.64.0.0/10 (carrier-grade NAT, which Tailscale uses) is
+neither private nor global to `ipaddress`, so the `is_private` predicate let it
+through; since v2.0.392 `_is_disallowed_ip` also refuses anything not
+`is_global`, and a tailnet host is refused like a LAN one (owner decision). The
+older predicates stay, because `is_global` is true for multicast.
 
 ### Login throttle behind a same-host proxy (v2.0.391)
 

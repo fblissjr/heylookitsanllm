@@ -34,11 +34,20 @@ except ImportError:
 
 
 def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True for any address a client-supplied URL may not reach.
+
+    `not is_global` is what catches 100.64.0.0/10 (carrier-grade NAT, the
+    Tailscale tailnet range), which `ipaddress` counts as neither private nor
+    global (owner decision, v2.0.392: tailnet hosts are refused like LAN
+    ones). The other predicates stay because `is_global` is true for
+    multicast.
+    """
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         if _is_disallowed_ip(addr.ipv4_mapped):
             return True
     return (
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -51,7 +60,7 @@ def _validate_remote_image_url(url: str) -> str:
     """Refuse a remote media URL on its shape alone (scheme, credentials, IP literal).
 
     A hostname is NOT resolved here: the address check that counts runs at
-    connect time, in `_resolve_public_address`, on the one resolution the
+    connect time, in `_resolve_public_addresses`, on the one resolution the
     socket then uses. Resolving here too would be a second lookup a DNS
     rebinding answer can differ on.
     """
@@ -74,13 +83,16 @@ def _validate_remote_image_url(url: str) -> str:
     return url
 
 
-def _resolve_public_address(host: str, port: int) -> str:
-    """Resolve ``host`` once and return an address to connect to, or raise ValueError.
+def _resolve_public_addresses(host: str, port: int) -> list[str]:
+    """Resolve ``host`` once and return the addresses to connect to, or raise ValueError.
 
     Every address the name resolves to must be public: a name with one
     private answer is refused outright rather than raced. The caller connects
-    to the returned address itself, so nothing is sent to a host this check
-    did not see (no second lookup, no packet to a refused address).
+    to the returned addresses itself, in resolver order, so nothing is sent to
+    a host this check did not see (no second lookup, no packet to a refused
+    address). All of them are returned, not the first, so a dual-stack name
+    whose first answer is unreachable (an AAAA on a host with no IPv6 route)
+    still falls back, as `socket.create_connection` does.
     """
     host = host.rstrip(".")
     try:
@@ -90,7 +102,7 @@ def _resolve_public_address(host: str, port: int) -> str:
     if literal is not None:
         if _is_disallowed_ip(literal):
             raise ValueError(f"Refusing to fetch media from non-public address {literal}")
-        return str(literal)
+        return [str(literal)]
 
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -106,33 +118,38 @@ def _resolve_public_address(host: str, port: int) -> str:
             raise ValueError(
                 f"Refusing to fetch media from {host!r}: resolves to non-public address {addr}"
             )
-        addrs.append(str(addr))
-    return addrs[0]
+        if str(addr) not in addrs:
+            addrs.append(str(addr))
+    return addrs
 
 
 def _public_new_conn(conn: urllib3.connection.HTTPConnection) -> socket.socket:
-    """Open ``conn``'s socket to a validated public address (`_resolve_public_address`).
+    """Open ``conn``'s socket to a validated public address (`_resolve_public_addresses`).
 
     `conn.host` (and so TLS SNI, certificate verification and the Host
-    header) stays the URL's hostname; only the address the socket dials is
-    pinned. Mirrors urllib3's own `HTTPConnection._new_conn` error mapping.
+    header) stays the URL's hostname; only the addresses the socket dials are
+    pinned. Each validated address is tried in order and the last failure is
+    raised, as urllib3's own `create_connection` does over its lookup; the
+    error mapping mirrors `HTTPConnection._new_conn`.
     """
-    address = _resolve_public_address(conn._dns_host, conn.port)
-    try:
-        return urllib3.util.connection.create_connection(
-            (address, conn.port),
-            conn.timeout,
-            source_address=conn.source_address,
-            socket_options=conn.socket_options,
-        )
-    except socket.timeout as exc:
+    last_exc: OSError | None = None
+    for address in _resolve_public_addresses(conn._dns_host, conn.port):
+        try:
+            return urllib3.util.connection.create_connection(
+                (address, conn.port),
+                conn.timeout,
+                source_address=conn.source_address,
+                socket_options=conn.socket_options,
+            )
+        except OSError as exc:
+            last_exc = exc
+    if isinstance(last_exc, socket.timeout):
         raise urllib3.exceptions.ConnectTimeoutError(
             conn, f"Connection to {conn.host} timed out. (connect timeout={conn.timeout})"
-        ) from exc
-    except OSError as exc:
-        raise urllib3.exceptions.NewConnectionError(
-            conn, f"Failed to establish a new connection: {exc}"
-        ) from exc
+        ) from last_exc
+    raise urllib3.exceptions.NewConnectionError(
+        conn, f"Failed to establish a new connection: {last_exc}"
+    ) from last_exc
 
 
 class _PublicHTTPConnection(urllib3.connection.HTTPConnection):
