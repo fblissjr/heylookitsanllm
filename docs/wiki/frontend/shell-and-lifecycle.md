@@ -109,7 +109,7 @@ This page maps what every applet stands on: the document and how it is served, t
 ### API layer (`js/api.js`), Access gate & Sign in / Sign out
 
 - `request(path, opts)` sends JSON requests with `credentials: 'same-origin'`, watches the `x-heylook-session` response header to call `markSession(true)`, and converts non-2xx responses via `httpError(res)`. On `401` with `error.code === 'auth_required'`, it marks the session inactive and redirects browser navigations to `/login`.
-- `login.js` progressively enhances `/login` (Show/Hide toggle, error clearing, JSON `POST /login` preserving `location.hash`). `logoutSession()` posts to `/logout`, clears `activeSession`, and navigates to `/login`.
+- `login.js` progressively enhances `/login` (Show/Hide toggle, error clearing, JSON `POST /login` preserving `location.hash`). `logoutSession()` first runs every hide hook registered through `ctx.onHide` (which also registers it with `onBeforeLogout`) and waits for their writes, up to a short cap, while the session cookie still works. It then posts to `/logout`, clears `activeSession`, and navigates to `/login`.
 - `AccessGateMiddleware` (`auth.py`) always enforces `frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, and `Origin`/`Sec-Fetch-Site` checks on state-changing requests; when a key is configured (`HEYLOOK_API_KEY` or mode-0600 `~/.heylook/api_key`), every route except `EXEMPT_ROUTES` (`/login`, `/health`, and the login page's static assets) requires `x-api-key`, `Authorization: Bearer`, or a valid `heylook_session` cookie.
 
 ## Requests

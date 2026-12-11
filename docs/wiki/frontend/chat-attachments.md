@@ -282,7 +282,7 @@ Awaits and what is re-checked: `resizeImageTo`, then `ctx.alive` only; whether t
 
 ### Clearing staged attachments
 
-Trigger: `clearPendingAttachments(ctx)`, called from three places: the `ctx.onTeardown` registered in `setup`; `newConversation`, before its create request (so the attachments go even when the create then fails); `selectConversation`, after the composer draft swap and before the conversation GET (not on its early return for a re-click of the open conversation).
+Trigger: `clearPendingAttachments(ctx)`, called from three places: the `ctx.onTeardown` registered in `setup`; `newConversation` with a conversation open, before its create request (so the attachments go even when the create then fails); `selectConversation`, after the composer draft swap and before the conversation GET (not on its early return for a re-click of the open conversation). With no conversation open, New makes the conversation from the draft and keeps the staged attachments, as it keeps the typed text: it opens the new conversation with `selectConversation(ctx, id, { preserveAttachments: true })`.
 
 Guards: none.
 

@@ -60,7 +60,8 @@ The stream object, `s.stream`, built by `startStream`:
 | `waitStatus` | `startStream`; replaced by `onProgress` | `releaseStream` (clears the line only while it still matches) |
 | `sawEvent` | `onToken`, `onThinking`, `onSaved` | `stopStream` (the 404 rule) |
 | `inBandError` | `onError`, for an in-band error | `finishGenerate` |
-| `userStopped` | `stopStream`, only on a 404 with no events | `finishGenerate` |
+| `userStopped`, `stoppedOn404` | `stopStream`, only on a 404 with no events once its retries are spent | `finishGenerate` (the follow-up DELETE) |
+| `stopInFlight` | `stopStream`, for the length of one Stop | `stopStream` (a second press during one does nothing) |
 | `abandonReason` | `abortStream` | `releaseStream`, in its `!ctx.alive` branch only |
 | `els` (`msgEl`, `contentEl`, `thinkingBody`, `thinkingEl`, `endThinkingBtn`) | `startStream` | `renderMessages` (carries `msgEl`), `paintStream`, `releaseStream` |
 
@@ -103,8 +104,8 @@ Steps:
 2. The composer is cleared: textarea value emptied, `s.composerDrafts.delete(s.activeId)`, `autoGrow`, `s.pendingImages` and `s.pendingAudio` replaced by new empty arrays (the staged arrays stay in the locals `images` and `audio`), `renderAttachStrip`, `showStatus(ctx, '')`, `closePromptPreview`.
 3. `home = s.activeId ?? null`: the conversation this message belongs to (see [A send belongs to the conversation it was sent from](../../architecture/sharp_edges.md#a-send-belongs-to-the-conversation-it-was-sent-from)).
 4. Inside the `try`: `content` is `await buildContentBlocks(text, images, audio)` when anything is staged ([chat-attachments.md](chat-attachments.md)), else the plain text. If the page is gone after the await, the staged previews' object URLs are revoked and `send` returns.
-5. No open conversation: the first-send flow below creates one and sets `s.activeId` and `home`. An open conversation whose list row is titled `New conversation` while `s.messages` is empty: the row's title becomes `title`, `api.updateConversation(s.activeId, { title })` is sent without waiting (a failure is swallowed, FB-08), and `renderConvList` runs.
-6. `convId = s.activeId`, then `await api.addMessage(convId, { role: 'user', content })`: `POST /v1/conversations/{id}/messages`.
+5. `home` null: the first-send flow below creates a conversation and sets `home` to it. `home` still open, its list row titled `New conversation` and `s.messages` empty: the row's title becomes `title`, `api.updateConversation(home, { title })` is sent without waiting (a failure puts the old title back and says `Could not save title`), and `renderConvList` runs.
+6. `convId = home`, then `await api.addMessage(convId, { role: 'user', content })`: `POST /v1/conversations/{id}/messages`. The message goes to the conversation it was typed in, even when another one was opened while attachments encoded or the create was in flight.
 7. The staged previews' object URLs are revoked.
 8. The page is gone: return. `s.activeId !== convId` (another conversation was opened during the POST): `Your message was saved to the conversation you left, but no reply was requested there. Open it, edit that message and use Save & Regenerate.` (error colour), and `send` returns. No generate request goes out.
 9. The returned row is pushed onto `s.messages` unless a row with its id is already there (a resume merge can have brought it in).
@@ -133,20 +134,21 @@ Trigger: `send` with `s.activeId` null (no conversation exists, or the last one 
 Guards: those of Send.
 
 Steps:
-1. `promptBeforeCreate = s.systemPrompt`.
-2. `await api.createConversation({ title, model_id, system_prompt, params, applied_preset_id })`: `POST /v1/conversations`. `model_id` is the select's value, `system_prompt` is `s.systemPrompt`, `applied_preset_id` is `s.appliedPresetId`, each sent only when non-empty; `params` is `snapshotSettings()`, the drawer's sampler panel ([chat-model-and-settings.md](chat-model-and-settings.md)).
-3. The page is gone: return.
-4. `writeDraftPrompt(null)` removes `heylook.chat.draft-prompt` from localStorage.
-5. `s.appliedPresetId` takes the response's `applied_preset_id`; the response is unshifted onto `s.conversations`; `s.activeId = conv.id`; `home = conv.id`; `lsWrite(LAST_CONV_KEY, conv.id)` writes `heylook.chat.last-conversation` (this is the one `activeId` move that does not go through `selectConversation`, which writes that key otherwise); `s.messages = []`.
-6. If the prompt changed while the create was in flight, `putSystemPrompt(ctx, conv.id, s.systemPrompt)` is sent without waiting (`document-writer.js` chains it); otherwise `s.systemPrompt` takes the response's `system_prompt`.
-7. `drawer.requestRebuild({ force: true })` (an open drawer's prompt box was built for no conversation), `s.presetBar.syncIndicator()`, `renderConvList(ctx)`.
-8. Send continues at its step 6.
+1. `draftCreate` was captured with `home` at Send's step 3, before any await: the select's model, `s.systemPrompt`, `s.systemMedia`, `s.settingsBag.snapshot()` (the drawer's sampler panel, [chat-model-and-settings.md](chat-model-and-settings.md)) and `s.appliedPresetId`. `promptBeforeCreate` is its prompt.
+2. `await api.createConversation({ title, model_id, system_prompt, system_media, params, applied_preset_id })` from `draftCreate`: `POST /v1/conversations`. Empty values are left out.
+3. The page is gone: the previews are revoked and `send` returns.
+4. `home = conv.id`; `writeDraftPrompt(null)` removes `heylook.chat.draft-prompt` from localStorage (the create consumed it); the response is unshifted onto `s.conversations` and `renderConvList(ctx)` runs.
+5. `s.activeId` is set: another conversation was opened during the encode or the create. The message is added to the new conversation, the previews are revoked, the status line says `Your message was saved to the new conversation you left, but no reply was started — switch back and regenerate if you still want one.`, and `send` returns. The open conversation is not touched.
+6. Otherwise the page adopts the new conversation: `s.appliedPresetId` and `s.systemMedia` take the response's values; `s.activeId = conv.id`; `lsWrite(LAST_CONV_KEY, conv.id)` writes `heylook.chat.last-conversation` (this is the one `activeId` move that does not go through `selectConversation`, which writes that key otherwise); `s.messages = []`.
+7. If the prompt changed while the create was in flight, `putSystemPrompt(conv.id, s.systemPrompt)` is sent without waiting (`document-writer.js` chains it); otherwise `s.systemPrompt` takes the response's `system_prompt`.
+8. `drawer.requestRebuild({ force: true })` (an open drawer's prompt box was built for no conversation), `s.presetBar.syncIndicator()`, `renderConvList(ctx)`.
+9. Send continues at its step 6.
 
-Ends when: Send's step 6 begins.
+Ends when: Send's step 6 begins, or step 5 returns.
 
-Failure paths: a failed create goes to Send's `catch` with `home` still null, so if a conversation was opened meanwhile the text goes to the `NO_DOC` draft.
+Failure paths: a failed create goes to Send's `catch` with `home` still null, so if a conversation was opened meanwhile the text goes to the `NO_DOC` draft. A failure after the create has `home` set to the new conversation, so the text goes to that conversation's draft.
 
-Awaits: the create, after which only `ctx.alive` is checked. Nothing checks whether `s.activeId` moved off null during the POST; see the last section.
+Awaits: the encode and the create. After the create, `ctx.alive` and then `s.activeId` are checked.
 
 ```mermaid
 sequenceDiagram
@@ -337,19 +339,20 @@ Awaits: none, and there must be none between `releaseStream` and the writes; tha
 
 Trigger: the button reading Stop while `s.stream` is set; Escape in the same state.
 
-Guards: no `s.stream`: return.
+Guards: no `s.stream`, or a Stop for this stream already running (`stream.stopInFlight`): return.
 
 Steps:
 1. `stopGenerate(stream.targetConvId)`: `DELETE /v1/conversations/{id}/generate`, resolving to the HTTP status, or null when the request failed. Nothing is written to the status line yet, and the button stays Stop.
-2. On the answer:
+2. A 404 for a stream that has launched, is still current and has seen no event: the generate request may be on its way without the route having claimed it yet. The DELETE is retried a few times with a growing wait (the delay list in `stopStream`). The retry ends when the stream is released, when an answer is not 404, or on a 404 after an event (the run ended before the DELETE got there). An event during a wait does not end it: the route has claimed the run, so the next DELETE reaches it.
+3. On the last answer:
    - 200: nothing client-side. The server set the run's abort event; the open stream goes on to `heylook_saved` with `end_reason: 'aborted'`, and `finishGenerate` writes `Stopped -- partial response saved.` or `Stopped.`.
-   - 404, the stream still current, and no event seen (`!stream.sawEvent`): the run is in a phase only the client has (the pre-launch flush, the busy-retry sleep, a POST the route has not claimed yet). `stream.userStopped = true`, then `stream.controller.abort()`. The fetch resolves aborted, and `finishGenerate` resyncs and writes `Stopped.` once the server answers idle.
+   - 404, the stream still current, and no event seen (`!stream.sawEvent`): the run is in a phase only the client has (the pre-launch flush, the busy-retry sleep, a POST the route has still not claimed). `stream.userStopped` and `stream.stoppedOn404` are set, then `stream.controller.abort()`. The fetch resolves aborted and `finishGenerate` takes over: on another conversation with no save, it sends one more DELETE in case the run registered after all; on the same conversation, a resync that finds the run generating sends the DELETE again and resyncs. It writes `Stopped.` once the server answers idle.
    - 404 after events: the server has already finished and released its claim while the tail is still arriving; nothing is done and the run ends normally.
    - null, the stream still current: `Could not reach the server to stop it — still generating.` (error colour); the stream keeps painting.
 
-Ends when: the answer is handled.
+Ends when: the last answer is handled; `stopInFlight` is cleared.
 
-Awaits: the DELETE; re-checked after it: `s.stream === stream`.
+Awaits: each DELETE and each wait; re-checked after each wait: `s.stream === stream`.
 
 ### Stop a run the page is not subscribed to (stopRemote, resyncUntilSettled)
 
@@ -587,13 +590,7 @@ Status line strings, unless the row says otherwise. Error colour is `setStatus`'
 
 From [frontend_open_bugs.md](../../project/frontend_open_bugs.md):
 
-- FB-02: messages from the settings drawer go to this same status line, which the drawer covers on a phone.
-- FB-03: End thinking can stay on `Ending…`, because the result of `endReasoningGenerate` is discarded.
-- FB-06: a switch before `launch()` runs says the conversation "keeps generating", since `s.stream` is set before the pre-launch flush and the busy-retry wait.
-- FB-07: leaving Chat mid-reply leaves the nav busy dot on after the run ends.
-- FB-08: the first-title `PUT` in `send` swallows its failure.
 - FB-12: nothing limits overscroll, so a pull on the phone can reload the page mid-generation.
-- FB-16: `.nav-item--busy` changes the sidebar link's box while a reply generates.
 
 ## Not mapped, or not sure
 

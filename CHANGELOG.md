@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.417] - 2026-12-11
+
+Frontend: review fixes for v2.0.414 and v2.0.416 (`frontend/applets/chat/stream.js`, `tests/e2e/lib/server.mjs`, three frontend wiki pages).
+- **Stop could be dropped (`stopStream`):** the FB-50 retry returned without stopping when the reply's first event arrived during a wait, so a Stop pressed right after Send let the run go on. An event now means the route has claimed the run, and the next DELETE stops it; only a released stream ends the retry, and a 404 after an event ends it as before.
+- **Ctrl-C left the e2e server running (`tests/e2e/lib/server.mjs`):** FB-36's `detached: true` moved the server into its own process group, which a terminal Ctrl-C does not reach, and nothing passed the signal on, so an interrupted `node run.mjs` left the isolated server on its port with a model loaded. The harness now forwards SIGINT and SIGTERM to the server's group and signals it on exit; `stop()` removes those handlers.
+- **Wiki:** `chat-generation.md` now describes `send` targeting `home`, the first-send flow that leaves a conversation opened during the create alone, the Stop retry and the follow-up DELETE, and an open-bugs list cut to FB-12, the one still open. `chat-attachments.md` says New keeps staged attachments with no conversation open; `shell-and-lifecycle.md` says sign-out runs the hide flushes before `/logout`.
+- **Verification:** `node --test tests/e2e/*.test.mjs` and `tests/e2e/run.mjs` green. A real isolated server started through the harness and sent a terminal-style SIGINT exited with nothing left running. No automated check holds the Stop race, which needs the first event to land inside a retry wait.
+
 ## [2.0.416] - 2026-12-11
 
 Frontend: harden `FB-35`/`FB-39`/`FB-50` edge cases and close `FB-95` text-length precheck (`frontend/applets/chat/stream.js`, `frontend/js/document-writer.js`, `frontend/js/embed-kit.js`, `frontend/applets/embeddings/index.js`, `docs/project/frontend_open_bugs.md`).

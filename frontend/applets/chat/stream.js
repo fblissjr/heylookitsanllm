@@ -360,9 +360,13 @@ export async function stopStream(ctx) {
     if (status === 404 && stream.launched && ctx.state.stream === stream && !stream.sawEvent) {
       for (const delayMs of [100, 200, 400]) {
         await new Promise((r) => setTimeout(r, delayMs));
-        if (ctx.state.stream !== stream || stream.sawEvent) return;
+        // Only a released stream ends the retry. An event that arrived during
+        // the wait means the route has claimed the run, so the next DELETE
+        // reaches it; returning on it dropped the Stop and let the run go on.
+        if (ctx.state.stream !== stream) return;
         status = await stopGenerate(stream.targetConvId);
-        if (status !== 404) break;
+        // A 404 after an event: the run ended before the DELETE got there.
+        if (status !== 404 || stream.sawEvent) break;
       }
     }
     if (status === 404 && ctx.state.stream === stream && !stream.sawEvent) {

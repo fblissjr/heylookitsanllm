@@ -132,7 +132,27 @@ export async function startServer({ port, dbPath, modelId, repoRoot, logPath }) 
     }
   };
 
+  // `detached` makes the server its own process group so stop() can signal
+  // uv and its Python child together. That group is out of reach of a
+  // terminal Ctrl-C, which signals the foreground group only, so the harness
+  // passes the signal on: otherwise an interrupted run leaves the server on
+  // its port with a model loaded, and the next run refuses to start.
+  const onSignal = (sig) => {
+    killGroup('SIGTERM');
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  const onExit = () => { if (!exited) killGroup('SIGTERM'); };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  process.once('exit', onExit);
+  const releaseSignals = () => {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    process.off('exit', onExit);
+  };
+
   const stop = async () => {
+    releaseSignals();
     if (exited) return;
     killGroup('SIGTERM');
     for (let i = 0; i < 40 && !exited; i++) await sleep(250);

@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.416, `main`.
+Last updated: 2026-12-11, v2.0.417, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -56,6 +56,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.417 review fixes for the frontend batch: a Stop dropped when the first event landed in a retry wait, Ctrl-C leaving the e2e server running, stale chat and shell wiki (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green, `node --test tests/e2e/*.test.mjs` and `tests/e2e/run.mjs` green, and a harness-started server exited cleanly on a terminal-style SIGINT. The Stop race has no automated check. | v2.0.417 |
 | v2.0.414 & v2.0.416 frontend bug batch (`FB-35/36/39/44/50/57/59/67/68/70/95`, `CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green (incl. `test_access_gate.py` 89/89), `node --test tests/e2e/*.test.mjs` 61/61, and Chrome CDP `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors). All desktop-fixable rows in `frontend_open_bugs.md` are now closed; only the 5 iPhone-only rows remain. | v2.0.416 |
 | v2.0.412 Qwen3-TTS overlay bind guard (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2211 passed (1 skip: `forks/mlx-vlm` absent) in a worktree with HEAD plus the change; the new guard test caught all three mutations (old five-name guard, no warning branch, a required name upstream lacks). No live TTS run: nothing changes on mlx-audio 0.6.10, where every required name exists. | v2.0.412 |
 | v2.0.409 - v2.0.411 docs cleanup, ANE parity guard, `mlx >= 0.32.5` floor (`31ec9ffa`), & audio capability truthfulness (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green; `tests/eval/run.py` PASS 24/24 on isolated `:8991` server (`Qwen3.5-0.8B-MLX-8bit` 12/12, `Qwen4-35B-A3B-MLX-8bit` 12/12; record `internal/eval_2026-12-11.jsonl`); `scripts/mlx_profile.py` ran on `Qwen4-35B-A3B-MLX-8bit` (`--both-thinking`; record `internal/claude/perf/profile_qwen4_2026-12-11.json`). | v2.0.411 |
