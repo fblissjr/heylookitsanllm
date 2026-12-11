@@ -1072,7 +1072,12 @@ Choose prompt names and dimensions from `engine.embedding`, not this example.
 The body is strict where `/v1/messages` is lenient: any field beyond `model`,
 `input` and `dimensions` is a 422 (a sampler knob included), and an unknown
 model is a **404**, not the 400 the generation route answers.
-Omit `prompt_name` for no prefix. `input` also accepts a string or list of strings.
+Omit `prompt_name` for no prefix. On `EmbeddingGemma 2`, `task:` prompt names
+(`SearchQuery`, `Document`, `Classification`, `Clustering`, `SentenceSimilarity`,
+etc.) belong on **text-only** items; omit `prompt_name` on single-media items and
+interleaved multimodal items (e.g. `[image, text]` or `[audio, text]`) so the
+model sees raw multimodal layout without a text-only task prefix.
+`input` also accepts a string or list of strings.
 Each item produces one vector, including when it combines multiple ordered text,
 image, audio and video blocks. A list of items is a batch of independent vectors.
 Media sources are HTTP(S) URLs or base64 (`data` instead of `url`). Video embeds

@@ -93,7 +93,21 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
             abort.set()
             raise
 
-        result = EmbeddingResult.model_validate(raw)
+        from .providers.common.embedding import validate_embedding_result
+
+        try:
+            result = EmbeddingResult.model_validate(raw)
+            expected_dims = body.dimensions or info["native_dimensions"]
+            validate_embedding_result(
+                result,
+                expected_items=len(body.input),
+                expected_dims=expected_dims,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"CoreAI ANE worker returned invalid embedding payload: {exc}",
+            ) from exc
         result.request_id = request_id
         result.elapsed_ms = (time.perf_counter() - started) * 1000
         logging.debug(

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.410] - 2026-12-11
+
+Embeddings: validate CoreAI ANE worker vectors against NaN/Inf/zero/width corruption, add cross-runtime ANE vs. MLX-BF16 golden parity probe, and document `EmbeddingGemma 2` prompt hygiene.
+- **CoreAI ANE vector validation (`src/heylook_llm/providers/common/embedding.py`, `src/heylook_llm/embeddings_api.py`):** Added `validate_embedding_result` on the `is_coreai_embedding` proxy path so wrong-width, non-finite (`NaN`/`Inf`), or zero-norm vectors (including `windows[]` payloads) return HTTP `500` instead of leaking corrupted embeddings (`tests/unit/test_coreai_embeddings.py`).
+- **Cross-runtime parity probe (`scripts/embedding_ane_parity_probe.py`, `scripts/README.md`):** Added a live probe comparing `embeddinggemma-2-ane` against `embeddinggemma-2-MLX-BF16` across short/long (`seq_2048`) text, `140`- and `280`-token image buckets, short/ragged/long (`26s`) audio, windowed video, and cross-modal score bands; verified green against the rebuilt `heylook-coreai-worker`.
+- **Prompt hygiene (`docs/api_integration.md`):** Documented that `EmbeddingGemma 2` `task:` prompt names belong on text-only items while single-media and interleaved multimodal items should omit `prompt_name`.
+
 ## [2.0.409] - 2026-12-11
 
 Docs: drop the removed LLM steering, CoT thermostat and weight patch from the contract and wiki (`docs/frontend_v3_spec.md`, `docs/wiki/`, `frontend/js/engine.js` comments). No code change.

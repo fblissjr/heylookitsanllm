@@ -454,6 +454,62 @@ def test_embeddings_route_and_load_never_touch_llm_lru_or_get_provider(tmp_path:
     assert cancel_resp.status_code == 409
     assert "cancelled" in cancel_resp.json()["detail"].lower()
 
+    # 5. Non-finite (NaN/Inf), zero-norm, or wrong-width worker vectors are rejected with HTTP 500
+    for bad_label, bad_payload in (
+        (
+            "nan",
+            {
+                "model": ane_dir.name,
+                "dimensions": 256,
+                "data": [{"index": 0, "embedding": [float("nan")] + [0.1] * 255}],
+            },
+        ),
+        (
+            "inf",
+            {
+                "model": ane_dir.name,
+                "dimensions": 256,
+                "data": [{"index": 0, "embedding": [float("inf")] + [0.1] * 255}],
+            },
+        ),
+        (
+            "zero",
+            {
+                "model": ane_dir.name,
+                "dimensions": 256,
+                "data": [{"index": 0, "embedding": [0.0] * 256}],
+            },
+        ),
+        (
+            "bad_window",
+            {
+                "model": ane_dir.name,
+                "dimensions": 256,
+                "data": [
+                    {
+                        "index": 0,
+                        "embedding": [0.1] * 256,
+                        "windows": [
+                            {
+                                "start": 0.0,
+                                "end": 4.0,
+                                "frame_times": [0.0, 1.0],
+                                "embedding": [0.0] * 256,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+    ):
+        mock_coreai.embed = AsyncMock(return_value=bad_payload)
+        bad_resp = client.post(
+            "/v1/embeddings",
+            json={"model": ane_dir.name, "dimensions": 256, "input": "hello"},
+        )
+        assert bad_resp.status_code == 500, f"expected 500 for {bad_label}, got {bad_resp.status_code}"
+        assert "invalid embedding" in bad_resp.json()["detail"].lower()
+
 
 def test_multifunction_ane_text_metadata_derives_2048_tokens_and_13s_windows(tmp_path: Path):
     import importlib.util

@@ -91,3 +91,28 @@ def finish(request, info, vectors, tokens):
                 EmbeddingWindow(start=w["start"], end=w["end"], frame_times=w["frame_times"],
                                 embedding=final(index, w["embedding"])) for w in windows]))
     return EmbeddingResult(model=request.model, dimensions=dimensions, data=data, input_tokens=tokens)
+
+
+def validate_embedding_result(result: EmbeddingResult, *, expected_items: int, expected_dims: int) -> None:
+    """Reject empty, wrong-width, non-finite (NaN/Inf), or zero-norm vectors from out-of-process workers."""
+    if result.dimensions != expected_dims:
+        raise ValueError(
+            f"embedding engine returned dimensions={result.dimensions}, expected {expected_dims}"
+        )
+    if len(result.data) != expected_items:
+        raise ValueError(
+            f"embedding engine returned {len(result.data)} vectors, expected {expected_items}"
+        )
+
+    def _check_vec(label: str, vec: list[float]) -> None:
+        if len(vec) != expected_dims or not all(math.isfinite(v) for v in vec):
+            raise ValueError(f"{label}: engine returned an invalid (wrong-width or non-finite) embedding")
+        norm = math.sqrt(math.fsum(v * v for v in vec))
+        if not math.isfinite(norm) or norm <= 0.0:
+            raise ValueError(f"{label}: engine returned a zero-norm embedding")
+
+    for row in result.data:
+        _check_vec(f"input[{row.index}]", row.embedding)
+        if row.windows is not None:
+            for w_idx, win in enumerate(row.windows):
+                _check_vec(f"input[{row.index}].windows[{w_idx}]", win.embedding)
