@@ -1679,3 +1679,131 @@ class TestTranscriptionAcoustics:
         assert 0.35 <= fin_p["pause_ratio"] <= 0.65
         assert fin_p["f0_median_hz"] == pytest.approx(200.0, abs=3.0)
         assert fin_p["words_per_sec"] > 3.0
+
+
+class TestAudioCapabilityTruthfulness:
+    def _run_speech(self, engine: AudioWorkerEngine, **kwargs) -> tuple[int, dict]:
+        s_client, s_worker = socket.socketpair()
+        try:
+            err_box: list[BaseException] = []
+
+            def _worker():
+                try:
+                    engine.synthesize_to_socket(s_worker, **kwargs)
+                except BaseException as exc:  # pragma: no cover
+                    err_box.append(exc)
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            s_client.settimeout(5.0)
+            ftype, payload = recv_frame_sync(s_client)
+            t.join(timeout=5.0)
+            assert not err_box, err_box
+            return ftype, json.loads(payload.decode("utf-8")) if payload else {}
+        finally:
+            s_client.close()
+            s_worker.close()
+
+    def test_unbound_overlay_and_failed_graft_return_503_not_200_or_422(self):
+        from types import SimpleNamespace
+        from heylook_llm.audio_worker import _derive_tts_runtime_caps
+
+        class _StockCustomVoice:
+            config = SimpleNamespace(tts_model_type="custom_voice")
+            speaker_encoder = None
+
+            def generate(self, **kwargs):
+                yield SimpleNamespace(audio=np.zeros((240,), dtype=np.float32))
+
+        class _OverlayNoGraftCustomVoice(_StockCustomVoice):
+            _heylook_prosody_pack = None
+
+            def _heylook_generate_custom_voice_cached(self, **kwargs):
+                return False, iter([SimpleNamespace(audio=np.zeros((240,), dtype=np.float32))])
+
+        # 1. Stock fallback (overlay did not bind): prosody must fail 503, never 200 silent drop.
+        stock = _StockCustomVoice()
+        assert _derive_tts_runtime_caps(stock) == {
+            "overlay_bound": False,
+            "supports_ref_audio": False,
+            "supports_prosody": False,
+            "prosody_axes": [],
+        }
+        eng = AudioWorkerEngine()
+        eng._models["cv-stock"] = {
+            "model": stock,
+            "model_path": "/fake/cv",
+            "kind": "tts",
+            "sample_rate": 24000,
+            "is_parakeet": False,
+            "runtime_caps": _derive_tts_runtime_caps(stock),
+        }
+        ftype, data = self._run_speech(
+            eng,
+            request_id="req-prosody-stock",
+            model_id="cv-stock",
+            model_path="/fake/cv",
+            text="hello",
+            speaker="Vivian",
+            ref_audio_path=None,
+            ref_audio_bytes=None,
+            ref_audio_suffix=".wav",
+            ref_text=None,
+            instruct=None,
+            prosody={"warm": 0.6},
+            stream=True,
+        )
+        assert ftype == FRAME_ERROR
+        assert data["status"] == 503
+
+        # 2. Overlay bound, but speaker_encoder graft failed: ref_audio returns 503, not 422.
+        no_graft = _OverlayNoGraftCustomVoice()
+        assert _derive_tts_runtime_caps(no_graft) == {
+            "overlay_bound": True,
+            "supports_ref_audio": False,
+            "supports_prosody": False,
+            "prosody_axes": [],
+        }
+        eng._models["cv-nograft"] = {
+            "model": no_graft,
+            "model_path": "/fake/cv2",
+            "kind": "tts",
+            "sample_rate": 24000,
+            "is_parakeet": False,
+            "runtime_caps": _derive_tts_runtime_caps(no_graft),
+        }
+        ftype, data = self._run_speech(
+            eng,
+            request_id="req-clone-nograft",
+            model_id="cv-nograft",
+            model_path="/fake/cv2",
+            text="hello",
+            speaker=None,
+            ref_audio_path=None,
+            ref_audio_bytes=_make_wav_bytes(0.1, 24000),
+            ref_audio_suffix=".wav",
+            ref_text=None,
+            instruct=None,
+            stream=True,
+        )
+        assert ftype == FRAME_ERROR
+        assert data["status"] == 503
+
+        # 3. Overlay bound, but prosody pack failed to load: prosody returns 503, not 422.
+        ftype, data = self._run_speech(
+            eng,
+            request_id="req-prosody-nopack",
+            model_id="cv-nograft",
+            model_path="/fake/cv2",
+            text="hello",
+            speaker="Vivian",
+            ref_audio_path=None,
+            ref_audio_bytes=None,
+            ref_audio_suffix=".wav",
+            ref_text=None,
+            instruct=None,
+            prosody={"warm": 0.6},
+            stream=True,
+        )
+        assert ftype == FRAME_ERROR
+        assert data["status"] == 503

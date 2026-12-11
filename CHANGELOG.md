@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.411] - 2026-12-11
+
+Audio: enforce runtime capability truthfulness on the MLX TTS worker and `/v1/models`, and run live eval bank + Qwen4 sampling profile.
+- **Runtime audio capability truthfulness (`src/heylook_llm/audio_worker.py`, `src/heylook_llm/audio_router.py`, `src/heylook_llm/audio_models.py`, `src/heylook_llm/capabilities.py`, `src/heylook_llm/providers/contract.py`):**
+  - Added `AudioCapabilityUnavailableError` (mapped to HTTP `503`) and `_derive_tts_runtime_caps` in `audio_worker.py` so requests for `prosody`/`prosody_end` or `CustomVoice`/`VoiceDesign` `ref_audio` cloning fail loudly with `503` when the runtime overlay, `speaker_encoder` graft, or prosody pack failed to bind, rather than silently dropping `prosody` with HTTP `200` or returning a misleading `422`.
+  - Propagated worker `runtime_caps` through `load_model`, `metrics`, and initial speech `FRAME_JSON` headers into `AudioRouter.get_observed_audio_caps` and `audio_models.effective_audio_info`, so `/v1/models` (`capabilities` and `engine.audio`) drops `voice_cloning`/`tts_prosody` when they did not actually bind once loaded while keeping static sidecar discovery when unloaded (`tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`).
+- **Live verification (`docs/project/CURRENT.md`, `docs/project/TODO.md`, `docs/architecture/sharp_edges.md`, `docs/wiki/providers_architecture.md`):**
+  - Ran `tests/eval/run.py` on an isolated dev server (`Qwen3.5-0.8B-MLX-8bit` 12/12, `Qwen4-35B-A3B-MLX-8bit` 12/12; 24/24 passed).
+  - Profiled `Qwen4-35B-A3B-MLX-8bit` (`scripts/mlx_profile.py --both-thinking`, local record in `internal/claude/perf/profile_qwen4_2026-12-11.json`) to size the pure-`min_p` sparse sampling ceiling.
+
 ## [2.0.410] - 2026-12-11
 
 Embeddings: validate CoreAI ANE worker vectors against NaN/Inf/zero/width corruption, add cross-runtime ANE vs. MLX-BF16 golden parity probe, and document `EmbeddingGemma 2` prompt hygiene.

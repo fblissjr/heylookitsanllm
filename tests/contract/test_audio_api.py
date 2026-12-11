@@ -48,9 +48,16 @@ class _StubAudioRouter:
         self.first_chunk_emitted = threading.Event()
         self.release_stream = threading.Event()
         self.next_voice_cache: str = "na"
+        self.observed_caps: dict[str, dict] = {}
 
     def get_loaded_model_ids(self) -> set[str]:
         return set(self.loaded)
+
+    def get_observed_audio_caps(self, model_id: str):
+        if model_id not in self.loaded:
+            return None
+        caps = self.observed_caps.get(model_id)
+        return dict(caps) if isinstance(caps, dict) else None
 
     def cancel_request_sync(self, request_id: str) -> bool:
         self.cancelled_ids.append(request_id)
@@ -956,3 +963,59 @@ def test_speech_prosody_contract_and_validation(audio_env):
             },
         )
         assert r_bad_end.status_code == 422, (bad_prosody, r_bad_end.text)
+
+
+def test_observed_audio_caps_override_sidecar_flags_when_loaded(audio_env):
+    import struct
+
+    client, stub_audio, fake_router, _ = audio_env
+    cv_cfg = fake_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16")
+    cv_dir = Path(cv_cfg.config.model_path)
+
+    # Create valid speaker_encoder and prosody_axes sidecars on disk so static
+    # discovery advertises both voice_cloning and tts_prosody before load.
+    spk_dir = cv_dir / "speaker_encoder"
+    spk_dir.mkdir(exist_ok=True)
+    spk_hdr = json.dumps({
+        "speaker_encoder.weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+    }).encode("utf-8")
+    (spk_dir / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(spk_hdr)) + spk_hdr + b"\x00\x00\x00\x00"
+    )
+    (spk_dir / "config.json").write_text(json.dumps({"enc_dim": 2048, "sample_rate": 24000}))
+
+    pdir = cv_dir / "prosody_axes"
+    pdir.mkdir(exist_ok=True)
+    p_hdr = json.dumps({
+        "unit_vectors": {"dtype": "F32", "shape": [2, 1, 2048], "data_offsets": [0, 0]},
+        "layer_scales": {"dtype": "F32", "shape": [2, 1], "data_offsets": [0, 0]},
+        "layer_median_norms": {"dtype": "F32", "shape": [1], "data_offsets": [0, 0]},
+        "layer_indices": {"dtype": "I32", "shape": [1], "data_offsets": [0, 0]},
+    }).encode("utf-8")
+    (pdir / "model.safetensors").write_bytes(struct.pack("<Q", len(p_hdr)) + p_hdr)
+    (pdir / "config.json").write_text(json.dumps({"axes": ["warm", "urgent"], "steer_layers": [8]}))
+
+    # Unloaded: static sidecar discovery advertises both capabilities.
+    rows = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    cv_unloaded = rows["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"]
+    assert "voice_cloning" in cv_unloaded["capabilities"]
+    assert "tts_prosody" in cv_unloaded["capabilities"]
+    assert cv_unloaded["engine"]["audio"]["supports_ref_audio"] is True
+    assert cv_unloaded["engine"]["audio"]["supports_prosody"] is True
+    assert cv_unloaded["engine"]["audio"]["prosody_axes"] == ["warm", "urgent"]
+
+    # Loaded with failed graft & failed prosody bind: /v1/models reflects reality.
+    stub_audio.loaded.add("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16")
+    stub_audio.observed_caps["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"] = {
+        "overlay_bound": True,
+        "supports_ref_audio": False,
+        "supports_prosody": False,
+        "prosody_axes": [],
+    }
+    rows_loaded = {r["id"]: r for r in client.get("/v1/models").json()["data"]}
+    cv_loaded = rows_loaded["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"]
+    assert "voice_cloning" not in cv_loaded["capabilities"]
+    assert "tts_prosody" not in cv_loaded["capabilities"]
+    assert cv_loaded["engine"]["audio"]["supports_ref_audio"] is False
+    assert cv_loaded["engine"]["audio"]["supports_prosody"] is False
+    assert cv_loaded["engine"]["audio"]["prosody_axes"] == []

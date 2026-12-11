@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.408, `main`.
+Last updated: 2026-12-11, v2.0.411, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -13,7 +13,7 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.408)
+## Start here (2026-12-11, v2.0.411)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
@@ -46,6 +46,8 @@ at the time, not current status.
   registered locally (the README's gpt-oss 20B pin is gone), so that row needs
   one added before it can run.
 - The v4 applet migration is complete (`v2.0.406`–`v2.0.408`): all 8 applets run natively on `createApplet` with scoped `@layer applet` + `@scope` CSS, `wrapLegacyPage` / `frontend/js/pages/` / `page.js` / `settings-drawer.js` are retired, `docs/wiki/frontend/shell-and-lifecycle.md` is rewritten for v4, `notebook.md` is deleted, and `docs/wiki/` has zero remaining v3 page/facade references.
+- `tailscale serve` `X-Forwarded-For` live check: `tailscale serve status` reported `Tailscale is stopped` on 2026-12-11; defer live header verification until Tailscale is running.
+- Qwen4 sampling profile (`scripts/mlx_profile.py` on `Qwen4-35B-A3B-MLX-8bit`, local record `internal/claude/perf/profile_qwen4_2026-12-11.json`): target verification dominates each speculative round while `walk_sample` is a small fraction, so pure-`min_p` sparse sampling has a narrow ceiling and stays low priority.
 
 ## Verification state
 
@@ -54,6 +56,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.409 - v2.0.411 docs cleanup, ANE parity guard, `mlx >= 0.32.5` floor (`31ec9ffa`), & audio capability truthfulness (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green; `tests/eval/run.py` PASS 24/24 on isolated `:8991` server (`Qwen3.5-0.8B-MLX-8bit` 12/12, `Qwen4-35B-A3B-MLX-8bit` 12/12; record `internal/eval_2026-12-11.jsonl`); `scripts/mlx_profile.py` ran on `Qwen4-35B-A3B-MLX-8bit` (`--both-thinking`; record `internal/claude/perf/profile_qwen4_2026-12-11.json`). | v2.0.411 |
 | v2.0.406 - v2.0.408 v4 applet migration & wiki rewrite (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2209 passed, `node --test tests/e2e/*.test.mjs` 54/54, and `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors) at v2.0.407; docs/wiki link + zero-legacy-ref + status-doc-size checks passed at v2.0.408. | v2.0.408 |
 | v2.0.391 - v2.0.394 review fixes (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2221 passed at v2.0.394; `node --test tests/e2e/*.test.mjs` 57/57 and `tests/e2e/run.mjs` 45/45 with 1 skipped (the CoT thermostat panel: no thermostat-configured model) at v2.0.393. NOT run: `tests/smoke/`, `tests/eval/`, `scripts/chain_probe.py`, `scripts/perf_ab.py`, `scripts/vlm_parity_probe.py` | v2.0.394 |
 | `scripts/perf_ab.py` new overlay (`245dac14`) vs old (`c22548bf`, `--arm-env HEYLOOK_MLX_OVERLAY`) | Gemma 4 26B-A4B 4-bit, drafting off: new vs old noise on decode and TTFT; Experts T=1 kernel off (`HEYLOOK_GEMMA4_EXPERTS_T1=off`) worse on decode, so the kernel stays. Qwen4 35B-A3B 8-bit with its drafter, all four workloads: no change beyond noise. No contamination in either. Records: `internal/claude/perf/ab_gemma-4-26B-A4B-it-qat-4bit-g32_20261211-130517.json`, `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-131001.json` | v2.0.398 |

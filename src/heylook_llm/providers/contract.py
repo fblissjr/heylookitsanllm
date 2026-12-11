@@ -409,8 +409,10 @@ def describe(model_config: Any, router: Any = None) -> EngineDescription:
 
     describer = _describers()[model_config.provider]
     cfg = config_dict(model_config.config)
-    from heylook_llm.audio_models import audio_info, is_coreai_audio
-    audio = audio_info(model_config.provider, cfg)
+    from heylook_llm.audio_models import effective_audio_info, is_coreai_audio
+    audio = effective_audio_info(
+        model_config.provider, cfg, model_id=model_config.id, router=router
+    )
     if audio:
         coreai = is_coreai_audio(audio)
         na = Fact(provenance="not_applicable", source="audio operation")

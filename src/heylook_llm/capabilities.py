@@ -477,10 +477,12 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
     providers' observed halves. Both routes pass it.
     """
     resolved = config_dict(model_config.config)
-    from heylook_llm.audio_models import audio_capabilities, audio_info
+    from heylook_llm.audio_models import audio_capabilities, effective_audio_info
     from heylook_llm.embedding_models import embedding_info
     kind = getattr(model_config, "kind", None)
-    audio = None if kind == "chat" else audio_info(model_config.provider, resolved)
+    audio = None if kind == "chat" else effective_audio_info(
+        model_config.provider, resolved, model_id=model_config.id, router=router
+    )
     if audio:
         return ModelFacts(
             resolved=resolved,

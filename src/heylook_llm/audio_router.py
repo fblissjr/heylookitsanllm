@@ -121,6 +121,18 @@ class AudioRouter:
                 return set()
             return set(self._loaded_models.keys())
 
+    def get_observed_audio_caps(self, model_id: str) -> Optional[dict[str, Any]]:
+        """Return observed runtime binding capabilities for a loaded audio model, or None."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._loaded_models.clear()
+                return None
+            entry = self._loaded_models.get(model_id)
+            if not isinstance(entry, dict):
+                return None
+            caps = entry.get("runtime_caps")
+            return dict(caps) if isinstance(caps, dict) else None
+
     def _ensure_worker_started(self) -> str:
         """Start the child audio worker lazily if not running; return UDS path."""
         if not audio_runtime_available():
@@ -372,7 +384,14 @@ class AudioRouter:
         rss_mb = data.get("rss_mb")
         models = data.get("models") or {}
         with self._lock:
-            self._loaded_models = dict(models)
+            merged: dict[str, dict[str, Any]] = {}
+            for mid, info in models.items():
+                prev = self._loaded_models.get(mid) or {}
+                item = dict(info) if isinstance(info, dict) else {}
+                if "runtime_caps" not in item and "runtime_caps" in prev:
+                    item["runtime_caps"] = prev["runtime_caps"]
+                merged[mid] = item
+            self._loaded_models = merged
         return {
             mid: {
                 "memory_mb": rss_mb,
@@ -401,7 +420,13 @@ class AudioRouter:
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Load failed")))
             with self._lock:
-                self._loaded_models[model_id] = {"kind": kind}
+                prev = self._loaded_models.get(model_id) or {}
+                entry: dict[str, Any] = {"kind": kind}
+                if isinstance(data.get("runtime_caps"), dict):
+                    entry["runtime_caps"] = data["runtime_caps"]
+                elif isinstance(prev.get("runtime_caps"), dict):
+                    entry["runtime_caps"] = prev["runtime_caps"]
+                self._loaded_models[model_id] = entry
             return data
         finally:
             writer.close()
@@ -542,7 +567,13 @@ class AudioRouter:
                     pass
                 raise AudioWorkerError(500, "Audio worker did not return speech metadata header")
             with self._lock:
-                self._loaded_models[model_id] = {"kind": "tts"}
+                prev = self._loaded_models.get(model_id) or {}
+                entry: dict[str, Any] = {"kind": "tts"}
+                if isinstance(data.get("runtime_caps"), dict):
+                    entry["runtime_caps"] = data["runtime_caps"]
+                elif isinstance(prev.get("runtime_caps"), dict):
+                    entry["runtime_caps"] = prev["runtime_caps"]
+                self._loaded_models[model_id] = entry
         except Exception:
             writer.close()
             try:

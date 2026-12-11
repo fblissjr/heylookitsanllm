@@ -2971,6 +2971,16 @@ Two bugs compounded:
   `frames_per_text_token` to `DEFAULT_PROSODY_FRAMES_PER_TEXT_TOKEN` (`2.2`,
   even for older sidecars written with `3.2`), and `_prosody_safe_max_tokens`
   applies a generous text-scaled frame ceiling whenever `prosody` is active.
+- **Runtime capability truthfulness on unbound overlay / failed graft / missing prosody pack (`v2.0.411`)**:
+  static sidecar discovery in `audio_models.audio_info` runs before a TTS model loads. If
+  `bind_qwen3_tts_runtime` fails to bind, `speaker_encoder` fails to graft, or the prosody
+  pack fails to load, falling through to stock `model.generate(**gen_kwargs)` used to
+  silently drop `prosody` with HTTP 200 or return a misleading client `422` on `ref_audio`.
+  `audio_worker.py` now derives `runtime_caps` from the live loaded model, refuses unbound
+  `CustomVoice`/`VoiceDesign` cloning or `prosody` requests with `AudioCapabilityUnavailableError`
+  (HTTP `503`), and propagates `runtime_caps` through `AudioRouter.get_observed_audio_caps`
+  into `audio_models.effective_audio_info` so `/v1/models` drops capabilities that did not
+  actually bind once loaded.
 
 ## Audio worker: a reader that stopped reading held every audio request (v2.0.391)
 

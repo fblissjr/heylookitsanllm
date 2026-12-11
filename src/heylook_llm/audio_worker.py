@@ -246,6 +246,28 @@ def _worker_rss_mb() -> Optional[float]:
 # Worker engine (non-evicting resident STT + TTS pool inside the child process)
 # ---------------------------------------------------------------------------
 
+class AudioCapabilityUnavailableError(RuntimeError):
+    """Server-side audio runtime capability failed to bind (maps to HTTP 503)."""
+
+
+def _derive_tts_runtime_caps(model: Any) -> dict[str, Any]:
+    """Derive truthful TTS capabilities from what actually bound on the live model."""
+    tts_type = str(getattr(getattr(model, "config", None), "tts_model_type", "") or "").lower()
+    custom_bound = callable(getattr(model, "_heylook_generate_custom_voice_cached", None))
+    icl_bound = callable(getattr(model, "_heylook_generate_icl_cached", None))
+    speaker_encoder_bound = getattr(model, "speaker_encoder", None) is not None
+    supports_ref_audio = (tts_type == "base") or (custom_bound and speaker_encoder_bound)
+    prosody_pack = getattr(model, "_heylook_prosody_pack", None)
+    prosody_bound = custom_bound and isinstance(prosody_pack, dict)
+    prosody_axes = list(prosody_pack.get("axes") or []) if prosody_bound else []
+    return {
+        "overlay_bound": custom_bound or icl_bound,
+        "supports_ref_audio": supports_ref_audio,
+        "supports_prosody": prosody_bound,
+        "prosody_axes": prosody_axes,
+    }
+
+
 class AudioWorkerEngine:
     """Owns resident MLX audio models and executes STT/TTS requests."""
 
@@ -320,6 +342,7 @@ class AudioWorkerEngine:
                     "kind": info["kind"],
                     "sample_rate": info["sample_rate"],
                     "requests_active": self._active_counts.get(mid, 0),
+                    "runtime_caps": info.get("runtime_caps"),
                 }
                 for mid, info in self._models.items()
             }
@@ -385,6 +408,7 @@ class AudioWorkerEngine:
             "kind": kind,
             "sample_rate": sample_rate,
             "is_parakeet": is_parakeet,
+            "runtime_caps": _derive_tts_runtime_caps(model) if kind == "tts" else None,
         }
         with self._state_lock:
             self._models[model_id] = entry
@@ -393,7 +417,11 @@ class AudioWorkerEngine:
     def load_model(self, model_id: str, model_path: str, kind: str, *, warm: bool = False) -> dict[str, Any]:
         with self._infer_lock:
             entry = self._ensure_loaded_locked(model_id, model_path, kind)
-            result: dict[str, Any] = {"status": "loaded", "model_id": model_id}
+            result: dict[str, Any] = {
+                "status": "loaded",
+                "model_id": model_id,
+                "runtime_caps": entry.get("runtime_caps"),
+            }
             if warm:
                 t0 = time.perf_counter()
                 try:
@@ -724,6 +752,25 @@ class AudioWorkerEngine:
                                 or getattr(model, "speaker_encoder", None) is not None
                             )
                         )
+                        if effective_ref_path is not None and tts_type in ("custom_voice", "voice_design"):
+                            if not callable(custom_fast):
+                                raise AudioCapabilityUnavailableError(
+                                    "Voice cloning on CustomVoice/VoiceDesign requires the Qwen3-TTS runtime overlay"
+                                )
+                            if getattr(model, "speaker_encoder", None) is None:
+                                raise AudioCapabilityUnavailableError(
+                                    "CustomVoice speaker_encoder is not bound; voice cloning is unavailable"
+                                )
+                        has_prosody = bool(prosody) or bool(prosody_end)
+                        if has_prosody:
+                            if not use_cached_custom:
+                                raise AudioCapabilityUnavailableError(
+                                    "Prosody steering requires the Qwen3-TTS runtime overlay; cannot fall back to stock generation"
+                                )
+                            if not isinstance(getattr(model, "_heylook_prosody_pack", None), dict):
+                                raise AudioCapabilityUnavailableError(
+                                    "Prosody steering pack failed to load on this model"
+                                )
 
                         def _open_gen():
                             nonlocal voice_cache_state
@@ -792,6 +839,7 @@ class AudioWorkerEngine:
                                         "channels": 1,
                                         "voice_cache": voice_cache_state,
                                         "memory_mb": _worker_rss_mb(),
+                                        "runtime_caps": entry.get("runtime_caps"),
                                     })
                                     for res in gen:
                                         if cancel_ev.is_set():
@@ -919,6 +967,7 @@ class AudioWorkerEngine:
                             "sample_rate": sample_rate,
                             "channels": 1,
                             "voice_cache": voice_cache_state,
+                            "runtime_caps": entry.get("runtime_caps"),
                         })
                         try:
                             send_frame_cancellable(sock, FRAME_BYTES, out_bytes, cancel_ev)
@@ -945,7 +994,12 @@ class AudioWorkerEngine:
                     self._inc_active(model_id, -1)
         except Exception as exc:
             logging.exception("[AUDIO-WORKER] Speech synthesis failed")
-            status = 422 if isinstance(exc, ValueError) else 500
+            if isinstance(exc, AudioCapabilityUnavailableError):
+                status = 503
+            elif isinstance(exc, ValueError):
+                status = 422
+            else:
+                status = 500
             try:
                 send_json_sync(sock, FRAME_ERROR, {"status": status, "detail": str(exc)})
             except OSError:

@@ -627,6 +627,47 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
     return None
 
 
+def apply_observed_audio_caps(
+    info: dict[str, Any],
+    observed: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Overlay observed worker runtime-binding capabilities onto static ``audio_info``."""
+    if not isinstance(observed, dict) or info.get("kind") != "tts":
+        return info
+    updated = dict(info)
+    if "supports_ref_audio" in observed:
+        updated["supports_ref_audio"] = bool(observed["supports_ref_audio"])
+    if "supports_prosody" in observed:
+        supports_prosody = bool(observed["supports_prosody"])
+        updated["supports_prosody"] = supports_prosody
+        if not supports_prosody:
+            updated["prosody_axes"] = []
+        elif "prosody_axes" in observed:
+            updated["prosody_axes"] = list(observed.get("prosody_axes") or [])
+    elif "prosody_axes" in observed:
+        updated["prosody_axes"] = list(observed.get("prosody_axes") or [])
+    return updated
+
+
+def effective_audio_info(
+    provider: str,
+    cfg: dict[str, Any],
+    *,
+    model_id: str = "",
+    router: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Static ``audio_info`` overlaid with live worker binding state when loaded."""
+    info = audio_info(provider, cfg)
+    if info is None or not model_id or router is None:
+        return info
+    audio_router = getattr(router, "audio_router", None)
+    getter = getattr(audio_router, "get_observed_audio_caps", None)
+    if not callable(getter):
+        return info
+    observed = getter(model_id)
+    return apply_observed_audio_caps(info, observed)
+
+
 def audio_capabilities(info: dict[str, Any]) -> list[str]:
     """Derived ``/v1/models`` capability tags for an audio model (never includes ``chat``)."""
     kind = info.get("kind")
