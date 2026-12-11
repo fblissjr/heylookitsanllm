@@ -446,9 +446,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.141.1" },
-    { name = "mlx", marker = "sys_platform == 'darwin'", specifier = ">=0.32.3" },
+    { name = "mlx", marker = "sys_platform == 'darwin'", specifier = ">=0.32.5" },
     { name = "mlx-audio", marker = "sys_platform == 'darwin'", specifier = ">=0.6.9" },
-    { name = "mlx-metal", marker = "sys_platform == 'darwin'", specifier = ">=0.32.3" },
+    { name = "mlx-metal", marker = "sys_platform == 'darwin'", specifier = ">=0.32.5" },
     { name = "mlx-vlm", marker = "sys_platform == 'darwin'", specifier = ">=0.8.0" },
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "pillow", specifier = ">=12.3.0" },

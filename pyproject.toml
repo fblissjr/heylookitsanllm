@@ -28,8 +28,8 @@ classifiers = [
 # markers keep a base install resolvable elsewhere.
 dependencies = [
     # MLX / model stack (darwin-only)
-    "mlx>=0.32.3; sys_platform == 'darwin'",
-    "mlx-metal>=0.32.3; sys_platform == 'darwin'",
+    "mlx>=0.32.5; sys_platform == 'darwin'",
+    "mlx-metal>=0.32.5; sys_platform == 'darwin'",
     "mlx-vlm>=0.8.0; sys_platform == 'darwin'",
     "mlx-audio>=0.6.9; sys_platform == 'darwin'",
     "python-multipart>=0.0.20",
