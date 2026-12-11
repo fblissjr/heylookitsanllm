@@ -595,9 +595,15 @@ final user message is inside the window.
 
 `thinking` also takes Anthropic's object form: `{"type": "enabled",
 "budget_tokens": 256}` caps thinking at that many tokens. The engine enforces
-it (llama-server's reasoning budget; on MLX, mlx-vlm's thinking-budget
-criteria): once the cap is passed the thinking block is forced shut and the
-answer follows. It is a cap, not a quality-neutral setting. Offered on models
+it (llama-server's reasoning budget; on MLX, heylook's
+`GracefulThinkingBudgetCriteria`): for budgets `>= 32` on MLX, once reasoning
+reaches the final 15% of the cap, the engine closes cleanly on the next natural
+line break or sentence boundary (guarding against decimals, abbreviations, and
+dotted code identifiers, and avoiding duplicate newlines) before falling back to
+a hard close at 100% so the ceiling is never exceeded; budgets `< 32` and live
+`reasoning-end` signals close immediately. Once closed, the thinking block
+finishes normally and the answer follows with MTP speculative drafting intact.
+It is a cap, not a quality-neutral setting. Offered on models
 with the `thinking_budget` capability; on an MLX model whose thinking format
 the engine cannot close (harmony) a budget is a 400. Anywhere else it is
 accepted and may cap nothing: with thinking off, on a model with no thinking

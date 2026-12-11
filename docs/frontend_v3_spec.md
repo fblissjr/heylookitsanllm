@@ -390,9 +390,11 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   is the Messages spelling of `enable_thinking` (same tri-state — v3 derives
   the rename in `messagesParams()`, settings.js, never a second bag). It also
   takes Anthropic's object form `{type?: "enabled"|"disabled", budget_tokens?}`
-  (v2.0.91): `budget_tokens` is the hard thinking cap (`thinking_budget_tokens`
+  (v2.0.91): `budget_tokens` is the engine-enforced thinking cap (`thinking_budget_tokens`
   in the conversation's params bag, where it is gated on the `thinking_budget`
-  capability), and an absent `type` keeps the model's default; a
+  capability; on MLX, budgets `>= 32` close gracefully on a natural line break or
+  sentence boundary inside the final 15% of the budget before falling back to a hard
+  close at 100% so the cap is never exceeded), and an absent `type` keeps the model's default; a
   request still sending `sampler` (or `preset`) gets a 422 naming the v2.0.30
   removal rather than a silent drop, one sending `chat_template_kwargs` (llama-server's
   spelling) gets a 422 naming `thinking` and `reasoning_effort` (v2.0.86), and one sending `show_special_tokens`

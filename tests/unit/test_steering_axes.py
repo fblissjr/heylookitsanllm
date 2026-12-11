@@ -1044,6 +1044,90 @@ def test_qwen4_moe_anatomy_offline_helpers():
     assert [r["id"] for r in sel_sh] == ["L01S2"]
 
 
+def test_egv_builder_content_selfrep_focus_pullback_tanh_and_rollouts(tmp_path):
+    import sys
+    import numpy as np
+
+    repo_scripts = Path(__file__).resolve().parents[2] / "scripts"
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+    import build_egv_steering_pack as egv
+
+    # 1. Content-only token filter excludes punctuation, whitespace, short glue, and stopwords.
+    vocab = {
+        1: " ",
+        2: "\n",
+        3: ".",
+        4: " the",
+        5: " and",
+        6: " to",
+        7: " 42",
+        8: " corridor",
+        9: " lantern",
+        10: " shadow,",
+    }
+    tok = SimpleNamespace(decode=lambda ids: "".join(vocab.get(int(i), "") for i in ids))
+    allowed = egv._build_content_token_set(tok, list(vocab.keys()))
+    assert allowed == {8, 9, 10}
+
+    # With allowed_ids, selfrep table tracks ONLY content tokens (8, 9, 10), never punctuation/stopwords.
+    ids = [1, 4, 8, 3, 4, 8, 9, 4, 10, 9]
+    tbl = egv._prepare_selfrep_tables(ids, p=2, include_prompt=False, allowed_ids=allowed)
+    assert tbl is not None
+    unique_ids, seen_mat, ok_rows = tbl
+    assert set(unique_ids.tolist()) == {8, 9, 10}
+    assert seen_mat.shape == (len(ok_rows), 3)
+
+    # 2. SKOP focus-key pullback keeps vectors inside band AND strictly orthogonal to V_focus.
+    rng = np.random.default_rng(123)
+    scales = np.geomspace(8.0, 0.2, 32)
+    acts = rng.standard_normal((256, 32)) * scales[None, :]
+    _, U, med_norm = egv.fit_band_basis(acts, band=(4, 24))
+    V_focus = rng.standard_normal((32, 4))
+    U_clean = egv.project_band_orthogonal_to_subspace(U, V_focus)
+    assert U_clean.shape[0] == 32
+    assert U_clean.shape[1] >= 16
+    assert np.allclose(U_clean.T @ U_clean, np.eye(U_clean.shape[1]), atol=1e-6)
+    Q_forb, _ = np.linalg.qr(V_focus, mode="reduced")
+    assert float(np.max(np.abs(Q_forb.T @ U_clean))) < 1e-6
+
+    raw_grads = {
+        "entropy": rng.standard_normal((10, 32)),
+        "selfrep": rng.standard_normal((10, 32)),
+        "eos": rng.standard_normal((10, 32)),
+    }
+    axis_vecs, _ = egv.orthogonalize_egv_bank(raw_grads, U_clean, median_norm=med_norm, seed=9)
+    for ax_vec in axis_vecs.values():
+        assert float(np.max(np.abs(Q_forb.T @ ax_vec.astype(np.float64)))) < 1e-5
+
+    # 3. _invert_tanh_scale roundtrips exact steering_axes.py tanh cap formula.
+    cap = 4.0
+    single_norm = 1.35
+    for target_rel in (0.4, 1.2, 2.5):
+        ls = egv._invert_tanh_scale(
+            target_rel, single_axis_rel_norm=single_norm, max_total_rel_norm=cap
+        )
+        rel_raw = single_norm * ls
+        rel_eff = cap * math.tanh(rel_raw / cap)
+        assert rel_eff == pytest.approx(target_rel, abs=1e-5)
+
+    # 4. _load_samples slices post-</think> answers from rollout JSON archives and skips refusals.
+    rollouts = [
+        {"id": "r1", "refused": False, "prompt_len": 3, "ids": [1, 2, 3, 50, 51, 99, 10, 11, 12, 13, 14]},
+        {"id": "r2", "refused": True, "prompt_len": 3, "ids": [1, 2, 3, 50, 99, 10, 11, 12, 13, 14]},
+        {"id": "r3", "refused": False, "prompt_len": 2, "ids": [1, 2, 50, 99, 20, 21, 22, 23, 24, 25]},
+    ]
+    rpath = tmp_path / "rollouts.json"
+    rpath.write_text(json.dumps(rollouts), encoding="utf-8")
+    sig, grd = egv._load_samples(rpath, think_close_id=99, min_new=4, max_new=6)
+    assert len(sig) == 1 and len(grd) == 1
+    assert sig[0].p == 6  # right after token 99 (</think>)
+    assert sig[0].ids[sig[0].p :] == [10, 11, 12, 13, 14]
+    assert grd[0].p == 4
+    assert grd[0].ids[grd[0].p :] == [20, 21, 22, 23, 24, 25]
+
+
+
 
 
 

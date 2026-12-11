@@ -146,7 +146,7 @@ def _depth_kwargs(effective_request: dict, template_info) -> dict | None:
 
 def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
                               template_info, tokenizer):
-    """mlx-vlm's ThinkingBudgetCriteria for this request, or None (plan W7).
+    """Graceful thinking-budget criteria for this request, or None (plan W7).
 
     None when no budget was asked for, the model has no thinking format, or
     thinking is off: there is nothing to cap. A budget on a format the engine
@@ -156,7 +156,11 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
     budget would let it think uncapped while the client believes it capped.
     The capability report never offers it there. The count starts where the
     parser starts reading thinking (``starts_inside_thinking``); a resumed
-    thought's earlier text is not counted against the new budget.
+    thought's earlier text is not counted against the new budget. Once
+    reasoning reaches the final 15% of ``thinking_budget_tokens`` (for budgets
+    >= 32), ``GracefulThinkingBudgetCriteria`` closes cleanly at the next
+    natural line break or sentence end instead of severing mid-word, falling
+    back to a hard close at 100% so the ceiling is never exceeded.
     """
     budget = effective_request.get("thinking_budget_tokens")
     if not budget:
@@ -170,12 +174,12 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
     thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
     if markers is None or not thinking:
         return None
-    from mlx_vlm.utils import ThinkingBudgetCriteria
+    from .common.thinking_budget import GracefulThinkingBudgetCriteria
     from ..reasoning_parser import starts_inside_thinking
 
     opener, closer = markers
     post_tool = bool(request.messages and request.messages[-1].role == "tool")
-    return ThinkingBudgetCriteria(
+    return GracefulThinkingBudgetCriteria(
         tokenizer, int(budget), thinking_end_token=closer, thinking_start_token=opener,
         enable_thinking=True,
         prompt_preopens_thinking=starts_inside_thinking(

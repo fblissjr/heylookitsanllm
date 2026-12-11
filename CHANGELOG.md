@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.387] - 2026-12-10
+
+Graceful sentence/paragraph-boundary MLX `thinking_budget_tokens` close and EGV steering pack builder recalibration (`src/heylook_llm/providers/common/thinking_budget.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/schema/messages.py`, `scripts/build_egv_steering_pack.py`, `docs/{api_integration,frontend_v3_spec,sampling_and_steering_recipes}.md`, `docs/wiki/providers_architecture.md`, `tests/unit/{test_thinking_budget,test_steering_axes}.py`):
+- Added `GracefulThinkingBudgetCriteria` in `providers/common/thinking_budget.py` and wired it into `mlx_provider._thinking_budget_criteria`: for budgets `>= 32`, once reasoning reaches the final 15% of `thinking_budget_tokens` it decodes a small rolling tail and closes cleanly on the next natural line/paragraph break (skipping duplicate `\n`) or sentence boundary while guarding against decimals, numbered lists, ellipses, inline backticks, abbreviations, and dotted code receivers, falling back to a hard close at 100% so the ceiling is never exceeded. Works across undrafted `b1_runner`, MTP `SpeculativeSession`, and `BatchGenerator` with zero overhead before the final 15% window; budgets `< 32` and standby `_end_thinking_criteria` remain immediate.
+- Upgraded `scripts/build_egv_steering_pack.py` with content-only `selfrep` token filtering (excluding whitespace, punctuation, short glue, and English stopwords), next-QSA SKOP focus-key SVD pullback (`k_proj` + `indexer.index_qk_proj` orthogonalized inside the `[16, 256)` covariance band), per-axis KL calibration (`layer_scales` inverting `steering_axes`'s smooth `tanh` norm cap), post-`</think>` rollout loading, and `temp=1.0, min_p=0.05, top_k=0` defaults.
+- Updated OpenAPI (`schema/messages.py`), `docs/api_integration.md`, `docs/frontend_v3_spec.md` §4, `docs/wiki/providers_architecture.md`, and `docs/sampling_and_steering_recipes.md` to document graceful MLX budget closing and reflect that Qwen4 checkpoints do not ship an active EGV `steering_axes/` sidecar by default. Verified with `2,209` unit and contract tests passing (`tests/unit/` + `tests/contract/`).
+
 ## [2.0.386] - 2026-12-10
 
 Cross-model MLX speculative sampling, Gemma 4 load-time Q/K/V fusion, and pure-text-after-media suffix embedding (`src/heylook_llm/providers/common/{samplers,speculative_session,mlx_vlm_patches,gemma4_runtime,b1_runner,steering_axes}.py`, `docs/wiki/performance_optimizations.md`, `tests/unit/{test_samplers,test_prefix_cache_and_b1_runner}.py`):

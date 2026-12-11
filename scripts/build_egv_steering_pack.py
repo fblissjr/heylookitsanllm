@@ -56,11 +56,32 @@ from heylook_llm.providers.common.steering_axes import (  # noqa: E402
 DEFAULT_BAND: tuple[int, int] = (16, 256)
 DEFAULT_FUNCTIONALS: tuple[str, ...] = ("entropy", "selfrep", "eos")
 # Scaled relative to the single attention sublayer branch norm (typically 10-20x smaller
-# than the 4-branch residual stream on Qwen4), keeping w in [-2, +2] inside KL <= ~0.15.
+# than the 4-branch residual stream on Qwen4). Per-axis KL calibration sets layer_scales
+# so slider weight w = +/-1.0 lands on TARGET_CALIBRATION_KL nats per axis.
 DEFAULT_SINGLE_AXIS_REL_NORM = 1.35
 DEFAULT_MAX_TOTAL_REL_NORM = 2.80
+DEFAULT_TARGET_KL = 0.05
+DEFAULT_FOCUS_PULLBACK_RANK = 16
 RANDOM_SEED = 20261210
 N_RANDOM_CONTROLS = 3
+
+# English function words excluded from content-only selfrep so anti_loop targets
+# lexical/phrase repetition rather than grammar glue or punctuation.
+_SELFREP_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "with", "this", "from", "are", "was", "were",
+        "been", "being", "have", "has", "had", "not", "but", "you", "your", "yours",
+        "they", "them", "their", "theirs", "will", "would", "could", "should", "can",
+        "may", "might", "shall", "into", "onto", "about", "over", "under", "more",
+        "most", "some", "such", "than", "then", "there", "here", "when", "where",
+        "what", "which", "who", "whom", "whose", "why", "how", "all", "any", "both",
+        "each", "few", "other", "only", "also", "just", "very", "even", "still",
+        "because", "while", "after", "before", "through", "between", "during",
+        "without", "within", "since", "until", "its", "our", "ours", "his", "her",
+        "hers", "she", "him", "one", "two", "out", "off", "too", "yet", "nor",
+        "does", "did", "done", "doing", "now", "well", "much", "many", "like",
+    }
+)
 
 # Functional -> (Kotodama vector symbol, served axis name, sign multiplier).
 # +selfrep raises self-repetition mass, so +anti_loop = -Vrepperp suppresses loops.
@@ -216,6 +237,152 @@ def fit_band_basis(
     evecs = evecs[:, order]
     med_norm = float(np.median(np.linalg.norm(X, axis=1)))
     return evals, evecs[:, lo:hi], med_norm
+
+
+def project_band_orthogonal_to_subspace(
+    U: np.ndarray,
+    V_forbidden: np.ndarray,
+    *,
+    tol: float = 1e-6,
+) -> np.ndarray:
+    """Return an orthonormal basis for ``span(U)`` projected orthogonal to ``V_forbidden``.
+
+    Used for SKOP focus-key pullback: removes directions aligned with the next
+    QSA layer's top key/indexer singular vectors while staying strictly inside
+    the safe covariance rank band ``U``.
+    """
+    U64 = np.asarray(U, dtype=np.float64)
+    V64 = np.asarray(V_forbidden, dtype=np.float64)
+    if V64.size == 0 or V64.shape[1] == 0:
+        return U64
+    if V64.ndim != 2 or V64.shape[0] != U64.shape[0]:
+        raise ValueError(
+            f"Subspace shape mismatch: U={U64.shape}, V_forbidden={V64.shape}"
+        )
+    # Orthonormalize V_forbidden first so projection is exact even if caller passed raw rows.
+    Q_forb, _ = np.linalg.qr(V64, mode="reduced")
+    U_proj = U64 - Q_forb @ (Q_forb.T @ U64)
+    # Use SVD rather than QR so near-null projected columns are cleanly dropped.
+    u_svd, s_svd, _ = np.linalg.svd(U_proj, full_matrices=False)
+    keep = s_svd > tol
+    if not np.any(keep):
+        raise ValueError("Forbidden subspace annihilated the entire covariance band")
+    return u_svd[:, keep]
+
+
+def _dequantize_linear_weight_np(mod: Any) -> Optional[np.ndarray]:
+    """Return float64 weight matrix ``[out_dim, in_dim]`` for a quantized or dense MLX linear."""
+    import mlx.core as mx
+
+    weight = getattr(mod, "weight", None)
+    if weight is None:
+        return None
+    scales = getattr(mod, "scales", None)
+    if scales is not None:
+        biases = getattr(mod, "biases", None)
+        gs = int(getattr(mod, "group_size", 64) or 64)
+        bits = int(getattr(mod, "bits", 8) or 8)
+        w = mx.dequantize(weight, scales, biases, group_size=gs, bits=bits).astype(mx.float32)
+    else:
+        w = weight.astype(mx.float32)
+    mx.eval(w)
+    arr = np.asarray(w, dtype=np.float64)
+    return arr if arr.ndim == 2 else None
+
+
+def _extract_next_qsa_focus_subspace(
+    qmodel: Any,
+    site: int,
+    *,
+    rank: int,
+) -> tuple[Optional[int], Optional[np.ndarray]]:
+    """Extract top-``rank`` right singular vectors of the next QSA layer's key/indexer projections."""
+    if rank <= 0:
+        return None, None
+    layers = qmodel.layers
+    next_qsa: Optional[int] = None
+    for idx in range(site + 1, len(layers)):
+        if not getattr(layers[idx], "is_linear", True):
+            next_qsa = idx
+            break
+    if next_qsa is None:
+        return None, None
+
+    attn = getattr(layers[next_qsa], "self_attn", None)
+    if attn is None:
+        return None, None
+
+    hidden_dim = int(qmodel.args.hidden_size)
+    blocks: list[np.ndarray] = []
+    for sub in (
+        getattr(attn, "k_proj", None),
+        getattr(getattr(attn, "indexer", None), "index_qk_proj", None),
+    ):
+        if sub is None:
+            continue
+        W = _dequantize_linear_weight_np(sub)
+        if W is None or W.shape[1] != hidden_dim:
+            continue
+        frob = float(np.linalg.norm(W))
+        if frob > 1e-12:
+            blocks.append(W / frob)
+
+    if not blocks:
+        return None, None
+
+    stacked = np.concatenate(blocks, axis=0)
+    _, _, vt = np.linalg.svd(stacked, full_matrices=False)
+    k = min(int(rank), vt.shape[0])
+    return next_qsa, vt[:k, :].T  # [hidden_dim, k]
+
+
+def _invert_tanh_scale(
+    target_rel_eff: float,
+    *,
+    single_axis_rel_norm: float,
+    max_total_rel_norm: float,
+) -> float:
+    """Invert ``steering_axes``'s smooth tanh norm cap so ``w = 1.0`` lands on ``target_rel_eff``."""
+    cap = float(max_total_rel_norm)
+    eff = max(1e-6, min(float(target_rel_eff), 0.96 * cap))
+    rel_raw = cap * math.atanh(eff / cap)
+    return float(rel_raw / max(float(single_axis_rel_norm), 1e-8))
+
+
+def _is_content_token_text(piece: str) -> bool:
+    """True for substantive lexical tokens (excludes whitespace, punctuation, short glue, stopwords)."""
+    if not piece:
+        return False
+    # Strip BPE space prefixes (SentencePiece U+2581, GPT-2 U+0120) and whitespace.
+    cleaned = piece.replace("\u2581", " ").replace("\u0120", " ").strip()
+    if not cleaned:
+        return False
+    # Strip surrounding punctuation/markdown wrappers.
+    core = cleaned.strip(".,;:!?\"'()[]{}-—–/*_~<>`#$%^&+=|\\")
+    if len(core) < 3:
+        return False
+    alpha_count = sum(1 for ch in core if ch.isalpha())
+    if alpha_count < 2:
+        return False
+    if core.lower() in _SELFREP_STOPWORDS:
+        return False
+    return True
+
+
+def _build_content_token_set(tokenizer: Any, token_ids: Sequence[int]) -> Optional[set[int]]:
+    """Precompute the subset of ``token_ids`` whose decoded text is a content word."""
+    decode_fn = getattr(tokenizer, "decode", None)
+    if not callable(decode_fn):
+        return None
+    allowed: set[int] = set()
+    for tid in set(int(t) for t in token_ids):
+        try:
+            piece = decode_fn([tid])
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(piece, str) and _is_content_token_text(piece):
+            allowed.add(tid)
+    return allowed
 
 
 def egv_diagnostics(G: np.ndarray, U: np.ndarray) -> dict[str, Any]:
@@ -447,10 +614,67 @@ def _save_samples(path: Path, seqs: Sequence[SampledSeq], tokenizer: Any) -> Non
     _atomic_write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
-def _load_samples(path: Path) -> tuple[list[SampledSeq], list[SampledSeq]]:
+def _load_samples(
+    path: Path,
+    *,
+    think_close_id: Optional[int] = None,
+    max_total_len: int = 768,
+    max_new: int = 192,
+    min_new: int = 32,
+) -> tuple[list[SampledSeq], list[SampledSeq]]:
+    """Load disjoint ``(sigma, grad)`` splits from JSONL or post-``</think>`` rollout JSON.
+
+    When pointed at a rollout archive (a JSON list of records containing ``ids``,
+    ``prompt_len``, and optional ``refused`` / ``answer_tokens``), slices each
+    non-refused rollout so ``p`` sits right after ``</think>`` (matching
+    ``apply_in_thinking = False`` in production) and partitions alternating rows
+    into disjoint ``sigma`` and ``grad`` halves.
+    """
+    raw = path.read_text(encoding="utf-8").strip()
+    if raw.startswith("["):
+        rows = json.loads(raw)
+        usable: list[tuple[int, int, list[int]]] = []
+        for idx, row in enumerate(rows):
+            if row.get("refused"):
+                continue
+            ids = [int(x) for x in (row.get("ids") or [])]
+            p = int(row.get("prompt_len") or 0)
+            if not ids or p <= 0 or p >= len(ids):
+                continue
+            if think_close_id is not None and think_close_id in ids[p:]:
+                close_pos = ids.index(think_close_id, p)
+                ans_start = close_pos + 1
+            else:
+                ans_start = p
+            ans_ids = ids[ans_start:]
+            if len(ans_ids) < min_new:
+                continue
+            if max_new > 0 and len(ans_ids) > max_new:
+                ans_ids = ans_ids[:max_new]
+            prefix_ids = ids[:ans_start]
+            if max_total_len > 0 and len(prefix_ids) + len(ans_ids) > max_total_len:
+                # Preserve the prompt/think prefix only when it fits; skip huge runaway thinks.
+                continue
+            usable.append((idx, len(prefix_ids), prefix_ids + ans_ids))
+        if len(usable) < 2:
+            raise ValueError(
+                f"Rollout archive {path} yielded only {len(usable)} post-think sequences >= {min_new} tokens"
+            )
+        sig = [
+            SampledSeq(split="sigma", prompt_idx=i, p=p_i, ids=seq_ids)
+            for k, (i, p_i, seq_ids) in enumerate(usable)
+            if k % 2 == 0
+        ]
+        grd = [
+            SampledSeq(split="grad", prompt_idx=i, p=p_i, ids=seq_ids)
+            for k, (i, p_i, seq_ids) in enumerate(usable)
+            if k % 2 == 1
+        ]
+        return sig, grd
+
     sig: list[SampledSeq] = []
     grd: list[SampledSeq] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -514,6 +738,7 @@ def _prepare_selfrep_tables(
     p: int,
     *,
     include_prompt: bool = False,
+    allowed_ids: Optional[set[int]] = None,
 ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Precompute compact gather indices and seen-mask for selfrep / repmass (zero scatter in VJP)."""
     t_len = len(ids)
@@ -523,9 +748,12 @@ def _prepare_selfrep_tables(
     prompt_set = set(ids[:p])
     gen = ids[start : t_len - 1]
     if include_prompt:
-        unique_ids = sorted(set(ids[: t_len - 1]))
+        cand = set(ids[: t_len - 1])
     else:
-        unique_ids = sorted({tid for tid in gen if tid not in prompt_set})
+        cand = {tid for tid in gen if tid not in prompt_set}
+    if allowed_ids is not None:
+        cand = {tid for tid in cand if tid in allowed_ids}
+    unique_ids = sorted(cand)
     if not unique_ids:
         return None
 
@@ -640,6 +868,7 @@ def _sample_continuations_mlx(
     temperature: float,
     top_p: float,
     top_k: int,
+    min_p: float = 0.05,
     stop_ids: tuple[int, ...],
     seed: int,
     draft_model: Any = None,
@@ -682,6 +911,7 @@ def _sample_continuations_mlx(
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "top_k": int(top_k),
+                "min_p": float(min_p),
             }
             if draft_model is not None:
                 gen_kwargs["draft_model"] = draft_model
@@ -782,6 +1012,9 @@ def _collect_site_gradients(
     sites: Sequence[int],
     functionals: Sequence[str],
     stop_ids: tuple[int, ...],
+    *,
+    tokenizer: Any = None,
+    content_only_selfrep: bool = True,
 ) -> tuple[dict[int, dict[str, np.ndarray]], dict[int, dict[str, list[float]]]]:
     """Compute exact decode-only pre-``GR Write`` gradients ``dF/d(delta)`` for each site and functional."""
     import mlx.core as mx
@@ -792,6 +1025,13 @@ def _collect_site_gradients(
     max_site = max(sites)
     stop_ids_mx = mx.array(list(stop_ids), dtype=mx.int32)
     hidden_dim = int(qmodel.args.hidden_size)
+
+    content_ids: Optional[set[int]] = None
+    if content_only_selfrep and tokenizer is not None and (
+        "selfrep" in functionals or "repmass" in functionals
+    ):
+        all_tids = [tid for seq in seqs for tid in seq.ids]
+        content_ids = _build_content_token_set(tokenizer, all_tids)
 
     grads: dict[int, dict[str, list[np.ndarray]]] = {
         s: {f: [] for f in functionals} for s in sites
@@ -809,7 +1049,9 @@ def _collect_site_gradients(
 
             selfrep_cache = None
             if "selfrep" in functionals:
-                tbl = _prepare_selfrep_tables(seq.ids, seq.p, include_prompt=False)
+                tbl = _prepare_selfrep_tables(
+                    seq.ids, seq.p, include_prompt=False, allowed_ids=content_ids
+                )
                 if tbl is not None:
                     selfrep_cache = (
                         mx.array(tbl[0], dtype=mx.int32),
@@ -818,7 +1060,9 @@ def _collect_site_gradients(
                     )
             repmass_cache = None
             if "repmass" in functionals:
-                tbl = _prepare_selfrep_tables(seq.ids, seq.p, include_prompt=True)
+                tbl = _prepare_selfrep_tables(
+                    seq.ids, seq.p, include_prompt=True, allowed_ids=content_ids
+                )
                 if tbl is not None:
                     repmass_cache = (
                         mx.array(tbl[0], dtype=mx.int32),
@@ -925,6 +1169,184 @@ def _collect_site_gradients(
     return stacked, vals
 
 
+def _calibrate_axis_kl_scales(
+    lm: Any,
+    qmodel: Any,
+    seqs: Sequence[SampledSeq],
+    sites: Sequence[int],
+    axis_names: Sequence[str],
+    unit_vectors_np: np.ndarray,       # [K, L, D]
+    layer_median_norms_np: np.ndarray, # [L]
+    *,
+    target_kl: float = DEFAULT_TARGET_KL,
+    max_seqs: int = 6,
+    min_rel_eff: float = 0.20,
+    max_rel_eff: float = 4.50,
+    n_bisect: int = 5,
+) -> tuple[np.ndarray, dict[str, dict[str, float]]]:
+    """Calibrate per-axis effective relative norm so ``w = +/-1.0`` hits ``target_kl`` nats."""
+    import mlx.core as mx
+    from mlx_vlm.models.qwen3_5.language import _create_qwen3_5_ssm_mask
+    from mlx_vlm.models.qwen4_exp.language import _create_qwen4_exp_attention_mask
+
+    cal_seqs = list(seqs[: max(1, int(max_seqs))])
+    min_site = min(sites)
+    site_to_j = {s: j for j, s in enumerate(sites)}
+    l_norm = float(math.sqrt(len(sites)))
+
+    # Pre-run prefix once up to min_site and cache unsteered decode log-probs per seq.
+    cached_rows: list[dict[str, Any]] = []
+    for seq in cal_seqs:
+        inputs = mx.array([seq.ids], dtype=mx.int32)
+        t_len = len(seq.ids)
+        decode_mask = (mx.arange(t_len) >= seq.p).astype(mx.float32)[None, :, None]
+        cache_pre = lm.make_cache()
+        hidden = mx.tile(qmodel.embed_tokens(inputs), (1, 1, qmodel.args.hc_count))
+        fa_mask = _create_qwen4_exp_attention_mask(hidden, cache_pre[qmodel.fa_idx])
+        ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache_pre[qmodel.ssm_idx])
+
+        for idx in range(min_site):
+            ly = qmodel.layers[idx]
+            lmask = ssm_mask if ly.is_linear else fa_mask
+            hidden = ly(hidden, inputs, lmask, cache_pre[idx], None)
+        mx.eval(hidden)
+        h_start = hidden
+
+        # Baseline tail pass (zero delta) to capture base decode log-probs.
+        h_cur = h_start
+        for idx in range(min_site, len(qmodel.layers)):
+            ly = qmodel.layers[idx]
+            lmask = ssm_mask if ly.is_linear else fa_mask
+            h_cur = ly(h_cur, inputs, lmask, cache_pre[idx], None)
+        base_logits = lm.lm_head(qmodel.hyper_connection_mixer(h_cur))[0, seq.p - 1 : -1, :].astype(mx.float32)
+        base_lp = base_logits - mx.logsumexp(base_logits, axis=-1, keepdims=True)
+        mx.eval(base_lp)
+        del cache_pre
+
+        cached_rows.append(
+            {
+                "seq": seq,
+                "inputs": inputs,
+                "decode_mask": decode_mask,
+                "fa_mask": fa_mask,
+                "ssm_mask": ssm_mask,
+                "h_start": h_start,
+                "base_lp": base_lp,
+            }
+        )
+
+    def _mean_kl_for_axis(axis_i: int, signed_rel_eff: float) -> float:
+        deltas_by_site: dict[int, Any] = {}
+        for s, j in site_to_j.items():
+            amp = (float(signed_rel_eff) / l_norm) * float(layer_median_norms_np[j])
+            deltas_by_site[s] = mx.array(unit_vectors_np[axis_i, j] * amp, dtype=mx.float32)
+
+        kls: list[float] = []
+        for row in cached_rows:
+            seq = row["seq"]
+            inputs = row["inputs"]
+            fa_mask = row["fa_mask"]
+            ssm_mask = row["ssm_mask"]
+            h = row["h_start"]
+            tail_cache = lm.make_cache()
+            for idx in range(min_site, len(qmodel.layers)):
+                ly = qmodel.layers[idx]
+                lmask = ssm_mask if ly.is_linear else fa_mask
+                if idx in deltas_by_site:
+                    if "ple" in ly:
+                        h = h + ly.ple(h, inputs, tail_cache[idx], lmask)
+                    mixed_a, hyper_a, inj_a = ly.attn_hyper_connection(h)
+                    if ly.is_linear:
+                        branch_a = ly.linear_attn(mixed_a, mask=lmask, cache=tail_cache[idx])
+                    else:
+                        branch_a = ly.self_attn(
+                            mixed_a, mask=lmask, cache=tail_cache[idx], position_ids=None
+                        )
+                    dmask = row["decode_mask"].astype(branch_a.dtype)
+                    delta = deltas_by_site[idx].astype(branch_a.dtype)[None, None, :]
+                    b_mod = branch_a + dmask * delta
+                    h_mid = hyper_a + (b_mod[..., None, :] * inj_a[..., None]).reshape(*hyper_a.shape)
+                    mixed_m, hyper_m, inj_m = ly.mlp_hyper_connection(h_mid)
+                    bm = ly.mlp(mixed_m)
+                    h = hyper_m + (bm[..., None, :] * inj_m[..., None]).reshape(*hyper_m.shape)
+                else:
+                    h = ly(h, inputs, lmask, tail_cache[idx], None)
+            logits = lm.lm_head(qmodel.hyper_connection_mixer(h))[0, seq.p - 1 : -1, :].astype(mx.float32)
+            lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            kl = mx.mean(mx.sum(mx.exp(lp) * (lp - row["base_lp"]), axis=-1))
+            mx.eval(kl)
+            kls.append(float(kl.item()))
+            del tail_cache
+        return float(np.mean(kls))
+
+    rel_effs = np.ones((len(axis_names),), dtype=np.float32)
+    cal_diag: dict[str, dict[str, float]] = {}
+
+    for i, ax in enumerate(axis_names):
+        def _sym_kl(r: float) -> tuple[float, float, float]:
+            kp = _mean_kl_for_axis(i, +r)
+            kn = _mean_kl_for_axis(i, -r)
+            return 0.5 * (kp + kn), kp, kn
+
+        # Probe midpoint 1.35 to establish a tight bracket before bisecting.
+        probe_r = min(max_rel_eff, max(min_rel_eff, 1.35))
+        kl_mid, kp_mid, kn_mid = _sym_kl(probe_r)
+        if kl_mid >= target_kl:
+            lo, hi = min_rel_eff, probe_r
+            best_r, best_kl, best_kp, best_kn = probe_r, kl_mid, kp_mid, kn_mid
+        else:
+            lo = probe_r
+            hi = min(max_rel_eff, probe_r * 2.0)
+            kl_hi, kp_hi, kn_hi = _sym_kl(hi)
+            if kl_hi < target_kl and hi < max_rel_eff:
+                lo = hi
+                hi = max_rel_eff
+                kl_hi, kp_hi, kn_hi = _sym_kl(hi)
+            best_r, best_kl, best_kp, best_kn = hi, kl_hi, kp_hi, kn_hi
+            if kl_hi < target_kl:
+                rel_effs[i] = float(hi)
+                cal_diag[ax] = {
+                    "target_kl": round(float(target_kl), 5),
+                    "calibrated_rel_eff": round(float(hi), 4),
+                    "kl_mean_w1": round(float(kl_hi), 5),
+                    "kl_pos_w1": round(float(kp_hi), 5),
+                    "kl_neg_w1": round(float(kn_hi), 5),
+                }
+                print(
+                    f"  [KL cal {ax:10s}] hit cap rel_eff={hi:.3f} -> "
+                    f"KL={kl_hi:.4f} (+{kp_hi:.4f}/-{kn_hi:.4f})",
+                    flush=True,
+                )
+                continue
+
+        for _ in range(n_bisect):
+            mid = 0.5 * (lo + hi)
+            km, kp, kn = _sym_kl(mid)
+            best_r, best_kl, best_kp, best_kn = mid, km, kp, kn
+            if km < target_kl:
+                lo = mid
+            else:
+                hi = mid
+
+        rel_effs[i] = float(best_r)
+        cal_diag[ax] = {
+            "target_kl": round(float(target_kl), 5),
+            "calibrated_rel_eff": round(float(best_r), 4),
+            "kl_mean_w1": round(float(best_kl), 5),
+            "kl_pos_w1": round(float(best_kp), 5),
+            "kl_neg_w1": round(float(best_kn), 5),
+        }
+        print(
+            f"  [KL cal {ax:10s}] rel_eff={best_r:.3f} -> "
+            f"KL={best_kl:.4f} (+{best_kp:.4f}/-{best_kn:.4f})",
+            flush=True,
+        )
+
+    del cached_rows
+    mx.clear_cache()
+    return rel_effs, cal_diag
+
+
 def sync_steering_pack_to_siblings(
     model_dir: Path,
     *,
@@ -976,11 +1398,15 @@ def build_egv_steering_pack(
     n_grad: int = 16,
     max_new: int = 160,
     min_new: int = 32,
-    temperature: float = 0.8,
-    top_p: float = 0.95,
-    top_k: int = 20,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.05,
     single_axis_rel_norm: float = DEFAULT_SINGLE_AXIS_REL_NORM,
     max_total_rel_norm: float = DEFAULT_MAX_TOTAL_REL_NORM,
+    target_kl: float = DEFAULT_TARGET_KL,
+    focus_pullback_rank: int = DEFAULT_FOCUS_PULLBACK_RANK,
+    content_only_selfrep: bool = True,
     seed: int = 0,
     samples_path: Optional[Path] = None,
     overwrite: bool = False,
@@ -1050,9 +1476,26 @@ def build_egv_steering_pack(
             print(f"Skipping optional drafter during sampling: {exc}", flush=True)
 
     # 1. Sample or reuse disjoint sigma / grad continuations.
+    think_close_id: Optional[int] = None
+    try:
+        tc_ids = tokenizer.encode("</think>", add_special_tokens=False)
+        if tc_ids:
+            think_close_id = int(tc_ids[-1])
+    except Exception:  # noqa: BLE001
+        think_close_id = None
+
     t_samp = time.perf_counter()
     if samples_path is not None and samples_path.is_file():
-        sig_seqs, grd_seqs = _load_samples(samples_path)
+        sig_seqs, grd_seqs = _load_samples(
+            samples_path,
+            think_close_id=think_close_id,
+            max_new=max_new,
+            min_new=min_new,
+        )
+        if n_sigma > 0 and len(sig_seqs) > n_sigma:
+            sig_seqs = sig_seqs[:n_sigma]
+        if n_grad > 0 and len(grd_seqs) > n_grad:
+            grd_seqs = grd_seqs[:n_grad]
         print(
             f"Loaded cached samples from {samples_path} ({len(sig_seqs)} sigma, {len(grd_seqs)} grad)",
             flush=True,
@@ -1069,6 +1512,7 @@ def build_egv_steering_pack(
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
+            min_p=min_p,
             stop_ids=stop_ids,
             seed=seed,
             draft_model=draft_model,
@@ -1086,18 +1530,35 @@ def build_egv_steering_pack(
     del draft_model
     mx.clear_cache()
 
-    # 2. Capture pre-GR-Write covariance spectra on sigma split.
+    # 2. Capture pre-GR-Write covariance spectra on sigma split (+ optional SKOP focus pullback).
     t_spec = time.perf_counter()
     site_acts = _collect_pre_gr_write_branches(lm, qmodel, sig_seqs, target_sites)
-    site_basis: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+    site_basis: dict[int, tuple[np.ndarray, np.ndarray, float, dict[str, Any]]] = {}
     for s in target_sites:
         evals, U, med_norm = fit_band_basis(site_acts[s], band=band)
-        site_basis[s] = (evals, U, med_norm)
+        focus_meta: dict[str, Any] = {
+            "focus_pullback_layer": None,
+            "focus_pullback_rank": 0,
+            "band_effective_dim": int(U.shape[1]),
+        }
+        if focus_pullback_rank > 0:
+            next_qsa, v_focus = _extract_next_qsa_focus_subspace(
+                qmodel, s, rank=focus_pullback_rank
+            )
+            if v_focus is not None:
+                U = project_band_orthogonal_to_subspace(U, v_focus)
+                focus_meta = {
+                    "focus_pullback_layer": int(next_qsa),
+                    "focus_pullback_rank": int(v_focus.shape[1]),
+                    "band_effective_dim": int(U.shape[1]),
+                }
+        site_basis[s] = (evals, U, med_norm, focus_meta)
         lo, hi = band
         var_frac = float(evals[lo:hi].sum() / max(evals.sum(), 1e-30))
         print(
             f"  [sigma L{s}] n_tok={len(site_acts[s])} med_norm={med_norm:.3f} "
-            f"band[{lo}:{hi}] var={var_frac:.3f}",
+            f"band[{lo}:{hi}] var={var_frac:.3f} "
+            f"focus_pullback=L{focus_meta['focus_pullback_layer']}(r={focus_meta['focus_pullback_rank']})",
             flush=True,
         )
     print(f"Covariance spectra done in {time.perf_counter() - t_spec:.1f}s", flush=True)
@@ -1105,7 +1566,14 @@ def build_egv_steering_pack(
     # 3. Compute exact decode-only functional gradients on disjoint grad split.
     t_grad = time.perf_counter()
     site_grads, site_fvals = _collect_site_gradients(
-        lm, qmodel, grd_seqs, target_sites, func_list, stop_ids
+        lm,
+        qmodel,
+        grd_seqs,
+        target_sites,
+        func_list,
+        stop_ids,
+        tokenizer=tokenizer,
+        content_only_selfrep=content_only_selfrep,
     )
     print(f"Gradients done in {time.perf_counter() - t_grad:.1f}s", flush=True)
 
@@ -1122,7 +1590,7 @@ def build_egv_steering_pack(
     sites_diag: dict[str, Any] = {}
     lo, hi = band
     for j, s in enumerate(target_sites):
-        evals, U, med_norm = site_basis[s]
+        evals, U, med_norm, focus_meta = site_basis[s]
         layer_median_norms_np[j] = float(med_norm)
         f_means = {f: float(np.mean(site_fvals[s][f])) for f in func_list if site_fvals[s][f]}
         axis_vecs, s_diag = orthogonalize_egv_bank(
@@ -1142,11 +1610,40 @@ def build_egv_steering_pack(
             "n_grad_seqs": int(len(grd_seqs)),
             "band_var_fraction": round(float(evals[lo:hi].sum() / max(evals.sum(), 1e-30)), 4),
             "top_band_var_fraction": round(float(evals[:lo].sum() / max(evals.sum(), 1e-30)), 4),
+            **focus_meta,
             **s_diag,
         }
 
-    # Normalize multi-site total strength by 1 / sqrt(L) when injecting across >1 site.
-    if l_cnt > 1:
+    # 5. Per-axis KL calibration so w = +/-1.0 lands on a consistent KL budget per axis.
+    eff_max_total_rel_norm = float(max_total_rel_norm)
+    kl_cal_diag: dict[str, Any] = {}
+    if target_kl > 0.0:
+        t_cal = time.perf_counter()
+        rel_effs, kl_cal_diag = _calibrate_axis_kl_scales(
+            lm,
+            qmodel,
+            grd_seqs,
+            target_sites,
+            axis_names,
+            unit_vectors_np,
+            layer_median_norms_np,
+            target_kl=target_kl,
+        )
+        eff_max_total_rel_norm = max(eff_max_total_rel_norm, float(2.25 * float(np.max(rel_effs))))
+        for i, ax in enumerate(axis_names):
+            inv_scale = _invert_tanh_scale(
+                float(rel_effs[i]),
+                single_axis_rel_norm=single_axis_rel_norm,
+                max_total_rel_norm=eff_max_total_rel_norm,
+            ) / math.sqrt(l_cnt)
+            layer_scales_np[i, :] = float(inv_scale)
+            kl_cal_diag[ax]["layer_scale"] = round(float(inv_scale), 4)
+        print(
+            f"Per-axis KL calibration done in {time.perf_counter() - t_cal:.1f}s "
+            f"(max_total_rel_norm={eff_max_total_rel_norm:.2f})",
+            flush=True,
+        )
+    elif l_cnt > 1:
         layer_scales_np[:] = float(1.0 / math.sqrt(l_cnt))
 
     # Write safetensors atomically.
@@ -1190,7 +1687,7 @@ def build_egv_steering_pack(
         "steer_layers": target_sites,
         "band": [int(lo), int(hi)],
         "single_axis_rel_norm": float(single_axis_rel_norm),
-        "max_total_rel_norm": float(max_total_rel_norm),
+        "max_total_rel_norm": float(eff_max_total_rel_norm),
         "min_weight": float(DEFAULT_MIN_WEIGHT),
         "max_weight": float(DEFAULT_MAX_WEIGHT),
         "apply_in_thinking": False,
@@ -1211,6 +1708,10 @@ def build_egv_steering_pack(
         "functionals": func_list,
         "band": [int(lo), int(hi)],
         "stop_ids": list(stop_ids),
+        "content_only_selfrep": bool(content_only_selfrep),
+        "focus_pullback_rank": int(focus_pullback_rank),
+        "target_kl": float(target_kl),
+        "kl_calibration": kl_cal_diag,
         "sampling": {
             "n_sigma": len(sig_seqs),
             "n_grad": len(grd_seqs),
@@ -1219,6 +1720,7 @@ def build_egv_steering_pack(
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
+            "min_p": min_p,
             "seed": seed,
         },
         "sites": sites_diag,
@@ -1281,13 +1783,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--n-grad", type=int, default=16, help="Disjoint continuations for functional gradients")
     parser.add_argument("--max-new", type=int, default=160, help="Max new tokens per rollout")
     parser.add_argument("--min-new", type=int, default=32, help="Min new tokens per rollout")
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--min-p", type=float, default=0.05)
     parser.add_argument("--single-axis-rel-norm", type=float, default=DEFAULT_SINGLE_AXIS_REL_NORM)
     parser.add_argument("--max-total-rel-norm", type=float, default=DEFAULT_MAX_TOTAL_REL_NORM)
+    parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=DEFAULT_TARGET_KL,
+        help="Target decode KL (nats) at slider w=+/-1.0 (0 disables KL line search)",
+    )
+    parser.add_argument(
+        "--focus-pullback-rank",
+        type=int,
+        default=DEFAULT_FOCUS_PULLBACK_RANK,
+        help="Top singular directions of next QSA k_proj/indexer to remove from band (0 disables)",
+    )
+    parser.add_argument(
+        "--raw-selfrep",
+        action="store_true",
+        help="Include punctuation/stopwords in selfrep instead of content-only tokens",
+    )
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--samples", type=Path, default=None, help="Optional JSONL path to save/load sampled rollouts")
+    parser.add_argument(
+        "--samples",
+        type=Path,
+        default=None,
+        help="Optional JSONL SampledSeq file or rollout JSON array to load post-</think> samples",
+    )
     args = parser.parse_args(argv)
 
     model_dir = resolve_mlx_model_dir(args.model)
@@ -1308,8 +1833,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             temperature=args.temperature,
             top_p=args.top_p,
             top_k=args.top_k,
+            min_p=args.min_p,
             single_axis_rel_norm=args.single_axis_rel_norm,
             max_total_rel_norm=args.max_total_rel_norm,
+            target_kl=args.target_kl,
+            focus_pullback_rank=args.focus_pullback_rank,
+            content_only_selfrep=not args.raw_selfrep,
             seed=args.seed,
             samples_path=args.samples,
             overwrite=args.overwrite,
