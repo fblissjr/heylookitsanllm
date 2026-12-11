@@ -920,7 +920,14 @@ class AudioWorkerEngine:
                             "channels": 1,
                             "voice_cache": voice_cache_state,
                         })
-                        send_frame_sync(sock, FRAME_BYTES, out_bytes)
+                        try:
+                            send_frame_cancellable(sock, FRAME_BYTES, out_bytes, cancel_ev)
+                        except OSError as exc:
+                            # As on the streamed path: a cancelled request or a reader
+                            # that stopped ends without DONE, so `_infer_lock` is never
+                            # held on a router that stopped reading this socket.
+                            logging.info("[AUDIO-WORKER] TTS %s send ended: %s", request_id, exc)
+                            return
                         send_json_sync(sock, FRAME_DONE, {
                             "sample_rate": sample_rate,
                             "channels": 1,

@@ -159,8 +159,10 @@ class ChatRequest(BaseModel):
     # (the `thinking_budget` capability).
     thinking_budget_tokens: Optional[int] = Field(
         default=None, ge=1,
-        description="Hard cap on thinking tokens: the block is forced closed "
-                    "once this many are generated and the reply continues. "
+        description="Hard cap on thinking tokens: past it the block is forced "
+                    "closed and the reply continues. On MLX the token that "
+                    "crosses the cap is still emitted (mlx-vlm's rule), so the "
+                    "block can hold this many plus one before the close. "
                     "A cap, not a quality-neutral setting. Absent = no cap.")
 
     # Additional sampler parameters

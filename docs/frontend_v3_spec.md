@@ -394,7 +394,9 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   in the conversation's params bag, where it is gated on the `thinking_budget`
   capability; on MLX, budgets `>= 32` close gracefully on a natural line break or
   sentence boundary inside the final 15% of the budget before falling back to a hard
-  close at 100% so the cap is never exceeded), and an absent `type` keeps the model's default; a
+  close once the count passes the budget: as in mlx-vlm's `ThinkingBudgetCriteria`,
+  the token that crosses it is still emitted, so a hard close follows `budget_tokens + 1`
+  thinking tokens), and an absent `type` keeps the model's default; a
   request still sending `sampler` (or `preset`) gets a 422 naming the v2.0.30
   removal rather than a silent drop, one sending `chat_template_kwargs` (llama-server's
   spelling) gets a 422 naming `thinking` and `reasoning_effort` (v2.0.86), and one sending `show_special_tokens`

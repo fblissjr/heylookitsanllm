@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.400] - 2026-12-11
+
+Worker routers (`audio_router.py`, `coreai_router.py`):
+- **Stopping a worker no longer holds the state lock while the old process exits.** `_terminate_locked` is split in two: `_detach_locked` unpublishes the worker under `_lock`, and `_stop_detached` signals it, waits for it and removes its directory outside the lock. Status, unload and cancel take `_lock` on the event loop and waited up to seven seconds behind a stop; CoreAI's `unload_model` did that wait on the event loop itself and now does it on a thread. Closes the first gap left open in 2.0.393. `test_stopping_a_worker_leaves_the_state_lock_free` covers both routers.
+- **A CoreAI model load counts like a request.** `load_model` now takes the worker URL through `_start_counted`, so a restart for another model waits for a load and its warm-up instead of killing the worker under them. Closes the second 2.0.393 gap (`test_coreai_load_counts_as_in_flight`).
+
+Audio worker (`audio_worker.py`):
+- **A non-streaming WAV reply uses the cancellable send** that streamed audio got in 2.0.391, so a client that stops reading no longer holds the worker's inference lock without limit.
+
+Thinking budget (`providers/common/thinking_budget.py`, `config.py`, `schema/messages.py`):
+- **The docs now state the ceiling as it is.** The hard close uses the same `>` test as mlx-vlm's `ThinkingBudgetCriteria`: the token that crosses the budget is still emitted, so a hard close follows `budget + 1` thinking tokens. The module docstring, the `thinking_budget_tokens` and `budget_tokens` field descriptions (OpenAPI), spec §4, `api_integration.md`, the providers wiki and the sampling recipes said "never exceeded". Behaviour is unchanged and matches upstream; the test that claimed it never exceeds now asserts `budget + 1`.
+- **`closed_gracefully` is removed.** It was set and never read: the decoding report is built before generation runs. The tests check a graceful close by the count stopping at or before the budget.
+
 ## [2.0.399] - 2026-12-11
 
 Gated DeltaNet carries (`providers/common/mlx_vlm_patches.py`, `b1_runner.py`, `qwen3_5_runtime.py`, `docs/wiki/distributed_inference.md`):

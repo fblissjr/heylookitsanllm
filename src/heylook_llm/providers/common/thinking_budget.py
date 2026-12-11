@@ -6,8 +6,10 @@ closing on a natural line break or sentence boundary once reasoning enters the
 final 15% of ``thinking_budget`` instead of severing a thought mid-word.
 
 Design invariants:
-- Never exceeds ``thinking_budget``: if no natural boundary appears before the
-  ceiling, hard fallback triggers identically to ``ThinkingBudgetCriteria``.
+- At the ceiling it behaves exactly like upstream ``ThinkingBudgetCriteria``
+  (same ``>`` test): the token that takes the count past ``thinking_budget`` is
+  still emitted, so a hard close follows ``thinking_budget + 1`` thinking
+  tokens. A graceful close ends at or before ``thinking_budget``.
 - Budgets below ``GRACEFUL_MIN_BUDGET`` (including ``0`` from mid-stream
   ``end_reasoning``) keep exact hard-ceiling behavior with zero decoding.
 - Zero token decoding overhead for the first ~85% of the budget (only decodes
@@ -261,7 +263,6 @@ class GracefulThinkingBudgetCriteria:
         decode_fn = getattr(tokenizer, "decode", None)
         self._decode_fn = decode_fn if callable(decode_fn) else None
         self._tail_text = ""
-        self.closed_gracefully = False
 
     @property
     def soft_threshold(self) -> Optional[int]:
@@ -280,7 +281,6 @@ class GracefulThinkingBudgetCriteria:
         self._forced_index = 0
         self.forced_token_id = None
         self._tail_text = ""
-        self.closed_gracefully = False
 
     def _decode_piece(self, token_id: int) -> str:
         if self._decode_fn is None:
@@ -333,11 +333,9 @@ class GracefulThinkingBudgetCriteria:
             elif soft is not None and self.thinking_token_count >= soft and piece:
                 if _is_clean_newline_boundary(self._tail_text, piece):
                     self.budget_exceeded = True
-                    self.closed_gracefully = True
                     self._skip_leading_newline()
                 elif _is_clean_sentence_boundary(self._tail_text, piece):
                     self.budget_exceeded = True
-                    self.closed_gracefully = True
 
             if piece:
                 combined = self._tail_text + piece

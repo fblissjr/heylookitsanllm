@@ -160,7 +160,8 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
     reasoning reaches the final 15% of ``thinking_budget_tokens`` (for budgets
     >= 32), ``GracefulThinkingBudgetCriteria`` closes cleanly at the next
     natural line break or sentence end instead of severing mid-word, falling
-    back to a hard close at 100% so the ceiling is never exceeded.
+    back to a hard close one token past the budget (mlx-vlm's rule: the
+    token that crosses it is still emitted).
     """
     budget = effective_request.get("thinking_budget_tokens")
     if not budget:

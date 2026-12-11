@@ -87,7 +87,6 @@ class TestGracefulThinkingBudgetCriteria:
             assert crit.pop_forced_token_id() is None
             assert crit.in_thinking is True
         assert crit.budget_exceeded is False
-        assert crit.closed_gracefully is False
 
     def test_closes_gracefully_on_sentence_period_in_window(self):
         tok = _WordTokenizer()
@@ -106,7 +105,7 @@ class TestGracefulThinkingBudgetCriteria:
 
         nl_id = tok.encode("\n")[-1]
         close_id = tok.encode("</think>")[-1]
-        assert crit.closed_gracefully is True
+        assert crit.thinking_token_count <= crit.thinking_budget
         assert crit.in_thinking is False
         assert emitted[34] == tok.intern(".")
         assert emitted[35:37] == [nl_id, close_id]
@@ -129,7 +128,7 @@ class TestGracefulThinkingBudgetCriteria:
 
         nl_id = tok.encode("\n")[-1]
         close_id = tok.encode("</think>")[-1]
-        assert crit.closed_gracefully is True
+        assert crit.thinking_token_count <= crit.thinking_budget
         assert emitted[34] == nl_id
         assert emitted[35] == close_id
         assert emitted[36] == tok.intern("Answer")
@@ -148,7 +147,7 @@ class TestGracefulThinkingBudgetCriteria:
             prefix = [tok.intern(f" w{i}") for i in range(33)]
             stream = prefix + [tok.intern(" sure"), tok.intern(ending)]
             emitted = _drive_undrafted(crit, stream)
-            assert crit.closed_gracefully is True, f"failed to close on {ending!r}"
+            assert crit.thinking_token_count <= crit.thinking_budget, f"failed to close on {ending!r}"
             assert emitted[-1] == tok.encode("</think>")[-1]
 
     @pytest.mark.parametrize(
@@ -189,9 +188,8 @@ class TestGracefulThinkingBudgetCriteria:
         assert crit(tok.intern(prev_piece)) is None
         assert crit(tok.intern(dot_piece)) is None
         assert crit.budget_exceeded is False
-        assert crit.closed_gracefully is False
 
-    def test_hard_ceiling_fallback_never_exceeds_budget(self):
+    def test_hard_ceiling_fallback_matches_upstream_budget_plus_one(self):
         tok = _WordTokenizer()
         crit = GracefulThinkingBudgetCriteria(
             tok,
@@ -207,8 +205,8 @@ class TestGracefulThinkingBudgetCriteria:
 
         nl_id = tok.encode("\n")[-1]
         close_id = tok.encode("</think>")[-1]
-        assert crit.closed_gracefully is False
-        assert crit.thinking_token_count == 41
+        # Upstream's `>` test: the token past the budget is emitted, then the close.
+        assert crit.thinking_token_count == crit.thinking_budget + 1
         assert emitted[41:43] == [nl_id, close_id]
 
     def test_small_budget_disables_graceful_window(self):
@@ -229,7 +227,7 @@ class TestGracefulThinkingBudgetCriteria:
         assert crit.budget_exceeded is False
         assert crit(tok.intern(" overflow")) == tok.encode("\n")[-1]
         assert crit.budget_exceeded is True
-        assert crit.closed_gracefully is False
+        assert crit.thinking_token_count == crit.thinking_budget + 1
 
     def test_tokenizer_without_decode_degrades_to_hard_cap(self):
         ids = {"<think>": [1], "</think>": [2], "\n": [3]}
@@ -262,14 +260,13 @@ class TestGracefulThinkingBudgetCriteria:
             tok.intern("."),
         ]
         _drive_undrafted(crit, prefix)
-        assert crit.closed_gracefully is True
+        assert crit.thinking_token_count <= crit.thinking_budget
         assert crit.in_thinking is False
 
         crit.reset_thinking_state()
         assert crit.in_thinking is True
         assert crit.thinking_token_count == 0
         assert crit.budget_exceeded is False
-        assert crit.closed_gracefully is False
         assert crit.forced_token_id is None
         assert crit._forced_index == 0
 
@@ -304,7 +301,7 @@ class TestGracefulThinkingBudgetCriteria:
             tok.intern(" extra2"),
         ]
         acc, constrained = _apply_thinking_budget_single(3, round_toks, crit)
-        assert crit.closed_gracefully is True
+        assert crit.thinking_token_count <= crit.thinking_budget
         assert crit.in_thinking is False
         assert acc == 2
         assert constrained == [tok.intern(" done"), nl_id, close_id]

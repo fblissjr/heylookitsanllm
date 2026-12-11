@@ -2975,9 +2975,13 @@ cannot answer. Related, on CoreAI: using a model the running worker was not
 started with restarts it, and the restart killed any embedding or
 transcription in flight. A request is now counted under `_spawn_lock` together
 with getting the worker's URL (`_start_counted`), and a restart waits for the
-count to drain (503 if it does not within `ready_timeout_s`). Not changed:
-`_terminate_locked` still waits for the old process to exit while holding
-`_lock`, a shorter stall.
+count to drain (503 if it does not within `ready_timeout_s`). Two gaps stayed
+open in v2.0.393 and closed in v2.0.400: stopping a worker waited up to seven
+seconds for the old process to exit while holding `_lock` (CoreAI's
+`unload_model` did that on the event loop itself), and a CoreAI model load
+was not counted, so a restart for another model could kill the worker under
+it. Stopping is now two steps, `_detach_locked` under `_lock` and
+`_stop_detached` outside it, and a load counts like a request.
 
 ## transformers >= 5.0 `_resolve_subprocessors` vs `EmbeddingGemma2Processor`
 

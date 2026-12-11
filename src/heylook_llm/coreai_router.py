@@ -293,12 +293,10 @@ class CoreAIRouter:
                     )
 
             with self._lock:
-                if self._proc is not None:
-                    self._terminate_locked()
-                else:
-                    self._cleanup_work_dir_locked()
-                    self._loaded_models.clear()
-
+                # The old worker is stopped outside `_lock` (see _detach_locked).
+                stale = self._detach_locked()
+            self._stop_detached(*stale)
+            with self._lock:
                 work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
                 os.chmod(work_dir, 0o700)
                 worker_models = dict(self._registered_models)
@@ -374,8 +372,8 @@ class CoreAIRouter:
                 time.sleep(0.05)
 
             with self._lock:
-                if self._proc is proc:
-                    self._terminate_locked()
+                stale = self._detach_locked() if self._proc is proc else (None, None)
+            self._stop_detached(*stale)
             raise AudioWorkerError(503, "Timed out waiting for CoreAI ANE worker subprocess to start")
 
     def _start_counted(self, model_id: str, model_path: str, request_id: str) -> str:
@@ -417,15 +415,28 @@ class CoreAIRouter:
         self._active_worker_models.clear()
         self._cleanup_work_dir_locked()
 
-    def _terminate_locked(self) -> None:
-        proc = self._proc
+    def _detach_locked(self) -> tuple[Optional[subprocess.Popen], Optional[str]]:
+        """Unpublish the worker (under `_lock`) and hand it back for `_stop_detached`.
+
+        Stopping waits for the process to exit; that wait never happens under
+        `_lock`, which the event loop takes for status, unload and cancel.
+        """
+        proc, work_dir = self._proc, self._work_dir
         self._proc = None
+        self._work_dir = None
+        self._port = None
         self._loaded_models.clear()
         self._active_worker_models.clear()
+        if proc is not None:
+            with _ACTIVE_COREAI_PROCS_LOCK:
+                _ACTIVE_COREAI_PROCS.discard(proc)
+        return proc, work_dir
+
+    @staticmethod
+    def _stop_detached(proc: Optional[subprocess.Popen], work_dir: Optional[str]) -> None:
+        """Signal and reap a detached worker, then remove its work dir. Never under `_lock`."""
         try:
             if proc is not None:
-                with _ACTIVE_COREAI_PROCS_LOCK:
-                    _ACTIVE_COREAI_PROCS.discard(proc)
                 try:
                     if proc.stdin is not None:
                         proc.stdin.close()
@@ -452,16 +463,16 @@ class CoreAIRouter:
                 except Exception:
                     logger.debug("[COREAI] Error stopping CoreAI worker", exc_info=True)
         finally:
-            self._cleanup_work_dir_locked()
+            if work_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def shutdown(self) -> None:
         """Stop the supervised CoreAI ANE worker cleanly. Never raises."""
         with self._lock:
-            if self._proc is None:
-                self._cleanup_work_dir_locked()
-                return
+            stale = self._detach_locked()
+        if stale[0] is not None:
             logger.info("[COREAI] Shutting down isolated CoreAI ANE worker subprocess...")
-            self._terminate_locked()
+        self._stop_detached(*stale)
 
     def _http_json(
         self,
@@ -623,7 +634,18 @@ class CoreAIRouter:
         kind: str = "stt",
         warm: bool = False,
     ) -> dict[str, Any]:
-        base_url = await asyncio.to_thread(self._ensure_worker_started, model_id, model_path)
+        # Counted like a request (`_start_counted`), so a restart to add another
+        # model waits for this load and its warm-up instead of killing them.
+        load_id = f"load:{model_id}:{time.monotonic_ns()}"
+        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, load_id)
+        try:
+            return await self._load_on(base_url, model_id=model_id, kind=kind, warm=warm)
+        finally:
+            self._uncount(model_id, load_id)
+
+    async def _load_on(
+        self, base_url: str, *, model_id: str, kind: str, warm: bool
+    ) -> dict[str, Any]:
         encoded_id = urllib.parse.quote(model_id, safe="")
         if kind == "embedding":
             warm_flag = "true" if warm else "false"
@@ -710,24 +732,28 @@ class CoreAIRouter:
     async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
         base_url: Optional[str] = None
         should_unload_remote = False
+        stale: tuple[Optional[subprocess.Popen], Optional[str]] = (None, None)
+        unloaded: list[str] = []
         with self._lock:
             if not self._loaded_models:
                 return []
             if model_id is None:
                 unloaded = list(self._loaded_models.keys())
-                self._terminate_locked()
-                return unloaded
-            if model_id not in self._loaded_models:
+                stale = self._detach_locked()
+            elif model_id not in self._loaded_models:
                 return []
-            remaining = len(self._loaded_models) - 1
-            if remaining <= 0:
+            elif len(self._loaded_models) <= 1:
+                unloaded = [model_id]
+                stale = self._detach_locked()
+            else:
+                if self._proc is not None and self._proc.poll() is None and self._port is not None:
+                    base_url = f"http://127.0.0.1:{self._port}"
+                    should_unload_remote = True
                 self._loaded_models.pop(model_id, None)
-                self._terminate_locked()
-                return [model_id]
-            if self._proc is not None and self._proc.poll() is None and self._port is not None:
-                base_url = f"http://127.0.0.1:{self._port}"
-                should_unload_remote = True
-            self._loaded_models.pop(model_id, None)
+        if unloaded:
+            # This runs on the event loop: the process wait goes to a thread.
+            await asyncio.to_thread(self._stop_detached, *stale)
+            return unloaded
 
         if should_unload_remote and base_url is not None:
             encoded_id = urllib.parse.quote(model_id, safe="")

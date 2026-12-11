@@ -13,7 +13,7 @@ verification rows before v2.0.367, the handoff sections (2026-09-21 to
 `internal/archive/current_2026-12-11.md`. Rows there are a record of what ran
 at the time, not current status.
 
-## Start here (2026-12-11, v2.0.398)
+## Start here (2026-12-11, v2.0.400)
 
 - v2.0.391 to v2.0.394 fixed what a review of v2.0.303 to v2.0.390 found; the
   CHANGELOG entries list each fix and the check that holds it.
@@ -30,8 +30,11 @@ at the time, not current status.
       two of three head counts;
     - `PATCH_GDN_PACKED_STATES` does run (MTP verify on Qwen 3.5/3.8/4), but
       timed level with mlx-vlm's kernel and `mx.fast` at verify widths, where a
-      single-kernel timing is mostly launch and sync. Settling it needs an off
-      switch and a drafted Qwen4 `perf_ab`; if that is noise, it can go too.
+      single-kernel timing is mostly launch and sync. v2.0.399 added its off
+      switch (`HEYLOOK_GDN_PACKED_STATES=off`). The drafted Qwen4 `perf_ab` at
+      v2.0.399 is contaminated, so it has no verdict (row below); rerun it with
+      no other inference process on the machine. If that reads noise, the
+      carry goes too (owner instruction, 2026-12-11).
     `mx.fast.gated_delta_update` matched mlx-vlm's kernels in output and time
     and nothing upstream calls it yet, so routing to it gains nothing today;
   - triage of [BACKLOG.md](./BACKLOG.md), the TODO sections dated 2026-10-05 and
@@ -41,10 +44,6 @@ at the time, not current status.
   mlx-text. No text-only MLX model that offers `reasoning_effort` is
   registered locally (the README's gpt-oss 20B pin is gone), so that row needs
   one added before it can run.
-- Known open since v2.0.393 (`sharp_edges.md`, Worker routers): stopping an
-  audio or CoreAI worker still holds the router's state lock while the old
-  process exits, and a CoreAI model load in progress is not counted, so a
-  restart for another model can cut it off.
 - The shell wiki page (`docs/wiki/frontend/shell-and-lifecycle.md`) still maps
   the v3 `js/app.js` router and `createPage`; the v4 shell is
   `frontend/core/shell.js` and `frontend/core/applet.js`. Only its unmount
@@ -59,6 +58,7 @@ rather than carried forward as green.
 |---|---|---|
 | v2.0.391 - v2.0.394 review fixes (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2221 passed at v2.0.394; `node --test tests/e2e/*.test.mjs` 57/57 and `tests/e2e/run.mjs` 45/45 with 1 skipped (the CoT thermostat panel: no thermostat-configured model) at v2.0.393. NOT run: `tests/smoke/`, `tests/eval/`, `scripts/chain_probe.py`, `scripts/perf_ab.py`, `scripts/vlm_parity_probe.py` | v2.0.394 |
 | `scripts/perf_ab.py` new overlay (`245dac14`) vs old (`c22548bf`, `--arm-env HEYLOOK_MLX_OVERLAY`) | Gemma 4 26B-A4B 4-bit, drafting off: new vs old noise on decode and TTFT; Experts T=1 kernel off (`HEYLOOK_GEMMA4_EXPERTS_T1=off`) worse on decode, so the kernel stays. Qwen4 35B-A3B 8-bit with its drafter, all four workloads: no change beyond noise. No contamination in either. Records: `internal/claude/perf/ab_gemma-4-26B-A4B-it-qat-4bit-g32_20261211-130517.json`, `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-131001.json` | v2.0.398 |
+| `scripts/perf_ab.py` with-states carry on vs off (`--arm-env upstream:HEYLOOK_GDN_PACKED_STATES=off`) | Qwen4 35B-A3B 8-bit with its drafter, all four workloads. CONTAMINATED, no verdict: another heylookllm server started during the last arm's round. Both arms ran rev `.`, so later rounds also picked up uncommitted router and audio edits that do not touch the Qwen4 text path. Rerun with both arms pinned to a commit and no other inference process. Record: `internal/claude/perf/ab_Qwen4-35B-A3B-MLX-8bit_20261211-134000.json` | v2.0.399 |
 | `scripts/chain_probe.py` on the new overlay | Gemma 4 26B-A4B 4-bit and Qwen3.5 0.8B: every hop matches and restored. Records `internal/claude/perf/chain_*_20261211-*.json` | v2.0.398 |
 | gated-delta kernel timing (`internal/claude/perf/gdn_bench_2026-12-11.py`, a spot check, not `perf_ab`) | mlx-vlm's kernel, heylook's two packed carries and `mx.fast.gated_delta_update` on Qwen head counts: outputs agree; timings in `internal/claude/perf/gdn_bench_245dac14_2026-12-11.log`. Reach check (`internal/claude/perf/gdn_reach_2026-12-11.py`): a Qwen3.5 forward never calls the function `PATCH_GDN_PACKED` patches | v2.0.398 |
 | `tests/smoke/run.py --arm mlx-text --arm mlx-vision --arm gguf` | PASS 94/94, 5 skipped, on an isolated `scripts/dev_server.sh` server, each arm on its smallest model (mlx-text Qwen3 0.6B, mlx-vision Qwen3.5 0.8B, gguf Qwen3.8 27B). Uncovered: thinking depth on both MLX arms (neither model offers `reasoning_effort`), the two image rows on mlx-text (no vision), and the gguf audio-accepted half (no audio modality). The previous full three-arm run was v2.0.261 | v2.0.397 |

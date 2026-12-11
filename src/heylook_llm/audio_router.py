@@ -136,13 +136,11 @@ class AudioRouter:
 
                 # Clean up any dead worker state before spawning fresh. A live
                 # process here never answered its readiness ping (a startup
-                # that raised); stop it rather than leave it orphaned.
-                if self._proc is not None:
-                    self._terminate_locked()
-                else:
-                    self._cleanup_socket_dir_locked()
-                self._loaded_models.clear()
-
+                # that raised); stop it rather than leave it orphaned, outside
+                # `_lock` so the event loop's status/cancel calls never wait on it.
+                stale = self._detach_locked()
+            self._stop_detached(*stale)
+            with self._lock:
                 sock_dir = tempfile.mkdtemp(prefix="heylook-audio-")
                 os.chmod(sock_dir, 0o700)
                 sock_path = os.path.join(sock_dir, "worker.sock")
@@ -217,8 +215,8 @@ class AudioRouter:
                 time.sleep(0.05)
 
             with self._lock:
-                if self._proc is proc:
-                    self._terminate_locked()
+                stale = self._detach_locked() if self._proc is proc else (None, None)
+            self._stop_detached(*stale)
             raise AudioWorkerError(503, "Timed out waiting for audio worker subprocess to start")
 
     def _cleanup_socket_dir_locked(self) -> None:
@@ -235,14 +233,27 @@ class AudioRouter:
         self._loaded_models.clear()
         self._cleanup_socket_dir_locked()
 
-    def _terminate_locked(self) -> None:
-        proc = self._proc
+    def _detach_locked(self) -> tuple[Optional[subprocess.Popen], Optional[str]]:
+        """Unpublish the worker (under `_lock`) and hand it back for `_stop_detached`.
+
+        Stopping waits for the process to exit; that wait never happens under
+        `_lock`, which the event loop takes for status, unload and cancel.
+        """
+        proc, sock_dir = self._proc, self._socket_dir
         self._proc = None
+        self._socket_dir = None
+        self._socket_path = None
         self._loaded_models.clear()
+        if proc is not None:
+            with _ACTIVE_AUDIO_PROCS_LOCK:
+                _ACTIVE_AUDIO_PROCS.discard(proc)
+        return proc, sock_dir
+
+    @staticmethod
+    def _stop_detached(proc: Optional[subprocess.Popen], sock_dir: Optional[str]) -> None:
+        """Signal and reap a detached worker, then remove its socket dir. Never under `_lock`."""
         try:
             if proc is not None:
-                with _ACTIVE_AUDIO_PROCS_LOCK:
-                    _ACTIVE_AUDIO_PROCS.discard(proc)
                 try:
                     if proc.stdin is not None:
                         proc.stdin.close()
@@ -269,16 +280,16 @@ class AudioRouter:
                 except Exception:
                     logger.debug("[AUDIO] Error stopping audio worker", exc_info=True)
         finally:
-            self._cleanup_socket_dir_locked()
+            if sock_dir:
+                shutil.rmtree(sock_dir, ignore_errors=True)
 
     def shutdown(self) -> None:
         """Stop the supervised audio worker cleanly. Never raises."""
         with self._lock:
-            if self._proc is None:
-                self._cleanup_socket_dir_locked()
-                return
+            stale = self._detach_locked()
+        if stale[0] is not None:
             logger.info("[AUDIO] Shutting down isolated audio worker subprocess...")
-            self._terminate_locked()
+        self._stop_detached(*stale)
 
     def cancel_request_sync(self, request_id: str) -> bool:
         """Send out-of-band cancel on a SEPARATE UDS connection immediately.

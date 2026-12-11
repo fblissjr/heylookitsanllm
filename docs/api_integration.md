@@ -602,7 +602,8 @@ it (llama-server's reasoning budget; on MLX, heylook's
 reaches the final 15% of the cap, the engine closes cleanly on the next natural
 line break or sentence boundary (guarding against decimals, abbreviations, and
 dotted code identifiers, and avoiding duplicate newlines) before falling back to
-a hard close at 100% so the ceiling is never exceeded; budgets `< 32` and live
+a hard close once the count passes the budget (as in mlx-vlm, the token that
+crosses it is still emitted, so the close comes one token over); budgets `< 32` and live
 `reasoning-end` signals close immediately. Once closed, the thinking block
 finishes normally and the answer follows with MTP speculative drafting intact.
 It is a cap, not a quality-neutral setting. Offered on models

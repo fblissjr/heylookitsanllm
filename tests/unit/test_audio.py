@@ -383,7 +383,13 @@ class TestAudioWorkerFramingAndOutOfBandCancel:
     def test_pcm_send_to_a_reader_that_stopped_reading_ends_on_cancel_or_stall(self):
         """A client that stops reading must not hold the worker's inference lock:
         the frame send gives up on the cancel flag or after the stall bound."""
+        import inspect
+
+        from heylook_llm import audio_worker
         from heylook_llm.audio_worker import FRAME_BYTES, send_frame_cancellable
+
+        # Every audio payload goes through the bounded send, streamed or not.
+        assert "send_frame_sync(sock, FRAME_BYTES" not in inspect.getsource(audio_worker)
 
         a, b = socket.socketpair()
         try:

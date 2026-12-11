@@ -446,7 +446,7 @@ async def test_coreai_router_per_model_unload_and_final_terminate():
             "model-b": {"kind": "stt", "compute": "ane"},
         }
         terminated = []
-        router._terminate_locked = lambda: terminated.append(True)  # type: ignore[method-assign]
+        router._stop_detached = lambda proc, work_dir: terminated.append(proc)  # type: ignore[method-assign]
 
         # Unloading model-a while model-b remains calls per-model unload and keeps worker alive
         res_a = await router.unload_model("model-a")
@@ -458,7 +458,8 @@ async def test_coreai_router_per_model_unload_and_final_terminate():
         # Unloading the last model terminates the worker cleanly
         res_b = await router.unload_model("model-b")
         assert res_b == ["model-b"]
-        assert len(terminated) == 1
+        assert terminated == [fake_proc]
+        assert router._proc is None
     finally:
         server.shutdown()
         server.server_close()
@@ -633,13 +634,70 @@ def test_terminate_locked_escalates_and_cleans_tempdir_on_keyboard_interrupt(tmp
         router._proc = FakeProc()
         setattr(router, dir_attr, str(work_dir))
 
-        router._terminate_locked()
+        router._stop_detached(*router._detach_locked())
+        assert router._proc is None
         assert events == [
             f"killpg:{signal.SIGTERM}",
             "wait",
             f"killpg:{signal.SIGKILL}",
         ]
         assert not work_dir.exists()
+
+
+@pytest.mark.parametrize("kind", ["audio", "coreai"])
+def test_stopping_a_worker_leaves_the_state_lock_free(kind):
+    """The wait for an old worker to exit happens outside `_lock`, which the
+    event loop takes for status, unload and cancel."""
+    from heylook_llm import audio_router as audio_mod
+    from heylook_llm import coreai_router as coreai_mod
+
+    router = audio_mod.AudioRouter() if kind == "audio" else coreai_mod.CoreAIRouter()
+    exiting, release = threading.Event(), threading.Event()
+
+    class SlowExit:
+        pid = 0
+        stdin = None
+
+        def poll(self):
+            return 0  # already exited: no signal is sent
+
+    stop = router._stop_detached
+
+    def slow_stop(proc, work_dir):
+        exiting.set()
+        release.wait(5)
+        stop(proc, work_dir)
+
+    router._proc = SlowExit()
+    router._stop_detached = slow_stop  # type: ignore[method-assign]
+    t = threading.Thread(target=router.shutdown)
+    t.start()
+    try:
+        assert exiting.wait(5)
+        assert router._lock.acquire(timeout=1), "shutdown held _lock while the worker exited"
+        router._lock.release()
+        assert router._proc is None
+    finally:
+        release.set()
+        t.join(5)
+
+
+@pytest.mark.asyncio
+async def test_coreai_load_counts_as_in_flight():
+    """A load is counted like a request, so a restart to add another model
+    drains it instead of killing the worker under it."""
+    router = CoreAIRouter()
+    seen = []
+    router._ensure_worker_started = lambda model_id, model_path: "http://127.0.0.1:1"  # type: ignore[method-assign]
+
+    async def fake_load_on(base_url, *, model_id, kind, warm):
+        seen.append(dict(router._requests_active))
+        return {"status": "loaded", "model_id": model_id}
+
+    router._load_on = fake_load_on  # type: ignore[method-assign]
+    await router.load_model(model_id="m", model_path="/x", kind="stt")
+    assert seen == [{"m": 1}]
+    assert router._requests_active == {}
 
 
 def test_coreai_router_bounds_cancelled_requests():
