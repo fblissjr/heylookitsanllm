@@ -1,9 +1,8 @@
 // createApplet: lifecycle contract for v4 applets.
 //
-// Extends createPage's invariants (fresh per-mount ctx, linked AbortSignals,
-// guard/throttle/onHide/onResume, fail-safe teardown) with shell integration
-// (setHeader, setBusy, registerDrawer, openDrawer), cross-applet bus intents,
-// and keepAlive suspend/activate hooks.
+// Fresh per-mount ctx, linked AbortSignals, guard/throttle/onHide/onResume,
+// fail-safe teardown, shell integration (setHeader, setBusy, registerDrawer,
+// openDrawer), cross-applet bus intents, and keepAlive suspend/activate hooks.
 
 import { throttleToFrame, throttleToInterval } from '../js/utils.js';
 import { server as defaultServer } from './server.js';
@@ -166,31 +165,4 @@ export function createApplet(spec) {
     },
   };
   return applet;
-}
-
-// Adapter for Phase 1 migration: lets existing createPage modules run inside
-// an applet pane while still receiving ctx.shell / ctx.bus / ctx.server.
-export function wrapLegacyPage(page) {
-  return createApplet({
-    async setup(ctx) {
-      await page.mount(ctx.el, {
-        manifest: ctx.manifest,
-        intent: ctx.intent,
-        shell: ctx.shell,
-        bus: ctx.bus,
-        server: ctx.server,
-        onMountHandle(disposePage) { ctx.state.disposePage = disposePage; },
-      });
-    },
-    activate(_ctx, intent) {
-      page.activate?.(intent);
-    },
-    suspend() {
-      page.suspend?.();
-    },
-    async teardown(ctx) {
-      const disposePage = ctx.state.disposePage;
-      await (disposePage ? disposePage() : page.unmount());
-    },
-  });
 }

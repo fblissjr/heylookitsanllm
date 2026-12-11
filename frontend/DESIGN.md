@@ -161,7 +161,7 @@ Every applet lives in its own directory `frontend/applets/<id>/` containing `man
 
 Shared capabilities live in small, focused, non-singleton ES modules:
 
-1. **`core/applet.js` (`createApplet`):** Evolves `createPage` with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `registerDrawer`, `openDrawer`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
+1. **`core/applet.js` (`createApplet`):** Single applet lifecycle contract with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `registerDrawer`, `openDrawer`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
 2. **`core/server.js`:** Single `EventTarget`-backed reactive cache for `/v1/models`, `/v1/admin/models` residency, auth session state, and active GPU generation ownership across applets. Invalidates cleanly on `onResume` without polling.
 3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned parameter bag** (no module-global singleton cache). Accepts `{ values, model, onChange }` so `Chat`, `Presets`, and `Loom` per-arm lenses can mount identical capability-gated sampler and thinking controls simultaneously without colliding.
 4. **`js/storage.js`:** Single sanctioned module for `localStorage` and `indexedDB` (enforced by `tests/unit/test_frontend_storage_guard.py`), backed by `STORAGE_REGISTRY` with startup retirement sweeps.

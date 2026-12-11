@@ -1,6 +1,6 @@
 // /loom spatial multimodal workbench UI controller.
 // Reuses /js/api.js, /js/streaming.js, /js/image-prep.js, /js/settings.js,
-// /js/settings-drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
+// /core/drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createApplet } from '../../core/applet.js';
 import { armedConfirm, createEl, fillOptions, setStatus } from '../../js/utils.js';

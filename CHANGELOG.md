@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.407] - 2026-12-11
+
+v4 applet migration Pass 2 (`frontend/applets/{audio,presets}/`, `frontend/core/applet.js`, `frontend/css/app.css`, `docs/wiki/frontend/`):
+- **Ported `audio` and `presets` off `wrapLegacyPage` to native `createApplet`:** Moved `frontend/js/pages/{audio,presets}.js` into `frontend/applets/{audio,presets}/index.js` using `ctx.shell.registerDrawer({ samplers: 'hidden' })` (plus `ctx.shell.setBusy` on active audio streaming/WAV/STT work), and extracted scoped `@layer applet` + `@scope` stylesheets (`audio.css`, `presets.css`). Trimmed ~530 more lines from `frontend/css/app.css` while keeping shared `.btn--recording`, `.chat-voice-panel*`, drawer `.preset-*`/`.sysprompt*`, and `/login` rules intact.
+- **Retired legacy v3 page scaffolding:** Removed `wrapLegacyPage` from `frontend/core/applet.js`, deleted `frontend/js/pages/{audio,presets}.js`, `frontend/js/page.js`, and `frontend/js/settings-drawer.js`, pointed `frontend/js/preset-bar.js` directly at `frontend/core/drawer.js`, and removed the two retired `modulepreload` links from `frontend/index.html`. All 8 applets now run natively on `createApplet`.
+- **Wiki & E2E sync:** Updated `docs/wiki/frontend/{embeddings,models-and-config,presets-and-perf}.md` and `.claude/rules/frontend.md` to reference `frontend/applets/*/index.js`, `createApplet`, `core/shell.js`, and `core/drawer.js`; expanded the Chrome E2E scoped-stylesheet check in `tests/e2e/run.mjs` to cover `perf`, `models`, `embeddings`, `audio`, and `presets`.
+
 ## [2.0.406] - 2026-12-11
 
 v4 applet migration Pass 1 (`frontend/applets/{perf,models,embeddings}/`, `frontend/css/app.css`, `tests/e2e/run.mjs`):

@@ -1,22 +1,22 @@
 # Presets page and Perf page
 
-last updated: 2026-12-06
+last updated: 2026-12-11
 
-This page maps two pages end to end: the Presets page (`#/presets`, `frontend/js/pages/presets.js`, with import and export in `frontend/js/preset-io.js`) and the Perf page (`#/perf`, `frontend/js/pages/perf.js`). It starts where the router calls `mount` and stops at the shared primitives each page calls (`createPage`, `armedConfirm`, `request`, the settings drawer), which other pages map. How the drawer applies a preset to a document and saves a document to a preset belongs to [chat-model-and-settings.md](chat-model-and-settings.md). The overview this page goes below is [docs/wiki/frontend_core.md](../frontend_core.md) section 3 (the preset system; its last paragraph is the Presets page) and section 2 (the Perf row); why presets work the way they do is [sharp_edges.md "Presets and the system prompt"](../../architecture/sharp_edges.md#presets-and-the-system-prompt).
+This page maps two applets end to end: the Presets applet (`#/presets`, `frontend/applets/presets/index.js` + `presets.css`, with import and export in `frontend/js/preset-io.js`) and the Perf applet (`#/perf`, `frontend/applets/perf/index.js` + `perf.css`). It starts where the shell calls `mount` and stops at the shared primitives each applet calls (`createApplet`, `armedConfirm`, `request`, the settings drawer), which other pages map. How the drawer applies a preset to a document and saves a document to a preset belongs to [chat-model-and-settings.md](chat-model-and-settings.md). The overview this page goes below is [docs/wiki/frontend_core.md](../frontend_core.md) section 3 (the preset system; its last paragraph is the Presets applet) and section 2 (the Perf row); why presets work the way they do is [sharp_edges.md "Presets and the system prompt"](../../architecture/sharp_edges.md#presets-and-the-system-prompt).
 
 ## Files and what each owns
 
 | File | What it owns here |
 |---|---|
-| `frontend/js/pages/presets.js` | The Presets page: list, cards, the knob editor, rename, duplicate, delete, export, the import review dialog, the Escape hotkey, the resume reload. Holds no module-level state. |
+| `frontend/applets/presets/index.js` | The Presets applet (`createApplet`): list, cards, the knob editor, rename, duplicate, delete, export, the import review and Assist with AI dialogs, the Escape hotkey, the resume reload. Holds no module-level state. |
 | `frontend/js/preset-io.js` | Pure functions with no DOM at import time: `normalizePreset`, `slugifyPresetName`, `uniquePresetFilenames` / `uniqueMarkdownFilenames`, single-preset JSON and Markdown serializers and parsers (`parsePresetJson`, `parsePresetMarkdown`), `parsePresetFiles`, `parsePresetInputs`, `diffPreset`, `unifiedLineDiff`, `planImport`, safe `buildZip` / `buildPresetsZip` (flat regular-file STORE zip), and hardened `extractZipPresetFiles` (STORE + DEFLATE via `DecompressionStream` with Zip Slip, symlink, encryption, CRC-32, and decompression-bomb guards). Mirrors `src/heylook_llm/preset_io.py`; `tests/unit/test_preset_io_cli.py` `test_js_and_python_markdown_json_and_zip_roundtrip_parity` runs both. |
-| `frontend/js/settings.js` | Only `PARAM_META`, which the knob editor and the card summary read (`label`, `type`, `min`, `max`, `step`, `options`). Nothing else from `settings.js` is imported, so the editor never touches the shared sampler cache. |
-| `frontend/js/pages/perf.js` | The Perf page: system metrics, per-model rows, the profile tables, the access gate readout, the observability controls and the log viewer. |
-| `frontend/js/utils.js` | Shared primitives both pages call: `createEl`, `setStatus`, `armedConfirm`, `createUnloadGuard`, `autoGrow`, `formatBytes`, `formatTokens`, `causeWords`. |
+| `frontend/js/settings.js` | Only `PARAM_META`, which the knob editor and the card summary read (`label`, `type`, `min`, `max`, `step`, `options`). Nothing else from `settings.js` is imported, so the editor never touches any shared sampler bag. |
+| `frontend/applets/perf/index.js` | The Perf applet (`createApplet`): system metrics, per-model rows, the profile tables, the access gate readout, the observability controls and the log viewer. |
+| `frontend/js/utils.js` | Shared primitives both applets call: `createEl`, `setStatus`, `armedConfirm`, `createUnloadGuard`, `autoGrow`, `formatBytes`, `formatTokens`, `causeWords`. |
 | `frontend/js/hotkeys.js` | `registerPageHotkeys` (the Presets Escape handler is wired through it) and `isModalOpen`. |
-| `frontend/js/api.js` | The `ROUTES` entries both pages call, `request` and `httpError`, and the session pair `hasActiveSession` / `logoutSession` that Perf's Sign out uses. |
-| `frontend/js/settings-drawer.js` | `registerSettings`, which Perf calls with `{ samplers: 'hidden' }`. Presets does not register. |
-| `frontend/css/app.css` | The `presets__*`, `preset-*` and `perf*` classes, `.btn--armed`, and the global `[hidden]` rule both pages rely on to hide `actions` and the diffs block. |
+| `frontend/js/api.js` | The `ROUTES` entries both applets call, `request` and `httpError`, and the session pair `hasActiveSession` / `logoutSession` that Perf's Sign out uses. |
+| `frontend/core/drawer.js` | Registered via `ctx.shell.registerDrawer({ samplers: 'hidden' })` in both Perf and Presets. |
+| `frontend/applets/presets/presets.css`, `frontend/applets/perf/perf.css`, `frontend/css/primitives.css` | The `@scope`-isolated `presets__*`/`preset-*` and `perf*` classes, `.btn--armed`, and the global `[hidden]` rule both applets rely on to hide `actions` and the diffs block. |
 | `src/heylook_llm/preset_api.py`, `src/heylook_llm/db.py` (`create_preset`, `update_preset`, `delete_preset`, `list_presets`, `_preset_name_taken`), `src/heylook_llm/schema/sampler_params.py` | The presets routes, the store and the `params` validation. |
 | `src/heylook_llm/monitoring_api.py`, `src/heylook_llm/system_metrics.py`, `src/heylook_llm/perf_collector.py` | `GET /v1/system/metrics` and `GET /v1/performance/profile/{time_range}`. |
 | `src/heylook_llm/config_api.py`, `src/heylook_llm/settings.py` (`SettingsSchema`), `src/heylook_llm/auth.py` (`access_config_view`, `require_admin_token`), `src/heylook_llm/auth_api.py` (`logout_submit`), `src/heylook_llm/observability.py` | The config, logs and logout routes Perf calls. |
@@ -46,7 +46,7 @@ Perf page:
 | `s.activeStream` | `ctx.state` | `setup` (`'events'`), `loadLogs` | stream button guard, `loadObservability` (the stream it asks for), `loadLogs` after its await, `renderObsLogs` (empty note and Event fallback), `updateObsSetting` | a new mount |
 | DOM refs (`s.errorEl`, `s.updatedEl`, `s.refreshBtn`, `s.ramUsedEl`, `s.ramAvailEl`, `s.ramTotalEl`, `s.cpuEl`, `s.modelsEl`, `s.rangeButtons`, `s.profileBody`, `s.obsLevelSelect`, `s.obsRetentionInput`, `s.obsStatusEl`, `s.streamButtons`, `s.obsLogsBody`, `s.accessGateEl`, `s.accessSourceEl`, `s.accessAdminEl`, `s.accessErrorEl`, `s.logoutBtn`) | `ctx.state` | `buildSkeleton`; text by the appliers below | the appliers | a new mount |
 | `activeSession` | module state in `api.js` | `markSession` from `request` (a response with `X-Heylook-Session: 1`), `httpError` (a 401 `auth_required`), `logoutSession` | `hasActiveSession`, read by `buildSkeleton` and `applyObsConfig` for `s.logoutBtn.hidden` | a page load |
-| the drawer contribution | `current` in `settings-drawer.js` | `registerSettings({ samplers: 'hidden' })` in Perf `setup` | the drawer's `render` | Perf teardown (the returned unsubscribe) |
+| the drawer contribution | `contributions` in `core/drawer.js` | `ctx.shell.registerDrawer({ samplers: 'hidden' })` in `setup` | the drawer's `render` | applet teardown (the returned unsubscribe) |
 | server: the metrics cache | `SystemMetricsCollector` in `system_metrics.py`, TTL from `cache_ttl_seconds` in `monitoring_api.get_metrics_collector` | `collect` | `GET /v1/system/metrics` without `force_refresh` | its TTL, or `force_refresh=true` |
 | server: the profile buffer | `PerfCollector` in `perf_collector.py`, in memory | request telemetry | `build_profile` | a server restart |
 
@@ -54,7 +54,7 @@ Perf page:
 
 | What the user or browser does | Handler (file and function) | Flow |
 |---|---|---|
-| Navigates to `#/presets` (nav link, or the drawer's "Manage presets" link in `preset-bar.js`) | `app.js` `navigate`, then `presets.js` `setup` | [Presets: setup to first paint](#presets-setup-to-first-paint) |
+| Navigates to `#/presets` (switcher, quick-nav, or the drawer's "Manage presets" link in `preset-bar.js`) | `core/shell.js` `navigate`, then `applets/presets/index.js` `setup` | [Presets: setup to first paint](#presets-setup-to-first-paint) |
 | Clicks Edit on a card | `buildCard` Edit listener | [Presets: edit](#presets-edit) |
 | Types in the editor, changes a knob | `buildEditor` listeners | [Presets: edit](#presets-edit) |
 | Clicks Save in the editor | `armedConfirm` wrapper, then `save` | [Presets: edit](#presets-edit) |
@@ -70,7 +70,7 @@ Perf page:
 | Clicks Export all Markdown | `exportAllMarkdown` | [Presets: export all as Markdown](#presets-export-all-as-markdown) |
 | Clicks Import, picks files | `s.importInput` `change`, `handleImportFiles` | [Presets: import](#presets-import) |
 | Presses a footer button in the import dialog; closes it | `runApply`, `applyImportPlan`; `close`, `closeDialogOnHash`, the `closedby` fallback | [Presets: import](#presets-import) |
-| Navigates to `#/perf` | `app.js` `navigate`, then `perf.js` `setup` | [Perf: setup to first paint](#perf-setup-to-first-paint) |
+| Navigates to `#/perf` | `core/shell.js` `navigate`, then `applets/perf/index.js` `setup` | [Perf: setup to first paint](#perf-setup-to-first-paint) |
 | Clicks Refresh | `setup` Refresh listener | [Perf: Refresh](#perf-refresh) |
 | Clicks a range button | `setup` range listener, `loadProfile` | [Perf: time ranges and the profile](#perf-time-ranges-and-the-profile) |
 | Changes Level or Retention (days) | `updateObsSetting` | [Perf: observability settings](#perf-observability-settings) |
@@ -81,7 +81,7 @@ Perf page:
 
 ### Presets: setup to first paint
 
-Trigger: the router mounts the page (`app.js` `navigate` calls `mount`, which calls `setup`).
+Trigger: the shell mounts the applet (`core/shell.js` `navigate` loads `index.js` + scoped CSS and calls `mount`, which calls `setup`).
 
 Guards: none before the first paint.
 
@@ -143,7 +143,7 @@ Steps:
 16. After the await: if `!ctx.alive`, return. `replaceCard(ctx, saved)` puts the server's row into `s.presets`, builds a new read-mode card (which calls `setEditing(..., false)` and so disarms the unload guard when no other editor is open) and swaps it in. Status `Preset "<name>" saved.`
 17. Cancel calls `replaceCard(ctx, preset)` with the card's own `preset` object: the read-mode card comes back and typed edits are dropped without confirmation.
 
-The unload guard: while `s.openEditors` is not empty, `createUnloadGuard` holds the `beforeunload` handler in `utils.js`, so a reload or tab close shows the browser's own leave-page dialog. In-app navigation (a hash change) is not covered: `app.js` `navigate` unmounts the page and the editor is gone.
+The unload guard: while `s.openEditors` is not empty, `createUnloadGuard` holds the `beforeunload` handler in `utils.js`, so a reload or tab close shows the browser's own leave-page dialog. In-app navigation (a hash change) is not covered: `core/shell.js` `navigate` unmounts the applet and the editor is gone.
 
 Ends when: the card is back in read mode (Save or Cancel), or the editor stays open with an error on the status line.
 
@@ -472,7 +472,7 @@ Steps:
 2. `logoutSession` sends a raw `fetch` `POST /logout` with `Accept: application/json` and an `X-Request-ID` (not through `request`, no signal). The server (`auth_api.logout_submit`) revokes the session tokens in the cookie, clears the cookie and, because the request carries `x-request-id`, answers JSON `{"status": "logged_out"}`.
 3. Whatever the answer, or a network error, `markSession(false)` and `window.location.assign('/login')`.
 
-Ends when: the browser is on `/login`. The drawer has its own Sign out with the same two calls (`settings-drawer.js` `render`).
+Ends when: the browser is on `/login`. The drawer has its own Sign out with the same two calls (`core/drawer.js` `render`).
 
 ## Requests this area makes
 
@@ -584,11 +584,11 @@ The Hour column in "Recent trends" is the server's UTC hour string cut by `forma
 
 | Function | Mapped in |
 |---|---|
-| `createPage`, `ctx.onResume`, `ctx.onTeardown`, `ctx.signal`, `ctx.alive` (`page.js`); `app.js` `navigate` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `createApplet`, `ctx.onResume`, `ctx.onTeardown`, `ctx.signal`, `ctx.alive` (`core/applet.js`); `core/shell.js` `navigate` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `registerPageHotkeys`, `isModalOpen`, the `?` shortcuts sheet (`hotkeys.js`) | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `armedConfirm`, `createUnloadGuard`, `setStatus`, `autoGrow`, `createEl` (`utils.js`) | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `request`, `httpError` (the 401 redirect), `hasActiveSession`, `logoutSession` (`api.js`) | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
-| `registerSettings` and the drawer's own Sign out (`settings-drawer.js`) | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `ctx.shell.registerDrawer` and the drawer's own Sign out (`core/drawer.js`) | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `PARAM_META` (`settings.js`); the drawer's "Manage presets" link, Apply, Save as a new preset, Overwrite X and `provenance()` (`preset-bar.js`) | [chat-model-and-settings.md](chat-model-and-settings.md) |
 | The Models page's own `buildModelRow` (`pages/models.js`) and the fit meter's forced `systemMetrics` read (`model-config.js`) | [models-and-config.md](models-and-config.md) |
 
@@ -607,7 +607,7 @@ From `docs/project/frontend_open_bugs.md`:
 - The 422 message: there is no `RequestValidationError` handler in `src/heylook_llm/api.py`, so a 422 body is `{ detail: [ ... ] }`; `api.js` `httpError` treats any object `detail` as `structured`, reads `structured.error` (absent on a list) and falls back to `res.statusText`. Read, not run; the exact status text depends on the server.
 - The prompt box's growth: `autoGrow` returns early where `field-sizing: content` is supported, and `.preset-edit__prompt` is not in app.css's `@supports (field-sizing: content)` block, so on such a browser the box should not grow and the cap `autoGrow(prompt, 480)` names never applies. Not rendered.
 - The `select` and `checkbox` branches of `knobControl` match no key in today's `PARAM_META`.
-- The `perf.js` `setup` comment says the drawer "still offers the global Display prefs"; `settings-drawer.js` `render` has no such section (the same removal FB-33 names for the user guide).
+- The `perf/index.js` `setup` comment used to mention global Display prefs; `core/drawer.js` `render` has no such section (the same removal FB-33 names for the user guide).
 - Found while mapping, not in `docs/project/frontend_open_bugs.md`, confirmed by reading only:
   - After a "changed elsewhere" refusal, Cancel rebuilds the card from the card's own `preset` (`buildEditor`, `replaceCard`), so Edit reopens with the old `updated_at` and Save refuses again; the advised "Cancel and Edit again" cannot succeed until a `load` (a remount, a resume with no editor open) or a rename refreshes the row.
   - `runApply`'s `load` after an import clears `s.openEditors` and rebuilds every card, so an editor or rename box open on another card is discarded with its typed text; the resume path checks for this and this path does not.

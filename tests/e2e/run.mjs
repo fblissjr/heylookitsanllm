@@ -250,8 +250,14 @@ async function main() {
       assert(seen.every((u) => u.includes('stream=metrics')), `requested ${seen.join(', ')}`);
     });
 
-    await suite.check('v4 applets: perf, models, and embeddings load scoped stylesheets cleanly', async () => {
-      for (const [id, sel] of [['perf', '.perf'], ['models', '.models'], ['embeddings', '.embeddings']]) {
+    await suite.check('v4 applets: perf, models, embeddings, audio, and presets load scoped stylesheets cleanly', async () => {
+      for (const [id, sel] of [
+        ['presets', '.presets'],
+        ['audio', '.audio-page'],
+        ['embeddings', '.embeddings'],
+        ['models', '.models'],
+        ['perf', '.perf'],
+      ]) {
         await route(page, id);
         const state = await page.js((appletId, selector) => {
           const href = `/applets/${appletId}/${appletId}.css`;

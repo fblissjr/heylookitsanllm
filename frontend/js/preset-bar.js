@@ -71,7 +71,7 @@ import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
 import { createSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from './settings.js';
 import { paramValuesEqual } from './preset-io.js';
-import * as drawer from './settings-drawer.js';
+import * as drawer from '../core/drawer.js';
 
 const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
   'eleven', 'twelve'];

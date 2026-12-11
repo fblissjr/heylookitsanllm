@@ -1,12 +1,12 @@
 # Models page and the config editor
 
-last updated: 2026-12-09
+last updated: 2026-12-11
 
-This page maps what runs on the Models page (`#/models`, `frontend/js/pages/models.js`) for every user action, the per-model config editor it mounts (`frontend/js/model-config.js`), and the shared components that render the engine contract and stage load settings (`frontend/js/engine.js`, `frontend/js/load-panel.js`, `frontend/js/context-select.js`). It starts at the page's `setup` and stops at the page lifecycle (`createPage`, the router, the settings drawer: [shell-and-lifecycle.md](shell-and-lifecycle.md)) and at the places chat uses the shared components ([chat-model-and-settings.md](chat-model-and-settings.md)). Server behaviour is described only as far as the client relies on it. The overview this sits below is [frontend_core.md](../frontend_core.md); why things are the way they are is in [sharp_edges.md, "Model switching and the config editor"](../../architecture/sharp_edges.md#model-switching-and-the-config-editor) and ["Config effect classes"](../../architecture/sharp_edges.md#config-effect-classes).
+This page maps what runs on the Models applet (`#/models`, `frontend/applets/models/index.js` + `frontend/applets/models/models.css`) for every user action, the per-model config editor it mounts (`frontend/js/model-config.js`), and the shared components that render the engine contract and stage load settings (`frontend/js/engine.js`, `frontend/js/load-panel.js`, `frontend/js/context-select.js`). It starts at the applet's `setup` and stops at the applet lifecycle (`createApplet`, `core/shell.js`, the settings drawer: [shell-and-lifecycle.md](shell-and-lifecycle.md)) and at the places chat uses the shared components ([chat-model-and-settings.md](chat-model-and-settings.md)). Server behaviour is described only as far as the client relies on it. The overview this sits below is [frontend_core.md](../frontend_core.md); why things are the way they are is in [sharp_edges.md, "Model switching and the config editor"](../../architecture/sharp_edges.md#model-switching-and-the-config-editor) and ["Config effect classes"](../../architecture/sharp_edges.md#config-effect-classes).
 
 ## Files and what each owns
 
-- `frontend/js/pages/models.js`: page state, the skeleton, the model list and its rows, Load, Unload and Reload, which config panel is open, the per-model drafts, the fit gate on the row button, the unsaved-template unload guard, the Escape hotkey, the watch-folder editor and the danger zone. It owns the one status area (`.models__status`); the editor reports into it through `onError`.
+- `frontend/applets/models/index.js` (+ `models.css`): applet state (`createApplet`), the skeleton, the model list and its rows, Load, Unload and Reload, which config panel is open, the per-model drafts, the fit gate on the row button, the unsaved-template unload guard, the Escape hotkey, the watch-folder editor and the danger zone. It owns the one status area (`.models__status`); the editor reports into it through `onError`.
 - `frontend/js/model-config.js`: `createModelConfigEditor` (schema to controls, effect-class sections, dirty tracking, Save, Reset, Reload now), `buildFitMeter` (the "Memory fit" section), `buildPrefixSnapshotPanel` (persistent MLX prefix snapshot pin/unpin), `buildChatTemplatePanel` (the "Chat template" section), `configSummary` (the row's config chip) and `hasUnsavedTemplate`.
 - `frontend/js/engine.js`: `readFact`, `contextCeiling`, `contextRunning`, `engineSummary`, `renderEngine` (the full view, used by this page) and `renderEngineCompact` (the compact view, used by chat).
 - `frontend/js/load-panel.js`: `createLoadPanel`, one control per `load_setting` field for the next load. Only chat mounts it.
@@ -16,7 +16,7 @@ This page maps what runs on the Models page (`#/models`, `frontend/js/pages/mode
 
 ## State
 
-Page state lives on `ctx.state` (written `s` below), created fresh by `createPage` on every mount.
+Applet state lives on `ctx.state` (written `s` below), created fresh by `createApplet` on every mount.
 
 | Name | Where it lives | Written by | Read by | Reset when |
 |---|---|---|---|---|
@@ -51,8 +51,8 @@ Page state lives on `ctx.state` (written `s` below), created fresh by `createPag
 
 | What the user or browser does | Handler (file and function) | Flow |
 |---|---|---|
-| Navigates to `#/models` | `frontend/js/app.js` `navigate`, then `models.js` `setup` | [Mount](#mount-setup-to-first-paint) |
-| Leaves the page | `page.js` `unmount` | [Teardown](#teardown) |
+| Navigates to `#/models` | `frontend/core/shell.js` `navigate`, then `applets/models/index.js` `setup` | [Mount](#mount-setup-to-first-paint) |
+| Leaves the applet | `core/applet.js` `dispose` | [Teardown](#teardown) |
 | Clicks a row's `Load` or `Unload` | `models.js` `toggleLoad` | [Load or Unload](#load-or-unload-a-row) |
 | Clicks `Configure` or `Close` | `models.js` `toggleConfig` | [Open and close](#open-and-close-a-config-panel) |
 | Edits a field in the editor | the listener in `model-config.js` `buildControl`, then `onEdit` | [Edit](#edit-a-field-drafts-dirty-tracking-and-the-pending-note) |
@@ -74,7 +74,7 @@ Page state lives on `ctx.state` (written `s` below), created fresh by `createPag
 
 ### Mount: setup to first paint
 
-Trigger: the hash route `models` in `app.js` `ROUTES`; `navigate` awaits `currentPage.mount(main)`, which calls `setup(ctx)`.
+Trigger: the hash route `models` in `core/shell.js`; `navigate` loads `applets/models/index.js` + `models.css` and awaits `instance.mount(pane, host)`, which calls `setup(ctx)`.
 
 Guards: none.
 
@@ -716,9 +716,9 @@ Every request goes through `api.js` `request` with an `X-Request-ID` header; err
 
 | Function | What it is used for | Mapped in |
 |---|---|---|
-| `page.js` `createPage` (`ctx.state`, `ctx.signal`, `ctx.alive`, `ctx.onTeardown`) | the page lifecycle | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
-| `app.js` `navigate` | mounting and unmounting the page | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
-| `settings-drawer.js` `registerSettings` | the drawer offers no sampler panel on this page | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/applet.js` `createApplet` (`ctx.state`, `ctx.signal`, `ctx.alive`, `ctx.onTeardown`) | the applet lifecycle | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/shell.js` `navigate` | mounting and unmounting the applet | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/drawer.js` (`ctx.shell.registerDrawer`) | the drawer offers no sampler panel on this applet | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `hotkeys.js` `registerPageHotkeys` | the Escape handler | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `api.js` `request`, `httpError` | the wire and the error shape | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | `utils.js` `createUnloadGuard`, `armedConfirm`, `debounce`, `createEl`, `formatTokens`, `formatBytes` | shared primitives; their behaviour as used is described in the flows above | no sibling page owns them |

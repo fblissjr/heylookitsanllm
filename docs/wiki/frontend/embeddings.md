@@ -1,20 +1,20 @@
 # Embeddings page
 
-last updated: 2026-11-24
+last updated: 2026-12-11
 
-This page maps `#/embeddings` end to end: what `frontend/js/pages/embeddings.js` does from `setup` to teardown, every function of `frontend/js/embed-kit.js` it calls, and the two server routes it talks to (`POST /v1/embeddings` and `DELETE /v1/requests/{request_id}`), as far as the page relies on them. It starts where the router calls `mount` and stops at the boundary of shared code (the page lifecycle, the API layer, the settings drawer), which sibling pages map. It sits below [frontend_core.md](../frontend_core.md), which gives the one-paragraph overview of this page; the wire contract is in [docs/frontend_v3_spec.md](../../frontend_v3_spec.md) section 4, "Embeddings".
+This page maps `#/embeddings` end to end: what `frontend/applets/embeddings/index.js` (with scoped styles in `frontend/applets/embeddings/embeddings.css`) does from `setup` to teardown, every function of `frontend/js/embed-kit.js` it calls, and the two server routes it talks to (`POST /v1/embeddings` and `DELETE /v1/requests/{request_id}`), as far as the applet relies on them. It starts where the shell calls `mount` and stops at the boundary of shared code (the applet lifecycle, the API layer, the settings drawer), which sibling pages map. It sits below [frontend_core.md](../frontend_core.md), which gives the one-paragraph overview of this applet; the wire contract is in [docs/frontend_v3_spec.md](../../frontend_v3_spec.md) section 4, "Embeddings".
 
 ## Files and what each owns
 
 | File | What it owns here |
 |---|---|
-| `frontend/js/pages/embeddings.js` | The whole page: DOM, `ctx.state`, the model list and `refreshModel`, the tabs (`switchMode`), Compare (`addItem`, `execute`), the Stop button, the video window preview dialog (`openWindowPreview`, `cleanupPreview`), the Lab (`labEmbedAll`, `runLabBenchmark`, `renderLabResults`, `importFromCompare`, the sample and folder loaders, the configuration list), the `download` helper and the teardown hook. |
+| `frontend/applets/embeddings/index.js` | The whole applet (`createApplet`): DOM, `ctx.state`, the model list and `refreshModel`, the tabs (`switchMode`), Compare (`addItem`, `execute`), the Stop button, the video window preview dialog (`openWindowPreview`, `cleanupPreview`), the Lab (`labEmbedAll`, `runLabBenchmark`, `renderLabResults`, `importFromCompare`, the sample and folder loaders, the configuration list), the `download` helper and the teardown hook (`embeddings.css` holds its `@scope` styles). |
 | `frontend/js/embed-kit.js` | Pure and near-pure helpers shared by both modes: `maxBytesFor`, `mimeOf`, `kindOf`, `fileToBase64`, `mediaBlock`, `textBlock`, `embedBatch`, `embedWithRetry`, `planBatches`, `thumbnail`, `cosine`, `scoreItem`, `evaluateCase`, `summarize`, `buildPlan`, `buildSampleDataset`, plus `KINDS`, `EXT_MIME` and `SAMPLE_SET`. |
 | `tests/e2e/embed-kit.test.mjs` | `node --test` checks for the kit's pure functions (`cosine`, `evaluateCase`, `summarize`, `buildPlan`, `scoreItem`, `maxBytesFor`, `planBatches`). It also holds a `storage.js` registry check unrelated to this page. |
 | `tests/e2e/run.mjs` | The only browser check that touches this page: "every route mounts with no page error" visits `embeddings` and asserts no `#main > .error-note` and no page error. |
 | `frontend/css/app.css` | The `.embeddings` and `.embeddings__*` rules. |
 | `frontend/js/api.js` | Shared: `api.listModels` (through `request`), `requestId`, `httpError`. |
-| `frontend/js/settings-drawer.js` | Shared: `registerSettings`, which this page calls with `{ samplers: "hidden" }`. |
+| `frontend/core/drawer.js` | Shared: registered via `ctx.shell.registerDrawer({ samplers: "hidden" })`. |
 | `src/heylook_llm/embeddings_api.py` | `create_embeddings`, the `POST /v1/embeddings` handler. |
 | `src/heylook_llm/schema/embeddings.py` | `EmbeddingRequest`, `EmbeddingItem`, `EmbeddingText`, `EmbeddingMedia`, `EmbeddingSource`, `VideoWindows`, `EmbeddingResult`, `EmbeddingVector`, `EmbeddingWindow`; the limit constants (`MAX_ITEMS`, `MAX_BLOCKS_PER_ITEM`, `MAX_TEXT_CHARS`, `MAX_MEDIA_BYTES`, `MAX_VIDEO_BYTES`, `MAX_REQUEST_MEDIA_BYTES`, `MEDIA_BYTES_BY_TYPE`) and `request_limits`, which builds `engine.embedding.limits` from them. |
 | `src/heylook_llm/embedding_models.py` | `embedding_info`, the object that becomes `engine.embedding`; `_video_windows`; `gguf_embedding_profile`. |
@@ -27,7 +27,7 @@ This page maps `#/embeddings` end to end: what `frontend/js/pages/embeddings.js`
 
 ## State
 
-Everything lives in the mount: `ctx.state` is fresh per mount (`page.js` `createPage`) and the closure variables die with `setup`. Nothing is written to browser storage; the page does not import `storage.js`.
+Everything lives in the mount: `ctx.state` is fresh per mount (`core/applet.js` `createApplet`) and the closure variables die with `setup`. Nothing is written to browser storage; the applet does not import `storage.js`.
 
 | Name | Where it lives | Written by | Read by | Reset when |
 |---|---|---|---|---|
@@ -51,7 +51,7 @@ Everything lives in the mount: `ctx.state` is fresh per mount (`page.js` `create
 
 | What the user or browser does | Handler, as file and function | Flow |
 |---|---|---|
-| Opens `#/embeddings` (desktop sidebar "Embeddings", the drawer's "Embeddings workbench" link, or the hash) | `frontend/js/app.js` `navigate` then `embeddings.js` `setup` | Mount and first paint |
+| Opens `#/embeddings` (applet switcher, desktop quick-nav, or the hash) | `frontend/core/shell.js` `navigate` then `applets/embeddings/index.js` `setup` | Mount and first paint |
 | Changes Model | `embeddings.js` `refreshModel` | Model change |
 | Changes Dimensions | `embeddings.js` `invalidate` | Compare: editing items and blocks |
 | Clicks Compare or Embedding Lab | `embeddings.js` `switchMode` | Tabs |
@@ -67,7 +67,7 @@ Everything lives in the mount: `ctx.state` is fresh per mount (`page.js` `create
 | Add configuration, Add prompts on vs. off, Remove on a configuration | `embeddings.js` `pushLabConfig`, `addLabAblation`, `renderLabConfigs` | Lab: configurations |
 | Run benchmark | `embeddings.js` `runLabBenchmark` | Lab: Run benchmark |
 | Download benchmark JSON | `embeddings.js` `download` | Downloads |
-| Leaves the page (any route change) | `page.js` `unmount`, then the page's `ctx.onTeardown` hooks | Teardown |
+| Leaves the applet (any route change) | `core/applet.js` `dispose`, then the applet's `ctx.onTeardown` hooks | Teardown |
 
 The page registers no `ctx.onHide` or `ctx.onResume` hook and no hotkeys.
 
@@ -75,7 +75,7 @@ The page registers no `ctx.onHide` or `ctx.onResume` hook and no hotkeys.
 
 ### Mount and first paint
 
-Trigger: `app.js` `navigate` loads `pages/embeddings.js` and calls `mount(main)`; `createPage` builds `ctx` and awaits `setup(ctx)`.
+Trigger: `core/shell.js` `navigate` loads `applets/embeddings/index.js` (and `embeddings.css`) and calls `mount(pane, host)`; `createApplet` builds `ctx` and awaits `setup(ctx)`.
 
 Guards: none before the first await.
 
@@ -589,8 +589,8 @@ Other lines:
 
 | Function | Mapped in |
 |---|---|
-| `page.js` `createPage` (`ctx.state`, `ctx.signal`, `ctx.alive`, `ctx.onTeardown`, `unmount`); `app.js` `navigate`, `main.dataset.mounted`, the sidebar entry | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
-| `settings-drawer.js` `registerSettings` and its `render` (which also draws the "Embeddings workbench" link the phone uses to reach this page) | [shell-and-lifecycle.md](shell-and-lifecycle.md); the sampler panel this page hides is in [chat-model-and-settings.md](chat-model-and-settings.md) |
+| `core/applet.js` `createApplet` (`ctx.state`, `ctx.signal`, `ctx.alive`, `ctx.onTeardown`, `dispose`); `core/shell.js` `navigate`, `main.dataset.mounted`, the applet switcher | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
+| `core/drawer.js` (`ctx.shell.registerDrawer`) and its `render` | [shell-and-lifecycle.md](shell-and-lifecycle.md); the sampler panel this applet hides is in [chat-model-and-settings.md](chat-model-and-settings.md) |
 | `api.js` `api.listModels` (`request`), `requestId`, `httpError`; `utils.js` `createEl` | [shell-and-lifecycle.md](shell-and-lifecycle.md) |
 | The models list and rescanning that the empty-list message points to | [models-and-config.md](models-and-config.md) |
 

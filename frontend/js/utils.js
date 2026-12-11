@@ -18,7 +18,7 @@ export function createEl(tag, props = {}, children = []) {
 }
 
 // Coalesce repeated calls into one run per animation frame. `.cancel()`
-// drops any pending frame (createPage calls it on teardown).
+// drops any pending frame (createApplet calls it on teardown).
 export function throttleToFrame(fn) {
   let raf = null;
   let lastArgs = null;

@@ -5,7 +5,7 @@
   "group": "create",
   "order": 30,
   "entry": "./index.js",
-  "styles": [],
+  "styles": ["./audio.css"],
   "layout": "workspace",
   "keepAlive": true,
   "requiresCapabilities": ["tts", "stt"],
