@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.418] - 2026-12-12
+
+Embeddings & CoreML ANE exporter audit fixes (`src/heylook_llm/providers/mlx_embeddings.py`, `src/heylook_llm/providers/video_windows.py`, `src/heylook_llm/providers/audio_windows.py`, `src/heylook_llm/embedding_models.py`, `src/heylook_llm/model_importer.py`, `scripts/build_ane_embeddings.py`, `scripts/embedding_ane_parity_probe.py`, `docs/api_integration.md`, `tests/unit/test_embeddings.py`).
+- **Audio Conformer causal mask off-by-one (`scripts/build_ane_embeddings.py`):** fixed `valid = (dist >= 0) & (dist < past_horizon)` (`12` past keys `0..11`, matching upstream `transformers`, `mlx-vlm`, and `mlx-swift-lm`) instead of `<= past_horizon` (`13` keys), and recompiled `EmbeddingGemma2AudioANE.mlmodelc`.
+- **Transformers 5.x `processor_kwargs` & loader cleanup (`src/heylook_llm/providers/mlx_embeddings.py`):** moved `padding=True` and `truncation=False` inside `processor_kwargs` in `_render` (eliminating per-call `transformers` warnings), switched TF5 loader dispatch from `native_dimensions == 768` to `model_type == EMBEDDING_GEMMA2["mlx"]`, and dropped unused vision imports (`VISUAL_PATCH_KEYS`, `gathered_position_embeddings`).
+- **Video/audio windowing & discovery hygiene:** guarded zero-frame decodes in `video_windows.py` (`content` and `fps` paths), fixed `embed_audio_windows` return docstring in `audio_windows.py`, dropped the unreachable `compute_unit == "ane"` check and stale bucket comment in `embedding_models.py`, and skipped MLX drafter pairing explicitly via `skip_drafter=True` on both CoreAI ANE and MLX embedding checkpoints in `model_importer.py`.
+- **Parity probe & docs:** added a BPE-tricky text case (`text_bpe_tricky`) to `scripts/embedding_ane_parity_probe.py` and documented CoreML ANE static vision aspect buckets, media-placeholder `400` rejection next to media, MLX windowed vs. non-windowed ragged audio SSCP padding, and ANE OOM `503` cache-isolation in `docs/api_integration.md` §10.
+- **Verification:** `uv run pytest tests/unit/test_embeddings.py tests/unit/test_coreai_embeddings.py tests/contract/test_embeddings.py tests/unit/test_model_registry.py tests/unit/test_modality_detection.py tests/unit/test_gguf_import.py tests/unit/test_coreai_audio.py -v` (`163/163` passed); live `scripts/embedding_ane_parity_probe.py` against `embeddinggemma-2-ane` (rebuilt worker `8662028` + recompiled `EmbeddingGemma2AudioANE.mlmodelc`) vs `embeddinggemma-2-MLX-BF16` passed all `13/13` cases (zero `transformers` `processor_kwargs` warnings).
+
 ## [2.0.417] - 2026-12-11
 
 Frontend: review fixes for v2.0.414 and v2.0.416 (`frontend/applets/chat/stream.js`, `tests/e2e/lib/server.mjs`, three frontend wiki pages).

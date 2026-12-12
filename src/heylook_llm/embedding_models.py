@@ -19,7 +19,8 @@ EMBEDDING_GEMMA2 = {"mlx": "embedding_gemma2", "gguf": "gemma-embedding2"}
 # Published Matryoshka training contract, not inferred from the hidden width.
 GEMMA2_DIMENSIONS = (128, 256, 512, 768)
 GEMMA2_CONTEXT = 8192
-# Compiled CoreML ANE text backbone enumerates [64, 320, 512, 768, 1024] buckets.
+# Fallback ANE text context when compiled metadata.json is absent; compiled
+# Multi-Function EmbeddingGemma2TextANE.mlmodelc derives buckets (e.g. seq_128..seq_2048) dynamically.
 ANE_GEMMA2_CONTEXT = 1024
 
 _ANE_TEXT_SENTINELS = (
@@ -248,8 +249,7 @@ def embedding_info(provider, config):
         if cfg.get("model_type") != EMBEDDING_GEMMA2.get(provider):
             return None
         has_ane_text = _has_ane_text_assets(root)
-        wants_ane = str(config.get("compute_unit") or "").lower() == "ane"
-        is_ane = has_ane_text and (wants_ane or not _has_root_safetensors(root))
+        is_ane = has_ane_text and not _has_root_safetensors(root)
         modalities = ["text"]
         if is_ane:
             max_input_tokens = _ane_text_max_tokens(root)

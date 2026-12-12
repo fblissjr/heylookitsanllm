@@ -1076,7 +1076,13 @@ the generation route answers.
 Pass `vision_tokens` (e.g. `140` or `280` on `coreai-ane`, or `[70, 140, 280, 560, 1120]`
 on MLX `EmbeddingGemma 2`; check `engine.embedding.vision_tokens`) to pin the
 per-image soft-token budget across runtimes or resolutions; unsupported values
-return `400`.
+return `400`. Note that `coreai-ane` compiles 6 static Vision aspect buckets
+(`480x672`, `672x480`, `528x528` for `140`; `672x960`, `960x672`, `768x768` for
+`280`), whereas MLX resizes to arbitrary 48 px-aligned aspect ratios: non-bucket
+aspects (such as 16:9 widescreen or tall `9:19.5` phone screenshots) stretch to
+the nearest ANE bucket (`~0.970–0.987` cosine vs MLX, compared with `0.994+` on
+bucket-matched aspects), so key heterogeneous indices by runtime or normalize
+extreme aspect ratios when cross-runtime failover matters.
 Omit `prompt_name` for no prefix. On `EmbeddingGemma 2`, `task:` prompt names
 (`SearchQuery`, `Document`, `Classification`, `Clustering`, `SentenceSimilarity`,
 etc.) belong on **text-only** items; omit `prompt_name` on single-media items and
@@ -1084,7 +1090,9 @@ interleaved multimodal items (e.g. `[image, text]` or `[audio, text]`) so the
 model sees raw multimodal layout without a text-only task prefix.
 `input` also accepts a string or list of strings.
 Each item produces one vector, including when it combines multiple ordered text,
-image, audio and video blocks. A list of items is a batch of independent vectors.
+image, audio and video blocks. Text blocks sharing an item with media must not
+contain literal media placeholder tokens (`<|image|>`, `<|video|>`, `<|audio|>`;
+rejected with `400` on both MLX and `coreai-ane`). A list of items is a batch of independent vectors.
 Media sources are HTTP(S) URLs or base64 (`data` instead of `url`). Video embeds
 visual frames; include a separate audio block for its soundtrack.
 
@@ -1108,12 +1116,17 @@ symmetric `"windows": {"seconds": 30, "stride": 15}` on audio blocks (MLX and
 CoreAI ANE; check `engine.embedding.audio_windows`; `sampling` is video-only and
 rejected with `422` on audio). Audio windows return `frame_times: []`; clips
 longer than `30.0 s` return the L2-normalized mean of their window vectors as
-the item's primary `embedding`. A video block is capped at 256 MiB (image
+the item's primary `embedding`. On MLX, `audio.windows` tail-pads slices to
+640-sample (`40 ms`) SSCP stride multiples (matching `coreai-ane`), whereas
+non-windowed MLX audio runs upstream unpadded — avoid mixing windowed and
+non-windowed MLX vectors for short ragged (`< 30 s`, non-40 ms) clips in one
+index. A video block is capped at 256 MiB (image
 and audio blocks at 32 MiB; 256 MiB of media per request), so a very long or
 high-bitrate video may need re-encoding before upload.
 
-Transient Metal or ANE out-of-memory errors trigger a best-effort MLX cache
-clear and return a retryable HTTP `503` with `Retry-After`.
+Transient Metal or ANE out-of-memory errors return a retryable HTTP `503` with
+`Retry-After` (MLX clears its cache on the worker; `coreai-ane` returns `503`
+without touching the MLX allocator).
 
 Read `data[].embedding` in `index` order. Vectors are L2-normalized after optional
 supported dimension truncation. Scores from their dot product are cosine

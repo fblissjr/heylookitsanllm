@@ -1,12 +1,10 @@
 """Native mlx-vlm embeddings, executed only on a leased pinned worker."""
+from pathlib import Path
+
+from heylook_llm.embedding_models import EMBEDDING_GEMMA2, read_json
 from .base import InvalidGenerationRequest
 from .common.embedding import check_cancel
-from .common.gemma4_vision import (
-    VISUAL_PATCH_KEYS,
-    bind_position_gather,
-    gathered_position_embeddings,
-    trim_visual_padding,
-)
+from .common.gemma4_vision import bind_position_gather, trim_visual_padding
 
 
 def load(provider):
@@ -68,7 +66,7 @@ def _load(provider):
     from mlx_vlm.generate.common import generation_stream
     model_path = provider.config["model_path"]
     with mx.stream(generation_stream):
-        if (provider.embedding or {}).get("native_dimensions") == 768:
+        if read_json(Path(model_path) / "config.json").get("model_type") == EMBEDDING_GEMMA2["mlx"]:
             provider.model, provider.processor = _load_embedding_gemma2_tf5(model_path)
         else:
             provider.model, provider.processor = load_model(model_path)
@@ -95,15 +93,12 @@ def _messages(prompt, parts):
 
 
 def _render(provider, conversations, *, vision_tokens=None):
-    extra = (
-        {"processor_kwargs": {"images_kwargs": {"max_soft_tokens": vision_tokens}}}
-        if vision_tokens is not None
-        else {}
-    )
+    processor_kwargs: dict = {"padding": True, "truncation": False}
+    if vision_tokens is not None:
+        processor_kwargs["images_kwargs"] = {"max_soft_tokens": vision_tokens}
     return provider.processor.apply_chat_template(
         conversations, tokenize=True, return_dict=True, return_tensors="mlx",
-        padding=True, truncation=False, load_audio_from_video=False,
-        **extra,
+        load_audio_from_video=False, processor_kwargs=processor_kwargs,
     )
 
 

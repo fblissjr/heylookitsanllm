@@ -128,13 +128,21 @@ def embed_windows(provider, prompt, part, check_cancel, too_long, forward):
         times = in_window / metadata.fps
         if sampling == "content":
             frames, md = decode(in_window)
+            if len(frames) == 0:
+                continue
             in_window = in_window[:len(frames)]
             times = in_window / metadata.fps
             sel = pick_content(frames, times, lo, hi, max_frames, fps=fps)
+            if not sel:
+                continue
             frames = frames[sel]
         else:
             sel = pick_fps(times, lo, hi, fps, max_frames)
+            if not sel:
+                continue
             frames, md = decode(in_window[sel])
+            if len(frames) == 0:
+                continue
             sel = sel[:len(frames)]
         md = copy.copy(md)
         md.frames_indices = in_window[sel]

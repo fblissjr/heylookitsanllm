@@ -186,6 +186,20 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "text_bpe_tricky",
+            "modality": "text",
+            "item": {
+                "prompt_name": "Document",
+                "content": [{
+                    "type": "text",
+                    "text": (
+                        "EmbeddingGemma 2: MLXSwiftLMEmbeddingGemma2Engine unbelievable "
+                        "antidisestablishmentarianism electroencephalographically | col1 | col2 |"
+                    ),
+                }],
+            },
+        },
+        {
             "name": "text_long_seq2048",
             "modality": "text",
             "item": {

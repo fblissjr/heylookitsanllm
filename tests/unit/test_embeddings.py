@@ -451,10 +451,58 @@ def test_vision_tokens_passed_to_mlx_render_and_gguf_rejects_audio_windows(info)
         mlx_embeddings._embed_one(
             provider, 1, ("", [{"type": "audio", "path": "/tmp/x.wav"}]), vectors, vision_tokens=140
         )
-    assert captured_kwargs[0].get("processor_kwargs") == {"images_kwargs": {"max_soft_tokens": 140}}
-    assert "processor_kwargs" not in captured_kwargs[1]
+    assert captured_kwargs[0].get("processor_kwargs") == {
+        "padding": True,
+        "truncation": False,
+        "images_kwargs": {"max_soft_tokens": 140},
+    }
+    assert captured_kwargs[1].get("processor_kwargs") == {
+        "padding": True,
+        "truncation": False,
+    }
+    assert "padding" not in captured_kwargs[0]
+    assert "truncation" not in captured_kwargs[0]
 
     # GGUF rejects audio windows cleanly.
     gguf_provider = Provider("embed", {}, False)
     with pytest.raises(InvalidGenerationRequest, match="audio windows"):
         gguf_embed(gguf_provider, [("", [{"type": "audio", "path": "/tmp/a.wav", "windows": {"seconds": 10.0}}])], None)
+
+
+def test_video_windows_content_mode_skips_zero_decoded_frames():
+    import numpy as np
+    from types import SimpleNamespace
+    from heylook_llm.providers.video_windows import embed_windows
+
+    md = SimpleNamespace(duration=4.0, fps=2.0, total_num_frames=8, frames_indices=None)
+
+    class _FakeVP:
+        fps = 1.0
+        max_frames = 32
+
+        def _decode_video(self, path, selector):
+            idx = selector(md)
+            if len(idx) == 1 and idx[0] == 0:
+                return np.zeros((1, 8, 8, 3), dtype=np.uint8), md
+            return np.zeros((0, 8, 8, 3), dtype=np.uint8), md
+
+    class _FakeProc:
+        video_processor = _FakeVP()
+
+        def apply_chat_template(self, messages, tokenize=False):
+            return "<vid>"
+
+        def __call__(self, **kwargs):
+            raise AssertionError("proc() must not be called when 0 frames are decoded")
+
+    provider = SimpleNamespace(processor=_FakeProc(), context_length=2048)
+    windows, tokens = embed_windows(
+        provider,
+        "",
+        {"path": "/tmp/empty.mp4", "windows": {"seconds": 4.0, "sampling": "content"}},
+        lambda: None,
+        lambda n: RuntimeError(str(n)),
+        lambda inp: [1.0, 0.0],
+    )
+    assert windows == []
+    assert tokens == 0

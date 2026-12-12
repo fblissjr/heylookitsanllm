@@ -38,7 +38,7 @@ def pad_audio_sscp(waveform: np.ndarray, *, max_samples: int) -> np.ndarray:
 
 
 def embed_audio_windows(provider, prompt, part, check_cancel, too_long, forward):
-    """Window vectors for one audio part. Returns (windows, tokens, duration_s)."""
+    """Window vectors for one audio part. Returns (primary, windows, tokens)."""
     from mlx_vlm.utils import load_audio
 
     proc = provider.processor

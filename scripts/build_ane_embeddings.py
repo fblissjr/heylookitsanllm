@@ -721,7 +721,9 @@ def export_audio_tower(checkpoint_dir: Path, state: dict, out_dir: Path, compile
     col = torch.arange(context_size).view(1, 1, context_size)
     key_idx = torch.arange(block_count).view(block_count, 1, 1) * chunk_size - past_horizon + col
     dist = row + past_horizon - col
-    valid = (dist >= 0) & (dist <= past_horizon) & (key_idx >= 0) & (key_idx < subsampled_len)
+    # Exclusive past bound (`dist < past_horizon`, i.e. 12 valid keys 0..11) matches
+    # transformers `sliding_window_mask_function((attention_context_left - 1, 0))`, mlx-vlm, and mlx-swift-lm.
+    valid = (dist >= 0) & (dist < past_horizon) & (key_idx >= 0) & (key_idx < subsampled_len)
     attn_mask_bias = torch.where(
         valid,
         torch.zeros_like(dist, dtype=torch.float32),

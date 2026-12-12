@@ -107,7 +107,7 @@ class ModelImporter:
                 dirs.clear()
             elif self._is_coreai_embedding_checkpoint(root_path):
                 logging.info(f"Found CoreAI ANE embedding model in: {rel_path}")
-                model = self._create_mlx_entry(root_path, config_data, is_audio=True)
+                model = self._create_mlx_entry(root_path, config_data, skip_drafter=True)
                 if model:
                     models.append(model)
                     logging.info(f"Added CoreAI ANE embedding model: {model['id']}")
@@ -122,7 +122,12 @@ class ModelImporter:
                     logging.info(f"Added GGUF model: {model['id']}")
             elif self._is_mlx_model(root_path):
                 logging.info(f"Found MLX model in: {rel_path}")
-                model = self._create_mlx_entry(root_path, config_data)
+                is_embedding = (
+                    (config_data or {}).get("model_type") == "embedding_gemma2"
+                    or (root_path / "config_sentence_transformers.json").is_file()
+                    or (root_path / "1_Pooling" / "config.json").is_file()
+                )
+                model = self._create_mlx_entry(root_path, config_data, skip_drafter=is_embedding)
                 if model:
                     models.append(model)
                     logging.info(f"Added MLX model: {model['id']}")
@@ -702,7 +707,14 @@ class ModelImporter:
             config_data = self._read_model_config(path)
         return detect_modalities(path, config_data)
 
-    def _create_mlx_entry(self, path: Path, config_data: Optional[dict] = None, *, is_audio: bool = False) -> Optional[dict]:
+    def _create_mlx_entry(
+        self,
+        path: Path,
+        config_data: Optional[dict] = None,
+        *,
+        is_audio: bool = False,
+        skip_drafter: bool = False,
+    ) -> Optional[dict]:
         """Create a heylook.toml entry for an MLX model."""
         model_id = path.name
         if model_id in self.existing_ids:
@@ -717,7 +729,7 @@ class ModelImporter:
         # storing. Materializing any of these is a copy that rots when the
         # model dir changes in place.
         config: dict[str, Any] = {"model_path": str(path)}
-        draft = None if is_audio else self._pick_mlx_drafter(path, config_data)
+        draft = None if (is_audio or skip_drafter) else self._pick_mlx_drafter(path, config_data)
         if draft is not None:
             # Spec decode is on wherever a model has a drafter (owner decision
             # 2026-09-24, same as gguf); unset draft_model_path in the model's
