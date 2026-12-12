@@ -517,18 +517,23 @@ still sends `include_usage` gets what it asked for and the field is ignored.)
 
 Every one is optional and **absent means the server's cascade decides**
 (server floor, then the model's vendor `generation_config`, then its
-heylook config; `sampler_sources` on `/v1/models` says which won per field).
+`model.heylook.toml` / `heylook.toml` defaults — including per-model
+`thinking_budget_tokens` (`>= 1`) and `repetition_context_size` (`>= 1`) across
+both MLX and GGUF, while `seed` and `system_prompt` are forbidden on model
+configs; `sampler_sources` on `/v1/models` says which layer won per field).
 `model` is the exception: a request without one is a 400 listing the ids
 (v2.0.150), because there is no default model.
 
 **Unknown fields are ignored, not rejected** — by design, so an Anthropic SDK
 sending a field heylook does not implement still works. The exceptions are
-named: a removed field (`logprobs`, `top_logprobs`, `sampler`, `preset`,
-`show_special_tokens: true`, `vision_tokens`) and a misspelling of a real one
+named: a removed or stateless-boundary field (`logprobs`, `top_logprobs`,
+`sampler`, `preset`, `preset_id`, `show_special_tokens: true`,
+`vision_tokens`, `steering`) and a misspelling of a real one
 (`enable_thinking`, `max_new_tokens`, `system_prompt`,
-`chat_template_kwargs`) each answer **422** naming the right field or the
-removal. Any other typo in an optional field is a silent no-op, so check field
-names against `/openapi.json`.
+`chat_template_kwargs`) each answer **422** naming the right field, the
+removal, or `POST /v1/presets/resolve` (for `preset` / `preset_id`). Any other
+typo in an optional field is a silent no-op, so check field names against
+`/openapi.json`.
 
 `tools` and `tool_choice` (v2.0.283+) follow Anthropic's Messages shape across
 both MLX (`mlx_vlm.tools`) and GGUF (`llama-server`): declare function tools
@@ -585,8 +590,14 @@ engine will not behave identically on the other; on gguf in particular a long
 final user message is inside the window.
 
 `thinking` also takes Anthropic's object form: `{"type": "enabled",
-"budget_tokens": 256}` caps thinking at that many tokens. The engine enforces
-it (llama-server's reasoning budget; on MLX, heylook's
+"budget_tokens": 256}` caps thinking at that many tokens. Omitting
+`budget_tokens` inherits any per-model `thinking_budget_tokens` default from
+`model.heylook.toml` (silently dropped when thinking is off or the model lacks
+`thinking_budget`), or runs uncapped when none is configured. Passing
+`budget_tokens: 0` is the **explicit uncap sentinel**: it overrides any
+model-level `thinking_budget_tokens` default and runs uncapped on both MLX and
+GGUF. The engine enforces a positive cap (llama-server's reasoning budget; on
+MLX, heylook's
 `GracefulThinkingBudgetCriteria`): for budgets `>= 32` on MLX, once reasoning
 reaches the final 15% of the cap, the engine closes cleanly on the next natural
 line break or sentence boundary (guarding against decimals, abbreviations, and
@@ -681,6 +692,7 @@ and null as one condition.
 | Bad request body, or a removed/misspelt/unbuilt field (see [Knobs](#knobs)) | **422** naming the field |
 | `Host` header the server does not recognise, or mismatched `Origin` / `Sec-Fetch-Site` on a state-changing request (see [§6](#6-auth)) | **403** naming the fix or `{error:{code:"csrf_rejected"}}` |
 | Image plan, prompt preview, or prefix snapshot asked of a model that is not loaded | **409** (these routes never load a model) |
+| Preset `name` or `external_key` collision on create, update, or `POST /v1/presets/sync` | **409** naming the conflicting name or key |
 | Too many failed `POST /login` attempts | **429** + `Retry-After` (10 failures per 60 s per peer) |
 | Failure *after* the stream opened | in-band `event: error`, `data: {type:"error", error:{type, message}}` |
 
@@ -985,22 +997,32 @@ sampler bag, not wire fields: they take the internal names
 `enable_thinking` and `thinking_budget_tokens` (not `thinking`), beside
 `reasoning_effort` and the sampler knobs. An unknown key is dropped, and so
 is a key the model lacks the capability for, silently. A preset's `params`
-use the same names, so expanding one onto `/v1/messages` means renaming
+use the same names, so expanding one onto `/v1/messages` means either renaming
 `enable_thinking` to `thinking` and `thinking_budget_tokens` to
-`thinking.budget_tokens`; every other key carries over as is.
+`thinking.budget_tokens` yourself, or calling `POST /v1/presets/resolve` (or
+`GET /v1/presets/{id_or_key}/resolve?model=<id>`) to receive a directly
+sendable `/v1/messages` payload fragment with incompatible keys filtered out.
 
 **Presets and prefix snapshots** (spec §4):
-- `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}`, and
-  `GET /v1/presets/{id}/system-media/{media_id}` store named
-  system-prompt-plus-sampler bundles (plus optional `system_media` images) that
-  a client expands into request fields itself (the server never applies a preset
-  to a request; bundled creative presets pin `top_k: 0` since v2.0.377 so
-  `min_p` / vendor sampling is not clipped). (`/v1/notebooks` was retired in
-  v2.0.364.)
-- `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, and
-  `POST /v1/presets/{id}/snapshot/load` list, save, delete, and preload managed
-  disk prefix snapshots for a preset's system prompt on the currently loaded MLX
-  model (409 if the target model is not loaded).
+
+`/v1/messages` remains strictly stateless and DB-free (`preset`, `preset_id`,
+and `sampler` all return `422`). Stored presets live under one `/v1/presets`
+resource (SQLite-backed) and carry optional sync/composition metadata:
+`external_key` (unique when non-null, for rename-safe lookups and syncing),
+`seeded_sha256` (last synced upstream digest), server-computed `prompt_sha256`
+(SHA-256 hex digest of `\r\n`/`\r`-normalized `system_prompt`, or `null` when
+empty), and `prompt_mode` (`"replace" | "prepend" | "append"`, default
+`"replace"`). (`/v1/notebooks` was retired in v2.0.364.)
+
+| Route | Purpose |
+|---|---|
+| `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}` | List, create, patch, and delete named system-prompt-plus-sampler bundles (plus optional `system_media` images); bundled creative presets pin `top_k: 0` so `min_p` / vendor sampling is not clipped |
+| `GET /v1/presets/{id_or_key}` | Fetch one preset by internal `id` first, falling back to `external_key` (accepts slash-containing keys such as `writing/editor` raw or percent-encoded) |
+| `GET /v1/presets/{id}/system-media/{media_id}` | Serve one stored `system_media` image blob attached to a preset |
+| `POST /v1/presets/sync` | Idempotent batch sync (`mode: "dry_run" \| "apply"`, default `"dry_run"`; flags `overwrite`, `auto_update`, `sync_params`, `reset_params`). Matches `external_key` first (preserving user-renamed `name`), falling back to `name` with key stamping (`409` on collision). With `auto_update: true`, performs a 3-way check (`seeded_sha256 != null && prompt_sha256 == seeded_sha256`) so user-edited or unseeded presets are never clobbered (returning `skip_existing` with `remote_system_prompt`). `apply` stamps `seeded_sha256` and invalidates cached prefix snapshots on prompt/media changes. |
+| `POST /v1/presets/resolve` | Chain one or more presets (`presets: [id \| external_key \| exact name]`) left-to-right against `model` with optional caller base `system`, `system_override`, and `params` (caller wins last). Composes `system_prompt` by `prompt_mode` (`\n\n` join for `prepend`/`append`; empty prompts make no claim), inlines blob-backed `system_media` as base64 when supported, translates `enable_thinking` / `thinking_budget_tokens` into `thinking` (preserving `budget_tokens: 0` uncap), and statically filters unsupported capabilities (`thinking`, `thinking_budget`, `reasoning_effort` incl. `off_rejects_depth`, MLX-only `loop_contrast`/`layer_contrast`, `system_media`) **without loading an unloaded model**. Returns `{model, messages_payload, resolved_presets, dropped}`; merge `messages` into `messages_payload` and POST directly to `/v1/messages`. |
+| `GET /v1/presets/{id_or_key}/resolve?model=<id>` | Convenience single-preset resolver (`id` first, fallback `external_key`; optional `system` and `system_override` query params) returning the same `{model, messages_payload, resolved_presets, dropped}` shape without loading the model |
+| `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, `POST /v1/presets/{id}/snapshot/load` | List, save, delete, and preload managed disk prefix snapshots for a preset's system prompt on the currently loaded MLX model (`409` if the target model is not loaded) |
 
 **Model administration** (admin; spec §4 "Admin models"):
 
@@ -1320,9 +1342,12 @@ rather than a guarantee, for reasons the closing note gives:
 - **`thinking` is a bool or Anthropic's object form.** The bool is the
   local-model `enable_thinking` template switch. The object form takes
   `type` (`enabled`/`disabled`, no `adaptive`) and `budget_tokens`, and
-  relaxes Anthropic in two ways: `budget_tokens` is optional (absent = no
-  cap, and there is no 1024 minimum), and so is `type` (absent = the model's
-  own default, so a budget can be set without deciding the switch). The template variables
+  relaxes Anthropic in three ways: `budget_tokens` is optional (absent = inherit
+  any per-model `thinking_budget_tokens` default, else uncapped; there is no
+  1024 minimum), `budget_tokens: 0` is an explicit uncap sentinel overriding
+  any model default on both MLX and GGUF, and `type` is optional (absent = the
+  model's own default, so a budget can be set without deciding the switch). The
+  template variables
   are top-level fields (`thinking`, `reasoning_effort`); a request sending
   llama-server's `chat_template_kwargs` gets a 422 naming them (v2.0.86)
   rather than a silent drop.
