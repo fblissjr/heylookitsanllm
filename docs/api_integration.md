@@ -254,7 +254,13 @@ not the run's KV; `performance.cache` says what a request reused.
   drafted (gguf only, the drafter's proposals are known there);
   `draft_share` is accepted out of emitted (both engines). They are different
   quantities and are never merged; the old `draft_acceptance` carried either
-  one depending on the engine and is gone.
+  one depending on the engine and is gone. On MLX `b1_runner` (v2.0.421+),
+  both `kind == "mtp"` and `kind == "dflash"` (`DFlash` / causal
+  sliding-window `DFlash2`) run with Sun et al. lossless block verification,
+  `PrefixCacheStore` / `/v1/cache/warm` persistence, stateless
+  `presence_penalty` / `repetition_penalty`, and `thinking.budget_tokens`
+  (`Qwen4-35B-A3B` keeps fused-MoE MTP as default while supporting `DFlash2`
+  opt-in).
 
 **As of v1.79.58 there is ONE rule, and it replaces the per-field table this
 section used to carry:**
@@ -509,7 +515,9 @@ On models advertising `"system_media"` (`engine.vision.supports_system_media == 
 speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 `<think>` spans, disables speculative drafting while active), `seed`
 (an integer `0..4294967294`, the same on both engines: llama-server reserves
-`4294967295` for a random seed),
+`4294967295` for a random seed; on MLX since v2.0.422, seeded requests are
+isolated via stateless per-request `mx.random.key` with no global MLX RNG
+mutation),
 `thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
@@ -689,6 +697,7 @@ and null as one condition.
 | Cannot make room — another model is resident and generating | **503**, same envelope as a full queue (v1.79.53+; a **500** carrying `MODEL_BUSY` before that) |
 | Generation queue full | **503**, body `{error:{code:"model_overloaded"}}`, plus `Retry-After` and `X-RateLimit-*` headers |
 | Misconfigured API key file (group/other permission bits or empty) | **503**, body `{error:{code:"auth_misconfigured"}}` (no `Retry-After` — fail fast, do not retry) |
+| Active generation worker stalled past `HEYLOOK_WORKER_STALL_SECONDS` (`GET`/`HEAD /health`, v2.0.422) | **503**, body `{"status": "stalled"}` (unauthenticated, zero extra fields; idle never stalls) |
 | Bad request body, or a removed/misspelt/unbuilt field (see [Knobs](#knobs)) | **422** naming the field |
 | `Host` header the server does not recognise, or mismatched `Origin` / `Sec-Fetch-Site` on a state-changing request (see [§6](#6-auth)) | **403** naming the fix or `{error:{code:"csrf_rejected"}}` |
 | Image plan, prompt preview, or prefix snapshot asked of a model that is not loaded | **409** (these routes never load a model) |
@@ -836,11 +845,16 @@ Responses:
   The response `detail` carries the pattern.
 
 Cancellation is cooperative: the decode loop stops at the next token
-boundary, so a run blocked in a long prompt prefill stops when that finishes,
-not instantly. A cancel sent while the model is still loading is
-accepted (v2.0.182; before that it was a 404 and the run went ahead): the
-load itself cannot be interrupted, and the run ends with no tokens once it
-finishes.
+boundary, and long prompt prefills check cancellation between prefill chunks.
+On MLX `b1_runner` (v2.0.422+), cancelling mid-prefill (via
+`DELETE /v1/requests/{id}` or stream disconnect) retains already-completed
+prefill chunks (plus MTP/DFlash drafter prefiller state) in the prefix cache
+so an immediate retry with an edited tail reuses already-prefilled KV; MLX
+also snapshots automatic next-turn / agent-step prefix checkpoints
+(`common_prefix - 1`) for hybrid recurrent models. A cancel sent while the
+model is still loading is accepted (v2.0.182; before that it was a 404 and the
+run went ahead): the load itself cannot be interrupted, and the run ends with
+no tokens once it finishes.
 
 This endpoint covers `/v1/messages`, `/v1/embeddings`,
 `/v1/audio/transcriptions` (including CoreAI ANE runs), and
@@ -1046,7 +1060,7 @@ empty), and `prompt_mode` (`"replace" | "prepend" | "append"`, default
 
 | Route | Purpose |
 |---|---|
-| `GET/HEAD /health` | Unauthenticated liveness check returning `{"status": "ok"}` (exempt from the access gate) |
+| `GET/HEAD /health` | Unauthenticated liveness check returning `200 {"status": "ok"}`, or HTTP `503 {"status": "stalled"}` (v2.0.422) if an active generation worker stalls past `HEYLOOK_WORKER_STALL_SECONDS` (`300s` default; idle never stalls; `<= 0` disables; exempt from the access gate with zero extra fields disclosed) |
 | `GET/HEAD/POST /login`, `POST /logout` | Browser session sign-in (`heylook_session` cookie) and logout (`include_in_schema=False`; API clients use `x-api-key` or `Authorization: Bearer`) |
 | `POST /v1/cache/clear` (admin) | Clear prompt and vision caches for one model or all |
 | `POST /v1/data/clear` (admin) | Delete every conversation and message (presets survive) |
