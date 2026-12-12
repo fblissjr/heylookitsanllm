@@ -30,10 +30,12 @@ import re
 import tomllib
 from typing import Any, Literal, Sequence
 
+from heylook_llm.db import compute_prompt_sha256
 from heylook_llm.preset_io import (
     ParamDiff,
     PresetFormatError,
     PresetRecord,
+    _media_fingerprint,
     diff_preset,
     load_presets_from_paths,
     normalize_params,
@@ -42,6 +44,10 @@ from heylook_llm.preset_io import (
     serialize_preset_json,
     serialize_preset_markdown,
 )
+
+
+class SyncConflictError(ValueError):
+    """Raised when incoming sync items collide on external_key or name."""
 
 InsertMode = Literal["marker", "after", "before", "top", "bottom", "after-first"]
 FallbackPosition = Literal["top", "bottom", "after-first"]
@@ -80,6 +86,9 @@ class SyncPresetEntry:
     fenced_block_index: int | None = None
     has_insert_rules: bool = False
     has_explicit_params: bool = False
+    external_key: str | None = None
+    prompt_mode: str | None = None
+    system_media: tuple[dict[str, Any], ...] | None = None
 
 
 @dataclass
@@ -97,6 +106,17 @@ class SyncAction:
     prompt_changed: bool
     param_diffs: tuple[ParamDiff, ...] = ()
     prompt_diff: tuple[str, ...] = ()
+    effective_name: str = ""
+    stamp_external_key: str | None = None
+    old_prompt_mode: str = "replace"
+    new_prompt_mode: str = "replace"
+    update_prompt_mode: bool = False
+    update_media: bool = False
+    media_changed: bool = False
+    remote_prompt_sha256: str | None = None
+    remote_seeded_sha256: str | None = None
+    new_prompt_sha256: str | None = None
+    matched_by: Literal["external_key", "name", "none"] = "none"
 
 
 @dataclass
@@ -586,8 +606,17 @@ def load_sync_entries(
 # ---------------------------------------------------------------------------
 
 
-def find_remote_preset(remote_presets: Sequence[dict[str, Any]], target_name: str) -> dict[str, Any] | None:
-    """Match a remote preset by exact name first, then case-insensitive fallback."""
+def find_remote_preset(
+    remote_presets: Sequence[dict[str, Any]],
+    target_name: str,
+    *,
+    external_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Match a remote preset by external_key first, then exact name, then case-insensitive name."""
+    if external_key:
+        for p in remote_presets:
+            if p.get("external_key") == external_key:
+                return p
     for p in remote_presets:
         if p.get("name") == target_name:
             return p
@@ -603,40 +632,96 @@ def plan_preset_sync(
     remote_presets: Sequence[dict[str, Any]],
     *,
     overwrite: bool = False,
+    auto_update: bool = False,
     sync_params: bool = False,
     reset_params: bool = False,
 ) -> list[SyncAction]:
-    """Plan idempotent create/update/skip_existing/unchanged actions."""
-    manage_params = bool(sync_params or reset_params)
+    """Plan idempotent create/update/skip_existing/unchanged actions.
+
+    Matching order: ``external_key`` first (preserving any user-renamed ``name``),
+    then ``name`` (exact, then case-insensitive). Raises ``SyncConflictError`` on
+    duplicate keys/targets in the incoming batch or ``external_key`` collisions.
+    """
+    by_ext_key: dict[str, dict[str, Any]] = {
+        str(p["external_key"]): p
+        for p in remote_presets
+        if p.get("external_key")
+    }
+    seen_batch_keys: set[str] = set()
+    seen_remote_ids: set[str] = set()
+    seen_new_names: set[str] = set()
+
     actions: list[SyncAction] = []
 
     for entry in entries:
-        remote = find_remote_preset(remote_presets, entry.target_name)
+        ext_key = entry.external_key.strip() if isinstance(entry.external_key, str) and entry.external_key.strip() else None
+        if ext_key is not None:
+            if ext_key in seen_batch_keys:
+                raise SyncConflictError(f"Duplicate external_key in sync batch: {ext_key!r}")
+            seen_batch_keys.add(ext_key)
+
+        matched_by: Literal["external_key", "name", "none"] = "none"
+        stamp_external_key: str | None = None
+        remote: dict[str, Any] | None = None
+
+        if ext_key is not None and ext_key in by_ext_key:
+            remote = by_ext_key[ext_key]
+            matched_by = "external_key"
+        else:
+            remote = find_remote_preset(remote_presets, entry.target_name)
+            if remote is not None:
+                matched_by = "name"
+                if ext_key is not None:
+                    remote_key = remote.get("external_key")
+                    if remote_key is not None and remote_key != ext_key:
+                        raise SyncConflictError(
+                            f"Preset {remote.get('name')!r} already belongs to external_key "
+                            f"{remote_key!r}; cannot claim external_key {ext_key!r}"
+                        )
+                    if remote_key is None:
+                        stamp_external_key = ext_key
+
+        if remote is not None:
+            rid = str(remote.get("id") or "")
+            if rid:
+                if rid in seen_remote_ids:
+                    raise SyncConflictError(
+                        f"Multiple sync entries target the same preset {remote.get('name')!r} (id={rid})"
+                    )
+                seen_remote_ids.add(rid)
+            effective_name = str(remote.get("name") or entry.target_name)
+        else:
+            effective_name = entry.target_name
+            low_name = effective_name.lower()
+            if low_name in seen_new_names:
+                raise SyncConflictError(f"Duplicate new preset name in sync batch: {effective_name!r}")
+            seen_new_names.add(low_name)
+
         old_sys = normalize_prompt((remote or {}).get("system_prompt"))
         old_params = {
             k: v for k, v in ((remote or {}).get("params") or {}).items() if v is not None
         }
+        old_mode = str((remote or {}).get("prompt_mode") or "replace")
 
         new_sys = normalize_prompt(entry.system_prompt)
+        new_sha = compute_prompt_sha256(new_sys)
         entry_updates_params = bool(
             reset_params or (sync_params and (entry.has_explicit_params or bool(entry.params)))
         )
         if remote is None:
             new_params = dict(entry.params)
-        elif entry_updates_params:
-            new_params = dict(entry.params)
+            new_mode = entry.prompt_mode or "replace"
         else:
-            # Prompt-only sync (or --sync-params on a raw .md entry with no declared params):
-            # leave remote params untouched (omitted from PUT body).
-            new_params = dict(old_params)
+            new_params = dict(entry.params) if entry_updates_params else dict(old_params)
+            new_mode = entry.prompt_mode if entry.prompt_mode is not None else old_mode
 
         if remote is None:
             prompt_diff = tuple(
                 difflib.unified_diff(
                     [],
                     (new_sys or "").splitlines(),
-                    fromfile=f"remote/{entry.target_name} (new)",
-                    tofile=f"local/{entry.source_label}",
+                    fromfile=f"remote/{effective_name} (new)",
+                    tofile=f"local/{entry.source_label or effective_name}",
                     lineterm="",
                     n=3,
                 )
@@ -658,20 +743,54 @@ def plan_preset_sync(
                     prompt_changed=new_sys is not None,
                     param_diffs=param_diffs,
                     prompt_diff=prompt_diff,
+                    effective_name=effective_name,
+                    stamp_external_key=ext_key,
+                    old_prompt_mode="replace",
+                    new_prompt_mode=new_mode,
+                    update_prompt_mode=True,
+                    update_media=entry.system_media is not None,
+                    media_changed=bool(entry.system_media),
+                    remote_prompt_sha256=None,
+                    remote_seeded_sha256=None,
+                    new_prompt_sha256=new_sha,
+                    matched_by="none",
                 )
             )
             continue
 
+        old_sha = (
+            remote.get("prompt_sha256")
+            if "prompt_sha256" in remote
+            else compute_prompt_sha256(old_sys)
+        )
+        old_seeded = remote.get("seeded_sha256")
+
         probe_rec = PresetRecord(
-            name=entry.target_name,
+            name=effective_name,
             system_prompt=new_sys,
             params=new_params if entry_updates_params else old_params,
+            system_media=entry.system_media,
+            prompt_mode=new_mode,
         )
         changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
+        media_changed = (
+            entry.system_media is not None
+            and _media_fingerprint(remote.get("system_media")) != _media_fingerprint(entry.system_media)
+        )
+        mode_changed = old_mode != new_mode
+
         if not changed:
-            action: Literal["create", "update", "skip_existing", "unchanged"] = "unchanged"
+            if stamp_external_key is not None:
+                action: Literal["create", "update", "skip_existing", "unchanged"] = "update"
+            else:
+                action = "unchanged"
         else:
-            action = "update" if overwrite else "skip_existing"
+            can_auto_update = bool(
+                auto_update
+                and old_seeded is not None
+                and old_sha == old_seeded
+            )
+            action = "update" if (overwrite or can_auto_update) else "skip_existing"
 
         actions.append(
             SyncAction(
@@ -686,6 +805,17 @@ def plan_preset_sync(
                 prompt_changed=prompt_changed,
                 param_diffs=p_diffs,
                 prompt_diff=prompt_diff,
+                effective_name=effective_name,
+                stamp_external_key=stamp_external_key,
+                old_prompt_mode=old_mode,
+                new_prompt_mode=new_mode,
+                update_prompt_mode=mode_changed,
+                update_media=media_changed,
+                media_changed=media_changed,
+                remote_prompt_sha256=old_sha,
+                remote_seeded_sha256=old_seeded,
+                new_prompt_sha256=new_sha,
+                matched_by=matched_by,
             )
         )
 

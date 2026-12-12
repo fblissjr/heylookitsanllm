@@ -127,12 +127,14 @@ class ChatRequest(BaseModel):
     # Offered only where the engine can close the model's thinking format
     # (the `thinking_budget` capability).
     thinking_budget_tokens: Optional[int] = Field(
-        default=None, ge=1,
+        default=None, ge=0,
         description="Hard cap on thinking tokens: past it the block is forced "
                     "closed and the reply continues. On MLX the token that "
                     "crosses the cap is still emitted (mlx-vlm's rule), so the "
                     "block can hold this many plus one before the close. "
-                    "A cap, not a quality-neutral setting. Absent = no cap.")
+                    "A cap, not a quality-neutral setting. Absent = model "
+                    "default (or no cap); 0 = explicit uncap overriding any "
+                    "model-level default.")
 
     # Additional sampler parameters
     presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0, description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).")
@@ -497,6 +499,12 @@ class MLXModelConfig(BaseModel):
             "Counts only tokens THIS reply has generated, never the prompt "
             "(v2.0.60) -- see presence_penalty."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    repetition_context_size: Optional[int] = Field(
+        default=None, ge=1,
+        description=(
+            "Per-model default token lookback window for repetition_penalty. "
+            "Unset = engine default. A request field still wins over this."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
     presence_penalty: Optional[float] = Field(
         default=None,
         description=(
@@ -647,6 +655,14 @@ class MLXModelConfig(BaseModel):
             "variable name whenever set -- gpt-oss/harmony reads depth with "
             "no enable_thinking at all. A value the template does not offer "
             "is not sent (logged). Unset = the template's own default."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    thinking_budget_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description=(
+            "Per-model default hard cap on thinking tokens. Unset = uncapped. "
+            "Silently ignored when thinking is off or when this model lacks "
+            "the `thinking_budget` capability. A request field overrides this "
+            "(send 0 to uncap explicitly)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     # NOTE: no supports_thinking here (removed v1.46.0) -- MLX thinking
     # capability is DERIVED (template probe / enable_thinking / the explicit
@@ -1456,6 +1472,13 @@ class GGUFModelConfig(BaseModel):
             "loops. llama.cpp's window counts the prompt's tail too, unlike "
             "MLX's (see presence_penalty)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    repetition_context_size: Optional[int] = Field(
+        default=None, ge=1,
+        description=(
+            "Per-model default token lookback window for repetition_penalty, "
+            "sent as llama-server's repeat_last_n. Unset = engine default. "
+            "A request field still wins over this."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
     # model-level default cap
     max_tokens: Optional[int] = Field(
         default=None, gt=0,
@@ -1537,6 +1560,15 @@ class GGUFModelConfig(BaseModel):
             "entry under the template's own variable name. A value the "
             "template does not offer is not sent (logged), so it can never "
             "become llama-server's 500. Unset = the template's own default."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    thinking_budget_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description=(
+            "Per-model default hard cap on thinking tokens, sent as "
+            "llama-server's reasoning_budget_tokens when thinking is active. "
+            "Unset = uncapped. Silently ignored when thinking is off or when "
+            "this model lacks the `thinking_budget` capability. A request "
+            "field overrides this (send 0 to uncap explicitly)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
 
     # llama-server's default logical batch, the ceiling n_ubatch is clamped to

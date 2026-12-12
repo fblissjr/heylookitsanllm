@@ -20,6 +20,7 @@ const WINDOWS_RESERVED_NAMES = new Set([
 const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 
 const FORBIDDEN_PARAM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_PROMPT_MODES = new Set(['replace', 'prepend', 'append']);
 const YAML_SPECIAL_START = new Set([...'?:,-[]{}#&*!|>\'"%@`']);
 const YAML_BOOL_OR_NULL = new Set(['true', 'false', 'null', 'yes', 'no', 'on', 'off', '~']);
 const INT_RE = /^-?\d+$/;
@@ -107,6 +108,27 @@ export function normalizeSystemMedia(value) {
   return out;
 }
 
+export function normalizeExternalKey(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') {
+    throw new Error("Preset 'external_key' must be a string or null");
+  }
+  const cleaned = value.trim();
+  return cleaned || null;
+}
+
+export function normalizePromptMode(value) {
+  if (value === null || value === undefined || value === '') return 'replace';
+  if (typeof value !== 'string') {
+    throw new Error("Preset 'prompt_mode' must be a string");
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (!VALID_PROMPT_MODES.has(cleaned)) {
+    throw new Error(`Preset 'prompt_mode' must be one of append, prepend, replace (got ${JSON.stringify(value)})`);
+  }
+  return cleaned;
+}
+
 export function normalizePreset(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Preset entry must be an object');
@@ -122,6 +144,14 @@ export function normalizePreset(raw) {
   if (Object.prototype.hasOwnProperty.call(raw, 'system_media') && raw.system_media !== undefined) {
     const media = normalizeSystemMedia(raw.system_media);
     if (media !== undefined) out.system_media = media;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'external_key') && raw.external_key !== undefined && raw.external_key !== null) {
+    const extKey = normalizeExternalKey(raw.external_key);
+    if (extKey) out.external_key = extKey;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'prompt_mode') && raw.prompt_mode !== undefined && raw.prompt_mode !== null) {
+    const mode = normalizePromptMode(raw.prompt_mode);
+    if (mode !== 'replace') out.prompt_mode = mode;
   }
   return out;
 }
@@ -273,6 +303,12 @@ function parseYamlScalar(raw, { asString = false } = {}) {
 export function serializePresetMarkdown(preset) {
   const rec = normalizePreset(preset);
   const lines = ['---', `name: ${formatYamlScalar(rec.name)}`];
+  if (rec.external_key) {
+    lines.push(`external_key: ${formatYamlScalar(rec.external_key)}`);
+  }
+  if (rec.prompt_mode && rec.prompt_mode !== 'replace') {
+    lines.push(`prompt_mode: ${formatYamlScalar(rec.prompt_mode)}`);
+  }
   const paramKeys = Object.keys(rec.params).sort();
   if (paramKeys.length) {
     lines.push('params:');
@@ -297,6 +333,8 @@ export function parsePresetMarkdown(text, fallbackName = null) {
   const lines = cleaned.split('\n');
 
   let name = null;
+  let externalKey = null;
+  let promptMode = null;
   const params = Object.create(null);
   let bodyText = cleaned;
 
@@ -325,6 +363,10 @@ export function parsePresetMarkdown(text, fallbackName = null) {
         const rest = line.slice(colon + 1).trim();
         if (key === 'name') {
           name = parseYamlScalar(rest, { asString: true });
+        } else if (key === 'external_key') {
+          externalKey = parseYamlScalar(rest, { asString: true }) || null;
+        } else if (key === 'prompt_mode') {
+          promptMode = parseYamlScalar(rest, { asString: true }) || null;
         } else if (key === 'params') {
           if (!rest) {
             inParams = true;
@@ -371,11 +413,14 @@ export function parsePresetMarkdown(text, fallbackName = null) {
   if (!resolvedName) {
     throw new Error("Markdown preset is missing 'name' in frontmatter");
   }
-  return normalizePreset({
+  const raw = {
     name: resolvedName,
     system_prompt: bodyText || null,
     params,
-  });
+  };
+  if (externalKey !== null) raw.external_key = externalKey;
+  if (promptMode !== null) raw.prompt_mode = promptMode;
+  return normalizePreset(raw);
 }
 
 function fileStem(filename) {
@@ -552,13 +597,17 @@ export function diffPreset(existing, incoming) {
   const promptDiff = promptChanged ? unifiedLineDiff(oldPrompt || '', newPrompt || '') : [];
   const mediaChanged = incoming.system_media !== undefined
     && mediaKey(existing.system_media) !== mediaKey(incoming.system_media);
+  const oldMode = normalizePromptMode(existing.prompt_mode ?? 'replace');
+  const newMode = normalizePromptMode(incoming.prompt_mode ?? 'replace');
+  const promptModeChanged = oldMode !== newMode;
 
   return {
-    changed: paramDiffs.length > 0 || promptChanged || mediaChanged,
+    changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged,
     paramDiffs,
     promptChanged,
     promptDiff,
     mediaChanged,
+    promptModeChanged,
   };
 }
 
@@ -575,6 +624,7 @@ export function planImport(incomingList, existingPresets) {
         promptChanged: false,
         promptDiff: [],
         mediaChanged: false,
+        promptModeChanged: false,
       };
     }
     const diff = diffPreset(existing, incoming);

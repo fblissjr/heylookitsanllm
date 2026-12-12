@@ -10,16 +10,21 @@ Wire contract: docs/frontend_v3_spec.md §4.
 """
 
 import asyncio
+import base64
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from heylook_llm import db, preset_snapshots
+from heylook_llm import db, preset_snapshots, preset_sync
+from heylook_llm.capabilities import derived_model_facts
 from heylook_llm.conversation_api import serve_media_blob_response
 from heylook_llm.db import get_db as _get_db
+from heylook_llm.providers.contract import thinking_controls
+from heylook_llm.samplers import MLX_ONLY_SAMPLER_KEYS, REQUEST_SAMPLER_FIELDS
 from heylook_llm.schema.sampler_params import SamplerParams
+from heylook_llm.thinking_controls import check_depth
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +32,8 @@ preset_router = APIRouter(
     prefix="/v1/presets",
     tags=["Presets"],
 )
+
+PromptMode = Literal["replace", "prepend", "append"]
 
 
 # `params` uses the INTERNAL sampler spellings, the same ones the conversation
@@ -37,14 +44,14 @@ preset_router = APIRouter(
 # though, and it is stated on every one of these models rather than only on
 # the read one: a preset's params forwarded VERBATIM to /v1/messages is a 422
 # on `enable_thinking` (v2.0.50 -- before that it was silently dropped and the
-# request answered with the cascade default). Found by a client author who
-# hit it on the presets people actually use.
+# request answered with the cascade default). Use POST /v1/presets/resolve to
+# obtain a directly sendable /v1/messages payload.
 _PARAMS_DOC = (
     "Sampler knobs the preset pins, in the INTERNAL spellings (`enable_thinking`, "
-    "not `thinking`). The server never applies them -- a client copies each key "
-    "onto the request itself. They go verbatim into the conversation generate "
-    "route's `overrides`; on /v1/messages, `enable_thinking` must be renamed to "
-    "`thinking` or the request is refused. Absent keys stay unset."
+    "not `thinking`). They go verbatim into the conversation generate route's "
+    "`overrides`; for /v1/messages, either translate `enable_thinking` / "
+    "`thinking_budget_tokens` into `thinking` or call POST /v1/presets/resolve. "
+    "Absent keys stay unset."
 )
 
 
@@ -56,6 +63,18 @@ class PresetCreate(BaseModel):
         description="Optional list of system-prompt image blocks stored with the preset.",
     )
     params: SamplerParams = Field(default_factory=dict, description=_PARAMS_DOC)
+    external_key: str | None = Field(
+        default=None,
+        description="Optional stable external identifier (unique when non-null) for rename-safe sync and lookup.",
+    )
+    seeded_sha256: str | None = Field(
+        default=None,
+        description="Optional SHA-256 of the upstream system_prompt when seeded; enables 3-way auto_update.",
+    )
+    prompt_mode: PromptMode = Field(
+        default="replace",
+        description="How this preset's system_prompt composes when chained: replace, prepend, or append.",
+    )
 
 
 class PresetUpdate(BaseModel):
@@ -66,6 +85,18 @@ class PresetUpdate(BaseModel):
         description="Replace preset system media when provided (`[]` clears). Omitting preserves existing media.",
     )
     params: SamplerParams | None = Field(default=None, description=_PARAMS_DOC)
+    external_key: str | None = Field(
+        default=None,
+        description="Set or clear the external_key (unique when non-null).",
+    )
+    seeded_sha256: str | None = Field(
+        default=None,
+        description="Set or clear the seeded_sha256 digest.",
+    )
+    prompt_mode: PromptMode | None = Field(
+        default=None,
+        description="How this preset's system_prompt composes when chained: replace, prepend, or append.",
+    )
 
 
 class Preset(BaseModel):
@@ -82,6 +113,22 @@ class Preset(BaseModel):
         description="Optional system-prompt image blocks attached to this preset.",
     )
     params: dict = Field(default_factory=dict, description=_PARAMS_DOC)
+    external_key: str | None = Field(
+        default=None,
+        description="Optional stable external identifier (unique when non-null).",
+    )
+    seeded_sha256: str | None = Field(
+        default=None,
+        description="SHA-256 of the upstream system_prompt when last seeded/synced.",
+    )
+    prompt_mode: PromptMode = Field(
+        default="replace",
+        description="How this preset's system_prompt composes when chained: replace, prepend, or append.",
+    )
+    prompt_sha256: str | None = Field(
+        default=None,
+        description="Server-computed SHA-256 hex digest of normalized system_prompt, or null when empty.",
+    )
     created_at: str = Field(description="ISO-8601 UTC timestamp")
     updated_at: str = Field(description="ISO-8601 UTC timestamp")
 
@@ -94,6 +141,134 @@ class PresetList(BaseModel):
 class PresetDeleted(BaseModel):
     status: Literal["deleted"]
     id: str
+
+
+class PresetSyncItem(BaseModel):
+    external_key: str | None = Field(
+        default=None,
+        description="Optional stable external identifier for rename-safe matching.",
+    )
+    name: str = Field(min_length=1, description="Preset display name.")
+    system_prompt: str | None = Field(
+        default=None,
+        description="System prompt text, or null for settings-only preset.",
+    )
+    params: SamplerParams | None = Field(
+        default=None,
+        description="Optional sampler parameters (validated via SamplerParams).",
+    )
+    system_media: list[dict] | None = Field(
+        default=None,
+        description="Optional system-prompt image blocks.",
+    )
+    prompt_mode: PromptMode | None = Field(
+        default=None,
+        description="Prompt composition mode (defaults to 'replace' on create; preserved on update when omitted).",
+    )
+
+
+class PresetSyncRequest(BaseModel):
+    presets: list[PresetSyncItem] = Field(
+        default_factory=list,
+        description="Incoming presets to plan or apply.",
+    )
+    mode: Literal["dry_run", "apply"] = Field(
+        default="dry_run",
+        description="dry_run plans actions without writing; apply mutates SQLite.",
+    )
+    overwrite: bool = Field(
+        default=False,
+        description="Overwrite changed existing presets unconditionally.",
+    )
+    auto_update: bool = Field(
+        default=False,
+        description="3-way safe auto-update: update changed existing presets only when "
+                    "remote.seeded_sha256 is set and equals remote.prompt_sha256.",
+    )
+    sync_params: bool = Field(
+        default=False,
+        description="When updating an existing preset, also sync explicitly supplied params.",
+    )
+    reset_params: bool = Field(
+        default=False,
+        description="When updating an existing preset, replace remote params even when omitted/empty.",
+    )
+
+
+class PresetSyncParamDiff(BaseModel):
+    key: str
+    kind: Literal["added", "removed", "changed"]
+    before: Any = Field(default=None)
+    after: Any = Field(default=None)
+
+
+class PresetSyncActionItem(BaseModel):
+    external_key: str | None = Field(default=None)
+    name: str
+    preset_id: str | None = Field(default=None)
+    action: Literal["create", "update", "skip_existing", "unchanged"]
+    prompt_changed: bool
+    prompt_sha256: str | None = Field(default=None)
+    seeded_sha256: str | None = Field(default=None)
+    remote_system_prompt: str | None = Field(default=None)
+    param_diffs: list[PresetSyncParamDiff] = Field(default_factory=list)
+    prompt_diff: list[str] = Field(default_factory=list)
+
+
+class PresetSyncCounts(BaseModel):
+    create: int = Field(default=0)
+    update: int = Field(default=0)
+    skip_existing: int = Field(default=0)
+    unchanged: int = Field(default=0)
+    total: int = Field(default=0)
+
+
+class PresetSyncResponse(BaseModel):
+    mode: Literal["dry_run", "apply"]
+    actions: list[PresetSyncActionItem]
+    counts: PresetSyncCounts
+
+
+class PresetResolveRequest(BaseModel):
+    presets: list[str] = Field(
+        default_factory=list,
+        description="Ordered list of preset references (id, external_key, or exact name) chained left-to-right.",
+    )
+    model: str = Field(
+        min_length=1,
+        description="Target model ID to statically resolve capabilities against (never loads an unloaded model).",
+    )
+    system: str | None = Field(
+        default=None,
+        description="Optional caller base system prompt entering the chain before presets are applied.",
+    )
+    system_override: str | None = Field(
+        default=None,
+        description="Optional final system prompt replacing the composed prompt text.",
+    )
+    params: SamplerParams = Field(
+        default_factory=dict,
+        description="Optional caller sampler overrides applied last (win over all presets).",
+    )
+
+
+class ResolvedPresetRef(BaseModel):
+    id: str
+    name: str
+    external_key: str | None = Field(default=None)
+    prompt_mode: PromptMode
+
+
+class DroppedResolutionItem(BaseModel):
+    key: str
+    reason: str
+
+
+class PresetResolveResponse(BaseModel):
+    model: str
+    messages_payload: dict[str, Any]
+    resolved_presets: list[ResolvedPresetRef]
+    dropped: list[DroppedResolutionItem]
 
 
 class PresetSnapshotRequest(BaseModel):
@@ -135,9 +310,257 @@ class PresetSnapshotDeleted(BaseModel):
 
 
 _Responses = dict[int | str, dict[str, Any]]
-_ERR_400: _Responses = {400: {"description": "Blank name, `params` not an object, or no fields to update"}}
-_ERR_404: _Responses = {404: {"description": "Preset not found"}}
-_ERR_409: _Responses = {409: {"description": "Preset name already exists"}}
+_ERR_400: _Responses = {400: {"description": "Blank name, invalid metadata, `params` not an object, or no fields to update"}}
+_ERR_404: _Responses = {404: {"description": "Preset or model not found"}}
+_ERR_409: _Responses = {409: {"description": "Preset name or external_key already exists"}}
+
+
+async def _resolve_presets_for_model(
+    *,
+    conn: db.Store,
+    request: Request,
+    presets: list[dict[str, Any]],
+    model_id: str,
+    base_system: str | None,
+    system_override: str | None,
+    caller_params: dict[str, Any],
+) -> PresetResolveResponse:
+    router = getattr(request.app.state, "router_instance", None)
+    if router is None:
+        raise HTTPException(status_code=503, detail="Model router not initialized")
+    model_cfg = next(
+        (m for m in router.app_config.models if m.id == model_id),
+        None,
+    )
+    if model_cfg is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+
+    # Static derivation only -- never calls router.get_provider() / never loads weights.
+    def _static_facts():
+        return derived_model_facts(model_cfg, router=router), thinking_controls(model_cfg)
+
+    facts, controls = await asyncio.to_thread(_static_facts)
+    caps = set(facts.capabilities)
+
+    # 1. Compose system_prompt left-to-right according to each preset's prompt_mode.
+    composed_prompt: str | None = (
+        base_system if (base_system is not None and base_system.strip()) else None
+    )
+    for preset in presets:
+        p_text = preset.get("system_prompt")
+        if p_text is None or not p_text.strip():
+            continue
+        mode = preset.get("prompt_mode") or "replace"
+        if mode == "replace":
+            composed_prompt = p_text
+        elif mode == "prepend":
+            composed_prompt = f"{p_text}\n\n{composed_prompt}" if composed_prompt else p_text
+        elif mode == "append":
+            composed_prompt = f"{composed_prompt}\n\n{p_text}" if composed_prompt else p_text
+
+    if system_override is not None:
+        composed_prompt = system_override if system_override.strip() else None
+
+    dropped: list[DroppedResolutionItem] = []
+
+    # 2. Merge system_media left-to-right and inline blob-backed blocks so the
+    #    returned payload can be POSTed directly to stateless /v1/messages.
+    raw_media_entries: list[tuple[str, dict[str, Any]]] = []
+    seen_media_keys: set[str] = set()
+    for preset in presets:
+        pid = str(preset["id"])
+        for block in preset.get("system_media") or []:
+            if not isinstance(block, dict) or block.get("type") != "image":
+                continue
+            src = block.get("source") or {}
+            dedup_key = (
+                f"blob:{src['media_id']}"
+                if src.get("media_id")
+                else f"url:{src.get('url', '')}"
+                if src.get("type") == "url"
+                else f"b64:{src.get('data', '')[:64]}"
+            )
+            if dedup_key in seen_media_keys:
+                continue
+            seen_media_keys.add(dedup_key)
+            raw_media_entries.append((pid, block))
+
+    resolved_media_blocks: list[dict[str, Any]] = []
+    if raw_media_entries:
+        if "system_media" not in caps:
+            dropped.append(
+                DroppedResolutionItem(
+                    key="system_media",
+                    reason=f"model '{model_id}' lacks system_media capability",
+                )
+            )
+        else:
+            blobs_by_preset: dict[str, dict[str, tuple[str, bytes]]] = {}
+            needed_by_preset: dict[str, list[str]] = {}
+            for pid, block in raw_media_entries:
+                src = block.get("source") or {}
+                if src.get("type") == "url" and src.get("media_id"):
+                    needed_by_preset.setdefault(pid, []).append(str(src["media_id"]))
+            for pid, media_ids in needed_by_preset.items():
+                blobs_by_preset[pid] = await db.get_system_media_blobs(
+                    conn, "preset", pid, list(dict.fromkeys(media_ids))
+                )
+            for pid, block in raw_media_entries:
+                src = block.get("source") or {}
+                if src.get("type") == "url" and src.get("media_id"):
+                    entry = blobs_by_preset.get(pid, {}).get(str(src["media_id"]))
+                    if entry is None:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Preset system_media blob '{src['media_id']}' is missing",
+                        )
+                    media_type, raw_bytes = entry
+                    resolved_media_blocks.append({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": base64.b64encode(raw_bytes).decode("ascii"),
+                        },
+                    })
+                elif src.get("type") == "url" and src.get("url"):
+                    clean_src: dict[str, Any] = {"type": "url", "url": src["url"]}
+                    if src.get("media_type"):
+                        clean_src["media_type"] = src["media_type"]
+                    resolved_media_blocks.append({"type": "image", "source": clean_src})
+                elif src.get("type") == "base64" and src.get("data"):
+                    resolved_media_blocks.append({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": src.get("media_type") or "image/png",
+                            "data": src["data"],
+                        },
+                    })
+
+    # 3. Merge sparse params left-to-right; caller overrides win last.
+    merged: dict[str, Any] = {}
+    for preset in presets:
+        for k, v in (preset.get("params") or {}).items():
+            if v is not None:
+                merged[k] = v
+    for k, v in (caller_params or {}).items():
+        if v is not None:
+            merged[k] = v
+
+    # 4. Build /v1/messages payload, filtering incompatible knobs with explicit reasons.
+    payload: dict[str, Any] = {"model": model_id}
+    if resolved_media_blocks:
+        sys_blocks: list[dict[str, Any]] = []
+        if composed_prompt is not None:
+            sys_blocks.append({"type": "text", "text": composed_prompt})
+        sys_blocks.extend(resolved_media_blocks)
+        payload["system"] = sys_blocks
+    elif composed_prompt is not None:
+        payload["system"] = composed_prompt
+
+    # Thinking switch + budget -> Anthropic `thinking` object.
+    req_enable = merged.pop("enable_thinking", None)
+    wire_thinking_type: str | None = None
+    if req_enable is not None:
+        if "thinking" not in caps:
+            dropped.append(
+                DroppedResolutionItem(
+                    key="enable_thinking",
+                    reason=f"model '{model_id}' lacks thinking capability",
+                )
+            )
+            effective_enable = False
+        else:
+            effective_enable = bool(req_enable)
+            wire_thinking_type = "enabled" if effective_enable else "disabled"
+    else:
+        effective_enable = bool(facts.thinking_default)
+
+    req_budget = merged.pop("thinking_budget_tokens", None)
+    wire_budget: int | None = None
+    if req_budget is not None:
+        if "thinking_budget" not in caps:
+            dropped.append(
+                DroppedResolutionItem(
+                    key="thinking_budget_tokens",
+                    reason=f"model '{model_id}' lacks thinking_budget capability",
+                )
+            )
+        elif not effective_enable:
+            dropped.append(
+                DroppedResolutionItem(
+                    key="thinking_budget_tokens",
+                    reason="thinking is disabled",
+                )
+            )
+        else:
+            wire_budget = int(req_budget)
+
+    if wire_thinking_type is not None or wire_budget is not None:
+        thinking_obj: dict[str, Any] = {}
+        if wire_thinking_type is not None:
+            thinking_obj["type"] = wire_thinking_type
+        if wire_budget is not None:
+            thinking_obj["budget_tokens"] = wire_budget
+        payload["thinking"] = thinking_obj
+
+    # Thinking depth (respects offered values and off_rejects_depth).
+    req_depth = merged.pop("reasoning_effort", None)
+    if req_depth is not None:
+        if "reasoning_effort" not in caps:
+            dropped.append(
+                DroppedResolutionItem(
+                    key="reasoning_effort",
+                    reason=f"model '{model_id}' lacks reasoning_effort capability",
+                )
+            )
+        else:
+            why = check_depth(req_depth, controls, enable_thinking=effective_enable)
+            if why:
+                dropped.append(DroppedResolutionItem(key="reasoning_effort", reason=why))
+            else:
+                payload["reasoning_effort"] = req_depth
+
+    # Remaining sampler keys (derived from REQUEST_SAMPLER_FIELDS).
+    for key in REQUEST_SAMPLER_FIELDS:
+        if key not in merged:
+            continue
+        val = merged[key]
+        if key in MLX_ONLY_SAMPLER_KEYS:
+            if model_cfg.provider != "mlx":
+                dropped.append(
+                    DroppedResolutionItem(
+                        key=key,
+                        reason=f"'{key}' is MLX-only (model '{model_id}' uses provider '{model_cfg.provider}')",
+                    )
+                )
+                continue
+            if key not in caps:
+                dropped.append(
+                    DroppedResolutionItem(
+                        key=key,
+                        reason=f"model '{model_id}' lacks {key} capability",
+                    )
+                )
+                continue
+        payload[key] = val
+
+    resolved_refs = [
+        ResolvedPresetRef(
+            id=str(p["id"]),
+            name=str(p["name"]),
+            external_key=p.get("external_key"),
+            prompt_mode=p.get("prompt_mode") or "replace",
+        )
+        for p in presets
+    ]
+    return PresetResolveResponse(
+        model=model_id,
+        messages_payload=payload,
+        resolved_presets=resolved_refs,
+        dropped=dropped,
+    )
 
 
 @preset_router.get(
@@ -149,6 +572,193 @@ _ERR_409: _Responses = {409: {"description": "Preset name already exists"}}
 async def list_preset_snapshots():
     items = await asyncio.to_thread(preset_snapshots.list_preset_snapshots)
     return {"snapshots": items}
+
+
+@preset_router.post(
+    "/sync",
+    summary="Batch Sync Presets",
+    description=(
+        "Idempotent server-side preset sync with dry_run/apply modes, external_key "
+        "rename-safe matching, and 3-way auto_update via seeded_sha256."
+    ),
+    response_model=PresetSyncResponse,
+    responses={**_ERR_400, **_ERR_409},
+)
+async def sync_presets(request: Request, body: PresetSyncRequest):
+    conn = _get_db(request)
+    entries: list[preset_sync.SyncPresetEntry] = []
+    for item in body.presets:
+        clean_name = item.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Preset 'name' must be a non-empty string")
+        norm_media: tuple[dict[str, Any], ...] | None = None
+        if item.system_media is not None:
+            try:
+                norm_media = tuple(db.normalize_system_media(item.system_media))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        has_explicit_params = "params" in item.model_fields_set and item.params is not None
+        ext_key = (
+            item.external_key.strip()
+            if isinstance(item.external_key, str) and item.external_key.strip()
+            else None
+        )
+        p_mode = (
+            item.prompt_mode
+            if "prompt_mode" in item.model_fields_set and item.prompt_mode is not None
+            else None
+        )
+        entries.append(
+            preset_sync.SyncPresetEntry(
+                name=clean_name,
+                target_name=clean_name,
+                system_prompt=item.system_prompt,
+                params=dict(item.params) if item.params is not None else {},
+                source_label=ext_key or clean_name,
+                has_explicit_params=has_explicit_params,
+                external_key=ext_key,
+                prompt_mode=p_mode,
+                system_media=norm_media,
+            )
+        )
+
+    remote_presets = await db.list_presets(conn)
+    remote_by_id = {str(p["id"]): p for p in remote_presets}
+    try:
+        planned = preset_sync.plan_preset_sync(
+            entries,
+            remote_presets,
+            overwrite=body.overwrite,
+            auto_update=body.auto_update,
+            sync_params=body.sync_params,
+            reset_params=body.reset_params,
+        )
+    except preset_sync.SyncConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    out_actions: list[PresetSyncActionItem] = []
+    counts = {"create": 0, "update": 0, "skip_existing": 0, "unchanged": 0}
+
+    for act in planned:
+        counts[act.action] += 1
+        remote = remote_by_id.get(act.remote_id) if act.remote_id else None
+        preset_id = act.remote_id
+        out_name = act.effective_name or act.entry.target_name
+        out_ext_key = (
+            act.stamp_external_key
+            or (remote.get("external_key") if remote else None)
+            or act.entry.external_key
+        )
+        out_sha = act.new_prompt_sha256 if act.action in ("create", "update") else act.remote_prompt_sha256
+        out_seeded = act.remote_seeded_sha256
+
+        if body.mode == "apply":
+            try:
+                if act.action == "create":
+                    created = await db.create_preset(
+                        conn,
+                        name=out_name,
+                        system_prompt=act.new_system_prompt,
+                        system_media=list(act.entry.system_media) if act.entry.system_media is not None else None,
+                        params=act.new_params,
+                        external_key=act.stamp_external_key,
+                        seeded_sha256=act.new_prompt_sha256,
+                        prompt_mode=act.new_prompt_mode,
+                    )
+                    preset_id = created["id"]
+                    out_name = created["name"]
+                    out_ext_key = created["external_key"]
+                    out_sha = created["prompt_sha256"]
+                    out_seeded = created["seeded_sha256"]
+                elif act.action == "update" and act.remote_id:
+                    update_kwargs: dict[str, Any] = {
+                        "seeded_sha256": act.new_prompt_sha256,
+                    }
+                    if act.prompt_changed:
+                        update_kwargs["system_prompt"] = act.new_system_prompt
+                    if act.stamp_external_key is not None:
+                        update_kwargs["external_key"] = act.stamp_external_key
+                    if act.update_params:
+                        update_kwargs["params"] = act.new_params
+                    if act.update_prompt_mode:
+                        update_kwargs["prompt_mode"] = act.new_prompt_mode
+                    if act.update_media and act.entry.system_media is not None:
+                        update_kwargs["system_media"] = list(act.entry.system_media)
+                    updated = await db.update_preset(conn, act.remote_id, **update_kwargs)
+                    if updated is not None:
+                        preset_id = updated["id"]
+                        out_name = updated["name"]
+                        out_ext_key = updated["external_key"]
+                        out_sha = updated["prompt_sha256"]
+                        out_seeded = updated["seeded_sha256"]
+                    if act.prompt_changed or act.update_media:
+                        await asyncio.to_thread(
+                            preset_snapshots.delete_preset_snapshots, act.remote_id
+                        )
+            except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
+                raise HTTPException(status_code=409, detail=str(e))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        out_actions.append(
+            PresetSyncActionItem(
+                external_key=out_ext_key,
+                name=out_name,
+                preset_id=preset_id,
+                action=act.action,
+                prompt_changed=act.prompt_changed,
+                prompt_sha256=out_sha,
+                seeded_sha256=out_seeded,
+                remote_system_prompt=act.old_system_prompt if act.action == "skip_existing" else None,
+                param_diffs=[
+                    PresetSyncParamDiff(
+                        key=d.key,
+                        kind=d.kind,  # type: ignore[arg-type]
+                        before=d.before,
+                        after=d.after,
+                    )
+                    for d in act.param_diffs
+                ],
+                prompt_diff=list(act.prompt_diff),
+            )
+        )
+
+    return PresetSyncResponse(
+        mode=body.mode,
+        actions=out_actions,
+        counts=PresetSyncCounts(**counts, total=len(out_actions)),
+    )
+
+
+@preset_router.post(
+    "/resolve",
+    summary="Resolve Presets for Model",
+    description=(
+        "Chain one or more stored presets (by id, external_key, or exact name) against "
+        "a target model and return a directly sendable /v1/messages payload fragment "
+        "plus any dropped incompatible keys. Statically inspects model capabilities "
+        "and never loads an unloaded model."
+    ),
+    response_model=PresetResolveResponse,
+    responses=_ERR_404,
+)
+async def resolve_presets(request: Request, body: PresetResolveRequest):
+    conn = _get_db(request)
+    resolved: list[dict[str, Any]] = []
+    for ref in body.presets:
+        preset = await db.get_preset_by_ref(conn, ref)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"Preset not found: {ref}")
+        resolved.append(preset)
+    return await _resolve_presets_for_model(
+        conn=conn,
+        request=request,
+        presets=resolved,
+        model_id=body.model,
+        base_system=body.system,
+        system_override=body.system_override,
+        caller_params=body.params,
+    )
 
 
 @preset_router.get(
@@ -166,7 +776,7 @@ async def list_presets(request: Request):
 @preset_router.post(
     "",
     summary="Create Preset",
-    description="Create a named preset. Names are unique.",
+    description="Create a named preset. Names and non-null external_keys are unique.",
     status_code=201,
     response_model=Preset,
     responses={**_ERR_400, **_ERR_409},
@@ -180,37 +790,14 @@ async def create_preset(request: Request, body: PresetCreate):
             system_prompt=body.system_prompt,
             system_media=body.system_media,
             params=body.params,
+            external_key=body.external_key,
+            seeded_sha256=body.seeded_sha256,
+            prompt_mode=body.prompt_mode,
         )
-    except db.PresetNameTaken as e:
+    except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-
-@preset_router.put(
-    "/{preset_id}",
-    summary="Update Preset",
-    description="Update preset fields (name, system prompt, params). Only set fields are "
-                "patched; a sent `params` REPLACES the stored object, it is not merged.",
-    response_model=Preset,
-    responses={**_ERR_400, **_ERR_404, **_ERR_409},
-)
-async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
-    conn = _get_db(request)
-    # PresetUpdate's fields ARE the updatable set -- db.update_preset
-    # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
-    kwargs = {k: getattr(body, k) for k in body.model_fields_set}
-    try:
-        preset = await db.update_preset(conn, preset_id, **kwargs)
-    except db.PresetNameTaken as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except ValueError as e:  # no/invalid fields
-        raise HTTPException(status_code=400, detail=str(e))
-    if preset is None:
-        raise HTTPException(status_code=404, detail="Preset not found")
-    if "system_prompt" in kwargs or "system_media" in kwargs:
-        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
-    return preset
 
 
 @preset_router.get(
@@ -222,6 +809,80 @@ async def get_preset_system_media(preset_id: str, media_id: str, request: Reques
     conn = _get_db(request)
     blob = await db.get_system_media_blob(conn, "preset", preset_id, media_id)
     return serve_media_blob_response(blob)
+
+
+@preset_router.get(
+    "/{id_or_key:path}/resolve",
+    summary="Resolve Single Preset for Model",
+    description=(
+        "Convenience GET wrapper around POST /v1/presets/resolve for one preset "
+        "(looked up by id first, then external_key). Statically inspects model "
+        "capabilities without loading an unloaded model."
+    ),
+    response_model=PresetResolveResponse,
+    responses=_ERR_404,
+)
+async def resolve_single_preset(
+    id_or_key: str,
+    request: Request,
+    model: str = Query(min_length=1, description="Target model ID to resolve against."),
+    system: str | None = Query(default=None, description="Optional caller base system prompt."),
+    system_override: str | None = Query(default=None, description="Optional final system prompt override."),
+):
+    conn = _get_db(request)
+    preset = await db.get_preset(conn, id_or_key)
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    return await _resolve_presets_for_model(
+        conn=conn,
+        request=request,
+        presets=[preset],
+        model_id=model,
+        base_system=system,
+        system_override=system_override,
+        caller_params={},
+    )
+
+
+@preset_router.get(
+    "/{id_or_key:path}",
+    summary="Get Preset",
+    description="Fetch a single preset by internal id first, falling back to external_key.",
+    response_model=Preset,
+    responses=_ERR_404,
+)
+async def get_preset(id_or_key: str, request: Request):
+    conn = _get_db(request)
+    preset = await db.get_preset(conn, id_or_key)
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    return preset
+
+
+@preset_router.put(
+    "/{preset_id}",
+    summary="Update Preset",
+    description="Update preset fields (name, system prompt, params, external_key, prompt_mode). "
+                "Only set fields are patched; a sent `params` REPLACES the stored object, it is not merged.",
+    response_model=Preset,
+    responses={**_ERR_400, **_ERR_404, **_ERR_409},
+)
+async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
+    conn = _get_db(request)
+    # PresetUpdate's fields ARE the updatable set -- db.update_preset
+    # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
+    kwargs = {k: getattr(body, k) for k in body.model_fields_set}
+    try:
+        preset = await db.update_preset(conn, preset_id, **kwargs)
+    except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:  # no/invalid fields
+        raise HTTPException(status_code=400, detail=str(e))
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    if "system_prompt" in kwargs or "system_media" in kwargs:
+        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
+    return preset
 
 
 @preset_router.post(

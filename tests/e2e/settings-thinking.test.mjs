@@ -302,3 +302,57 @@ test('model.heylook.toml reasoning_effort overrides template default in Thinking
   for (const fn of offSel.listeners.change || []) fn();
   assert.deepEqual(offBag.snapshot(), { enable_thinking: true, reasoning_effort: 'high' });
 });
+
+test('model.heylook.toml thinking_budget_tokens and repetition_context_size surface as defaults and 0 uncaps cleanly', () => {
+  const bag = createSettingsBag();
+  const panel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'thinking_budget'],
+    modelDefaults: { enable_thinking: true },
+    samplerDefaults: {
+      enable_thinking: true,
+      thinking_budget_tokens: 384,
+      repetition_context_size: 64,
+    },
+    samplerSources: {
+      thinking_budget_tokens: 'model',
+      repetition_context_size: 'model',
+    },
+    thinking: {
+      origin: 'chat_template.jinja',
+      switch: 'enable_thinking',
+      budget: { enforced: true },
+    },
+  });
+
+  const budgetInput = panel.find((n) => n.id === 'set-thinking_budget_tokens');
+  assert.ok(budgetInput, 'expected #set-thinking_budget_tokens');
+  assert.equal(budgetInput.placeholder, '384');
+  assert.equal(budgetInput.attrs.min, '0');
+
+  const budgetRow = panel.find((n) => n.className.includes('settings-row--sub'));
+  const budgetNotes = () => budgetRow.findAll((n) => n.className.includes('settings-row__note') && !n.hidden)
+    .map((n) => n.textContent);
+  assert.ok(budgetNotes().includes('model file default'), `expected model file default, got ${JSON.stringify(budgetNotes())}`);
+  assert.ok(budgetNotes().includes('Enter 0 to uncap.'), `expected uncap hint, got ${JSON.stringify(budgetNotes())}`);
+
+  // Entering 0 sets uncap sentinel and displays uncapped note (not "stops after 0 tokens").
+  budgetInput.value = '0';
+  for (const fn of budgetInput.listeners.input || []) fn();
+  assert.equal(bag.get('thinking_budget_tokens'), 0);
+  assert.deepEqual(
+    bag.messagesParams({ caps: ['chat', 'thinking', 'thinking_budget'], thinking: null }),
+    { thinking: { budget_tokens: 0 } },
+  );
+  const zeroNotes = budgetNotes();
+  assert.ok(zeroNotes.some((t) => t.includes('Uncapped')), `expected Uncapped note, got ${JSON.stringify(zeroNotes)}`);
+  assert.ok(!zeroNotes.some((t) => t.includes('0 token')), `must not say 0 tokens, got ${JSON.stringify(zeroNotes)}`);
+
+  // repetition_context_size model default surfaces cleanly too.
+  const repCtxInput = panel.find((n) => n.id === 'set-repetition_context_size');
+  assert.ok(repCtxInput, 'expected #set-repetition_context_size');
+  assert.equal(repCtxInput.placeholder, '64');
+  const repRow = panel.find((n) => n.find?.((c) => c.id === 'set-repetition_context_size') && n.className.includes('settings-row'));
+  const repNotes = repRow.findAll((n) => n.className.includes('settings-row__note') && !n.hidden).map((n) => n.textContent);
+  assert.ok(repNotes.includes('model file default'), `expected model file default on repetition_context_size, got ${JSON.stringify(repNotes)}`);
+});

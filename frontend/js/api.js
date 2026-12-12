@@ -157,9 +157,14 @@ const ROUTES = {
 
   // presets (saved system prompt + sampler bundles)
   listPresets:       ['GET', () => '/v1/presets'],
+  getPreset:         ['GET', (idOrKey) => `/v1/presets/${encodeURIComponent(idOrKey)}`],
   createPreset:      ['POST', () => '/v1/presets', true],
   updatePreset:      ['PUT', (id) => `/v1/presets/${id}`, true],
   deletePreset:          ['DELETE', (id) => `/v1/presets/${id}`],
+  syncPresets:           ['POST', () => '/v1/presets/sync', true],
+  resolvePresets:        ['POST', () => '/v1/presets/resolve', true],
+  resolvePreset:         ['GET', (idOrKey, model) =>
+    `/v1/presets/${encodeURIComponent(idOrKey)}/resolve?model=${encodeURIComponent(model)}`],
   listPresetSnapshots:   ['GET', () => '/v1/presets/snapshots'],
   savePresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`, true],
   loadPresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot/load`, true],

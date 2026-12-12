@@ -521,8 +521,10 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
     if resolved.get("model_path"):
         vendor = dict(_vendor_sampling_pairs(
             model_config.provider, str(resolved["model_path"]))) or None
+    thinking_budget_capable = "thinking_budget" in capabilities
     defaults = sampler_defaults(
-        resolved, thinking_capable="thinking" in capabilities, vendor=vendor)
+        resolved, thinking_capable="thinking" in capabilities, vendor=vendor,
+        thinking_budget_capable=thinking_budget_capable)
     sources = {
         key: ("model" if resolved.get(key) is not None
               else "vendor" if vendor and key in vendor else "default")
@@ -535,12 +537,14 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
         sampler_sources=sources,
         engine=_engine_with_sampler_answers(
             describe(model_config, router), defaults, resolved,
-            thinking_capable="thinking" in capabilities, vendor=vendor),
+            thinking_capable="thinking" in capabilities, vendor=vendor,
+            thinking_budget_capable=thinking_budget_capable),
     )
 
 
 def _engine_with_sampler_answers(engine, defaults: dict, resolved: dict, *,
-                                 thinking_capable: bool, vendor):
+                                 thinking_capable: bool, vendor,
+                                 thinking_budget_capable: bool | None = None):
     """The engine's settings, with every sampler key carrying the CASCADE's
     answer rather than a second derivation.
 
@@ -557,7 +561,8 @@ def _engine_with_sampler_answers(engine, defaults: dict, resolved: dict, *,
     stored = {k for k in overlap if engine.settings[k].provenance == "configured"}
     unstored = sampler_defaults(
         {k: v for k, v in resolved.items() if k not in stored},
-        thinking_capable=thinking_capable, vendor=vendor) if stored else defaults
+        thinking_capable=thinking_capable, vendor=vendor,
+        thinking_budget_capable=thinking_budget_capable) if stored else defaults
     cascade = ("the sampling cascade: this model's stored value, else its own "
                "vendor defaults, else heylook's floor")
     for key in overlap:

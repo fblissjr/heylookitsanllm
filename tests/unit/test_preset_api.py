@@ -104,3 +104,414 @@ class TestPresetEndpoints:
         assert res.status_code == 200
         res = await client.delete(f"/v1/presets/{created['id']}")
         assert res.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_preset_by_id_or_external_key_and_key_conflict(self, client):
+        res = await client.post("/v1/presets", json={
+            "name": "Copy Editor",
+            "system_prompt": "Tighten prose.",
+            "external_key": "writing/editor",
+            "prompt_mode": "prepend",
+        })
+        assert res.status_code == 201
+        created = res.json()
+        assert created["external_key"] == "writing/editor"
+        assert created["prompt_mode"] == "prepend"
+        assert created["prompt_sha256"] == db.compute_prompt_sha256("Tighten prose.")
+
+        by_id = await client.get(f"/v1/presets/{created['id']}")
+        assert by_id.status_code == 200
+        assert by_id.json()["id"] == created["id"]
+
+        by_key = await client.get("/v1/presets/writing%2Feditor")
+        assert by_key.status_code == 200
+        assert by_key.json()["id"] == created["id"]
+
+        miss = await client.get("/v1/presets/no-such-key")
+        assert miss.status_code == 404
+
+        dup_key = await client.post("/v1/presets", json={
+            "name": "Another Editor",
+            "external_key": "writing/editor",
+        })
+        assert dup_key.status_code == 409
+
+
+@pytest.mark.unit
+class TestPresetSyncEndpoint:
+    @pytest.mark.asyncio
+    async def test_sync_dry_run_apply_rename_safe_and_three_way_auto_update(self, client):
+        # 1. Dry-run plans creates without writing.
+        batch_v1 = [
+            {
+                "external_key": "writing/editor",
+                "name": "Copy Editor",
+                "system_prompt": "Edit cleanly v1.",
+                "params": {"temperature": 0.6},
+                "prompt_mode": "prepend",
+            },
+            {
+                "external_key": "writing/proof",
+                "name": "Proofreader",
+                "system_prompt": "Fix typos v1.",
+            },
+        ]
+        dry = await client.post("/v1/presets/sync", json={"presets": batch_v1})
+        assert dry.status_code == 200
+        dry_body = dry.json()
+        assert dry_body["mode"] == "dry_run"
+        assert dry_body["counts"] == {"create": 2, "update": 0, "skip_existing": 0, "unchanged": 0, "total": 2}
+        assert (await client.get("/v1/presets")).json()["total"] == 0
+
+        # 2. Apply creates both with seeded_sha256 == prompt_sha256.
+        applied = await client.post("/v1/presets/sync", json={"presets": batch_v1, "mode": "apply"})
+        assert applied.status_code == 200
+        ap_body = applied.json()
+        assert ap_body["counts"]["create"] == 2
+        editor_id = ap_body["actions"][0]["preset_id"]
+        proof_id = ap_body["actions"][1]["preset_id"]
+        assert ap_body["actions"][0]["seeded_sha256"] == ap_body["actions"][0]["prompt_sha256"]
+
+        # 3. Re-running identical payload is unchanged.
+        again = await client.post("/v1/presets/sync", json={"presets": batch_v1, "mode": "apply"})
+        assert again.json()["counts"] == {"create": 0, "update": 0, "skip_existing": 0, "unchanged": 2, "total": 2}
+
+        # 4. User renames Copy Editor in UI (untouched prompt), and edits Proofreader prompt.
+        r1 = await client.put(f"/v1/presets/{editor_id}", json={"name": "My Renamed Editor"})
+        assert r1.status_code == 200
+        r2 = await client.put(f"/v1/presets/{proof_id}", json={"system_prompt": "User custom proof prompt."})
+        assert r2.status_code == 200
+
+        # 5. Upstream pushes v2 with auto_update=True, sync_params=False:
+        #    - Editor: matched by external_key, prompt untouched -> auto-updates prompt,
+        #      PRESERVES renamed name "My Renamed Editor" and existing params!
+        #    - Proofreader: user edited prompt -> skip_existing with remote_system_prompt!
+        batch_v2 = [
+            {
+                "external_key": "writing/editor",
+                "name": "Copy Editor",
+                "system_prompt": "Edit cleanly v2.",
+                "params": {"temperature": 1.1},
+            },
+            {
+                "external_key": "writing/proof",
+                "name": "Proofreader",
+                "system_prompt": "Fix typos v2.",
+            },
+        ]
+        res_v2 = await client.post(
+            "/v1/presets/sync",
+            json={"presets": batch_v2, "mode": "apply", "auto_update": True},
+        )
+        assert res_v2.status_code == 200
+        v2 = res_v2.json()
+        assert v2["counts"] == {"create": 0, "update": 1, "skip_existing": 1, "unchanged": 0, "total": 2}
+
+        ed_act = next(a for a in v2["actions"] if a["external_key"] == "writing/editor")
+        assert ed_act["action"] == "update"
+        assert ed_act["name"] == "My Renamed Editor"
+        assert ed_act["seeded_sha256"] == db.compute_prompt_sha256("Edit cleanly v2.")
+
+        stored_ed = (await client.get(f"/v1/presets/{editor_id}")).json()
+        assert stored_ed["name"] == "My Renamed Editor"
+        assert stored_ed["system_prompt"] == "Edit cleanly v2."
+        assert stored_ed["params"] == {"temperature": 0.6}  # sync_params=False preserved params
+        assert stored_ed["prompt_mode"] == "prepend"        # omitted prompt_mode preserved
+
+        pr_act = next(a for a in v2["actions"] if a["external_key"] == "writing/proof")
+        assert pr_act["action"] == "skip_existing"
+        assert pr_act["remote_system_prompt"] == "User custom proof prompt."
+        assert len(pr_act["prompt_diff"]) > 0
+
+        # 6. overwrite=True forces Proofreader update and refreshes seeded_sha256.
+        res_ow = await client.post(
+            "/v1/presets/sync",
+            json={"presets": [batch_v2[1]], "mode": "apply", "overwrite": True},
+        )
+        assert res_ow.status_code == 200
+        assert res_ow.json()["actions"][0]["action"] == "update"
+        stored_pr = (await client.get(f"/v1/presets/{proof_id}")).json()
+        assert stored_pr["system_prompt"] == "Fix typos v2."
+        assert stored_pr["seeded_sha256"] == stored_pr["prompt_sha256"]
+
+    @pytest.mark.asyncio
+    async def test_sync_name_match_stamping_unseeded_guard_and_conflicts(self, client):
+        # Manually created preset has seeded_sha256=None and external_key=None.
+        manual = (await client.post("/v1/presets", json={
+            "name": "Manual",
+            "system_prompt": "Handcrafted.",
+            "params": {"temperature": 0.5},
+        })).json()
+
+        # auto_update=True must NOT clobber an unseeded manual preset when prompt differs.
+        skip = await client.post("/v1/presets/sync", json={
+            "presets": [{"external_key": "manual/key", "name": "Manual", "system_prompt": "New upstream."}],
+            "mode": "apply",
+            "auto_update": True,
+        })
+        assert skip.status_code == 200
+        assert skip.json()["actions"][0]["action"] == "skip_existing"
+        assert (await client.get(f"/v1/presets/{manual['id']}")).json()["external_key"] is None
+
+        # Identical prompt matched by name stamps external_key cleanly.
+        stamp = await client.post("/v1/presets/sync", json={
+            "presets": [{"external_key": "manual/key", "name": "Manual", "system_prompt": "Handcrafted."}],
+            "mode": "apply",
+        })
+        assert stamp.status_code == 200
+        assert stamp.json()["actions"][0]["action"] == "update"
+        stamped = (await client.get("/v1/presets/manual%2Fkey")).json()
+        assert stamped["id"] == manual["id"]
+        assert stamped["seeded_sha256"] == stamped["prompt_sha256"]
+
+        # Claiming the same name under a different external_key -> 409.
+        collision = await client.post("/v1/presets/sync", json={
+            "presets": [{"external_key": "other/key", "name": "Manual", "system_prompt": "Handcrafted."}],
+            "mode": "apply",
+        })
+        assert collision.status_code == 409
+
+        # Duplicate external_key inside batch -> 409 before any writes.
+        dup_batch = await client.post("/v1/presets/sync", json={
+            "presets": [
+                {"external_key": "dup/k", "name": "One", "system_prompt": "A"},
+                {"external_key": "dup/k", "name": "Two", "system_prompt": "B"},
+            ],
+            "mode": "apply",
+        })
+        assert dup_batch.status_code == 409
+        assert await client.get("/v1/presets/dup%2Fk") is not None
+        assert (await client.get("/v1/presets/dup%2Fk")).status_code == 404
+
+        # Invalid SamplerParams -> 422.
+        bad = await client.post("/v1/presets/sync", json={
+            "presets": [{"name": "Bad", "params": {"unknown_knob": 99}}],
+        })
+        assert bad.status_code == 422
+
+
+@pytest.mark.unit
+class TestPresetResolveEndpoints:
+    @pytest_asyncio.fixture
+    async def resolve_client(self, tmp_path):
+        from types import SimpleNamespace
+        from heylook_llm.config import GGUFModelConfig, MLXModelConfig, ModelConfig
+
+        # 1. Qwen4-like MLX dir: thinking switch + depth (off_rejects_depth) + thinking_budget + layer_contrast + system_media
+        qwen_dir = tmp_path / "qwen4"
+        qwen_dir.mkdir()
+        (qwen_dir / "config.json").write_text(
+            '{"model_type": "qwen3_5", "num_hidden_layers": 24, "vision_config": {"hidden_size": 768}}',
+            encoding="utf-8",
+        )
+        (qwen_dir / "chat_template.jinja").write_text(
+            "{% for m in messages %}"
+            "{% if m['content'] is string %}{{ m['content'] }}"
+            "{% else %}{% for p in m['content'] %}{% if p['type'] == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ p['text'] }}{% endif %}{% endfor %}{% endif %}"
+            "{% endfor %}"
+            "{% if enable_thinking is defined and not enable_thinking %}"
+            "{% if reasoning_effort is defined and reasoning_effort %}{{ raise_exception('cannot combine') }}{% endif %}"
+            "<think>\n\n</think>"
+            "{% else %}"
+            "{% set _eff = reasoning_effort | default('medium') %}"
+            "{% if _eff == 'low' %}[LOW]{% elif _eff == 'high' %}[HIGH]{% else %}[MED]{% endif %}"
+            "<think>"
+            "{% endif %}",
+            encoding="utf-8",
+        )
+
+        # 2. Gemma4-like MLX dir: thinking switch + thinking_budget + layer_contrast, NO depth, NO system_media
+        gemma_dir = tmp_path / "gemma4"
+        gemma_dir.mkdir()
+        (gemma_dir / "config.json").write_text(
+            '{"model_type": "gemma4", "num_hidden_layers": 24}',
+            encoding="utf-8",
+        )
+        (gemma_dir / "chat_template.jinja").write_text(
+            "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+            "{% if enable_thinking is defined and enable_thinking %}<|channel>thought\n<channel|>{% endif %}",
+            encoding="utf-8",
+        )
+
+        # 3. GGUF model: thinking + thinking_budget, NO MLX-only keys, NO depth
+        gguf_file = tmp_path / "model.gguf"
+        gguf_file.write_bytes(b"")
+
+        models = [
+            ModelConfig(
+                id="qwen4-mlx",
+                provider="mlx",
+                config=MLXModelConfig(model_path=str(qwen_dir), modalities=["text", "vision"]),
+            ),
+            ModelConfig(
+                id="gemma4-mlx",
+                provider="mlx",
+                config=MLXModelConfig(model_path=str(gemma_dir), modalities=["text"]),
+            ),
+            ModelConfig(
+                id="llama-gguf",
+                provider="gguf",
+                config=GGUFModelConfig(model_path=str(gguf_file), supports_thinking=True),
+            ),
+        ]
+
+        load_calls: list[str] = []
+
+        class _StaticRouter:
+            app_config = SimpleNamespace(models=models)
+
+            def get_loaded_models(self):
+                return {}
+
+            def get_provider(self, model_id):
+                load_calls.append(model_id)
+                raise AssertionError("resolve must never load an unloaded model")
+
+        app = FastAPI()
+        app.include_router(preset_router)
+        app.state.db = await db.get_connection(path=":memory:")
+        app.state.router_instance = _StaticRouter()
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c, load_calls
+        await app.state.db.close()
+
+    @pytest.mark.asyncio
+    async def test_resolve_chaining_media_capability_filtering_and_messages_compat(self, resolve_client):
+        from heylook_llm.schema.messages import MessageCreateRequest
+
+        client, load_calls = resolve_client
+        png_1px = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+
+        p_base = (await client.post("/v1/presets", json={
+            "name": "Noir Voice",
+            "external_key": "style/noir",
+            "system_prompt": "Write hardboiled prose.",
+            "prompt_mode": "prepend",
+            "system_media": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_1px}}
+            ],
+            "params": {
+                "temperature": 1.0,
+                "enable_thinking": True,
+                "reasoning_effort": "low",
+                "thinking_budget_tokens": 384,
+                "layer_contrast": 0.8,
+            },
+        })).json()
+
+        p_append = (await client.post("/v1/presets", json={
+            "name": "Keep Short",
+            "external_key": "rule/short",
+            "system_prompt": "Under 200 words.",
+            "prompt_mode": "append",
+            "params": {"temperature": 1.15},
+        })).json()
+
+        p_settings = (await client.post("/v1/presets", json={
+            "name": "Settings Only",
+            "system_prompt": None,
+            "params": {"top_p": 1.0},
+        })).json()
+
+        # 1. Resolve chain on Qwen4: all capabilities supported, system_media inlined to base64!
+        r_qwen = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir", p_append["id"], "Settings Only"],
+            "model": "qwen4-mlx",
+            "system": "Base context.",
+            "params": {"thinking_budget_tokens": 0},  # explicit uncap sentinel
+        })
+        assert r_qwen.status_code == 200
+        qwen = r_qwen.json()
+        assert qwen["dropped"] == []
+        assert [p["name"] for p in qwen["resolved_presets"]] == ["Noir Voice", "Keep Short", "Settings Only"]
+        payload = qwen["messages_payload"]
+        assert payload["model"] == "qwen4-mlx"
+        assert payload["temperature"] == 1.15
+        assert payload["top_p"] == 1.0
+        assert payload["layer_contrast"] == 0.8
+        assert payload["reasoning_effort"] == "low"
+        assert payload["thinking"] == {"type": "enabled", "budget_tokens": 0}
+        assert "enable_thinking" not in payload
+        assert "thinking_budget_tokens" not in payload
+        assert isinstance(payload["system"], list)
+        assert payload["system"][0] == {
+            "type": "text",
+            "text": "Write hardboiled prose.\n\nBase context.\n\nUnder 200 words.",
+        }
+        assert payload["system"][1]["type"] == "image"
+        assert payload["system"][1]["source"]["type"] == "base64"
+        assert payload["system"][1]["source"]["data"] == png_1px
+        # Must validate directly as MessageCreateRequest!
+        MessageCreateRequest.model_validate({
+            **payload,
+            "messages": [{"role": "user", "content": "Go"}],
+        })
+
+        # 2. Qwen4 with caller enable_thinking=False: off_rejects_depth drops reasoning_effort
+        #    and thinking-off drops thinking_budget_tokens.
+        r_qwen_off = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir"],
+            "model": "qwen4-mlx",
+            "params": {"enable_thinking": False},
+        })
+        assert r_qwen_off.status_code == 200
+        qoff = r_qwen_off.json()
+        dropped_keys = {d["key"] for d in qoff["dropped"]}
+        assert dropped_keys == {"reasoning_effort", "thinking_budget_tokens"}
+        assert qoff["messages_payload"]["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in qoff["messages_payload"]
+        MessageCreateRequest.model_validate({
+            **qoff["messages_payload"],
+            "messages": [{"role": "user", "content": "Go"}],
+        })
+
+        # 3. Gemma4: drops reasoning_effort and system_media, keeps thinking_budget + layer_contrast.
+        r_gemma = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir"],
+            "model": "gemma4-mlx",
+        })
+        assert r_gemma.status_code == 200
+        gemma = r_gemma.json()
+        assert {d["key"] for d in gemma["dropped"]} == {"reasoning_effort", "system_media"}
+        assert gemma["messages_payload"]["system"] == "Write hardboiled prose."
+        assert gemma["messages_payload"]["thinking"] == {"type": "enabled", "budget_tokens": 384}
+        assert gemma["messages_payload"]["layer_contrast"] == 0.8
+        MessageCreateRequest.model_validate({
+            **gemma["messages_payload"],
+            "messages": [{"role": "user", "content": "Go"}],
+        })
+
+        # 4. GGUF: drops layer_contrast (MLX-only), reasoning_effort, and system_media.
+        r_gguf = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir"],
+            "model": "llama-gguf",
+            "system_override": "Override prompt.",
+        })
+        assert r_gguf.status_code == 200
+        gguf = r_gguf.json()
+        assert {d["key"] for d in gguf["dropped"]} == {"layer_contrast", "reasoning_effort", "system_media"}
+        assert gguf["messages_payload"]["system"] == "Override prompt."
+        assert gguf["messages_payload"]["thinking"] == {"type": "enabled", "budget_tokens": 384}
+        MessageCreateRequest.model_validate({
+            **gguf["messages_payload"],
+            "messages": [{"role": "user", "content": "Go"}],
+        })
+
+        # 5. GET convenience wrapper by id and external_key.
+        r_get = await client.get("/v1/presets/style%2Fnoir/resolve?model=gemma4-mlx")
+        assert r_get.status_code == 200
+        assert r_get.json()["messages_payload"]["thinking"] == {"type": "enabled", "budget_tokens": 384}
+
+        r_get_id = await client.get(f"/v1/presets/{p_base['id']}/resolve?model=gemma4-mlx")
+        assert r_get_id.status_code == 200
+
+        # 404 on unknown preset or unknown model.
+        assert (await client.post("/v1/presets/resolve", json={"presets": ["missing"], "model": "qwen4-mlx"})).status_code == 404
+        assert (await client.post("/v1/presets/resolve", json={"presets": ["style/noir"], "model": "no-model"})).status_code == 404
+        assert (await client.get("/v1/presets/missing/resolve?model=qwen4-mlx")).status_code == 404
+
+        # Unloaded models were NEVER loaded.
+        assert load_calls == []

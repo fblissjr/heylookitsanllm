@@ -306,6 +306,18 @@ function buildCard(ctx, preset) {
   const nameEl = createEl('h2', { class: 'preset-card__name' }, [preset.name]);
   const tag = carriesPrompt(preset) ? null
     : createEl('span', { class: 'preset-card__tag' }, ['settings only']);
+  const modeTag = (preset.prompt_mode && preset.prompt_mode !== 'replace')
+    ? createEl('span', {
+      class: 'preset-card__tag preset-card__tag--mode',
+      title: `Prompt composition mode when chained: ${preset.prompt_mode}`,
+    }, [preset.prompt_mode])
+    : null;
+  const keyTag = preset.external_key
+    ? createEl('span', {
+      class: 'preset-card__tag preset-card__tag--key',
+      title: `External sync key: ${preset.external_key}`,
+    }, [preset.external_key])
+    : null;
 
   const editBtn = createEl('button', {
     type: 'button', class: 'btn btn--sm', title: 'Edit this preset\'s prompt and settings',
@@ -342,7 +354,7 @@ function buildCard(ctx, preset) {
   ]);
 
   const head = createEl('header', { class: 'preset-card__head' }, [
-    createEl('div', { class: 'preset-card__title' }, [nameEl, tag]),
+    createEl('div', { class: 'preset-card__title' }, [nameEl, tag, modeTag, keyTag].filter(Boolean)),
     actions,
   ]);
   const body = createEl('div', { class: 'preset-card__body' }, buildReadout(ctx, preset));
@@ -501,6 +513,7 @@ function knobControl(key, meta, value, id) {
 function buildEditor(ctx, preset) {
   const openedAt = preset.updated_at;
   const stored = preset.system_prompt || null;
+  const storedMode = preset.prompt_mode || 'replace';
   const storedMedia = [...(preset.system_media ?? [])];
   let draftMedia = [...storedMedia];
   let mediaDirty = false;
@@ -513,6 +526,35 @@ function buildEditor(ctx, preset) {
   prompt.addEventListener('input', () => autoGrow(prompt, 480));
   queueMicrotask(() => autoGrow(prompt, 480));
   const promptValue = () => prompt.value.trim() || null;
+
+  const modeId = `preset-mode-${preset.id}`;
+  const modeHelpId = `preset-mode-help-${preset.id}`;
+  const modeSelect = createEl('select', {
+    id: modeId,
+    name: 'prompt_mode',
+    class: 'input preset-edit__mode-select',
+    'aria-describedby': modeHelpId,
+  }, [
+    createEl('option', { value: 'replace' }, ['Replace']),
+    createEl('option', { value: 'prepend' }, ['Prepend']),
+    createEl('option', { value: 'append' }, ['Append']),
+  ]);
+  modeSelect.value = storedMode;
+  const modeRow = createEl('div', { class: 'preset-edit__meta' }, [
+    createEl('div', { class: 'preset-edit__mode-row' }, [
+      createEl('label', { for: modeId }, ['Prompt mode']),
+      modeSelect,
+      createEl('span', { id: modeHelpId, class: 'muted small' }, [
+        'How this prompt combines when chained via /v1/presets/resolve.',
+      ]),
+    ]),
+    preset.external_key
+      ? createEl('div', { class: 'preset-edit__key-row muted small' }, [
+        'External key: ',
+        createEl('code', { class: 'preset-edit__key' }, [preset.external_key]),
+      ])
+      : null,
+  ].filter(Boolean));
 
   const mediaInput = createEl('input', {
     type: 'file', accept: 'image/*', multiple: true, hidden: true,
@@ -623,6 +665,7 @@ function buildEditor(ctx, preset) {
     () => save(ctx, preset, {
       openedAt,
       system_prompt: promptValue(),
+      prompt_mode: modeSelect.value || 'replace',
       ...(mediaDirty ? { system_media: draftMedia } : {}),
       params: paramsValue(),
     }),
@@ -633,7 +676,12 @@ function buildEditor(ctx, preset) {
     () => JSON.stringify([preset.id, promptValue()]),
   );
   prompt.addEventListener('input', () => saveBtn.disarm());
-  const isDirty = () => promptValue() !== stored || mediaDirty || touched.size > 0;
+  const isDirty = () => (
+    promptValue() !== stored
+    || (modeSelect.value || 'replace') !== storedMode
+    || mediaDirty
+    || touched.size > 0
+  );
   setEditing(ctx, preset.id, true, isDirty);
   const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
   // Read the latest preset row from state so a "changed elsewhere" refusal
@@ -646,6 +694,7 @@ function buildEditor(ctx, preset) {
   const editorEl = createEl('div', { class: 'preset-edit' }, [
     createEl('label', { for: promptId }, ['System prompt']),
     prompt,
+    modeRow,
     createEl('div', { class: 'sysprompt__media' }, [
       mediaThumbs,
       createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn, pasteMediaBtn].filter(Boolean)),
@@ -675,7 +724,7 @@ function buildEditor(ctx, preset) {
   return editorEl;
 }
 
-async function save(ctx, preset, { openedAt, system_prompt, system_media, params }) {
+async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_media, params }) {
   try {
     // Re-read FIRST: the write keeps no history, so it must not land on a row
     // that changed after this editor opened on it.
@@ -697,7 +746,7 @@ async function save(ctx, preset, { openedAt, system_prompt, system_media, params
     }
     // No `name`: PUT patches only the fields it is given, and re-sending a
     // cached name would revert a rename made on another device.
-    const body = { system_prompt, params };
+    const body = { system_prompt, params, prompt_mode };
     if (system_media !== undefined) body.system_media = system_media;
     const saved = await api.updatePreset(preset.id, body);
     if (!ctx.alive) return;
@@ -767,6 +816,7 @@ async function duplicate(ctx, preset) {
     const created = await api.createPreset({
       name: copyName(source.name, new Set(fresh.map((p) => p.name))),
       system_prompt: source.system_prompt ?? null,
+      prompt_mode: source.prompt_mode ?? 'replace',
       ...(source.system_media?.length ? { system_media: source.system_media } : {}),
       params: { ...(source.params ?? {}) },
     });
@@ -1173,6 +1223,18 @@ function buildDiffBlock(item) {
     return createEl('section', { class: 'preset-diff' }, children);
   }
 
+  if (item.promptModeChanged) {
+    const oldMode = item.existing?.prompt_mode || 'replace';
+    const newMode = item.incoming.prompt_mode || 'replace';
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['Prompt mode']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldMode}`]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newMode}`]),
+      ]),
+    );
+  }
+
   if (item.paramDiffs.length) {
     const rows = item.paramDiffs.map((d) => {
       if (d.kind === 'added') {
@@ -1572,6 +1634,12 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           name: item.incoming.name,
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
+          ...(item.incoming.prompt_mode
+            ? { prompt_mode: item.incoming.prompt_mode }
+            : {}),
+          ...(item.incoming.external_key
+            ? { external_key: item.incoming.external_key }
+            : {}),
           ...(item.incoming.system_media !== undefined
             ? { system_media: item.incoming.system_media }
             : {}),
@@ -1597,6 +1665,7 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
         const savedRow = await api.updatePreset(item.existing.id, {
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
+          prompt_mode: item.incoming.prompt_mode ?? 'replace',
           ...(item.incoming.system_media !== undefined
             ? { system_media: item.incoming.system_media }
             : {}),

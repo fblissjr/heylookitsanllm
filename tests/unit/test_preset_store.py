@@ -146,3 +146,87 @@ class TestPresetIsolation:
                 await reader.close()
         finally:
             await primary.close()
+
+
+class TestPresetMetadataAndAdditiveColumns:
+    @pytest.mark.asyncio
+    async def test_external_key_prompt_mode_and_prompt_sha256(self, conn):
+        p = await db.create_preset(
+            conn,
+            name="Editor",
+            system_prompt="Line 1\r\nLine 2",
+            external_key="writing/editor",
+            seeded_sha256=db.compute_prompt_sha256("Line 1\nLine 2"),
+            prompt_mode="prepend",
+        )
+        assert p["external_key"] == "writing/editor"
+        assert p["prompt_mode"] == "prepend"
+        assert p["prompt_sha256"] == db.compute_prompt_sha256("Line 1\nLine 2")
+        assert p["seeded_sha256"] == p["prompt_sha256"]
+
+        # Lookup by id and external_key both return the same preset.
+        by_id = await db.get_preset(conn, p["id"])
+        by_key = await db.get_preset(conn, "writing/editor")
+        assert by_id == by_key == p
+        assert await db.get_preset(conn, "does-not-exist") is None
+
+        # get_preset_by_ref also resolves exact name.
+        assert await db.get_preset_by_ref(conn, "Editor") == p
+
+        # Duplicate external_key raises PresetExternalKeyTaken without wedging store.
+        with pytest.raises(db.PresetExternalKeyTaken):
+            await db.create_preset(conn, name="Other", external_key="writing/editor")
+        other = await db.create_preset(conn, name="Other", external_key="writing/other")
+        with pytest.raises(db.PresetExternalKeyTaken):
+            await db.update_preset(conn, other["id"], external_key="writing/editor")
+
+        # Invalid prompt_mode rejected.
+        with pytest.raises(ValueError):
+            await db.create_preset(conn, name="BadMode", prompt_mode="splice")
+
+    @pytest.mark.asyncio
+    async def test_legacy_presets_table_upgrades_additively_without_data_loss(self, tmp_path):
+        import sqlite3
+
+        db_path = tmp_path / "legacy.db"
+        raw = sqlite3.connect(str(db_path))
+        raw.executescript(
+            """
+            CREATE TABLE presets (
+                id            TEXT PRIMARY KEY,
+                name          TEXT NOT NULL,
+                system_prompt TEXT,
+                params        TEXT NOT NULL DEFAULT '{}',
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
+            );
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta (key, value) VALUES ('version', '7');
+            INSERT INTO presets (id, name, system_prompt, params, created_at, updated_at)
+            VALUES ('legacy-1', 'Legacy', 'Keep me intact.', '{"temperature": 0.6}', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+            """
+        )
+        raw.commit()
+        raw.close()
+
+        store = await db.get_connection(path=db_path)
+        try:
+            got = await db.get_preset(store, "legacy-1")
+            assert got is not None
+            assert got["name"] == "Legacy"
+            assert got["system_prompt"] == "Keep me intact."
+            assert got["params"] == {"temperature": 0.6}
+            assert got["external_key"] is None
+            assert got["seeded_sha256"] is None
+            assert got["prompt_mode"] == "replace"
+            assert got["prompt_sha256"] == db.compute_prompt_sha256("Keep me intact.")
+
+            # Now stamp external_key and verify unique index works on upgraded table.
+            updated = await db.update_preset(
+                store, "legacy-1", external_key="legacy/key", prompt_mode="append"
+            )
+            assert updated["external_key"] == "legacy/key"
+            assert updated["prompt_mode"] == "append"
+            assert (await db.get_preset(store, "legacy/key"))["id"] == "legacy-1"
+        finally:
+            await store.close()

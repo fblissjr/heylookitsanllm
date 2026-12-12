@@ -328,6 +328,67 @@ async function main() {
       }
     });
 
+    // Presets page: external_key badge renders read-only and Prompt mode selector
+    // saves prepend/append and surfaces the mode badge on the card.
+    await suite.check('presets: prompt_mode selector saves and badges external_key + mode', async () => {
+      const created = await api('POST', '/v1/presets', {
+        name: 'E2E Mode Preset',
+        external_key: 'e2e/mode-key',
+        system_prompt: 'Always verify edge cases.',
+        params: { temperature: 0.5 },
+      });
+      try {
+        await route(page, 'chat');
+        await route(page, 'presets');
+        await page.waitFor(() => [...document.querySelectorAll('.preset-card')]
+          .some((c) => c.dataset.name === 'E2E Mode Preset'), 'the mode preset card');
+
+        const before = await page.js((id) => {
+          const card = document.querySelector(`.preset-card[data-id="${id}"]`);
+          return {
+            keyText: card?.querySelector('.preset-card__tag--key')?.textContent?.trim() ?? null,
+            modeText: card?.querySelector('.preset-card__tag--mode')?.textContent?.trim() ?? null,
+          };
+        }, created.id);
+        assert(before.keyText === 'e2e/mode-key', `expected external_key badge, got ${JSON.stringify(before)}`);
+        assert(before.modeText === null, `default replace mode must not show mode badge, got ${before.modeText}`);
+
+        await page.js((id) => {
+          const card = document.querySelector(`.preset-card[data-id="${id}"]`);
+          const edit = [...card.querySelectorAll('.preset-card__actions button')]
+            .find((b) => b.textContent.trim() === 'Edit');
+          edit.click();
+        }, created.id);
+        await page.waitFor(() => Boolean(document.querySelector('.preset-edit__mode-select')), 'prompt mode select');
+
+        const editorKey = await page.js(() => document.querySelector('.preset-edit__key')?.textContent?.trim() ?? null);
+        assert(editorKey === 'e2e/mode-key', `expected read-only key in editor, got ${editorKey}`);
+
+        await page.js(() => {
+          const sel = document.querySelector('.preset-edit__mode-select');
+          sel.value = 'prepend';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await clickText(page, '.preset-edit__buttons button', 'Save');
+        await page.waitFor(() => !document.querySelector('.preset-edit__mode-select'), 'Save to close editor');
+
+        const after = await page.js((id) => {
+          const card = document.querySelector(`.preset-card[data-id="${id}"]`);
+          return {
+            keyText: card?.querySelector('.preset-card__tag--key')?.textContent?.trim() ?? null,
+            modeText: card?.querySelector('.preset-card__tag--mode')?.textContent?.trim() ?? null,
+          };
+        }, created.id);
+        assert(after.keyText === 'e2e/mode-key', `expected key badge after save, got ${JSON.stringify(after)}`);
+        assert(after.modeText === 'prepend', `expected prepend badge after save, got ${JSON.stringify(after)}`);
+
+        const stored = await api('GET', `/v1/presets/${created.id}`);
+        assert(stored.prompt_mode === 'prepend', `expected stored prompt_mode=prepend, got ${stored.prompt_mode}`);
+      } finally {
+        await api('DELETE', `/v1/presets/${created.id}`).catch(() => {});
+      }
+    });
+
     // Presets page: Export all JSON writes a .zip (one .json per preset) when
     // multiple presets exist, Import accepts a .zip archive, and multi-preset
     // JSON bundles are refused.

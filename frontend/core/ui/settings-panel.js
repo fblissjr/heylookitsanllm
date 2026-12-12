@@ -38,10 +38,14 @@ function depthNote(thinking) {
   return notes.join(' ') || null;
 }
 
-function budgetNote(thinking, value) {
+function budgetNote(thinking, value, defaultVal) {
   const notes = [];
-  if (typeof value === 'number' && value < SMALL_THINKING_CAP) {
+  if (value === 0) {
+    notes.push('Uncapped (overrides any model default).');
+  } else if (typeof value === 'number' && value > 0 && value < SMALL_THINKING_CAP) {
     notes.push(`Thinking stops after ${value} token${value === 1 ? '' : 's'}.`);
+  } else if (value == null && defaultVal != null) {
+    notes.push('Enter 0 to uncap.');
   }
   const budget = thinking?.budget;
   if (budget && budget.enforced !== true) notes.push('May not be enforced on this engine.');
@@ -205,7 +209,7 @@ export function createSettingsPanel({
     if (Array.isArray(requestFields) && !keys.some((k) => requestFields.includes(k))) continue;
     const control = bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix);
     const noteText = meta.type === 'thinking' ? () => thinkingNote(thinking)
-      : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key)) : () => meta.note ?? null;
+      : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key), lookup(key)) : () => meta.note ?? null;
     const noteEl = createEl('span', { class: 'settings-row__note muted small' });
     const sourceEl = createEl('span', { class: 'settings-row__note muted small' });
     const reset = createEl('button', {

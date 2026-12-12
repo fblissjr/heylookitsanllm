@@ -20,7 +20,7 @@ Route modules in src/heylook_llm/:
 ├── messages_api.py              # THE inference wire: POST /v1/messages
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
 ├── conversation_api.py          # Conversation & message CRUD: /v1/conversations/*
-├── preset_api.py                # Preset management: /v1/presets/*
+├── preset_api.py                # Preset management, 3-way sync & static model resolution: /v1/presets/* (incl. /sync, /resolve, /{id_or_key})
 ├── model_ops_api.py             # models_router (/v1/models list) + model_ops_router (load)
 ├── admin_api.py                 # THREE routers, all defined here:
 │                                #   admin_router        -> /v1/admin/models  (CRUD, status, fit,
@@ -111,7 +111,7 @@ The conversation set is deliberately **public** while the others are private: th
 To maintain simplicity and prevent migration drift in a local workstation context:
 - Adding a new table uses `CREATE TABLE IF NOT EXISTS`.
 - Modifying existing table structures increments `_SCHEMA_VERSION`, which **drops and recreates** the versioned tables: `message_stats`, `media_blobs`, `messages`, `conversations`, `schema_meta` (startup also drops any retired `notebooks` table and deletes orphaned `owner_kind = 'notebook'` `system_media` rows without wiping conversations or presets).
-- `presets` and `settings` are deliberately **not** in that drop list. They are versionless config -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive operations. A change to *their* schema needs its own explicit handling, not this hammer.
+- `presets` and `settings` are deliberately **not** in that drop list. They are versionless config -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive operations. Additive preset columns (`external_key`, `seeded_sha256`, `prompt_mode`, plus the partial unique index `idx_presets_external_key`) are applied idempotently at startup via `Store._ensure_preset_columns()` inspecting `PRAGMA table_info(presets)` so existing user presets are never dropped.
 
 ---
 

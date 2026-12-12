@@ -114,6 +114,9 @@ CREATE TABLE IF NOT EXISTS presets (
     name          TEXT NOT NULL,
     system_prompt TEXT,
     params        TEXT NOT NULL DEFAULT '{}',
+    external_key  TEXT,
+    seeded_sha256 TEXT,
+    prompt_mode   TEXT NOT NULL DEFAULT 'replace',
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -691,11 +694,32 @@ class Store:
         # without requiring a full schema-version wipe of conversations or presets.
         self._conn.execute("DROP TABLE IF EXISTS notebooks")
         self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'notebook'")
+        self._ensure_preset_columns()
 
     def _create_schema(self):
         for stmt in _SCHEMA_SQL.split(";\n\n"):
             if stmt.strip():
                 self._conn.execute(stmt)
+
+    def _ensure_preset_columns(self):
+        """Idempotently add additive columns/indexes to existing presets tables
+        without dropping user presets."""
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(presets)").fetchall()
+        }
+        if "external_key" not in cols:
+            self._conn.execute("ALTER TABLE presets ADD COLUMN external_key TEXT")
+        if "seeded_sha256" not in cols:
+            self._conn.execute("ALTER TABLE presets ADD COLUMN seeded_sha256 TEXT")
+        if "prompt_mode" not in cols:
+            self._conn.execute(
+                "ALTER TABLE presets ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'replace'"
+            )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_presets_external_key "
+            "ON presets(external_key) WHERE external_key IS NOT NULL"
+        )
 
     async def run(self, fn, *args):
         """Run a sync store operation, transactionally, on the store thread."""
@@ -1399,13 +1423,43 @@ class PresetNameTaken(ValueError):
     """Raised when a preset name is already in use."""
 
 
-_PRESET_NAMES = ["id", "name", "system_prompt", "params", "created_at", "updated_at"]
+class PresetExternalKeyTaken(ValueError):
+    """Raised when a preset external_key is already in use."""
+
+
+VALID_PROMPT_MODES: frozenset[str] = frozenset({"replace", "prepend", "append"})
+
+
+def normalize_preset_prompt(system_prompt: str | None) -> str | None:
+    """Normalize line endings; whitespace-only counts as None."""
+    if system_prompt is None:
+        return None
+    cleaned = system_prompt.replace("\r\n", "\n").replace("\r", "\n")
+    return cleaned if cleaned.strip() else None
+
+
+def compute_prompt_sha256(system_prompt: str | None) -> str | None:
+    """SHA-256 hex digest of normalized system_prompt, or None when empty."""
+    normalized = normalize_preset_prompt(system_prompt)
+    if normalized is None:
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+_PRESET_NAMES = [
+    "id", "name", "system_prompt", "params",
+    "external_key", "seeded_sha256", "prompt_mode",
+    "created_at", "updated_at",
+]
 _PRESET_COLS = ", ".join(_PRESET_NAMES)
-_UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({"name", "system_prompt", "system_media", "params"})
+_UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({
+    "name", "system_prompt", "system_media", "params",
+    "external_key", "seeded_sha256", "prompt_mode",
+})
 
 
 def _validate_preset_fields(fields: dict) -> dict:
-    """Normalize name/params in place-of-write; ValueError at the boundary so
+    """Normalize name/params/metadata in place-of-write; ValueError at the boundary so
     garbage never persists (same policy as normalize_blocks)."""
     out = dict(fields)
     if "name" in out:
@@ -1419,18 +1473,51 @@ def _validate_preset_fields(fields: dict) -> dict:
             json_codec.dumps(out["params"])
         except (TypeError, ValueError) as e:  # a set, an arbitrary object, a cycle
             raise ValueError(f"Preset 'params' is not JSON-serializable: {e}")
+    if "external_key" in out:
+        ek = out["external_key"]
+        if ek is not None:
+            if not isinstance(ek, str):
+                raise ValueError("Preset 'external_key' must be a string or null")
+            ek = ek.strip() or None
+        out["external_key"] = ek
+    if "seeded_sha256" in out:
+        sh = out["seeded_sha256"]
+        if sh is not None:
+            if not isinstance(sh, str):
+                raise ValueError("Preset 'seeded_sha256' must be a string or null")
+            sh = sh.strip() or None
+        out["seeded_sha256"] = sh
+    if "prompt_mode" in out:
+        pm = out["prompt_mode"]
+        if pm is None:
+            out["prompt_mode"] = "replace"
+        else:
+            if not isinstance(pm, str) or pm.strip().lower() not in VALID_PROMPT_MODES:
+                raise ValueError(
+                    f"Preset 'prompt_mode' must be one of {sorted(VALID_PROMPT_MODES)}"
+                )
+            out["prompt_mode"] = pm.strip().lower()
     return out
 
 
 def _preset_row_to_dict(row) -> dict:
     d = dict(zip(_PRESET_NAMES, row))
     d["params"] = json.loads(d["params"])
+    d["prompt_mode"] = d.get("prompt_mode") or "replace"
+    d["prompt_sha256"] = compute_prompt_sha256(d.get("system_prompt"))
     return d
 
 
 def _preset_name_taken(conn, name: str, *, exclude_id: str | None = None) -> bool:
     row = conn.execute(
         "SELECT id FROM presets WHERE name = ?", (name,)
+    ).fetchone()
+    return row is not None and row[0] != exclude_id
+
+
+def _preset_external_key_taken(conn, external_key: str, *, exclude_id: str | None = None) -> bool:
+    row = conn.execute(
+        "SELECT id FROM presets WHERE external_key = ?", (external_key,)
     ).fetchone()
     return row is not None and row[0] != exclude_id
 
@@ -1449,6 +1536,39 @@ async def list_presets(db: Store) -> list[dict]:
     return await db.run(op)
 
 
+async def get_preset(db: Store, id_or_key: str) -> dict | None:
+    """Return one preset by id first, falling back to external_key, or None."""
+    def op(conn):
+        row = conn.execute(
+            f"SELECT {_PRESET_COLS} FROM presets WHERE id = ?", (id_or_key,)
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                f"SELECT {_PRESET_COLS} FROM presets WHERE external_key = ?", (id_or_key,)
+            ).fetchone()
+        if row is None:
+            return None
+        preset = _preset_row_to_dict(row)
+        preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
+        return preset
+    return await db.run(op)
+
+
+async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
+    """Resolve a preset reference by id, then external_key, then exact name."""
+    def op(conn):
+        for col in ("id", "external_key", "name"):
+            row = conn.execute(
+                f"SELECT {_PRESET_COLS} FROM presets WHERE {col} = ?", (ref,)
+            ).fetchone()
+            if row is not None:
+                preset = _preset_row_to_dict(row)
+                preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
+                return preset
+        return None
+    return await db.run(op)
+
+
 async def create_preset(
     db: Store,
     *,
@@ -1456,9 +1576,18 @@ async def create_preset(
     system_prompt: str | None = None,
     system_media: list[dict] | None = None,
     params: dict | None = None,
+    external_key: str | None = None,
+    seeded_sha256: str | None = None,
+    prompt_mode: str = "replace",
 ) -> dict:
-    """Create a preset. Raises PresetNameTaken if the name is in use."""
-    fields = _validate_preset_fields({"name": name, "params": params or {}})
+    """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
+    fields = _validate_preset_fields({
+        "name": name,
+        "params": params or {},
+        "external_key": external_key,
+        "seeded_sha256": seeded_sha256,
+        "prompt_mode": prompt_mode,
+    })
     norm_media = normalize_system_media(system_media)
     preset_id = new_id()
     now = _now_iso()
@@ -1466,11 +1595,22 @@ async def create_preset(
     def op(conn):
         if _preset_name_taken(conn, fields["name"]):
             raise PresetNameTaken(f"Preset name already exists: {fields['name']}")
+        if fields["external_key"] is not None and _preset_external_key_taken(conn, fields["external_key"]):
+            raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
         conn.execute(
-            "INSERT INTO presets (id, name, system_prompt, params, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (preset_id, fields["name"], system_prompt,
-             json_codec.dumps(fields["params"]), now, now),
+            "INSERT INTO presets (id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                preset_id,
+                fields["name"],
+                system_prompt,
+                json_codec.dumps(fields["params"]),
+                fields["external_key"],
+                fields["seeded_sha256"],
+                fields["prompt_mode"],
+                now,
+                now,
+            ),
         )
         return _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
     stored_media = await db.run(op)
@@ -1480,6 +1620,10 @@ async def create_preset(
         "system_prompt": system_prompt,
         "system_media": stored_media,
         "params": fields["params"],
+        "external_key": fields["external_key"],
+        "seeded_sha256": fields["seeded_sha256"],
+        "prompt_mode": fields["prompt_mode"],
+        "prompt_sha256": compute_prompt_sha256(system_prompt),
         "created_at": now,
         "updated_at": now,
     }
@@ -1490,7 +1634,7 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
 
     Omitting ``system_media`` preserves existing preset media; passing ``[]`` or
     ``None`` clears it. Raises ValueError on no/invalid fields, PresetNameTaken
-    on a name collision.
+    or PresetExternalKeyTaken on collision.
     """
     updates = _updatable(fields, _UPDATABLE_PRESET_FIELDS)
     has_media_update = "system_media" in updates
@@ -1508,6 +1652,14 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
             return None
         if "name" in updates and _preset_name_taken(conn, updates["name"], exclude_id=preset_id):
             raise PresetNameTaken(f"Preset name already exists: {updates['name']}")
+        if (
+            "external_key" in updates
+            and updates["external_key"] is not None
+            and _preset_external_key_taken(conn, updates["external_key"], exclude_id=preset_id)
+        ):
+            raise PresetExternalKeyTaken(
+                f"Preset external_key already exists: {updates['external_key']}"
+            )
         if updates:
             set_clause = ", ".join(f"{k}=?" for k in updates)
             values = list(updates.values()) + [now, preset_id]

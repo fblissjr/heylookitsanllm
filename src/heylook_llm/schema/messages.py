@@ -40,9 +40,10 @@ class ThinkingConfig(BaseModel):
     """Anthropic's ``thinking`` object, with two heylook relaxations: both
     fields are optional. An absent ``type`` keeps the model's own thinking
     default (as an absent bool does), so a budget can be set without also
-    deciding the switch; an absent ``budget_tokens`` means no cap."""
+    deciding the switch; an absent ``budget_tokens`` inherits any model
+    default (else uncapped), and ``budget_tokens: 0`` explicitly uncaps."""
     type: Optional[Literal["enabled", "disabled"]] = None
-    budget_tokens: Optional[int] = Field(default=None, ge=1)
+    budget_tokens: Optional[int] = Field(default=None, ge=0)
 
 
 class JsonSchemaSpec(BaseModel):
@@ -320,12 +321,11 @@ class MessageCreateRequest(BaseModel):
                 "`thinking` (bool) and/or `reasoning_effort` as top-level fields "
                 "instead (pydantic would otherwise DROP it silently and answer "
                 "with the default)")
-        if "preset" in data or "sampler" in data:
+        if "preset" in data or "preset_id" in data or "sampler" in data:
             raise ValueError(
-                "named sampler bundles were removed in v2.0.30 -- send the "
-                "sampler fields themselves (temperature, top_p, ...). "
-                "/v1/presets user presets are a separate, still-supported "
-                "system, and the client expands one into those same fields"
+                "named sampler bundles were removed in v2.0.30 and /v1/messages "
+                "is stateless -- send the sampler fields themselves (temperature, "
+                "top_p, ...), or resolve stored /v1/presets via POST /v1/presets/resolve"
             )
         # Removed in v2.0.64 but never added here, so for 60+ releases a
         # client sending a per-image token cap got a 200 and no cap at all.

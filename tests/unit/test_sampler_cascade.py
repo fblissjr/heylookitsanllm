@@ -258,3 +258,184 @@ class TestSamplerDefaultsReporting:
                 f"generation uses the vendor values"
             )
         capabilities._vendor_sampling_pairs.cache_clear()
+
+
+@pytest.mark.unit
+class TestPerModelDefaultsAndBudgetUncap:
+    """Track 1: per-model thinking_budget_tokens & repetition_context_size
+    defaults plus the explicit budget_tokens == 0 uncap sentinel."""
+
+    def test_model_configs_accept_new_defaults_and_reject_seed_or_system_prompt(self):
+        from pydantic import ValidationError
+        from heylook_llm.config import GGUFModelConfig, MLXModelConfig
+
+        mlx = MLXModelConfig(
+            model_path="/fake/mlx",
+            thinking_budget_tokens=384,
+            repetition_context_size=64,
+        )
+        assert mlx.thinking_budget_tokens == 384
+        assert mlx.repetition_context_size == 64
+
+        gguf = GGUFModelConfig(
+            model_path="/fake/model.gguf",
+            thinking_budget_tokens=256,
+            repetition_context_size=128,
+        )
+        assert gguf.thinking_budget_tokens == 256
+        assert gguf.repetition_context_size == 128
+
+        # Model configs require ge=1 (0 is request-side uncap sentinel only).
+        with pytest.raises(ValidationError):
+            MLXModelConfig(model_path="/fake/mlx", thinking_budget_tokens=0)
+        with pytest.raises(ValidationError):
+            GGUFModelConfig(model_path="/fake/model.gguf", thinking_budget_tokens=0)
+        with pytest.raises(ValidationError):
+            MLXModelConfig(model_path="/fake/mlx", repetition_context_size=0)
+
+        # Explicitly forbidden on model.heylook.toml.
+        for bad_key, bad_val in (("seed", 42), ("system_prompt", "You are a bot.")):
+            with pytest.raises(ValidationError):
+                MLXModelConfig(model_path="/fake/mlx", **{bad_key: bad_val})
+            with pytest.raises(ValidationError):
+                GGUFModelConfig(model_path="/fake/model.gguf", **{bad_key: bad_val})
+
+    def test_budget_zero_uncaps_and_overrides_model_default(self):
+        from heylook_llm.config import ChatRequest
+        from heylook_llm.samplers import resolve_effective_sampling
+        from heylook_llm.schema.converters import to_chat_request
+        from heylook_llm.schema.messages import MessageCreateRequest
+
+        cfg = {"thinking_budget_tokens": 384, "repetition_context_size": 64}
+
+        # Absent on request -> inherits model defaults when thinking active + budget capable.
+        req_default = ChatRequest(messages=[{"role": "user", "content": "hi"}])
+        got = resolve_effective_sampling(
+            req_default, cfg, thinking_capable=True, thinking_budget_capable=True
+        )
+        assert got["thinking_budget_tokens"] == 384
+        assert got["repetition_context_size"] == 64
+
+        # Explicit 0 on request -> popped (uncapped on both MLX and llama-server).
+        msg_req = MessageCreateRequest.model_validate({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 0},
+        })
+        chat_req = to_chat_request(msg_req)
+        assert chat_req.thinking_budget_tokens == 0
+        got_uncapped = resolve_effective_sampling(
+            chat_req, cfg, thinking_capable=True, thinking_budget_capable=True
+        )
+        assert "thinking_budget_tokens" not in got_uncapped
+        assert got_uncapped["enable_thinking"] is True
+
+        # budget_tokens: 0 alone (without type) also uncaps while inheriting switch default.
+        msg_req_only_zero = MessageCreateRequest.model_validate({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"budget_tokens": 0},
+        })
+        chat_req_only_zero = to_chat_request(msg_req_only_zero)
+        got_only_zero = resolve_effective_sampling(
+            chat_req_only_zero, cfg, thinking_capable=True, thinking_budget_capable=True
+        )
+        assert "thinking_budget_tokens" not in got_only_zero
+
+    def test_stored_budget_silently_dropped_when_off_or_unsupported(self, tmp_path):
+        from heylook_llm.config import ChatRequest
+        from heylook_llm.samplers import resolve_effective_sampling, sampler_defaults
+
+        cfg = {"thinking_budget_tokens": 512}
+        empty_req = ChatRequest(messages=[{"role": "user", "content": "hi"}])
+
+        # Thinking off via request -> stored default dropped.
+        req_off = ChatRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            enable_thinking=False,
+        )
+        got_off = resolve_effective_sampling(
+            req_off, cfg, thinking_capable=True, thinking_budget_capable=True
+        )
+        assert "thinking_budget_tokens" not in got_off
+
+        # Thinking incapable -> stored default dropped.
+        got_no_think = resolve_effective_sampling(
+            empty_req, cfg, thinking_capable=False, thinking_budget_capable=False
+        )
+        assert "thinking_budget_tokens" not in got_no_think
+
+        # Model lacks thinking_budget capability -> stored default dropped, no error.
+        got_no_cap = resolve_effective_sampling(
+            empty_req, cfg, thinking_capable=True, thinking_budget_capable=False
+        )
+        assert "thinking_budget_tokens" not in got_no_cap
+
+        # Harmony model dir on disk when thinking_budget_capable=None -> stored default dropped.
+        harmony_dir = tmp_path / "harmony-model"
+        harmony_dir.mkdir()
+        (harmony_dir / "chat_template.jinja").write_text(
+            "{% if enable_thinking %}<|channel|>analysis<|message|>{% endif %}",
+            encoding="utf-8",
+        )
+        got_harmony = resolve_effective_sampling(
+            empty_req,
+            {"model_path": str(harmony_dir), "thinking_budget_tokens": 512},
+            thinking_capable=True,
+        )
+        assert "thinking_budget_tokens" not in got_harmony
+
+        # Explicit positive request budget STILL survives so provider 400 guards fire.
+        req_explicit = ChatRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_budget_tokens=200,
+        )
+        got_explicit = resolve_effective_sampling(
+            req_explicit,
+            {"model_path": str(harmony_dir)},
+            thinking_capable=True,
+            thinking_budget_capable=False,
+        )
+        assert got_explicit["thinking_budget_tokens"] == 200
+
+        # sampler_defaults respects thinking_budget_capable as well.
+        assert sampler_defaults(cfg, thinking_capable=True, thinking_budget_capable=True)["thinking_budget_tokens"] == 512
+        assert "thinking_budget_tokens" not in sampler_defaults(
+            cfg, thinking_capable=True, thinking_budget_capable=False
+        )
+
+    def test_messages_request_keeps_rejecting_preset_and_sampler(self):
+        from pydantic import ValidationError
+        from heylook_llm.schema.messages import MessageCreateRequest
+
+        for forbidden in ("preset", "preset_id", "sampler"):
+            with pytest.raises(ValidationError):
+                MessageCreateRequest.model_validate({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    forbidden: "creative-brainstorm",
+                })
+
+    def test_bundled_creative_presets_have_updated_top_p_and_budgets(self):
+        from heylook_llm.data.presets import bundled_presets_dir
+        from heylook_llm.preset_io import load_presets_from_paths
+
+        loaded = {
+            rec.name: rec
+            for rec in load_presets_from_paths([bundled_presets_dir()], validate_params=True)
+        }
+        expected_top_p_1 = (
+            "creative-brainstorm",
+            "creative-storyteller-fast",
+            "creative-plotted-noir",
+            "creative-polished",
+            "creative-sketch",
+            "creative-dola",
+            "creative-razor-voice",
+        )
+        for name in expected_top_p_1:
+            assert loaded[name].params["top_p"] == 1.0, name
+        assert loaded["creative-brainstorm"].params["thinking_budget_tokens"] == 384
+        assert loaded["creative-storyteller-fast"].params["thinking_budget_tokens"] == 384
+        assert loaded["creative-plotted-noir"].params["thinking_budget_tokens"] == 256
+        assert loaded["creative-sketch"].params["thinking_budget_tokens"] == 512

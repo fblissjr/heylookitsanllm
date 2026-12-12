@@ -666,15 +666,17 @@ truncate→stream→persist sequences):**
   model has the `thinking_budget` capability and hides it as soon as assistant
   content begins streaming.
 
-**Presets** (prefix `/v1/presets`, no auth; added v1.34.22): saved bundles of system prompt + optional `system_media` (v2.0.347) + sampler
-params, LM-Studio-style. UI-authored and expanded **client-side** (apply = copy `system_prompt` onto the
-conversation + copy non-empty `system_media` + copy `params` into the settings panel). The ONLY named-bundle system since v2.0.30
-removed the server's TOML sampler registry; a request naming `sampler` or `preset` is a 422.
-Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDeleted`).
-- `GET /` → `{presets:[{id,name,system_prompt,system_media,params,created_at,updated_at}], total}` ordered by name.
-- `POST /` (201) `{name, system_prompt?, system_media?:[], params?:{}}` → preset. Names unique → 409; blank name → 400.
-- `PUT /{id}` `{name?,system_prompt?,system_media?,params?}` (only set fields patched — omitting `system_media` preserves existing media, `[]` clears it; `system_prompt:null` clears;
-  empty→400; rename collision→409; changing `system_prompt` or `system_media` auto-deletes any cached prefix snapshot for `{id}`) → updated preset.
+**Presets** (prefix `/v1/presets`, auth via `AccessGateMiddleware`; added v1.34.22): saved bundles of system prompt + optional `system_media` (v2.0.347) + sampler
+params + optional `external_key` / `seeded_sha256` / `prompt_mode` (`"replace"|"prepend"|"append"`, default `"replace"`). UI-authored and expanded **client-side** (apply = copy `system_prompt` onto the
+conversation + copy non-empty `system_media` + copy `params` into the settings panel) or resolved for `/v1/messages` via `POST /v1/presets/resolve`. `/v1/messages` remains strictly stateless and DB-free; a `/v1/messages` request naming `sampler`, `preset`, or `preset_id` is a `422`.
+Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDeleted`, `PresetSyncResponse`, `PresetResolveResponse`).
+- `GET /` → `{presets:[{id,name,system_prompt,system_media,params,external_key,seeded_sha256,prompt_mode,prompt_sha256,created_at,updated_at}], total}` ordered by name. `prompt_sha256` is the server-computed SHA-256 hex digest of normalized `system_prompt` (CRLF -> LF, whitespace-only -> `null`).
+- `GET /{id_or_key}` → single `Preset`, looking up internal `id` first and falling back to unique `external_key` (including slash-containing keys). Unknown → `404`.
+- `POST /` (201) `{name, system_prompt?, system_media?:[], params?:{}, external_key?, seeded_sha256?, prompt_mode?}` → preset. Duplicate `name` or non-null `external_key` → `409`; blank name or invalid `prompt_mode` → `400`.
+- `PUT /{id}` `{name?,system_prompt?,system_media?,params?,external_key?,seeded_sha256?,prompt_mode?}` (only set fields patched — omitting `system_media` preserves existing media, `[]` clears it; `system_prompt:null` clears;
+  empty→400; name or `external_key` collision→409; changing `system_prompt` or `system_media` auto-deletes any cached prefix snapshot for `{id}`) → updated preset.
+- `POST /sync` `{presets:[{external_key?,name,system_prompt?,params?,system_media?,prompt_mode?}], mode?:"dry_run"|"apply", overwrite?:false, auto_update?:false, sync_params?:false, reset_params?:false}` → `{mode, actions:[{external_key,name,preset_id,action,prompt_changed,prompt_sha256,seeded_sha256,remote_system_prompt?,param_diffs,prompt_diff}], counts}`. Matches by `external_key` first (preserving any user-renamed `name` on update), falling back to `name` (stamping an unused `external_key` cleanly or `409` on collision). 3-way `auto_update` updates changed existing presets only when `remote.seeded_sha256` is non-null and equals `remote.prompt_sha256` (leaving user-edited and manually created presets intact with `action: "skip_existing"` and `remote_system_prompt` for client-side merge); `mode: "apply"` records `seeded_sha256` on creates and updates.
+- `POST /resolve` `{presets:list[str], model:str, system?:str, system_override?:str, params?:SamplerParams}` and `GET /{id_or_key}/resolve?model=<id>[&system=...][&system_override=...]` → `{model, messages_payload, resolved_presets:[{id,name,external_key,prompt_mode}], dropped:[{key,reason}]}`. Chains presets left-to-right combining `system_prompt` by `prompt_mode` (`replace` / `prepend` with `\n\n` / `append` with `\n\n`; empty prompt makes no claim), merging `params` left-to-right (caller `params` win last), and merging `system_media`. Inspects `model` **statically** (never loads an unloaded model): translates `enable_thinking` + `thinking_budget_tokens` into Anthropic `thinking` (`{"type":"enabled"|"disabled","budget_tokens"?:N}`, preserving `0` as the explicit uncap sentinel), drops unoffered `reasoning_effort` (respecting `off_rejects_depth`), drops `thinking_budget_tokens` when lacking `thinking_budget` or thinking is off, drops `MLX_ONLY_SAMPLER_KEYS` on GGUF/unsupported MLX, and either resolves blob-backed `system_media` to inline base64 blocks or drops `system_media` when unsupported — returning a `messages_payload` directly sendable to `POST /v1/messages` once `messages` is added.
 - `GET /{id}/system-media/{media_id}` (v2.0.347) → immutable stored preset system-image bytes.
 - `DELETE /{id}` → `{status:"deleted",id}` (also deletes any cached prefix snapshots and system media for `{id}`).
 - **Preset prefix snapshots (MLX, v2.0.296):**
@@ -763,10 +765,16 @@ Each engine's vendor layer is included exactly where that engine's provider incl
 — MLX from `generation_config.json`, gguf from the GGUF header's `general.sampling.*` —
 so a gemma row and a Qwen3.6 gguf row each report their own top-k rather than the
 global floor's. v3 uses it as the placeholder in every blank sampler field, so a
-reader can see what an untouched control means without generating to find out. A field
+reader can see what an untouched control means without generating to find out. Both MLX and
+GGUF model configs accept per-model `thinking_budget_tokens` (`>= 1`) and `repetition_context_size`
+(`>= 1`) defaults (`EFFECT_PER_REQUEST`, never `seed` or `system_prompt`). Stored model-level
+`thinking_budget_tokens` is silently dropped when thinking is off or the model lacks
+`thinking_budget`, while an explicit request `thinking.budget_tokens: 0` (or
+`thinking_budget_tokens: 0`) acts as the uncap sentinel overriding any model default (popped
+before reaching MLX or `llama-server`). A field
 is rendered as OVERRIDDEN whenever a non-null value survives `samplerParams(model)` — including
-an explicit `top_k` or `presence_penalty` of `0` (kept on the wire since v2.0.145 as explicit OFF
-so a request can override a vendor or model-file default).
+an explicit `top_k`, `presence_penalty`, or `thinking_budget_tokens` of `0` (kept on the wire as
+explicit OFF/uncapped so a request can override a vendor or model-file default).
 
 `engine` (v2.0.73, plan W13) is the ONE ENGINE CONTRACT, the same object on every
 `/v1/models` entry (`providers/contract.py`). It replaced the top-level `effective_loader`,

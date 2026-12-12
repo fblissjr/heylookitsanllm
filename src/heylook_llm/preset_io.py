@@ -44,6 +44,7 @@ import zlib
 
 from pydantic import TypeAdapter, ValidationError
 
+from heylook_llm.db import VALID_PROMPT_MODES
 from heylook_llm.schema.sampler_params import SamplerParams
 
 _SAMPLER_ADAPTER = TypeAdapter(SamplerParams)
@@ -83,6 +84,8 @@ class PresetRecord:
     system_prompt: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
     system_media: tuple[dict[str, Any], ...] | None = None
+    external_key: str | None = None
+    prompt_mode: str = "replace"
 
     def to_export_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -92,6 +95,10 @@ class PresetRecord:
         }
         if self.system_media:
             out["system_media"] = list(self.system_media)
+        if self.external_key:
+            out["external_key"] = self.external_key
+        if self.prompt_mode and self.prompt_mode != "replace":
+            out["prompt_mode"] = self.prompt_mode
         return out
 
 
@@ -112,6 +119,7 @@ class ImportItem:
     prompt_diff: tuple[str, ...] = ()
     prompt_changed: bool = False
     media_changed: bool = False
+    prompt_mode_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +205,28 @@ def normalize_system_media(value: Any) -> tuple[dict[str, Any], ...] | None:
     return tuple(out)
 
 
+def normalize_external_key(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PresetFormatError("Preset 'external_key' must be a string or null")
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def normalize_prompt_mode(value: Any) -> str:
+    if value is None or value == "":
+        return "replace"
+    if not isinstance(value, str):
+        raise PresetFormatError("Preset 'prompt_mode' must be a string")
+    cleaned = value.strip().lower()
+    if cleaned not in VALID_PROMPT_MODES:
+        raise PresetFormatError(
+            f"Preset 'prompt_mode' must be one of {sorted(VALID_PROMPT_MODES)}, got {value!r}"
+        )
+    return cleaned
+
+
 def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> PresetRecord:
     if not isinstance(raw, dict):
         raise PresetFormatError("Preset entry must be a JSON object")
@@ -206,7 +236,16 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
     prompt = normalize_prompt(raw.get("system_prompt"))
     params = normalize_params(raw.get("params"), validate=validate_params)
     media = normalize_system_media(raw.get("system_media")) if "system_media" in raw else None
-    return PresetRecord(name=name.strip(), system_prompt=prompt, params=params, system_media=media)
+    external_key = normalize_external_key(raw.get("external_key"))
+    prompt_mode = normalize_prompt_mode(raw.get("prompt_mode"))
+    return PresetRecord(
+        name=name.strip(),
+        system_prompt=prompt,
+        params=params,
+        system_media=media,
+        external_key=external_key,
+        prompt_mode=prompt_mode,
+    )
 
 
 def slugify_preset_name(name: str) -> str:
@@ -355,6 +394,10 @@ def _parse_yaml_scalar(raw: str, *, as_string: bool = False) -> Any:
 def serialize_preset_markdown(preset: PresetRecord | dict[str, Any]) -> str:
     rec = preset if isinstance(preset, PresetRecord) else normalize_preset(preset, validate_params=False)
     lines = ["---", f"name: {_format_yaml_scalar(rec.name)}"]
+    if rec.external_key:
+        lines.append(f"external_key: {_format_yaml_scalar(rec.external_key)}")
+    if rec.prompt_mode and rec.prompt_mode != "replace":
+        lines.append(f"prompt_mode: {_format_yaml_scalar(rec.prompt_mode)}")
     if rec.params:
         lines.append("params:")
         for key in sorted(rec.params.keys()):
@@ -381,6 +424,8 @@ def parse_preset_markdown(
     lines = cleaned.split("\n")
 
     name: str | None = None
+    external_key: str | None = None
+    prompt_mode: str | None = None
     params: dict[str, Any] = {}
     body_text = cleaned
 
@@ -408,6 +453,10 @@ def parse_preset_markdown(
                 rest_s = rest.strip()
                 if key == "name":
                     name = _parse_yaml_scalar(rest_s, as_string=True)
+                elif key == "external_key":
+                    external_key = _parse_yaml_scalar(rest_s, as_string=True) or None
+                elif key == "prompt_mode":
+                    prompt_mode = _parse_yaml_scalar(rest_s, as_string=True) or None
                 elif key == "params":
                     if not rest_s:
                         in_params = True
@@ -448,10 +497,16 @@ def parse_preset_markdown(
     if not resolved_name:
         raise PresetFormatError("Markdown preset is missing 'name' in frontmatter")
 
-    return normalize_preset(
-        {"name": resolved_name, "system_prompt": body_text or None, "params": params},
-        validate_params=validate_params,
-    )
+    raw_rec: dict[str, Any] = {
+        "name": resolved_name,
+        "system_prompt": body_text or None,
+        "params": params,
+    }
+    if external_key is not None:
+        raw_rec["external_key"] = external_key
+    if prompt_mode is not None:
+        raw_rec["prompt_mode"] = prompt_mode
+    return normalize_preset(raw_rec, validate_params=validate_params)
 
 
 # ---------------------------------------------------------------------------
@@ -961,7 +1016,9 @@ def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool,
         incoming.system_media is not None
         and _media_fingerprint(existing.get("system_media")) != _media_fingerprint(incoming.system_media)
     )
-    changed = bool(param_diffs or prompt_changed or media_changed)
+    existing_mode = existing.get("prompt_mode") or "replace"
+    mode_changed = existing_mode != (incoming.prompt_mode or "replace")
+    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed)
     return changed, tuple(param_diffs), prompt_changed, tuple(prompt_diff)
 
 
@@ -978,6 +1035,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                 rec.system_media is not None
                 and _media_fingerprint(cur.get("system_media")) != _media_fingerprint(rec.system_media)
             )
+            mode_changed = (cur.get("prompt_mode") or "replace") != (rec.prompt_mode or "replace")
             items.append(
                 ImportItem(
                     incoming=rec,
@@ -987,6 +1045,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                     prompt_diff=prompt_diff,
                     prompt_changed=prompt_changed,
                     media_changed=media_changed,
+                    prompt_mode_changed=mode_changed,
                 )
             )
     return ImportPlan(items=tuple(items))
@@ -998,6 +1057,10 @@ def format_item_diff(item: ImportItem) -> str:
     if not item.changed:
         lines.append("  (no differences)")
         return "\n".join(lines)
+
+    if item.prompt_mode_changed:
+        old_mode = (item.existing or {}).get("prompt_mode") or "replace"
+        lines.append(f"Prompt mode: {old_mode} -> {item.incoming.prompt_mode}")
 
     if item.param_diffs:
         lines.append("Params:")

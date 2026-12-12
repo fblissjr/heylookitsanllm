@@ -207,7 +207,7 @@
       gap: var(--space-2) var(--space-3);
       flex-wrap: wrap;
     }
-    .preset-card__title { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; flex: 1 1 12rem; }
+    .preset-card__title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; flex: 1 1 12rem; }
     .preset-card__name { font-size: var(--text-body); overflow-wrap: anywhere; }
     .preset-card__tag {
       font-size: var(--text-sm);
@@ -216,6 +216,17 @@
       border-radius: var(--r-ctl);
       padding: 0 0.35rem;
       white-space: nowrap;
+    }
+    .preset-card__tag--mode {
+      background: var(--brand-tint);
+      color: var(--ink);
+    }
+    .preset-card__tag--key {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      max-width: 16rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .preset-card__actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
     .preset-card__rename-row { display: flex; gap: 0.4rem; flex-wrap: wrap; flex: 1; }
@@ -245,6 +256,30 @@
       border-radius: var(--r-card);
     }
     .preset-edit__prompt { width: 100%; resize: vertical; min-height: 8rem; line-height: 1.5; }
+    .preset-edit__meta {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      margin-top: 0.15rem;
+    }
+    .preset-edit__mode-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .preset-edit__mode-row > label { font-size: var(--text-sm); font-weight: 550; }
+    .preset-edit__mode-select { width: auto; min-width: 7.5rem; }
+    .preset-edit__key-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+    .preset-edit__key {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      padding: 0.05rem 0.35rem;
+    }
     .preset-edit__knobs {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
@@ -275,6 +310,7 @@
       .preset-card__rename-row .btn,
       .preset-edit__buttons .btn { min-height: var(--ctrl-h-touch); padding: 0.55rem 0.9rem; }
       .preset-card__rename,
+      .preset-edit__mode-select,
       .preset-edit__row .input { min-height: var(--ctrl-h-touch); }
     }
   }

@@ -116,12 +116,22 @@ class _HttpPresetStore:
         }
         if rec.system_media is not None:
             body["system_media"] = list(rec.system_media)
+        if rec.external_key is not None:
+            body["external_key"] = rec.external_key
+        if rec.prompt_mode and rec.prompt_mode != "replace":
+            body["prompt_mode"] = rec.prompt_mode
         return self._request("POST", "/v1/presets", body)
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
-        body: dict[str, Any] = {"system_prompt": rec.system_prompt, "params": rec.params}
+        body: dict[str, Any] = {
+            "system_prompt": rec.system_prompt,
+            "params": rec.params,
+            "prompt_mode": rec.prompt_mode or "replace",
+        }
         if rec.system_media is not None:
             body["system_media"] = list(rec.system_media)
+        if rec.external_key is not None:
+            body["external_key"] = rec.external_key
         return self._request(
             "PUT",
             f"/v1/presets/{urllib.parse.quote(preset_id, safe='')}",
@@ -181,11 +191,17 @@ class _SQLitePresetStore:
                 system_prompt=rec.system_prompt,
                 params=rec.params,
                 system_media=media,
+                external_key=rec.external_key,
+                prompt_mode=rec.prompt_mode or "replace",
             )
         )
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
-        extra = {"system_media": list(rec.system_media)} if rec.system_media is not None else {}
+        extra: dict[str, Any] = {"prompt_mode": rec.prompt_mode or "replace"}
+        if rec.system_media is not None:
+            extra["system_media"] = list(rec.system_media)
+        if rec.external_key is not None:
+            extra["external_key"] = rec.external_key
         return self._run(
             lambda db, conn: db.update_preset(
                 conn,

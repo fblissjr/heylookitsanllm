@@ -609,8 +609,17 @@ class TestHeylookCliPresets:
                 system_prompt=None,
                 params={"temperature": 0.0, "seed": 42},
             ),
+            PresetRecord(
+                name="Synced Prepender",
+                system_prompt="Always stay concise.",
+                params={"temperature": 0.7, "thinking_budget_tokens": 0},
+                external_key="writing/concise",
+                prompt_mode="prepend",
+            ),
         ]
         py_md = serialize_preset_markdown(presets[0])
+        py_md_meta = serialize_preset_markdown(presets[2])
+        py_json_meta = serialize_preset_json(presets[2])
         py_zip_json = tmp_path / "from-py-json.zip"
         py_zip_md = tmp_path / "from-py-md.zip"
         py_zip_json.write_bytes(build_presets_zip(presets, fmt="json"))
@@ -622,11 +631,15 @@ class TestHeylookCliPresets:
         script = (
             "import assert from 'node:assert/strict';"
             "import fs from 'node:fs';"
-            "import { buildPresetsZip, parsePresetInputs, parsePresetMarkdown, serializePresetMarkdown } from './frontend/js/preset-io.js';"
+            "import { buildPresetsZip, parsePresetInputs, parsePresetJson, parsePresetMarkdown, serializePresetJson, serializePresetMarkdown } from './frontend/js/preset-io.js';"
             f"const pyMd = {json.dumps(py_md)};"
             "const parsed = parsePresetMarkdown(pyMd);"
             "const jsMd = serializePresetMarkdown(parsed);"
             "assert.equal(jsMd, pyMd);"
+            f"const pyMdMeta = {json.dumps(py_md_meta)};"
+            f"const pyJsonMeta = {json.dumps(py_json_meta)};"
+            "assert.equal(serializePresetMarkdown(parsePresetMarkdown(pyMdMeta)), pyMdMeta);"
+            "assert.equal(serializePresetJson(parsePresetJson(pyJsonMeta)), pyJsonMeta);"
             f"const fromPyJson = await parsePresetInputs([{{ name: 'from-py-json.zip', bytes: fs.readFileSync({json.dumps(str(py_zip_json))}) }}]);"
             f"const fromPyMd = await parsePresetInputs([{{ name: 'from-py-md.zip', bytes: fs.readFileSync({json.dumps(str(py_zip_md))}) }}]);"
             "assert.deepEqual(fromPyJson, fromPyMd);"

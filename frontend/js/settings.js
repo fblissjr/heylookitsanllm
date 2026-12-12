@@ -24,8 +24,8 @@ export const PARAM_META = {
   // off the model row (`engine.thinking.depth`), in the template's spelling.
   reasoning_effort:        { label: 'Thinking depth', type: 'depth', section: 'thinking', requiresCap: 'reasoning_effort',
                              foldedInto: 'enable_thinking' },
-  // Hard cap on thinking tokens (plan W7), enforced by the engine.
-  thinking_budget_tokens:  { label: 'Thinking token cap', type: 'number', min: 1, max: 65536, step: 1, section: 'thinking',
+  // Hard cap on thinking tokens (plan W7), enforced by the engine (0 = uncap).
+  thinking_budget_tokens:  { label: 'Thinking token cap', type: 'number', min: 0, max: 65536, step: 1, section: 'thinking',
                              requiresCap: 'thinking_budget', sub: true, blank: 'no cap' },
   temperature:             { label: 'Temperature', type: 'number', min: 0, max: 2, step: 0.05, section: 'core' },
   max_tokens:              { label: 'Max tokens', type: 'number', min: 1, max: 65536, step: 1, section: 'core' },

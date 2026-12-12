@@ -67,24 +67,26 @@ VENDOR_SAMPLING_KEYS = ('temperature', 'top_p', 'top_k')
 
 
 # Model-config / request keys the cascade resolves. Providers whose config
-# class lacks a key (neither config carries repetition_context_size)
-# simply never contribute it; unknown keys in the result are ignored by the
-# consumer (gguf's payload map picks only what llama-server understands).
+# class lacks a key simply never contribute it; unknown keys in the result
+# are ignored by the consumer (gguf's payload map picks only what
+# llama-server understands).
 EFFECTIVE_SAMPLER_KEYS = (
     'temperature', 'top_p', 'top_k', 'min_p', 'max_tokens',
     'repetition_penalty', 'repetition_context_size', 'presence_penalty',
-    'enable_thinking', 'reasoning_effort', 'loop_contrast', 'layer_contrast',
+    'enable_thinking', 'reasoning_effort', 'thinking_budget_tokens',
+    'loop_contrast', 'layer_contrast',
 )
 # MLX-only sampler keys (no gguf config counterpart; gguf refuses non-zero values).
 MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast', 'layer_contrast'})
 # Request-only: no model or vendor layer supplies these.
-REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed', 'thinking_budget_tokens')
+REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed',)
 
 
 def resolve_effective_sampling(request: Any, model_config: dict,
                                vendor: dict | None = None, *,
                                thinking_capable: bool = False,
-                               thinking: dict | None = None) -> dict[str, Any]:
+                               thinking: dict | None = None,
+                               thinking_budget_capable: bool | None = None) -> dict[str, Any]:
     """THE effective-request cascade, shared by every provider.
 
     ``thinking_capable`` is whether the MODEL can think at all (the same
@@ -160,6 +162,44 @@ def resolve_effective_sampling(request: Any, model_config: dict,
         if value is not None:
             merged[field] = value
 
+    # Explicit request thinking_budget_tokens == 0 is the uncap sentinel:
+    # override any model-level default and remove the key so neither engine
+    # sees 0 (llama-server treats reasoning_budget_tokens=0 as disable).
+    # Inherited model-level thinking_budget_tokens is silently dropped when
+    # thinking is off or the model lacks thinking_budget capability; an
+    # explicit positive request value stays so provider 400 guards still fire.
+    request_budget = getattr(request, 'thinking_budget_tokens', None)
+    if request_budget == 0:
+        merged.pop('thinking_budget_tokens', None)
+    elif request_budget is None and merged.get('thinking_budget_tokens') is not None:
+        if not thinking_active or merged.get('thinking_budget_tokens') == 0:
+            merged.pop('thinking_budget_tokens', None)
+        else:
+            budget_ok = thinking_budget_capable
+            if budget_ok is None:
+                mp = model_config.get('model_path')
+                if mp:
+                    p = Path(str(mp)).expanduser()
+                    if p.is_dir():
+                        try:
+                            from heylook_llm.providers.common.template_info import (
+                                cached_template_info,
+                                thinking_budget_markers,
+                            )
+                            info = cached_template_info(
+                                p, model_config.get('chat_template_source')
+                            )
+                            if info.chat_template:
+                                budget_ok = thinking_budget_markers(info) is not None
+                        except Exception:
+                            pass
+            if budget_ok is False:
+                import logging
+                logging.warning(
+                    "stored thinking_budget_tokens not sent: model does not support thinking_budget"
+                )
+                merged.pop('thinking_budget_tokens', None)
+
     if thinking is not None and merged.get('reasoning_effort') is not None:
         from heylook_llm.thinking_controls import check_depth
 
@@ -207,7 +247,8 @@ def thinking_default(model_config: dict, *, thinking_capable: bool) -> bool:
 
 
 def sampler_defaults(model_config: dict, *, thinking_capable: bool,
-                     vendor: dict | None = None) -> dict[str, Any]:
+                     vendor: dict | None = None,
+                     thinking_budget_capable: bool | None = None) -> dict[str, Any]:
     """What EVERY sampler key resolves to when a request says nothing.
 
     Sibling of :func:`thinking_default` and bound by the same rule: this is
@@ -241,7 +282,10 @@ def sampler_defaults(model_config: dict, *, thinking_capable: bool,
     drifted once already, within a commit.
     """
     merged = resolve_effective_sampling(
-        _NoRequest(), model_config, vendor, thinking_capable=thinking_capable)
+        _NoRequest(), model_config, vendor,
+        thinking_capable=thinking_capable,
+        thinking_budget_capable=thinking_budget_capable,
+    )
     return {k: merged[k] for k in REQUEST_SAMPLER_FIELDS if k in merged}
 
 

@@ -576,3 +576,33 @@ test('parsePresetMarkdown rejects prototype-pollution keys inside nested JSON pa
     /Forbidden param key/,
   );
 });
+
+test('preset JSON, Markdown, and diff preserve external_key and prompt_mode', () => {
+  const rec = {
+    name: 'Prepender',
+    system_prompt: 'Always start strong.',
+    params: { temperature: 0.7 },
+    external_key: 'writing/prepender',
+    prompt_mode: 'prepend',
+  };
+  const jsonText = serializePresetJson(rec);
+  assert.deepEqual(parsePresetJson(jsonText), rec);
+
+  const mdText = serializePresetMarkdown(rec);
+  assert.ok(mdText.includes('external_key: writing/prepender'));
+  assert.ok(mdText.includes('prompt_mode: prepend'));
+  assert.deepEqual(parsePresetMarkdown(mdText), rec);
+
+  // Default prompt_mode ("replace") and absent external_key are omitted from exports.
+  const plainJson = serializePresetJson({ name: 'Plain', system_prompt: 'Hi', params: {}, prompt_mode: 'replace' });
+  assert.equal(plainJson.includes('prompt_mode'), false);
+  assert.equal(plainJson.includes('external_key'), false);
+
+  const diffSame = diffPreset(rec, rec);
+  assert.equal(diffSame.changed, false);
+  assert.equal(diffSame.promptModeChanged, false);
+
+  const diffMode = diffPreset(rec, { ...rec, prompt_mode: 'append' });
+  assert.equal(diffMode.changed, true);
+  assert.equal(diffMode.promptModeChanged, true);
+});
