@@ -31,9 +31,11 @@ hashes on CPU and replaces per-shard scatter-adds with direct concatenation.
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, wraps
 import inspect
 import logging
+import os
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from .gemma4_runtime import (
@@ -65,6 +67,8 @@ QWEN4_HC_FUSED_ROWS_ATTR = "_heylook_hc_fused_rows"
 QWEN4_HC_FUSED_DTYPE_ATTR = "_heylook_hc_fused_dtype"
 PATCH_QWEN4_QSA_TRIM = "heylook#qwen4-qsa-trim"
 PATCH_QWEN4_QSA_SINGLE_ROPE = "heylook#qwen4-qsa-single-rope"
+PATCH_QWEN4_QSA_SELECT_FAST = "heylook#qwen4-qsa-select-fast"
+PATCH_QWEN4_MTP_INDEX_SHARE = "heylook#qwen4-mtp-index-share"
 PATCH_QWEN4_DENSE_VERIFY_SDPA = "heylook#qwen4-dense-verify-sdpa"
 PATCH_QWEN4_PLE_FAST = "heylook#qwen4-ple-fast"
 QWEN4_SDPA_ROWS_ATTR = "_heylook_qsa_sdpa_rows"
@@ -1629,6 +1633,175 @@ def install_qwen4_ple_fast_path() -> bool:
     return True
 
 
+def _qwen4_env_enabled(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "off", "false", "no")
+
+
+def install_qwen4_qsa_select_fast() -> bool:
+    """Skip wasted QSA scoring/mask-building on short contexts (``<= block_topk``
+    complete blocks) for multi-row prefill and verify (``seq_len >= 1``), and
+    support round-scoped MTP ``IndexShare`` reuse past the sparse threshold.
+
+    Short-context skip keeps ``cache.update_indexer`` up to date so later turns
+    crossing the sparse boundary pool all historical blocks identically, while
+    allowing ``bind_qwen4_dense_verify_sdpa`` to fire on ``T=3..4`` verify
+    rounds instead of being disarmed by a redundant causal ``qsa_mask`` array.
+    """
+    try:
+        from mlx_vlm.models.qwen4_exp import language as q4
+    except ImportError:
+        return False
+    indexer_cls = getattr(q4, "Qwen4ExpQSAIndexer", None)
+    upstream = getattr(indexer_cls, "select_from_projected", None)
+    if getattr(upstream, "_heylook_patch", None) == PATCH_QWEN4_QSA_SELECT_FAST:
+        return True
+    left_pad_fn = getattr(q4, "_qwen3_5_left_padding_info", None)
+    if (
+        not callable(upstream)
+        or not callable(left_pad_fn)
+        or tuple(inspect.signature(upstream).parameters)
+        != ("self", "qk", "cache", "position_ids")
+    ):
+        if indexer_cls is not None:
+            logging.warning(
+                "%s stood down: Qwen4ExpQSAIndexer.select_from_projected signature changed",
+                PATCH_QWEN4_QSA_SELECT_FAST,
+            )
+        return False
+
+    import mlx.core as mx
+
+    def _select_from_projected(self, qk, cache, position_ids):
+        batch, seq_len, _ = qk.shape
+        padding_info = left_pad_fn(cache)
+        zero_padding = padding_info is None or padding_info[1] == 0
+
+        if zero_padding and _qwen4_env_enabled("HEYLOOK_QWEN4_QSA_SHORT_SKIP", True):
+            if cache is None:
+                if (int(seq_len) // self.compress_ratio) <= self.block_topk:
+                    return None
+            else:
+                past_len = cache.offset
+                past_index_len = getattr(cache, "index_offset", past_len)
+                if isinstance(past_index_len, int):
+                    key_len = past_index_len + int(seq_len)
+                    if (key_len // self.compress_ratio) <= self.block_topk:
+                        if position_ids is None:
+                            position_ids = self._default_position_ids(batch, past_len, seq_len)
+                        raw_keys = qk.reshape(
+                            batch, seq_len, self.n_heads + self.kv_heads, self.head_dim
+                        )[:, :, self.n_heads :].squeeze(2)
+                        cache.update_indexer(raw_keys, position_ids)
+                        return None
+
+        if (
+            zero_padding
+            and batch == 1
+            and seq_len == 1
+            and cache is not None
+            and getattr(self, "_heylook_index_share_active", False)
+            and _qwen4_env_enabled("HEYLOOK_QWEN4_MTP_INDEX_SHARE", True)
+        ):
+            past_len = cache.offset
+            past_index_len = getattr(cache, "index_offset", past_len)
+            if isinstance(past_index_len, int):
+                key_len = past_index_len + 1
+                complete_count = key_len // self.compress_ratio
+                saved = getattr(self, "_heylook_index_share_state", None)
+                if saved is not None and saved[1] == complete_count:
+                    if position_ids is None:
+                        position_ids = self._default_position_ids(batch, past_len, seq_len)
+                    raw_keys = qk.reshape(
+                        batch, seq_len, self.n_heads + self.kv_heads, self.head_dim
+                    )[:, :, self.n_heads :].squeeze(2)
+                    cache.update_indexer(raw_keys, position_ids)
+                    return SimpleNamespace(
+                        selected_blocks=saved[0],
+                        query_ends=mx.array([[key_len]], dtype=mx.int32),
+                        complete_counts=mx.array([[complete_count]], dtype=mx.int32),
+                        left_padding=mx.zeros((batch,), dtype=mx.int32),
+                        key_len=key_len,
+                        zero_padding=True,
+                    )
+                res = upstream(self, qk, cache, position_ids)
+                if res is not None:
+                    self._heylook_index_share_state = (res.selected_blocks, complete_count)
+                return res
+
+        return upstream(self, qk, cache, position_ids)
+
+    _select_from_projected._heylook_patch = PATCH_QWEN4_QSA_SELECT_FAST
+    _select_from_projected._heylook_upstream = upstream
+    indexer_cls.select_from_projected = _select_from_projected
+    return True
+
+
+def install_qwen4_mtp_index_share() -> bool:
+    """Scope QSA ``IndexShare`` to chained steps inside ``Qwen4ExpMTPDraftModel.draft_block``."""
+    try:
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
+            Qwen4ExpMTPDraftModel,
+        )
+    except ImportError:
+        return False
+    own = Qwen4ExpMTPDraftModel.__dict__.get("draft_block")
+    if getattr(own, "_heylook_patch", None) == PATCH_QWEN4_MTP_INDEX_SHARE:
+        return True
+    upstream = getattr(Qwen4ExpMTPDraftModel, "draft_block", None)
+    if not callable(upstream):
+        return False
+    params = tuple(inspect.signature(upstream).parameters)
+    if params[:6] != (
+        "self",
+        "last_bonus",
+        "hidden",
+        "cache",
+        "block_size",
+        "sampler",
+    ):
+        logging.warning(
+            "%s stood down: Qwen4ExpMTPDraftModel.draft_block signature changed",
+            PATCH_QWEN4_MTP_INDEX_SHARE,
+        )
+        return False
+
+    @wraps(upstream)
+    def _draft_block(
+        self,
+        last_bonus,
+        hidden,
+        cache,
+        block_size,
+        sampler,
+        *args,
+        **kwargs,
+    ):
+        indexers = [
+            getattr(getattr(layer, "self_attn", None), "indexer", None)
+            for layer in (getattr(self, "layers", None) or ())
+        ]
+        indexers = [idx for idx in indexers if idx is not None]
+        for idx in indexers:
+            idx._heylook_index_share_active = True
+            idx._heylook_index_share_state = None
+        try:
+            return upstream(
+                self, last_bonus, hidden, cache, block_size, sampler, *args, **kwargs
+            )
+        finally:
+            for idx in indexers:
+                idx._heylook_index_share_active = False
+                idx._heylook_index_share_state = None
+
+    _draft_block._heylook_patch = PATCH_QWEN4_MTP_INDEX_SHARE
+    _draft_block._heylook_upstream = upstream
+    Qwen4ExpMTPDraftModel.draft_block = _draft_block
+    return True
+
+
 def _bind_qwen4_shared(model, lm) -> bool:
     """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own Wave 1
     decode/verify bindings, and nothing else.
@@ -1642,8 +1815,13 @@ def _bind_qwen4_shared(model, lm) -> bool:
     hc_fused_ok = bind_qwen4_hc_fused_down_inject(lm)
     trim_ok = install_qwen4_qsa_trim_preserve()
     rope_ok = install_qwen4_qsa_single_rope()
+    qsa_select_ok = install_qwen4_qsa_select_fast()
+    mtp_share_ok = install_qwen4_mtp_index_share()
     sdpa_ok = bind_qwen4_dense_verify_sdpa(lm)
     ple_ok = install_qwen4_ple_fast_path()
+    from .qwen4_moe_kernels import bind_qwen4_moe_fused
+
+    moe_ok = bind_qwen4_moe_fused(lm)
     inner = getattr(lm, "model", None)
     vision_cfg = getattr(getattr(model, "config", None), "vision_config", None)
     suffix_ok = (
@@ -1659,8 +1837,11 @@ def _bind_qwen4_shared(model, lm) -> bool:
         or hc_fused_ok
         or trim_ok
         or rope_ok
+        or qsa_select_ok
+        or mtp_share_ok
         or sdpa_ok
         or ple_ok
+        or moe_ok
         or suffix_ok
     )
     if bound:

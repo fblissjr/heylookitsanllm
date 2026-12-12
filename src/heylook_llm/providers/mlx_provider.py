@@ -1709,13 +1709,18 @@ class MLXProvider(BaseProvider):
         try:
             from mlx_vlm.speculative.drafters import (
                 load_drafter, validate_drafter_compatibility)
+            from .common import dflash_runtime
             mlx_vlm_patches.install_qwen4_moe_mtp_splitters()
+            dflash_runtime.install_dflash2_compat()
             drafter, kind = load_drafter(str(Path(str(path)).expanduser()))
             mlx_vlm_patches.bind_qwen4_moe_mtp_target(drafter)
             validate_drafter_compatibility(self.model, drafter, kind)
             bind_gemma4_drafter(drafter)
             if kind == "mtp":
                 mlx_vlm_patches.bind_mtp_drafter(drafter)
+            elif kind == "dflash":
+                dflash_runtime.maybe_quantize_dflash_drafter(drafter)
+                dflash_runtime.bind_dflash_target(self.model, drafter, kind)
         except Exception as e:  # noqa: BLE001 - any failure means serve without it
             self.drafter_skipped = f"drafter {name} not used: {e}"
             logging.warning(f"{self.model_id}: speculative decoding off: {self.drafter_skipped}")
@@ -1992,13 +1997,19 @@ class MLXProvider(BaseProvider):
         """Return an incremental ``ToolCallStreamFilter`` backed by ``mlx_vlm.tools``."""
         if not tools:
             return None
-        from ..tool_calling import ToolCallStreamFilter, infer_tool_parser_name
+        from ..tool_calling import (
+            Qwen4ToolStreamFilter,
+            ToolCallStreamFilter,
+            infer_tool_parser_name,
+        )
 
         parser_name = getattr(self, "_tool_parser_name", None) or infer_tool_parser_name(
             self.loaded_chat_template
         )
         if not parser_name:
             return None
+        if parser_name == "qwen4":
+            return Qwen4ToolStreamFilter(tools)
         from mlx_vlm.tools.extractor import process_tool_calls
         from mlx_vlm.tools.registry import load_tool_module
 

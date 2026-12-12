@@ -21,6 +21,7 @@ from heylook_llm.schema.converters import from_openai_response_dict, to_chat_req
 from heylook_llm.schema.messages import Message, MessageCreateRequest, ToolChoice, ToolDefinition
 from heylook_llm.thinking_parser import HybridThinkingParser
 from heylook_llm.tool_calling import (
+    Qwen4ToolStreamFilter,
     ToolCallStreamFilter,
     infer_tool_parser_name,
     normalize_tool_calls_for_jinja,
@@ -514,3 +515,211 @@ class TestGemma4AndDiffusionGuards:
         content, thinking = parse_reasoning(raw, parser_factory_for(FakeProv(), req)())
         assert thinking == "All presets have been staged."
         assert content == "Done! I staged updates for all 3 presets."
+
+
+@pytest.mark.unit
+class TestQwen4ToolCalling:
+    def _tools(self):
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "count": {"type": "integer"},
+                            "ratio": {"type": "number"},
+                            "flag": {"type": "boolean"},
+                            "meta": {"type": "object"},
+                            "union_str_bool": {"type": ["string", "boolean"]},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "strict_fn",
+                    "strict": True,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"n": {"type": "integer", "minimum": 1}},
+                        "required": ["n"],
+                    },
+                },
+            },
+        ]
+
+    @staticmethod
+    def _run(filt: Qwen4ToolStreamFilter, chunks: list[str]):
+        prose_parts: list[str] = []
+        calls: list[dict] = []
+        for ch in chunks:
+            p, c = filt.feed(ch)
+            if p:
+                prose_parts.append(p)
+            calls.extend(c)
+        p, c = filt.flush()
+        if p:
+            prose_parts.append(p)
+        calls.extend(c)
+        return "".join(prose_parts), [
+            (call["function"]["name"], json.loads(call["function"]["arguments"]))
+            for call in calls
+        ]
+
+    def test_infer_tool_parser_name_distinguishes_qwen4_from_qwen3_coder(self):
+        qwen4_tmpl = (
+            "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}"
+            "{{- '<tool_call>\\n<function={function-name}>\\n</function>\\n</tool_call>' -}}"
+        )
+        assert infer_tool_parser_name(qwen4_tmpl) == "qwen4"
+        assert infer_tool_parser_name("<tool_call>\n<function=foo>") == "qwen3_coder"
+
+    def test_inline_xml_tags_inside_string_value_and_bare_prose_tag(self):
+        text = (
+            "Inline <tool_call> mention stays prose.\n"
+            "<tool_call>\n"
+            "<function=edit_file>\n"
+            "<parameter=path>\n"
+            "null\n"
+            "</parameter>\n"
+            "<parameter=content>\n"
+            "line1 </parameter> still inside\n"
+            "<tool_call> literal inline </tool_call>\n"
+            "</parameter>\n"
+            "<parameter=count>\n"
+            "42\n"
+            "</parameter>\n"
+            "<parameter=ratio>\n"
+            "NaN\n"
+            "</parameter>\n"
+            "<parameter=flag>\n"
+            "True\n"
+            "</parameter>\n"
+            "<parameter=meta>\n"
+            '{"a": [1, 2]}\n'
+            "</parameter>\n"
+            "<parameter=union_str_bool>\n"
+            "True\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+        )
+        whole = self._run(Qwen4ToolStreamFilter(self._tools()), [text])
+        char_stream = self._run(Qwen4ToolStreamFilter(self._tools()), list(text))
+        assert char_stream == whole
+
+        prose, calls = whole
+        assert prose == "Inline <tool_call> mention stays prose.\n"
+        assert len(calls) == 1
+        name, args = calls[0]
+        assert name == "edit_file"
+        assert args["path"] == "null"  # string-typed "null" stays string
+        assert args["content"] == (
+            "line1 </parameter> still inside\n"
+            "<tool_call> literal inline </tool_call>"
+        )
+        assert args["count"] == 42
+        assert args["ratio"] == "NaN"  # non-finite float rejected, stays raw string
+        assert args["flag"] is True  # Python-cased bool decoded for boolean schema
+        assert args["meta"] == {"a": [1, 2]}
+        assert args["union_str_bool"] == "True"  # string union keeps raw text
+
+    def test_three_stage_parameter_repair(self):
+        # Missing </parameter> before required `content` and misspelled </parameter1> at end.
+        text = (
+            "<tool_call>\n"
+            "<function=edit_file>\n"
+            "<parameter=path>\n"
+            "foo.py\n"
+            "<parameter=content>\n"
+            "print(1)\n"
+            "</parameter1>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        filt = Qwen4ToolStreamFilter(self._tools())
+        prose, calls = self._run(filt, [text])
+        assert prose == ""
+        assert calls == [("edit_file", {"path": "foo.py", "content": "print(1)"})]
+        assert filt.repaired_count == 1
+
+    def test_incomplete_and_malformed_calls_are_suppressed_not_leaked(self):
+        truncated = (
+            "Checking.\n"
+            "<tool_call>\n"
+            "<function=edit_file>\n"
+            "<parameter=path>\n"
+            "foo.py"
+        )
+        filt = Qwen4ToolStreamFilter(self._tools())
+        prose, calls = self._run(filt, list(truncated))
+        assert prose == "Checking.\n"
+        assert calls == []
+        assert filt.dropped_count == 1
+
+        bad_strict = (
+            "<tool_call>\n"
+            "<function=strict_fn>\n"
+            "<parameter=n>\n"
+            "0\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        filt2 = Qwen4ToolStreamFilter(self._tools())
+        prose2, calls2 = self._run(filt2, [bad_strict])
+        assert prose2 == ""
+        assert calls2 == []
+        assert filt2.dropped_count == 1
+
+    def test_end_to_end_qwen4_prefilled_thinking_with_tool_call_sse(self):
+        from heylook_llm.providers.common.template_info import ModelTemplateInfo
+        from heylook_llm.reasoning_parser import select_reasoning_parser
+
+        info = ModelTemplateInfo(
+            has_thinking_markers=True,
+            prefills_thinking=True,
+            special_tokens=frozenset({"<|im_end|>", "<tool_call>", "</tool_call>"}),
+        )
+        parser = select_reasoning_parser(
+            info,
+            thinking_enabled=True,
+            preserve_tokens=frozenset({"<tool_call>", "</tool_call>"}),
+        )
+        filt = Qwen4ToolStreamFilter(self._tools())
+        translator = StreamingEventTranslator(
+            "msg_q4", "qwen4", thinking_parser=parser, tool_filter=filt
+        )
+        chunks = [
+            "<think>Maybe call <tool_call> edit_file</think>",
+            "<tool_call>\n<function=edit_file>\n<parameter=path>\na.py\n</parameter>\n",
+            "<parameter=content>\nhello\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        ]
+        raw_events = []
+        for c in chunks:
+            raw_events.extend(translator.process_chunk(c))
+        raw_events.extend(translator.flush())
+        raw_events.append(translator.message_delta_event())
+
+        parsed = [json.loads(ev.split("data: ", 1)[1]) for ev in raw_events]
+        starts = [e["content_block"] for e in parsed if e["type"] == "content_block_start"]
+        assert [b["type"] for b in starts] == ["thinking", "tool_use"]
+        assert starts[1]["name"] == "edit_file"
+        thinking_text = "".join(
+            e["delta"]["thinking"]
+            for e in parsed
+            if e["type"] == "content_block_delta" and e["delta"]["type"] == "thinking_delta"
+        )
+        assert thinking_text == "Maybe call <tool_call> edit_file"
+        json_deltas = "".join(
+            e["delta"]["partial_json"]
+            for e in parsed
+            if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"
+        )
+        assert json.loads(json_deltas) == {"path": "a.py", "content": "hello"}

@@ -835,3 +835,260 @@ def test_qwen4_hc_fused_down_inject_bit_identity_and_bypass():
         hc_attn.block_inject_weight.__class__ = orig_inj_cls
 
 
+@pytest.mark.unit
+def test_qwen4_qsa_short_context_skip_and_mtp_index_share(monkeypatch):
+    """Short-context multi-row QSA skips scoring/argpartition while keeping
+    QSAKVCache.index_keys exact across the sparse boundary; MTP IndexShare
+    reuses selected_blocks within the same complete-block boundary."""
+    from types import SimpleNamespace
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from heylook_llm.providers.common import qwen3_5_runtime as qrt
+
+    cfg = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=64,
+        num_hidden_layers=1,
+        moe_intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=64,
+        max_position_embeddings=4096,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=16,       # block_topk = 16 // 4 = 4 blocks (16 tokens)
+        indexer_compress_ratio=4,
+        layer_types=["qwen_sparse_attention"],
+        full_attention_interval=1,
+        hc_count=4,
+        hc_lowrank=16,
+    )
+    attn = q4.Qwen4ExpAttention(cfg)
+    mx.eval(attn.parameters())
+    assert qrt.install_qwen4_qsa_select_fast() is True
+    assert qrt.install_qwen4_mtp_index_share() is True
+
+    # 1. Multi-row prefill/verify within budget (seq_len=12, then +4 = 16 -> 4 <= 4 blocks):
+    #    must skip argpartition AND produce exact same cache + sparse outputs once crossing 20 tokens.
+    x_short = mx.random.normal((1, 12, 64), key=mx.random.key(11)).astype(mx.float32)
+    x_ver = mx.random.normal((1, 4, 64), key=mx.random.key(12)).astype(mx.float32)
+    x_cross = mx.random.normal((1, 4, 64), key=mx.random.key(13)).astype(mx.float32)
+
+    orig_argpart = mx.argpartition
+    argpart_calls = 0
+
+    def spy_argpart(*a, **kw):
+        nonlocal argpart_calls
+        argpart_calls += 1
+        return orig_argpart(*a, **kw)
+
+    monkeypatch.setattr(mx, "argpartition", spy_argpart)
+
+    # Fast path (short skip ON)
+    monkeypatch.setenv("HEYLOOK_QWEN4_QSA_SHORT_SKIP", "on")
+    c_fast = q4.QSAKVCache()
+    y_fast_1 = attn(x_short, mask="causal", cache=c_fast)
+    y_fast_2 = attn(x_ver, mask="causal", cache=c_fast)
+    mx.eval(y_fast_1, y_fast_2)
+    assert argpart_calls == 0, f"short-context multi-row QSA should skip argpartition, saw {argpart_calls}"
+    # Crossing boundary (20 tokens -> 5 > 4 blocks) runs full sparse QSA using preserved index_keys.
+    y_fast_3 = attn(x_cross, mask="causal", cache=c_fast)
+    mx.eval(y_fast_3)
+    assert argpart_calls == 1
+
+    # Upstream baseline (short skip OFF)
+    monkeypatch.setenv("HEYLOOK_QWEN4_QSA_SHORT_SKIP", "off")
+    c_ref = q4.QSAKVCache()
+    y_ref_1 = attn(x_short, mask="causal", cache=c_ref)
+    y_ref_2 = attn(x_ver, mask="causal", cache=c_ref)
+    y_ref_3 = attn(x_cross, mask="causal", cache=c_ref)
+    mx.eval(y_ref_1, y_ref_2, y_ref_3)
+
+    assert mx.allclose(y_fast_1, y_ref_1, atol=1e-5).item()
+    assert mx.allclose(y_fast_2, y_ref_2, atol=1e-5).item()
+    assert mx.allclose(y_fast_3, y_ref_3, atol=1e-5).item()
+    assert mx.array_equal(c_fast.index_keys, c_ref.index_keys).item()
+
+    # 2. MTP IndexShare past sparse boundary (21 -> 22 -> 23 -> 24):
+    #    step at 21 computes selected_blocks (complete=5), steps at 22 and 23 reuse it (0 argpartitions),
+    #    step at 24 crosses complete=6 and refreshes (1 argpartition).
+    monkeypatch.setenv("HEYLOOK_QWEN4_QSA_SHORT_SKIP", "on")
+    monkeypatch.setenv("HEYLOOK_QWEN4_MTP_INDEX_SHARE", "on")
+    idx = attn.indexer
+    idx._heylook_index_share_active = True
+    idx._heylook_index_share_state = None
+    argpart_calls = 0
+    try:
+        for step in range(4):
+            x_tok = mx.random.normal((1, 1, 64), key=mx.random.key(50 + step)).astype(mx.float32)
+            out_tok = attn(x_tok, mask=None, cache=c_fast)
+            mx.eval(out_tok)
+    finally:
+        idx._heylook_index_share_active = False
+        idx._heylook_index_share_state = None
+    # Token 21 (complete=5): 1 call; token 22 (5): reused; token 23 (5): reused; token 24 (6): refreshed -> 2 calls total.
+    assert argpart_calls == 2, f"expected 2 indexer scores across 4 steps (reuse on 22, 23), got {argpart_calls}"
+    assert c_fast.offset == 24
+    assert int(c_fast.index_keys.shape[1]) == 24
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+def test_gemma4_one_expert_view_aliases_and_matches_full_tensor(monkeypatch):
+    """_verified_one_expert_view aliases index 0 at offset 0 and keeps Gemma 4 T=1 experts bit-identical."""
+    import numpy as np
+    from heylook_llm.providers.common import gemma4_runtime as gr
+
+    arr = mx.random.normal((16, 64, 64), key=mx.random.key(91)).astype(mx.bfloat16)
+    mx.eval(arr)
+    view = gr._verified_one_expert_view(arr)
+    assert view.shape == (1, 64, 64)
+    addr_full = np.frombuffer(memoryview(arr), dtype=np.uint8).ctypes.data
+    addr_view = np.frombuffer(memoryview(view), dtype=np.uint8).ctypes.data
+    assert addr_view == addr_full
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
+@pytest.mark.parametrize("routed_bits", [8, 4], ids=["8bit-routed", "4bit-routed-e4bit"])
+def test_qwen4_fused_moe_decode_and_verify_window_parity_and_bypass(monkeypatch, routed_bits):
+    """Fused Qwen4 MoE matches upstream within BF16 rounding, is strictly bit-identical
+    between T=1 decode and T=2..6 verify windows (covering folded top-k M<=3 and
+    separate softmax_topk_rows M>=4), uses verified 1-expert views, and bypasses switch_mlp."""
+    from types import SimpleNamespace
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from heylook_llm.providers.common import qwen4_moe_kernels as qmk
+
+    mx.random.seed(2026 + routed_bits)
+    cfg = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=512,
+        num_hidden_layers=1,
+        moe_intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=128,
+        num_experts_per_tok=8,
+        shared_expert_intermediate_size=512,
+        max_position_embeddings=4096,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        layer_types=["qwen_sparse_attention"],
+        full_attention_interval=1,
+        hc_count=4,
+        hc_lowrank=16,
+    )
+    block = q4.Qwen4ExpSparseMoeBlock(cfg)
+    block.update(
+        nn.utils.tree_map(
+            lambda p: p.astype(mx.bfloat16) if isinstance(p, mx.array) else p,
+            block.parameters(),
+        )
+    )
+    # Match Qwen4-8bit (all 8-bit) and Qwen4-8bit-e4bit (4-bit switch_mlp, 8-bit shared/gates).
+    nn.quantize(
+        block,
+        group_size=64,
+        bits=8,
+        class_predicate=lambda path, mod: (
+            hasattr(mod, "to_quantized") and not path.startswith("switch_mlp.")
+        ),
+    )
+    nn.quantize(
+        block.switch_mlp,
+        group_size=64,
+        bits=routed_bits,
+    )
+    block.eval()
+    mx.eval(block.parameters())
+
+    lm = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(mlp=block)]))
+    assert qmk.bind_qwen4_moe_fused(lm) is True
+    plan = qmk.get_qwen4_moe_plan(block)
+    assert plan is not None
+    # One-expert views must all have leading dimension 1 (no 50 MB CB flush).
+    for tensor in (*plan.routed_gu_operands, *plan.routed_down_operands):
+        assert int(tensor.shape[0]) == 1
+
+    verifier = q4._QWEN4_BATCH_INVARIANT_FORWARD
+    x_full = (mx.random.normal((1, 6, 512), key=mx.random.key(303)) * 0.2).astype(mx.bfloat16)
+    mx.eval(x_full)
+
+    # 1. Upstream composed reference (env switch OFF).
+    monkeypatch.setenv("HEYLOOK_QWEN4_MOE_FUSED", "off")
+    ref_rows = [block(x_full[:, i : i + 1]) for i in range(6)]
+    ref_cat = mx.concatenate(ref_rows, axis=1)
+    mx.eval(ref_cat)
+
+    # 2. Fused path (env switch ON): verify switch_mlp + shared_expert are bypassed,
+    #    T=1 decode matches upstream tightly, and T=2,3,4,6 verify rows are bit-identical to T=1!
+    monkeypatch.setenv("HEYLOOK_QWEN4_MOE_FUSED", "on")
+    bypass_hits = []
+    orig_smlp_cls = type(block.switch_mlp)
+    orig_shared_cls = type(block.shared_expert)
+
+    class _TrapSwitch(orig_smlp_cls):
+        def __call__(self, *a, **kw):
+            bypass_hits.append("switch_mlp")
+            return super().__call__(*a, **kw)
+
+    class _TrapShared(orig_shared_cls):
+        def __call__(self, *a, **kw):
+            bypass_hits.append("shared_expert")
+            return super().__call__(*a, **kw)
+
+    block.switch_mlp.__class__ = _TrapSwitch
+    block.shared_expert.__class__ = _TrapShared
+    try:
+        fused_t1_rows = [block(x_full[:, i : i + 1]) for i in range(6)]
+        fused_t1_cat = mx.concatenate(fused_t1_rows, axis=1)
+        mx.eval(fused_t1_cat)
+        assert bypass_hits == [], f"T=1 decode did not bypass composed MoE: {bypass_hits}"
+
+        # Tight BF16 parity against upstream composed MoE (only 8-way k-sum order can differ by ~1-2 ULP).
+        diff = mx.abs(fused_t1_cat.astype(mx.float32) - ref_cat.astype(mx.float32))
+        max_abs = float(mx.max(diff).item())
+        scale = float(mx.max(mx.abs(ref_cat.astype(mx.float32))).item()) + 1e-6
+        assert max_abs / scale < 0.02, f"fused vs upstream drift too large: max={max_abs}, scale={scale}"
+
+        for width in (1, 2, 3, 4, 6):
+            bypass_hits.clear()
+            got = verifier._feed_forward(block, x_full[:, :width])
+            mx.eval(got)
+            assert bypass_hits == [], f"verify T={width} did not bypass composed MoE: {bypass_hits}"
+            want = fused_t1_cat[:, :width]
+            assert mx.array_equal(got, want).item(), (
+                f"verify T={width} not bit-identical to T=1 fused decode "
+                f"(max diff={float(mx.max(mx.abs(got.astype(mx.float32) - want.astype(mx.float32))).item())})"
+            )
+    finally:
+        block.switch_mlp.__class__ = orig_smlp_cls
+        block.shared_expert.__class__ = orig_shared_cls
+
+
+
+

@@ -264,6 +264,66 @@ class TestImplicitThinkOpen:
         assert content == "plain answer"
         assert thinking == ""
 
+    def test_prefilled_thinking_off_never_reopens_think_mid_reply(self):
+        """Qwen4/Qwen3.5 templates prefill `<think></think>` when thinking is off:
+        literal `<think>` tags inside prose/code must stay in content."""
+        from heylook_llm.providers.common.template_info import ModelTemplateInfo
+
+        info = ModelTemplateInfo(
+            has_thinking_markers=True, prefills_thinking=True,
+        )
+        text = "Use <think>tags</think> or unclosed <think> in your template."
+        whole = _collect(select_reasoning_parser(info, thinking_enabled=False), [text])
+        assert whole == (text, "")
+        char_by_char = _collect(
+            select_reasoning_parser(info, thinking_enabled=False), list(text)
+        )
+        assert char_by_char == whole
+
+        # Non-resuming continuation also never reopens `<think>` mid-reply.
+        cont = select_reasoning_parser(
+            info, thinking_enabled=True, continuing=True, resumes_thinking=False
+        )
+        assert _collect(cont, [text]) == (text, "")
+
+    def test_prefilled_thinking_on_strips_echoed_open_only_at_byte_zero(self):
+        """Qwen4 prefilled `<think>` strips a stray echoed `<think>` only at byte 0,
+        preserves inner `<think>` and `<tool_call>` inside reasoning, and is chunk-invariant."""
+        from heylook_llm.providers.common.template_info import ModelTemplateInfo
+
+        info = ModelTemplateInfo(
+            has_thinking_markers=True, prefills_thinking=True,
+        )
+        echoed = "<think>Plan with <think> and <tool_call>\n</think>Final answer"
+        expected = ("Final answer", "Plan with <think> and <tool_call>\n")
+        assert _collect(select_reasoning_parser(info, thinking_enabled=True), [echoed]) == expected
+        assert _collect(select_reasoning_parser(info, thinking_enabled=True), list(echoed)) == expected
+        assert _collect(
+            select_reasoning_parser(info, thinking_enabled=True),
+            ["<th", "ink>Plan with <think> and <tool_call>\n</th", "ink>Final answer"],
+        ) == expected
+
+        # Partial `<thi` at byte 0 that never becomes `<think>` survives intact.
+        partial = "<thin line</think>ok"
+        assert _collect(select_reasoning_parser(info, thinking_enabled=True), [partial]) == (
+            "ok", "<thin line"
+        )
+        assert _collect(select_reasoning_parser(info, thinking_enabled=True), list(partial)) == (
+            "ok", "<thin line"
+        )
+
+        # Mid-thought resume does NOT strip a `<think>` at byte 0 (stream starts mid-thought).
+        resumed = select_reasoning_parser(
+            info, thinking_enabled=True, continuing=True, resumes_thinking=True
+        )
+        assert _collect(resumed, ["<think> literal</think>done"]) == ("done", "<think> literal")
+
+        # reset() restores byte-0 strip and closed-thinking state.
+        p = select_reasoning_parser(info, thinking_enabled=True)
+        assert _collect(p, [echoed]) == expected
+        p.reset()
+        assert _collect(p, [echoed]) == expected
+
 
 class TestReasoningParserFactory:
     """Template flags pick how a stream is split, read off what the selected

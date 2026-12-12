@@ -993,6 +993,7 @@ def drafting_blocker_info(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
+    b1_dflash_penalties: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Return ``(code, reason)`` for why this request cannot draft, or ``None`` when it can.
 
@@ -1020,8 +1021,11 @@ def drafting_blocker_info(
             f"layer_contrast decoding is active (layer_contrast={float(layer_contrast):g})",
         )
     if processors:
+        penalty_supported = draft_kind == "mtp" or (
+            b1_dflash_penalties and draft_kind == "dflash"
+        )
         if not (
-            draft_kind == "mtp"
+            penalty_supported
             and all(getattr(p, "_heylook_mtp_safe", False) for p in processors)
         ):
             return (

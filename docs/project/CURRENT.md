@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-11, v2.0.417, `main`.
+Last updated: 2026-12-12, v2.0.421, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -56,6 +56,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.421 Qwen4/Gemma 4 speculative decoding, pure-JIT fused Qwen4 MoE, B=1 `DFlash2` runtime, and Qwen4 thinking/XML tool-call parsers (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` `2255 passed, 0 failed` on Metal; isolated live `tests/eval/run.py` on `Qwen4-35B-A3B-MLX-8bit-e4bit` `12/12` passed (`vision`, `thinking`, `stop`, `text`, `tools_single_call`; record `internal/claude/eval_qwen4_track2_2026-12-12.jsonl`); `scripts/chain_probe.py` `5/5` exact on `gemma-4-26B-A4B-it-qat-4bit-g32` and bit-identical across MTP vs. `DFlash2` on `Qwen4-35B-A3B-MLX-8bit-e4bit` (matching baseline Qwen4 chunking drift); `scripts/perf_ab.py` `overall: free lunch` for Qwen4 QSA short-skip + block verify + fused MoE (`internal/claude/perf/qwen4_track2_ab_2026-12-12.json`), `overall: tradeoff` for `DFlash2` vs. fused-MoE MTP (`internal/claude/perf/qwen4_dflash2_ab_2026-12-12.json`; MTP kept default, `_DFLASH2_CONV_KERNEL` and 4-bit drafter quant kept ON), and `gemma4_experts_view_ab_2026-12-12.json`. Uncovered: `tests/smoke/` (`mlx-text`, `gguf`, `audio`) and `tests/e2e/run.mjs`. | v2.0.421 |
 | v2.0.417 review fixes for the frontend batch: a Stop dropped when the first event landed in a retry wait, Ctrl-C leaving the e2e server running, stale chat and shell wiki (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green, `node --test tests/e2e/*.test.mjs` and `tests/e2e/run.mjs` green, and a harness-started server exited cleanly on a terminal-style SIGINT. The Stop race has no automated check. | v2.0.417 |
 | v2.0.414 & v2.0.416 frontend bug batch (`FB-35/36/39/44/50/57/59/67/68/70/95`, `CHANGELOG.md`) | `tests/unit/` + `tests/contract/` green (incl. `test_access_gate.py` 89/89), `node --test tests/e2e/*.test.mjs` 61/61, and Chrome CDP `tests/e2e/run.mjs` 45/45 (0 skips, 0 page errors). All desktop-fixable rows in `frontend_open_bugs.md` are now closed; only the 5 iPhone-only rows remain. | v2.0.416 |
 | v2.0.412 Qwen3-TTS overlay bind guard (`CHANGELOG.md`) | `tests/unit/` + `tests/contract/` 2211 passed (1 skip: `forks/mlx-vlm` absent) in a worktree with HEAD plus the change; the new guard test caught all three mutations (old five-name guard, no warning branch, a required name upstream lacks). No live TTS run: nothing changes on mlx-audio 0.6.10, where every required name exists. | v2.0.412 |

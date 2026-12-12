@@ -2043,7 +2043,7 @@ found, each silent:
   - **`PrefixCacheStore` headroom reserve (`v2.0.261`)**: `memory_reserve_bytes` was stored on `__init__` and unused in `v2.0.258`–`v2.0.259`; `_make_room_locked` now checks live Metal working-set headroom (`working_set - active_memory`) against `memory_reserve_bytes` and evicts oldest entries under pressure (incrementing `memory_evictions`). `b1_runner` also unions `model.config.eos_token_id` / `lm.config.eos_token_id` into its stop set (matching `BatchGenerator`) and guards `max_tokens <= 0`.
   - Because Gemma 4's template emits `<|thought>\n<thought|>` on the current open turn and strips it from closed assistant history, a multi-turn follow-up diverges several tokens before `N` (`min_match_len` past `sliding_window`). Retaining `_ROTATING_SLACK_TOKENS` pre-window tokens in rotating snapshots allows trimmed restores down to `min_match_len` without dropping to an earlier interior boundary. Hybrid recurrent `ArraysCache` layers (`min_match_len = N`) cannot trim backward, and templates such as Qwen3.5 likewise strip their `<think>\n\n</think>\n\n` open-turn suffix from historical assistant turns (`LCP < N - 1`), so `b1_runner._plan_chunk_stops` routes `has_recurrent` requests through `vlm_engine.capture_lengths` for near-end interval checkpoints alongside splitting the final token (`N - 1` + `1`).
   - `b1_runner` looks up `PrefixCacheStore` before calling `get_input_embeddings` so warm text-only prompts without extra kwargs or `get_rope_index` can embed `suffix_ids` alone when `to_dict()` contains only `inputs_embeds` / `per_layer_inputs`, and on Qwen 3.5 / Qwen4 (`_heylook_qwen3_5_suffix_embed` / `_heylook_qwen4_suffix_embed`) also skips full-sequence `get_input_embeddings` and `get_rope_index` on media-bearing prompts whose image/video spans all end inside the restored prefix (`qwen_media_suffix_only`, reusing `restored_rd` while keeping `vision_cached_images` telemetry exact). Per-request `mx.clear_cache()` in `mlx_provider.py` stays enabled: controlled pause tests showed the multi-turn idle TTFT cliff on macOS Apple Silicon occurs identically with or without `mx.clear_cache()` and even with pre-load `mx.set_wired_limit(working_set)` because macOS drops idle Metal clocks/residency after a few seconds of GPU inactivity (the same mechanism `llama.cpp` addresses with `GGML_METAL_RESIDENCY_KEEP_ALIVE_S`). `providers/common/metal_keep_alive.py` (`MetalKeepAlive`, `HEYLOOK_MLX_METAL_KEEP_ALIVE_S`) closes that gap on MLX with a bounded post-activity non-blocking `GenerationGate.try_acquire()` micro-pulse on a single persistent daemon thread (never exiting while the process lives, zero wakeups once the window expires or the model unloads). Short recurrent suffixes (`rem_len <= interval`) also skip periodic interval snaps in `_plan_chunk_stops` while preserving explicit system/media boundaries and `N - 1`/`N` snapshots, and `PrefixCacheStore` preserves complete `QSAKVCache.index_block_keys` slices across store, partial-prefix restore, compaction, and snapshot round-trips (`v2.0.354`, local measurements in `internal/log/log_2026-12-09.md`).
-  - Requests fall back automatically to `BatchGenerator` + APC when `HEYLOOK_B1_RUNNER=0`, `kv_bits` quantization is enabled, a non-`mtp` drafter (`dflash` / `ngram`) is attached, the pipeline-parallel sync APC wrapper (`_heylook_apc_sync_wrapped`) is active, or `lm.make_cache()` uses an unsupported cache class. `MLXProvider.describe_observed()` reports `decoding.runner` (`b1_runner` vs `batch_generator` with the blocker reason) and `cache.reuse_mode` (`cow_prefix` / `cow_prefix_recurrent` vs `checkpoints` / `blocks`).
+  - Requests fall back automatically to `BatchGenerator` + APC when `HEYLOOK_B1_RUNNER=0`, `kv_bits` quantization is enabled, an unsupported drafter (`ngram`, reduced-vocab `d2t` drafters, or a target without `rollback_speculative_cache` for `dflash`) is attached, the pipeline-parallel sync APC wrapper (`_heylook_apc_sync_wrapped`) is active, or `lm.make_cache()` uses an unsupported cache class. `MLXProvider.describe_observed()` reports `decoding.runner` (`b1_runner` vs `batch_generator` with the blocker reason) and `cache.reuse_mode` (`cow_prefix` / `cow_prefix_recurrent` vs `checkpoints` / `blocks`).
 - **Qwen4: the chain probe's premise does not hold, and the reason is upstream's (v2.0.300).**
   `chain_probe.py` on the 35B came back with one hop diverging, with the
   restored run picking a token a fresh forward ranks below its top two by
@@ -2189,6 +2189,16 @@ mirror, so thinking-depth detection reported no depth control (the
 "unknown", while the model itself rendered fine in mlx-vlm. A template
 that fails only in the mirror fails silently: every reporter treats "does
 not compile" as "no controls".
+
+Prefilling `<think>` templates (Qwen3.5/Qwen3.8/Qwen4) already close an empty
+`<think></think>` block when thinking is disabled or on non-resuming
+continuations, so `select_reasoning_parser` passes `allow_open=False` to
+`HybridThinkingParser` to stop literal `<think>` mentions in prose/code from
+reopening reasoning mid-reply, while `strip_leading_open=True` strips a stray
+echoed `<think>` only at byte 0 of a freshly prefilled thinking turn. Qwen4's
+line-anchored XML `<tool_call>` format routes through `Qwen4ToolStreamFilter`
+in `tool_calling.py` so partial tags and malformed tool blocks never leak raw
+markup into text deltas.
 
 ### Template ladders
 
@@ -2410,10 +2420,15 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
   checkpoint included, stays on upstream's dispatch. Sending every projection
   of the forward through the plain path is faster still and is not exact from
   four positions up, which is why the binding stops at the hyper-connection.
+- **Qwen4 MoE stacked-expert command-buffer flushes, QSA short-skip, and DFlash2 vs. fused-MoE MTP (`qwen4_moe_kernels.py`, `qwen3_5_runtime.py`, `dflash_runtime.py`, `speculative_session.py`).**
+  - Passing full stacked `(E, ...)` expert tensors to custom Metal kernels crosses MLX's command-buffer byte threshold twice per MoE layer and triggers synchronous flushes mid-forward. Passing verified offset-0 single-expert views (`_verified_one_expert_view` in `gemma4_runtime.py`, verified for `buffer_offset == 0` / zero-copy aliasing before binding) lets `qwen4_moe_kernels.py` fuse routed + shared MoE decode and verify (`1..16` rows) into 2-3 row-exact launches without flushing; disabling `HEYLOOK_MTP_ADAPTIVE_BLOCK` by default avoids the `bs=4` tiling and `bs=1` probe tax that regressed short Qwen4 MTP decode relative to fixed `bs=3` (`internal/claude/perf/qwen4_track2_ab_2026-12-12.json`).
+  - On `Qwen4-35B-A3B` with causal sliding-window `DFlash2` (`dflash_runtime.py`), target captures must read the next layer's `attn_hyper_connection` mixed input after any optional PLE (`next_attn`, matching SGLang training) across multi-token prefill, 1-token prefill tails (temporarily bypassing `_batch_invariant_decode`), and `_heylook_verify_dflash`, while keeping `self.model._position_ids = None` cleared on every step and resetting `BufferedRotatingKVCache` state when a chunk exceeds the sliding window. In `perf_ab` (`internal/claude/perf/qwen4_dflash2_ab_2026-12-12.json`), 4-bit linear quantization (`HEYLOOK_DFLASH_QUANT=4`) and `_DFLASH2_CONV_KERNEL` both improved DFlash2 speed and memory, and `bs=4` avoided Qwen4's `T=5` dense verify SDPA fallback on long prompts (`_heylook_qsa_sdpa_rows` covers up to `T=4`), while fused-MoE MTP (`bs=3`) remained faster overall on open-ended stochastic prose because its per-round draft+verify cost is lower; DFlash2 stays supported on `b1_runner` as an opt-in drafter while MTP remains Qwen4's default.
 - Records (local, unversioned): `internal/claude/qwen4/` `step_profile_q4.log`,
   `hc_linear_bench_q4.log`, `verify_variants_q4.log`, `hc_exactness_q4.log`,
-  `drafted_divergence_q4.log`, `bound_q4.log`. Checked on the 8-bit checkpoint
-  with text prompts on one machine; a 4-bit copy and image prompts were not.
+  `drafted_divergence_q4.log`, `bound_q4.log`, plus
+  `internal/claude/perf/qwen4_track2_ab_2026-12-12.json`,
+  `internal/claude/perf/qwen4_dflash2_ab_2026-12-12.json`, and
+  `internal/claude/perf/gemma4_experts_view_ab_2026-12-12.json`.
 
 ### Loop Contrastive Decoding (`loop_cd.py`, `v2.0.288`–`v2.0.292`)
 

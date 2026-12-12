@@ -1283,6 +1283,63 @@ def _experts_t1_spec(experts) -> Optional[tuple[int, int, int, int, int, int, in
     )
 
 
+def _experts_t1_view_disabled() -> bool:
+    return os.environ.get("HEYLOOK_GEMMA4_EXPERTS_VIEW", "").strip().lower() in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _verified_one_expert_view(a):
+    """Return ``a[:1]`` when it aliases ``a`` at offset 0, else ``a``.
+
+    Eliminates MLX's 50 MB command-buffer flush on stacked MoE expert weights
+    while indexing all experts from the verified base pointer. Evaluates the
+    slice on the binding worker so it never captures a thread-local stream.
+    """
+    import mlx.core as mx
+    import numpy as np
+
+    view = a[:1]
+    mx.eval(view)
+    whole, first = memoryview(a), memoryview(view)
+    addr_a = np.frombuffer(whole, dtype=np.uint8).ctypes.data
+    addr_v = np.frombuffer(first, dtype=np.uint8).ctypes.data
+    if whole.c_contiguous and first.c_contiguous and addr_v == addr_a:
+        return view
+    return a
+
+
+def _experts_t1_operands(experts):
+    """Return cached 1-expert alias views (or full arrays if disabled/reloaded)."""
+    sglu = experts.switch_glu
+    up = sglu.up_proj
+    gate = sglu.gate_proj
+    down = sglu.down_proj
+    full = (
+        up.weight,
+        up.scales,
+        up.biases,
+        gate.weight,
+        gate.scales,
+        gate.biases,
+        down.weight,
+        down.scales,
+        down.biases,
+    )
+    if _experts_t1_view_disabled():
+        return full
+    key = tuple(id(t) for t in full)
+    cached = getattr(experts, "_heylook_experts_t1_views", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    views = tuple(_verified_one_expert_view(t) for t in full)
+    experts._heylook_experts_t1_views = (key, views)
+    return views
+
+
 def _bind_experts_subclass(experts) -> bool:
     """Bind fused 2-launch T=1 Metal Experts kernel (undrafted / DoLa / schema decode).
 
@@ -1300,6 +1357,8 @@ def _bind_experts_subclass(experts) -> bool:
     import mlx.core as mx
 
     experts._heylook_experts_t1_spec = spec
+    if not _experts_t1_view_disabled():
+        _experts_t1_operands(experts)
     base_cls = type(experts)
     sub_cls = _EXPERTS_CLASSES.get(base_cls)
     if sub_cls is None:
@@ -1331,17 +1390,28 @@ def _bind_experts_subclass(experts) -> bool:
                             x_c = mx.contiguous(x)
                             idx_c = mx.contiguous(top_k_indices.astype(mx.int32))
                             rw_c = mx.contiguous(top_k_weights.astype(x.dtype))
+                            (
+                                up_w,
+                                up_s,
+                                up_b,
+                                gate_w,
+                                gate_s,
+                                gate_b,
+                                down_w,
+                                down_s,
+                                down_b,
+                            ) = _experts_t1_operands(self)
                             k1 = _gemma4_t1_geglu_kernel(up_bits, up_gs)
                             act = k1(
                                 inputs=[
                                     x_c,
                                     idx_c,
-                                    up.weight,
-                                    up.scales,
-                                    up.biases,
-                                    gate.weight,
-                                    gate.scales,
-                                    gate.biases,
+                                    up_w,
+                                    up_s,
+                                    up_b,
+                                    gate_w,
+                                    gate_s,
+                                    gate_b,
                                 ],
                                 template=[
                                     ("T", x.dtype),
@@ -1360,9 +1430,9 @@ def _bind_experts_subclass(experts) -> bool:
                                     act,
                                     idx_c,
                                     rw_c,
-                                    down.weight,
-                                    down.scales,
-                                    down.biases,
+                                    down_w,
+                                    down_s,
+                                    down_b,
                                 ],
                                 template=[
                                     ("T", x.dtype),

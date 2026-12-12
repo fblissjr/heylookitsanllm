@@ -19,6 +19,11 @@ import mlx.core as mx
 
 from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
 from . import mlx_vlm_patches
+from .dflash_runtime import (
+    DFlashPrefiller,
+    DFlashSession,
+    dflash_b1_supported,
+)
 from .prefix_cache import (
     PrefixCacheStore,
     cache_has_recurrent,
@@ -56,11 +61,15 @@ def b1_runner_blocker(
         return f"KV cache quantization (kv_bits={kv_bits})"
     if getattr(apc_manager, "_heylook_apc_sync_wrapped", False):
         return "pipeline-parallel synchronized APC wrapper is active"
-    if draft is not None and (
-        not isinstance(draft, tuple) or len(draft) < 2 or draft[1] != "mtp"
-    ):
-        kind = draft[1] if isinstance(draft, tuple) and len(draft) >= 2 else type(draft).__name__
-        return f"non-MTP drafter ({kind}) uses BatchGenerator"
+    if draft is not None:
+        if not isinstance(draft, tuple) or len(draft) < 2:
+            return f"non-MTP drafter ({type(draft).__name__}) uses BatchGenerator"
+        kind = draft[1]
+        if kind == "dflash":
+            if not dflash_b1_supported(model, draft[0]):
+                return "unsupported DFlash drafter uses BatchGenerator"
+        elif kind != "mtp":
+            return f"non-MTP drafter ({kind}) uses BatchGenerator"
     if _is_mock_or_none(model):
         return "no loaded model"
     lm = getattr(model, "language_model", None)
@@ -591,6 +600,7 @@ def generate_b1(
             draft_max_context=draft_max_context,
             loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
+            b1_dflash_penalties=True,
         )
         if blocker_info is None:
             drafting = True
@@ -639,7 +649,8 @@ def generate_b1(
     has_recurrent = False
     has_uncaptured_rotating = False
     draft_prefiller: Optional[StatefulDrafterPrefiller] = None
-    spec_session: Optional[SpeculativeSession] = None
+    dflash_prefiller: Optional[DFlashPrefiller] = None
+    spec_session: Optional[Any] = None
 
     phase_criteria = thinking_budget or end_thinking_criteria
     if (
@@ -966,7 +977,14 @@ def generate_b1(
                 )
 
                 spec_prefill_kw = speculative_prefill_kwargs(draft[1], draft[0])
-                if is_stateful_drafter(draft[0]):
+                if draft[1] == "dflash":
+                    dflash_prefiller = DFlashPrefiller(
+                        model,
+                        draft[0],
+                        cached_len=cached,
+                        restored_drafter_layers=restored_drafter_layers,
+                    )
+                elif is_stateful_drafter(draft[0]):
                     draft_prefiller = StatefulDrafterPrefiller(
                         model,
                         draft[0],
@@ -1031,18 +1049,31 @@ def generate_b1(
             report_progress = getattr(abort_event, "set_prefill_progress", None)
             pos = cached
             chunk_draft_kw: dict[str, Any] = (
-                {"return_hidden": True}
-                if (draft_prefiller is not None and draft_prefiller.enabled)
-                else {}
+                {"capture_layer_ids": list(dflash_prefiller.target_layer_ids)}
+                if dflash_prefiller is not None
+                else (
+                    {"return_hidden": True}
+                    if (draft_prefiller is not None and draft_prefiller.enabled)
+                    else {}
+                )
             )
 
             def _prefiller_eval_extras() -> list[Any]:
+                if dflash_prefiller is not None:
+                    return dflash_prefiller.eval_extras()
                 if draft_prefiller is None or not draft_prefiller.enabled:
                     return []
                 extras: list[Any] = [c.state for c in draft_prefiller.draft._cache]
                 if draft_prefiller.pending_prev_hidden is not None:
                     extras.append(draft_prefiller.pending_prev_hidden)
                 return extras
+
+            def _prefiller_snapshot_args() -> dict[str, Any]:
+                if dflash_prefiller is not None:
+                    return dflash_prefiller.cache_snapshot_args()
+                if draft_prefiller is not None:
+                    return draft_prefiller.cache_snapshot_args()
+                return {}
 
             for stop_pos in chunk_stops:
                 if abort_event is not None and abort_event.is_set():
@@ -1062,17 +1093,15 @@ def generate_b1(
                     **step_kw,
                     **chunk_draft_kw,
                 )
-                if draft_prefiller is not None:
+                if dflash_prefiller is not None:
+                    dflash_prefiller.feed_chunk(getattr(chunk_out, "hidden_states", None))
+                elif draft_prefiller is not None:
                     out_hidden = getattr(chunk_out, "hidden_states", None)
                     if out_hidden:
                         draft_prefiller.feed_chunk(chunk_ids, out_hidden[-1])
                 if stop_pos in snap_stops and b1_cache is not None:
                     mx.eval([c.state for c in prompt_cache], *_prefiller_eval_extras())
-                    snap_drafter_kw = (
-                        draft_prefiller.cache_snapshot_args()
-                        if draft_prefiller is not None
-                        else {}
-                    )
+                    snap_drafter_kw = _prefiller_snapshot_args()
                     b1_cache.store(
                         prompt_list[:stop_pos],
                         prompt_cache,
@@ -1118,16 +1147,14 @@ def generate_b1(
                     **pre_kw,
                     **chunk_draft_kw,
                 )
-                if draft_prefiller is not None:
+                if dflash_prefiller is not None:
+                    dflash_prefiller.feed_chunk(getattr(pre_out, "hidden_states", None))
+                elif draft_prefiller is not None:
                     out_hidden = getattr(pre_out, "hidden_states", None)
                     if out_hidden:
                         draft_prefiller.feed_chunk(pre_ids, out_hidden[-1])
                 mx.eval([c.state for c in prompt_cache], *_prefiller_eval_extras())
-                pre_drafter_kw = (
-                    draft_prefiller.cache_snapshot_args()
-                    if draft_prefiller is not None
-                    else {}
-                )
+                pre_drafter_kw = _prefiller_snapshot_args()
                 b1_cache.store(
                     prompt_list[: n - 1],
                     prompt_cache,
@@ -1150,7 +1177,9 @@ def generate_b1(
                     **last_kw,
                     **spec_prefill_kw,
                 )
-                if draft_prefiller is not None:
+                if dflash_prefiller is not None:
+                    dflash_prefiller.feed_chunk(getattr(prefill_out, "hidden_states", None))
+                elif draft_prefiller is not None:
                     out_hidden = getattr(prefill_out, "hidden_states", None)
                     if out_hidden:
                         draft_prefiller.feed_chunk(last_ids, out_hidden[-1])
@@ -1163,7 +1192,9 @@ def generate_b1(
                     **final_kw,
                     **spec_prefill_kw,
                 )
-                if draft_prefiller is not None:
+                if dflash_prefiller is not None:
+                    dflash_prefiller.feed_chunk(getattr(prefill_out, "hidden_states", None))
+                elif draft_prefiller is not None:
                     out_hidden = getattr(prefill_out, "hidden_states", None)
                     if out_hidden:
                         draft_prefiller.feed_chunk(final_ids, out_hidden[-1])
@@ -1191,11 +1222,7 @@ def generate_b1(
                     phase_session.finish_prefill(first_tok)
 
             if b1_cache is not None and has_recurrent:
-                prompt_drafter_kw = (
-                    draft_prefiller.cache_snapshot_args()
-                    if draft_prefiller is not None
-                    else {}
-                )
+                prompt_drafter_kw = _prefiller_snapshot_args()
                 b1_cache.store(
                     prompt_list,
                     prompt_cache,
@@ -1384,23 +1411,40 @@ def generate_b1(
                 block_size = _resolve_draft_block_size(
                     draft[0], draft_block_size, default=5
                 )
-                spec_session = SpeculativeSession(
-                    model,
-                    draft[0],
-                    prompt_cache,
-                    speculative_hidden_state(draft[1], prefill_out),
-                    first_tok,
-                    block_size,
-                    sampler,
-                    input_ids.dtype,
-                    eff_greedy,
-                    shared_kv_states=getattr(prefill_out, "shared_kv_states", None),
-                    prompt_tokens=input_ids,
-                    rope_deltas=rope_deltas,
-                    penalty_processors=raw_procs if active else None,
-                    gen_history=mtp_gen_tokens,
-                    prefiller=draft_prefiller,
-                )
+                if draft[1] == "dflash":
+                    assert dflash_prefiller is not None
+                    spec_session = DFlashSession(
+                        model,
+                        draft[0],
+                        prompt_cache,
+                        first_tok,
+                        block_size,
+                        sampler,
+                        input_ids.dtype,
+                        eff_greedy,
+                        rope_deltas=rope_deltas,
+                        penalty_processors=raw_procs if active else None,
+                        gen_history=mtp_gen_tokens,
+                        prefiller=dflash_prefiller,
+                    )
+                else:
+                    spec_session = SpeculativeSession(
+                        model,
+                        draft[0],
+                        prompt_cache,
+                        speculative_hidden_state(draft[1], prefill_out),
+                        first_tok,
+                        block_size,
+                        sampler,
+                        input_ids.dtype,
+                        eff_greedy,
+                        shared_kv_states=getattr(prefill_out, "shared_kv_states", None),
+                        prompt_tokens=input_ids,
+                        rope_deltas=rope_deltas,
+                        penalty_processors=raw_procs if active else None,
+                        gen_history=mtp_gen_tokens,
+                        prefiller=draft_prefiller,
+                    )
                 active_crit = thinking_budget
 
                 while generated < max_tokens:
@@ -1480,11 +1524,20 @@ def generate_b1(
                     if spec_session is not None
                     else {}
                 )
-                post_eval_extras: list[Any] = []
-                if drafter_post_kw.get("drafter_cache"):
-                    post_eval_extras.extend(
-                        c.state for c in drafter_post_kw["drafter_cache"]
+                dflash_prompt_kw: dict[str, Any] = {}
+                if dflash_prefiller is not None:
+                    dflash_prompt_kw = (
+                        spec_session.drafter_cache_for_store(n)
+                        if spec_session is not None
+                        else dflash_prefiller.cache_snapshot_args()
                     )
+                post_eval_extras: list[Any] = []
+                eval_drafter_cache = (
+                    drafter_post_kw.get("drafter_cache")
+                    or dflash_prompt_kw.get("drafter_cache")
+                )
+                if eval_drafter_cache:
+                    post_eval_extras.extend(c.state for c in eval_drafter_cache)
                 if drafter_post_kw.get("drafter_last_hidden") is not None:
                     post_eval_extras.append(drafter_post_kw["drafter_last_hidden"])
 
@@ -1510,6 +1563,7 @@ def generate_b1(
                             rope_deltas=rope_deltas,
                             layer_fallbacks=pregen_fallbacks,
                             allow_kv_compact=not will_store_postgen,
+                            **dflash_prompt_kw,
                         )
                         if will_store_postgen:
                             b1_cache.store(

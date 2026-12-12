@@ -115,6 +115,141 @@ def leviathan_verify_sparse(
     return acc_idx, bonus_tok
 
 
+def _block_prefix_ratios(p_sel: mx.array, q_sel: mx.array, n_draft: int) -> mx.array:
+    """Cumulative prefix ratios r_i = min(1, r_{i-1} * p_i / q_i) for Sun et al. block verify."""
+    valid_q = (q_sel > 0.0) & (q_sel <= 1.0)
+    ratios = mx.where(valid_q, p_sel / mx.maximum(q_sel, 1e-30), 0.0)
+    r_list = []
+    r_cur = mx.array(1.0, dtype=mx.float32)
+    for i in range(n_draft):
+        r_cur = mx.minimum(r_cur * ratios[i], 1.0)
+        r_list.append(r_cur)
+    return mx.stack(r_list, axis=0)
+
+
+def _block_accept_probs(r_vec: mx.array, res_mass: mx.array | None) -> mx.array:
+    """Prefix acceptance probabilities h_k (k=1..n_draft) for Algorithm 2 (arXiv:2403.10444)."""
+    if res_mass is None:
+        return r_vec
+    r_sub = r_vec[:-1]
+    denom = res_mass + (1.0 - r_sub)
+    h_sub = mx.where(
+        r_sub >= 1.0,
+        1.0,
+        mx.where(r_sub <= 0.0, 0.0, res_mass / mx.maximum(denom, 1e-30)),
+    )
+    return mx.concatenate([h_sub, r_vec[-1:]], axis=0)
+
+
+def block_verify_dense(
+    proposals_1d: mx.array,
+    p_probs: mx.array,
+    q_probs: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Lossless block verification (Sun et al., arXiv:2403.10444 Algorithm 2) on dense probs.
+
+    Strictly matches the target distribution while accepting longer prefixes than
+    token-wise Leviathan whenever later positions recover an early dip in p/q.
+    """
+    n_draft = int(proposals_1d.shape[0])
+    d1 = proposals_1d.astype(mx.int32)
+    p_sel = mx.take_along_axis(p_probs[:n_draft], d1[:, None], axis=-1).squeeze(-1)
+    q_sel = mx.take_along_axis(q_probs, d1[:, None], axis=-1).squeeze(-1)
+    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft)
+
+    if n_draft > 1:
+        res_mass = mx.sum(
+            mx.maximum(r_vec[:-1, None] * p_probs[1:n_draft] - q_probs[1:n_draft], 0.0),
+            axis=-1,
+        )
+    else:
+        res_mass = None
+    h_vec = _block_accept_probs(r_vec, res_mass)
+
+    u = mx.random.uniform(shape=(n_draft,))
+    ks = mx.arange(1, n_draft + 1, dtype=mx.int32)
+    acc_idx = mx.max(mx.where(u < h_vec, ks, mx.array(0, dtype=mx.int32)))
+
+    scale_table = mx.concatenate(
+        [mx.array([1.0], dtype=mx.float32), r_vec[:-1], mx.array([1.0], dtype=mx.float32)],
+        axis=0,
+    )
+    q_padded = mx.concatenate(
+        [q_probs, mx.zeros((1, int(p_probs.shape[1])), dtype=p_probs.dtype)],
+        axis=0,
+    )
+    p_row = p_probs[acc_idx]
+    q_row = q_padded[acc_idx]
+    res = mx.maximum(scale_table[acc_idx] * p_row - q_row, 0.0)
+    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row)
+    bonus_tok = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    return acc_idx, bonus_tok
+
+
+def block_verify_sparse(
+    proposals_1d: mx.array,
+    p_idx: mx.array,
+    p_val: mx.array,
+    q_sparse: SparseDraftProbs,
+) -> tuple[mx.array, mx.array]:
+    """Lossless block verification (Sun et al., arXiv:2403.10444 Algorithm 2) on top-K support.
+
+    Exact because ``max(r * p(x) - q(x), 0) == 0`` wherever ``p(x) == 0``, so every
+    residual mass sum and bonus distribution lives strictly inside ``p_idx``.
+    """
+    n_draft = int(proposals_1d.shape[0])
+    d1 = proposals_1d.astype(p_idx.dtype)
+    q_idx = q_sparse.indices.astype(p_idx.dtype)
+    q_val = q_sparse.probs
+    k_width = int(q_idx.shape[1])
+
+    p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
+    q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_val, 0.0), axis=-1)
+    r_vec = _block_prefix_ratios(p_sel, q_sel, n_draft)
+
+    if n_draft > 1:
+        q_at_p_mid = mx.sum(
+            mx.where(
+                p_idx[1:n_draft, :, None] == q_idx[1:n_draft, None, :],
+                q_val[1:n_draft, None, :],
+                0.0,
+            ),
+            axis=-1,
+        )
+        res_mass = mx.sum(
+            mx.maximum(r_vec[:-1, None] * p_val[1:n_draft] - q_at_p_mid, 0.0),
+            axis=-1,
+        )
+    else:
+        res_mass = None
+    h_vec = _block_accept_probs(r_vec, res_mass)
+
+    u = mx.random.uniform(shape=(n_draft,))
+    ks = mx.arange(1, n_draft + 1, dtype=mx.int32)
+    acc_idx = mx.max(mx.where(u < h_vec, ks, mx.array(0, dtype=mx.int32)))
+
+    scale_table = mx.concatenate(
+        [mx.array([1.0], dtype=mx.float32), r_vec[:-1], mx.array([1.0], dtype=mx.float32)],
+        axis=0,
+    )
+    p_row_idx = p_idx[acc_idx]
+    p_row_val = p_val[acc_idx]
+    q_idx_pad = mx.concatenate([q_idx, mx.zeros((1, k_width), dtype=q_idx.dtype)], axis=0)
+    q_val_pad = mx.concatenate([q_val, mx.zeros((1, k_width), dtype=q_val.dtype)], axis=0)
+    q_row_idx = q_idx_pad[acc_idx]
+    q_row_val = q_val_pad[acc_idx]
+
+    q_at_p = mx.sum(
+        mx.where(p_row_idx[:, None] == q_row_idx[None, :], q_row_val[None, :], 0.0),
+        axis=-1,
+    )
+    res = mx.maximum(scale_table[acc_idx] * p_row_val - q_at_p, 0.0)
+    chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
+    local_bonus = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    bonus_tok = p_row_idx[local_bonus]
+    return acc_idx, bonus_tok
+
+
 def _apply_presence_penalty(logits: mx.array, tokens: mx.array, penalty: float) -> mx.array:
     """Apply presence penalty via scatter-count -- zero GPU-CPU syncs.
 
@@ -193,6 +328,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     if temp <= 0.0:
         sampler = make_sampler(temp=0.0)
         sampler._heylook_greedy = True
+        sampler._heylook_seeded = params.get("seed") is not None
         sampler._heylook_mtp_penalties = None
     else:
         from mlx_vlm.sample_utils import (
@@ -310,6 +446,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
             return mx.random.categorical(_scale_and_truncate(x))
 
         sampler._heylook_greedy = False
+        sampler._heylook_seeded = params.get("seed") is not None
         sampler._heylook_pending_draft = None
         sampler._heylook_captured_q = None
         sampler._heylook_mtp_penalties = None

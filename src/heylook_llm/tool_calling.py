@@ -11,8 +11,11 @@ delegates to ``llama-server``'s native ``--jinja`` autoparser.
 from __future__ import annotations
 
 import json
+import logging
+import math
+import re
 import uuid
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence, Union
 
 from heylook_llm.providers.base import InvalidGenerationRequest
 
@@ -29,6 +32,15 @@ _TEMPLATE_TOOL_SPECS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
     ("longcat", (("<longcat_tool_call>",),)),
     ("glm47", (("<arg_key>",),)),
     ("pythonic", (("<|tool_call_start|>", "<|tool_call_end|>"), ("<|tool_list_start|>",))),
+    (
+        "qwen4",
+        (
+            ("<tool_call>\\n<function=", "Reasoning effort is set to "),
+            ("<tool_call>\n<function=", "Reasoning effort is set to "),
+            ("<tool_call>\\n<function={function-name}>",),
+            ("<tool_call>\n<function={function-name}>",),
+        ),
+    ),
     ("qwen3_coder", (("<tool_call>\\n<function=",), ("<tool_call>\n<function=",))),
     ("kimi_k2", (("<|tool_calls_section_begin|>",),)),
     ("mistral", (("[TOOL_CALLS]",),)),
@@ -74,6 +86,7 @@ _TOOL_PRESERVE_TOKENS: dict[str, frozenset[str]] = {
     # reasoning_parser.MessageFrameParser hands a tool message on verbatim.
     "inkling": frozenset({"<|message_model|>", "<|content_invoke_tool_json|>", "<|end_message|>"}),
     "json_tools": frozenset({"<tool_call>", "</tool_call>"}),
+    "qwen4": frozenset({"<tool_call>", "</tool_call>"}),
     "qwen3_coder": frozenset({"<tool_call>", "</tool_call>"}),
     "minimax_m2": frozenset({"<minimax:tool_call>", "</minimax:tool_call>"}),
     "minimax_m3": frozenset({"]<]minimax[>[<tool_call>", "</tool_call>"}),
@@ -345,3 +358,698 @@ class ToolCallStreamFilter:
                 return rem, parsed_calls
             return tail, []
         return tail, []
+
+
+# ── Qwen4 XML tool-call parser (line-anchored, schema-aware, zero-MLX) ──────
+# Mirrors SGLang's Qwen4Detector / checkpoint encoding_qwen4.py grammar:
+#   <tool_call>
+#   <function=NAME>
+#   <parameter=KEY>
+#   VALUE
+#   </parameter>
+#   </function>
+#   </tool_call>
+# Markers count only on their own line, avoiding premature splits when code or
+# text parameter values contain literal XML tags, and avoiding cubic regex
+# backtracking. Malformed or truncated calls are dropped rather than leaked
+# into visible content.
+
+_QWEN4_OPEN = "<tool_call>"
+_QWEN4_CLOSE = "</tool_call>"
+_QWEN4_FUNCTION_HEADERS = ("\n<function=", "\r\n<function=")
+_QWEN4_MAX_HEADER_LEN = max(len(h) for h in _QWEN4_FUNCTION_HEADERS)
+_QWEN4_CALL_END_RE = re.compile(rf"</function>\r?\n{re.escape(_QWEN4_CLOSE)}")
+_QWEN4_CALL_END_OVERLAP = len("</function>\r\n") + len(_QWEN4_CLOSE) - 1
+_QWEN4_PARAM_OPEN = "<parameter="
+_QWEN4_PARAM_CLOSE = "</parameter>"
+_QWEN4_STRING_ONLY = frozenset({"string"})
+_QWEN4_JSON_TYPES = frozenset(
+    {"string", "integer", "number", "boolean", "object", "array", "null"}
+)
+_QWEN4_REJECTED = object()
+
+
+class _Qwen4ParseError(ValueError):
+    """Internal parse error for one malformed Qwen4 tool-call block."""
+
+
+class _Qwen4Block(NamedTuple):
+    name_line: str
+    body: Optional[str]
+
+
+class _Qwen4Parameters(NamedTuple):
+    values: dict[str, str]
+    repaired: bool
+    embedded: set[str]
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite float literal: {token!r}")
+    return value
+
+
+def _qwen4_resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
+    if not isinstance(ref, str) or root_schema is None:
+        return None
+    if ref == "#":
+        return root_schema
+    if not ref.startswith("#/"):
+        return None
+    target: Any = root_schema
+    for part in ref[2:].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part.replace("~1", "/").replace("~0", "~"))
+    return target
+
+
+def _qwen4_named_types(declared: Union[str, list]) -> Optional[frozenset[str]]:
+    names = {
+        str(name).lower()
+        for name in ([declared] if isinstance(declared, str) else declared)
+    }
+    if not names <= _QWEN4_JSON_TYPES:
+        return None
+    if "number" in names:
+        names.add("integer")
+    return frozenset(names)
+
+
+def _qwen4_value_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    return "object" if isinstance(value, dict) else "array"
+
+
+def _qwen4_value_types(values: list) -> frozenset[str]:
+    types = {_qwen4_value_type(v) for v in values}
+    if "number" in types:
+        types.add("integer")
+    return frozenset(types)
+
+
+def _qwen4_json_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_qwen4_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_qwen4_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _qwen4_schema_types(
+    schema: Any, root_schema: Optional[dict], open_refs: frozenset[str] = frozenset()
+) -> Optional[frozenset[str]]:
+    if not isinstance(schema, dict):
+        return None
+    constraints: list[Optional[frozenset[str]]] = []
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in open_refs:
+        constraints.append(
+            _qwen4_schema_types(
+                _qwen4_resolve_local_ref(ref, root_schema),
+                root_schema,
+                open_refs | {ref},
+            )
+        )
+    declared = schema.get("type")
+    if isinstance(declared, str) or (isinstance(declared, list) and declared):
+        constraints.append(_qwen4_named_types(declared))
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list) and branches:
+            admitted = [
+                _qwen4_schema_types(branch, root_schema, open_refs) for branch in branches
+            ]
+            if None not in admitted:
+                constraints.append(frozenset().union(*admitted))
+    branches = schema.get("allOf")
+    if isinstance(branches, list):
+        constraints.extend(
+            _qwen4_schema_types(branch, root_schema, open_refs) for branch in branches
+        )
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        constraints.append(_qwen4_value_types(schema["enum"]))
+    if "const" in schema:
+        constraints.append(_qwen4_value_types([schema["const"]]))
+    filtered = [types for types in constraints if types is not None]
+    if filtered:
+        return frozenset.intersection(*filtered)
+    return None
+
+
+def _qwen4_matches_schema(
+    value: Any,
+    schema: Any,
+    root_schema: Optional[dict],
+    open_refs: frozenset[str] = frozenset(),
+) -> bool:
+    """Zero-dependency stdlib JSON Schema validator covering Qwen4 tool checks."""
+    if schema is True or schema is None:
+        return True
+    if schema is False:
+        return False
+    if not isinstance(schema, dict):
+        return True
+
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in open_refs:
+        target = _qwen4_resolve_local_ref(ref, root_schema)
+        if target is not None and not _qwen4_matches_schema(
+            value, target, root_schema, open_refs | {ref}
+        ):
+            return False
+
+    declared = schema.get("type")
+    if isinstance(declared, str) or (isinstance(declared, list) and declared):
+        admitted = _qwen4_named_types(declared)
+        if admitted is not None:
+            vtype = _qwen4_value_type(value)
+            if vtype not in admitted:
+                if not (vtype == "number" and "integer" in admitted and value.is_integer()):
+                    return False
+
+    if "const" in schema and not _qwen4_json_equal(value, schema["const"]):
+        return False
+    if isinstance(schema.get("enum"), list):
+        if not any(_qwen4_json_equal(value, item) for item in schema["enum"]):
+            return False
+
+    if isinstance(schema.get("allOf"), list):
+        if not all(
+            _qwen4_matches_schema(value, branch, root_schema, open_refs)
+            for branch in schema["allOf"]
+        ):
+            return False
+    if isinstance(schema.get("anyOf"), list):
+        if not any(
+            _qwen4_matches_schema(value, branch, root_schema, open_refs)
+            for branch in schema["anyOf"]
+        ):
+            return False
+    if isinstance(schema.get("oneOf"), list):
+        hits = sum(
+            1
+            for branch in schema["oneOf"]
+            if _qwen4_matches_schema(value, branch, root_schema, open_refs)
+        )
+        if hits != 1:
+            return False
+    if "not" in schema:
+        if _qwen4_matches_schema(value, schema["not"], root_schema, open_refs):
+            return False
+
+    if isinstance(value, str):
+        min_len = schema.get("minLength")
+        max_len = schema.get("maxLength")
+        if isinstance(min_len, int) and len(value) < min_len:
+            return False
+        if isinstance(max_len, int) and len(value) > max_len:
+            return False
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str):
+            try:
+                if re.search(pattern, value) is None:
+                    return False
+            except re.error:
+                pass
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        ex_min = schema.get("exclusiveMinimum")
+        ex_max = schema.get("exclusiveMaximum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            return False
+        if isinstance(maximum, (int, float)) and value > maximum:
+            return False
+        if isinstance(ex_min, (int, float)) and value <= ex_min:
+            return False
+        if isinstance(ex_max, (int, float)) and value >= ex_max:
+            return False
+    elif isinstance(value, list):
+        min_items = schema.get("minItems")
+        max_items = schema.get("maxItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            return False
+        if isinstance(max_items, int) and len(value) > max_items:
+            return False
+        items_schema = schema.get("items")
+        if isinstance(items_schema, (dict, bool)):
+            if not all(
+                _qwen4_matches_schema(item, items_schema, root_schema, open_refs)
+                for item in value
+            ):
+                return False
+    elif isinstance(value, dict):
+        required = schema.get("required")
+        if isinstance(required, list):
+            for req_key in required:
+                if isinstance(req_key, str) and req_key not in value:
+                    return False
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        additional = schema.get("additionalProperties", True)
+        for k, v in value.items():
+            if k in props:
+                if not _qwen4_matches_schema(v, props[k], root_schema, open_refs):
+                    return False
+            elif additional is False:
+                return False
+            elif isinstance(additional, dict):
+                if not _qwen4_matches_schema(v, additional, root_schema, open_refs):
+                    return False
+
+    return True
+
+
+def _qwen4_admitted_value(value: Any, types: frozenset[str]) -> Any:
+    kind = _qwen4_value_type(value)
+    if kind == "number":
+        if "number" in types:
+            return value
+        return int(value) if "integer" in types and value.is_integer() else _QWEN4_REJECTED
+    return value if kind in types else _QWEN4_REJECTED
+
+
+def _qwen4_decode_python_literal(
+    raw: str, types: frozenset[str], schema: dict, root_schema: Optional[dict]
+) -> Any:
+    stripped = raw.strip()
+    lowered = stripped.lower()
+    if lowered in ("true", "false") and "boolean" in types:
+        candidate: Any = lowered == "true"
+    elif stripped == "None" and "null" in types:
+        candidate = None
+    else:
+        return raw
+    if "string" in types:
+        if _qwen4_matches_schema(raw, schema, root_schema) or not _qwen4_matches_schema(
+            candidate, schema, root_schema
+        ):
+            return raw
+        return candidate
+    return candidate if _qwen4_matches_schema(candidate, schema, root_schema) else raw
+
+
+def _qwen4_decode_value(raw: str, schema: Any, root_schema: Optional[dict]) -> Any:
+    types = _qwen4_schema_types(schema, root_schema)
+    if types == _QWEN4_STRING_ONLY:
+        return raw
+    try:
+        value = json.loads(
+            raw, parse_constant=_parse_finite_float, parse_float=_parse_finite_float
+        )
+    except (ValueError, RecursionError):
+        if types is None:
+            return raw
+        return _qwen4_decode_python_literal(raw, types, schema, root_schema)
+    if types is None:
+        return value
+    if "string" in types:
+        if value is None or isinstance(value, str):
+            if _qwen4_matches_schema(raw, schema, root_schema) or not _qwen4_matches_schema(
+                value, schema, root_schema
+            ):
+                return raw
+            return value
+        value = _qwen4_admitted_value(value, types)
+        if value is _QWEN4_REJECTED or not _qwen4_matches_schema(value, schema, root_schema):
+            return raw
+        return value
+    if value is None:
+        return None if "null" in types else raw
+    value = _qwen4_admitted_value(value, types)
+    return raw if value is _QWEN4_REJECTED else value
+
+
+def _qwen4_required_keys(
+    schema: Any, root_schema: Optional[dict], open_refs: frozenset[str] = frozenset()
+) -> set[str]:
+    if not isinstance(schema, dict):
+        return set()
+    required = schema.get("required")
+    keys = (
+        {key for key in required if isinstance(key, str)}
+        if isinstance(required, list)
+        else set()
+    )
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in open_refs:
+        keys |= _qwen4_required_keys(
+            _qwen4_resolve_local_ref(ref, root_schema), root_schema, open_refs | {ref}
+        )
+    branches = schema.get("allOf")
+    if isinstance(branches, list):
+        for branch in branches:
+            keys |= _qwen4_required_keys(branch, root_schema, open_refs)
+    return keys
+
+
+def _qwen4_schema_properties(root_schema: Optional[dict]) -> dict[str, Any]:
+    if not isinstance(root_schema, dict):
+        return {}
+    props = root_schema.get("properties")
+    return dict(props) if isinstance(props, dict) else {}
+
+
+def _qwen4_parameter_key(line: str) -> Optional[str]:
+    if line.startswith(_QWEN4_PARAM_OPEN) and line.endswith(">"):
+        return line[len(_QWEN4_PARAM_OPEN) : -1]
+    return None
+
+
+def _qwen4_parse_parameters(
+    body: str, declared: Collection[str], *, repair: bool, split: bool = False
+) -> _Qwen4Parameters:
+    lines = body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    def ends_parameter(index: int) -> bool:
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        return index == len(lines) or _qwen4_parameter_key(lines[index]) is not None
+
+    values: dict[str, str] = {}
+    repaired = False
+    embedded: set[str] = set()
+    key: Optional[str] = None
+    value_lines: list[str] = []
+
+    def close_unterminated() -> None:
+        if not repair:
+            raise _Qwen4ParseError(f"parameter missing {_QWEN4_PARAM_CLOSE} line")
+        if not value_lines:
+            raise _Qwen4ParseError("parameter has no value and no closing line")
+        if value_lines[-1].startswith("</"):
+            raise _Qwen4ParseError(
+                f"parameter ends with unexpected closing line instead of {_QWEN4_PARAM_CLOSE}"
+            )
+        assert key is not None
+        values[key] = "\n".join(value_lines)
+
+    for index, line in enumerate(lines):
+        if key is None:
+            key = _qwen4_parameter_key(line)
+            if key is not None:
+                value_lines = []
+            elif line.strip():
+                raise _Qwen4ParseError("text outside a parameter")
+            continue
+        if line == _QWEN4_PARAM_CLOSE:
+            values[key] = "\n".join(value_lines)
+            key = None
+            continue
+        if (
+            repair
+            and line.startswith(_QWEN4_PARAM_CLOSE[:-1])
+            and ends_parameter(index + 1)
+        ):
+            if not value_lines:
+                raise _Qwen4ParseError("parameter has no value")
+            values[key] = "\n".join(value_lines)
+            repaired = True
+            key = None
+            continue
+        next_key = _qwen4_parameter_key(line)
+        if (
+            next_key is not None
+            and next_key != key
+            and next_key in declared
+            and next_key not in values
+        ):
+            if split:
+                close_unterminated()
+                repaired = True
+                key, value_lines = next_key, []
+                continue
+            embedded.add(next_key)
+        value_lines.append(line)
+    if key is not None:
+        close_unterminated()
+        repaired = True
+    return _Qwen4Parameters(values, repaired, embedded - set(values))
+
+
+def _qwen4_read_arguments(
+    body: str, root_schema: Optional[dict]
+) -> tuple[dict[str, Any], bool]:
+    if not body or body.isspace():
+        return {}, False
+    properties = _qwen4_schema_properties(root_schema)
+    additional = (root_schema or {}).get("additionalProperties")
+
+    def read(declared: Collection[str], **mode: bool) -> tuple[dict[str, Any], _Qwen4Parameters]:
+        parameters = _qwen4_parse_parameters(body, declared, **mode)
+        arguments = {
+            key: _qwen4_decode_value(
+                value,
+                properties[key] if key in properties else additional,
+                root_schema,
+            )
+            for key, value in parameters.values.items()
+        }
+        return arguments, parameters
+
+    reading = None
+    error: Optional[_Qwen4ParseError] = None
+    for repair in (False, True):
+        try:
+            reading = read(properties, repair=repair)
+            break
+        except _Qwen4ParseError as exc:
+            error = exc
+    if reading is None:
+        try:
+            arguments, parameters = read(properties, repair=True, split=True)
+        except _Qwen4ParseError:
+            assert error is not None
+            raise error
+        return arguments, parameters.repaired
+
+    arguments, parameters = reading
+    unopened = parameters.embedded & _qwen4_required_keys(root_schema, root_schema)
+    if unopened:
+        try:
+            split_reading = read(unopened, repair=True, split=True)
+        except _Qwen4ParseError:
+            split_reading = None
+        if split_reading is not None and _qwen4_matches_schema(
+            split_reading[0], root_schema, root_schema
+        ):
+            return split_reading[0], split_reading[1].repaired
+    return arguments, parameters.repaired
+
+
+def _qwen4_find_function(name: str, tools: Optional[Sequence[dict[str, Any]]]) -> Optional[dict[str, Any]]:
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if tool.get("type") == "function" else tool
+        if isinstance(fn, dict) and fn.get("name") == name:
+            return fn
+    return None
+
+
+def _qwen4_decode_block(
+    block: _Qwen4Block, tools: Optional[Sequence[dict[str, Any]]]
+) -> tuple[dict[str, Any], bool]:
+    assert block.body is not None
+    name_line = block.name_line.removesuffix("\r")
+    name = name_line[:-1].strip() if name_line.endswith(">") else ""
+    if not name:
+        raise _Qwen4ParseError("function line names no function")
+    function = _qwen4_find_function(name, tools)
+    parameters = function.get("parameters") if isinstance(function, dict) else None
+    root_schema = parameters if isinstance(parameters, dict) else None
+    arguments, repaired = _qwen4_read_arguments(block.body.replace("\r\n", "\n"), root_schema)
+    if (
+        isinstance(function, dict)
+        and function.get("strict")
+        and root_schema is not None
+        and not _qwen4_matches_schema(arguments, root_schema, root_schema)
+    ):
+        raise _Qwen4ParseError("arguments do not match strict function schema")
+    return {"name": name, "arguments": arguments}, repaired
+
+
+class _Qwen4CallScanner:
+    """Linear single-pass scanner for Qwen4 line-anchored `<tool_call>` blocks."""
+
+    def __init__(self) -> None:
+        self._held = ""
+        self._parts: Optional[list[str]] = None
+        self._name_line: Optional[str] = None
+
+    @staticmethod
+    def _function_name_start(data: str, start: int) -> Optional[int]:
+        for header in _QWEN4_FUNCTION_HEADERS:
+            if data.startswith(header, start):
+                return start + len(header)
+        if len(data) - start < _QWEN4_MAX_HEADER_LEN:
+            rest = data[start:]
+            if any(header.startswith(rest) for header in _QWEN4_FUNCTION_HEADERS):
+                return None
+        return -1
+
+    @staticmethod
+    def _partial_open_len(data: str, start: int) -> int:
+        for size in range(min(len(_QWEN4_OPEN) - 1, len(data) - start), 0, -1):
+            if data.endswith(_QWEN4_OPEN[:size]):
+                return size
+        return 0
+
+    def feed(self, text: str) -> list[Union[str, _Qwen4Block]]:
+        events: list[Union[str, _Qwen4Block]] = []
+        data = self._held + text
+        self._held = ""
+        pos = 0
+        while True:
+            if self._parts is None:
+                open_pos = data.find(_QWEN4_OPEN, pos)
+                if open_pos < 0:
+                    end = len(data) - self._partial_open_len(data, pos)
+                    if end > pos:
+                        events.append(data[pos:end])
+                    self._held = data[end:]
+                    return events
+                if open_pos > pos:
+                    events.append(data[pos:open_pos])
+                name_start = self._function_name_start(data, open_pos + len(_QWEN4_OPEN))
+                if name_start is None:
+                    self._held = data[open_pos:]
+                    return events
+                if name_start < 0:
+                    events.append(_QWEN4_OPEN)
+                    pos = open_pos + len(_QWEN4_OPEN)
+                    continue
+                self._parts = []
+                self._name_line = None
+                pos = name_start
+            if self._name_line is None:
+                newline = data.find("\n", pos)
+                if newline < 0:
+                    self._parts.append(data[pos:])
+                    return events
+                self._parts.append(data[pos:newline])
+                self._name_line = "".join(self._parts)
+                self._parts = []
+                pos = newline + 1
+            call_end = _QWEN4_CALL_END_RE.search(data, pos)
+            if call_end is None:
+                settled = max(pos, len(data) - _QWEN4_CALL_END_OVERLAP)
+                self._parts.append(data[pos:settled])
+                self._held = data[settled:]
+                return events
+            self._parts.append(data[pos : call_end.start()])
+            events.append(_Qwen4Block(self._name_line, "".join(self._parts)))
+            self._parts = None
+            pos = call_end.end()
+
+    def finish(self) -> list[Union[str, _Qwen4Block]]:
+        events: list[Union[str, _Qwen4Block]] = []
+        if self._parts is not None or self._held.startswith(_QWEN4_OPEN):
+            events.append(_Qwen4Block(self._name_line or "", None))
+        elif self._held:
+            events.append(self._held)
+        self._held = ""
+        self._parts = None
+        return events
+
+
+class Qwen4ToolStreamFilter:
+    """Streaming tool-call filter for Qwen4's line-anchored XML call format.
+
+    Drop-in ``feed()`` / ``flush()`` interface matching ``ToolCallStreamFilter``.
+    """
+
+    def __init__(self, tools: Optional[Sequence[dict[str, Any]]] = None) -> None:
+        self._tools = list(tools or ())
+        self._scanner = _Qwen4CallScanner()
+        self._after_block = False
+        self._held_space: list[str] = []
+        self._call_index = 0
+        self.repaired_count = 0
+        self.dropped_count = 0
+        self.parse_errors: list[str] = []
+
+    def _emit_content(self, text: str) -> str:
+        if not self._after_block:
+            return text
+        if not text or text.isspace():
+            self._held_space.append(text)
+            return ""
+        joined = "".join(self._held_space) + text
+        self._held_space = []
+        self._after_block = False
+        return joined
+
+    def _decode_event(self, block: _Qwen4Block) -> Optional[dict[str, Any]]:
+        self._after_block = True
+        self._held_space = []
+        if block.body is None:
+            msg = "Incomplete Qwen4 tool call: output ended inside <tool_call>"
+            self.dropped_count += 1
+            self.parse_errors.append(msg)
+            logging.debug("%s; dropping block", msg)
+            return None
+        try:
+            call, repaired = _qwen4_decode_block(block, self._tools)
+        except _Qwen4ParseError as exc:
+            msg = f"Malformed Qwen4 tool call: {exc}"
+            self.dropped_count += 1
+            self.parse_errors.append(msg)
+            logging.debug("%s; dropping block", msg)
+            return None
+        if repaired:
+            self.repaired_count += 1
+        idx = self._call_index
+        self._call_index += 1
+        return {
+            "id": f"call_{uuid.uuid4().hex[:16]}",
+            "type": "function",
+            "index": idx,
+            "function": {
+                "name": call["name"],
+                "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+            },
+        }
+
+    def _consume(self, events: list[Union[str, _Qwen4Block]]) -> tuple[str, list[dict[str, Any]]]:
+        emit_parts: list[str] = []
+        calls: list[dict[str, Any]] = []
+        for event in events:
+            if isinstance(event, _Qwen4Block):
+                call = self._decode_event(event)
+                if call is not None:
+                    calls.append(call)
+            else:
+                text = self._emit_content(event)
+                if text:
+                    emit_parts.append(text)
+        return "".join(emit_parts), calls
+
+    def feed(self, text: str) -> tuple[str, list[dict[str, Any]]]:
+        if not text:
+            return "", []
+        return self._consume(self._scanner.feed(text))
+
+    def flush(self) -> tuple[str, list[dict[str, Any]]]:
+        text, calls = self._consume(self._scanner.finish())
+        self._held_space = []
+        return text, calls

@@ -25,11 +25,17 @@ class StreamingThinkingParser:
     appropriate deltas for thinking vs content.
     """
 
-    def __init__(self, initial_thinking: bool = False):
+    def __init__(
+        self,
+        initial_thinking: bool = False,
+        *,
+        allow_open: bool = True,
+        strip_leading_open: bool = False,
+    ):
         self._initial_thinking = initial_thinking
-        self.buffer = ""
-        self.in_thinking = initial_thinking
-        self.thinking_complete = False
+        self._allow_open = allow_open
+        self._strip_leading_open = strip_leading_open
+        self.reset()
 
     def process_chunk(self, chunk_text: str) -> list[Tuple[str, str]]:
         """
@@ -46,6 +52,16 @@ class StreamingThinkingParser:
 
         self.buffer += chunk_text
         results = []
+
+        if self._at_output_start:
+            # Strip an echoed `<think>` only at byte 0 of a prefilled thinking
+            # stream (Qwen4/Qwen3.5): hold while the buffer is still a strict
+            # prefix of `<think>`, then resolve once and never strip later ones.
+            if "<think>".startswith(self.buffer) and self.buffer != "<think>":
+                return []
+            if self.buffer.startswith("<think>"):
+                self.buffer = self.buffer[7:]
+            self._at_output_start = False
 
         while True:
             if not self.in_thinking and not self.thinking_complete:
@@ -116,7 +132,8 @@ class StreamingThinkingParser:
         """Reset parser state for reuse."""
         self.buffer = ""
         self.in_thinking = self._initial_thinking
-        self.thinking_complete = False
+        self.thinking_complete = (not self._initial_thinking) and (not self._allow_open)
+        self._at_output_start = bool(self._initial_thinking and self._strip_leading_open)
 
 
 class HybridThinkingParser:
@@ -134,8 +151,18 @@ class HybridThinkingParser:
     one (docs/parser_strip_unification.md).
     """
 
-    def __init__(self, initial_thinking: bool = False):
-        self._parser = StreamingThinkingParser(initial_thinking=initial_thinking)
+    def __init__(
+        self,
+        initial_thinking: bool = False,
+        *,
+        allow_open: bool = True,
+        strip_leading_open: bool = False,
+    ):
+        self._parser = StreamingThinkingParser(
+            initial_thinking=initial_thinking,
+            allow_open=allow_open,
+            strip_leading_open=strip_leading_open,
+        )
 
     def process_chunk(
         self, text: str, token_id: Optional[int] = None

@@ -886,7 +886,20 @@ def select_reasoning_parser(
         parser = MessageFrameParser(initial_thinking=initial)
     elif getattr(template_info, "has_thinking_markers", False):
         from heylook_llm.thinking_parser import HybridThinkingParser
-        parser = HybridThinkingParser(initial_thinking=initial)
+
+        prefills = bool(getattr(template_info, "prefills_thinking", False))
+        # A prefilling template (Qwen3.5/Qwen3.8/Qwen4) already closed `<think></think>`
+        # when thinking is off, and a non-resuming continuation starts inside content:
+        # never reopen `<think>` mid-reply. When starting inside a freshly prefilled
+        # `<think>`, strip a stray echoed `<think>` only at byte 0.
+        prefilled_closed = prefills and (
+            thinking_enabled is False or (continuing and not resumes_thinking)
+        )
+        parser = HybridThinkingParser(
+            initial_thinking=initial,
+            allow_open=not prefilled_closed,
+            strip_leading_open=bool(initial and prefills and not resumes_thinking),
+        )
     else:
         parser = PassThroughParser()
 
