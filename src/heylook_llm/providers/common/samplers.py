@@ -25,9 +25,30 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import mlx.core as mx
-from mlx_vlm.sample_utils import make_sampler, make_logits_processors
+from mlx_vlm.sample_utils import clamp_temperature, make_logits_processors, make_sampler
 
 from ...samplers import GLOBAL_SAMPLER_FLOOR
+from .fast_sampling import (
+    RequestRNG,
+    apply_min_p_logspace,
+    apply_top_p_dense,
+    fast_top_k_indices,
+    fused_topk_logprobs,
+    nucleus_support,
+    nucleus_support_eligible,
+)
+
+
+def _sample_categorical(logits: mx.array, rng: RequestRNG | None = None) -> mx.array:
+    if rng is not None:
+        return mx.random.categorical(logits, key=rng.next_key())
+    return mx.random.categorical(logits)
+
+
+def _sample_uniform(shape: tuple[int, ...], rng: RequestRNG | None = None) -> mx.array:
+    if rng is not None:
+        return mx.random.uniform(shape=shape, key=rng.next_key())
+    return mx.random.uniform(shape=shape)
 
 
 @dataclass(frozen=True)
@@ -77,6 +98,8 @@ def leviathan_verify_sparse(
     p_idx: mx.array,
     p_val: mx.array,
     q_sparse: SparseDraftProbs,
+    *,
+    rng: RequestRNG | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Exact Leviathan rejection + residual bonus sampling on top-K support.
 
@@ -93,7 +116,7 @@ def leviathan_verify_sparse(
 
     p_sel = mx.sum(mx.where(p_idx[:n_draft] == d1[:, None], p_val[:n_draft], 0.0), axis=-1)
     q_sel = mx.sum(mx.where(q_idx == d1[:, None], q_val, 0.0), axis=-1)
-    u = mx.random.uniform(shape=(n_draft,))
+    u = _sample_uniform((n_draft,), rng)
     rej = (u * q_sel) >= p_sel
     acc_idx = mx.argmax(mx.concatenate([rej, mx.array([True])]).astype(mx.int32))
 
@@ -110,7 +133,7 @@ def leviathan_verify_sparse(
     )
     res = mx.maximum(p_row_val - q_at_p, 0.0)
     chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
-    local_bonus = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok
 
@@ -145,6 +168,8 @@ def block_verify_dense(
     proposals_1d: mx.array,
     p_probs: mx.array,
     q_probs: mx.array,
+    *,
+    rng: RequestRNG | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Lossless block verification (Sun et al., arXiv:2403.10444 Algorithm 2) on dense probs.
 
@@ -166,7 +191,7 @@ def block_verify_dense(
         res_mass = None
     h_vec = _block_accept_probs(r_vec, res_mass)
 
-    u = mx.random.uniform(shape=(n_draft,))
+    u = _sample_uniform((n_draft,), rng)
     ks = mx.arange(1, n_draft + 1, dtype=mx.int32)
     acc_idx = mx.max(mx.where(u < h_vec, ks, mx.array(0, dtype=mx.int32)))
 
@@ -182,7 +207,7 @@ def block_verify_dense(
     q_row = q_padded[acc_idx]
     res = mx.maximum(scale_table[acc_idx] * p_row - q_row, 0.0)
     chosen = mx.where(mx.sum(res) > 1e-12, res, p_row)
-    bonus_tok = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    bonus_tok = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     return acc_idx, bonus_tok
 
 
@@ -191,6 +216,8 @@ def block_verify_sparse(
     p_idx: mx.array,
     p_val: mx.array,
     q_sparse: SparseDraftProbs,
+    *,
+    rng: RequestRNG | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Lossless block verification (Sun et al., arXiv:2403.10444 Algorithm 2) on top-K support.
 
@@ -224,7 +251,7 @@ def block_verify_sparse(
         res_mass = None
     h_vec = _block_accept_probs(r_vec, res_mass)
 
-    u = mx.random.uniform(shape=(n_draft,))
+    u = _sample_uniform((n_draft,), rng)
     ks = mx.arange(1, n_draft + 1, dtype=mx.int32)
     acc_idx = mx.max(mx.where(u < h_vec, ks, mx.array(0, dtype=mx.int32)))
 
@@ -245,7 +272,7 @@ def block_verify_sparse(
     )
     res = mx.maximum(scale_table[acc_idx] * p_row_val - q_at_p, 0.0)
     chosen = mx.where(mx.sum(res) > 1e-12, res, p_row_val)
-    local_bonus = mx.random.categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf))
+    local_bonus = _sample_categorical(mx.where(chosen > 0, mx.log(chosen), -mx.inf), rng)
     bonus_tok = p_row_idx[local_bonus]
     return acc_idx, bonus_tok
 
@@ -316,9 +343,8 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     Returns:
         A tuple containing the configured sampler function and list of logits processors.
     """
-    # Set the random seed for reproducibility
-    if (seed := params.get("seed")) is not None:
-        mx.random.seed(seed)
+    seed = params.get("seed")
+    rng = RequestRNG(seed) if seed is not None else None
 
     temp = float(params.get("temperature", GLOBAL_SAMPLER_FLOOR["temperature"]) or 0.0)
     top_p = float(params.get("top_p", GLOBAL_SAMPLER_FLOOR["top_p"]) or 0.0)
@@ -328,16 +354,10 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     if temp <= 0.0:
         sampler = make_sampler(temp=0.0)
         sampler._heylook_greedy = True
-        sampler._heylook_seeded = params.get("seed") is not None
+        sampler._heylook_seeded = seed is not None
+        sampler._heylook_rng = None
         sampler._heylook_mtp_penalties = None
     else:
-        from mlx_vlm.sample_utils import (
-            apply_min_p,
-            apply_top_k,
-            apply_top_p,
-            clamp_temperature,
-        )
-
         eff_temp = clamp_temperature(temp)
         inv_temp = 1.0 / eff_temp
         use_top_p = 0.0 < top_p < 1.0
@@ -346,34 +366,25 @@ def build(params: dict) -> tuple[callable, list[callable]]:
         min_p_log = mx.log(mx.array(min_p, dtype=mx.float32)) if use_min_p else None
 
         def _sparse_top_k(x: mx.array):
-            """Exact top-k/top-p/min-p truncation on only the top ``top_k`` tokens.
+            """Exact temp-first top-k/top-p/min-p on only the top ``top_k`` tokens.
 
-            Mathematically identical to ``apply_top_p -> apply_min_p -> apply_top_k``
-            because ``top_p`` uses the full-vocab ``logsumexp`` while tokens outside
-            the top-k prefix would be masked to ``-inf`` by ``apply_top_k`` anyway.
-            Returns ``(sorted_idx, sorted_vals)`` of shape ``(..., top_k)`` without
-            sorting or allocating a full-vocab ``-inf`` array.
+            Uses the 2-stage chunked Metal top-k + fused logsumexp kernel (with
+            in-register ``inv_temp`` scaling) when eligible, avoiding vocab-wide
+            float32 allocations and sorts. Returns descending ``(idx, vals)``.
             """
-            scaled = x.astype(mx.float32)
-            if inv_temp != 1.0:
-                scaled = scaled * inv_temp
-            log_z = mx.logsumexp(scaled, axis=-1, keepdims=True) if use_top_p else None
-            part_idx = mx.argpartition(-scaled, kth=top_k - 1, axis=-1)[..., :top_k]
-            top_vals = mx.take_along_axis(scaled, part_idx, axis=-1)
-            order = mx.argsort(top_vals, axis=-1)
-            sorted_idx = mx.take_along_axis(part_idx, order, axis=-1)
-            sorted_vals = mx.take_along_axis(top_vals, order, axis=-1)
-            if log_z is not None:
-                sorted_lp = sorted_vals - log_z
-                sorted_probs = mx.exp(sorted_lp)
-                mass_above = mx.cumsum(
-                    sorted_probs, axis=-1, reverse=True, inclusive=False
+            sorted_idx, sorted_vals = fused_topk_logprobs(
+                x, top_k, normalize=use_top_p, inv_temp=inv_temp
+            )
+            if use_top_p:
+                sorted_probs = mx.exp(sorted_vals)
+                mass_above = mx.cumsum(sorted_probs, axis=-1, inclusive=False)
+                num_kept = (mass_above < top_p).sum(axis=-1, keepdims=True).astype(mx.int32)
+                cutoff = mx.take_along_axis(
+                    sorted_vals, mx.maximum(num_kept - 1, 0), axis=-1
                 )
-                num_dropped = (mass_above >= top_p).sum(axis=-1, keepdims=True)
-                threshold = mx.take_along_axis(sorted_lp, num_dropped, axis=-1)
-                sorted_vals = mx.where(sorted_lp < threshold, -mx.inf, sorted_lp)
+                sorted_vals = mx.where(sorted_vals < cutoff, -mx.inf, sorted_vals)
             if min_p_log is not None:
-                max_lp = sorted_vals[..., -1:]
+                max_lp = sorted_vals[..., :1]
                 sorted_vals = mx.where(
                     sorted_vals < max_lp + min_p_log, -mx.inf, sorted_vals
                 )
@@ -390,13 +401,11 @@ def build(params: dict) -> tuple[callable, list[callable]]:
             if use_top_p:
                 # Temperature-scaled logprobs before nucleus truncation: high
                 # temp opens the nucleus on peaked logits, and raw logits from
-                # drafters cannot overflow exp() inside apply_top_p.
+                # drafters cannot overflow exp() inside apply_top_p_dense.
                 scaled = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
-                scaled = apply_top_p(scaled, top_p)
+                scaled = apply_top_p_dense(scaled, top_p)
             if use_min_p:
-                scaled = apply_min_p(scaled, min_p, 1)
-            if use_top_k and top_k < scaled.shape[-1]:
-                scaled = apply_top_k(scaled, top_k)
+                scaled = apply_min_p_logspace(scaled, min_p)
             return scaled
 
         def _sparse_spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
@@ -405,6 +414,29 @@ def build(params: dict) -> tuple[callable, list[callable]]:
                 return None
             sorted_idx, sorted_vals = _sparse_top_k(logits_or_lp)
             return sorted_idx, mx.softmax(sorted_vals, axis=-1), sorted_vals
+
+        def _sparse_spec_probs_checked(
+            logits_or_lp: mx.array, *, already_logprobs: bool = False
+        ):
+            """Return ``(ids, probs, masked_lp, exact)`` for sparse speculative verify.
+
+            ``exact`` is ``None`` when unconditionally exact (``top_k > 0``) or a
+            boolean scalar ``mx.array`` for top-512 nucleus support (``top_k == 0,
+            0 < top_p < 1``) so callers check exactness in the same sync as verify.
+            """
+            del already_logprobs
+            vocab = int(logits_or_lp.shape[-1])
+            if use_top_k and top_k < vocab:
+                sorted_idx, sorted_vals = _sparse_top_k(logits_or_lp)
+                return sorted_idx, mx.softmax(sorted_vals, axis=-1), sorted_vals, None
+            if nucleus_support_eligible(vocab, top_k=top_k, top_p=top_p):
+                return nucleus_support(
+                    logits_or_lp,
+                    top_p=top_p,
+                    inv_temp=inv_temp,
+                    min_p_log=min_p_log,
+                )
+            return None
 
         def _spec_probs(logits_or_lp: mx.array, *, already_logprobs: bool = False):
             del already_logprobs
@@ -424,35 +456,38 @@ def build(params: dict) -> tuple[callable, list[callable]]:
             if isinstance(captured, list):
                 is_col3 = getattr(x, "ndim", 0) == 3 and x.shape[1] == 1
                 flat = x[:, 0, :] if is_col3 else x
-                sparse = _sparse_spec_probs(flat, already_logprobs=False)
+                sparse = _sparse_spec_probs_checked(flat, already_logprobs=False)
                 if sparse is not None:
-                    q_idx, q_p, q_scaled = sparse
-                    local = mx.random.categorical(q_scaled)
+                    q_idx, q_p, q_scaled, _ = sparse
+                    local = _sample_categorical(q_scaled, rng)
                     tok = mx.take_along_axis(q_idx, local[..., None], axis=-1).squeeze(-1)
                     if is_col3:
                         tok = tok[:, None]
                     captured.append(SparseDraftProbs(q_idx, q_p, int(flat.shape[-1])))
                     return tok
                 q_p, q_scaled = _spec_probs(flat, already_logprobs=False)
-                tok = mx.random.categorical(q_scaled)
+                tok = _sample_categorical(q_scaled, rng)
                 if is_col3:
                     tok = tok[:, None]
                 captured.append(q_p)
                 return tok
             if use_top_k and top_k < x.shape[-1]:
                 sorted_idx, sorted_vals = _sparse_top_k(x)
-                local = mx.random.categorical(sorted_vals)
+                local = _sample_categorical(sorted_vals, rng)
                 return mx.take_along_axis(sorted_idx, local[..., None], axis=-1).squeeze(-1)
-            return mx.random.categorical(_scale_and_truncate(x))
+            return _sample_categorical(_scale_and_truncate(x), rng)
 
         sampler._heylook_greedy = False
-        sampler._heylook_seeded = params.get("seed") is not None
+        sampler._heylook_seeded = seed is not None
+        sampler._heylook_rng = rng
         sampler._heylook_pending_draft = None
         sampler._heylook_captured_q = None
         sampler._heylook_mtp_penalties = None
         sampler._heylook_spec_probs = _spec_probs
         if use_top_k:
             sampler._heylook_sparse_spec_probs = _sparse_spec_probs
+        if use_top_k or use_top_p:
+            sampler._heylook_sparse_spec_probs_checked = _sparse_spec_probs_checked
 
     # An OFF knob builds NO processor. mlx-vlm's make_logits_processors adds a
     # repetition processor for any value but 0, and the floor's "off" is 1.0

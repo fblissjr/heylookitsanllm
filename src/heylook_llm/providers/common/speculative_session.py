@@ -143,6 +143,12 @@ class _SessionSamplerProxy:
         self._heylook_sparse_spec_probs = (
             None if greedy else getattr(sampler, "_heylook_sparse_spec_probs", None)
         )
+        self._heylook_sparse_spec_probs_checked = (
+            None
+            if greedy
+            else getattr(sampler, "_heylook_sparse_spec_probs_checked", None)
+        )
+        self._heylook_rng = None if greedy else getattr(sampler, "_heylook_rng", None)
         self._heylook_pending_draft: Any = None
         self._heylook_captured_q: Optional[list[Any]] = None
         sample_target = getattr(sampler, "sample_target", None)
@@ -154,17 +160,39 @@ class _SessionSamplerProxy:
         if isinstance(captured, list) and callable(self._heylook_spec_probs):
             is_col3 = getattr(x, "ndim", 0) == 3 and x.shape[1] == 1
             flat = x[:, 0, :] if is_col3 else x
+            rng = self._heylook_rng
+            sparse_checked = self._heylook_sparse_spec_probs_checked
+            if callable(sparse_checked):
+                sparse = sparse_checked(flat, already_logprobs=False)
+                if sparse is not None:
+                    q_idx, q_p, q_scaled, _ = sparse
+                    local = (
+                        mx.random.categorical(q_scaled, key=rng.next_key())
+                        if rng is not None
+                        else mx.random.categorical(q_scaled)
+                    )
+                    tok = mx.take_along_axis(q_idx, local[..., None], axis=-1).squeeze(-1)
+                    captured.append(SparseDraftProbs(q_idx, q_p, int(flat.shape[-1])))
+                    return tok[:, None] if is_col3 else tok
             sparse_fn = self._heylook_sparse_spec_probs
             if callable(sparse_fn):
                 sparse = sparse_fn(flat, already_logprobs=False)
                 if sparse is not None:
                     q_idx, q_p, q_scaled = sparse
-                    local = mx.random.categorical(q_scaled)
+                    local = (
+                        mx.random.categorical(q_scaled, key=rng.next_key())
+                        if rng is not None
+                        else mx.random.categorical(q_scaled)
+                    )
                     tok = mx.take_along_axis(q_idx, local[..., None], axis=-1).squeeze(-1)
                     captured.append(SparseDraftProbs(q_idx, q_p, int(flat.shape[-1])))
                     return tok[:, None] if is_col3 else tok
             q_p, q_scaled = self._heylook_spec_probs(flat, already_logprobs=False)
-            tok = mx.random.categorical(q_scaled)
+            tok = (
+                mx.random.categorical(q_scaled, key=rng.next_key())
+                if rng is not None
+                else mx.random.categorical(q_scaled)
+            )
             captured.append(q_p)
             return tok[:, None] if is_col3 else tok
         if self._base_sampler is None:
@@ -539,12 +567,68 @@ class SpeculativeSession:
 
         spec_probs = self.proxy_sampler._heylook_spec_probs
         sparse_spec_probs = self.proxy_sampler._heylook_sparse_spec_probs
+        sparse_checked = self.proxy_sampler._heylook_sparse_spec_probs_checked
+        rng = self.proxy_sampler._heylook_rng
         if (
             n_draft > 0
             and not self.positioned
             and callable(spec_probs)
             and q_probs is not None
         ):
+            def _run_dense_verify(penalized_logits: mx.array):
+                q_dense = (
+                    mx.put_along_axis(
+                        mx.zeros(
+                            (int(q_probs.indices.shape[0]), q_probs.vocab_size),
+                            dtype=q_probs.probs.dtype,
+                        ),
+                        q_probs.indices,
+                        q_probs.probs,
+                        axis=-1,
+                    )
+                    if isinstance(q_probs, SparseDraftProbs)
+                    else q_probs
+                )
+                p_probs, _ = spec_probs(penalized_logits, already_logprobs=False)
+                if int(q_dense.shape[1]) != int(p_probs.shape[1]):
+                    return None
+                if self._use_block_verify:
+                    return block_verify_dense(proposals[0], p_probs, q_dense, rng=rng)
+                draft_1d = proposals[0].astype(mx.int32)
+                p_sel = mx.take_along_axis(
+                    p_probs[:n_draft], draft_1d[:, None], axis=-1
+                ).squeeze(-1)
+                q_sel = mx.take_along_axis(
+                    q_dense, draft_1d[:, None], axis=-1
+                ).squeeze(-1)
+                u = (
+                    mx.random.uniform(shape=(n_draft,), key=rng.next_key())
+                    if rng is not None
+                    else mx.random.uniform(shape=(n_draft,))
+                )
+                rej = (u * q_sel) >= p_sel
+                rej_padded = mx.concatenate([rej, mx.array([True])])
+                acc_i = mx.argmax(rej_padded.astype(mx.int32))
+                q_padded = mx.concatenate(
+                    [
+                        q_dense,
+                        mx.zeros((1, p_probs.shape[1]), dtype=p_probs.dtype),
+                    ],
+                    axis=0,
+                )
+                p_row = p_probs[acc_i]
+                q_row = q_padded[acc_i]
+                res = mx.maximum(p_row - q_row, 0.0)
+                res_sum = mx.sum(res)
+                chosen = mx.where(res_sum > 1e-12, res, p_row)
+                log_dist = mx.where(chosen > 0, mx.log(chosen), -mx.inf)
+                b_tok = (
+                    mx.random.categorical(log_dist, key=rng.next_key())
+                    if rng is not None
+                    else mx.random.categorical(log_dist)
+                )
+                return acc_i, b_tok
+
             with mx.stream(generation_stream):
                 logits = _mtp_logits_from_hidden(
                     self.model, verify.hidden[:, :total_t, :]
@@ -553,69 +637,47 @@ class SpeculativeSession:
                     logits = logits[0]
                 logits = self._apply_penalties(logits, draft_list)
                 run_leviathan = False
-                if isinstance(q_probs, SparseDraftProbs) and callable(sparse_spec_probs):
-                    if q_probs.vocab_size == int(logits.shape[-1]):
-                        sparse_p = sparse_spec_probs(logits, already_logprobs=False)
-                        if sparse_p is not None:
-                            p_idx, p_val, _ = sparse_p
-                            verify_fn = (
-                                block_verify_sparse
-                                if self._use_block_verify
-                                else leviathan_verify_sparse
+                exact_flag = None
+                if isinstance(q_probs, SparseDraftProbs) and q_probs.vocab_size == int(logits.shape[-1]):
+                    sparse_p = (
+                        sparse_checked(logits, already_logprobs=False)
+                        if callable(sparse_checked)
+                        else (
+                            (*sp, None)
+                            if (
+                                callable(sparse_spec_probs)
+                                and (sp := sparse_spec_probs(logits, already_logprobs=False)) is not None
                             )
-                            acc_idx, bonus_tok = verify_fn(
-                                proposals[0], p_idx, p_val, q_probs
-                            )
-                            run_leviathan = True
-                if not run_leviathan:
-                    q_dense = (
-                        mx.put_along_axis(
-                            mx.zeros(
-                                (int(q_probs.indices.shape[0]), q_probs.vocab_size),
-                                dtype=q_probs.probs.dtype,
-                            ),
-                            q_probs.indices,
-                            q_probs.probs,
-                            axis=-1,
+                            else None
                         )
-                        if isinstance(q_probs, SparseDraftProbs)
-                        else q_probs
                     )
-                    p_probs, _ = spec_probs(logits, already_logprobs=False)
-                    if int(q_dense.shape[1]) == int(p_probs.shape[1]):
-                        if self._use_block_verify:
-                            acc_idx, bonus_tok = block_verify_dense(
-                                proposals[0], p_probs, q_dense
-                            )
-                        else:
-                            draft_1d = proposals[0].astype(mx.int32)
-                            p_sel = mx.take_along_axis(
-                                p_probs[:n_draft], draft_1d[:, None], axis=-1
-                            ).squeeze(-1)
-                            q_sel = mx.take_along_axis(
-                                q_dense, draft_1d[:, None], axis=-1
-                            ).squeeze(-1)
-                            u = mx.random.uniform(shape=(n_draft,))
-                            rej = (u * q_sel) >= p_sel
-                            rej_padded = mx.concatenate([rej, mx.array([True])])
-                            acc_idx = mx.argmax(rej_padded.astype(mx.int32))
-                            q_padded = mx.concatenate(
-                                [
-                                    q_dense,
-                                    mx.zeros((1, p_probs.shape[1]), dtype=p_probs.dtype),
-                                ],
-                                axis=0,
-                            )
-                            p_row = p_probs[acc_idx]
-                            q_row = q_padded[acc_idx]
-                            res = mx.maximum(p_row - q_row, 0.0)
-                            res_sum = mx.sum(res)
-                            chosen = mx.where(res_sum > 1e-12, res, p_row)
-                            log_dist = mx.where(chosen > 0, mx.log(chosen), -mx.inf)
-                            bonus_tok = mx.random.categorical(log_dist)
+                    if sparse_p is not None:
+                        p_idx, p_val, _, exact_flag = sparse_p
+                        verify_fn = (
+                            block_verify_sparse
+                            if self._use_block_verify
+                            else leviathan_verify_sparse
+                        )
+                        acc_idx, bonus_tok = verify_fn(
+                            proposals[0], p_idx, p_val, q_probs, rng=rng
+                        )
+                        run_leviathan = True
+                if not run_leviathan:
+                    dense_res = _run_dense_verify(logits)
+                    if dense_res is not None:
+                        acc_idx, bonus_tok = dense_res
                         run_leviathan = True
             if run_leviathan:
-                mx.eval(acc_idx, bonus_tok)
+                if exact_flag is not None:
+                    mx.eval(acc_idx, bonus_tok, exact_flag)
+                    if not bool(exact_flag.item()):
+                        with mx.stream(generation_stream):
+                            dense_res = _run_dense_verify(logits)
+                        if dense_res is not None:
+                            acc_idx, bonus_tok = dense_res
+                            mx.eval(acc_idx, bonus_tok)
+                else:
+                    mx.eval(acc_idx, bonus_tok)
                 accepted = int(acc_idx.item())
                 bonus = int(bonus_tok.item())
                 new_tokens = draft_list[:accepted]

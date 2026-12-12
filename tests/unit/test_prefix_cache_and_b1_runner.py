@@ -2973,6 +2973,65 @@ def test_gemma4_t1_fused_experts_matches_upstream_and_leaves_t4_unchanged(hidden
         assert max_d <= 4 * bf16_ulp, f"T={seq_len}: max|diff| {max_d:.3g} > 4 bf16 ulps ({4 * bf16_ulp:.3g})"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("with_recurrent", [False, True], ids=["kv", "recurrent"])
+def test_b1_runner_mid_prefill_abort_preserves_completed_chunks(with_recurrent):
+    """Aborting mid-prefill persists the last completed chunk into PrefixCacheStore
+    so a subsequent request sharing that prefix reuses the already-computed KV."""
+    model, _ = _make_toy_vlm(vocab_size=32, window_size=64, with_recurrent=with_recurrent)
+    apc = _make_fake_apc()
+    prompt = list(range(1, 25))  # 24 tokens
+    input_ids = mx.array([prompt], dtype=mx.int32)
+    raw_inputs = {"input_ids": input_ids}
+
+    # prefill_step_size=8 -> chunks at 8, 16; cancel_after=1 lets chunk 1 (8 tokens) finish,
+    # then aborts before chunk 2 (16 tokens).
+    abort = _AbortSignal(cancel_after=1)
+    chunks_aborted = list(
+        b1_runner.generate_b1(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=input_ids,
+            raw_inputs=raw_inputs,
+            sampler=None,
+            processors=[],
+            stop_tokens=(),
+            max_tokens=4,
+            greedy=True,
+            abort_event=abort,
+            prefill_step_size=8,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert chunks_aborted == []
+
+    # Second request with the same prefix (different tail) must restore those 8 tokens!
+    prompt2 = prompt[:12] + [28, 29, 30, 31]
+    input_ids2 = mx.array([prompt2], dtype=mx.int32)
+    chunks2 = list(
+        b1_runner.generate_b1(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=input_ids2,
+            raw_inputs={"input_ids": input_ids2},
+            sampler=None,
+            processors=[],
+            stop_tokens=(),
+            max_tokens=2,
+            greedy=True,
+            prefill_step_size=8,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert chunks2
+    cache_report = next(c.cache for c in chunks2 if c.cache is not None)
+    assert cache_report.outcome == "reused"
+    assert cache_report.cached_tokens >= 8
+
+
+
 
 
 

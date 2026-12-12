@@ -2,14 +2,102 @@
 """Shared streaming utilities used by api.py and messages_api.py."""
 
 import asyncio
+import inspect
 import logging
+import os
 import threading
+import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import AsyncGenerator
 
 import anyio
 from fastapi import Request
+
+# Default threshold before an in-flight worker step with zero progress/chunks
+# is reported as stalled on /health. Override with HEYLOOK_WORKER_STALL_SECONDS
+# (<= 0 disables stall reporting).
+DEFAULT_WORKER_STALL_SECONDS = 300.0
+
+
+def strip_traceback(exc: BaseException) -> BaseException:
+    """Drop Python traceback frames so failed worker steps cannot pin GPU arrays.
+
+    After an OOM or Metal failure on an MLX worker thread, retaining the stack
+    frames on the exception keeps local ``mx.array`` activations and KV caches
+    alive in unified memory until the exception is garbage-collected.
+    """
+    return exc.with_traceback(None)
+
+
+class _WorkerStallMonitor:
+    """Track elapsed time of in-flight pinned-worker steps for /health stall checks.
+
+    Idle time is never a stall: when no worker step is active,
+    ``seconds_since_step()`` returns ``0.0``. Active steps refresh their clock
+    whenever a chunk finishes or prefill progress advances.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[int, float] = {}
+        self._next_id = 0
+
+    def begin(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            token = self._next_id
+            self._next_id += 1
+            self._active[token] = now
+            return token
+
+    def heartbeat(self, token: int) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if token in self._active:
+                self._active[token] = now
+
+    def end(self, token: int) -> None:
+        with self._lock:
+            self._active.pop(token, None)
+
+    def seconds_since_step(self) -> float:
+        now = time.monotonic()
+        with self._lock:
+            if not self._active:
+                return 0.0
+            oldest = min(self._active.values())
+        return max(0.0, now - oldest)
+
+    def reset(self) -> None:
+        """Clear tracked steps (for tests)."""
+        with self._lock:
+            self._active.clear()
+
+
+_stall_monitor = _WorkerStallMonitor()
+
+
+def seconds_since_worker_step() -> float:
+    """Seconds elapsed since the oldest active worker step last made progress (0.0 while idle)."""
+    return _stall_monitor.seconds_since_step()
+
+
+def is_worker_stalled(threshold_seconds: float | None = None) -> bool:
+    """Whether an active worker step has been silent past the stall threshold."""
+    if threshold_seconds is None:
+        raw = os.environ.get("HEYLOOK_WORKER_STALL_SECONDS", "").strip()
+        if raw:
+            try:
+                threshold_seconds = float(raw)
+            except ValueError:
+                threshold_seconds = DEFAULT_WORKER_STALL_SECONDS
+        else:
+            threshold_seconds = DEFAULT_WORKER_STALL_SECONDS
+    if threshold_seconds <= 0.0:
+        return False
+    return _stall_monitor.seconds_since_step() >= threshold_seconds
 
 
 class _PinnedExecutorPool:
@@ -96,11 +184,15 @@ async def run_on_pinned_worker(fn, *, abort_event=None):
     loop = asyncio.get_running_loop()
     gen_executor = _executor_pool.acquire()
     worker_idle = threading.Event()
+    step_token = _stall_monitor.begin()
 
     def _run():
         try:
             return fn()
+        except BaseException as exc:
+            raise strip_traceback(exc) from None
         finally:
+            _stall_monitor.end(step_token)
             worker_idle.set()
 
     fut = loop.run_in_executor(gen_executor, _run)
@@ -113,6 +205,7 @@ async def run_on_pinned_worker(fn, *, abort_event=None):
             await _await_worker_shielded(fut, timeout=30)
         raise
     finally:
+        _stall_monitor.end(step_token)
         if worker_idle.is_set():
             _executor_pool.release(gen_executor)
         else:
@@ -171,32 +264,62 @@ def control_frame(chunk) -> str | None:
     return None
 
 
-async def async_generator_with_abort(
+def _finalize_unstarted_gen(sync_gen, abort_event, started: list[bool], log_prefix: str) -> None:
+    """Clean up a sync generator if its wrapping async generator was GC'd before starting.
+
+    An async generator that is created and dropped before its first ``__anext__``
+    never enters its ``try/finally`` block. Setting ``abort_event`` and closing
+    ``sync_gen`` ensures locks/resources are never leaked on abandoned streams.
+    """
+    if started[0]:
+        return
+    if abort_event is not None and not abort_event.is_set():
+        try:
+            abort_event.set()
+        except Exception:
+            pass
+    close_fn = getattr(sync_gen, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        state = inspect.getgeneratorstate(sync_gen) if inspect.isgenerator(sync_gen) else None
+    except Exception:
+        state = None
+    if state == inspect.GEN_CLOSED:
+        return
+    if state == inspect.GEN_CREATED or state is None:
+        try:
+            close_fn()
+        except Exception:
+            logging.debug("%sUnstarted generator finalize close failed", log_prefix, exc_info=True)
+        return
+    # Already-suspended generator: close on a pooled worker thread, never on GC thread.
+    gen_executor = _executor_pool.acquire()
+
+    def _close_and_release():
+        try:
+            close_fn()
+        except Exception:
+            logging.debug("%sUnstarted suspended generator close failed", log_prefix, exc_info=True)
+        finally:
+            _executor_pool.release(gen_executor)
+
+    try:
+        gen_executor.submit(_close_and_release)
+    except Exception:
+        _executor_pool.release(gen_executor)
+
+
+async def _async_generator_with_abort_impl(
     sync_gen,
     http_request: Request | None,
     abort_event,
+    *,
     log_prefix: str = "",
     abort_on_disconnect: bool = True,
+    started: list[bool],
 ) -> AsyncGenerator:
-    """Wrap a synchronous generator for async iteration with client disconnect detection.
-
-    Yields chunks from *sync_gen* via a thread-pool executor. While waiting for
-    the next chunk it polls ``http_request.is_disconnected()`` and, if the
-    client has gone away, sets *abort_event* so the provider can stop early.
-
-    Args:
-        sync_gen: Synchronous generator (e.g. from provider.create_chat_completion).
-        http_request: The Starlette request, used for disconnect detection (may be None).
-        abort_event: A ``threading.Event`` from the provider (may be None).
-        log_prefix: Label used in log messages (e.g. "[API]" or "[MESSAGES]").
-        abort_on_disconnect: Stop generating when the client goes away.
-            TRUE for the stateless wire (/v1/messages):
-            nothing is persisted there, so a disconnected client means the
-            work has nowhere to go. FALSE for the conversation-generate saga,
-            which persists server-side -- there a disconnect is a tab switch,
-            not an abandonment, and killing the run threw away the answer the
-            user came back for. Keepalives are emitted either way.
-    """
+    started[0] = True
     loop = asyncio.get_event_loop()
 
     def get_next():
@@ -204,6 +327,8 @@ async def async_generator_with_abort(
             return next(sync_gen)
         except StopIteration:
             return None
+        except BaseException as exc:
+            raise strip_traceback(exc) from None
 
     # Drive the whole generation on ONE dedicated thread. The default executor
     # is a multi-thread pool, so successive next() calls could otherwise run on
@@ -221,8 +346,10 @@ async def async_generator_with_abort(
     last_progress = None
 
     exhausted = False
+    step_token = _stall_monitor.begin()
     try:
         while True:
+            _stall_monitor.heartbeat(step_token)
             chunk_future = loop.run_in_executor(gen_executor, get_next)
 
             if http_request and abort_event:
@@ -246,6 +373,7 @@ async def async_generator_with_abort(
                         # the keepalive clock restarts from it.
                         last_progress = progress
                         last_keepalive = now
+                        _stall_monitor.heartbeat(step_token)
                         yield PrefillProgress(*progress)
                     elif (now - last_keepalive) >= KEEPALIVE_INTERVAL_S:
                         # Silence wherever it falls: a long prefill, or a decode
@@ -261,12 +389,14 @@ async def async_generator_with_abort(
                     await asyncio.wait({chunk_future}, timeout=0.1)
 
             chunk = await chunk_future
+            _stall_monitor.heartbeat(step_token)
             if chunk is None:
                 exhausted = True
                 break
             last_keepalive = loop.time()
             yield chunk
     finally:
+        _stall_monitor.end(step_token)
         # Signal abort when exiting before natural exhaustion (for example when
         # Starlette/AnyIO cancels the streaming task while next() is in flight),
         # and shield close_future from an already-cancelled AnyIO CancelScope so
@@ -292,3 +422,45 @@ async def async_generator_with_abort(
             else:
                 logging.warning(f"{log_prefix}Generator close timed out; quarantining its worker (kept alive, never reused)")
                 _executor_pool.quarantine(gen_executor)
+
+
+def async_generator_with_abort(
+    sync_gen,
+    http_request: Request | None,
+    abort_event,
+    log_prefix: str = "",
+    abort_on_disconnect: bool = True,
+) -> AsyncGenerator:
+    """Wrap a synchronous generator for async iteration with client disconnect detection.
+
+    Yields chunks from *sync_gen* via a thread-pool executor. While waiting for
+    the next chunk it polls ``http_request.is_disconnected()`` and, if the
+    client has gone away, sets *abort_event* so the provider can stop early.
+    Registers a ``weakref.finalize`` guard so an async generator that is created
+    and garbage-collected before its first ``__anext__`` still signals abort and
+    closes *sync_gen*.
+
+    Args:
+        sync_gen: Synchronous generator (e.g. from provider.create_chat_completion).
+        http_request: The Starlette request, used for disconnect detection (may be None).
+        abort_event: A ``threading.Event`` from the provider (may be None).
+        log_prefix: Label used in log messages (e.g. "[API]" or "[MESSAGES]").
+        abort_on_disconnect: Stop generating when the client goes away.
+            TRUE for the stateless wire (/v1/messages):
+            nothing is persisted there, so a disconnected client means the
+            work has nowhere to go. FALSE for the conversation-generate saga,
+            which persists server-side -- there a disconnect is a tab switch,
+            not an abandonment, and killing the run threw away the answer the
+            user came back for. Keepalives are emitted either way.
+    """
+    started = [False]
+    agen = _async_generator_with_abort_impl(
+        sync_gen,
+        http_request,
+        abort_event,
+        log_prefix=log_prefix,
+        abort_on_disconnect=abort_on_disconnect,
+        started=started,
+    )
+    weakref.finalize(agen, _finalize_unstarted_gen, sync_gen, abort_event, started, log_prefix)
+    return agen

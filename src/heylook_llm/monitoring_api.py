@@ -6,7 +6,7 @@ through get_metrics_collector()."""
 import threading
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from heylook_llm.auth import require_admin_token
 from heylook_llm.config import (
@@ -16,6 +16,7 @@ from heylook_llm.config import (
 )
 from heylook_llm.perf_collector import get_perf_collector
 from heylook_llm.router import ModelRouter
+from heylook_llm.streaming_utils import is_worker_stalled
 from heylook_llm.system_metrics import SystemMetricsCollector
 
 monitoring_router = APIRouter(tags=["Monitoring"])
@@ -25,17 +26,20 @@ monitoring_router = APIRouter(tags=["Monitoring"])
     "/health",
     summary="Health Check",
     description=(
-        "Unauthenticated liveness check returning only `{\"status\": \"ok\"}`. "
-        "Discloses no version, hardware, configuration, or model information."
+        "Unauthenticated liveness check returning only `{\"status\": \"ok\"}` "
+        "(or HTTP 503 `{\"status\": \"stalled\"}` when an active generation worker "
+        "has stalled). Discloses no version, hardware, configuration, or model information."
     ),
 )
 async def health_check():
+    if is_worker_stalled():
+        return JSONResponse({"status": "stalled"}, status_code=503)
     return {"status": "ok"}
 
 
 @monitoring_router.head("/health", include_in_schema=False)
 async def health_check_head():
-    return Response(status_code=200)
+    return Response(status_code=503 if is_worker_stalled() else 200)
 
 
 # The system metrics collector: created on first use, shared by the metrics

@@ -651,6 +651,10 @@ def generate_b1(
     draft_prefiller: Optional[StatefulDrafterPrefiller] = None
     dflash_prefiller: Optional[DFlashPrefiller] = None
     spec_session: Optional[Any] = None
+    prefill_cached = 0
+    prefill_pos = 0
+    snapped_stops: set[int] = set()
+    prefill_gen_kwargs: dict[str, Any] = {}
 
     phase_criteria = thinking_budget or end_thinking_criteria
     if (
@@ -1048,6 +1052,9 @@ def generate_b1(
 
             report_progress = getattr(abort_event, "set_prefill_progress", None)
             pos = cached
+            prefill_cached = cached
+            prefill_pos = cached
+            prefill_gen_kwargs = gen_kwargs
             chunk_draft_kw: dict[str, Any] = (
                 {"capture_layer_ids": list(dflash_prefiller.target_layer_ids)}
                 if dflash_prefiller is not None
@@ -1114,9 +1121,11 @@ def generate_b1(
                         rope_deltas=_rope_deltas_for_prefix(lm, gen_kwargs, stop_pos, n),
                         **snap_drafter_kw,
                     )
+                    snapped_stops.add(stop_pos)
                 else:
                     mx.async_eval([c.state for c in prompt_cache])
                 pos = stop_pos
+                prefill_pos = pos
                 if report_progress is not None:
                     report_progress(pos - cached, rem_len)
 
@@ -1132,7 +1141,11 @@ def generate_b1(
             final_ids = suffix_ids[:, final_rel:]
             final_embeds = suffix_embeds[:, final_rel:]
 
-            if has_recurrent and b1_cache is not None and tail_len >= 2:
+            # Skip the redundant N-1 snapshot when a turn-boundary checkpoint
+            # already snapped within 16 tokens of N (avoids a 3rd prefill pass
+            # and a duplicate recurrent state snapshot).
+            skip_near_n_minus_1 = pos in snapped_stops and tail_len <= 16 and pos >= 32
+            if has_recurrent and b1_cache is not None and tail_len >= 2 and not skip_near_n_minus_1:
                 # ArraysCache cannot trim back after running token N; snapshot N-1 first.
                 pre_ids = final_ids[:, :-1]
                 pre_embeds = final_embeds[:, :-1]
@@ -1542,6 +1555,43 @@ def generate_b1(
                     post_eval_extras.append(drafter_post_kw["drafter_last_hidden"])
 
                 full_salt = salt_plan.full_salt if salt_plan is not None else 0
+                if (
+                    aborted
+                    and prompt_cache
+                    and prefill_pos > prefill_cached
+                    and prefill_pos < n
+                    and prefill_pos not in snapped_stops
+                    and _uniform_cache_offset(prompt_cache) == prefill_pos
+                ):
+                    abort_eval_extras: list[Any] = []
+                    abort_drafter_kw: dict[str, Any] = {}
+                    if dflash_prefiller is not None:
+                        abort_eval_extras = dflash_prefiller.eval_extras()
+                        abort_drafter_kw = dflash_prefiller.cache_snapshot_args()
+                    elif draft_prefiller is not None and draft_prefiller.enabled:
+                        abort_eval_extras = [
+                            c.state for c in draft_prefiller.draft._cache
+                        ]
+                        if draft_prefiller.pending_prev_hidden is not None:
+                            abort_eval_extras.append(
+                                draft_prefiller.pending_prev_hidden
+                            )
+                        abort_drafter_kw = draft_prefiller.cache_snapshot_args()
+                    mx.eval([c.state for c in prompt_cache], *abort_eval_extras)
+                    b1_cache.store(
+                        prompt_list[:prefill_pos],
+                        prompt_cache,
+                        extra_hash=(
+                            salt_plan.salt_for_len(prefill_pos)
+                            if salt_plan is not None
+                            else 0
+                        ),
+                        trim_tail=0,
+                        rope_deltas=_rope_deltas_for_prefix(
+                            lm, prefill_gen_kwargs, prefill_pos, n
+                        ),
+                        **abort_drafter_kw,
+                    )
                 if not has_recurrent and prompt_cache:
                     cur_off = _uniform_cache_offset(prompt_cache)
                     if cur_off is not None and cur_off >= n:

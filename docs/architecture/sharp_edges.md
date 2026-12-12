@@ -3072,3 +3072,26 @@ and applies the exact inclusive `|i - j| <= 512` local-window mask on
 or single fixed `shape` bundles). Run `scripts/build_ane_embeddings.py` with
 `uv run --script` (never `uv run --python 3.12` inside the project) so its
 PEP 723 Python 3.12 environment never touches the repo's `.venv`.
+
+## Next-turn recurrent checkpoints vs redundant `N - 1` prefill splits (`v2.0.422`)
+
+Adding a template-probed next-turn checkpoint (`turn_checkpoints.next_turn_checkpoint_positions`,
+`common_prefix - 1`) on hybrid recurrent models (`Qwen3.5`, `Qwen4`) lands a few
+tokens before `N` (right before `<|im_start|>assistant\n<think>\n`). Without a
+near-end guard in `b1_runner.py`, prefill runs three forwards instead of two and
+stores two recurrent snapshots (`turn_pos` and `N - 1`) for one turn, regressing
+short-prompt TTFT and peak memory (`ab_Qwen3.5-0.8B-MLX-8bit_20261212-173728.json`).
+Skipping the redundant `N - 1` snapshot whenever `pos in snapped_stops and tail_len <= 16 and pos >= 32`
+keeps prefill at two forwards and one snapshot while preserving the exact
+next-turn boundary (`ab_Qwen3.5-0.8B-MLX-8bit_20261212-173900.json`).
+
+## Qwen4 PLE hash constants fail-loud load guard (`v2.0.422`)
+
+`qwen4_exp` checkpoints derive `layer_multipliers`, `ngram_heads_vocab_sizes`,
+and `ngram_heads_offsets` from `config.seed` (default `1234`) and
+`ngram_vocab_size_base`, but `mlx-vlm` overwrites those buffers during weight
+load without checking agreement against the config. `ple_guard.verify_qwen4_ple_constants`
+runs right after `MLXProvider` loads a non-diffusion model and raises `ValueError`
+if any loaded PLE buffer diverges from the config rebuild, preventing silent
+wrong-row n-gram lookups on misconfigured community repacks.
+

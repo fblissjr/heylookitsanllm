@@ -636,6 +636,33 @@ class UnifiedTextStrategy:
             (_resolve_enable_thinking(effective_request), effective_request.get("reasoning_effort")),
             lambda msgs: self._render_template(msgs, tokenizer, processor, model, effective_request),
             processor)
+        if not request.warm_only and not request.is_continuation():
+            from ..tool_calling import prepare_tool_choice_policy
+            from .common.turn_checkpoints import next_turn_checkpoint_positions
+
+            prompt_list = input_ids.reshape(-1).tolist()
+            prepared_msgs, active_tools = prepare_tool_choice_policy(
+                self._prepare_messages(request.messages),
+                request.tools,
+                request.tool_choice,
+            )
+
+            def _tokenize_probe(rendered):
+                if not isinstance(rendered, str):
+                    return list(rendered)
+                return vlm_prepare_inputs(processor, prompts=rendered)["input_ids"].reshape(-1).tolist()
+
+            turn_positions = next_turn_checkpoint_positions(
+                prepared_msgs,
+                prompt_list,
+                lambda msgs: self._render_template(
+                    msgs, tokenizer, processor, model, effective_request,
+                    continuing=False, resume_thinking=None, tools=active_tools,
+                ),
+                _tokenize_probe,
+            )
+            if turn_positions:
+                shared = [*shared, *(prompt_list[:p] for p in turn_positions)]
         yield from vlm_engine.generate(
             model=model, processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),
@@ -1595,6 +1622,9 @@ class MLXProvider(BaseProvider):
                 )
 
             if not self.is_diffusion:
+                from .common.ple_guard import verify_qwen4_ple_constants
+
+                verify_qwen4_ple_constants(self.model)
                 from mlx_vlm import apc as _apc
                 self._apc = vlm_engine.make_apc_manager()
                 self._apc_mode = _apc.APCCoordinator(
