@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.420] - 2026-12-12
+
+Expanded `EmbeddingGemma 2` CoreML Vision ANE aspect-ratio buckets to 10 static shapes covering 16:9 widescreen and 9:16 portrait (`scripts/build_ane_embeddings.py`, `scripts/embedding_ane_parity_probe.py`, `docs/api_integration.md`, `tests/unit/test_coreai_embeddings.py`).
+- **10-bucket Vision ANE (`scripts/build_ane_embeddings.py`):** added exact `Gemma4ImageProcessorPil`-matched 16:9 (`384x720`, `576x1056`) and 9:16 (`720x384`, `1056x576`) shapes alongside existing 4:3/3:2, 1:1, and 3:4/2:3 buckets, raised `max_grid` from `64` to `72` (`1056 / 16 = 66` patches), and recompiled `EmbeddingGemma2VisionANE.mlmodelc` (`100%` ANE residency via `MLComputePlan`).
+- **Parity probe, tests & docs (`scripts/embedding_ane_parity_probe.py`, `tests/unit/test_coreai_embeddings.py`, `docs/api_integration.md`):** added `image_16_9_280tok`, `image_16_9_vt140`, and `image_9_16_280tok` cases to the live ANE vs. MLX-BF16 parity probe, verified 10-shape `VisionANE` metadata maps cleanly to `vision_tokens == [140, 280]`, and updated `docs/api_integration.md` §10.
+- **Verification:** `uv run pytest tests/unit/test_coreai_embeddings.py tests/unit/test_embeddings.py tests/contract/test_embeddings.py -v` (`46/46` passed); live `scripts/embedding_ane_parity_probe.py` against `embeddinggemma-2-ane` vs `embeddinggemma-2-MLX-BF16` passed `16/16` cases (all 16:9/9:16 cases `>= 0.9985` cosine, live placeholder guard `HTTP 400`).
+
 ## [2.0.419] - 2026-12-12
 
 Per-model sampler defaults parity, `thinking.budget_tokens: 0` explicit uncap sentinel, and server-first preset sync/resolve API (`src/heylook_llm/config.py`, `src/heylook_llm/samplers.py`, `src/heylook_llm/capabilities.py`, `src/heylook_llm/schema/messages.py`, `src/heylook_llm/db.py`, `src/heylook_llm/preset_api.py`, `src/heylook_llm/preset_sync.py`, `src/heylook_llm/preset_io.py`, `src/heylook_llm/cli.py`, `src/heylook_llm/data/presets/creative-*.md`, `frontend/js/{api,preset-io,settings}.js`, `frontend/core/ui/settings-panel.js`, `frontend/applets/presets/{index.js,presets.css}`, `docs/{api_integration,frontend_v3_spec,sampling_and_steering_recipes}.md`, `docs/wiki/{backend_core,frontend_core}.md`, unit/contract/E2E tests).

@@ -1098,13 +1098,14 @@ the generation route answers.
 Pass `vision_tokens` (e.g. `140` or `280` on `coreai-ane`, or `[70, 140, 280, 560, 1120]`
 on MLX `EmbeddingGemma 2`; check `engine.embedding.vision_tokens`) to pin the
 per-image soft-token budget across runtimes or resolutions; unsupported values
-return `400`. Note that `coreai-ane` compiles 6 static Vision aspect buckets
-(`480x672`, `672x480`, `528x528` for `140`; `672x960`, `960x672`, `768x768` for
-`280`), whereas MLX resizes to arbitrary 48 px-aligned aspect ratios: non-bucket
-aspects (such as 16:9 widescreen or tall `9:19.5` phone screenshots) stretch to
-the nearest ANE bucket (`~0.970–0.987` cosine vs MLX, compared with `0.994+` on
-bucket-matched aspects), so key heterogeneous indices by runtime or normalize
-extreme aspect ratios when cross-runtime failover matters.
+return `400`. Note that `coreai-ane` compiles 10 static Vision aspect buckets
+(`384x720`, `480x672`, `528x528`, `672x480`, `720x384` for `140`; `576x1056`,
+`672x960`, `768x768`, `960x672`, `1056x576` for `280` — covering 16:9 widescreen,
+4:3/3:2, 1:1, 3:4/2:3, and 9:16 portrait), whereas MLX resizes to arbitrary
+48 px-aligned aspect ratios: extreme non-bucket ratios (such as ultrawide `21:9`
+or tall `9:19.5` phone screenshots) stretch to the nearest ANE bucket, so key
+heterogeneous indices by runtime or normalize extreme aspect ratios when
+cross-runtime failover matters.
 Omit `prompt_name` for no prefix. On `EmbeddingGemma 2`, `task:` prompt names
 (`SearchQuery`, `Document`, `Classification`, `Clustering`, `SentenceSimilarity`,
 etc.) belong on **text-only** items; omit `prompt_name` on single-media items and

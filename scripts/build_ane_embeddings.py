@@ -40,12 +40,18 @@ from pathlib import Path
 from typing import Sequence
 
 VISION_RESOLUTION_BUCKETS: list[tuple[int, int]] = [
-    (480, 672),
-    (672, 480),
-    (528, 528),
-    (672, 960),
-    (960, 672),
-    (768, 768),
+    # Compact (<=140 soft-token tier)
+    (384, 720),   # 8x15 = 120 soft tokens (16:9 widescreen, matches Gemma4ImageProcessorPil)
+    (480, 672),   # 10x14 = 140 soft tokens (4:3 / 3:2 landscape)
+    (528, 528),   # 11x11 = 121 soft tokens (1:1 square)
+    (672, 480),   # 14x10 = 140 soft tokens (3:4 / 2:3 portrait)
+    (720, 384),   # 15x8 = 120 soft tokens (9:16 portrait, matches Gemma4ImageProcessorPil)
+    # Large (<=280 soft-token tier)
+    (576, 1056),  # 12x22 = 264 soft tokens (16:9 widescreen, matches Gemma4ImageProcessorPil)
+    (672, 960),   # 14x20 = 280 soft tokens (4:3 / 3:2 landscape)
+    (768, 768),   # 16x16 = 256 soft tokens (1:1 square)
+    (960, 672),   # 20x14 = 280 soft tokens (3:4 / 2:3 portrait)
+    (1056, 576),  # 22x12 = 264 soft tokens (9:16 portrait, matches Gemma4ImageProcessorPil)
 ]
 
 DEFAULT_TEXT_SEQUENCE_BUCKETS: list[int] = [128, 256, 512, 1024, 2048]
@@ -250,7 +256,7 @@ def export_vision_tower(checkpoint_dir: Path, state: dict, out_dir: Path, compil
     rope_theta = float(vcfg.get("rope_parameters", {}).get("rope_theta", 100.0))
 
     ANESafeRMSNorm = make_ane_safe_rms_norm_cls(torch, nn)
-    max_grid = 64
+    max_grid = 72  # Covers up to 1152x1152 (max bucket edge is 1056 -> 66 patches)
     cos_1d, sin_1d = precompute_2d_axial_rope(torch, max_grid=max_grid, head_dim=head_dim, base=rope_theta)
 
     class VisionAttention(nn.Module):

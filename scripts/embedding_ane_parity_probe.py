@@ -274,6 +274,55 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "image_16_9_280tok",
+            "modality": "image",
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": _make_synthetic_jpeg_b64(1280, 720, seed=3),
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "image_16_9_vt140",
+            "modality": "image",
+            "vision_tokens": 140,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": _make_synthetic_jpeg_b64(1280, 720, seed=3),
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "name": "image_9_16_280tok",
+            "modality": "image",
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": _make_synthetic_jpeg_b64(720, 1280, seed=4),
+                        },
+                    }
+                ]
+            },
+        },
+        {
             "name": "audio_short_1s",
             "modality": "audio",
             "item": {

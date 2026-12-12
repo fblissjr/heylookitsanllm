@@ -126,6 +126,20 @@ def test_embedding_info_distinguishes_standalone_ane_vs_mlx_checkpoint(tmp_path:
     assert is_coreai_embedding_dir(ane_dir) is True
     assert is_coreai_embedding_dir(mlx_dir) is False
 
+    # 10-shape VisionANE metadata (including 16:9 / 9:16 buckets) maps cleanly to [140, 280]
+    (ane_dir / "coreml" / "EmbeddingGemma2VisionANE.mlmodelc" / "metadata.json").write_text(
+        json.dumps([{
+            "inputSchema": [{
+                "name": "pixels",
+                "enumeratedShapes": json.dumps([
+                    [1, 3, 384, 720], [1, 3, 480, 672], [1, 3, 528, 528], [1, 3, 672, 480], [1, 3, 720, 384],
+                    [1, 3, 576, 1056], [1, 3, 672, 960], [1, 3, 768, 768], [1, 3, 960, 672], [1, 3, 1056, 576],
+                ]),
+            }]
+        }]),
+        encoding="utf-8",
+    )
+
     ane_info = embedding_info("mlx", {"model_path": str(ane_dir)})
     assert ane_info is not None
     assert is_coreai_embedding(ane_info) is True
@@ -583,6 +597,20 @@ def test_tier2_vision_tokens_audio_windows_and_oom_503_on_ane(tmp_path: Path):
     )
     no_audio_dir = _make_fake_ane_embedding_bundle(
         tmp_path, "embeddinggemma-2-ane-no-audio", with_audio=False
+    )
+
+    # 10-shape VisionANE metadata (including 16:9 / 9:16 buckets) maps cleanly to [140, 280]
+    (ane_dir / "coreml" / "EmbeddingGemma2VisionANE.mlmodelc" / "metadata.json").write_text(
+        json.dumps([{
+            "inputSchema": [{
+                "name": "pixels",
+                "enumeratedShapes": json.dumps([
+                    [1, 3, 384, 720], [1, 3, 480, 672], [1, 3, 528, 528], [1, 3, 672, 480], [1, 3, 720, 384],
+                    [1, 3, 576, 1056], [1, 3, 672, 960], [1, 3, 768, 768], [1, 3, 960, 672], [1, 3, 1056, 576],
+                ]),
+            }]
+        }]),
+        encoding="utf-8",
     )
 
     ane_info = embedding_info("mlx", {"model_path": str(ane_dir)})
