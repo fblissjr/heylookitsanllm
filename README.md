@@ -1,6 +1,6 @@
 # Hey Look, It's an LLM
 
-Last updated: 2026-12-08
+Last updated: 2026-12-13
 
 <p align="center">
   <a href="assets/heylookitsanllm.jpeg">
@@ -121,17 +121,25 @@ the backend API contract).
 ```bash
 git clone https://github.com/fblissjr/heylookitsanllm
 cd heylookitsanllm
-uv sync    # one step -- full runtime + dev tooling, no extras to remember
-
-# point it at your models: add a watch folder to heylook.toml ([scan].folders)
-# or on the Models page; everything under it is served with no entry
-
-heylookllm --log-level INFO             # serves API + UI on :8000
+uv run scripts/setup.py                 # interactive onboarding (config, uv sync, presets, optional builds)
+uv run heylookllm --log-level INFO      # serves API + UI on :8000
 ```
+
+`scripts/setup.py` runs before `.venv` exists: it checks the machine's RAM and
+Metal working set, writes an override-only `heylook.toml`, runs `uv sync`,
+seeds the bundled starter presets, optionally stages MLX/GGUF builds or
+installs the background service (offering to install or print commands for any
+missing build prerequisites), and reports discovered models, paired drafters,
+and RAM fit. Non-interactive form:
+`uv run scripts/setup.py --models-dir /path/to/models --yes` (or `--check` for a
+read-only preflight).
+
+Manual setup works the same way (`uv sync`, point `[scan].folders` in
+`heylook.toml` at your models directory, and run `uv run heylookllm`).
 
 Then open `http://localhost:8000/`.
 
-Run it as a background service with `heylookllm service install`
+Run it as a background service with `uv run heylookllm service install`
 (`status|start|stop|restart|uninstall`; `--host 0.0.0.0` for LAN).
 
 ### Adding models
