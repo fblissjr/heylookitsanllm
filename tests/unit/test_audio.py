@@ -2385,3 +2385,204 @@ class TestAudioCapabilityTruthfulness:
             eff_top_k=50,
             eff_top_p=1.0,
         ) == (0.9, 50, 1.0)
+
+
+class TestSpeakerEmbedConditioning:
+    """Pure-NumPy pre-ECAPA-TDNN conditioning and multi-segment averaging."""
+
+    def test_condition_trims_edge_silence_removes_dc_and_normalizes_rms(self):
+        from heylook_llm.audio_runtime import _condition_speaker_embed_audio
+
+        sr = 24000
+        lead = np.zeros(int(1.2 * sr), dtype=np.float32)
+        t = np.linspace(0.0, 2.0, int(2.0 * sr), endpoint=False, dtype=np.float32)
+        # Quiet -34 dBFS speech with realistic mic DC bias across the clip
+        speech = (0.02 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        trail = np.zeros(int(1.2 * sr), dtype=np.float32)
+        raw = (np.concatenate([lead, speech, trail]) + 0.05).astype(np.float32)
+
+        out = _condition_speaker_embed_audio(raw, sr)
+        # Edge silence trimmed (4.4 s raw -> ~2.2 s with 100 ms pads)
+        assert int(1.9 * sr) <= out.size <= int(2.4 * sr)
+        # DC offset removed
+        assert abs(float(np.mean(out))) < 0.01
+        # Quiet speech boosted toward -18 dBFS (~0.125) without clipping
+        rms = float(np.sqrt(np.mean(out * out)))
+        assert 0.09 <= rms <= 0.14
+        assert float(np.max(np.abs(out))) <= 0.891
+
+    def test_condition_respects_peak_ceiling_and_leaves_silence_untouched(self):
+        from heylook_llm.audio_runtime import _condition_speaker_embed_audio
+
+        sr = 24000
+        # Hot speech with peak 0.99 -> attenuated to stay <= 0.89
+        t = np.linspace(0.0, 2.0, int(2.0 * sr), endpoint=False, dtype=np.float32)
+        hot = (0.99 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+        out_hot = _condition_speaker_embed_audio(hot, sr)
+        assert float(np.max(np.abs(out_hot))) <= 0.891
+        assert 0.11 <= float(np.sqrt(np.mean(out_hot * out_hot))) <= 0.14
+
+        # Pure near-silence must not be amplified into loud hiss
+        quiet_noise = np.full(int(2.0 * sr), 1e-5, dtype=np.float32)
+        out_quiet = _condition_speaker_embed_audio(quiet_noise, sr)
+        assert float(np.max(np.abs(out_quiet))) < 1e-3
+
+        # Short (<1.0 s) clip is normalized without collapsing length
+        short_t = np.linspace(0.0, 0.5, int(0.5 * sr), endpoint=False, dtype=np.float32)
+        short = (0.04 * np.sin(2.0 * np.pi * 240.0 * short_t)).astype(np.float32)
+        out_short = _condition_speaker_embed_audio(short, sr)
+        assert out_short.size == short.size
+        assert 0.10 <= float(np.sqrt(np.mean(out_short * out_short))) <= 0.14
+
+    def test_split_segments_single_pass_short_and_overlapping_long(self):
+        from heylook_llm.audio_runtime import _split_speaker_embed_segments
+
+        sr = 24000
+        # <= 8 s -> single full-clip pass
+        t6 = np.linspace(0.0, 6.0, int(6.0 * sr), endpoint=False, dtype=np.float32)
+        clip6 = (0.15 * np.sin(2.0 * np.pi * 220.0 * t6)).astype(np.float32)
+        segs6 = _split_speaker_embed_segments(clip6, sr)
+        assert len(segs6) == 1
+        assert segs6[0].size == clip6.size
+
+        # 14 s continuous -> multiple overlapping 6 s segments
+        t14 = np.linspace(0.0, 14.0, int(14.0 * sr), endpoint=False, dtype=np.float32)
+        clip14 = (0.15 * np.sin(2.0 * np.pi * 220.0 * t14)).astype(np.float32)
+        segs14 = _split_speaker_embed_segments(clip14, sr)
+        assert 2 <= len(segs14) <= 6
+        assert all(s.size == int(6.0 * sr) for s in segs14)
+
+        # 40 s continuous -> capped at max_segments=6
+        t40 = np.linspace(0.0, 40.0, int(40.0 * sr), endpoint=False, dtype=np.float32)
+        clip40 = (0.15 * np.sin(2.0 * np.pi * 220.0 * t40)).astype(np.float32)
+        segs40 = _split_speaker_embed_segments(clip40, sr)
+        assert len(segs40) == 6
+
+        # Clip with a long silent middle drops mostly-silent windows
+        t4 = np.linspace(0.0, 4.0, int(4.0 * sr), endpoint=False, dtype=np.float32)
+        voice = (0.15 * np.sin(2.0 * np.pi * 220.0 * t4)).astype(np.float32)
+        silence = np.zeros(int(12.0 * sr), dtype=np.float32)
+        sparse = np.concatenate([voice, silence, voice])
+        segs_sparse = _split_speaker_embed_segments(sparse, sr)
+        assert 1 <= len(segs_sparse) < 4
+
+    def test_custom_voice_speaker_embed_conditions_and_averages_long_clip(self, monkeypatch):
+        mx = pytest.importorskip("mlx.core")
+        if not mx.metal.is_available():
+            pytest.skip("Metal GPU required")
+        import mlx.nn as nn
+        from types import SimpleNamespace
+        from heylook_llm.audio_runtime import bind_qwen3_tts_runtime
+
+        sr = 24000
+        seen_segments: list[np.ndarray] = []
+
+        class _StubModel:
+            sample_rate = sr
+            supported_speakers = ["ryan"]
+            speaker_encoder = object()
+
+            def __init__(self):
+                emb = nn.Embedding(16, 4)
+                emb.weight = mx.full((16, 4), 2.0, dtype=mx.float32)  # row norm = 4.0
+                self.talker = SimpleNamespace(
+                    get_input_embeddings=lambda: emb,
+                    get_text_embeddings=lambda: emb,
+                    text_projection=lambda x: x,
+                    make_cache=lambda: [],
+                    model=SimpleNamespace(layers=[]),
+                    code_predictor=None,
+                )
+                self.speech_tokenizer = SimpleNamespace(decoder=SimpleNamespace())
+                self.tokenizer = SimpleNamespace(encode=lambda s: [1, 2, 3, 4])
+                self.config = SimpleNamespace(
+                    tts_model_type="custom_voice",
+                    tts_model_size="1b7",
+                    tts_bos_token_id=1,
+                    tts_eos_token_id=2,
+                    tts_pad_token_id=3,
+                    talker_config=SimpleNamespace(
+                        num_code_groups=16,
+                        vocab_size=16,
+                        codec_eos_token_id=15,
+                        codec_pad_id=0,
+                        codec_bos_id=1,
+                        codec_nothink_id=2,
+                        codec_think_id=3,
+                        codec_think_bos_id=4,
+                        codec_think_eos_id=5,
+                        spk_id={"ryan": [6]},
+                        codec_language_id={},
+                        spk_is_dialect={},
+                    ),
+                )
+
+            def _decode_chunk(self, *a, **kw):
+                raise NotImplementedError
+
+            def _generate_icl(self, *a, **kw):
+                raise NotImplementedError
+
+            def _prepare_icl_generation_inputs(self, *a, **kw):
+                raise NotImplementedError
+
+            def _resolve_generation_options(self, *a, **kw):
+                return {}
+
+            def _sample_token(self, *a, **kw):
+                raise NotImplementedError
+
+            def extract_speaker_embedding(self, audio_mx):
+                arr = np.asarray(audio_mx, dtype=np.float32)
+                seen_segments.append(arr)
+                # Return distinct unit-ish vectors per segment so averaging is observable
+                idx = len(seen_segments)
+                vec = np.array([1.0, float(idx), 0.0, 0.0], dtype=np.float32)
+                return mx.array(vec[None, :], dtype=mx.float32)
+
+            def generate(self, *a, **kw):
+                raise NotImplementedError
+
+        # Patch mlx_audio.utils.load_audio so we pass numpy arrays directly
+        import mlx_audio.utils as mlx_audio_utils
+
+        monkeypatch.setattr(mlx_audio_utils, "load_audio", lambda src, sample_rate=sr: mx.array(src, dtype=mx.float32))
+
+        m = _StubModel()
+        info = bind_qwen3_tts_runtime(m)
+        assert info["applied"] is True
+        assert info["speaker_embed_cache"] is True
+        assert info["target_speaker_norm"] == 4.0
+
+        # Quiet 14 s clip with 1.5 s leading/trailing silence -> trimmed to ~14.2 s,
+        # normalized toward -18 dBFS, and split into multiple 6 s segments.
+        t14 = np.linspace(0.0, 14.0, int(14.0 * sr), endpoint=False, dtype=np.float32)
+        padded_long = np.concatenate([
+            np.zeros(int(1.5 * sr), dtype=np.float32),
+            (0.02 * np.sin(2.0 * np.pi * 220.0 * t14)).astype(np.float32),
+            np.zeros(int(1.5 * sr), dtype=np.float32),
+        ])
+
+        # Exercise _get_or_prepare_custom_voice_speaker_embed via the bound closure
+        spk_fn = m._heylook_generate_custom_voice_cached.__closure__
+        # Call the helper directly from the closure cell
+        prep_fn = next(
+            c.cell_contents
+            for c in spk_fn
+            if callable(c.cell_contents)
+            and getattr(c.cell_contents, "__name__", "") == "_get_or_prepare_custom_voice_speaker_embed"
+        )
+        spk_emb, token, _meta, hit = prep_fn(
+            ref_audio_src=padded_long,
+            speaker_cache_key=("bytes", "long_test"),
+        )
+        assert hit is False
+        assert token.startswith("clone:")
+        assert len(seen_segments) >= 2
+        # Every segment passed to ECAPA-TDNN was conditioned toward -18 dBFS
+        for seg in seen_segments:
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            assert 0.09 <= rms <= 0.14
+        # Final embedding is rescaled onto the A1a speaker shell (norm = 4.0)
+        final_norm = float(mx.linalg.norm(spk_emb.astype(mx.float32)).item())
+        assert abs(final_norm - 4.0) < 1e-3

@@ -1358,6 +1358,138 @@ def _resolve_subtalker_sampling(
     return sub_temp, sub_top_k, sub_top_p
 
 
+def _condition_speaker_embed_audio(audio: Any, sample_rate: int) -> Any:
+    """Trim leading/trailing silence and RMS-normalize active speech for ECAPA-TDNN.
+
+    Pure-NumPy conditioning applied only before ``speaker_encoder`` extraction on
+    ``CustomVoice`` ``x_vector_only`` cloning (``Base`` ICL keeps the untouched
+    reference waveform for vocoder priming). Removes DC offset, trims edge
+    silence when the active span stays >= 1.0 s, and normalizes active speech
+    toward -18 dBFS with a -1 dBFS peak ceiling and +20 dB gain cap so quiet
+    clips land in the ECAPA filterbank's trained energy range without boosting
+    pure silence into hiss.
+    """
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim > 1:
+        if arr.ndim == 2 and arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            arr = arr.mean(axis=0, dtype=np.float32)
+        else:
+            arr = arr.mean(axis=-1, dtype=np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+
+    frame_len = max(1, int(round(sample_rate * 0.025)))
+    n_frames = arr.size // frame_len
+    if n_frames < 4:
+        arr = arr - float(np.mean(arr))
+        rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+        peak = float(np.max(np.abs(arr)))
+        if rms >= 0.002 and peak > 0.0:
+            gain = min(0.125 / rms, 10.0, 0.89 / peak)
+            return (arr * gain).astype(np.float32, copy=False)
+        return arr.astype(np.float32, copy=False)
+
+    # Compute per-frame AC RMS so zero-padded edges around a DC-biased speech
+    # segment stay silent instead of inheriting a global mean shift.
+    frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_ac = frames - np.mean(frames, axis=1, keepdims=True)
+    frame_rms = np.sqrt(np.mean(frame_ac * frame_ac, axis=1) + 1e-12)
+    peak_rms = float(np.max(frame_rms))
+    if peak_rms < 1e-4:
+        return (arr - float(np.mean(arr))).astype(np.float32, copy=False)
+
+    noise_floor = float(np.percentile(frame_rms, 15))
+    active_thresh = min(peak_rms * 0.5, max(noise_floor * 2.5, peak_rms * 0.12))
+    active_mask = frame_rms >= active_thresh
+    active_idx = np.flatnonzero(active_mask)
+
+    min_keep = int(round(sample_rate * 1.0))
+    kept = arr
+    kept_rms = frame_rms
+    kept_active_mask = active_mask
+    if active_idx.size > 0 and arr.size > min_keep:
+        start_f = max(0, int(active_idx[0]) - 4)
+        end_f = min(n_frames, int(active_idx[-1]) + 5)
+        start_s = start_f * frame_len
+        end_s = min(arr.size, end_f * frame_len)
+        if end_s - start_s >= min_keep:
+            kept = arr[start_s:end_s]
+            kept_rms = frame_rms[start_f:end_f]
+            kept_active_mask = active_mask[start_f:end_f]
+
+    kept = kept - float(np.mean(kept))
+
+    if np.any(kept_active_mask):
+        active_rms = float(np.sqrt(np.mean(kept_rms[kept_active_mask] ** 2) + 1e-12))
+    else:
+        active_rms = float(np.sqrt(np.mean(kept * kept) + 1e-12))
+
+    peak = float(np.max(np.abs(kept)))
+    if active_rms >= 0.002 and peak > 0.0:
+        gain = min(0.125 / active_rms, 10.0, 0.89 / peak)
+        kept = (kept * gain).astype(np.float32, copy=False)
+    else:
+        kept = kept.astype(np.float32, copy=False)
+    return kept
+
+
+def _split_speaker_embed_segments(
+    audio_np: Any,
+    sample_rate: int,
+    *,
+    long_clip_s: float = 8.0,
+    seg_s: float = 6.0,
+    hop_s: float = 4.0,
+    max_segments: int = 6,
+    min_active_ratio: float = 0.25,
+) -> list[Any]:
+    """Split conditioned clips > ``long_clip_s`` into overlapping speech segments.
+
+    Clips <= ``long_clip_s`` run as a single ECAPA-TDNN pass. Longer clips are
+    windowed into up to ``max_segments`` overlapping ``seg_s`` spans covering the
+    full recording, dropping mostly-silent windows so averaging their unit
+    embeddings stabilizes vocal timbre across pitch/intonation variation.
+    """
+    import numpy as np
+
+    arr = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+    if sample_rate <= 0 or arr.size <= int(round(sample_rate * long_clip_s)):
+        return [arr]
+
+    seg_len = max(1, int(round(sample_rate * seg_s)))
+    hop_len = max(1, int(round(sample_rate * hop_s)))
+    if arr.size <= seg_len:
+        return [arr]
+
+    starts = list(range(0, arr.size - seg_len + 1, hop_len))
+    last_start = arr.size - seg_len
+    if not starts or (last_start - starts[-1]) >= seg_len // 2:
+        starts.append(last_start)
+
+    if len(starts) > max_segments:
+        picks = np.linspace(0, len(starts) - 1, max_segments, dtype=int)
+        starts = [starts[int(i)] for i in picks]
+
+    frame_len = max(1, int(round(sample_rate * 0.025)))
+    overall_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+    seg_thresh = max(0.008, overall_rms * 0.25)
+
+    kept: list[Any] = []
+    for st in starts:
+        seg = arr[st : st + seg_len]
+        nf = seg.size // frame_len
+        if nf == 0:
+            continue
+        f_rms = np.sqrt(np.mean(seg[: nf * frame_len].reshape(nf, frame_len) ** 2, axis=1) + 1e-12)
+        if float(np.mean(f_rms >= seg_thresh)) >= min_active_ratio:
+            kept.append(seg)
+
+    return kept if kept else [arr]
+
+
 # Every name the Qwen3-TTS overlay below reads directly off the model, plus the
 # ICL entry points and `generate` that identify a Qwen3-TTS Model (the worker's
 # stock fallback calls `generate`). If upstream mlx-audio renames or removes one,
@@ -1637,7 +1769,26 @@ def bind_qwen3_tts_runtime(
             voice_token = ""
 
         ref_audio_mx = load_audio(ref_audio_src, sample_rate=model.sample_rate)
-        raw_emb = model.extract_speaker_embedding(ref_audio_mx).astype(mx.float32)
+        cond_np = _condition_speaker_embed_audio(ref_audio_mx, int(model.sample_rate))
+        segments = _split_speaker_embed_segments(cond_np, int(model.sample_rate))
+        if len(segments) == 1:
+            raw_emb = model.extract_speaker_embedding(
+                mx.array(segments[0], dtype=mx.float32)
+            ).astype(mx.float32)
+        else:
+            unit_embs = []
+            seg_norms = []
+            for seg in segments:
+                emb = model.extract_speaker_embedding(
+                    mx.array(seg, dtype=mx.float32)
+                ).astype(mx.float32)
+                emb_norm = mx.linalg.norm(emb, axis=-1, keepdims=True)
+                seg_norms.append(emb_norm)
+                unit_embs.append(emb / mx.maximum(emb_norm, 1e-6))
+            avg_unit = mx.mean(mx.stack(unit_embs, axis=0), axis=0)
+            avg_norm = mx.linalg.norm(avg_unit, axis=-1, keepdims=True)
+            mean_seg_norm = mx.mean(mx.stack(seg_norms, axis=0), axis=0)
+            raw_emb = avg_unit * (mean_seg_norm / mx.maximum(avg_norm, 1e-6))
         if target_speaker_norm is not None and target_speaker_norm > 0.0:
             raw_norm = mx.linalg.norm(raw_emb, axis=-1, keepdims=True)
             scaled_emb = raw_emb * (float(target_speaker_norm) / mx.maximum(raw_norm, 1e-6))

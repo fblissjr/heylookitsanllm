@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.426] - 2026-12-13
+
+Pre-ECAPA-TDNN reference audio conditioning and multi-segment embedding averaging for `CustomVoice` `x_vector_only` voice cloning (`src/heylook_llm/audio_runtime.py`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`).
+- **Pre-ECAPA conditioning (`audio_runtime.py`):** added `_condition_speaker_embed_audio` and `_split_speaker_embed_segments` inside `_get_or_prepare_custom_voice_speaker_embed` so `CustomVoice` `x_vector_only` cloning removes leading/trailing silence (via per-frame AC RMS with `100 ms` pads, preserving clips `< 1.0 s`), strips DC offset, and normalizes active speech toward `-18 dBFS` under a `-1 dBFS` peak ceiling and `+20 dB` gain cap (leaving dead silence un-amplified). Clips `> 8 s` are split into up to `6` overlapping `6 s` active-speech segments whose L2-normalized ECAPA-TDNN embeddings are averaged before the `A1a` radial shell rescale (`target_speaker_norm`). `Base` ICL raw waveforms and vocoder priming remain untouched.
+- **Verification:** `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`68/68`, including edge-silence trimming, DC removal, peak-ceiling & near-silence guards, short vs. long multi-segment splitting, and end-to-end `bind_qwen3_tts_runtime` `CustomVoice` speaker-embed averaging + `A1a` shell norm); full `uv run pytest tests/unit/ tests/contract/ -q` on Metal plus `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and `scripts/vendor_frontend.py --verify`. Uncovered: live checkpoint `tests/smoke/` audio arm and `tests/e2e/run.mjs`.
+
 ## [2.0.425] - 2026-12-13
 
 Decoupled Code Predictor (`subtalker_*`) sampling knobs and Talker `top_k` on `POST /v1/audio/speech` (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/{audio_api,audio_router,audio_worker,audio_runtime}.py`, `docs/{frontend_v3_spec,api_integration}.md`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`).
