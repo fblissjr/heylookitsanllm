@@ -1286,10 +1286,14 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
   `TalkerPrefixCache` warm (`X-Audio-Voice-Cache: prefix_hit`) without
   `instruct` prefix misses (auto-damping when stacked with non-empty `instruct`).
   Optional bounded `language`, `temperature` (`0.05..2.0`), `top_p`
-  (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), and `streaming_interval`
-  (`0.08..2.0` s). Both prosody-steered and unsteered `CustomVoice` /
-  `VoiceDesign` runs enforce a text-scaled `max_tokens` EOS guardrail
-  (v2.0.373 / v2.0.375) so short clauses do not hang or stretch past speech end.
+  (`0.05..1.0`), `repetition_penalty` (`1.0..3.0`), `streaming_interval`
+  (`0.08..2.0` s), and `seed` (strict integer `0..4294967294`; omit for a fresh
+  random draw on each request, or set an integer for reproducible synthesis
+  using stateless per-request RNG keys without mutating global RNG state or
+  invalidating voice/prefix caches). Both prosody-steered and unsteered
+  `CustomVoice` / `VoiceDesign` runs enforce a text-scaled `max_tokens` EOS
+  guardrail (v2.0.373 / v2.0.375) so short clauses do not hang or stretch past
+  speech end.
 - **Barge-in cancellation**: closing the stream or calling
   `DELETE /v1/requests/{id}` stops synthesis between codec frames.
 

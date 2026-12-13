@@ -517,6 +517,7 @@ class AudioRouter:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
+        seed: Optional[int] = None,
     ) -> tuple[dict[str, Any], AsyncIterator[tuple[str, Any]]]:
         """Connect to the worker, read the initial audio header, and return
         ``(header_meta, event_stream)`` yielding ``("chunk", bytes)`` and
@@ -546,6 +547,7 @@ class AudioRouter:
                 "temperature": temperature,
                 "top_p": top_p,
                 "repetition_penalty": repetition_penalty,
+                "seed": seed,
             })
             if ref_audio_bytes is not None:
                 await write_frame_async(writer, FRAME_BYTES, ref_audio_bytes)

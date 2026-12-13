@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
+from ..config import SEED_MAX
+
 # Request limits enforced by the validators and published via engine.audio.limits.
 # Derived in one place so discovery and validation never drift apart.
 MAX_STT_AUDIO_BYTES = 32 * 1024 * 1024
@@ -126,6 +128,16 @@ class SpeechRequest(BaseModel):
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=3.0)
     streaming_interval: Optional[float] = Field(default=None, ge=0.08, le=2.0)
+    seed: Optional[StrictInt] = Field(
+        default=None,
+        ge=0,
+        le=SEED_MAX,
+        description=(
+            "Sampling seed, `0` to `4294967294`. Omit for a fresh random draw on each "
+            "request; pass an integer for reproducible synthesis without mutating global "
+            "RNG state or invalidating voice/prefix caches."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_combinations(self) -> "SpeechRequest":

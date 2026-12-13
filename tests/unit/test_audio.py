@@ -515,6 +515,7 @@ class TestWave1AudioAdditions:
 
     def test_speech_request_bounded_tuning_knobs(self):
         from pydantic import ValidationError
+        from heylook_llm.config import SEED_MAX
         from heylook_llm.schema.audio import SpeechRequest
 
         req = SpeechRequest(
@@ -525,9 +526,15 @@ class TestWave1AudioAdditions:
             top_p=0.95,
             repetition_penalty=1.5,
             streaming_interval=0.08,
+            seed=42,
         )
         assert req.language == "english"
         assert req.streaming_interval == pytest.approx(0.08)
+        assert req.seed == 42
+
+        assert SpeechRequest(model="m", input="hi").seed is None
+        assert SpeechRequest(model="m", input="hi", seed=0).seed == 0
+        assert SpeechRequest(model="m", input="hi", seed=SEED_MAX).seed == SEED_MAX
 
         for bad_kwargs in (
             {"language": "   "},
@@ -537,6 +544,12 @@ class TestWave1AudioAdditions:
             {"repetition_penalty": 0.5},
             {"streaming_interval": 0.02},
             {"streaming_interval": 3.0},
+            {"seed": -1},
+            {"seed": SEED_MAX + 1},
+            {"seed": True},
+            {"seed": False},
+            {"seed": 1.5},
+            {"seed": "42"},
         ):
             with pytest.raises(ValidationError):
                 SpeechRequest(model="m", input="hi", **bad_kwargs)
@@ -1856,3 +1869,400 @@ class TestAudioCapabilityTruthfulness:
         )
         assert ftype == FRAME_ERROR
         assert data["status"] == 503
+
+    def test_worker_uds_forwards_seed_and_preserves_prefix_cache(self):
+        from types import SimpleNamespace
+
+        calls: list[dict] = []
+
+        class _SeedCustomVoiceStub:
+            sample_rate = 24000
+            supported_speakers = ["ryan"]
+            config = SimpleNamespace(tts_model_type="custom_voice", tts_model_size="1b7")
+
+            def __init__(self):
+                self._seen: set[tuple] = set()
+
+            def _heylook_generate_custom_voice_cached(self, **kwargs):
+                calls.append(kwargs)
+                key = (kwargs.get("speaker"), kwargs.get("language"), kwargs.get("instruct"))
+                hit = key in self._seen
+                self._seen.add(key)
+
+                def _gen():
+                    yield SimpleNamespace(audio=np.ones((1920,), dtype=np.float32) * 0.1)
+
+                return hit, _gen()
+
+            def generate(self, **kwargs):
+                raise AssertionError("fallback generate should not be called")
+
+        engine = AudioWorkerEngine()
+        engine._models["cv-seed"] = {
+            "model": _SeedCustomVoiceStub(),
+            "model_path": "/virtual/cv-seed",
+            "kind": "tts",
+            "sample_rate": 24000,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="heylook-cv-seed-") as td:
+            sock_path = os.path.join(td, "w.sock")
+            srv = _AudioUnixServer(sock_path, engine)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                def _call(req_id: str, seed_val):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5.0)
+                        s.connect(sock_path)
+                        send_json_sync(s, FRAME_JSON, {
+                            "op": "speech",
+                            "request_id": req_id,
+                            "model_id": "cv-seed",
+                            "model_path": "/virtual/cv-seed",
+                            "text": "Hello seed.",
+                            "speaker": "ryan",
+                            "language": "English",
+                            "response_format": "pcm",
+                            "stream": True,
+                            "streaming_interval": 0.16,
+                            "seed": seed_val,
+                        })
+                        ft, pl = recv_frame_sync(s)
+                        assert ft == FRAME_JSON
+                        hdr = json.loads(pl)
+                        while True:
+                            ft, pl = recv_frame_sync(s)
+                            if ft == FRAME_DONE:
+                                return hdr, json.loads(pl)
+
+                hdr1, _ = _call("req-seed-1", 42)
+                hdr2, _ = _call("req-seed-2", 99)
+                hdr3, _ = _call("req-seed-3", None)
+                assert hdr1["voice_cache"] == "prefix_miss"
+                assert hdr2["voice_cache"] == "prefix_hit"
+                assert hdr3["voice_cache"] == "prefix_hit"
+                assert [c["seed"] for c in calls] == [42, 99, None]
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_compiled_code_predictor_and_scoped_seed_stateless_on_mlx(self):
+        try:
+            import mlx.core as mx
+            import mlx.nn as nn
+            if not mx.metal.is_available():
+                pytest.skip("Metal GPU not available")
+        except Exception:
+            pytest.skip("MLX Metal runtime not available")
+
+        from types import SimpleNamespace
+        from heylook_llm.audio_runtime import _build_compiled_code_predictor, scoped_mlx_seed
+        from heylook_llm.providers.common.fast_sampling import RequestRNG
+
+        # 1. scoped_mlx_seed reproduces draws for the same seed and restores global RNG exactly.
+        mx.random.seed(98765)
+        expected_global = mx.random.uniform(shape=(4,)).tolist()
+
+        mx.random.seed(98765)
+        with scoped_mlx_seed(123):
+            draw_a = mx.random.uniform(shape=(4,)).tolist()
+        with scoped_mlx_seed(123):
+            draw_b = mx.random.uniform(shape=(4,)).tolist()
+        with scoped_mlx_seed(456):
+            draw_c = mx.random.uniform(shape=(4,)).tolist()
+        global_after = mx.random.uniform(shape=(4,)).tolist()
+
+        assert draw_a == draw_b
+        assert draw_a != draw_c
+        assert global_after == expected_global
+
+        # 2. _build_compiled_code_predictor with rng_key is deterministic, stochastic across
+        #    distinct keys, and never perturbs mx.random.state.
+        hidden = 16
+        vocab = 32
+        num_groups = 4
+        head_dim = 8
+
+        class _TinyAttn:
+            num_heads = 2
+            num_kv_heads = 2
+            head_dim = 8
+            scale = head_dim ** -0.5
+
+            def __init__(self):
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+                self.k_proj = nn.Linear(hidden, hidden, bias=False)
+                self.v_proj = nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
+                self.q_norm = nn.RMSNorm(head_dim)
+                self.k_norm = nn.RMSNorm(head_dim)
+
+        class _TinyLayer:
+            def __init__(self):
+                self.input_layernorm = nn.RMSNorm(hidden)
+                self.post_attention_layernorm = nn.RMSNorm(hidden)
+                self.self_attn = _TinyAttn()
+                self.mlp = nn.Linear(hidden, hidden, bias=False)
+
+        class _TinyRotary:
+            def __call__(self, x, pos):
+                cos = mx.ones((1, pos.shape[1], head_dim), dtype=x.dtype)
+                sin = mx.zeros((1, pos.shape[1], head_dim), dtype=x.dtype)
+                return cos, sin
+
+        talker_emb = nn.Embedding(vocab, hidden)
+        cp = SimpleNamespace(
+            model=SimpleNamespace(
+                layers=[_TinyLayer()],
+                rotary_emb=_TinyRotary(),
+                norm=nn.RMSNorm(hidden),
+            ),
+            codec_embedding=[nn.Embedding(vocab, hidden) for _ in range(num_groups - 1)],
+            lm_head=[nn.Linear(hidden, vocab, bias=False) for _ in range(num_groups - 1)],
+            small_to_mtp_projection=None,
+        )
+        tiny_model = SimpleNamespace(
+            talker=SimpleNamespace(
+                code_predictor=cp,
+                get_input_embeddings=lambda: talker_emb,
+            ),
+            config=SimpleNamespace(talker_config=SimpleNamespace(num_code_groups=num_groups)),
+        )
+        runner = _build_compiled_code_predictor(tiny_model)
+        assert runner is not None
+
+        code_hidden = mx.zeros((1, 1, hidden), dtype=mx.float32)
+        next_tok = mx.array([[3]], dtype=mx.int32)
+
+        mx.random.seed(24680)
+        expected_after_cp = mx.random.uniform(shape=(4,)).tolist()
+
+        mx.random.seed(24680)
+        k_a1 = RequestRNG(77, domain="tts-code").next_key()
+        k_a2 = RequestRNG(77, domain="tts-code").next_key()
+        codes_a1, emb_a1 = runner(code_hidden, next_tok, temperature=1.0, top_k=0, top_p=1.0, rng_key=k_a1)
+        codes_a2, emb_a2 = runner(code_hidden, next_tok, temperature=1.0, top_k=0, top_p=1.0, rng_key=k_a2)
+        mx.eval(codes_a1, emb_a1, codes_a2, emb_a2)
+        assert codes_a1.tolist() == codes_a2.tolist()
+        assert mx.max(mx.abs(emb_a1 - emb_a2)).item() == 0.0
+
+        # Distinct seeds must yield different draws (not stuck greedy) without touching global RNG.
+        distinct_draws = {tuple(codes_a1[0].tolist())}
+        for s in range(1, 12):
+            ks = RequestRNG(s, domain="tts-code").next_key()
+            cs, _ = runner(code_hidden, next_tok, temperature=1.0, top_k=0, top_p=1.0, rng_key=ks)
+            mx.eval(cs)
+            distinct_draws.add(tuple(cs[0].tolist()))
+        assert len(distinct_draws) > 1
+        assert mx.random.uniform(shape=(4,)).tolist() == expected_after_cp
+
+    def test_bind_qwen3_tts_custom_voice_seed_reproducible_and_stateless_on_mlx(self):
+        try:
+            import mlx.core as mx
+            import mlx.nn as nn
+            if not mx.metal.is_available():
+                pytest.skip("Metal GPU not available")
+        except Exception:
+            pytest.skip("MLX Metal runtime not available")
+
+        from types import SimpleNamespace
+        from heylook_llm.audio_runtime import bind_qwen3_tts_runtime
+
+        hidden = 16
+        vocab = 32
+        num_groups = 4
+        head_dim = 8
+        eos_id = 30
+
+        class _TinyCache:
+            def __init__(self):
+                self.keys = None
+                self.values = None
+                self.offset = 0
+
+        class _TinyAttn:
+            num_heads = 2
+            num_kv_heads = 2
+            head_dim = 8
+            scale = head_dim ** -0.5
+
+            def __init__(self):
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+                self.k_proj = nn.Linear(hidden, hidden, bias=False)
+                self.v_proj = nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
+                self.q_norm = nn.RMSNorm(head_dim)
+                self.k_norm = nn.RMSNorm(head_dim)
+
+        class _TinyLayer:
+            def __init__(self):
+                self.input_layernorm = nn.RMSNorm(hidden)
+                self.post_attention_layernorm = nn.RMSNorm(hidden)
+                self.self_attn = _TinyAttn()
+                self.mlp = nn.Linear(hidden, hidden, bias=False)
+
+        class _TinyRotary:
+            def __call__(self, x, pos):
+                return (
+                    mx.ones((1, pos.shape[1], head_dim), dtype=x.dtype),
+                    mx.zeros((1, pos.shape[1], head_dim), dtype=x.dtype),
+                )
+
+        class _TinyTalker:
+            def __init__(self):
+                self._codec_emb = nn.Embedding(vocab, hidden)
+                self._text_emb = nn.Embedding(64, hidden)
+                self.text_projection = lambda x: x
+                self._step = 0
+                self.model = SimpleNamespace(layers=[])
+                self.code_predictor = SimpleNamespace(
+                    model=SimpleNamespace(
+                        layers=[_TinyLayer()],
+                        rotary_emb=_TinyRotary(),
+                        norm=nn.RMSNorm(hidden),
+                    ),
+                    codec_embedding=[nn.Embedding(vocab, hidden) for _ in range(num_groups - 1)],
+                    lm_head=[nn.Linear(hidden, vocab, bias=False) for _ in range(num_groups - 1)],
+                    small_to_mtp_projection=None,
+                )
+
+            def get_input_embeddings(self):
+                return self._codec_emb
+
+            def get_text_embeddings(self):
+                return self._text_emb
+
+            def make_cache(self):
+                return [_TinyCache()]
+
+            def __call__(self, embeds, mask=None, cache=None):
+                b, s, _ = embeds.shape
+                if cache is not None:
+                    c = cache[0]
+                    if c.keys is None:
+                        c.keys = mx.zeros((1, 1, s, 4), dtype=mx.float32)
+                        c.values = mx.zeros((1, 1, s, 4), dtype=mx.float32)
+                    else:
+                        c.keys = mx.concatenate([c.keys, mx.zeros((1, 1, s, 4), dtype=mx.float32)], axis=2)
+                        c.values = mx.concatenate([c.values, mx.zeros((1, 1, s, 4), dtype=mx.float32)], axis=2)
+                    c.offset += s
+                    step_num = c.offset
+                else:
+                    step_num = 0
+                # Flat logits over 0..29, force EOS once decode reaches 4 steps so every run finishes.
+                logits = mx.zeros((b, s, vocab), dtype=mx.float32)
+                if step_num >= 20:
+                    logits = mx.full((b, s, vocab), -1e9, dtype=mx.float32)
+                    logits = mx.put_along_axis(
+                        logits, mx.array([[[eos_id]]], dtype=mx.int32), mx.array([[[10.0]]], dtype=mx.float32), axis=-1
+                    )
+                else:
+                    logits = mx.put_along_axis(
+                        logits, mx.array([[[eos_id]]], dtype=mx.int32), mx.array([[[-1e9]]], dtype=mx.float32), axis=-1
+                    )
+                return logits, embeds
+
+        class _TinyDecoder:
+            def reset_streaming_state(self):
+                pass
+
+            def streaming_step(self, codes_bqt):
+                # Deterministic linear projection of codec codes into waveform samples.
+                return codes_bqt.astype(mx.float32).reshape(1, 1, -1) / float(vocab)
+
+        class _TinyQwen3TTS:
+            sample_rate = 24000
+            supported_speakers = ["ryan"]
+            speaker_encoder = None
+
+            def __init__(self):
+                self.talker = _TinyTalker()
+                self.speech_tokenizer = SimpleNamespace(decoder=_TinyDecoder())
+                self.tokenizer = SimpleNamespace(
+                    encode=lambda s: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+                )
+                self.config = SimpleNamespace(
+                    tts_model_type="custom_voice",
+                    tts_model_size="1b7",
+                    tts_bos_token_id=1,
+                    tts_eos_token_id=2,
+                    tts_pad_token_id=3,
+                    talker_config=SimpleNamespace(
+                        num_code_groups=num_groups,
+                        vocab_size=vocab,
+                        codec_eos_token_id=eos_id,
+                        codec_pad_id=0,
+                        codec_bos_id=1,
+                        codec_nothink_id=2,
+                        codec_think_id=3,
+                        codec_think_bos_id=4,
+                        codec_think_eos_id=5,
+                        spk_id={"ryan": [6]},
+                        codec_language_id={},
+                        spk_is_dialect={},
+                    ),
+                )
+
+            def _decode_chunk(self, codes_all):
+                return codes_all.astype(mx.float32).reshape(-1) / float(vocab)
+
+            def _generate_icl(self, *a, **kw):
+                raise NotImplementedError
+
+            def _prepare_icl_generation_inputs(self, *a, **kw):
+                raise NotImplementedError
+
+            def _resolve_generation_options(self, temperature, max_tokens, top_k, top_p, repetition_penalty):
+                return {
+                    "temperature": 1.0 if temperature is None else float(temperature),
+                    "max_tokens": 16 if max_tokens is None else int(max_tokens),
+                    "top_k": 0 if top_k is None else int(top_k),
+                    "top_p": 1.0 if top_p is None else float(top_p),
+                    "repetition_penalty": 1.0 if repetition_penalty is None else float(repetition_penalty),
+                }
+
+            def _sample_token(self, *a, **kw):
+                raise NotImplementedError
+
+            def extract_speaker_embedding(self, *a, **kw):
+                raise NotImplementedError
+
+            def generate(self, *a, **kw):
+                raise NotImplementedError
+
+        m = _TinyQwen3TTS()
+        bind_info = bind_qwen3_tts_runtime(m)
+        assert bind_info["applied"] is True
+        assert bind_info["compiled_code_predictor"] is True
+
+        def _collect(seed_val):
+            hit, gen = m._heylook_generate_custom_voice_cached(
+                text="Hello world.",
+                speaker="ryan",
+                language="auto",
+                temperature=1.0,
+                top_p=1.0,
+                repetition_penalty=1.0,
+                seed=seed_val,
+                stream=False,
+            )
+            chunks = [np.asarray(res.audio, dtype=np.float32) for res in gen]
+            return hit, np.concatenate(chunks)
+
+        mx.random.seed(13579)
+        expected_global = mx.random.uniform(shape=(4,)).tolist()
+
+        mx.random.seed(13579)
+        hit1, wav_a1 = _collect(42)
+        hit2, wav_a2 = _collect(42)
+        hit3, wav_b = _collect(99)
+        global_after = mx.random.uniform(shape=(4,)).tolist()
+
+        assert hit1 is False
+        assert hit2 is True
+        assert hit3 is True
+        assert wav_a1.size > 0
+        assert np.array_equal(wav_a1, wav_a2)
+        assert not np.array_equal(wav_a1, wav_b)
+        assert global_after == expected_global

@@ -82,6 +82,39 @@ def suppress_per_call_clear_cache() -> Iterator[None]:
         mx.clear_cache = real_clear  # type: ignore[assignment]
 
 
+@contextmanager
+def scoped_mlx_seed(seed: Optional[int]) -> Iterator[None]:
+    """Temporarily seed MLX's thread-local RNG and restore its exact key on exit.
+
+    Used only for the stock ``model.generate(...)`` fallback when a request sets
+    ``seed`` without the Qwen3-TTS stateless overlay. The overlay paths use
+    per-request ``RequestRNG`` keys and never touch ``mx.random.state``.
+    """
+    if seed is None:
+        yield
+        return
+    try:
+        import mlx.core as mx
+    except Exception:
+        yield
+        return
+
+    prev_u64: Optional[int] = None
+    try:
+        prev_key = mx.random.state[0]
+        mx.eval(prev_key)
+        prev_u64 = (int(prev_key[0].item()) << 32) | int(prev_key[1].item())
+    except Exception:
+        prev_u64 = None
+
+    mx.random.seed(int(seed))
+    try:
+        yield
+    finally:
+        if prev_u64 is not None:
+            mx.random.seed(prev_u64)
+
+
 # ---------------------------------------------------------------------------
 # Parakeet-TDT-0.6B-v3 Overlays (BatchNorm fold + BF16 cast + fast TDT decode)
 # ---------------------------------------------------------------------------
@@ -644,9 +677,18 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
         k_rot = mx.concatenate([-k[..., half:], k[..., :half]], axis=-1)
         return (q * cos) + (q_rot * sin), (k * cos) + (k_rot * sin)
 
-    def _get_runner(temperature: float, top_k: int, top_p: float) -> Any:
+    def _get_runner(
+        temperature: float, top_k: int, top_p: float, *, seeded: bool = False
+    ) -> Any:
         greedy = temperature <= 0.0
-        key = (greedy, 0.0 if greedy else round(float(temperature), 6), int(top_k), round(float(top_p), 6))
+        use_seeded = bool(seeded) and not greedy
+        key = (
+            greedy,
+            use_seeded,
+            0.0 if greedy else round(float(temperature), 6),
+            int(top_k),
+            round(float(top_p), 6),
+        )
         fn = compiled_cache.get(key)
         if fn is not None:
             compiled_cache.move_to_end(key)
@@ -657,7 +699,9 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
         eff_top_p = float(top_p)
         use_top_p = 0.0 < eff_top_p < 1.0
 
-        def _predict_impl(code_hidden: Any, next_token: Any) -> tuple[Any, Any]:
+        def _run_steps(
+            code_hidden: Any, next_token: Any, step_keys: Optional[Any]
+        ) -> tuple[Any, Any]:
             code_0_embed = talker_emb(next_token)
             codec_embed_sum = code_0_embed
             code_tokens = [next_token]
@@ -711,8 +755,7 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
                 if greedy:
                     next_code = mx.argmax(step_logits, axis=-1, keepdims=True)
                 else:
-                    # Pure-MLX inline sampling (no nested @mx.compile) so
-                    # mx.random.state advances cleanly inside the compiled graph.
+                    # Pure-MLX inline sampling (no nested @mx.compile).
                     sl = step_logits if eff_temp == 1.0 else (step_logits / eff_temp)
                     if eff_top_k > 0 and eff_top_k < sl.shape[-1]:
                         mask_idx = mx.argpartition(-sl, kth=eff_top_k - 1, axis=-1)[..., eff_top_k:]
@@ -735,7 +778,10 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
                             cumulative_probs, inverse_indices, axis=-1
                         )
                         sl = mx.where(cumulative_probs > 1.0 - eff_top_p, sl, -float("inf"))
-                    next_code = mx.random.categorical(sl)[:, None]
+                    if step_keys is not None:
+                        next_code = mx.random.categorical(sl, key=step_keys[code_idx])[:, None]
+                    else:
+                        next_code = mx.random.categorical(sl)[:, None]
 
                 code_tokens.append(next_code)
                 # Compute codebook embedding once: reused as step (code_idx+1) input and sum.
@@ -746,17 +792,43 @@ def _build_compiled_code_predictor(model: Any) -> Optional[Any]:
             all_codes = mx.concatenate(code_tokens, axis=1)
             return all_codes, codec_embed_sum
 
-        if greedy:
-            compiled_fn = mx.compile(_predict_impl)
+        if use_seeded:
+            def _predict_impl_seeded(
+                code_hidden: Any, next_token: Any, cp_key: Any
+            ) -> tuple[Any, Any]:
+                step_keys = mx.random.split(cp_key, num_groups - 1)
+                return _run_steps(code_hidden, next_token, step_keys)
+
+            compiled_fn = mx.compile(_predict_impl_seeded)
         else:
-            compiled_fn = mx.compile(_predict_impl, inputs=mx.random.state, outputs=mx.random.state)
+            def _predict_impl(code_hidden: Any, next_token: Any) -> tuple[Any, Any]:
+                return _run_steps(code_hidden, next_token, None)
+
+            if greedy:
+                compiled_fn = mx.compile(_predict_impl)
+            else:
+                compiled_fn = mx.compile(
+                    _predict_impl, inputs=mx.random.state, outputs=mx.random.state
+                )
         compiled_cache[key] = compiled_fn
         while len(compiled_cache) > max_variants:
             compiled_cache.popitem(last=False)
         return compiled_fn
 
-    def _run(code_hidden: Any, next_token: Any, *, temperature: float, top_k: int, top_p: float) -> tuple[Any, Any]:
-        return _get_runner(temperature, top_k, top_p)(code_hidden, next_token)
+    def _run(
+        code_hidden: Any,
+        next_token: Any,
+        *,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        rng_key: Optional[Any] = None,
+    ) -> tuple[Any, Any]:
+        if rng_key is not None and temperature > 0.0:
+            return _get_runner(temperature, top_k, top_p, seeded=True)(
+                code_hidden, next_token, rng_key
+            )
+        return _get_runner(temperature, top_k, top_p, seeded=False)(code_hidden, next_token)
 
     return _run
 
@@ -1286,6 +1358,7 @@ def bind_qwen3_tts_runtime(
 
     try:
         import mlx.core as mx
+        from heylook_llm.providers.common.fast_sampling import RequestRNG
         from mlx_audio.lm.sample_utils import apply_top_k, categorical_sampling
         from mlx_audio.tts.models.base import GenerationResult
         from mlx_audio.tts.models.qwen3_tts.qwen3_tts import (
@@ -1335,6 +1408,7 @@ def bind_qwen3_tts_runtime(
         top_p: float,
         repetition_penalty: float,
         generated_tokens: Optional[list[int]],
+        rng_key: Optional[Any] = None,
     ) -> Any:
         step_logits = logits[:, -1, :]
         suppress_idx = model._heylook_suppress_idx
@@ -1366,7 +1440,27 @@ def bind_qwen3_tts_runtime(
         if top_k > 0 and top_k < step_logits.shape[-1]:
             step_logits = apply_top_k(step_logits, top_k)
         step_logits = _apply_probability_filters(step_logits, top_p, 0.0)
+        if rng_key is not None:
+            return mx.random.categorical(step_logits, key=rng_key)[:, None]
         return categorical_sampling(step_logits, 1.0)[:, None]
+
+    def _sample_code_token_seeded(
+        logits: Any,
+        *,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        rng_key: Any,
+    ) -> Any:
+        step_logits = logits[:, -1, :]
+        if temperature <= 0:
+            return mx.argmax(step_logits, axis=-1, keepdims=True)
+        if temperature != 1.0:
+            step_logits = step_logits / temperature
+        if top_k > 0 and top_k < step_logits.shape[-1]:
+            step_logits = apply_top_k(step_logits, top_k)
+        step_logits = _apply_probability_filters(step_logits, top_p, 0.0)
+        return mx.random.categorical(step_logits, key=rng_key)[:, None]
 
     def _predict_remaining_codes(
         code_hidden: Any,
@@ -1376,6 +1470,7 @@ def bind_qwen3_tts_runtime(
         temperature: float,
         top_k: int,
         top_p: float,
+        rng_key: Optional[Any] = None,
     ) -> tuple[Any, Any]:
         if compiled_code_predictor is not None:
             return compiled_code_predictor(
@@ -1384,10 +1479,16 @@ def bind_qwen3_tts_runtime(
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                rng_key=rng_key,
             )
 
         cfg = model.config.talker_config
         code_tokens = [next_token]
+        step_keys = (
+            mx.random.split(rng_key, cfg.num_code_groups - 1)
+            if (rng_key is not None and temperature > 0.0)
+            else None
+        )
         for c in code_cache:
             c.keys = None
             c.values = None
@@ -1405,12 +1506,21 @@ def bind_qwen3_tts_runtime(
                 cache=code_cache,
                 generation_step=code_idx,
             )
-            next_code = model._sample_token(
-                code_logits,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-            )
+            if step_keys is not None:
+                next_code = _sample_code_token_seeded(
+                    code_logits,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    rng_key=step_keys[code_idx],
+                )
+            else:
+                next_code = model._sample_token(
+                    code_logits,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                )
             code_tokens.append(next_code)
         all_codes = mx.concatenate(code_tokens, axis=1)
         codec_embed = model.talker.get_input_embeddings()(next_token)
@@ -1607,6 +1717,7 @@ def bind_qwen3_tts_runtime(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        seed: Optional[int] = None,
         stream: bool = True,
         streaming_interval: float = 0.16,
         first_chunk_frames: int = 1,
@@ -1710,6 +1821,8 @@ def bind_qwen3_tts_runtime(
             code_cache = None if compiled_code_predictor is not None else model.talker.code_predictor.make_cache()
             generated_codes: list[Any] = []
             generated_token_ids: list[int] = []
+            talker_rng = RequestRNG(seed, domain="tts-talker") if seed is not None else None
+            code_rng = RequestRNG(seed, domain="tts-code") if seed is not None else None
             cfg = model.config.talker_config
             eos_id = cfg.codec_eos_token_id
 
@@ -1741,6 +1854,7 @@ def bind_qwen3_tts_runtime(
                     top_p=eff_top_p,
                     repetition_penalty=eff_rep,
                     generated_tokens=(generated_token_ids if generated_token_ids else None),
+                    rng_key=(talker_rng.next_key() if talker_rng is not None else None),
                 )
                 is_eos = next_token[0, 0] == eos_id
                 all_codes, codec_embed = _predict_remaining_codes(
@@ -1750,6 +1864,7 @@ def bind_qwen3_tts_runtime(
                     temperature=eff_temp,
                     top_k=eff_top_k,
                     top_p=eff_top_p,
+                    rng_key=(code_rng.next_key() if code_rng is not None else None),
                 )
                 input_embeds = tts_pad_embed + codec_embed
                 mx.eval(input_embeds, is_eos, all_codes)
@@ -1991,6 +2106,7 @@ def bind_qwen3_tts_runtime(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        seed: Optional[int] = None,
         stream: bool = True,
         streaming_interval: float = 0.16,
         streaming_context_size: int = 25,
@@ -2021,6 +2137,8 @@ def bind_qwen3_tts_runtime(
             code_cache = None if compiled_code_predictor is not None else model.talker.code_predictor.make_cache()
             generated_codes = []
             generated_token_ids = []
+            talker_rng = RequestRNG(seed, domain="tts-talker") if seed is not None else None
+            code_rng = RequestRNG(seed, domain="tts-code") if seed is not None else None
             cfg = model.config.talker_config
             eos_id = cfg.codec_eos_token_id
             trailing_idx = 0
@@ -2046,6 +2164,7 @@ def bind_qwen3_tts_runtime(
                     top_p=eff_top_p,
                     repetition_penalty=eff_rep,
                     generated_tokens=(generated_token_ids if generated_token_ids else None),
+                    rng_key=(talker_rng.next_key() if talker_rng is not None else None),
                 )
                 is_eos = next_token[0, 0] == eos_id
                 all_codes, codec_embed = _predict_remaining_codes(
@@ -2055,6 +2174,7 @@ def bind_qwen3_tts_runtime(
                     temperature=eff_temp,
                     top_k=eff_top_k,
                     top_p=eff_top_p,
+                    rng_key=(code_rng.next_key() if code_rng is not None else None),
                 )
                 if trailing_idx < trailing_text_hidden.shape[1]:
                     text_embed = trailing_text_hidden[:, trailing_idx : trailing_idx + 1, :]

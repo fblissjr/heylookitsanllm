@@ -651,6 +651,7 @@ class AudioWorkerEngine:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
+        seed: Optional[int] = None,
     ) -> None:
         cancel_ev = self._register_cancel(request_id)
         try:
@@ -660,7 +661,7 @@ class AudioWorkerEngine:
 
             logging.debug(
                 "[AUDIO-WORKER] TTS start %s model=%s stream=%s fmt=%s chars=%d speaker=%s "
-                "ref=%s interval=%.2fs lang=%s temp=%s top_p=%s rep=%s",
+                "ref=%s interval=%.2fs lang=%s temp=%s top_p=%s rep=%s seed=%s",
                 request_id,
                 model_id,
                 stream,
@@ -673,6 +674,7 @@ class AudioWorkerEngine:
                 temperature,
                 top_p,
                 repetition_penalty,
+                seed,
             )
 
             t_ref0 = time.perf_counter()
@@ -702,6 +704,7 @@ class AudioWorkerEngine:
                         from heylook_llm.audio_runtime import (
                             make_speaker_embed_key,
                             make_voice_cache_key,
+                            scoped_mlx_seed,
                             suppress_per_call_clear_cache,
                         )
 
@@ -790,6 +793,7 @@ class AudioWorkerEngine:
                                         temperature=temperature,
                                         top_p=top_p,
                                         repetition_penalty=repetition_penalty,
+                                        seed=seed,
                                         stream=stream,
                                         streaming_interval=float(streaming_interval),
                                         first_chunk_frames=1,
@@ -807,6 +811,7 @@ class AudioWorkerEngine:
                                     "temperature": temperature,
                                     "top_p": top_p,
                                     "repetition_penalty": repetition_penalty,
+                                    "seed": seed,
                                     "stream": stream,
                                     "streaming_interval": float(streaming_interval),
                                     "first_chunk_frames": 1,
@@ -822,13 +827,18 @@ class AudioWorkerEngine:
                                 return g
                             return model.generate(**gen_kwargs)
 
+                        # Overlay paths use stateless per-request RequestRNG keys without
+                        # touching global mx.random.state. Only the stock model.generate
+                        # fallback needs a scoped global seed save/restore under _infer_lock.
+                        fallback_seed = seed if not (use_cached_icl or use_cached_custom) else None
+
                         t0 = time.perf_counter()
                         ttfa_ms: Optional[float] = None
                         total_samples = 0
                         chunk_count = 0
                         cancelled = False
 
-                        with suppress_per_call_clear_cache():
+                        with suppress_per_call_clear_cache(), scoped_mlx_seed(fallback_seed):
                             if stream and response_format == "pcm":
                                 # Open generator first so voice/prefix cache state and any
                                 # synchronous validation errors resolve before HTTP 200 headers flush.
@@ -1108,6 +1118,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     temperature=req.get("temperature"),
                     top_p=req.get("top_p"),
                     repetition_penalty=req.get("repetition_penalty"),
+                    seed=req.get("seed"),
                 )
                 return
 

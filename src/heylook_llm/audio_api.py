@@ -445,7 +445,7 @@ async def create_speech(body: SpeechRequest, request: Request):
     effective_language = body.language.strip() if body.language is not None else None
     started = time.perf_counter()
     logger.debug(
-        "[AUDIO] TTS start %s model=%s mode=%s stream=%s fmt=%s chars=%d interval=%.2fs lang=%s",
+        "[AUDIO] TTS start %s model=%s mode=%s stream=%s fmt=%s chars=%d interval=%.2fs lang=%s seed=%s",
         request_id,
         body.model,
         resolved_voice["mode"],
@@ -454,6 +454,7 @@ async def create_speech(body: SpeechRequest, request: Request):
         len(body.input),
         effective_interval,
         effective_language,
+        body.seed,
     )
 
     # Register BEFORE opening the worker stream so DELETE /v1/requests/{id}
@@ -481,6 +482,7 @@ async def create_speech(body: SpeechRequest, request: Request):
             temperature=body.temperature,
             top_p=body.top_p,
             repetition_penalty=body.repetition_penalty,
+            seed=body.seed,
         )
     except AudioWorkerError as exc:
         registry.unregister(request_id, abort)

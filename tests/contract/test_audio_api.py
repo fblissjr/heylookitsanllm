@@ -1019,3 +1019,37 @@ def test_observed_audio_caps_override_sidecar_flags_when_loaded(audio_env):
     assert cv_loaded["engine"]["audio"]["supports_ref_audio"] is False
     assert cv_loaded["engine"]["audio"]["supports_prosody"] is False
     assert cv_loaded["engine"]["audio"]["prosody_axes"] == []
+
+
+def test_speech_seed_forwarded_and_validated(audio_env):
+    from heylook_llm.config import SEED_MAX
+
+    client, stub_audio, _, _ = audio_env
+
+    r_default = client.post(
+        "/v1/audio/speech",
+        json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "Hello."},
+    )
+    assert r_default.status_code == 200, r_default.text
+    assert stub_audio.last_speech_kwargs["seed"] is None
+
+    r_seeded = client.post(
+        "/v1/audio/speech",
+        json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "Hello.", "seed": 42},
+    )
+    assert r_seeded.status_code == 200, r_seeded.text
+    assert stub_audio.last_speech_kwargs["seed"] == 42
+
+    r_max = client.post(
+        "/v1/audio/speech",
+        json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "Hello.", "seed": SEED_MAX},
+    )
+    assert r_max.status_code == 200, r_max.text
+    assert stub_audio.last_speech_kwargs["seed"] == SEED_MAX
+
+    for bad_seed in (-1, SEED_MAX + 1, True, False, 1.5, "42"):
+        r_bad = client.post(
+            "/v1/audio/speech",
+            json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "Hello.", "seed": bad_seed},
+        )
+        assert r_bad.status_code == 422, (bad_seed, r_bad.text)
