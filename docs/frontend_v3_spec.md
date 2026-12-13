@@ -843,9 +843,9 @@ slot, was removed with LLM activation steering in v2.0.403.)
   MLX (v2.0.187): `drafter` (the drafter folder's basename, or null with the reason), `type`
   (the drafter's config.json `model_type`), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
-  `kind == "mtp"`, `presence_penalty` and `repetition_penalty` draft (since v2.0.250) and a
-  thinking budget drafts (since v2.0.223); structured output, logit bias, penalties on non-MTP
-  drafters, and prompts exceeding `draft_max_context` run undrafted and carry no
+  `kind == "mtp"` (since v2.0.250) and `b1_runner` `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
+  thinking budget drafts (since v2.0.223); structured output, logit bias, penalties on other non-MTP
+  drafters (such as `ngram` or `BatchGenerator` `dflash`), and prompts exceeding `draft_max_context` run undrafted and carry no
   `performance.speculative`.
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
   masked-diffusion checkpoint), `request_fields` (the request fields that engine path
