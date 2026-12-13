@@ -665,8 +665,8 @@ class AudioWorkerEngine:
 
             logging.debug(
                 "[AUDIO-WORKER] TTS start %s model=%s stream=%s fmt=%s chars=%d speaker=%s "
-                "ref=%s interval=%.2fs lang=%s temp=%s top_k=%s top_p=%s "
-                "sub_temp=%s sub_top_k=%s sub_top_p=%s rep=%s seed=%s",
+                "ref=%s interval=%.2fs lang=%s instruct_chars=%d prosody=%s prosody_end=%s "
+                "temp=%s top_k=%s top_p=%s sub_temp=%s sub_top_k=%s sub_top_p=%s rep=%s seed=%s",
                 request_id,
                 model_id,
                 stream,
@@ -676,6 +676,9 @@ class AudioWorkerEngine:
                 "inline" if ref_audio_bytes is not None else ("file" if ref_audio_path else "none"),
                 streaming_interval,
                 language,
+                len(instruct) if instruct else 0,
+                prosody,
+                prosody_end,
                 temperature,
                 top_k,
                 top_p,

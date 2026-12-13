@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.427] - 2026-12-13
+
+Surface `instruct_chars`, `prosody`, and `prosody_end` on `DEBUG` TTS start logs (`src/heylook_llm/{audio_api,audio_worker}.py`).
+- **Observability (`audio_api.py`, `audio_worker.py`):** added `instruct_chars`, `prosody`, and `prosody_end` to the `[AUDIO] TTS start` and `[AUDIO-WORKER] TTS start` `DEBUG` log lines so active style/prosody overrides on cloned or built-in voices are immediately visible in server logs without dumping raw text.
+- **Verification:** `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -q` on Metal (`68 passed`), `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/vendor_frontend.py --verify`, and `scripts/guard_stable_channel.sh`.
+
 ## [2.0.426] - 2026-12-13
 
 Pre-ECAPA-TDNN reference audio conditioning and multi-segment embedding averaging for `CustomVoice` `x_vector_only` voice cloning (`src/heylook_llm/audio_runtime.py`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`).

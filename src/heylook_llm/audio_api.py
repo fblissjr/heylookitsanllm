@@ -445,7 +445,8 @@ async def create_speech(body: SpeechRequest, request: Request):
     effective_language = body.language.strip() if body.language is not None else None
     started = time.perf_counter()
     logger.debug(
-        "[AUDIO] TTS start %s model=%s mode=%s stream=%s fmt=%s chars=%d interval=%.2fs lang=%s seed=%s",
+        "[AUDIO] TTS start %s model=%s mode=%s stream=%s fmt=%s chars=%d interval=%.2fs lang=%s "
+        "instruct_chars=%d prosody=%s prosody_end=%s seed=%s",
         request_id,
         body.model,
         resolved_voice["mode"],
@@ -454,6 +455,9 @@ async def create_speech(body: SpeechRequest, request: Request):
         len(body.input),
         effective_interval,
         effective_language,
+        len(body.instruct) if body.instruct else 0,
+        effective_prosody,
+        effective_prosody_end,
         body.seed,
     )
 
