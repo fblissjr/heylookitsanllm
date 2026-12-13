@@ -2,16 +2,18 @@
   "_comment": "Pinning record for the frontend's only external dependencies. The files beside this manifest are npm tarball contents, byte-for-byte. Managed by scripts/vendor_frontend.py -- do not hand-edit either the files or the versions here; they are checked against each other in pre-commit.",
   "packages": {
     "marked": {
-      "version": "18.4.0",
+      "version": "18.4.1",
       "source": "lib/marked.esm.js",
       "dest": "marked.esm.js",
-      "banner_re": "marked v(\\d+\\.\\d+\\.\\d+)"
+      "banner_re": "marked v(\\d+\\.\\d+\\.\\d+)",
+      "sha256": "3a488bed1b0b13e29306b669ce92ad8cbaac56671d755231b3768affb1507e89"
     },
     "dompurify": {
       "version": "3.5.1",
       "source": "dist/purify.es.mjs",
       "dest": "purify.es.mjs",
-      "banner_re": "DOMPurify (\\d+\\.\\d+\\.\\d+)"
+      "banner_re": "DOMPurify (\\d+\\.\\d+\\.\\d+)",
+      "sha256": "28fc777156fb3fcd565e6cd6521743b8928191517ea795c8a86913bfd1c8b8d7"
     }
   }
 }

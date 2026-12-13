@@ -1,6 +1,6 @@
 # scripts/
 
-Last updated: 2026-12-10
+Last updated: 2026-12-13
 
 Standalone developer/ops scripts. All are run with `uv run` (PEP 723 headers
 provision their own deps where noted, so they don't add anything to the project
@@ -36,7 +36,8 @@ would just create churn.
 | `benchmark.py` | HTTP benchmark against a **running** server: TTFT, generation TPS, memory; OpenAI + Messages endpoints, streaming and not. (Uses `rich`, in the dev group.) | `uv run scripts/benchmark.py [--url ...] [--model ...]` |
 | `export_openapi.py` | Exports the OpenAPI spec from the FastAPI app **without** running the server. | `uv run python scripts/export_openapi.py [--format yaml] [-o PATH] [--stats]` |
 | `heylook.py` | **Heylook CLI wrapper** (also exposed as `uv run heylook`). Manages presets (`list`, single/bulk `export` to JSON or Markdown, single/bulk `import` with before/after diff confirmation and combined bulk diff view, `sync` for idempotent manifest/directory/`--bundled` starter-preset sync, and `assist` to revise presets with a local tool-calling model behind diff confirmation). Talks to the running server over HTTP by default and falls back to local SQLite when offline (`--db` forces direct DB). | `uv run heylook presets list\|export\|import\|sync\|assist ...` · `uv run scripts/heylook.py presets ...` |
-| `vendor_frontend.py` | **Vendored frontend dependency manager** (marked, DOMPurify). `--verify` is offline and wired into the git hook; `--check` also reports what npm has published; `--update` installs the latest and rewrites the manifest. Stdlib only and run directly, NOT under `uv run` -- a pre-commit hook must not depend on the venv being synced. See "Vendored frontend libraries" below. | `scripts/vendor_frontend.py [--verify [--staged] \| --check \| --update [--package NAME]]` |
+| `vendor_frontend.py` | **Vendored frontend dependency manager** (marked, DOMPurify). `--verify` is offline (licence banner + full-file SHA-256) and wired into the git hook; `--check` also reports npm latest versions and OSV (GHSA/CVE) security advisories (`--json`, `--fail-on-vuln`, `--fail-on-outdated`, `--strict`); `--update` verifies npm tarball SRI (`dist.integrity` sha512) before extracting, installs the latest, and rewrites `version` + `sha256` in `vendor.json`. Stdlib only and run directly, NOT under `uv run` -- a pre-commit hook must not depend on the venv being synced. See "Vendored frontend libraries" below. | `scripts/vendor_frontend.py [--verify [--staged] \| --check [--json] [--strict] \| --update [--package NAME]]` |
+| `js_security_watch.py` | **Scheduled JS dependency & security advisory watcher** (stdlib only). Audits vendored bundles via `vendor_frontend.py` plus any active non-archive `package.json` manifests against npm and OSV (GHSA/CVE), saves reports/history/alert dedup state under `~/.heylook/js-security-watch/`, optionally sends macOS Notification Center alerts (`--notify`), and manages a user-level macOS `launchd` LaunchAgent (`install`/`status`/`uninstall`, no `sudo`, default daily 09:00). | `scripts/js_security_watch.py [run [--notify] [--strict] \| status \| install [--hour 9] \| uninstall]` |
 | `syntax_check.py` | Fast `ast.parse` sweep over the source tree -- a cheap pre-flight for syntax errors. | `uv run python scripts/syntax_check.py` |
 
 ## Dependencies
@@ -73,25 +74,37 @@ five months.
 keeps it and the files honest:
 
 ```bash
-scripts/vendor_frontend.py --verify    # offline: files vs manifest
-scripts/vendor_frontend.py --check     # ... plus what npm has published
-scripts/vendor_frontend.py --update    # install latest, rewrite manifest
+scripts/vendor_frontend.py --verify    # offline: files vs manifest (banner + sha256)
+scripts/vendor_frontend.py --check     # ... plus npm latest & OSV (GHSA/CVE) advisories
+scripts/vendor_frontend.py --update    # SRI-verified download, install latest, rewrite manifest
 ```
 
-The two halves are split on purpose. **Integrity is offline and fatal** -- two
-file reads and a regex, so the pre-commit hook can run it without a network and
-a mismatch blocks the commit, because the files and the record must never
-disagree. **Staleness needs the network and is only reported** -- an npm outage
-is not a broken repo, so `--check` prints what is behind and still exits 0.
+The two halves are split on purpose. **Integrity is offline and fatal** -- full-file
+SHA-256 plus licence banner check, so the pre-commit hook can run it without a network
+and a mismatch blocks the commit, because the files and the record must never disagree.
+**Staleness and advisories need the network and are reported** -- an npm or OSV outage
+is not a broken repo, so `--check` prints what is behind or affected and still exits 0
+unless `--fail-on-vuln` (exit 2), `--fail-on-outdated` (exit 3), or `--strict` (also
+exit 4 on network error) is passed.
 
-In the hook it runs as `--verify --staged`, reading staged blobs rather than the
-working tree: like `guard_stable_channel.sh`, it judges what is being committed,
-so a dirty checkout cannot block an unrelated commit. The hook itself lives in
-the untracked `.git/hooks/pre-commit.local`; the logic lives here, in the repo.
+In the hook it runs as `--verify --staged`, reading staged blobs (both `vendor.json`
+and the vendored bundles) rather than the working tree: like `guard_stable_channel.sh`,
+it judges what is being committed, so a dirty checkout cannot block an unrelated commit.
+The hook itself lives in the untracked `.git/hooks/pre-commit.local`; the logic lives
+here, in the repo.
+
+**Scheduled watching:** `scripts/js_security_watch.py` wraps `vendor_frontend.py` and
+also scans any active non-archive `package.json` manifests (e.g. `tests/e2e/package.json`)
+for declared dependencies. Run `scripts/js_security_watch.py install` once to register a
+user-space macOS LaunchAgent (`~/Library/LaunchAgents/com.heylook.js-security-watch.plist`,
+default daily at 09:00 local time, no `sudo`) that writes reports and history under
+`~/.heylook/js-security-watch/` and raises a deduplicated macOS notification whenever a
+new CVE/GHSA advisory or newer npm release appears. Inspect with `status` and remove
+with `uninstall`.
 
 **Release step:** run `--check` before a release and name the answer, the same
 way an uncovered `tests/smoke` arm gets named. That is the only thing that will
-tell you a vendored library has moved.
+tell you a vendored library has moved or picked up an advisory.
 
 Bumping is not automatic and should not be. `marked` in particular is a markdown
 parser feeding an incremental renderer, and its majors have carried real
