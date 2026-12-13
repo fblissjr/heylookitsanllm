@@ -2586,3 +2586,126 @@ class TestSpeakerEmbedConditioning:
         # Final embedding is rescaled onto the A1a speaker shell (norm = 4.0)
         final_norm = float(mx.linalg.norm(spk_emb.astype(mx.float32)).item())
         assert abs(final_norm - 4.0) < 1e-3
+
+    def test_base_icl_conditions_speaker_embed_while_leaving_ref_codes_untouched(self, monkeypatch):
+        mx = pytest.importorskip("mlx.core")
+        if not mx.metal.is_available():
+            pytest.skip("Metal GPU required")
+        import mlx.nn as nn
+        from types import SimpleNamespace
+        from heylook_llm.audio_runtime import bind_qwen3_tts_runtime
+
+        sr = 24000
+        seen_spk_segments: list[np.ndarray] = []
+        seen_encode_inputs: list[np.ndarray] = []
+
+        class _StubBaseModel:
+            sample_rate = sr
+            supported_speakers = []
+            speaker_encoder = object()
+
+            def __init__(self):
+                emb = nn.Embedding(16, 4)
+                self.talker = SimpleNamespace(
+                    get_input_embeddings=lambda: emb,
+                    get_text_embeddings=lambda: emb,
+                    text_projection=lambda x: x,
+                    make_cache=lambda: [],
+                    model=SimpleNamespace(layers=[]),
+                    code_predictor=SimpleNamespace(
+                        codec_embedding=[emb for _ in range(15)],
+                        model=None,
+                    ),
+                )
+                self.speech_tokenizer = SimpleNamespace(
+                    encode=self._encode,
+                    decoder=SimpleNamespace(reset_streaming_state=lambda: None),
+                )
+                self.tokenizer = SimpleNamespace(encode=lambda s: [1, 2, 3, 4, 5, 6, 7])
+                self.config = SimpleNamespace(
+                    tts_model_type="base",
+                    tts_model_size="1b7",
+                    tts_bos_token_id=1,
+                    tts_eos_token_id=2,
+                    tts_pad_token_id=3,
+                    talker_config=SimpleNamespace(
+                        num_code_groups=16,
+                        vocab_size=16,
+                        codec_eos_token_id=15,
+                        codec_pad_id=0,
+                        codec_bos_id=1,
+                        codec_nothink_id=2,
+                        codec_think_id=3,
+                        codec_think_bos_id=4,
+                        codec_think_eos_id=5,
+                        spk_id={},
+                        codec_language_id={},
+                        spk_is_dialect={},
+                    ),
+                )
+
+            def _encode(self, ref_in):
+                seen_encode_inputs.append(np.asarray(ref_in, dtype=np.float32))
+                return mx.zeros((1, 16, 4), dtype=mx.int32)
+
+            def _decode_chunk(self, *a, **kw):
+                raise NotImplementedError
+
+            def _generate_icl(self, *a, **kw):
+                raise NotImplementedError
+
+            def _prepare_icl_generation_inputs(self, *a, **kw):
+                raise NotImplementedError
+
+            def _resolve_generation_options(self, *a, **kw):
+                return {}
+
+            def _sample_token(self, *a, **kw):
+                raise NotImplementedError
+
+            def extract_speaker_embedding(self, audio_mx):
+                arr = np.asarray(audio_mx, dtype=np.float32)
+                seen_spk_segments.append(arr)
+                idx = len(seen_spk_segments)
+                vec = np.array([3.0, float(idx), 0.0, 0.0], dtype=np.float32)
+                return mx.array(vec[None, :], dtype=mx.float32)
+
+            def generate(self, *a, **kw):
+                raise NotImplementedError
+
+        import mlx_audio.utils as mlx_audio_utils
+
+        monkeypatch.setattr(mlx_audio_utils, "load_audio", lambda src, sample_rate=sr: mx.array(src, dtype=mx.float32))
+
+        m = _StubBaseModel()
+        info = bind_qwen3_tts_runtime(m)
+        assert info["applied"] is True
+        assert info["target_speaker_norm"] is None
+
+        # Quiet 12 s clip with 1.5 s edge silence
+        t12 = np.linspace(0.0, 12.0, int(12.0 * sr), endpoint=False, dtype=np.float32)
+        raw_padded = np.concatenate([
+            np.zeros(int(1.5 * sr), dtype=np.float32),
+            (0.02 * np.sin(2.0 * np.pi * 220.0 * t12)).astype(np.float32),
+            np.zeros(int(1.5 * sr), dtype=np.float32),
+        ])
+
+        prep_icl = next(
+            c.cell_contents
+            for c in m._heylook_generate_icl_cached.__closure__
+            if callable(c.cell_contents)
+            and getattr(c.cell_contents, "__name__", "") == "_get_or_prepare_icl_voice"
+        )
+        entry, hit = prep_icl(("bytes", "base_long"), raw_padded, "Hello world.", 0)
+        assert hit is False
+        # speech_tokenizer.encode received the EXACT untouched waveform
+        assert len(seen_encode_inputs) == 1
+        assert np.array_equal(seen_encode_inputs[0].reshape(-1), raw_padded)
+        # ECAPA-TDNN received trimmed, RMS-normalized, multi-segment slices
+        assert len(seen_spk_segments) >= 2
+        for seg in seen_spk_segments:
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            assert 0.09 <= rms <= 0.14
+        # Natural ECAPA norm preserved (not collapsed to unit length)
+        spk_norm = float(mx.linalg.norm(entry["speaker_embed"].astype(mx.float32)).item())
+        assert spk_norm > 3.0

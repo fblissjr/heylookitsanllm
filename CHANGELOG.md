@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.428] - 2026-12-13
+
+Share pre-ECAPA-TDNN conditioning & `> 8 s` multi-segment averaging with `Base` ICL's `speaker_embed` branch (`src/heylook_llm/audio_runtime.py`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`).
+- **Shared speaker-embed conditioning (`audio_runtime.py`):** extracted `_extract_conditioned_speaker_embed` inside `bind_qwen3_tts_runtime` so both `CustomVoice` `x_vector_only` and `Base` ICL's `speaker_embed` branch run `_condition_speaker_embed_audio` + `_split_speaker_embed_segments` (preserving natural ECAPA norm on `Base` and applying the `A1a` shell rescale on `CustomVoice`), while leaving `Base` ICL's `speech_tokenizer.encode` (`ref_codes`) and vocoder-priming waveform 100% untouched.
+- **Verification:** `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`69/69`, including `test_base_icl_conditions_speaker_embed_while_leaving_ref_codes_untouched` and `test_qwen3_tts_bind_guard_covers_every_model_read`); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/vendor_frontend.py --verify`, and `scripts/guard_stable_channel.sh`.
+
 ## [2.0.427] - 2026-12-13
 
 Surface `instruct_chars`, `prosody`, and `prosody_end` on `DEBUG` TTS start logs (`src/heylook_llm/{audio_api,audio_worker}.py`).

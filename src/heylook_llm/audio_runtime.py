@@ -1361,13 +1361,13 @@ def _resolve_subtalker_sampling(
 def _condition_speaker_embed_audio(audio: Any, sample_rate: int) -> Any:
     """Trim leading/trailing silence and RMS-normalize active speech for ECAPA-TDNN.
 
-    Pure-NumPy conditioning applied only before ``speaker_encoder`` extraction on
-    ``CustomVoice`` ``x_vector_only`` cloning (``Base`` ICL keeps the untouched
-    reference waveform for vocoder priming). Removes DC offset, trims edge
-    silence when the active span stays >= 1.0 s, and normalizes active speech
-    toward -18 dBFS with a -1 dBFS peak ceiling and +20 dB gain cap so quiet
-    clips land in the ECAPA filterbank's trained energy range without boosting
-    pure silence into hiss.
+    Pure-NumPy conditioning applied only to the waveform copy fed into
+    ``speaker_encoder`` on ``CustomVoice`` ``x_vector_only`` and ``Base`` ICL
+    (``Base`` ICL keeps the untouched reference waveform for ``ref_codes`` and
+    vocoder priming). Removes DC offset, trims edge silence when the active span
+    stays >= 1.0 s, and normalizes active speech toward -18 dBFS with a -1 dBFS
+    peak ceiling and +20 dB gain cap so quiet clips land in the ECAPA
+    filterbank's trained energy range without boosting pure silence into hiss.
     """
     import numpy as np
 
@@ -1746,6 +1746,27 @@ def bind_qwen3_tts_runtime(
         static_embeds_box.update(vals)
         return static_embeds_box
 
+    def _extract_conditioned_speaker_embed(ref_audio_mx: Any) -> Any:
+        cond_np = _condition_speaker_embed_audio(ref_audio_mx, int(model.sample_rate))
+        segments = _split_speaker_embed_segments(cond_np, int(model.sample_rate))
+        if len(segments) == 1:
+            return model.extract_speaker_embedding(
+                mx.array(segments[0], dtype=mx.float32)
+            ).astype(mx.float32)
+        unit_embs = []
+        seg_norms = []
+        for seg in segments:
+            emb = model.extract_speaker_embedding(
+                mx.array(seg, dtype=mx.float32)
+            ).astype(mx.float32)
+            emb_norm = mx.linalg.norm(emb, axis=-1, keepdims=True)
+            seg_norms.append(emb_norm)
+            unit_embs.append(emb / mx.maximum(emb_norm, 1e-6))
+        avg_unit = mx.mean(mx.stack(unit_embs, axis=0), axis=0)
+        avg_norm = mx.linalg.norm(avg_unit, axis=-1, keepdims=True)
+        mean_seg_norm = mx.mean(mx.stack(seg_norms, axis=0), axis=0)
+        return avg_unit * (mean_seg_norm / mx.maximum(avg_norm, 1e-6))
+
     def _get_or_prepare_custom_voice_speaker_embed(
         *,
         ref_audio_src: Any,
@@ -1769,26 +1790,7 @@ def bind_qwen3_tts_runtime(
             voice_token = ""
 
         ref_audio_mx = load_audio(ref_audio_src, sample_rate=model.sample_rate)
-        cond_np = _condition_speaker_embed_audio(ref_audio_mx, int(model.sample_rate))
-        segments = _split_speaker_embed_segments(cond_np, int(model.sample_rate))
-        if len(segments) == 1:
-            raw_emb = model.extract_speaker_embedding(
-                mx.array(segments[0], dtype=mx.float32)
-            ).astype(mx.float32)
-        else:
-            unit_embs = []
-            seg_norms = []
-            for seg in segments:
-                emb = model.extract_speaker_embedding(
-                    mx.array(seg, dtype=mx.float32)
-                ).astype(mx.float32)
-                emb_norm = mx.linalg.norm(emb, axis=-1, keepdims=True)
-                seg_norms.append(emb_norm)
-                unit_embs.append(emb / mx.maximum(emb_norm, 1e-6))
-            avg_unit = mx.mean(mx.stack(unit_embs, axis=0), axis=0)
-            avg_norm = mx.linalg.norm(avg_unit, axis=-1, keepdims=True)
-            mean_seg_norm = mx.mean(mx.stack(seg_norms, axis=0), axis=0)
-            raw_emb = avg_unit * (mean_seg_norm / mx.maximum(avg_norm, 1e-6))
+        raw_emb = _extract_conditioned_speaker_embed(ref_audio_mx)
         if target_speaker_norm is not None and target_speaker_norm > 0.0:
             raw_norm = mx.linalg.norm(raw_emb, axis=-1, keepdims=True)
             scaled_emb = raw_emb * (float(target_speaker_norm) / mx.maximum(raw_norm, 1e-6))
@@ -2223,7 +2225,7 @@ def bind_qwen3_tts_runtime(
 
         speaker_embed = None
         if model.speaker_encoder is not None:
-            speaker_embed = model.extract_speaker_embedding(audio_for_spk)
+            speaker_embed = _extract_conditioned_speaker_embed(audio_for_spk)
 
         mx.eval(ref_text_ids, codec_embed_icl)
         if speaker_embed is not None:
