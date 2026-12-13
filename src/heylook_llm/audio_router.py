@@ -515,7 +515,11 @@ class AudioRouter:
         streaming_interval: float = DEFAULT_TTS_STREAMING_INTERVAL_S,
         language: Optional[str] = None,
         temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        subtalker_temperature: Optional[float] = None,
+        subtalker_top_k: Optional[int] = None,
+        subtalker_top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> tuple[dict[str, Any], AsyncIterator[tuple[str, Any]]]:
@@ -545,7 +549,11 @@ class AudioRouter:
                 "streaming_interval": streaming_interval,
                 "language": language,
                 "temperature": temperature,
+                "top_k": top_k,
                 "top_p": top_p,
+                "subtalker_temperature": subtalker_temperature,
+                "subtalker_top_k": subtalker_top_k,
+                "subtalker_top_p": subtalker_top_p,
                 "repetition_penalty": repetition_penalty,
                 "seed": seed,
             })

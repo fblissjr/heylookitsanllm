@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.425] - 2026-12-13
+
+Decoupled Code Predictor (`subtalker_*`) sampling knobs and Talker `top_k` on `POST /v1/audio/speech` (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/{audio_api,audio_router,audio_worker,audio_runtime}.py`, `docs/{frontend_v3_spec,api_integration}.md`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`).
+- **Wire & worker plumbing (`schema/audio.py`, `audio_api.py`, `audio_router.py`, `audio_worker.py`):** added optional `top_k` (`0..2048`), `subtalker_temperature` (`0.0..2.0`, allowing `0.0` greedy acoustic rendering on codebooks `1..15`), `subtalker_top_k` (`0..2048`), and `subtalker_top_p` (`0.05..1.0`) to `SpeechRequest`, plumbed through `audio_router.py` UDS IPC and `audio_worker.py` into both Qwen3-TTS overlay paths (with `top_k` also forwarded to stock `model.generate`).
+- **Code Predictor precedence (`audio_runtime.py`):** added `_resolve_subtalker_sampling` so each `subtalker_*` parameter resolves cleanly in order: explicit request `subtalker_*` -> explicit request Talker knob (backward-compatible) -> checkpoint `generation_config.json` `subtalker_*` -> resolved Talker fallback, allowing expressive Talker prosody (`temperature ~0.7-0.9`) paired with low/greedy Code Predictor temperature (`0.0-0.4`) for tighter turn-to-turn timbre stability.
+- **Verification:** `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`64/64` passed, including `_resolve_subtalker_sampling` precedence, greedy `subtalker_temperature=0.0` on `bind_qwen3_tts_runtime`, and HTTP `422` validation); `uv run pytest tests/unit/ tests/contract/ -q` on Metal (`2345 passed, 0 failed, 2 subtests passed` after `CURRENT.md` trim); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and `scripts/vendor_frontend.py --verify` clean. Uncovered: live checkpoint `tests/smoke/` audio arm and `tests/e2e/run.mjs`.
+
 ## [2.0.424] - 2026-12-13
 
 Optional stateless per-request `seed` on `POST /v1/audio/speech` (`src/heylook_llm/schema/audio.py`, `src/heylook_llm/{audio_api,audio_router,audio_worker,audio_runtime}.py`, `docs/{frontend_v3_spec,api_integration}.md`, `docs/wiki/providers_architecture.md`, `docs/project/CURRENT.md`, `tests/unit/test_audio.py`, `tests/contract/test_audio_api.py`).

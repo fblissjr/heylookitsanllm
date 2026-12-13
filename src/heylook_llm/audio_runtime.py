@@ -1304,6 +1304,60 @@ def _talker_prosody_step(
             layers[li] = orig_layer
 
 
+def _resolve_subtalker_sampling(
+    generate_config: Optional[dict[str, Any]],
+    *,
+    temperature: Optional[float],
+    top_k: Optional[int],
+    top_p: Optional[float],
+    subtalker_temperature: Optional[float],
+    subtalker_top_k: Optional[int],
+    subtalker_top_p: Optional[float],
+    eff_temp: float,
+    eff_top_k: int,
+    eff_top_p: float,
+) -> tuple[float, int, float]:
+    """Resolve Code Predictor (codebooks 1..15) sampling parameters.
+
+    Precedence per knob:
+      1. Explicit request ``subtalker_*`` (always wins, including ``0.0`` greedy).
+      2. Explicit request Talker knob (preserves legacy callers that set ``temperature``
+         expecting both Talker and Code Predictor to cool together).
+      3. Checkpoint ``generation_config.json`` ``subtalker_*`` value if present.
+      4. Resolved Talker fallback (``eff_temp`` / ``eff_top_k`` / ``eff_top_p``).
+    """
+    cfg = generate_config if isinstance(generate_config, dict) else {}
+
+    if subtalker_temperature is not None:
+        sub_temp = float(subtalker_temperature)
+    elif temperature is not None:
+        sub_temp = float(eff_temp)
+    elif cfg.get("subtalker_temperature") is not None:
+        sub_temp = float(cfg["subtalker_temperature"])
+    else:
+        sub_temp = float(eff_temp)
+
+    if subtalker_top_k is not None:
+        sub_top_k = int(subtalker_top_k)
+    elif top_k is not None:
+        sub_top_k = int(eff_top_k)
+    elif cfg.get("subtalker_top_k") is not None:
+        sub_top_k = int(cfg["subtalker_top_k"])
+    else:
+        sub_top_k = int(eff_top_k)
+
+    if subtalker_top_p is not None:
+        sub_top_p = float(subtalker_top_p)
+    elif top_p is not None:
+        sub_top_p = float(eff_top_p)
+    elif cfg.get("subtalker_top_p") is not None:
+        sub_top_p = float(cfg["subtalker_top_p"])
+    else:
+        sub_top_p = float(eff_top_p)
+
+    return sub_temp, sub_top_k, sub_top_p
+
+
 # Every name the Qwen3-TTS overlay below reads directly off the model, plus the
 # ICL entry points and `generate` that identify a Qwen3-TTS Model (the worker's
 # stock fallback calls `generate`). If upstream mlx-audio renames or removes one,
@@ -1715,6 +1769,9 @@ def bind_qwen3_tts_runtime(
         temperature: Optional[float] = None,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        subtalker_temperature: Optional[float] = None,
+        subtalker_top_k: Optional[int] = None,
+        subtalker_top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
         seed: Optional[int] = None,
@@ -1765,6 +1822,18 @@ def bind_qwen3_tts_runtime(
         eff_top_k = options["top_k"]
         eff_top_p = options["top_p"]
         eff_rep = options["repetition_penalty"]
+        sub_temp, sub_top_k, sub_top_p = _resolve_subtalker_sampling(
+            getattr(model, "generate_config", None),
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            subtalker_temperature=subtalker_temperature,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
+            eff_temp=eff_temp,
+            eff_top_k=eff_top_k,
+            eff_top_p=eff_top_p,
+        )
 
         active_prosody_deltas, active_prosody_end_deltas = _compile_prosody_trajectory_deltas(
             model._heylook_prosody_pack,
@@ -1861,9 +1930,9 @@ def bind_qwen3_tts_runtime(
                     hidden[:, -1:, :],
                     next_token,
                     code_cache,
-                    temperature=eff_temp,
-                    top_k=eff_top_k,
-                    top_p=eff_top_p,
+                    temperature=sub_temp,
+                    top_k=sub_top_k,
+                    top_p=sub_top_p,
                     rng_key=(code_rng.next_key() if code_rng is not None else None),
                 )
                 input_embeds = tts_pad_embed + codec_embed
@@ -2104,6 +2173,9 @@ def bind_qwen3_tts_runtime(
         temperature: Optional[float] = None,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        subtalker_temperature: Optional[float] = None,
+        subtalker_top_k: Optional[int] = None,
+        subtalker_top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
         seed: Optional[int] = None,
@@ -2120,6 +2192,18 @@ def bind_qwen3_tts_runtime(
         eff_top_k = options["top_k"]
         eff_top_p = options["top_p"]
         eff_rep = max(options["repetition_penalty"], 1.5)
+        sub_temp, sub_top_k, sub_top_p = _resolve_subtalker_sampling(
+            getattr(model, "generate_config", None),
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            subtalker_temperature=subtalker_temperature,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
+            eff_temp=eff_temp,
+            eff_top_k=eff_top_k,
+            eff_top_p=eff_top_p,
+        )
 
         prepared, hit = _get_or_prepare_icl_voice(
             cache_key, ref_audio_src, ref_text, streaming_context_size if stream else 0
@@ -2171,9 +2255,9 @@ def bind_qwen3_tts_runtime(
                     hidden[:, -1:, :],
                     next_token,
                     code_cache,
-                    temperature=eff_temp,
-                    top_k=eff_top_k,
-                    top_p=eff_top_p,
+                    temperature=sub_temp,
+                    top_k=sub_top_k,
+                    top_p=sub_top_p,
                     rng_key=(code_rng.next_key() if code_rng is not None else None),
                 )
                 if trailing_idx < trailing_text_hidden.shape[1]:

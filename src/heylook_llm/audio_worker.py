@@ -649,7 +649,11 @@ class AudioWorkerEngine:
         streaming_interval: float = 0.16,
         language: Optional[str] = None,
         temperature: Optional[float] = None,
+        top_k: Optional[int] = None,
         top_p: Optional[float] = None,
+        subtalker_temperature: Optional[float] = None,
+        subtalker_top_k: Optional[int] = None,
+        subtalker_top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> None:
@@ -661,7 +665,8 @@ class AudioWorkerEngine:
 
             logging.debug(
                 "[AUDIO-WORKER] TTS start %s model=%s stream=%s fmt=%s chars=%d speaker=%s "
-                "ref=%s interval=%.2fs lang=%s temp=%s top_p=%s rep=%s seed=%s",
+                "ref=%s interval=%.2fs lang=%s temp=%s top_k=%s top_p=%s "
+                "sub_temp=%s sub_top_k=%s sub_top_p=%s rep=%s seed=%s",
                 request_id,
                 model_id,
                 stream,
@@ -672,7 +677,11 @@ class AudioWorkerEngine:
                 streaming_interval,
                 language,
                 temperature,
+                top_k,
                 top_p,
+                subtalker_temperature,
+                subtalker_top_k,
+                subtalker_top_p,
                 repetition_penalty,
                 seed,
             )
@@ -725,6 +734,8 @@ class AudioWorkerEngine:
                             gen_kwargs["lang_code"] = language
                         if temperature is not None:
                             gen_kwargs["temperature"] = float(temperature)
+                        if top_k is not None:
+                            gen_kwargs["top_k"] = int(top_k)
                         if top_p is not None:
                             gen_kwargs["top_p"] = float(top_p)
                         if repetition_penalty is not None:
@@ -791,7 +802,11 @@ class AudioWorkerEngine:
                                         cache_key=cache_key,
                                         language=language or "auto",
                                         temperature=temperature,
+                                        top_k=top_k,
                                         top_p=top_p,
+                                        subtalker_temperature=subtalker_temperature,
+                                        subtalker_top_k=subtalker_top_k,
+                                        subtalker_top_p=subtalker_top_p,
                                         repetition_penalty=repetition_penalty,
                                         seed=seed,
                                         stream=stream,
@@ -809,7 +824,11 @@ class AudioWorkerEngine:
                                     "prosody": prosody,
                                     "prosody_end": prosody_end,
                                     "temperature": temperature,
+                                    "top_k": top_k,
                                     "top_p": top_p,
+                                    "subtalker_temperature": subtalker_temperature,
+                                    "subtalker_top_k": subtalker_top_k,
+                                    "subtalker_top_p": subtalker_top_p,
                                     "repetition_penalty": repetition_penalty,
                                     "seed": seed,
                                     "stream": stream,
@@ -1116,7 +1135,11 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     streaming_interval=float(req.get("streaming_interval", 0.16)),
                     language=req.get("language"),
                     temperature=req.get("temperature"),
+                    top_k=req.get("top_k"),
                     top_p=req.get("top_p"),
+                    subtalker_temperature=req.get("subtalker_temperature"),
+                    subtalker_top_k=req.get("subtalker_top_k"),
+                    subtalker_top_p=req.get("subtalker_top_p"),
                     repetition_penalty=req.get("repetition_penalty"),
                     seed=req.get("seed"),
                 )

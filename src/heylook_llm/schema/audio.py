@@ -125,7 +125,41 @@ class SpeechRequest(BaseModel):
     prosody_end: Optional[dict[str, StrictFloat | StrictInt]] = Field(default=None)
     language: Optional[str] = Field(default=None, max_length=64)
     temperature: Optional[float] = Field(default=None, ge=0.05, le=2.0)
+    top_k: Optional[StrictInt] = Field(
+        default=None,
+        ge=0,
+        le=2048,
+        description="Talker top-k cutoff (`0` disables top-k; omit for model default `50`).",
+    )
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
+    subtalker_temperature: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Code-predictor (codebooks 1..15) temperature (`0.0` = greedy acoustic "
+            "texture for tighter timbre consistency; omit to inherit Talker `temperature` "
+            "or checkpoint `subtalker_temperature`)."
+        ),
+    )
+    subtalker_top_k: Optional[StrictInt] = Field(
+        default=None,
+        ge=0,
+        le=2048,
+        description=(
+            "Code-predictor top-k cutoff (`0` disables; omit to inherit Talker `top_k` "
+            "or checkpoint `subtalker_top_k`)."
+        ),
+    )
+    subtalker_top_p: Optional[float] = Field(
+        default=None,
+        ge=0.05,
+        le=1.0,
+        description=(
+            "Code-predictor nucleus threshold (omit to inherit Talker `top_p` or "
+            "checkpoint `subtalker_top_p`)."
+        ),
+    )
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=3.0)
     streaming_interval: Optional[float] = Field(default=None, ge=0.08, le=2.0)
     seed: Optional[StrictInt] = Field(

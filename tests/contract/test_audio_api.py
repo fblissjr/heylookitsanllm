@@ -1053,3 +1053,43 @@ def test_speech_seed_forwarded_and_validated(audio_env):
             json={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "input": "Hello.", "seed": bad_seed},
         )
         assert r_bad.status_code == 422, (bad_seed, r_bad.text)
+
+
+def test_speech_top_k_and_subtalker_knobs_forwarded_and_validated(audio_env):
+    client, stub_audio, _, _ = audio_env
+
+    r_ok = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "input": "Steady voice.",
+            "temperature": 0.8,
+            "top_k": 30,
+            "top_p": 0.95,
+            "subtalker_temperature": 0.0,
+            "subtalker_top_k": 0,
+            "subtalker_top_p": 0.9,
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert stub_audio.last_speech_kwargs["top_k"] == 30
+    assert stub_audio.last_speech_kwargs["subtalker_temperature"] == 0.0
+    assert stub_audio.last_speech_kwargs["subtalker_top_k"] == 0
+    assert stub_audio.last_speech_kwargs["subtalker_top_p"] == pytest.approx(0.9)
+
+    for bad_field in (
+        {"top_k": -1},
+        {"top_k": 2049},
+        {"top_k": True},
+        {"subtalker_temperature": -0.05},
+        {"subtalker_temperature": 2.5},
+        {"subtalker_top_k": -1},
+        {"subtalker_top_k": False},
+        {"subtalker_top_p": 0.01},
+        {"subtalker_top_p": 1.2},
+    ):
+        r_bad = client.post(
+            "/v1/audio/speech",
+            json={"model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", "input": "Hi.", **bad_field},
+        )
+        assert r_bad.status_code == 422, (bad_field, r_bad.text)

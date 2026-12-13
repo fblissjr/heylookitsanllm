@@ -480,7 +480,11 @@ async def create_speech(body: SpeechRequest, request: Request):
             streaming_interval=effective_interval,
             language=effective_language,
             temperature=body.temperature,
+            top_k=body.top_k,
             top_p=body.top_p,
+            subtalker_temperature=body.subtalker_temperature,
+            subtalker_top_k=body.subtalker_top_k,
+            subtalker_top_p=body.subtalker_top_p,
             repetition_penalty=body.repetition_penalty,
             seed=body.seed,
         )

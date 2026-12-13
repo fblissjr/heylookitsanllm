@@ -523,12 +523,20 @@ class TestWave1AudioAdditions:
             input="Hello.",
             language="english",
             temperature=0.8,
+            top_k=30,
             top_p=0.95,
+            subtalker_temperature=0.0,
+            subtalker_top_k=0,
+            subtalker_top_p=0.9,
             repetition_penalty=1.5,
             streaming_interval=0.08,
             seed=42,
         )
         assert req.language == "english"
+        assert req.top_k == 30
+        assert req.subtalker_temperature == 0.0
+        assert req.subtalker_top_k == 0
+        assert req.subtalker_top_p == pytest.approx(0.9)
         assert req.streaming_interval == pytest.approx(0.08)
         assert req.seed == 42
 
@@ -540,7 +548,18 @@ class TestWave1AudioAdditions:
             {"language": "   "},
             {"temperature": 0.01},
             {"temperature": 2.5},
+            {"top_k": -1},
+            {"top_k": 2049},
+            {"top_k": True},
+            {"top_k": 1.5},
             {"top_p": 1.5},
+            {"subtalker_temperature": -0.1},
+            {"subtalker_temperature": 2.1},
+            {"subtalker_top_k": -1},
+            {"subtalker_top_k": 2049},
+            {"subtalker_top_k": False},
+            {"subtalker_top_p": 0.01},
+            {"subtalker_top_p": 1.1},
             {"repetition_penalty": 0.5},
             {"streaming_interval": 0.02},
             {"streaming_interval": 3.0},
@@ -2266,3 +2285,103 @@ class TestAudioCapabilityTruthfulness:
         assert np.array_equal(wav_a1, wav_a2)
         assert not np.array_equal(wav_a1, wav_b)
         assert global_after == expected_global
+
+        # Greedy code predictor (subtalker_temperature=0.0) stays deterministic even
+        # when Talker runs stochastically, and respects top_k + subtalker_top_k/p.
+        hit_g1, wav_g1 = m._heylook_generate_custom_voice_cached(
+            text="Hello world.",
+            speaker="ryan",
+            language="auto",
+            temperature=1.0,
+            top_k=20,
+            top_p=1.0,
+            subtalker_temperature=0.0,
+            subtalker_top_k=0,
+            subtalker_top_p=1.0,
+            repetition_penalty=1.0,
+            seed=42,
+            stream=False,
+        )
+        arr_g1 = np.concatenate([np.asarray(res.audio, dtype=np.float32) for res in wav_g1])
+        hit_g2, wav_g2 = m._heylook_generate_custom_voice_cached(
+            text="Hello world.",
+            speaker="ryan",
+            language="auto",
+            temperature=1.0,
+            top_k=20,
+            top_p=1.0,
+            subtalker_temperature=0.0,
+            subtalker_top_k=0,
+            subtalker_top_p=1.0,
+            repetition_penalty=1.0,
+            seed=42,
+            stream=False,
+        )
+        arr_g2 = np.concatenate([np.asarray(res.audio, dtype=np.float32) for res in wav_g2])
+        assert hit_g1 is True and hit_g2 is True
+        assert np.array_equal(arr_g1, arr_g2)
+        assert not np.array_equal(arr_g1, wav_a1)
+
+    def test_resolve_subtalker_sampling_precedence(self):
+        from heylook_llm.audio_runtime import _resolve_subtalker_sampling
+
+        gen_cfg = {
+            "subtalker_temperature": 0.85,
+            "subtalker_top_k": 40,
+            "subtalker_top_p": 0.92,
+        }
+        # 1. Neither Talker nor subtalker requested -> checkpoint subtalker_* wins
+        assert _resolve_subtalker_sampling(
+            gen_cfg,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            subtalker_temperature=None,
+            subtalker_top_k=None,
+            subtalker_top_p=None,
+            eff_temp=0.9,
+            eff_top_k=50,
+            eff_top_p=1.0,
+        ) == (0.85, 40, 0.92)
+
+        # 2. Explicit Talker knob without subtalker override -> inherits Talker knob
+        assert _resolve_subtalker_sampling(
+            gen_cfg,
+            temperature=0.6,
+            top_k=25,
+            top_p=0.8,
+            subtalker_temperature=None,
+            subtalker_top_k=None,
+            subtalker_top_p=None,
+            eff_temp=0.6,
+            eff_top_k=25,
+            eff_top_p=0.8,
+        ) == (0.6, 25, 0.8)
+
+        # 3. Explicit subtalker override (including 0.0 greedy / 0 top_k) always wins
+        assert _resolve_subtalker_sampling(
+            gen_cfg,
+            temperature=0.9,
+            top_k=50,
+            top_p=1.0,
+            subtalker_temperature=0.0,
+            subtalker_top_k=0,
+            subtalker_top_p=0.75,
+            eff_temp=0.9,
+            eff_top_k=50,
+            eff_top_p=1.0,
+        ) == (0.0, 0, 0.75)
+
+        # 4. No checkpoint subtalker_* -> falls back to resolved Talker values
+        assert _resolve_subtalker_sampling(
+            None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            subtalker_temperature=None,
+            subtalker_top_k=None,
+            subtalker_top_p=None,
+            eff_temp=0.9,
+            eff_top_k=50,
+            eff_top_p=1.0,
+        ) == (0.9, 50, 1.0)
