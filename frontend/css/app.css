@@ -116,8 +116,9 @@ dialog::backdrop {
    target, so its label wraps rather than truncating the preset's name. */
 .preset-save__update { text-align: left; white-space: normal; height: auto; }
 .preset-option {
-  border: 1px dashed var(--line-strong);
+  border: 1px solid var(--line);
   border-radius: var(--r-card);
+  background: var(--surface);
   padding: 0.45rem 0.6rem;
   display: flex;
   flex-direction: column;

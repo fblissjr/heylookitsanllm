@@ -415,15 +415,15 @@ export function createPromptSection(ctx, adapter) {
   function setValue(value) {
     const nextOwner = adapter.owner();
     const ownerChanged = nextOwner !== builtFor;
+    // Cancel any pending debounce and re-anchor before closing the dialog so
+    // the close handler cannot flush the new value under the previous owner.
+    schedulePersist.cancel();
+    builtFor = nextOwner;
     rawText = value ?? '';
     openSnapshot = rawText;
     if (ownerChanged && sheetDialog?.open) sheetDialog.close('done');
     else if (sheetArea && sheetDialog?.open) sheetArea.value = rawText;
     sheetClearBtn?.disarm();
-    // this sync IS the document-switch point for a reused instance
-    builtFor = nextOwner;
-    // an external sync must not be followed by a stale write racing behind it
-    schedulePersist.cancel();
     paintPreview();
     renderMedia();
   }

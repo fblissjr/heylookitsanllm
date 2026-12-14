@@ -665,9 +665,12 @@ export function createPresetBar(ctx, {
       () => JSON.stringify([preset.id, getPrompt() ?? null]),
     );
 
-    const marks = [
-      createEl('span', { class: `preset-option__mark preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]),
-    ];
+    const marks = [];
+    // Only show the kind badge when it distinguishes sub-roles inside Choose Base
+    // (Recipe / Bundle); the dialog title already names Base / Lenses / Knobs.
+    if (kind === 'recipe' || kind === 'bundle') {
+      marks.push(createEl('span', { class: `preset-option__mark preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]));
+    }
     if (preset.namespace) {
       marks.push(createEl('span', { class: 'preset-option__mark' }, [preset.namespace]));
     }
@@ -676,11 +679,8 @@ export function createPresetBar(ctx, {
         `${carriesMedia.length} ${carriesMedia.length === 1 ? 'image' : 'images'}`,
       ]));
     }
-    if (inStack) {
-      const label = (!current?.composed && current?.modified)
-        ? 'modified'
-        : 'active';
-      marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' }, [label]));
+    if (inStack && !current?.composed && current?.modified) {
+      marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' }, ['modified']));
     }
 
     let previewNode;
@@ -834,11 +834,14 @@ export function createPresetBar(ctx, {
         title: `Remove ${p.name}`,
       }, ['×']);
       rmBtn.addEventListener('click', () => removeFromStack(p.id));
+      const badge = (kind === 'recipe' || kind === 'bundle')
+        ? createEl('span', { class: `preset-stack__badge preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind])
+        : null;
       return createEl('span', { class: 'preset-stack__chip', role: 'listitem' }, [
-        createEl('span', { class: `preset-stack__badge preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]),
+        badge,
         createEl('span', { class: 'preset-stack__name' }, [p.name]),
         rmBtn,
-      ]);
+      ].filter(Boolean));
     };
 
     const baseItems = stackList.filter((p) => {

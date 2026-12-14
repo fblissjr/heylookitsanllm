@@ -821,8 +821,10 @@
         font-size: var(--text-sm);
         text-overflow: ellipsis;
       }
-      .chat__ctx-select { flex-shrink: 100; }
+      .chat__ctx-select { flex: 0 1 auto; min-width: 7.25rem; }
+      .chat__load-select { flex: 1 1 8.5rem; min-width: 6.5rem; }
       .chat__ctx-custom { max-width: 6rem; }
+      .message__branch-loom-prefix { display: none; }
       .chat__load-btn {
         flex: 0 0 auto;
         min-height: var(--ctrl-h-touch);

@@ -428,6 +428,12 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
     return;
   }
 
+  const wasFollowing = followingTail(ctx);
+  const keepThinkingOpen = Boolean(stream.els?.thinkingEl?.open);
+  const beforeAnchorTop = stream.els?.msgEl?.querySelector('.message-content')?.getBoundingClientRect().top
+    ?? stream.els?.msgEl?.querySelector('.message-bubble')?.getBoundingClientRect().top
+    ?? null;
+
   let serverState = null;
   if (saved?.messages?.length) {
     ctx.chat.noteRunState(stream.targetConvId, false);
@@ -443,7 +449,32 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
       if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
     }
   }
-  scrollMessages(ctx);
+
+  // Zero-jump handoff from streaming DOM -> settled DOM: preserve a manually
+  // opened thinking block, keep tail-followers pinned cleanly, and compensate
+  // scrollTop pixel-for-pixel when the user scrolled up to read mid-reply.
+  const settledRole = stream.continueMsg?.role ?? 'assistant';
+  const settledPool = saved?.messages?.length ? saved.messages : s.messages;
+  const settledMsg = [...settledPool].reverse().find((m) => m.role === settledRole);
+  const settledNode = settledMsg ? s.msgNodes?.get(settledMsg.id)?.node : null;
+  if (keepThinkingOpen) {
+    const settledThinking = settledNode?.querySelector('details.thinking');
+    if (settledThinking) settledThinking.open = true;
+  }
+  if (wasFollowing) {
+    pinToTail(ctx);
+  } else if (beforeAnchorTop != null && settledNode) {
+    const afterAnchorTop = settledNode.querySelector('.message-content')?.getBoundingClientRect().top
+      ?? settledNode.querySelector('.message-bubble')?.getBoundingClientRect().top
+      ?? null;
+    if (afterAnchorTop != null) {
+      const delta = afterAnchorTop - beforeAnchorTop;
+      if (Math.abs(delta) >= 0.5) {
+        s.messagesEl.scrollTop += delta;
+        s.pinnedTop = null;
+      }
+    }
+  }
 
   const endReason = saved?.end_reason;
   const ended = Boolean(saved) || serverState === 'idle';

@@ -128,6 +128,9 @@ export function renderMessages(ctx) {
           if (changedElsewhere) {
             ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
           }
+        } else if (cached.node.querySelector('details.thinking')?.open) {
+          const nextThinking = node.querySelector('details.thinking');
+          if (nextThinking) nextThinking.open = true;
         }
         cached.node.__cleanupEdit?.();
         if (!editing) cached.node.__revokeStaged?.();
@@ -342,8 +345,12 @@ function buildActions(ctx, msg, { compact = false } = {}) {
       const branchBtn = createEl('button', {
         type: 'button',
         class: 'btn btn--sm btn--ghost message__branch-loom-btn',
+        'aria-label': 'Branch in Loom',
         title: 'Open this turn in Loom to branch and compare continuations',
-      }, ['Branch in Loom']);
+      }, [
+        createEl('span', { class: 'message__branch-loom-prefix' }, ['Branch in ']),
+        'Loom',
+      ]);
       branchBtn.addEventListener('click', () => ctx.chat.branchInLoom(msg));
       secondary.push(branchBtn);
     }
