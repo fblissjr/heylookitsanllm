@@ -30,7 +30,12 @@
       border-bottom: 1px solid var(--line);
     }
     .chat__convs-head h2 { font-size: var(--text-ui); color: var(--ink-muted); font-weight: 550; }
-    .chat__convs-list { overflow-y: auto; flex: 1; padding: var(--space-2) var(--space-2) var(--space-3); }
+    .chat__convs-list {
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      flex: 1;
+      padding: var(--space-2) var(--space-2) var(--space-3);
+    }
 
     .conv-item {
       display: flex;
@@ -140,6 +145,7 @@
     .chat__messages {
       flex: 1;
       overflow-y: auto;
+      overscroll-behavior: contain;
       overflow-anchor: none;   /* chat.js owns scrollTop */
       padding: var(--space-5) var(--space-4) var(--space-2);
     }
@@ -185,6 +191,7 @@
     .message-bubble {
       max-width: 78%;
       background: var(--surface);
+      border: 1px solid var(--line);
       border-radius: var(--r-card);
       padding: 0.55rem 0.85rem;
       white-space: pre-wrap;
@@ -193,6 +200,7 @@
     .message--assistant .message-bubble {
       max-width: 100%;
       background: none;
+      border: 0;
       padding: 0;
       white-space: normal;
     }
@@ -210,10 +218,19 @@
     .message-content > :last-child { margin-bottom: 0; }
     .message-content pre {
       background: var(--surface-2);
+      border: 1px solid var(--line);
       border-radius: var(--r-ctl);
       padding: 0.6rem var(--space-3);
       overflow-x: auto;
     }
+    .message-content blockquote {
+      margin: var(--space-2) 0;
+      padding: var(--space-1) 0 var(--space-1) var(--space-3);
+      border-left: 2px solid var(--accent);
+      color: var(--ink-muted);
+    }
+    .message-content blockquote > :first-child { margin-top: 0; }
+    .message-content blockquote > :last-child { margin-bottom: 0; }
     .message-content p, .message-content li { line-height: 1.6; }
     .message-content img { max-width: 100%; height: auto; border-radius: var(--r-ctl); }
     .message-content table {
@@ -622,11 +639,11 @@
       .message-edit textarea.message-edit__thinking {
         field-sizing: content;
       }
-      .message-edit textarea { max-height: max(400px, 60dvh); }
-      .message-edit textarea.message-edit__thinking { max-height: max(160px, 30dvh); }
+      .message-edit textarea { max-height: var(--edit-max-h, min(400px, 45dvh)); }
+      .message-edit textarea.message-edit__thinking { max-height: var(--edit-think-max-h, min(180px, 24dvh)); }
     }
 
-    @container applet (max-width: 767px) {
+    @media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
       .chat { grid-template-columns: 1fr; }
       /* Positioned inside .chat (below #shell-bar) so #main's view-transition
          stacking context never lets #shell-bar cover .chat__convs-head / New. */

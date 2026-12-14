@@ -485,6 +485,168 @@ async function main() {
       }
     });
 
+    // Track 1 composable presets: tabbed Chat drawer, server-resolved Base + Lens
+    // stacking, applied_preset_ids persistence, Save stack as recipe, and #/presets
+    // kind/namespace filtering + Test resolve preview.
+    await suite.check('composable presets: tabbed drawer, Base+Lens resolve, Save stack as recipe, and Presets filters', async () => {
+      const baseP = await api('POST', '/v1/presets', {
+        name: 'E2E Base Neutral',
+        external_key: 'e2e_ns:base-neutral',
+        system_prompt: 'Neutral base prompt.',
+        params: {},
+      });
+      const lensP = await api('POST', '/v1/presets', {
+        name: 'E2E Lens Cinema',
+        external_key: 'e2e_ns:lens-cinema',
+        system_prompt: 'Editorial cinema lighting.',
+        prompt_mode: 'append',
+        params: {},
+      });
+      const knobsP = await api('POST', '/v1/presets', {
+        name: 'E2E Knobs Crisp',
+        system_prompt: null,
+        params: { temperature: 0.25 },
+      });
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'E2E Composable Chat',
+        model_id: MODEL,
+        params: PARAMS,
+      });
+      let savedRecipeId = null;
+      try {
+        // 1. Chat: open tabbed drawer, compose Base + Lens + Knobs, verify /resolve + stack persistence
+        await route(page, 'chat');
+        await selectConv(page, conv);
+        await page.js(() => document.querySelector('#shell-gear-btn')?.click());
+        await page.waitFor(() => Boolean(document.getElementById('drawer-tab-prompt')), 'tabbed settings drawer');
+
+        const tabs = await page.js(() => [...document.querySelectorAll('.drawer__tab')].map((b) => b.textContent.trim()));
+        assert(tabs.includes('Prompt') && tabs.includes('Samplers'), `expected Prompt & Samplers tabs, got ${JSON.stringify(tabs)}`);
+
+        // Open preset picker and apply Base -> Layer Lens -> Use knobs
+        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker to open');
+
+        await page.js(() => {
+          const opt = document.querySelector('.preset-option[data-name="E2E Base Neutral"]');
+          opt?.querySelector('button')?.click();
+        });
+        await page.waitFor(() => (document.querySelector('.sysprompt-input')?.value ?? '') === 'Neutral base prompt.',
+          'base preset prompt applied');
+
+        // Re-open picker (rebuild closes sheet) and layer Lens
+        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for lens');
+        await page.js(() => {
+          const opt = document.querySelector('.preset-option[data-name="E2E Lens Cinema"]');
+          opt?.querySelector('button')?.click();
+        });
+        await page.waitFor(() => {
+          const val = document.querySelector('.sysprompt-input')?.value ?? '';
+          return val.includes('Neutral base prompt.') && val.includes('Editorial cinema lighting.');
+        }, 'layered lens resolved onto base prompt');
+
+        // Re-open picker and apply sampler knobs without touching composed prompt
+        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for knobs');
+        await page.js(() => {
+          const opt = document.querySelector('.preset-option[data-name="E2E Knobs Crisp"]');
+          opt?.querySelector('button')?.click();
+        });
+        await page.waitFor(() => document.querySelectorAll('.preset-stack__chip').length === 3,
+          'three active chips in preset stack');
+
+        const promptAfterKnobs = await page.js(() => document.querySelector('.sysprompt-input')?.value ?? '');
+        assert(promptAfterKnobs.includes('Neutral base prompt.') && promptAfterKnobs.includes('Editorial cinema lighting.'),
+          `applying sampler knobs altered prompt: ${JSON.stringify(promptAfterKnobs)}`);
+
+        // Verify server persisted applied_preset_ids
+        await sleep(300);
+        const storedConv = await api('GET', `/v1/conversations/${conv.id}`);
+        assert(
+          Array.isArray(storedConv.applied_preset_ids) && storedConv.applied_preset_ids.length === 3,
+          `expected 3 applied_preset_ids on server, got ${JSON.stringify(storedConv.applied_preset_ids)}`,
+        );
+
+        // Save stack as a live reference recipe
+        await page.js(() => document.querySelector('button[aria-controls="preset-save"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-save')?.hidden, 'save sheet');
+        await page.js(() => {
+          const inp = document.querySelector('#preset-save input');
+          inp.value = 'E2E Saved Recipe';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const btn = [...document.querySelectorAll('#preset-save button')].find((b) => b.textContent.trim() === 'Save stack as recipe');
+          btn?.click();
+        });
+        await page.waitFor(async () => true, 'noop');
+        await sleep(300);
+        const allPresets = (await api('GET', '/v1/presets')).presets ?? [];
+        const recipe = allPresets.find((p) => p.name === 'E2E Saved Recipe');
+        assert(recipe && recipe.kind === 'recipe' && Array.isArray(recipe.composition) && recipe.composition.length === 3,
+          `expected saved recipe with 3 composition refs, got ${JSON.stringify(recipe)}`);
+        savedRecipeId = recipe.id;
+        await page.press('Escape');
+
+        // 2. #/presets: filter by kind & namespace, and run in-card Test resolve
+        await route(page, 'presets');
+        await page.waitFor((id) => Boolean(document.querySelector(`.preset-card[data-id="${id}"]`)),
+          'saved recipe card on Presets page', { args: [savedRecipeId] });
+
+        // Filter to Recipes only
+        await page.js(() => {
+          document.querySelector('.presets__kinds button[data-kind="recipe"]')?.click();
+        });
+        const visibleAfterRecipeFilter = await page.js(() => (
+          [...document.querySelectorAll('.preset-card')].filter((c) => !c.hidden).map((c) => c.dataset.name)
+        ));
+        assert(visibleAfterRecipeFilter.includes('E2E Saved Recipe') && !visibleAfterRecipeFilter.includes('E2E Base Neutral'),
+          `kind=recipe filter mismatch: ${JSON.stringify(visibleAfterRecipeFilter)}`);
+
+        // Run in-card Test resolve
+        await page.js((id) => {
+          const card = document.querySelector(`.preset-card[data-id="${id}"]`);
+          const btn = [...card.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Test resolve');
+          btn?.click();
+        }, savedRecipeId);
+        await page.waitFor((id) => {
+          const prev = document.querySelector(`.preset-card[data-id="${id}"] .preset-resolve-preview`);
+          return Boolean(prev && !prev.hidden && prev.textContent.includes('Editorial cinema lighting.'));
+        }, 'recipe Test resolve preview', { args: [savedRecipeId] });
+
+        // Reset kind filter to All and filter by namespace e2e_ns
+        await page.js(() => {
+          document.querySelector('.presets__kinds button[data-kind="all"]')?.click();
+          const ns = document.querySelector('.presets__ns');
+          ns.value = 'e2e_ns';
+          ns.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        const visibleAfterNsFilter = await page.js(() => (
+          [...document.querySelectorAll('.preset-card')].filter((c) => !c.hidden).map((c) => c.dataset.name)
+        ));
+        assert(
+          visibleAfterNsFilter.includes('E2E Base Neutral')
+          && visibleAfterNsFilter.includes('E2E Lens Cinema')
+          && !visibleAfterNsFilter.includes('E2E Knobs Crisp'),
+          `namespace=e2e_ns filter mismatch: ${JSON.stringify(visibleAfterNsFilter)}`,
+        );
+
+        // 3. Verify FB-12 overscroll-behavior guards
+        await route(page, 'chat');
+        const overscroll = await page.js(() => ({
+          htmlY: getComputedStyle(document.documentElement).overscrollBehaviorY,
+          msgs: getComputedStyle(document.querySelector('.chat__messages')).overscrollBehavior,
+        }));
+        assert(overscroll.htmlY === 'none', `expected html overscroll-behavior-y: none, got ${overscroll.htmlY}`);
+        assert(overscroll.msgs.includes('contain'), `expected .chat__messages overscroll-behavior: contain, got ${overscroll.msgs}`);
+      } finally {
+        await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
+        if (savedRecipeId) await api('DELETE', `/v1/presets/${savedRecipeId}`).catch(() => {});
+        await api('DELETE', `/v1/presets/${baseP.id}`).catch(() => {});
+        await api('DELETE', `/v1/presets/${lensP.id}`).catch(() => {});
+        await api('DELETE', `/v1/presets/${knobsP.id}`).catch(() => {});
+      }
+    });
+
     // Live MLX /v1/messages Anthropic tools smoke check on the resident model.
     await suite.check('api: /v1/messages accepts Anthropic tools on a tool-capable MLX model', async () => {
       const models = (await api('GET', '/v1/models')).data ?? [];
@@ -1784,7 +1946,7 @@ async function main() {
             const resp = await realFetch(url, init);
             const data = await resp.json();
             return new Response(
-              JSON.stringify({ ...data, data: [...(data.data ?? []), mockTts, mockStt] }),
+              JSON.stringify({ ...data, data: [mockTts, mockStt, ...(data.data ?? [])] }),
               { status: 200, headers: { 'Content-Type': 'application/json' } },
             );
           }
@@ -1810,8 +1972,17 @@ async function main() {
       });
 
       try {
+        await page.js(async () => {
+          const { server } = await import('/core/server.js');
+          await server.getModels({ force: true });
+        });
         await route(page, 'audio');
         const audioInfo = await page.js(async () => {
+          const modelSel = document.getElementById('audio-tts-model');
+          if (modelSel && modelSel.value !== 'e2e-qwen3-tts-customvoice') {
+            modelSel.value = 'e2e-qwen3-tts-customvoice';
+            modelSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
           const optgroups = [...document.querySelectorAll('#audio-tts-voice optgroup')].map((g) => g.label);
           const sliders = [...document.querySelectorAll('#audio-prosody-warm, #audio-prosody-whisper, #audio-prosody-urgent')];
           const instruct = document.getElementById('audio-tts-instruct');
@@ -1902,27 +2073,40 @@ async function main() {
           const micBtn = document.querySelector('.chat__composer button[aria-label="Dictate message"]');
           const speakBtns = document.querySelectorAll('.message__speak-btn').length;
           document.querySelector('#shell-gear-btn')?.click();
+          document.getElementById('drawer-tab-voice')?.click();
           const voicePanel = document.querySelector('.chat-voice-panel');
-          if (voicePanel) voicePanel.open = true;
-          const summaryCls = voicePanel?.querySelector('summary')?.className ?? '';
+          if (voicePanel && 'open' in voicePanel) voicePanel.open = true;
+          const titleCls = voicePanel?.querySelector('.cfg-section__title')?.className ?? '';
+          const ephemeralNote = voicePanel?.querySelector('.chat-voice-panel__ephemeral')?.textContent ?? '';
           const fieldHeights = [...(voicePanel?.querySelectorAll('.audio__field') ?? [])]
             .map((f) => Math.round(f.getBoundingClientRect().height));
           document.querySelector('.drawer__close')?.click();
-          return { micVisible: Boolean(micBtn && !micBtn.hidden), speakBtns, hasVoiceDrawer: Boolean(voicePanel), summaryCls, fieldHeights };
+          return {
+            micVisible: Boolean(micBtn && !micBtn.hidden),
+            speakBtns,
+            hasVoiceDrawer: Boolean(voicePanel),
+            titleCls,
+            ephemeralNote,
+            fieldHeights,
+          };
         });
         assert(chatVoice.micVisible, 'expected composer Mic button visible when STT model is served');
         assert(chatVoice.hasVoiceDrawer, 'expected Voice (STT / TTS) section in Chat settings drawer');
-        assert(chatVoice.summaryCls.includes('cfg-section__title'),
-          `expected Voice summary to use cfg-section__title, got "${chatVoice.summaryCls}"`);
+        assert(chatVoice.titleCls.includes('cfg-section__title'),
+          `expected Voice title to use cfg-section__title, got "${chatVoice.titleCls}"`);
+        assert(chatVoice.ephemeralNote.toLowerCase().includes('ephemeral'),
+          `expected Voice drawer ephemeral-audio notice, got "${chatVoice.ephemeralNote}"`);
         assert(chatVoice.fieldHeights.length > 0 && chatVoice.fieldHeights.every((h) => h > 0 && h < 110),
           `expected compact Voice drawer fields (<110px), got ${JSON.stringify(chatVoice.fieldHeights)}`);
       } finally {
-        await page.js(() => {
+        await page.js(async () => {
           if (window.__audioOrigFetch) {
             window.fetch = window.__audioOrigFetch;
             delete window.__audioOrigFetch;
           }
           delete window.__audioCapturedSpeech;
+          const { server } = await import('/core/server.js');
+          await server.getModels({ force: true }).catch(() => {});
         });
       }
     });

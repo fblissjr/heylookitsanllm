@@ -120,7 +120,7 @@ export function renderMessages(ctx) {
 }
 
 export function buildThinkingEl(thinking, open = false, onEndThinking = null) {
-  const summaryChildren = ['Thinking'];
+  const summaryChildren = [createEl('span', { class: 'thinking__label' }, ['Thinking'])];
   if (onEndThinking) {
     const endBtn = createEl('button', {
       type: 'button',
@@ -280,7 +280,9 @@ function buildActions(ctx, msg) {
   actions.push(btn('Edit', () => {
     if (ctx.chat.refuseWhileStreaming()) return;
     if (ctx.state.editingId != null && ctx.state.editingId !== msg.id) {
-      ctx.state.msgNodes?.get(ctx.state.editingId)?.node?.__revokeStaged?.();
+      const prevNode = ctx.state.msgNodes?.get(ctx.state.editingId)?.node;
+      prevNode?.__revokeStaged?.();
+      prevNode?.__cleanupEdit?.();
     }
     ctx.state.editingId = msg.id;
     renderMessages(ctx);
@@ -319,10 +321,25 @@ function buildActions(ctx, msg) {
 function buildEditEl(ctx, msg) {
   const s = ctx.state;
   const textarea = createEl('textarea', { value: msg.content, 'aria-label': 'Edit message' });
-  const growCap = () => Math.max(400, Math.round(window.innerHeight * 0.6));
-  textarea.addEventListener('input', () => autoGrow(textarea, growCap()));
-  const thinkCap = () => Math.max(160, Math.round(window.innerHeight * 0.3));
+  // FB-04: cap editor height from visualViewport (which shrinks when the iOS
+  // software keyboard rises) and sync CSS custom properties so field-sizing:
+  // content and JS autoGrow stay in lockstep, keeping Save & Cancel above the
+  // keyboard.
+  const viewportHeight = () => Math.round(window.visualViewport?.height || window.innerHeight || 640);
+  const growCap = () => Math.max(120, Math.min(480, Math.floor(viewportHeight() * 0.38)));
+  const thinkCap = () => Math.max(96, Math.min(220, Math.floor(viewportHeight() * 0.22)));
   let thinkArea = null;
+  const syncEditCaps = () => {
+    const cap = growCap();
+    textarea.style.setProperty('--edit-max-h', `${cap}px`);
+    autoGrow(textarea, cap);
+    if (thinkArea) {
+      const tCap = thinkCap();
+      thinkArea.style.setProperty('--edit-think-max-h', `${tCap}px`);
+      autoGrow(thinkArea, tCap);
+    }
+  };
+  textarea.addEventListener('input', () => autoGrow(textarea, growCap()));
   if (msg.role === 'assistant' && msg.thinking) {
     thinkArea = createEl('textarea', {
       class: 'message-edit__thinking', value: msg.thinking,
@@ -330,6 +347,14 @@ function buildEditEl(ctx, msg) {
     });
     thinkArea.addEventListener('input', () => autoGrow(thinkArea, thinkCap()));
   }
+  const vv = window.visualViewport;
+  vv?.addEventListener('resize', syncEditCaps);
+  window.addEventListener('resize', syncEditCaps);
+  const cleanupEdit = () => {
+    vv?.removeEventListener('resize', syncEditCaps);
+    window.removeEventListener('resize', syncEditCaps);
+  };
+  ctx.onTeardown(cleanupEdit);
   const keptOf = (type) => (msg.content_blocks ?? [])
     .filter((b) => b.type === type).map((b) => ({ kept: b }));
   const editMedia = { image: keptOf('image'), audio: keptOf('audio'), video: keptOf('video') };
@@ -408,6 +433,7 @@ function buildEditEl(ctx, msg) {
 
   const cancel = () => {
     if (saving) return;
+    cleanupEdit();
     revokeStagedMedia();
     if (s.orphanEditorId === msg.id) {
       s.messages = s.messages.filter((m) => m.id !== msg.id);
@@ -443,6 +469,7 @@ function buildEditEl(ctx, msg) {
           target.thinking = updated.thinking;
         }
       }
+      cleanupEdit();
       revokeStagedMedia();
       if (s.activeId !== convId) return;
       if (s.statusEl.textContent.startsWith('Save failed:')) ctx.chat.showStatus('');
@@ -573,6 +600,7 @@ function buildEditEl(ctx, msg) {
   const el = createEl('div', { class: `message message--${msg.role}` }, [editBox]);
   el.__editMedia = editMedia;
   el.__revokeStaged = revokeStagedMedia;
+  el.__cleanupEdit = cleanupEdit;
   el.__adoptMedia = (prev) => {
     if (!prev) return;
     editMedia.image = prev.image;
@@ -585,8 +613,7 @@ function buildEditEl(ctx, msg) {
     repaintEditStrip();
   };
   requestAnimationFrame(() => {
-    if (thinkArea) autoGrow(thinkArea, thinkCap());
-    autoGrow(textarea, growCap());
+    syncEditCaps();
     textarea.focus();
   });
   return el;

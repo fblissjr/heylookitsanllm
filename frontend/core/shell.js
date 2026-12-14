@@ -254,8 +254,8 @@ export async function mountShell() {
         registerDrawer(contrib) {
           return drawer.registerSettings(contrib, entry.id);
         },
-        openDrawer(opener) {
-          drawer.openSettings(opener);
+        openDrawer(opener, opts) {
+          drawer.openSettings(opener, opts);
         },
         requestDrawerRebuild() {
           drawer.requestRebuild();

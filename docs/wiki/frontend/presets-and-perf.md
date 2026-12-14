@@ -1,6 +1,6 @@
 # Presets page and Perf page
 
-last updated: 2026-12-11
+last updated: 2026-12-14
 
 This page maps two applets end to end: the Presets applet (`#/presets`, `frontend/applets/presets/index.js` + `presets.css`, with import and export in `frontend/js/preset-io.js`) and the Perf applet (`#/perf`, `frontend/applets/perf/index.js` + `perf.css`). It starts where the shell calls `mount` and stops at the shared primitives each applet calls (`createApplet`, `armedConfirm`, `request`, the settings drawer), which other pages map. How the drawer applies a preset to a document and saves a document to a preset belongs to [chat-model-and-settings.md](chat-model-and-settings.md). The overview this page goes below is [docs/wiki/frontend_core.md](../frontend_core.md) section 3 (the preset system; its last paragraph is the Presets applet) and section 2 (the Perf row); why presets work the way they do is [sharp_edges.md "Presets and the system prompt"](../../architecture/sharp_edges.md#presets-and-the-system-prompt).
 
@@ -8,7 +8,7 @@ This page maps two applets end to end: the Presets applet (`#/presets`, `fronten
 
 | File | What it owns here |
 |---|---|
-| `frontend/applets/presets/index.js` | The Presets applet (`createApplet`): list, cards, the knob editor, rename, duplicate, delete, export, the import review and Assist with AI dialogs, the Escape hotkey, the resume reload. Holds no module-level state. |
+| `frontend/applets/presets/index.js` | The Presets applet (`createApplet`): search + server `kind`/`namespace` filter bar, inline `New recipe` builder, cards with server role badges, live `composition` readouts with in-card `/v1/presets/resolve` preview (`Test resolve`), the prompt/composition/knob editor, rename, duplicate, delete, export, the import review and Assist with AI dialogs, the Escape hotkey, the resume reload. Holds no module-level state. |
 | `frontend/js/preset-io.js` | Pure functions with no DOM at import time: `normalizePreset`, `slugifyPresetName`, `uniquePresetFilenames` / `uniqueMarkdownFilenames`, single-preset JSON and Markdown serializers and parsers (`parsePresetJson`, `parsePresetMarkdown`), `parsePresetFiles`, `parsePresetInputs`, `diffPreset`, `unifiedLineDiff`, `planImport`, safe `buildZip` / `buildPresetsZip` (flat regular-file STORE zip), and hardened `extractZipPresetFiles` (STORE + DEFLATE via `DecompressionStream` with Zip Slip, symlink, encryption, CRC-32, and decompression-bomb guards). Mirrors `src/heylook_llm/preset_io.py`; `tests/unit/test_preset_io_cli.py` `test_js_and_python_markdown_json_and_zip_roundtrip_parity` runs both. |
 | `frontend/js/settings.js` | Only `PARAM_META`, which the knob editor and the card summary read (`label`, `type`, `min`, `max`, `step`, `options`). Nothing else from `settings.js` is imported, so the editor never touches any shared sampler bag. |
 | `frontend/applets/perf/index.js` | The Perf applet (`createApplet`): system metrics, per-model rows, the profile tables, the access gate readout, the observability controls and the log viewer. |
@@ -98,11 +98,11 @@ Steps:
 9. After the await: if `!ctx.alive`, return. Otherwise clear `s.cards` and `s.openEditors`, call `s.setUnloadGuard(false)`, `updateToolbar` (export buttons enabled when the list is not empty).
 10. Empty list: the list becomes "No presets yet. Open the settings drawer on a chat or a notebook and use Save, or use Import above to load JSON, Markdown, or ZIP preset files." Otherwise the list becomes one `buildCard` per row, in the server's order (`ORDER BY name` in `db.list_presets`).
 
-Each card (`buildCard`) is `article.preset-card` with `data-id`, `data-name` and `aria-label` "Preset <name>":
+Each card (`buildCard`) is `article.preset-card` with `data-id`, `data-name`, `data-kind`, and `aria-label` "Preset <name>":
 
-- head: `h2.preset-card__name`, and `span.preset-card__tag` "settings only" when `carriesPrompt` is false (no `system_prompt`);
-- actions (`div.preset-card__actions`): Edit (title "Edit this preset's prompt and settings"), Rename, Duplicate (title "Make a copy under a new name"), `details.preset-export` (summary Export, title "Export this preset to JSON or Markdown"; items "JSON (.json)" and "Markdown (.md)"), and Delete wrapped by `armedConfirm`;
-- body (`buildReadout`): `div.preset-card__knobs` with `knobSummary(params)`, then either the prompt text in `div.preset-card__prompt` or "Carries no system prompt. Applying it changes the settings and leaves the prompt as it is." in `.preset-card__prompt--none`.
+- head: `h2.preset-card__name`, server-derived role badge `span.preset-card__tag--kind` (`Base`, `Lens`, `Knobs`, `Recipe`, `Bundle`), `span.preset-card__tag` "settings only" when neither `carriesPrompt` nor `composition` is present, `span.preset-card__tag--mode` when `prompt_mode !== 'replace'`, and `span.preset-card__tag--key` when `external_key` is set;
+- actions (`div.preset-card__actions`): Edit (title "Edit this preset's prompt and settings"), Rename, Duplicate (title "Make a copy under a new name", preserving `composition`), `details.preset-export` (summary Export, title "Export this preset to JSON or Markdown"; items "JSON (.json)" and "Markdown (.md)"), and Delete wrapped by `armedConfirm`;
+- body (`buildReadout`): for `recipe` presets (`composition` non-empty), an ordered `Composes:` ref chip strip plus a `Test resolve` button that calls `POST /v1/presets/resolve` (`inline_media: false`) and renders the resolved prompt, params, and any dropped notes in-card; `div.preset-card__knobs` with `knobSummary(params)`; then either the prompt text in `div.preset-card__prompt`, system-media thumbnails, or the settings-only note. Filter controls above the list toggle `card.hidden` in place without disturbing open editors.
 
 `knobSummary` lists `PARAM_META` keys first, in `PARAM_META` order, then any other non-null key, each as `knobText`: the label lowercased and the value, with `on`/`off` for the `thinking` type, joined by " · ". With nothing set it reads "No settings pinned: the model's own defaults apply." `buildCard` also calls `setEditing(ctx, id, false)`, so building a card always closes that id's editor state.
 

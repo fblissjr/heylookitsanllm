@@ -103,6 +103,7 @@ export default createApplet({
     s.systemPrompt = null;
     s.systemMedia = [];
     s.imageBudget = 'auto';
+    s.appliedPresetIds = [];
     s.appliedPresetId = null;
     s.stream = null;
     s.editingId = null;
@@ -137,6 +138,7 @@ export default createApplet({
       setSendButton: (remoteGenerating) => setSendButton(s, remoteGenerating),
       refreshLoadedIds: () => refreshLoadedIds(ctx),
       adoptSavedRows: (rows) => adoptSavedRows(ctx, rows),
+      adoptPresetIds: (conv) => setLocalPresetStack(ctx, extractPresetIds(conv)),
     };
 
     buildSkeleton(ctx);
@@ -152,7 +154,9 @@ export default createApplet({
       docId: () => s.activeId,
       onIndicator: (info) => { paintPresetChip(s.presetChip, info); paintSysPromptChip(ctx); },
       getStamp: () => s.appliedPresetId,
-      setStamp: (id) => setAppliedPreset(ctx, id),
+      setStamp: (id) => setAppliedPresetStack(ctx, id ? [id] : []),
+      getStack: () => s.appliedPresetIds,
+      setStack: (ids) => setAppliedPresetStack(ctx, ids),
       model: () => currentModel(ctx),
     });
     s.presetBar.refresh().then(() => { if (ctx.alive) s.presetBar.syncIndicator(); });
@@ -169,7 +173,6 @@ export default createApplet({
       caps: () => currentCaps(ctx),
       samplers: 'enabled',
       scope: () => documentScopeNote('conversation', Boolean(s.activeId)),
-      sections: () => [s.presetBar.buildSection(), buildPromptSection(ctx).element],
       onOpen: s.presetBar.onDrawerOpen,
       modelDefaults: () => ({ enable_thinking: currentThinkingDefault(ctx) }),
       samplerDefaults: () => currentModelRow(ctx)?.sampler_defaults ?? null,
@@ -177,10 +180,8 @@ export default createApplet({
       thinking: () => currentThinking(ctx),
       requestFields: () => readFact(
         (s.adminRows.get(s.modelSelect.value) ?? currentModelRow(ctx))?.engine?.decoding?.request_fields),
-      extras: () => {
-        const items = [];
-        const voicePanel = buildChatVoicePanel(ctx);
-        if (voicePanel) items.push(voicePanel);
+      tabs: (samplersPanel) => {
+        const samplerNodes = [samplersPanel];
         const adminRow = s.adminRows.get(s.modelSelect.value);
         if (adminRow && adminRow.provider === 'mlx') {
           const onSaved = (updated, note) => {
@@ -193,11 +194,24 @@ export default createApplet({
             drawer.requestRebuild({ force: true });
           };
           const onError = (msg) => showStatus(ctx, msg, true);
-          items.push(
+          samplerNodes.push(
             buildPrefixSnapshotPanel({ model: adminRow, onSaved, onError }),
           );
         }
-        return items.filter(Boolean);
+        const voicePanel = buildChatVoicePanel(ctx, { inline: true });
+        return [
+          {
+            id: 'prompt',
+            label: 'Prompt',
+            nodes: [s.presetBar.buildSection(), buildPromptSection(ctx).element],
+          },
+          {
+            id: 'samplers',
+            label: 'Samplers',
+            nodes: samplerNodes.filter(Boolean),
+          },
+          ...(voicePanel ? [{ id: 'voice', label: 'Voice', nodes: [voicePanel] }] : []),
+        ];
       },
     });
     ctx.onTeardown(unregisterSettings);
@@ -542,14 +556,14 @@ function buildSkeleton(ctx) {
     class: 'btn preset-chip chat__preset-chip', hidden: true,
     title: 'Preset applied to this conversation -- open settings',
   });
-  s.presetChip.addEventListener('click', () => ctx.shell.openDrawer(s.presetChip));
+  s.presetChip.addEventListener('click', () => ctx.shell.openDrawer(s.presetChip, { tab: 'prompt' }));
 
   s.sysPromptChip = createEl('button', {
     type: 'button',
     class: 'btn preset-chip chat__sysprompt-chip',
   });
   s.sysPromptChip.addEventListener('click', () => {
-    ctx.shell.openDrawer(s.sysPromptChip);
+    ctx.shell.openDrawer(s.sysPromptChip, { tab: 'prompt' });
     queueMicrotask(() => {
       const input = document.querySelector('.sysprompt-input');
       input?.focus();
@@ -565,7 +579,7 @@ function buildSkeleton(ctx) {
   });
   s.decodingChip.addEventListener('click', () => {
     const { focusSelector } = currentDecodingSummary(ctx);
-    ctx.shell.openDrawer(s.decodingChip);
+    ctx.shell.openDrawer(s.decodingChip, { tab: 'samplers' });
     if (focusSelector) {
       queueMicrotask(() => {
         const target = document.querySelector(focusSelector);
@@ -741,7 +755,7 @@ function paintEngineChip(ctx) {
   s.engineChip.hidden = !runtime;
   if (runtime) {
     s.engineChip.textContent = runtime;
-  } else if (!matchMedia('(max-width: 767px)').matches) {
+  } else if (!matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))').matches) {
     setBarPanelOpen(ctx, false);
   }
   if (!s.enginePanelEl.hidden) paintEnginePanel(ctx);
@@ -1137,11 +1151,25 @@ function setSystemMedia(ctx, blocks, ownerId = ctx.state.activeId) {
   putSystemMedia(ctx, ownerId, next);
 }
 
-function setAppliedPreset(ctx, presetId) {
+function extractPresetIds(conv) {
+  if (Array.isArray(conv?.applied_preset_ids) && conv.applied_preset_ids.length) {
+    return conv.applied_preset_ids.filter(Boolean);
+  }
+  return conv?.applied_preset_id ? [conv.applied_preset_id] : [];
+}
+
+function setLocalPresetStack(ctx, ids) {
   const s = ctx.state;
-  s.appliedPresetId = presetId;
+  const clean = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  s.appliedPresetIds = clean;
+  s.appliedPresetId = clean[0] ?? null;
+}
+
+function setAppliedPresetStack(ctx, ids) {
+  const s = ctx.state;
+  setLocalPresetStack(ctx, ids);
   if (!s.activeId) return;
-  s.docWriter.setAppliedPreset(s.activeId, presetId);
+  s.docWriter.setAppliedPreset(s.activeId, s.appliedPresetIds);
 }
 
 function setSystemPrompt(ctx, value) {
@@ -1316,15 +1344,20 @@ async function newConversation(ctx) {
   if (!draft) clearPendingAttachments(ctx);
   try {
     const preset = s.presetBar.presetForNewDoc();
+    const carryComposed = !draft && (s.appliedPresetIds.length > 1 || preset?.kind === 'recipe');
+    const carryDraftOrComposed = draft || carryComposed;
+    const nextIds = carryDraftOrComposed
+      ? [...s.appliedPresetIds]
+      : (preset?.id ? [preset.id] : []);
     const conv = await api.createConversation({
       title: 'New conversation',
       model_id: s.modelSelect.value || undefined,
-      system_prompt: (draft ? s.systemPrompt : preset?.system_prompt) || undefined,
-      system_media: (draft ? s.systemMedia : preset?.system_media)?.length
-        ? (draft ? s.systemMedia : preset.system_media)
+      system_prompt: (carryDraftOrComposed ? s.systemPrompt : preset?.system_prompt) || undefined,
+      system_media: (carryDraftOrComposed ? s.systemMedia : preset?.system_media)?.length
+        ? (carryDraftOrComposed ? s.systemMedia : preset.system_media)
         : undefined,
-      params: draft ? s.settingsBag.snapshot() : { ...(preset?.params ?? {}) },
-      applied_preset_id: (draft ? s.appliedPresetId : preset?.id) || undefined,
+      params: carryDraftOrComposed ? s.settingsBag.snapshot() : { ...(preset?.params ?? {}) },
+      applied_preset_ids: nextIds.length ? nextIds : undefined,
     });
     if (!ctx.alive) return;
     writeDraftPrompt(null);
@@ -1376,7 +1409,7 @@ async function deleteConversation(ctx, convId) {
     s.systemMedia = [];
     if (s.conversations.length) await selectConversation(ctx, s.conversations[0].id);
     else {
-      s.appliedPresetId = null;
+      setLocalPresetStack(ctx, []);
       s.settingsBag.hydrate(null);
       refreshThinkBtn(ctx);
       drawer.requestRebuild({ force: true });
@@ -1519,7 +1552,7 @@ function adoptConversationMeta(ctx, conv, { keepPrompt = false } = {}) {
     s.systemPrompt = conv.system_prompt ?? null;
     s.systemMedia = conv.system_media ?? [];
   }
-  s.appliedPresetId = conv.applied_preset_id ?? null;
+  setLocalPresetStack(ctx, extractPresetIds(conv));
   const lostParams = unrepresentableNote(s.settingsBag.hydrate(conv), 'conversation');
   if (lostParams) showStatus(ctx, lostParams, true);
   setRemoteGenerating(ctx, Boolean(conv.generating));
@@ -1647,7 +1680,7 @@ async function refreshAfterResume(ctx) {
         s.activeId = null;
         s.messages = [];
         s.systemPrompt = null;
-        s.appliedPresetId = null;
+        setLocalPresetStack(ctx, []);
         s.editingId = null;
         s.orphanEditorId = null;
         setRemoteGenerating(ctx, false);

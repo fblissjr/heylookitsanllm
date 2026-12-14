@@ -17,6 +17,10 @@
        reports env(safe-area-inset-top) as 0 and the page runs under the status
        bar; the default style starts the web view below an opaque bar tinted
        from theme-color, which is what the top bar's inset padding assumes. -->
+  <!-- Web App Manifest JSON only accepts one static theme_color/background_color
+       pair (no media queries), so manifest.json carries Lamplight dark (--surface
+       and --bg, verified by test_css_token_contrast.py) while the light/dark
+       <meta name="theme-color"> pair above handles both schemes once loaded. -->
   <link rel="manifest" href="manifest.json">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <meta name="apple-mobile-web-app-title" content="heylook">

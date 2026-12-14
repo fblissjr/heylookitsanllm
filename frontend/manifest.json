@@ -3,7 +3,7 @@
   "short_name": "heylook",
   "start_url": "/#/chat",
   "display": "standalone",
-  "background_color": "#191713",
+  "background_color": "#110f0c",
   "theme_color": "#191713",
   "icons": [
     {

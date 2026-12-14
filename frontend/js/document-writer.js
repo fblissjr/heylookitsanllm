@@ -64,11 +64,15 @@ export function createDocumentWriter({ update, onError }) {
       return chain;
     },
 
-    // Stamp which preset this document is RUNNING. Deliberately not chained
+    // Stamp which preset(s) this document is RUNNING. Deliberately not chained
     // with the prompt: it is a different column and a slow prompt PUT should
-    // not delay it.
-    setAppliedPreset(docId, presetId) {
-      update(docId, { applied_preset_id: presetId })
+    // not delay it. Accepts either an ordered array (`applied_preset_ids`) or
+    // a single legacy preset id (`applied_preset_id`).
+    setAppliedPreset(docId, presetIdOrIds) {
+      const payload = Array.isArray(presetIdOrIds)
+        ? { applied_preset_ids: presetIdOrIds }
+        : { applied_preset_id: presetIdOrIds };
+      update(docId, payload)
         .catch((err) => onError(`Preset stamp save failed: ${err.message}`));
     },
   };

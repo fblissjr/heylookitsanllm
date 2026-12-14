@@ -10,6 +10,7 @@
   html {
     background: var(--bg);
     overflow-anchor: none;
+    overscroll-behavior-y: none;
   }
 
   body {

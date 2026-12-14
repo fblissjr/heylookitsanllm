@@ -238,13 +238,17 @@ export async function speakChatMessage(ctx, msg) {
   }
 }
 
-export function buildChatVoicePanel(ctx) {
+export function buildChatVoicePanel(ctx, { inline = false } = {}) {
   const s = ctx.state;
   const hasStt = Boolean(s.sttModels?.length);
   const hasTts = Boolean(s.ttsModels?.length);
   if (!hasStt && !hasTts) return null;
 
-  const kids = [];
+  const kids = [
+    createEl('p', { class: 'muted small chat-voice-panel__ephemeral' }, [
+      'Dictation and read-aloud in Chat are ephemeral: microphone audio and TTS playback are never saved to disk or conversation history.',
+    ]),
+  ];
   if (hasStt) {
     const sttSel = createEl('select', { class: 'input', id: 'chat-voice-stt' },
       s.sttModels.map((m) => createEl('option', { value: m.id }, [
@@ -320,6 +324,12 @@ export function buildChatVoicePanel(ctx) {
     );
   }
   kids.push(createEl('a', { href: '#/audio', class: 'btn btn--sm' }, ['Open Audio playground']));
+  if (inline) {
+    return createEl('section', { class: 'cfg-section chat-voice-panel' }, [
+      createEl('h3', { class: 'cfg-section__title' }, ['Voice (STT / TTS)']),
+      createEl('div', { class: 'chat-voice-panel__body' }, kids),
+    ]);
+  }
   return createEl('details', { class: 'cfg-section chat-voice-panel' }, [
     createEl('summary', { class: 'cfg-section__title' }, ['Voice (STT / TTS)']),
     createEl('div', { class: 'chat-voice-panel__body' }, kids),

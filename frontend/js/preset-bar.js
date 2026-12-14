@@ -1,71 +1,20 @@
-// Shared preset section -- the drawer section for any page whose document
-// carries a system prompt + sampler params (chat conversations, notebooks).
+// Shared composable preset section -- the drawer section for any applet whose
+// document carries a system prompt + sampler params (Chat, Loom).
 //
-// The drawer holds what the DOCUMENT runs on, and this section says where
-// that came from and offers the two moves between a document and the preset
-// store. Managing presets (edit, rename, duplicate, delete) is the Presets
-// page's job (pages/presets.js), and that split is the point (owner,
-// 2026-10-05): this section used to carry a preset <select>, a read-only
-// preview of the selected preset, Save (overwrite), Save as new, Delete and a
-// drift line, beside the document's own prompt box, and it was hard to say
-// which prompt was in force or what each button would write where.
-//
-//   - TWO VERBS on the drawer's face, "Apply preset…" and "Save…", each
-//     opening a sheet in place. No button here appears or disappears with the
-//     document's state (owner, 2026-10-05: a better design, never at the cost
-//     of added complexity; a state-dependent control is complexity)
-//   - ONE PATH HERE OVERWRITES A STORED PRESET, and it cannot be aimed. Apply
-//     copies preset -> document. The Save sheet offers "Save as a new preset"
-//     first and always (document -> a NEW preset; a name in use is refused),
-//     and under it, only while the document is stamped with X and differs
-//     from it, "Overwrite X": the document written back to the preset it came
-//     from. That is the iterate loop (apply, tune the prompt in a
-//     conversation, write it back), and its target is a property of the
-//     DOCUMENT, never of a control: no select and no name box feeds it. The
-//     old Save took its target from a select that browsing moved and a name
-//     box the select pre-filled, and that cost a 35k-character prompt on
-//     2026-08-28. Overwrite names X on its face, ARMS ON EVERY PRESS, and
-//     refuses when X's stored row moved since this drawer read it. A named
-//     target is not a confirmation: as the sheet's first, one-press option it
-//     was hit on the way to save-as-new and replaced a stored prompt
-//     (2026-10-05). Do not give it a way to choose a target, do not put it
-//     above the create, and do not let it fire unarmed
-//   - the PROVENANCE LINE answers "which preset is this document running, and
-//     is it still that preset?" without opening anything: "No preset", "From
-//     preset X", or "X, modified: prompt and two knobs (...)". It reads the
-//     document's stamp (applied_preset_id) and compares the document's bag to
-//     that preset -- it is the old drift line's comparison, asked about the
-//     one preset that matters instead of whichever one a select was parked on
-//   - Apply is a PICKER: a list of every preset showing its own prompt, with
-//     one Apply button per entry. You read what a preset holds before it is
-//     copied anywhere, which is what the old preview existed for. It copies
-//     (LM Studio semantics -- no live binding), and arms ("Replace prompt?")
-//     only when it would replace a differing non-empty prompt: sampler knobs
-//     are trivially recoverable, the prompt is typed work
-//   - the prompt is an OVERRIDE BOX: a preset OWNS a system prompt and
-//     carries it onto whatever it is applied to, but a preset with NO prompt
-//     changes nothing -- the document keeps its own. Empty means "does not
-//     speak for the prompt", never "set it to empty" (owner rule 2026-08-11)
-//     -- see presetPrompt() below. Such a preset reads "settings only"
-//     wherever it is named
-//   - a preset is a COPY, never a link: editing the document never changes
-//     the preset, and editing the preset (on its page) never changes the
-//     document. After either, the provenance line says "modified"
-//   - a NEW document made from an open one starts as that document's stamped
-//     preset -- prompt + params + stamp -- via presetForNewDoc(), or blank.
-//     With no document open the drawer is the draft and the next document is
-//     created from exactly what it shows; Apply is the only way a preset gets
-//     in, and it stamps the draft.
-//
-// Presets are global (one /v1/presets store); the prompt side is the page's
-// document, adapted via getPrompt/setPrompt. The section subscribes to
-// sampler changes itself (onSettingsChange, torn down with the mount); the
-// page owns what it can't see: calling updateProvenance() from its
-// prompt-input handler, wiring onDrawerOpen into its drawer contribution, and
-// -- when it renders the applied-preset chip -- supplying docId/onIndicator,
-// calling refresh() eagerly at mount (the chip needs preset names before the
-// drawer's first lazy fetch), and calling syncIndicator() at EVERY point the
-// active document changes (select/create/delete, including failure paths).
+// Inherits the backend /v1/presets contract directly (v2.0.433):
+//   - Server-derived `kind` ('base' | 'lens' | 'sampler' | 'bundle' | 'recipe')
+//     and `namespace` (external_key prefix before ':', null = personal) drive
+//     filtering and role actions without client-side name regexes.
+//   - Composition runs through POST /v1/presets/resolve (inline_media: false)
+//     so Chat, Loom, CLI, and external clients share one server compiler.
+//   - A document's bag stays a copy (never a live link), stamped with its
+//     ordered `applied_preset_ids` provenance stack.
+//   - Decoupled edits: applying/toggling a prompt-only `base` or `lens` leaves
+//     existing samplers alone; applying a `sampler` profile leaves the prompt
+//     and active lenses alone.
+//   - Safe Save: "Save as a new preset" is always first; multi-preset stacks
+//     offer "Save stack as recipe" (`composition`) and never ambiguous Overwrite;
+//     single-preset modified docs offer armed "Overwrite X" below create.
 
 import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
@@ -77,36 +26,64 @@ const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven'
   'eleven', 'twelve'];
 const countWord = (n) => COUNT_WORDS[n] ?? String(n);
 
-// adapter = {
-//   getPrompt():        string|null  -- the document's current system prompt
-//   setPrompt(v|null):  void         -- apply copies the preset's prompt here
-//   onStatus(text, isError?): void   -- the page's status line
-//   docId?():           string|null  -- the active document (conversation/
-//                                       notebook) id; enables the indicator
-//   onIndicator?(info): void         -- applied-preset chip feed: null, or
-//                                       { name, edited } for the active doc
-//   getStamp?():        string|null  -- the active document's stored
-//                                       applied_preset_id
-//   setStamp?(id|null): void         -- persist it (the page owns the write,
-//                                       same division as setPrompt)
-//   model?():           {caps, thinking}|null -- the selected model
-//                                       (settings.rowModel): a save keeps what
-//                                       it can use, an apply removes the rest
-//                                       and says so, provenance ignores it
-//   noun?:              string       -- what the page calls its document
-//                                       ('conversation', 'notebook'), for the
-//                                       Save sheet's own words
-// }
-// A preset holds what the panel showed when it was saved (owner, 2026-09-27):
-// saving on one model and applying on another removes what the second cannot
-// use, named on the status line, rather than keeping it silently unused.
-export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator, getStamp, setStamp,
-                                       model = () => null, noun = 'document', bag = createSettingsBag() }) {
+const KIND_LABELS = Object.freeze({
+  base: 'Base',
+  lens: 'Lens',
+  sampler: 'Knobs',
+  recipe: 'Recipe',
+  bundle: 'Bundle',
+});
+
+const KIND_FILTERS = Object.freeze([
+  ['all', 'All'],
+  ['base', 'Bases'],
+  ['lens', 'Lenses'],
+  ['sampler', 'Knobs'],
+  ['recipe', 'Recipes'],
+  ['bundle', 'Bundles'],
+]);
+
+const presetKind = (p) => p?.kind || (p?.composition?.length
+  ? 'recipe'
+  : ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && (p?.system_prompt || p?.system_media?.length))
+    ? 'lens'
+    : (!(p?.system_prompt || p?.system_media?.length) && Object.keys(p?.params ?? {}).length)
+      ? 'sampler'
+      : ((p?.system_prompt || p?.system_media?.length) && Object.keys(p?.params ?? {}).length)
+        ? 'bundle'
+        : 'base');
+
+export function createPresetBar(ctx, {
+  getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator,
+  getStamp, setStamp, getStack, setStack,
+  model = () => null, noun = 'document', bag = createSettingsBag(),
+}) {
   let presets = [];
-  let provEl = null;  // latest built section's provenance line; detached writes are harmless
-  let drawerStatusEl = null; // in-drawer status line so phone users read feedback (FB-02)
+  let provEl = null;
+  let stackEl = null;
+  let drawerStatusEl = null;
   let drawerStatus = { text: '', isError: false };
-  let syncUpdate = null; // latest built section's "Overwrite X" option: offered or not, with the line
+  let syncUpdate = null;
+  let pickerState = { query: '', kind: 'all', namespace: '__all__' };
+  let resolving = false;
+
+  const readStackIds = () => {
+    if (getStack) {
+      const ids = getStack();
+      return Array.isArray(ids) ? ids.filter(Boolean) : [];
+    }
+    const single = getStamp?.() ?? null;
+    return single ? [single] : [];
+  };
+
+  const writeStackIds = (ids) => {
+    const clean = Array.isArray(ids) ? ids.filter(Boolean) : [];
+    if (setStack) {
+      setStack(clean);
+    } else {
+      setStamp?.(clean[0] ?? null);
+    }
+  };
 
   function reportStatus(text, isError = false) {
     drawerStatus = { text: text || '', isError: Boolean(isError) };
@@ -117,56 +94,29 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     }
     onStatus(text, isError);
   }
-  // The stamp -- which preset a document EXPLICITLY had applied/saved onto
-  // it -- lives on the DOCUMENT (getStamp/setStamp -> applied_preset_id), so
-  // provenance survives a reload and is the same on every device, like every
-  // other piece of per-document state. What is stored stays strictly
-  // explicit: Apply and Save as new write it and NOTHING else does. A
-  // document whose state merely equals some preset is not claimed for it
-  // (that inference fed the chip until Phase 3b; a second source of
-  // "which preset is this" is how the chip and the drawer came to disagree).
-  // A stamp naming a preset that no longer exists is self-healing: it
-  // resolves to nothing here and the document reads "No preset".
 
-  const fingerprint = () => JSON.stringify(presets.map((p) => [p.id, p.name, p.updated_at]));
+  const fingerprint = () => JSON.stringify(presets.map((p) => [
+    p.id, p.name, p.updated_at, p.kind, p.namespace, p.composition,
+  ]));
 
-  // The preset the document is stamped with, from the live list.
-  const stamped = () => presets.find((p) => p.id === (getStamp?.() ?? null));
+  const byId = () => new Map(presets.map((p) => [p.id, p]));
+  const stampedStack = () => {
+    const map = byId();
+    return readStackIds().map((id) => map.get(id)).filter(Boolean);
+  };
+  const stamped = () => {
+    const list = stampedStack();
+    return list.length === 1 ? list[0] : null;
+  };
 
-  // A preset's system_prompt is an OVERRIDE, not a value (owner rule
-  // 2026-08-11): the preset OWNS a prompt and carries it onto whatever it is
-  // applied to, but an EMPTY one means "this preset does not speak for the
-  // prompt" -- applying it leaves the document's prompt exactly as it was,
-  // rather than blanking it. Consequences, all deliberate: only a preset that
-  // actually carries a prompt can replace one (so the armed "Replace prompt?"
-  // is the true test of loss), a promptless preset can never eat typed work,
-  // and provenance ignores the prompt for such a preset because it makes no
-  // claim about it.
   const presetPrompt = (p) => p?.system_prompt || null;
   const presetMedia = (p) => (Array.isArray(p?.system_media) && p.system_media.length ? p.system_media : []);
   const mediaSig = (blocks) => JSON.stringify((blocks ?? []).map((b) => (
     b?.source?.media_id || b?.source?.url || (b?.source?.data ? `b64:${b.source.data.slice(0, 32)}:${b.source.data.length}` : '')
   )));
 
-  // The preset a NEW document should start from when one is created FROM an
-  // open document (owner decision 2026-08-11: the preset is the unit of
-  // continuity across documents): the open document's stamped preset, as the
-  // PRESET stores it, not as the document has since drifted. Returns null
-  // without one -- the page then starts the document blank, never from the
-  // open document's own values (owner, 2026-09-26: they leaked into every new
-  // chat). Starting-as counts as an apply, so the page passes the id as
-  // applied_preset_id at create.
-  //
-  // With NO document open the page does not ask: the drawer then IS the next
-  // document, and it is created from exactly what the drawer shows -- a
-  // preset reaches it through Apply, like anywhere else.
   const presetForNewDoc = () => (docId?.() ? (stamped() ?? null) : null);
 
-  // Resolves true when the list actually changed, so cosmetic repaints can be
-  // skipped.
-  // The list, or a throw. refresh() is the tolerant caller, for repaints that
-  // can live with the list they already have; a write that must not land on a
-  // stale row (updateStamped) calls this one and stops on a failure.
   async function load() {
     const res = await api.listPresets({ signal: ctx.signal });
     presets = res.presets ?? [];
@@ -182,9 +132,6 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     return fingerprint() !== before;
   }
 
-  // Drawer onOpen hook: lazily refresh the list, repaint only if it changed.
-  // The provenance line is repainted DIRECTLY as well, because the rebuild is
-  // skipped whenever focus is in the drawer body.
   function onDrawerOpen() {
     refresh().then((changed) => {
       if (!ctx.alive || !changed) return;
@@ -193,25 +140,12 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     });
   }
 
-  // Which knobs differ between a preset and the live panel. Field-by-field
-  // over PARAM_META, not JSON compare -- key order round-trips through the
-  // server and can't be trusted.
   function samplerDrift(preset) {
-    // Only what THIS model can use: a preset saved on another model is still
-    // the one running when its other keys were removed on apply.
     const now = bag.snapshot();
     const saved = withoutInapplicable(preset.params, model());
     return Object.keys(PARAM_META).filter((k) => !paramValuesEqual(now[k] ?? null, saved[k] ?? null));
   }
 
-  // Has anything this preset SPEAKS FOR changed? In its two halves, because
-  // the provenance line names which -- one word covering both "you nudged
-  // temperature" and "you rewrote the whole prompt" read as alarming after a
-  // trivial edit and identical after a total rewrite.
-  //
-  // A promptless preset makes no claim about the prompt, so `prompt` is false
-  // for it by construction -- the override-box rule falls out of presetPrompt()
-  // rather than being restated here.
   function driftParts(preset) {
     const incoming = presetPrompt(preset);
     const incomingMedia = presetMedia(preset);
@@ -220,35 +154,72 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     return {
       prompt: Boolean(incoming && incoming !== (getPrompt() ?? null)),
       media: Boolean(incomingMedia.length && mediaSig(incomingMedia) !== mediaSig(curMedia)),
-      // Which knobs, by their panel labels.
       fields: fields.map((k) => PARAM_META[k].label.toLowerCase()),
     };
   }
 
-  // THE answer to "which preset is this document running, and is it still
-  // that preset?". One function: the drawer's line, the bar chip and the
-  // picker's "applied here" mark all read it, so they cannot disagree.
-  // Null = no preset. The draft (no document open) has a stamp of its own,
-  // written by Apply; the pages clear it whenever they enter that state.
   function provenance() {
-    const preset = stamped();
-    if (!preset) return null;
-    const { prompt, media, fields } = driftParts(preset);
+    const list = stampedStack();
+    if (!list.length) return null;
+    if (list.length === 1) {
+      const preset = list[0];
+      const kind = presetKind(preset);
+      if (kind === 'recipe') {
+        return {
+          id: preset.id,
+          ids: [preset.id],
+          name: preset.name,
+          stack: list,
+          carriesPrompt: true,
+          prompt: false,
+          media: false,
+          fields: [],
+          modified: false,
+          composed: true,
+        };
+      }
+      const { prompt, media, fields } = driftParts(preset);
+      return {
+        id: preset.id,
+        ids: [preset.id],
+        name: preset.name,
+        stack: list,
+        carriesPrompt: Boolean(presetPrompt(preset) || presetMedia(preset).length),
+        prompt,
+        media,
+        fields,
+        modified: prompt || media || fields.length > 0,
+        composed: false,
+      };
+    }
+    const primary = list.find((p) => presetKind(p) !== 'sampler') ?? list[0];
+    const lenses = list.filter((p) => presetKind(p) === 'lens');
+    const summaryName = lenses.length
+      ? `${primary.name} + ${lenses.length} ${lenses.length === 1 ? 'lens' : 'lenses'}`
+      : `${primary.name} + ${list.length - 1}`;
     return {
-      id: preset.id,
-      name: preset.name,
-      carriesPrompt: Boolean(presetPrompt(preset) || presetMedia(preset).length),
-      prompt,
-      media,
-      fields,
-      modified: prompt || media || fields.length > 0,
+      id: primary.id,
+      ids: list.map((p) => p.id),
+      name: summaryName,
+      stack: list,
+      carriesPrompt: list.some((p) => Boolean(presetPrompt(p) || presetMedia(p).length || presetKind(p) === 'recipe')),
+      prompt: false,
+      media: false,
+      fields: [],
+      modified: false,
+      composed: true,
     };
   }
 
-  // The same answer in words: a bold lead that stands alone, and the detail.
   function provenanceText() {
     const p = provenance();
     if (!p) return { lead: 'No preset', detail: '' };
+    if (p.stack.length > 1) {
+      return {
+        lead: `Composed (${p.stack.length})`,
+        detail: ': copy-on-apply; edits below stay in this ' + noun,
+      };
+    }
     if (!p.modified) {
       return {
         lead: `From preset ${p.name}`,
@@ -264,43 +235,41 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     return { lead: `${p.name}, modified`, detail: `: ${what.join(' and ')}` };
   }
 
-  // Would applying `preset` overwrite a non-empty document prompt with
-  // something different? (The one destructive thing Apply can do.) A preset
-  // carrying no prompt overrides nothing, so it is never destructive and
-  // never arms.
   function wouldReplacePrompt(preset) {
+    const kind = presetKind(preset);
+    if (kind === 'lens' || kind === 'sampler') return false;
     const incoming = presetPrompt(preset);
     const prompt = getPrompt();
+    if (kind === 'recipe') return Boolean(prompt);
     return Boolean(incoming && prompt && incoming !== prompt);
   }
 
-  // The applied-preset chip's feed, for the active document.
   function indicatorInfo() {
     if (!docId?.()) return null;
     const p = provenance();
     return p ? { name: p.name, edited: p.modified } : null;
   }
 
-  // What is in force for the SYSTEM PROMPT specifically, for a page that
-  // surfaces it outside the drawer. Separate from indicatorInfo(), which
-  // answers the whole-document question (prompt + samplers): a user asking
-  // "what prompt am I running, and is it still the preset's?" is not served
-  // by a chip that also flips on a temperature nudge. Only a preset that
-  // CARRIES a prompt counts as its source -- a promptless one overrides
-  // nothing, so it can neither claim the prompt nor be "modified" from.
   function promptState() {
     const prompt = getPrompt() ?? null;
-    const preset = stamped();
+    const list = stampedStack();
+    if (list.length > 1) {
+      const promptItems = list.filter((p) => presetKind(p) !== 'sampler');
+      return {
+        prompt,
+        presetName: promptItems.length ? promptItems.map((p) => p.name).join(' + ') : null,
+        modified: false,
+      };
+    }
+    const preset = list[0] ?? null;
     const source = presetPrompt(preset);
     return {
       prompt,
-      presetName: source ? preset.name : null,
+      presetName: (source || presetKind(preset) === 'recipe') ? preset.name : null,
       modified: Boolean(source && prompt !== source),
     };
   }
 
-  // Feed the page's chip. Public: pages call it on document switch/create --
-  // the drawer may be closed then, so the provenance path can't be relied on.
   function syncIndicator() {
     onIndicator?.(indicatorInfo());
   }
@@ -308,99 +277,232 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
   function paintProvenance(el) {
     const { lead, detail } = provenanceText();
     const [leadEl, detailEl] = el.children;
-    // write-on-change: this runs per keystroke in the prompt editors
     if (leadEl.textContent !== lead) leadEl.textContent = lead;
     if (detailEl.textContent !== detail) detailEl.textContent = detail;
   }
 
   function updateProvenance() {
-    syncIndicator(); // the chip tracks the same edits the line does
+    syncIndicator();
     if (provEl) paintProvenance(provEl);
-    syncUpdate?.(); // the Save sheet offers "Overwrite X" only while the line reads "X, modified"
+    syncUpdate?.();
   }
 
-  // The section owns the sampler half of provenance-tracking (settings.js is
-  // global, no page mediation needed); a consumer can't forget it and go
-  // stale. After a drawer close the last section is detached -- drop the
-  // reference so the dead subtree can be collected.
   ctx.onTeardown(bag.onChange(ctx.guard(() => {
-    // No early return: with the drawer closed the line is gone, but the
-    // applied-preset chip still needs the sampler-edit sync.
-    if (provEl && !provEl.isConnected) { provEl = null; syncUpdate = null; }
+    if (provEl && !provEl.isConnected) { provEl = null; stackEl = null; syncUpdate = null; }
     updateProvenance();
   })));
 
-  function apply(preset) {
-    bag.apply(preset.params ?? {});
-    const removed = droppedNote(bag.reconcile(model()));
-    // Override box: carry the prompt when the preset has one, otherwise
-    // leave whatever the document (or the model's own default) uses.
-    const incoming = presetPrompt(preset);
-    const incomingMedia = presetMedia(preset);
-    if (incoming) {
-      setPrompt(incoming);
-      const activeModelId = model()?.id;
-      if (activeModelId) {
-        // Best-effort: if a managed disk prefix snapshot exists for this
-        // (preset, model) pair, warm it into RAM silently (404/409 ignored).
-        api.loadPresetSnapshot(preset.id, { model_id: activeModelId }).catch(() => {});
+  // Resolve and apply an ordered preset ID stack through POST /v1/presets/resolve
+  // so prompt composition, media merging, and capability filtering are 100%
+  // backend-authoritative.
+  async function applyStack(nextIds, { baseSystem = null, applyParams = true, statusNote = '' } = {}) {
+    if (resolving) return;
+    const cleanIds = nextIds.filter(Boolean);
+    const map = byId();
+    const chosen = cleanIds.map((id) => map.get(id)).filter(Boolean);
+    if (!chosen.length) {
+      writeStackIds([]);
+      reportStatus(statusNote || 'Preset stack cleared.');
+      drawer.requestRebuild({ force: true });
+      syncIndicator();
+      return;
+    }
+
+    const activeModel = model();
+    const activeModelId = activeModel?.id ?? null;
+    const anyCarriesParams = chosen.some((p) => (
+      presetKind(p) === 'sampler'
+      || presetKind(p) === 'bundle'
+      || presetKind(p) === 'recipe'
+      || Object.keys(p.params ?? {}).length > 0
+    ));
+    const anyCarriesPrompt = chosen.some((p) => (
+      Boolean(presetPrompt(p) || presetMedia(p).length || presetKind(p) === 'recipe')
+    ));
+
+    if (activeModelId) {
+      resolving = true;
+      try {
+        const res = await api.resolvePresets({
+          presets: cleanIds,
+          model: activeModelId,
+          ...(baseSystem ? { system: baseSystem } : {}),
+          inline_media: false,
+        }, { signal: ctx.signal });
+        if (!ctx.alive) return;
+
+        if (anyCarriesPrompt && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
+          setPrompt(res.resolved_system_prompt);
+        }
+        if (anyCarriesPrompt && setMedia && Array.isArray(res.resolved_system_media) && res.resolved_system_media.length) {
+          setMedia(res.resolved_system_media);
+        }
+        if (applyParams && anyCarriesParams) {
+          bag.apply(res.resolved_params ?? {});
+        }
+        if (cleanIds.length === 1 && res.resolved_system_prompt) {
+          api.loadPresetSnapshot(cleanIds[0], { model_id: activeModelId }).catch(() => {});
+        }
+        writeStackIds(cleanIds);
+
+        const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
+        const dropMsg = dropped.length ? ` Dropped for ${activeModelId}: ${dropped.join(', ')}.` : '';
+        const baseMsg = statusNote || (chosen.length === 1
+          ? (anyCarriesPrompt
+            ? `Preset "${chosen[0].name}" applied.`
+            : `Preset "${chosen[0].name}" applied. System prompt unchanged.`)
+          : `Composed ${chosen.map((p) => `"${p.name}"`).join(' + ')}.`);
+        reportStatus(`${baseMsg}${dropMsg}`);
+        drawer.requestRebuild({ force: true });
+        syncIndicator();
+      } catch (err) {
+        if (!ctx.alive) return;
+        reportStatus(`Preset resolve failed: ${err.message}`, true);
+      } finally {
+        resolving = false;
       }
+      return;
     }
-    if (incomingMedia.length && setMedia) {
-      setMedia(incomingMedia);
+
+    // Fallback when no model is selected yet (cannot call model-scoped /resolve).
+    const first = chosen[0];
+    if (applyParams && anyCarriesParams) {
+      const merged = {};
+      for (const p of chosen) Object.assign(merged, p.params ?? {});
+      bag.apply(merged);
     }
-    // A draft (no document yet) is stamped too: the page carries it into
-    // the document the first send creates.
-    setStamp?.(preset.id);
-    reportStatus(((incoming || incomingMedia.length)
-      ? `Preset "${preset.name}" applied.`
-      : `Preset "${preset.name}" applied. It carries no system prompt, so this one is unchanged.`)
-      + (removed ? ` ${removed}` : ''));
-    // Force: the Apply button lives in the drawer, so the focus guard would
-    // otherwise skip the repaint that shows the applied values (and closes
-    // the picker).
+    const removed = droppedNote(bag.reconcile(activeModel));
+    if (anyCarriesPrompt) {
+      let acc = baseSystem || null;
+      for (const p of chosen) {
+        const txt = presetPrompt(p);
+        if (!txt) continue;
+        const mode = p.prompt_mode || 'replace';
+        if (mode === 'prepend') acc = acc ? `${txt}\n\n${acc}` : txt;
+        else if (mode === 'append') acc = acc ? `${acc}\n\n${txt}` : txt;
+        else acc = txt;
+      }
+      if (acc) setPrompt(acc);
+    }
+    if (setMedia) {
+      const media = chosen.flatMap((p) => presetMedia(p));
+      if (media.length) setMedia(media);
+    }
+    writeStackIds(cleanIds);
+    reportStatus((statusNote || `Preset "${first.name}" applied.`) + (removed ? ` ${removed}` : ''));
     drawer.requestRebuild({ force: true });
-    // Explicitly, not via the settings-change listener: that fires from
-    // applySettings BEFORE the prompt and stamp are written above, so relying
-    // on it would paint the chips from pre-apply state (and not fire at all
-    // for a preset carrying no sampler params).
     syncIndicator();
   }
 
-  // One sentence, one place: the local check and the server's 409 say it.
+  // Context-aware preset action based on server-derived `kind`.
+  function activatePreset(preset) {
+    const kind = presetKind(preset);
+    const curIds = readStackIds();
+    const map = byId();
+    const curPresets = curIds.map((id) => map.get(id)).filter(Boolean);
+
+    if (kind === 'lens') {
+      if (curIds.includes(preset.id)) {
+        const nextIds = curIds.filter((id) => id !== preset.id);
+        return applyStack(nextIds, {
+          applyParams: false,
+          statusNote: `Removed lens "${preset.name}".`,
+        });
+      }
+      // If no base preset is in stack yet, preserve any typed prompt as baseSystem.
+      const hasPromptInStack = curPresets.some((p) => (
+        Boolean(presetPrompt(p) || presetKind(p) === 'recipe')
+      ));
+      const baseSystem = !hasPromptInStack ? (getPrompt() || null) : null;
+      return applyStack([...curIds, preset.id], {
+        baseSystem,
+        applyParams: Object.keys(preset.params ?? {}).length > 0,
+        statusNote: `Layered lens "${preset.name}".`,
+      });
+    }
+
+    if (kind === 'sampler') {
+      const withoutSamplers = curIds.filter((id) => presetKind(map.get(id)) !== 'sampler');
+      return applyStack([...withoutSamplers, preset.id], {
+        applyParams: true,
+        statusNote: `Applied sampler profile "${preset.name}" (prompt unchanged).`,
+      });
+    }
+
+    if (kind === 'recipe') {
+      return applyStack([preset.id], {
+        applyParams: true,
+        statusNote: `Applied recipe "${preset.name}".`,
+      });
+    }
+
+    // `base` or `bundle`: replace existing base/bundle/recipe at the front while
+    // preserving active `lens` and `sampler` layers.
+    const keptLayers = curIds.filter((id) => {
+      const k = presetKind(map.get(id));
+      return k === 'lens' || (k === 'sampler' && kind === 'base');
+    });
+    const nextIds = [preset.id, ...keptLayers];
+    return applyStack(nextIds, {
+      applyParams: kind === 'bundle' || keptLayers.some((id) => presetKind(map.get(id)) === 'sampler'),
+    });
+  }
+
+  function removeFromStack(presetId) {
+    const map = byId();
+    const removed = map.get(presetId);
+    const nextIds = readStackIds().filter((id) => id !== presetId);
+    if (!nextIds.length) {
+      writeStackIds([]);
+      reportStatus(removed ? `Removed "${removed.name}" from stack.` : 'Cleared preset stack.');
+      drawer.requestRebuild({ force: true });
+      syncIndicator();
+      return;
+    }
+    applyStack(nextIds, {
+      applyParams: presetKind(removed) === 'sampler' || presetKind(removed) === 'bundle',
+      statusNote: removed ? `Removed "${removed.name}" from stack.` : undefined,
+    });
+  }
+
   const nameTakenNote = (name) =>
     `A preset named "${name}" already exists. Pick another name, or edit that one on the Presets page.`;
 
-  // Create under the typed name. Never overwrites: a taken name is a REFUSAL,
-  // not a silent clobber. Decided against a FRESH list, because the local
-  // cache can miss a name another device just added (and the server's own 409
-  // is the real backstop). Resolves true when a preset was created.
-  async function saveAsNew(name) {
+  async function saveAsNew(name, { asRecipe = false } = {}) {
     name = name.trim();
     if (!name) return false;
     try {
       await refresh();
       if (!ctx.alive) return false;
       if (presets.some((p) => p.name === name)) {
-        // NO rebuild: force:true bypasses the focus guard, replaces the
-        // section, and the name you just typed is gone -- with the keyboard
-        // closed, on a phone -- at the exact moment you are told to pick
-        // another.
         reportStatus(nameTakenNote(name), true);
         return false;
       }
-      const saved = await api.createPreset({
-        name,
-        system_prompt: getPrompt(),
-        ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
-        params: bag.samplerParams(model()),
-      });
+      let payload;
+      if (asRecipe) {
+        const list = stampedStack();
+        const refs = list.map((p) => p.external_key || p.id);
+        payload = {
+          name,
+          system_prompt: null,
+          params: {},
+          composition: refs,
+        };
+      } else {
+        payload = {
+          name,
+          system_prompt: getPrompt(),
+          ...(getMedia ? { system_media: getMedia() ?? [] } : {}),
+          params: bag.samplerParams(model()),
+        };
+      }
+      const saved = await api.createPreset(payload);
       if (!ctx.alive) return false;
       presets.unshift(saved);
-      // saving snapshots the current doc state -- the doc IS this preset now
-      // (a draft included, as in apply)
-      setStamp?.(saved.id);
-      reportStatus(`Preset "${saved.name}" saved.`);
+      writeStackIds([saved.id]);
+      reportStatus(asRecipe
+        ? `Recipe "${saved.name}" saved (links ${saved.composition?.length ?? 0} presets).`
+        : `Preset "${saved.name}" saved.`);
       drawer.requestRebuild({ force: true });
       syncIndicator();
       return true;
@@ -411,23 +513,10 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     }
   }
 
-  // Write the document back to the preset it is stamped with: the iterate
-  // loop's second half. `built` is the stamped preset as the section that
-  // owns the option read it; everything is re-asked here, because the click
-  // is the only moment that matters and a hidden option can still be clicked
-  // by a script.
   async function updateStamped(built) {
     const now = provenance();
-    // Stamped with THIS preset, and differing from it: the only state in
-    // which there is anything to write, and the only one the option shows in.
-    if (!now || now.id !== built.id || !now.modified) return;
+    if (!now || now.composed || now.id !== built.id || !now.modified) return;
     try {
-      // Refetch FIRST. The write keeps no history, so it must not land on a
-      // row that changed after the line above was computed from it. load(),
-      // not refresh(): a refetch that fails has to stop the write (the catch
-      // below reports it), and refresh() swallows the failure and leaves the
-      // old list, against which the stamp check passes by comparing a cached
-      // row with itself.
       await load();
       if (!ctx.alive) return;
       const target = presets.find((p) => p.id === built.id);
@@ -444,8 +533,6 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
         syncIndicator();
         return;
       }
-      // No `name`: PUT patches only the fields it is given, and re-sending a
-      // cached name reverts a rename made on another device.
       const prompt = getPrompt() ?? null;
       const saved = await api.updatePreset(target.id, {
         system_prompt: prompt,
@@ -454,9 +541,6 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
       });
       if (!ctx.alive) return;
       presets[presets.indexOf(target)] = saved;
-      // An empty prompt is written as none (the override-box rule): the
-      // preset stays in the list and carries settings only. Say so, because
-      // that is the write that reads as "my preset disappeared" later.
       reportStatus(prompt
         ? `Preset "${saved.name}" updated from this one.`
         : `Preset "${saved.name}" updated from this one. It now carries no system prompt (settings only).`);
@@ -468,112 +552,226 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     }
   }
 
-  // One entry of the Apply picker: the preset's name, what it carries, its
-  // OWN prompt, and the button that copies it here. The text shown is the
-  // object applied, so what was read is what lands.
-  function buildOption(preset, current) {
+  function buildOption(preset, current, activeSet) {
+    const kind = presetKind(preset);
     const carries = presetPrompt(preset);
     const carriesMedia = presetMedia(preset);
+    const inStack = activeSet.has(preset.id);
+
+    const actionLabel = kind === 'lens'
+      ? (inStack ? 'Remove' : '+ Layer')
+      : kind === 'sampler'
+        ? (inStack ? 'Active' : 'Use knobs')
+        : 'Apply';
+
     const applyBtn = armedConfirm(
       createEl('button', {
-        type: 'button', class: 'btn btn--sm',
-        title: (carries || carriesMedia.length) ? 'Copy this preset here (prompt + settings)' : 'Copy this preset\'s settings here',
-        'aria-label': `Apply preset ${preset.name}`,
-      }, ['Apply']),
-      () => apply(preset),
+        type: 'button',
+        class: `btn btn--sm${inStack ? ' btn--ghost' : ''}`,
+        title: kind === 'lens'
+          ? (inStack ? 'Remove this lens from the stack' : `Layer (${preset.prompt_mode}) onto the current prompt`)
+          : kind === 'sampler'
+            ? 'Apply sampler knobs without changing your system prompt'
+            : (carries || carriesMedia.length || kind === 'recipe')
+              ? 'Copy this preset here'
+              : 'Copy this preset\'s settings here',
+        'aria-label': `${actionLabel} ${preset.name}`,
+      }, [actionLabel]),
+      () => activatePreset(preset),
       'Replace prompt?',
       () => wouldReplacePrompt(preset),
-      // What this Apply would do: copy THIS preset over THIS prompt. Either
-      // half moving voids the arm (the prompt box is another drawer section
-      // this one gets no events from).
       () => JSON.stringify([preset.id, getPrompt() ?? null]),
     );
-    // Tags beside the name, not sentences under it: an entry is a CHOICE,
-    // and a list of them read as a list of things already applied (owner,
-    // 2026-10-05). Only the one preset this document came from carries the
-    // "applied here" tag, in the chosen-item fill.
-    const marks = [];
-    if (!carries && !carriesMedia.length) marks.push(createEl('span', { class: 'preset-option__mark' }, ['settings only']));
+
+    const marks = [
+      createEl('span', { class: `preset-option__mark preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]),
+    ];
+    if (preset.namespace) {
+      marks.push(createEl('span', { class: 'preset-option__mark' }, [preset.namespace]));
+    }
     if (carriesMedia.length) {
       marks.push(createEl('span', { class: 'preset-option__mark' }, [
         `${carriesMedia.length} ${carriesMedia.length === 1 ? 'image' : 'images'}`,
       ]));
     }
-    if (current?.id === preset.id) {
-      marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' },
-        [current.modified ? 'applied here, modified since' : 'applied here']));
+    if (inStack) {
+      const label = (!current?.composed && current?.modified)
+        ? 'applied here, modified since'
+        : 'in stack';
+      marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' }, [label]));
     }
-    return createEl('div', { class: 'preset-option', dataset: { name: preset.name } }, [
+
+    let previewNode;
+    if (kind === 'recipe') {
+      previewNode = createEl('div', { class: 'preset-option__prompt' }, [
+        `Composes: ${(preset.composition ?? []).join(' → ')}`,
+      ]);
+    } else if (carries) {
+      previewNode = createEl('div', { class: 'preset-option__prompt' }, [carries]);
+    } else {
+      previewNode = createEl('div', { class: 'preset-option__prompt preset-option__prompt--none' }, [
+        'Carries no system prompt: applies sampler settings and leaves the prompt untouched.',
+      ]);
+    }
+
+    return createEl('div', { class: 'preset-option', dataset: { name: preset.name, kind } }, [
       createEl('div', { class: 'preset-option__head' }, [
         createEl('span', { class: 'preset-option__name' }, [preset.name]),
         ...marks,
         applyBtn,
       ]),
-      carries
-        ? createEl('div', { class: 'preset-option__prompt' }, [carries])
-        : createEl('div', { class: 'preset-option__prompt preset-option__prompt--none' }, [
-          'Carries no system prompt: applying it changes the settings and leaves the prompt as it is.',
-        ]),
+      previewNode,
     ]);
   }
 
   function buildSection() {
-    // role=status: the line changes live as the prompt or a knob is edited
-    // -- announced, not just shown (DESIGN.md §7). .preset-provenance is the
-    // E2E hook.
     provEl = createEl('div', {
       class: 'preset-provenance', role: 'status',
-      title: 'A preset is a copy. Applying one stamps it here; later edits on either side '
-        + 'never reach the other.',
+      title: 'A preset is copied on apply; server /v1/presets/resolve composes stacked bases, lenses, and knobs.',
     }, [
       createEl('strong', { class: 'preset-provenance__lead' }),
       createEl('span', { class: 'preset-provenance__detail muted' }),
     ]);
     paintProvenance(provEl);
 
-    // ---- the Apply sheet: every preset, with its own prompt ---------------
+    // Compact active recipe chip strip
+    const stackList = stampedStack();
+    stackEl = createEl('div', {
+      class: 'preset-stack',
+      hidden: !stackList.length,
+      role: 'list',
+      'aria-label': 'Active preset stack',
+    }, stackList.map((p) => {
+      const kind = presetKind(p);
+      const rmBtn = createEl('button', {
+        type: 'button',
+        class: 'preset-stack__rm',
+        'aria-label': `Remove ${p.name} from stack`,
+        title: `Remove ${p.name}`,
+      }, ['×']);
+      rmBtn.addEventListener('click', () => removeFromStack(p.id));
+      return createEl('span', { class: 'preset-stack__chip', role: 'listitem' }, [
+        createEl('span', { class: `preset-stack__badge preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]),
+        createEl('span', { class: 'preset-stack__name' }, [p.name]),
+        rmBtn,
+      ]);
+    }));
+
+    // ---- Picker sheet (search + server kind + namespace filters) ----------
     const pickerEl = createEl('div', {
       class: 'preset-sheet preset-picker', id: 'preset-picker', hidden: true,
-      role: 'group', 'aria-label': 'Presets to apply',
+      role: 'group', 'aria-label': 'Presets and lenses to apply',
     });
-    const fillPicker = () => {
+    const listWrap = createEl('div', { class: 'preset-picker__list' });
+
+    const renderPickerList = () => {
       const current = provenance();
-      pickerEl.replaceChildren(...(presets.length
-        ? [
-          // Says what the list is FOR. Without it the entries read as status.
-          createEl('div', { class: 'preset-sheet__heading' }, [`Choose a preset to copy into this ${noun}`]),
-          ...presets.map((p) => buildOption(p, current)),
-        ]
+      const activeSet = new Set(readStackIds());
+      const q = pickerState.query.trim().toLowerCase();
+      const filtered = presets.filter((p) => {
+        if (pickerState.kind !== 'all' && presetKind(p) !== pickerState.kind) return false;
+        if (pickerState.namespace === '__personal__' && p.namespace != null) return false;
+        if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
+            && p.namespace !== pickerState.namespace) return false;
+        if (q) {
+          const hay = `${p.name} ${p.external_key ?? ''} ${p.system_prompt ?? ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      listWrap.replaceChildren(...(filtered.length
+        ? filtered.map((p) => buildOption(p, current, activeSet))
         : [createEl('div', { class: 'settings-note muted small' }, [
-          'No presets yet. Save makes one from what is shown here.',
+          presets.length ? 'No presets match this filter.' : 'No presets yet. Save makes one from what is shown here.',
         ])]));
     };
 
-    // ---- the Save sheet: where this document's bag can be written ---------
-    // "Save as a new preset" FIRST: it is what most presses of Save are for,
-    // and it cannot cost anything. Creates only. Enter in the name box goes
-    // straight to the create, which is safe because there is no arm to get
-    // past: this cannot overwrite.
+    const fillPicker = () => {
+      const searchInput = createEl('input', {
+        type: 'search',
+        class: 'input preset-picker__search',
+        placeholder: 'Filter bases, lenses, knobs…',
+        'aria-label': 'Filter presets',
+        value: pickerState.query,
+      });
+      searchInput.addEventListener('input', () => {
+        pickerState.query = searchInput.value;
+        renderPickerList();
+      });
+
+      const namespaces = [...new Set(presets.map((p) => p.namespace).filter(Boolean))].sort();
+      const nsSelect = createEl('select', {
+        class: 'input preset-picker__ns',
+        'aria-label': 'Filter by namespace',
+      }, [
+        createEl('option', { value: '__all__' }, ['All sources']),
+        createEl('option', { value: '__personal__' }, ['Personal']),
+        ...namespaces.map((ns) => createEl('option', { value: ns }, [ns])),
+      ]);
+      nsSelect.value = namespaces.includes(pickerState.namespace) || pickerState.namespace === '__personal__'
+        ? pickerState.namespace
+        : '__all__';
+      nsSelect.addEventListener('change', () => {
+        pickerState.namespace = nsSelect.value;
+        renderPickerList();
+      });
+
+      const kindCounts = new Map();
+      for (const p of presets) {
+        const k = presetKind(p);
+        kindCounts.set(k, (kindCounts.get(k) ?? 0) + 1);
+      }
+      const kindRow = createEl('div', { class: 'preset-picker__kinds', role: 'group', 'aria-label': 'Filter by role' });
+      const kindBtns = [];
+      for (const [k, label] of KIND_FILTERS) {
+        if (k !== 'all' && !(kindCounts.get(k) > 0)) continue;
+        const btn = createEl('button', {
+          type: 'button',
+          class: 'preset-kind-pill',
+          'aria-pressed': pickerState.kind === k ? 'true' : 'false',
+        }, [k === 'all' ? `${label} (${presets.length})` : `${label} (${kindCounts.get(k)})`]);
+        btn.addEventListener('click', () => {
+          pickerState.kind = k;
+          for (const [otherK, otherBtn] of kindBtns) {
+            otherBtn.setAttribute('aria-pressed', otherK === k ? 'true' : 'false');
+          }
+          renderPickerList();
+        });
+        kindBtns.push([k, btn]);
+        kindRow.append(btn);
+      }
+
+      pickerEl.replaceChildren(
+        createEl('div', { class: 'preset-picker__controls' }, [searchInput, nsSelect]),
+        kindRow,
+        listWrap,
+      );
+      renderPickerList();
+    };
+
+    // ---- Save sheet -------------------------------------------------------
     const nameInput = createEl('input', {
       class: 'input', placeholder: 'Name for a new preset',
       'aria-label': 'Name for a new preset',
     });
     const createBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save as a new preset']);
-    createBtn.addEventListener('click', () => saveAsNew(nameInput.value));
+    createBtn.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: false }));
     nameInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') saveAsNew(nameInput.value);
+      if (e.key === 'Enter') saveAsNew(nameInput.value, { asRecipe: false });
     });
 
-    // "Overwrite X" SECOND, built only for a document that HAS a stamped
-    // preset, bound to that preset, and offered only while the document
-    // differs from it. It arms on EVERY press. It was the sheet's first
-    // option and fired on one press, on the reasoning that a button naming
-    // its target needs no confirm; within hours a press on the way to "Save
-    // as a new preset" wrote a conversation's prompt over a stored one
-    // (2026-10-05). It destroys a stored prompt and keeps nothing, so it arms
-    // then fires, like every other destructive action here.
+    const saveRecipeBtn = stackList.length > 1
+      ? createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost',
+        title: 'Save this ordered stack as a live reference recipe (editing a lens updates this recipe automatically)',
+      }, ['Save stack as recipe'])
+      : null;
+    saveRecipeBtn?.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: true }));
+
+    // Single-preset Overwrite X only (never offered for multi-preset stacks)
     const built = stamped();
-    const updateBtn = built ? armedConfirm(
+    const updateBtn = (built && presetKind(built) !== 'recipe') ? armedConfirm(
       createEl('button', {
         type: 'button', class: 'btn btn--sm preset-save__update', hidden: true,
         title: `Replaces what the stored preset "${built.name}" holds. Nothing of it is kept.`,
@@ -581,15 +779,12 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
       () => updateStamped(built),
       `Overwrite ${built.name}?`,
       null,
-      // Destination, payload and the stored row being replaced: the prompt is
-      // edited in another drawer section this one gets no events from, and a
-      // list refresh can move the row. Any of them moving voids the arm.
-      () => JSON.stringify([getStamp?.() ?? null, getPrompt() ?? null, mediaSig(getMedia?.() ?? []), bag.snapshot(),
+      () => JSON.stringify([readStackIds(), getPrompt() ?? null, mediaSig(getMedia?.() ?? []), bag.snapshot(),
         presets.find((p) => p.id === built.id)?.updated_at ?? null]),
     ) : null;
     syncUpdate = updateBtn ? () => {
       const now = provenance();
-      const offer = Boolean(now && now.id === built.id && now.modified);
+      const offer = Boolean(now && !now.composed && now.id === built.id && now.modified);
       if (!offer) updateBtn.disarm();
       if (updateBtn.hidden === offer) updateBtn.hidden = !offer;
     } : null;
@@ -599,20 +794,20 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
       class: 'preset-sheet preset-save', id: 'preset-save', hidden: true,
       role: 'group', 'aria-label': 'Save this prompt and these settings',
     }, [
-      createEl('div', { class: 'preset-row' }, [nameInput, createBtn]),
+      createEl('div', { class: 'preset-row' }, [nameInput, createBtn, saveRecipeBtn].filter(Boolean)),
       updateBtn,
-    ]);
+    ].filter(Boolean));
 
-    // ---- the two verbs ----------------------------------------------------
+    // ---- Two verbs --------------------------------------------------------
     const pickBtn = createEl('button', {
       type: 'button', class: 'btn btn--sm', 'aria-expanded': 'false', 'aria-controls': 'preset-picker',
-      title: 'Choose a preset to copy here. The list shows each preset\'s own prompt first.',
-    }, ['Apply preset…']);
+      title: 'Apply a base preset, layer lenses, or pick sampler knobs',
+    }, [stackList.length ? 'Compose / Add lens…' : 'Apply preset…']);
     const saveBtn = createEl('button', {
       type: 'button', class: 'btn btn--sm', 'aria-expanded': 'false', 'aria-controls': 'preset-save',
-      title: 'Store this prompt and these settings as a preset',
+      title: 'Store this prompt and these settings as a preset or recipe',
     }, ['Save…']);
-    // One sheet at a time, under the verb that opened it.
+
     const show = (which) => {
       for (const [btn, sheet] of [[pickBtn, pickerEl], [saveBtn, saveEl]]) {
         const open = sheet === which;
@@ -622,8 +817,6 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
     };
     pickBtn.addEventListener('click', () => {
       if (!pickerEl.hidden) { show(null); return; }
-      // Shown from the cache at once, then again if the store has moved: a
-      // preset edited on its page a moment ago must read as it is now.
       fillPicker();
       show(pickerEl);
       refresh().then((changed) => { if (ctx.alive && changed && !pickerEl.hidden) fillPicker(); });
@@ -641,10 +834,9 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
 
     return createEl('div', { class: 'preset-section' }, [
       provEl,
+      stackEl,
       createEl('div', { class: 'preset-row' }, [
         pickBtn, saveBtn,
-        // A real link: the hash change closes the drawer and the router
-        // mounts the page, the same way a nav item does.
         createEl('a', { class: 'preset-manage', href: '#/presets' }, ['Manage presets']),
       ]),
       drawerStatusEl,
@@ -656,8 +848,6 @@ export function createPresetBar(ctx, { getPrompt, setPrompt, getMedia, setMedia,
   return { buildSection, onDrawerOpen, updateProvenance, refresh, syncIndicator, presetForNewDoc, promptState };
 }
 
-// The bar chip's one renderer -- fed by onIndicator above, so it lives here
-// rather than in each page.
 export function paintPresetChip(chip, info) {
   chip.hidden = !info;
   chip.textContent = info ? (info.edited ? `${info.name} (modified)` : info.name) : '';

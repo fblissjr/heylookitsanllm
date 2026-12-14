@@ -16,6 +16,7 @@ question that would close it; dark has none.
 are a hex copy of `--surface`. The last test derives the hex from the token,
 so the copy cannot drift from it.
 """
+import json
 import math
 import re
 from pathlib import Path
@@ -28,6 +29,7 @@ CSS_DIR = ROOT / "frontend" / "css"
 APPLETS_DIR = ROOT / "frontend" / "applets"
 INDEX = ROOT / "frontend" / "index.html"
 LOGIN = ROOT / "frontend" / "login.html"
+MANIFEST = ROOT / "frontend" / "manifest.json"
 
 TEXT_FLOOR = 4.5      # WCAG 2 AA, body text
 NON_TEXT_FLOOR = 3.0  # WCAG 2 AA, UI component borders and placeholders
@@ -208,6 +210,20 @@ def test_theme_color_meta_is_the_surface_token(page_path, theme):
     assert scheme and scheme.group(1) == "light dark", f"{page_path.name} must declare the scheme :root follows"
     assert html.index(scheme.group(0)) < html.index('rel="stylesheet"'), (
         f"{page_path.name}: color-scheme must come before the stylesheet, or the first paint is light")
+
+
+def test_manifest_colors_match_dark_tokens():
+    """Web App Manifest JSON accepts one static pair (no media queries);
+    it tracks Lamplight dark --surface (theme_color) and --bg (background_color)."""
+    data = json.loads(MANIFEST.read_text())
+    want_theme = _oklch_to_hex(TOKENS["surface"]["dark"])
+    want_bg = _oklch_to_hex(TOKENS["bg"]["dark"])
+    assert data.get("theme_color", "").lower() == want_theme, (
+        f"manifest.json theme_color is {data.get('theme_color')}, dark --surface is {want_theme}"
+    )
+    assert data.get("background_color", "").lower() == want_bg, (
+        f"manifest.json background_color is {data.get('background_color')}, dark --bg is {want_bg}"
+    )
 
 
 @pytest.mark.parametrize("theme", THEMES)

@@ -20,6 +20,7 @@ let isOpen = false;
 let lastOpener = null;
 let activeAppletId = null;
 const contributions = new Map();
+const activeTabs = new Map();
 
 function activeKey() {
   return activeAppletId ?? '__default__';
@@ -129,8 +130,13 @@ function isEditingInDrawer() {
   return Boolean(bodyEl?.contains(document.activeElement));
 }
 
-export function openSettings(opener) {
-  if (!mounted || isOpen) return;
+export function openSettings(opener, opts = null) {
+  if (!mounted) return;
+  if (opts?.tab) activeTabs.set(activeKey(), opts.tab);
+  if (isOpen) {
+    if (opts?.tab) render();
+    return;
+  }
   isOpen = true;
   lastOpener = opener ?? defaultTrigger;
   render();
@@ -158,29 +164,95 @@ export function closeSettings() {
   finishClose({ closeDialog: true });
 }
 
+function buildSamplersPanel(current) {
+  const samplers = current?.samplers ?? 'hidden';
+  if (samplers === 'hidden') return null;
+  return createSettingsPanel({
+    ...(current?.bag ? { bag: current.bag } : {}),
+    caps: current?.caps?.() ?? [],
+    scope: current?.scope?.() ?? null,
+    modelDefaults: current?.modelDefaults?.() ?? {},
+    samplerDefaults: current?.samplerDefaults?.() ?? null,
+    samplerSources: current?.samplerSources?.() ?? null,
+    thinking: current?.thinking?.() ?? null,
+    requestFields: current?.requestFields?.() ?? null,
+    disabled: samplers === 'disabled',
+  });
+}
+
 function render() {
   const current = currentContribution();
   const children = [];
 
-  if (current?.sections) children.push(...current.sections());
+  const rawTabs = typeof current?.tabs === 'function' ? current.tabs(buildSamplersPanel(current)) : current?.tabs;
+  if (Array.isArray(rawTabs) && rawTabs.length) {
+    const builtTabs = rawTabs
+      .map((t) => {
+        const nodes = (typeof t.render === 'function' ? t.render() : t.nodes) ?? [];
+        const list = Array.isArray(nodes) ? nodes.filter(Boolean) : [nodes].filter(Boolean);
+        return list.length ? { id: t.id, label: t.label, nodes: list } : null;
+      })
+      .filter(Boolean);
 
-  const samplers = current?.samplers ?? 'hidden';
-  if (samplers !== 'hidden') {
-    const panel = createSettingsPanel({
-      ...(current?.bag ? { bag: current.bag } : {}),
-      caps: current?.caps?.() ?? [],
-      scope: current?.scope?.() ?? null,
-      modelDefaults: current?.modelDefaults?.() ?? {},
-      samplerDefaults: current?.samplerDefaults?.() ?? null,
-      samplerSources: current?.samplerSources?.() ?? null,
-      thinking: current?.thinking?.() ?? null,
-      requestFields: current?.requestFields?.() ?? null,
-      disabled: samplers === 'disabled',
-    });
-    children.push(panel);
+    if (builtTabs.length) {
+      const key = activeKey();
+      let selectedId = activeTabs.get(key);
+      if (!builtTabs.some((t) => t.id === selectedId)) {
+        selectedId = builtTabs[0].id;
+        activeTabs.set(key, selectedId);
+      }
+
+      const tabButtons = new Map();
+      const tabPanels = new Map();
+      const selectTab = (id) => {
+        activeTabs.set(key, id);
+        for (const t of builtTabs) {
+          const active = t.id === id;
+          const btn = tabButtons.get(t.id);
+          const panel = tabPanels.get(t.id);
+          if (btn) btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          if (panel) panel.hidden = !active;
+        }
+      };
+
+      const tabList = createEl('div', {
+        class: 'drawer__tabs',
+        role: 'tablist',
+        'aria-label': 'Settings sections',
+      }, builtTabs.map((t) => {
+        const btn = createEl('button', {
+          type: 'button',
+          class: 'drawer__tab',
+          role: 'tab',
+          id: `drawer-tab-${t.id}`,
+          'aria-controls': `drawer-panel-${t.id}`,
+          'aria-selected': t.id === selectedId ? 'true' : 'false',
+        }, [t.label]);
+        btn.addEventListener('click', () => selectTab(t.id));
+        tabButtons.set(t.id, btn);
+        return btn;
+      }));
+
+      children.push(tabList);
+      for (const t of builtTabs) {
+        const panel = createEl('div', {
+          class: 'drawer__tabpanel',
+          role: 'tabpanel',
+          id: `drawer-panel-${t.id}`,
+          'aria-labelledby': `drawer-tab-${t.id}`,
+          dataset: { tabId: t.id },
+          hidden: t.id !== selectedId,
+        }, t.nodes);
+        tabPanels.set(t.id, panel);
+        children.push(panel);
+      }
+    }
+  } else {
+    if (current?.sections) children.push(...current.sections());
+    const panel = buildSamplersPanel(current);
+    if (panel) children.push(panel);
+    if (current?.extras) children.push(...current.extras());
   }
-
-  if (current?.extras) children.push(...current.extras());
 
   if (children.length === 0) {
     children.push(createEl('p', { class: 'muted small' }, [

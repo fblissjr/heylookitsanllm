@@ -52,16 +52,51 @@ import {
 } from '../../js/preset-io.js';
 import { runPresetAssist, streamAnthropicMessage, toolCapableModels } from '../../js/preset-assist.js';
 
+const KIND_LABELS = Object.freeze({
+  base: 'Base',
+  lens: 'Lens',
+  sampler: 'Knobs',
+  recipe: 'Recipe',
+  bundle: 'Bundle',
+});
+
+const KIND_FILTERS = Object.freeze([
+  ['all', 'All'],
+  ['base', 'Bases'],
+  ['lens', 'Lenses'],
+  ['sampler', 'Knobs'],
+  ['recipe', 'Recipes'],
+  ['bundle', 'Bundles'],
+]);
+
+function presetKind(p) {
+  if (p?.kind) return p.kind;
+  if (p?.composition?.length) return 'recipe';
+  const hasPrompt = Boolean(p?.system_prompt || p?.system_media?.length);
+  const hasParams = Object.keys(p?.params ?? {}).length > 0;
+  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasPrompt) return 'lens';
+  if (!hasPrompt && hasParams) return 'sampler';
+  if (hasPrompt && hasParams) return 'bundle';
+  return 'base';
+}
+
+function resolveRefLabel(presets, ref) {
+  const match = presets.find((p) => p.id === ref || p.external_key === ref);
+  return match ? { label: match.name, kind: presetKind(match), missing: false } : { label: ref, kind: null, missing: true };
+}
+
 export default createApplet({
   async setup(ctx) {
     ctx.onTeardown(ctx.shell.registerDrawer({ samplers: 'hidden' }));
     const s = ctx.state;
     s.presets = [];
+    s.chatModelId = null;
     s.snapshotsByPreset = new Map(); // preset id -> PresetSnapshotInfo[]
     s.loadedMlxModels = [];          // loaded MLX AdminModelResponse rows
     s.cards = new Map();      // preset id -> its card element
     s.openEditors = new Set(); // ids with an editor or rename box open
     s.dirtyEditors = new Map(); // preset id -> () => boolean
+    s.filter = { query: '', kind: 'all', namespace: '__all__' };
     s.assistAbort = null;
     s.setUnloadGuard = createUnloadGuard(ctx);
 
@@ -84,6 +119,13 @@ export default createApplet({
       title: 'Use a tool-capable model to draft edits across one or more presets and review diffs before applying',
     }, ['Assist with AI']);
     s.assistBtn.addEventListener('click', () => openAssistDialog(ctx));
+
+    s.newRecipeBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm',
+      title: 'Create a reference-based recipe combining bases, lenses, and sampler knobs',
+    }, ['New recipe']);
+    s.newRecipeBtn.addEventListener('click', () => toggleNewRecipeForm(ctx));
 
     s.importBtn = createEl('button', {
       type: 'button',
@@ -110,10 +152,17 @@ export default createApplet({
 
     s.toolbarEl = createEl('div', { class: 'presets__toolbar' }, [
       s.assistBtn,
+      s.newRecipeBtn,
       s.importBtn,
       s.exportAllJsonBtn,
       s.exportAllMdBtn,
       s.importInput,
+    ]);
+
+    s.newRecipeHost = createEl('div', { class: 'presets__new-recipe', hidden: true });
+    s.filterEl = createEl('div', { class: 'presets__filters', hidden: true });
+    s.emptyFilterEl = createEl('div', { class: 'empty-state presets__empty-filter', hidden: true }, [
+      'No presets match the current filter.',
     ]);
 
     s.importDialog = buildModalDialog('preset-import-dialog', 'preset-import-title');
@@ -129,12 +178,14 @@ export default createApplet({
     ctx.el.append(createEl('div', { class: 'presets' }, [
       createEl('h1', {}, ['Presets']),
       createEl('p', { class: 'presets__lede muted' }, [
-        'Edit, rename, duplicate, import, export and delete presets here. A conversation '
-        + 'keeps a copy of the preset it was started from, so nothing done here changes one that is '
-        + 'already running.',
+        'Manage bases, composable lenses, sampler profiles, and recipes here. A conversation '
+        + 'keeps a copy on apply, while recipes reference their constituent presets live via /v1/presets/resolve.',
       ]),
       s.toolbarEl,
+      s.newRecipeHost,
+      s.filterEl,
       s.statusEl,
+      s.emptyFilterEl,
       s.listEl,
       s.importDialog,
       s.assistDialog,
@@ -229,6 +280,8 @@ async function load(ctx) {
       s.snapshotsByPreset.set(snap.preset_id, list);
     }
     s.loadedMlxModels = adminRows.filter((m) => m.loaded && m.provider === 'mlx');
+    const chatModels = (modelRows ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
+    s.chatModelId = s.loadedMlxModels[0]?.id ?? chatModels[0]?.id ?? null;
   } catch (err) {
     if (ctx.alive) status(ctx, `Could not load presets: ${err.message}`, true);
     return;
@@ -239,7 +292,9 @@ async function load(ctx) {
   s.dirtyEditors.clear();
   s.setUnloadGuard(false);
   updateToolbar(ctx);
+  renderFilterBar(ctx);
   if (!s.presets.length) {
+    s.emptyFilterEl.hidden = true;
     s.listEl.replaceChildren(createEl('div', { class: 'empty-state' }, [
       'No presets yet. Open the settings drawer on a chat and use Save, '
       + 'or use Import above to load JSON, Markdown, or ZIP preset files.',
@@ -247,6 +302,255 @@ async function load(ctx) {
     return;
   }
   s.listEl.replaceChildren(...s.presets.map((p) => buildCard(ctx, p)));
+  applyFilter(ctx);
+}
+
+function renderFilterBar(ctx) {
+  const s = ctx.state;
+  if (!s.presets.length) {
+    s.filterEl.hidden = true;
+    s.filterEl.replaceChildren();
+    return;
+  }
+  s.filterEl.hidden = false;
+
+  const searchInput = createEl('input', {
+    type: 'search',
+    class: 'input presets__search',
+    placeholder: 'Filter by name, key, or prompt…',
+    'aria-label': 'Filter presets',
+    value: s.filter.query,
+  });
+  searchInput.addEventListener('input', () => {
+    s.filter.query = searchInput.value;
+    applyFilter(ctx);
+  });
+
+  const namespaces = [...new Set(s.presets.map((p) => p.namespace).filter(Boolean))].sort();
+  if (s.filter.namespace !== '__all__' && s.filter.namespace !== '__personal__'
+      && !namespaces.includes(s.filter.namespace)) {
+    s.filter.namespace = '__all__';
+  }
+  const nsSelect = createEl('select', {
+    class: 'input presets__ns',
+    'aria-label': 'Filter by namespace',
+  }, [
+    createEl('option', { value: '__all__' }, ['All sources']),
+    createEl('option', { value: '__personal__' }, ['Personal']),
+    ...namespaces.map((ns) => createEl('option', { value: ns }, [ns])),
+  ]);
+  nsSelect.value = s.filter.namespace;
+  nsSelect.addEventListener('change', () => {
+    s.filter.namespace = nsSelect.value;
+    applyFilter(ctx);
+  });
+
+  const kindCounts = new Map();
+  for (const p of s.presets) {
+    const k = presetKind(p);
+    kindCounts.set(k, (kindCounts.get(k) ?? 0) + 1);
+  }
+  if (s.filter.kind !== 'all' && !(kindCounts.get(s.filter.kind) > 0)) {
+    s.filter.kind = 'all';
+  }
+  const kindRow = createEl('div', {
+    class: 'presets__kinds',
+    role: 'group',
+    'aria-label': 'Filter presets by role',
+  });
+  const kindBtns = [];
+  for (const [k, label] of KIND_FILTERS) {
+    if (k !== 'all' && !(kindCounts.get(k) > 0)) continue;
+    const btn = createEl('button', {
+      type: 'button',
+      class: 'preset-kind-pill',
+      dataset: { kind: k },
+      'aria-pressed': s.filter.kind === k ? 'true' : 'false',
+    }, [k === 'all' ? `${label} (${s.presets.length})` : `${label} (${kindCounts.get(k)})`]);
+    btn.addEventListener('click', () => {
+      s.filter.kind = k;
+      for (const [otherK, otherBtn] of kindBtns) {
+        otherBtn.setAttribute('aria-pressed', otherK === k ? 'true' : 'false');
+      }
+      applyFilter(ctx);
+    });
+    kindBtns.push([k, btn]);
+    kindRow.append(btn);
+  }
+
+  s.filterEl.replaceChildren(
+    createEl('div', { class: 'presets__filter-controls' }, [searchInput, nsSelect]),
+    kindRow,
+  );
+}
+
+function matchesFilter(preset, filter) {
+  if (filter.kind !== 'all' && presetKind(preset) !== filter.kind) return false;
+  if (filter.namespace === '__personal__' && preset.namespace != null) return false;
+  if (filter.namespace !== '__all__' && filter.namespace !== '__personal__'
+      && preset.namespace !== filter.namespace) return false;
+  const q = filter.query.trim().toLowerCase();
+  if (q) {
+    const hay = `${preset.name} ${preset.external_key ?? ''} ${preset.system_prompt ?? ''} ${(preset.composition ?? []).join(' ')}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+function applyFilter(ctx) {
+  const s = ctx.state;
+  let visible = 0;
+  for (const p of s.presets) {
+    const card = s.cards.get(p.id);
+    if (!card) continue;
+    const show = matchesFilter(p, s.filter);
+    card.hidden = !show;
+    if (show) visible += 1;
+  }
+  s.emptyFilterEl.hidden = !s.presets.length || visible > 0;
+}
+
+function buildCompositionEditor(presets, initialRefs, { excludeId = null, onChange = null } = {}) {
+  let refs = [...(initialRefs ?? [])];
+  const listEl = createEl('div', { class: 'preset-comp__steps' });
+  const eligible = presets.filter((p) => p.id !== excludeId);
+  const addSelect = createEl('select', {
+    class: 'input preset-comp__select',
+    'aria-label': 'Choose preset to add to composition',
+  }, [
+    createEl('option', { value: '' }, ['Choose a base, lens, or knob preset…']),
+    ...eligible.map((p) => {
+      const refVal = p.external_key || p.id;
+      const kind = KIND_LABELS[presetKind(p)] ?? presetKind(p);
+      return createEl('option', { value: refVal }, [`[${kind}] ${p.name}`]);
+    }),
+  ]);
+  const addBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['+ Add step']);
+
+  const notify = () => {
+    renderSteps();
+    onChange?.(refs);
+  };
+
+  const renderSteps = () => {
+    if (!refs.length) {
+      listEl.replaceChildren(createEl('div', { class: 'muted small' }, [
+        'No composition steps. Add presets in left-to-right resolution order (e.g. Base → Lens → Knobs).',
+      ]));
+      return;
+    }
+    listEl.replaceChildren(...refs.map((ref, idx) => {
+      const info = resolveRefLabel(presets, ref);
+      const upBtn = createEl('button', {
+        type: 'button', class: 'btn btn--sm btn--ghost', disabled: idx === 0,
+        'aria-label': `Move ${info.label} up`, title: 'Move earlier',
+      }, ['↑']);
+      const downBtn = createEl('button', {
+        type: 'button', class: 'btn btn--sm btn--ghost', disabled: idx === refs.length - 1,
+        'aria-label': `Move ${info.label} down`, title: 'Move later',
+      }, ['↓']);
+      const rmBtn = createEl('button', {
+        type: 'button', class: 'btn btn--sm btn--ghost',
+        'aria-label': `Remove ${info.label}`, title: 'Remove step',
+      }, ['×']);
+      upBtn.addEventListener('click', () => {
+        if (idx === 0) return;
+        [refs[idx - 1], refs[idx]] = [refs[idx], refs[idx - 1]];
+        notify();
+      });
+      downBtn.addEventListener('click', () => {
+        if (idx >= refs.length - 1) return;
+        [refs[idx + 1], refs[idx]] = [refs[idx], refs[idx + 1]];
+        notify();
+      });
+      rmBtn.addEventListener('click', () => {
+        refs = refs.filter((_, i) => i !== idx);
+        notify();
+      });
+      return createEl('div', { class: `preset-comp__step${info.missing ? ' preset-comp__step--missing' : ''}` }, [
+        createEl('span', { class: 'preset-comp__index muted small' }, [`${idx + 1}.`]),
+        info.kind
+          ? createEl('span', { class: `preset-card__tag preset-kind--${info.kind}` }, [KIND_LABELS[info.kind] ?? info.kind])
+          : createEl('span', { class: 'preset-card__tag preset-comp__missing-tag' }, ['missing']),
+        createEl('span', { class: 'preset-comp__label' }, [info.label]),
+        createEl('code', { class: 'preset-comp__ref muted small' }, [ref]),
+        createEl('div', { class: 'preset-comp__step-btns' }, [upBtn, downBtn, rmBtn]),
+      ]);
+    }));
+  };
+
+  addBtn.addEventListener('click', () => {
+    const val = addSelect.value;
+    if (!val) return;
+    refs = [...refs, val];
+    addSelect.value = '';
+    notify();
+  });
+
+  renderSteps();
+  const el = createEl('div', { class: 'preset-comp' }, [
+    listEl,
+    createEl('div', { class: 'preset-comp__add' }, [addSelect, addBtn]),
+  ]);
+  return { el, getRefs: () => [...refs] };
+}
+
+function toggleNewRecipeForm(ctx) {
+  const s = ctx.state;
+  if (!s.newRecipeHost.hidden) {
+    s.newRecipeHost.hidden = true;
+    s.newRecipeHost.replaceChildren();
+    return;
+  }
+  const nameInput = createEl('input', {
+    type: 'text',
+    class: 'input',
+    placeholder: 'Recipe name (e.g. Ideogram Cinema)',
+    'aria-label': 'New recipe name',
+  });
+  const compEditor = buildCompositionEditor(s.presets, []);
+  const createBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Create recipe']);
+  const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
+
+  cancelBtn.addEventListener('click', () => {
+    s.newRecipeHost.hidden = true;
+    s.newRecipeHost.replaceChildren();
+  });
+
+  createBtn.addEventListener('click', async () => {
+    const name = nameInput.value.trim();
+    const refs = compEditor.getRefs();
+    if (!name) { status(ctx, 'Give the new recipe a name.', true); nameInput.focus(); return; }
+    if (!refs.length) { status(ctx, 'Add at least one preset to the recipe composition.', true); return; }
+    createBtn.disabled = true;
+    try {
+      const created = await api.createPreset({
+        name,
+        system_prompt: null,
+        params: {},
+        composition: refs,
+      });
+      if (!ctx.alive) return;
+      s.newRecipeHost.hidden = true;
+      s.newRecipeHost.replaceChildren();
+      status(ctx, `Recipe "${created.name}" created (${refs.length} step${refs.length === 1 ? '' : 's'}).`);
+      await load(ctx);
+    } catch (err) {
+      if (ctx.alive) {
+        status(ctx, `Could not create recipe: ${err.message}`, true);
+        createBtn.disabled = false;
+      }
+    }
+  });
+
+  s.newRecipeHost.replaceChildren(
+    createEl('h2', { class: 'presets__new-recipe-title' }, ['New composition recipe']),
+    nameInput,
+    compEditor.el,
+    createEl('div', { class: 'preset-edit__buttons' }, [createBtn, cancelBtn]),
+  );
+  s.newRecipeHost.hidden = false;
+  nameInput.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +586,8 @@ function replaceCard(ctx, preset) {
   const old = s.cards.get(preset.id);
   const next = buildCard(ctx, preset);
   old?.replaceWith(next);
+  renderFilterBar(ctx);
+  applyFilter(ctx);
   return next;
 }
 
@@ -303,8 +609,13 @@ function buildCard(ctx, preset) {
   const s = ctx.state;
   setEditing(ctx, preset.id, false);
 
+  const kind = presetKind(preset);
   const nameEl = createEl('h2', { class: 'preset-card__name' }, [preset.name]);
-  const tag = carriesPrompt(preset) ? null
+  const kindTag = createEl('span', {
+    class: `preset-card__tag preset-card__tag--kind preset-kind--${kind}`,
+    title: `Server-derived preset role: ${kind}`,
+  }, [KIND_LABELS[kind] ?? kind]);
+  const tag = (carriesPrompt(preset) || preset.composition?.length) ? null
     : createEl('span', { class: 'preset-card__tag' }, ['settings only']);
   const modeTag = (preset.prompt_mode && preset.prompt_mode !== 'replace')
     ? createEl('span', {
@@ -354,13 +665,13 @@ function buildCard(ctx, preset) {
   ]);
 
   const head = createEl('header', { class: 'preset-card__head' }, [
-    createEl('div', { class: 'preset-card__title' }, [nameEl, tag, modeTag, keyTag].filter(Boolean)),
+    createEl('div', { class: 'preset-card__title' }, [nameEl, kindTag, tag, modeTag, keyTag].filter(Boolean)),
     actions,
   ]);
   const body = createEl('div', { class: 'preset-card__body' }, buildReadout(ctx, preset));
 
   const card = createEl('article', {
-    class: 'preset-card', dataset: { id: preset.id, name: preset.name },
+    class: 'preset-card', dataset: { id: preset.id, name: preset.name, kind },
     'aria-label': `Preset ${preset.name}`,
   }, [head, body]);
   s.cards.set(preset.id, card);
@@ -382,24 +693,105 @@ function buildCard(ctx, preset) {
 }
 
 function buildReadout(ctx, preset) {
+  const s = ctx.state;
   const media = preset.system_media ?? [];
-  const nodes = [
-    createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(preset.params)]),
-    preset.system_prompt
-      ? createEl('div', { class: 'preset-card__prompt' }, [preset.system_prompt])
-      : (!media.length
-        ? createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, [
-          'Carries no system prompt. Applying it changes the settings and leaves the prompt as it is.',
-        ])
-        : null),
-    media.length
-      ? createEl('div', { class: 'sysprompt__thumbs preset-card__media' }, media.map((b, i) => (
-        createEl('div', { class: 'sysprompt__thumb' }, [
-          createEl('img', { src: systemMediaPreviewSrc(b), alt: `Preset system image ${i + 1}`, decoding: 'async' }),
-        ])
-      )))
-      : null,
-  ].filter(Boolean);
+  const comp = preset.composition ?? [];
+  const nodes = [];
+
+  if (comp.length) {
+    const chips = [];
+    comp.forEach((ref, i) => {
+      if (i > 0) chips.push(createEl('span', { class: 'preset-card__comp-arrow muted', 'aria-hidden': 'true' }, ['→']));
+      const info = resolveRefLabel(s.presets, ref);
+      chips.push(createEl('span', {
+        class: `preset-card__comp-chip${info.missing ? ' preset-card__comp-chip--missing' : ''}`,
+        title: info.missing ? `Missing preset reference: ${ref}` : ref,
+      }, [info.missing ? `missing: ${ref}` : info.label]));
+    });
+    const previewHost = createEl('div', { class: 'preset-resolve-preview', hidden: true });
+    const resolveBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost',
+      disabled: !s.chatModelId,
+      title: s.chatModelId
+        ? `Resolve this recipe via /v1/presets/resolve against ${s.chatModelId}`
+        : 'No chat model available to test resolution',
+    }, ['Test resolve']);
+    resolveBtn.addEventListener('click', async () => {
+      if (!s.chatModelId) return;
+      if (!previewHost.hidden) {
+        previewHost.hidden = true;
+        previewHost.replaceChildren();
+        resolveBtn.textContent = 'Test resolve';
+        return;
+      }
+      resolveBtn.disabled = true;
+      resolveBtn.textContent = 'Resolving…';
+      try {
+        const res = await api.resolvePresets({
+          presets: [preset.id],
+          model: s.chatModelId,
+          inline_media: false,
+        }, { signal: ctx.signal });
+        if (!ctx.alive) return;
+        const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
+        const lines = [
+          createEl('div', { class: 'muted small' }, [
+            `Resolved against ${res.model} (${(res.resolved_from ?? []).length} source${(res.resolved_from ?? []).length === 1 ? '' : 's'}) · ${knobSummary(res.resolved_params)}`,
+          ]),
+          dropped.length
+            ? createEl('div', { class: 'preset-resolve-preview__warn small' }, [`Dropped: ${dropped.join(', ')}`])
+            : null,
+          res.resolved_system_prompt
+            ? createEl('div', { class: 'preset-card__prompt' }, [res.resolved_system_prompt])
+            : createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, ['Resolved system prompt is empty.']),
+        ].filter(Boolean);
+        previewHost.replaceChildren(...lines);
+        previewHost.hidden = false;
+        resolveBtn.textContent = 'Hide resolved';
+      } catch (err) {
+        if (!ctx.alive) return;
+        previewHost.replaceChildren(
+          createEl('div', { class: 'preset-resolve-preview__error small' }, [`Resolve failed: ${err.message}`]),
+        );
+        previewHost.hidden = false;
+        resolveBtn.textContent = 'Hide resolved';
+      } finally {
+        if (ctx.alive) resolveBtn.disabled = false;
+      }
+    });
+
+    nodes.push(createEl('div', { class: 'preset-card__composition' }, [
+      createEl('div', { class: 'preset-card__comp-row' }, [
+        createEl('span', { class: 'muted small' }, ['Composes:']),
+        ...chips,
+        resolveBtn,
+      ]),
+      previewHost,
+    ]));
+  }
+
+  nodes.push(
+    ...[
+      (!comp.length || Object.keys(preset.params ?? {}).length > 0)
+        ? createEl('div', { class: 'preset-card__knobs muted small' }, [knobSummary(preset.params)])
+        : null,
+      preset.system_prompt
+        ? createEl('div', { class: 'preset-card__prompt' }, [preset.system_prompt])
+        : (!media.length && !comp.length
+          ? createEl('div', { class: 'preset-card__prompt preset-card__prompt--none' }, [
+            'Carries no system prompt. Applying it changes the settings and leaves the prompt as it is.',
+          ])
+          : null),
+      media.length
+        ? createEl('div', { class: 'sysprompt__thumbs preset-card__media' }, media.map((b, i) => (
+          createEl('div', { class: 'sysprompt__thumb' }, [
+            createEl('img', { src: systemMediaPreviewSrc(b), alt: `Preset system image ${i + 1}`, decoding: 'async' }),
+          ])
+        )))
+        : null,
+    ].filter(Boolean),
+  );
   if (carriesPrompt(preset)) {
     const s = ctx.state;
     const snaps = s.snapshotsByPreset?.get(preset.id) ?? [];
@@ -515,8 +907,16 @@ function buildEditor(ctx, preset) {
   const stored = preset.system_prompt || null;
   const storedMode = preset.prompt_mode || 'replace';
   const storedMedia = [...(preset.system_media ?? [])];
+  const storedComp = [...(preset.composition ?? [])];
   let draftMedia = [...storedMedia];
   let mediaDirty = false;
+  let compDirty = false;
+  const compEditor = buildCompositionEditor(ctx.state.presets, storedComp, {
+    excludeId: preset.id,
+    onChange: (nextRefs) => {
+      compDirty = JSON.stringify(nextRefs) !== JSON.stringify(storedComp);
+    },
+  });
 
   const promptId = `preset-prompt-${preset.id}`;
   const prompt = createEl('textarea', {
@@ -667,6 +1067,7 @@ function buildEditor(ctx, preset) {
       system_prompt: promptValue(),
       prompt_mode: modeSelect.value || 'replace',
       ...(mediaDirty ? { system_media: draftMedia } : {}),
+      ...(compDirty ? { composition: compEditor.getRefs() } : {}),
       params: paramsValue(),
     }),
     'Remove prompt?',
@@ -680,6 +1081,7 @@ function buildEditor(ctx, preset) {
     promptValue() !== stored
     || (modeSelect.value || 'replace') !== storedMode
     || mediaDirty
+    || compDirty
     || touched.size > 0
   );
   setEditing(ctx, preset.id, true, isDirty);
@@ -703,6 +1105,14 @@ function buildEditor(ctx, preset) {
     createEl('div', { class: 'muted small' }, [
       'Empty means this preset carries no prompt: applying it leaves a prompt as it is.',
     ]),
+    createEl('details', { class: 'preset-edit__comp-details', open: storedComp.length > 0 }, [
+      createEl('summary', { class: 'preset-edit__comp-summary' }, [
+        storedComp.length
+          ? `Composition recipe (${storedComp.length} linked preset${storedComp.length === 1 ? '' : 's'})`
+          : 'Composition recipe (optional — chain other presets live)',
+      ]),
+      compEditor.el,
+    ]),
     createEl('div', { class: 'preset-edit__knobs' }, rows),
     createEl('div', { class: 'muted small' }, [
       'Every setting is offered here. One a model cannot use is removed when the preset is '
@@ -724,7 +1134,7 @@ function buildEditor(ctx, preset) {
   return editorEl;
 }
 
-async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_media, params }) {
+async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_media, composition, params }) {
   try {
     // Re-read FIRST: the write keeps no history, so it must not land on a row
     // that changed after this editor opened on it.
@@ -748,6 +1158,7 @@ async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_
     // cached name would revert a rename made on another device.
     const body = { system_prompt, params, prompt_mode };
     if (system_media !== undefined) body.system_media = system_media;
+    if (composition !== undefined) body.composition = composition.length ? composition : null;
     const saved = await api.updatePreset(preset.id, body);
     if (!ctx.alive) return;
     replaceCard(ctx, saved);
@@ -818,6 +1229,7 @@ async function duplicate(ctx, preset) {
       system_prompt: source.system_prompt ?? null,
       prompt_mode: source.prompt_mode ?? 'replace',
       ...(source.system_media?.length ? { system_media: source.system_media } : {}),
+      ...(source.composition?.length ? { composition: [...source.composition] } : {}),
       params: { ...(source.params ?? {}) },
     });
     if (!ctx.alive) return;
@@ -825,6 +1237,8 @@ async function duplicate(ctx, preset) {
     updateToolbar(ctx);
     const card = buildCard(ctx, created);
     (s.cards.get(preset.id) ?? s.listEl.lastElementChild).after(card);
+    renderFilterBar(ctx);
+    applyFilter(ctx);
     status(ctx, `Duplicated "${source.name}" as "${created.name}".`);
   } catch (err) {
     if (ctx.alive) status(ctx, `Duplicate failed: ${err.message}`, true);
@@ -845,6 +1259,8 @@ async function remove(ctx, preset) {
   updateToolbar(ctx);
   s.cards.get(preset.id)?.remove();
   s.cards.delete(preset.id);
+  renderFilterBar(ctx);
+  applyFilter(ctx);
   // A document stamped with this preset keeps its own prompt and settings and
   // simply reads "No preset" from now on: its stamp resolves to nothing.
   status(ctx, `Deleted "${preset.name}". Anything started from it keeps its own copy.`);

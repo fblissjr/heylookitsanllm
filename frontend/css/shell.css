@@ -554,4 +554,40 @@
     flex-direction: column;
     gap: var(--space-3);
   }
+
+  .drawer__tabs {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 2px;
+    padding: 3px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-card);
+  }
+  .drawer__tab {
+    min-height: var(--ctrl-h-sm);
+    padding: 0 var(--space-2);
+    border: 0;
+    border-radius: var(--r-ctl);
+    background: transparent;
+    color: var(--ink-muted);
+    font: inherit;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .drawer__tab[aria-selected="true"] {
+    background: var(--brand-tint);
+    color: var(--accent);
+  }
+  @media (pointer: coarse) {
+    .drawer__tab { min-height: 38px; }
+  }
+  .drawer__tabpanel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
 }

@@ -91,7 +91,7 @@ export async function send(ctx) {
     system_prompt: s.systemPrompt,
     system_media: s.systemMedia?.length ? [...s.systemMedia] : undefined,
     params: s.settingsBag.snapshot(),
-    applied_preset_id: s.appliedPresetId || undefined,
+    applied_preset_ids: s.appliedPresetIds?.length ? [...s.appliedPresetIds] : undefined,
   };
   const revokeAll = () => {
     for (const img of images) { if (img.previewUrl) URL.revokeObjectURL(img.previewUrl); }
@@ -114,7 +114,7 @@ export async function send(ctx) {
         system_prompt: promptBeforeCreate || undefined,
         system_media: draftCreate.system_media,
         params: draftCreate.params,
-        applied_preset_id: draftCreate.applied_preset_id,
+        applied_preset_ids: draftCreate.applied_preset_ids,
       });
       if (!ctx.alive) {
         revokeAll();
@@ -136,7 +136,7 @@ export async function send(ctx) {
         }
         return;
       }
-      s.appliedPresetId = conv.applied_preset_id ?? null;
+      ctx.chat.adoptPresetIds(conv);
       s.systemMedia = conv.system_media ?? [];
       s.activeId = conv.id;
       lsWrite(LAST_CONV_KEY, conv.id);
@@ -225,7 +225,7 @@ export function startStream(ctx, opts = {}) {
   const canEndThinking = ctx.chat.currentCaps().includes('thinking_budget');
   const thinkingEl = buildThinkingEl(
     continueMsg?.thinking ?? '',
-    true,
+    false,
     canEndThinking ? async (endBtn) => {
       if (endBtn.disabled) return;
       endBtn.disabled = true;
@@ -245,6 +245,7 @@ export function startStream(ctx, opts = {}) {
   );
   thinkingEl.hidden = !continueMsg?.thinking;
   const endThinkingBtn = thinkingEl.querySelector('.thinking__end');
+  const thinkingLabel = thinkingEl.querySelector('.thinking__label');
   const msgEl = createEl('div', { class: `message message--${role} message--streaming` }, [
     thinkingEl,
     createEl('div', { class: 'message-bubble' }, [contentEl]),
@@ -264,7 +265,7 @@ export function startStream(ctx, opts = {}) {
     contentDirty: false,
     thinkingDirty: false,
     waiting: true,
-    els: { msgEl, contentEl, thinkingBody: thinkingEl.querySelector('.thinking__body'), thinkingEl, endThinkingBtn },
+    els: { msgEl, contentEl, thinkingBody: thinkingEl.querySelector('.thinking__body'), thinkingEl, thinkingLabel, endThinkingBtn },
   };
   s.stream = stream;
   renderMessages(ctx);
@@ -340,13 +341,21 @@ export function paintStream(ctx) {
     if (stream.content && stream.els.endThinkingBtn) {
       stream.els.endThinkingBtn.hidden = true;
     }
+    if (stream.content && stream.els.thinkingLabel) {
+      stream.els.thinkingLabel.textContent = 'Thinking';
+    }
     stream.md.render(stream.baseContent + stream.content);
   }
   if (stream.thinkingDirty) {
     stream.thinkingDirty = false;
     stream.els.thinkingEl.hidden = false;
-    stream.thinkingWritten = appendPlainText(stream.els.thinkingBody,
-      stream.baseThinking + stream.thinking, stream.thinkingWritten);
+    const fullThinking = stream.baseThinking + stream.thinking;
+    stream.thinkingWritten = appendPlainText(stream.els.thinkingBody, fullThinking, stream.thinkingWritten);
+    if (stream.els.thinkingLabel && !stream.content) {
+      const len = fullThinking.length;
+      const count = len >= 1000 ? `${(len / 1000).toFixed(1)}k` : String(len);
+      stream.els.thinkingLabel.textContent = `Thinking… (${count} chars)`;
+    }
   }
   if (following) pinToTail(ctx);
 }
