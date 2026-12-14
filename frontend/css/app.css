@@ -160,6 +160,7 @@
   white-space: nowrap;
 }
 .preset-stack__rm {
+  position: relative;
   border: 0;
   background: transparent;
   color: var(--ink-muted);
@@ -202,7 +203,6 @@
   flex-direction: column;
   gap: var(--space-2);
 }
-.preset-sheet__heading { font-size: var(--text-sm); color: var(--ink-muted); }
 .preset-option__head .btn { margin-left: auto; }
 .preset-option__prompt {
   max-height: 7rem;
@@ -545,12 +545,32 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   margin-top: var(--space-1);
 }
 
-@media (hover: none), (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
+@media (pointer: coarse), (hover: none), (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
   .auth-form__input,
   .auth-form__toggle,
   .auth-form__submit,
-  .drawer__logout {
+  .drawer__logout,
+  .preset-kind-pill,
+  .preset-row .btn--sm,
+  .preset-option__head .btn--sm,
+  .preset-save__update,
+  .chat-voice-panel__body > .btn {
     min-height: var(--ctrl-h-touch);
+  }
+  .preset-manage {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--ctrl-h-touch);
+    padding: 0 var(--space-1);
+  }
+  .preset-stack__rm {
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .preset-stack__rm::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
   }
 }
 

@@ -202,7 +202,7 @@ export function stripMarkdownForSpeech(markdown, maxChars = 4096) {
 // Pure-JS WAV encoder (16 kHz mono PCM16LE) & streaming PCM16LE decoder
 // ---------------------------------------------------------------------------
 
-export function resampleMonoLinear(samples, fromRate, toRate) {
+function resampleMonoLinear(samples, fromRate, toRate) {
   if (!samples || samples.length === 0) return new Float32Array(0);
   if (fromRate === toRate || !fromRate || !toRate) return Float32Array.from(samples);
   const ratio = fromRate / toRate;
@@ -364,11 +364,8 @@ export async function registerNamedVoice({
   return res.json();
 }
 
-export async function deleteNamedVoice({ model = null, name, signal }) {
-  const path = model
-    ? `/v1/audio/voices/${encodeURIComponent(model)}/${encodeURIComponent(name)}`
-    : `/v1/audio/voices/${encodeURIComponent(name)}`;
-  const res = await fetch(path, {
+export async function deleteNamedVoice({ name, signal }) {
+  const res = await fetch(`/v1/audio/voices/${encodeURIComponent(name)}`, {
     method: 'DELETE',
     headers: { 'X-Request-ID': requestId() },
     signal,
@@ -418,46 +415,58 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   });
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  const audioCtx = new AudioCtx();
-  if (audioCtx.state === 'suspended') {
-    try { await audioCtx.resume(); } catch { /* ignore */ }
-  }
-  const source = audioCtx.createMediaStreamSource(stream);
-  // Zero-gain sink keeps WebKit's ScriptProcessorNode ticking without audible feedback.
-  const silentGain = audioCtx.createGain();
-  silentGain.gain.value = 0;
-  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  let audioCtx = null;
+  let source = null;
+  let silentGain = null;
+  let processor = null;
   const chunks = [];
   let totalSamples = 0;
   let closed = false;
 
-  processor.onaudioprocess = (ev) => {
-    if (closed) return;
-    const ch = ev.inputBuffer.getChannelData(0);
-    const copy = new Float32Array(ch.length);
-    copy.set(ch);
-    chunks.push(copy);
-    totalSamples += copy.length;
-  };
-
-  source.connect(processor);
-  processor.connect(silentGain);
-  silentGain.connect(audioCtx.destination);
-
-  const startedAt = performance.now();
-
   const teardown = async () => {
     if (closed) return;
     closed = true;
-    try { processor.disconnect(); } catch { /* ignore */ }
-    try { source.disconnect(); } catch { /* ignore */ }
-    try { silentGain.disconnect(); } catch { /* ignore */ }
+    try { processor?.disconnect(); } catch { /* ignore */ }
+    try { source?.disconnect(); } catch { /* ignore */ }
+    try { silentGain?.disconnect(); } catch { /* ignore */ }
     for (const track of stream.getTracks()) {
       try { track.stop(); } catch { /* ignore */ }
     }
-    try { await audioCtx.close(); } catch { /* ignore */ }
+    if (audioCtx) {
+      try { await audioCtx.close(); } catch { /* ignore */ }
+    }
   };
+
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      try { await audioCtx.resume(); } catch { /* ignore */ }
+    }
+    source = audioCtx.createMediaStreamSource(stream);
+    // Zero-gain sink keeps WebKit's ScriptProcessorNode ticking without audible feedback.
+    silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+    processor.onaudioprocess = (ev) => {
+      if (closed) return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(ch.length);
+      copy.set(ch);
+      chunks.push(copy);
+      totalSamples += copy.length;
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+  } catch (err) {
+    await teardown();
+    throw err;
+  }
+
+  const startedAt = performance.now();
 
   return {
     elapsedSeconds() {
@@ -607,11 +616,6 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       signal.addEventListener('abort', onOuterAbort, { once: true });
     }
 
-    const audioCtx = ensureAudioContext();
-    if (audioCtx?.state === 'suspended') {
-      try { await audioCtx.resume(); } catch { /* ignore */ }
-    }
-
     const run = { reqId, abort, sources: new Set(), stopped: false };
     active = run;
 
@@ -624,6 +628,21 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
     let leftover = null;
 
     try {
+      const audioCtx = ensureAudioContext();
+      if (audioCtx?.state === 'suspended') {
+        try { await audioCtx.resume(); } catch { /* ignore */ }
+      }
+      if (run.stopped || active !== run || abort.signal.aborted) {
+        return {
+          aborted: true,
+          sampleRate,
+          voiceCache,
+          firstChunkMs,
+          durationS: 0,
+          elapsedMs: performance.now() - startedAt,
+          requestId: reqId,
+        };
+      }
       const res = await fetch('/v1/audio/speech', {
         method: 'POST',
         headers: {

@@ -99,7 +99,7 @@ export function rowThinking(row) {
 
 export function rowModel(row) {
   return row
-    ? { caps: row.capabilities ?? [], thinking: rowThinking(row) }
+    ? { id: row.id ?? null, caps: row.capabilities ?? [], thinking: rowThinking(row) }
     : null;
 }
 

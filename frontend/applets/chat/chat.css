@@ -285,6 +285,12 @@
       padding: 0.1rem 0.45rem;
       font-size: var(--text-xs);
     }
+    @media (pointer: coarse), (hover: none) {
+      .thinking__end {
+        min-height: var(--ctrl-h-touch);
+        padding: 0.25rem var(--space-2);
+      }
+    }
     .thinking__body {
       padding: 0.3rem 0.6rem var(--space-2);
       white-space: pre-wrap;
@@ -341,6 +347,7 @@
       padding: 0.6rem;
       max-height: 40dvh;
       overflow: auto;
+      overscroll-behavior: contain;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       font-family: var(--mono);
@@ -727,8 +734,7 @@
         flex: 1 1 0;
         min-width: 0;
         max-width: none;
-        min-height: 40px;
-        height: 40px;
+        min-height: var(--ctrl-h-touch);
         padding: var(--space-1) var(--space-2);
         font-size: var(--text-ui);
         text-overflow: ellipsis;
@@ -737,6 +743,7 @@
       }
       .chat__bar-spacer { display: none; }
       .chat__readout {
+        position: relative;
         display: block;
         flex: 1 0 100%;
         width: 100%;
@@ -845,7 +852,8 @@
       }
       .chat__preset-chip,
       .chat__sysprompt-chip,
-      .chat__decoding-chip {
+      .chat__decoding-chip,
+      .chat__engine-chip {
         flex: 0 0 auto;
         min-height: var(--ctrl-h);
         padding: var(--space-1) 0.65rem;
@@ -855,6 +863,20 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      @media (pointer: coarse), (hover: none) {
+        .chat__readout::after {
+          content: '';
+          position: absolute;
+          inset-inline: 0;
+          inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
+        }
+        .chat__preset-chip,
+        .chat__sysprompt-chip,
+        .chat__decoding-chip,
+        .chat__engine-chip {
+          min-height: var(--ctrl-h-touch);
+        }
       }
 
       /* The composer is two rows on a phone: the field spans the width, and the
@@ -905,6 +927,7 @@
       padding: var(--space-1) var(--space-4) var(--space-2);
       max-height: 40dvh;
       overflow-y: auto;
+      overscroll-behavior: contain;
     }
     .chat__engine-panel-foot {
       display: flex;

@@ -583,7 +583,7 @@
     color: var(--accent);
   }
   @media (pointer: coarse) {
-    .drawer__tab { min-height: 38px; }
+    .drawer__tab { min-height: var(--ctrl-h-touch); }
   }
   .drawer__tabpanel {
     display: flex;

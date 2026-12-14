@@ -295,28 +295,41 @@ export function createPresetBar(ctx, {
   // Resolve and apply an ordered preset ID stack through POST /v1/presets/resolve
   // so prompt composition, media merging, and capability filtering are 100%
   // backend-authoritative.
-  async function applyStack(nextIds, { baseSystem = null, applyParams = true, statusNote = '' } = {}) {
+  async function applyStack(nextIds, {
+    baseSystem = null,
+    applyPrompt = true,
+    applyParams = true,
+    forceApplyParams = false,
+    replaceMedia = false,
+    resolveIds = null,
+    statusNote = '',
+  } = {}) {
     if (resolving) return;
+    const startDocId = docId?.() ?? null;
     const cleanIds = nextIds.filter(Boolean);
     const map = byId();
     const chosen = cleanIds.map((id) => map.get(id)).filter(Boolean);
     if (!chosen.length) {
       writeStackIds([]);
+      if (applyParams && forceApplyParams) bag.apply({});
+      if (applyPrompt && replaceMedia && setMedia) setMedia([]);
       reportStatus(statusNote || 'Preset stack cleared.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
       return;
     }
 
+    const effectiveResolveIds = (resolveIds ?? cleanIds).filter(Boolean);
+    const resolvePresets = effectiveResolveIds.map((id) => map.get(id)).filter(Boolean);
     const activeModel = model();
     const activeModelId = activeModel?.id ?? null;
-    const anyCarriesParams = chosen.some((p) => (
+    const anyCarriesParams = resolvePresets.some((p) => (
       presetKind(p) === 'sampler'
       || presetKind(p) === 'bundle'
       || presetKind(p) === 'recipe'
       || Object.keys(p.params ?? {}).length > 0
     ));
-    const anyCarriesPrompt = chosen.some((p) => (
+    const anyCarriesPrompt = resolvePresets.some((p) => (
       Boolean(presetPrompt(p) || presetMedia(p).length || presetKind(p) === 'recipe')
     ));
 
@@ -324,23 +337,29 @@ export function createPresetBar(ctx, {
       resolving = true;
       try {
         const res = await api.resolvePresets({
-          presets: cleanIds,
+          presets: effectiveResolveIds,
           model: activeModelId,
           ...(baseSystem ? { system: baseSystem } : {}),
           inline_media: false,
         }, { signal: ctx.signal });
-        if (!ctx.alive) return;
+        if (!ctx.alive || (docId?.() ?? null) !== startDocId || (model()?.id ?? null) !== activeModelId) {
+          return;
+        }
 
-        if (anyCarriesPrompt && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
+        if (applyPrompt && anyCarriesPrompt && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
           setPrompt(res.resolved_system_prompt);
         }
-        if (anyCarriesPrompt && setMedia && Array.isArray(res.resolved_system_media) && res.resolved_system_media.length) {
-          setMedia(res.resolved_system_media);
+        if (applyPrompt && setMedia && Array.isArray(res.resolved_system_media)) {
+          if (replaceMedia) {
+            setMedia(res.resolved_system_media);
+          } else if (anyCarriesPrompt && res.resolved_system_media.length) {
+            setMedia(res.resolved_system_media);
+          }
         }
-        if (applyParams && anyCarriesParams) {
+        if (applyParams && (forceApplyParams || anyCarriesParams)) {
           bag.apply(res.resolved_params ?? {});
         }
-        if (cleanIds.length === 1 && res.resolved_system_prompt) {
+        if (cleanIds.length === 1 && applyPrompt && res.resolved_system_prompt) {
           api.loadPresetSnapshot(cleanIds[0], { model_id: activeModelId }).catch(() => {});
         }
         writeStackIds(cleanIds);
@@ -356,7 +375,7 @@ export function createPresetBar(ctx, {
         drawer.requestRebuild({ force: true });
         syncIndicator();
       } catch (err) {
-        if (!ctx.alive) return;
+        if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
         reportStatus(`Preset resolve failed: ${err.message}`, true);
       } finally {
         resolving = false;
@@ -366,15 +385,15 @@ export function createPresetBar(ctx, {
 
     // Fallback when no model is selected yet (cannot call model-scoped /resolve).
     const first = chosen[0];
-    if (applyParams && anyCarriesParams) {
+    if (applyParams && (forceApplyParams || anyCarriesParams)) {
       const merged = {};
-      for (const p of chosen) Object.assign(merged, p.params ?? {});
+      for (const p of resolvePresets) Object.assign(merged, p.params ?? {});
       bag.apply(merged);
     }
     const removed = droppedNote(bag.reconcile(activeModel));
-    if (anyCarriesPrompt) {
+    if (applyPrompt && anyCarriesPrompt) {
       let acc = baseSystem || null;
-      for (const p of chosen) {
+      for (const p of resolvePresets) {
         const txt = presetPrompt(p);
         if (!txt) continue;
         const mode = p.prompt_mode || 'replace';
@@ -382,11 +401,11 @@ export function createPresetBar(ctx, {
         else if (mode === 'append') acc = acc ? `${acc}\n\n${txt}` : txt;
         else acc = txt;
       }
-      if (acc) setPrompt(acc);
+      if (acc !== null) setPrompt(acc);
     }
-    if (setMedia) {
-      const media = chosen.flatMap((p) => presetMedia(p));
-      if (media.length) setMedia(media);
+    if (applyPrompt && setMedia) {
+      const media = resolvePresets.flatMap((p) => presetMedia(p));
+      if (replaceMedia || media.length) setMedia(media);
     }
     writeStackIds(cleanIds);
     reportStatus((statusNote || `Preset "${first.name}" applied.`) + (removed ? ` ${removed}` : ''));
@@ -405,18 +424,26 @@ export function createPresetBar(ctx, {
       if (curIds.includes(preset.id)) {
         const nextIds = curIds.filter((id) => id !== preset.id);
         return applyStack(nextIds, {
-          applyParams: false,
+          applyPrompt: true,
+          applyParams: Object.keys(preset.params ?? {}).length > 0,
+          forceApplyParams: Object.keys(preset.params ?? {}).length > 0,
+          replaceMedia: presetMedia(preset).length > 0,
           statusNote: `Removed lens "${preset.name}".`,
         });
       }
-      // If no base preset is in stack yet, preserve any typed prompt as baseSystem.
-      const hasPromptInStack = curPresets.some((p) => (
-        Boolean(presetPrompt(p) || presetKind(p) === 'recipe')
+      // If no replacing base/bundle/recipe is in the stack, resolve just this
+      // lens onto the existing custom prompt so earlier custom text is never lost.
+      const hasReplacingBase = curPresets.some((p) => (
+        presetKind(p) === 'recipe'
+        || (Boolean(presetPrompt(p)) && (p.prompt_mode || 'replace') === 'replace')
       ));
-      const baseSystem = !hasPromptInStack ? (getPrompt() || null) : null;
+      const baseSystem = !hasReplacingBase ? (getPrompt() || null) : null;
       return applyStack([...curIds, preset.id], {
         baseSystem,
+        resolveIds: !hasReplacingBase ? [preset.id] : null,
+        applyPrompt: true,
         applyParams: Object.keys(preset.params ?? {}).length > 0,
+        replaceMedia: false,
         statusNote: `Layered lens "${preset.name}".`,
       });
     }
@@ -424,14 +451,20 @@ export function createPresetBar(ctx, {
     if (kind === 'sampler') {
       const withoutSamplers = curIds.filter((id) => presetKind(map.get(id)) !== 'sampler');
       return applyStack([...withoutSamplers, preset.id], {
+        applyPrompt: false,
         applyParams: true,
+        forceApplyParams: true,
+        replaceMedia: false,
         statusNote: `Applied sampler profile "${preset.name}" (prompt unchanged).`,
       });
     }
 
     if (kind === 'recipe') {
       return applyStack([preset.id], {
+        applyPrompt: true,
         applyParams: true,
+        forceApplyParams: true,
+        replaceMedia: true,
         statusNote: `Applied recipe "${preset.name}".`,
       });
     }
@@ -443,24 +476,36 @@ export function createPresetBar(ctx, {
       return k === 'lens' || (k === 'sampler' && kind === 'base');
     });
     const nextIds = [preset.id, ...keptLayers];
+    const shouldApplyParams = kind === 'bundle' || keptLayers.some((id) => presetKind(map.get(id)) === 'sampler');
     return applyStack(nextIds, {
-      applyParams: kind === 'bundle' || keptLayers.some((id) => presetKind(map.get(id)) === 'sampler'),
+      applyPrompt: true,
+      applyParams: shouldApplyParams,
+      forceApplyParams: kind === 'bundle',
+      replaceMedia: true,
     });
   }
 
   function removeFromStack(presetId) {
     const map = byId();
     const removed = map.get(presetId);
+    const removedKind = presetKind(removed);
+    const removedHadMedia = Boolean(presetMedia(removed).length || removedKind === 'recipe');
+    const removedHadParams = removedKind === 'sampler' || removedKind === 'bundle' || removedKind === 'recipe'
+      || Object.keys(removed?.params ?? {}).length > 0;
     const nextIds = readStackIds().filter((id) => id !== presetId);
     if (!nextIds.length) {
       writeStackIds([]);
+      if (removedKind === 'sampler') bag.apply({});
       reportStatus(removed ? `Removed "${removed.name}" from stack.` : 'Cleared preset stack.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
       return;
     }
     applyStack(nextIds, {
-      applyParams: presetKind(removed) === 'sampler' || presetKind(removed) === 'bundle',
+      applyPrompt: removedKind !== 'sampler',
+      applyParams: removedHadParams,
+      forceApplyParams: removedHadParams,
+      replaceMedia: removedHadMedia,
       statusNote: removed ? `Removed "${removed.name}" from stack.` : undefined,
     });
   }
@@ -471,9 +516,10 @@ export function createPresetBar(ctx, {
   async function saveAsNew(name, { asRecipe = false } = {}) {
     name = name.trim();
     if (!name) return false;
+    const startDocId = docId?.() ?? null;
     try {
       await refresh();
-      if (!ctx.alive) return false;
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return false;
       if (presets.some((p) => p.name === name)) {
         reportStatus(nameTakenNote(name), true);
         return false;
@@ -482,6 +528,10 @@ export function createPresetBar(ctx, {
       if (asRecipe) {
         const list = stampedStack();
         const refs = list.map((p) => p.external_key || p.id);
+        if (!refs.length) {
+          reportStatus('Cannot save recipe: the stacked presets no longer exist.', true);
+          return false;
+        }
         payload = {
           name,
           system_prompt: null,
@@ -499,26 +549,29 @@ export function createPresetBar(ctx, {
       const saved = await api.createPreset(payload);
       if (!ctx.alive) return false;
       presets.unshift(saved);
-      writeStackIds([saved.id]);
-      reportStatus(asRecipe
-        ? `Recipe "${saved.name}" saved (links ${saved.composition?.length ?? 0} presets).`
-        : `Preset "${saved.name}" saved.`);
-      drawer.requestRebuild({ force: true });
-      syncIndicator();
+      if ((docId?.() ?? null) === startDocId) {
+        writeStackIds([saved.id]);
+        reportStatus(asRecipe
+          ? `Recipe "${saved.name}" saved (links ${saved.composition?.length ?? 0} presets).`
+          : `Preset "${saved.name}" saved.`);
+        drawer.requestRebuild({ force: true });
+        syncIndicator();
+      }
       return true;
     } catch (err) {
-      if (!ctx.alive) return false;
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return false;
       reportStatus(err.status === 409 ? nameTakenNote(name) : `Preset save failed: ${err.message}`, true);
       return false;
     }
   }
 
   async function updateStamped(built) {
+    const startDocId = docId?.() ?? null;
     const now = provenance();
     if (!now || now.composed || now.id !== built.id || !now.modified) return;
     try {
       await load();
-      if (!ctx.alive) return;
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
       const target = presets.find((p) => p.id === built.id);
       if (!target) {
         reportStatus(`Preset "${built.name}" no longer exists: it was deleted elsewhere.`, true);
@@ -541,13 +594,15 @@ export function createPresetBar(ctx, {
       });
       if (!ctx.alive) return;
       presets[presets.indexOf(target)] = saved;
-      reportStatus(prompt
-        ? `Preset "${saved.name}" updated from this one.`
-        : `Preset "${saved.name}" updated from this one. It now carries no system prompt (settings only).`);
-      drawer.requestRebuild({ force: true });
-      syncIndicator();
+      if ((docId?.() ?? null) === startDocId) {
+        reportStatus(prompt
+          ? `Preset "${saved.name}" updated from this one.`
+          : `Preset "${saved.name}" updated from this one. It now carries no system prompt (settings only).`);
+        drawer.requestRebuild({ force: true });
+        syncIndicator();
+      }
     } catch (err) {
-      if (!ctx.alive) return;
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
       reportStatus(`Preset update failed: ${err.message}`, true);
     }
   }

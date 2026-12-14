@@ -120,6 +120,8 @@ class _HttpPresetStore:
             body["external_key"] = rec.external_key
         if rec.prompt_mode and rec.prompt_mode != "replace":
             body["prompt_mode"] = rec.prompt_mode
+        if rec.composition is not None:
+            body["composition"] = list(rec.composition)
         return self._request("POST", "/v1/presets", body)
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
@@ -127,6 +129,7 @@ class _HttpPresetStore:
             "system_prompt": rec.system_prompt,
             "params": rec.params,
             "prompt_mode": rec.prompt_mode or "replace",
+            "composition": list(rec.composition) if rec.composition else None,
         }
         if rec.system_media is not None:
             body["system_media"] = list(rec.system_media)
@@ -193,11 +196,15 @@ class _SQLitePresetStore:
                 system_media=media,
                 external_key=rec.external_key,
                 prompt_mode=rec.prompt_mode or "replace",
+                composition=list(rec.composition) if rec.composition else None,
             )
         )
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
-        extra: dict[str, Any] = {"prompt_mode": rec.prompt_mode or "replace"}
+        extra: dict[str, Any] = {
+            "prompt_mode": rec.prompt_mode or "replace",
+            "composition": list(rec.composition) if rec.composition else None,
+        }
         if rec.system_media is not None:
             extra["system_media"] = list(rec.system_media)
         if rec.external_key is not None:

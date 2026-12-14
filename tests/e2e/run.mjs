@@ -523,7 +523,8 @@ async function main() {
         const tabs = await page.js(() => [...document.querySelectorAll('.drawer__tab')].map((b) => b.textContent.trim()));
         assert(tabs.includes('Prompt') && tabs.includes('Samplers'), `expected Prompt & Samplers tabs, got ${JSON.stringify(tabs)}`);
 
-        // Open preset picker and apply Base -> Layer Lens -> Use knobs
+        // Open preset picker and apply Base -> Layer Lens -> Hand-edit -> Use knobs
+        const resolveMark = page.requests.length;
         await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
         await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker to open');
 
@@ -546,7 +547,12 @@ async function main() {
           return val.includes('Neutral base prompt.') && val.includes('Editorial cinema lighting.');
         }, 'layered lens resolved onto base prompt');
 
-        // Re-open picker and apply sampler knobs without touching composed prompt
+        // Hand-edit prompt, then apply sampler knobs: prompt must stay untouched (P0 #2)
+        await page.js(() => {
+          const box = document.querySelector('.sysprompt-input');
+          box.value = `${box.value} [HAND_EDITED]`;
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+        });
         await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
         await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for knobs');
         await page.js(() => {
@@ -557,8 +563,15 @@ async function main() {
           'three active chips in preset stack');
 
         const promptAfterKnobs = await page.js(() => document.querySelector('.sysprompt-input')?.value ?? '');
-        assert(promptAfterKnobs.includes('Neutral base prompt.') && promptAfterKnobs.includes('Editorial cinema lighting.'),
-          `applying sampler knobs altered prompt: ${JSON.stringify(promptAfterKnobs)}`);
+        assert(promptAfterKnobs.includes('[HAND_EDITED]'),
+          `applying sampler knobs clobbered hand-edited prompt: ${JSON.stringify(promptAfterKnobs)}`);
+
+        // Verify Chat actually called POST /v1/presets/resolve (guards against rowModel missing .id)
+        const resolveCalls = page.requests.slice(resolveMark).filter(
+          (r) => r.method === 'POST' && r.url.endsWith('/v1/presets/resolve'),
+        );
+        assert(resolveCalls.length >= 3,
+          `expected >= 3 POST /v1/presets/resolve calls from Chat, got ${resolveCalls.length}`);
 
         // Verify server persisted applied_preset_ids
         await sleep(300);
@@ -578,13 +591,29 @@ async function main() {
           const btn = [...document.querySelectorAll('#preset-save button')].find((b) => b.textContent.trim() === 'Save stack as recipe');
           btn?.click();
         });
-        await page.waitFor(async () => true, 'noop');
         await sleep(300);
         const allPresets = (await api('GET', '/v1/presets')).presets ?? [];
         const recipe = allPresets.find((p) => p.name === 'E2E Saved Recipe');
         assert(recipe && recipe.kind === 'recipe' && Array.isArray(recipe.composition) && recipe.composition.length === 3,
           `expected saved recipe with 3 composition refs, got ${JSON.stringify(recipe)}`);
         savedRecipeId = recipe.id;
+
+        // Re-apply the saved Recipe in Chat to verify server-side recipe expansion (P0 #1)
+        await page.js(() => {
+          const box = document.querySelector('.sysprompt-input');
+          box.value = '';
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for recipe');
+        await page.js(() => {
+          const opt = document.querySelector('.preset-option[data-name="E2E Saved Recipe"]');
+          opt?.querySelector('button')?.click();
+        });
+        await page.waitFor(() => {
+          const val = document.querySelector('.sysprompt-input')?.value ?? '';
+          return val.includes('Neutral base prompt.') && val.includes('Editorial cinema lighting.');
+        }, 'saved recipe expanded via /v1/presets/resolve in Chat');
         await page.press('Escape');
 
         // 2. #/presets: filter by kind & namespace, and run in-card Test resolve
@@ -602,7 +631,7 @@ async function main() {
         assert(visibleAfterRecipeFilter.includes('E2E Saved Recipe') && !visibleAfterRecipeFilter.includes('E2E Base Neutral'),
           `kind=recipe filter mismatch: ${JSON.stringify(visibleAfterRecipeFilter)}`);
 
-        // Run in-card Test resolve
+        // Run in-card Test resolve and verify non-zero source count (P0 #6)
         await page.js((id) => {
           const card = document.querySelector(`.preset-card[data-id="${id}"]`);
           const btn = [...card.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Test resolve');
@@ -610,8 +639,12 @@ async function main() {
         }, savedRecipeId);
         await page.waitFor((id) => {
           const prev = document.querySelector(`.preset-card[data-id="${id}"] .preset-resolve-preview`);
-          return Boolean(prev && !prev.hidden && prev.textContent.includes('Editorial cinema lighting.'));
-        }, 'recipe Test resolve preview', { args: [savedRecipeId] });
+          return Boolean(
+            prev && !prev.hidden
+            && prev.textContent.includes('3 sources')
+            && prev.textContent.includes('Editorial cinema lighting.'),
+          );
+        }, 'recipe Test resolve preview with 3 sources', { args: [savedRecipeId] });
 
         // Reset kind filter to All and filter by namespace e2e_ns
         await page.js(() => {

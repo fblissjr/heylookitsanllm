@@ -621,6 +621,9 @@ async function loadStorage(ctx) {
   try {
     const data = await api.adminGetStorage({ signal: ctx.signal });
     if (!ctx.alive) return;
+    if (s.storageStatusEl.textContent.startsWith('Could not load storage inventory:')) {
+      s.storageStatusEl.textContent = '';
+    }
     renderStorage(ctx, data);
   } catch (err) {
     if (ctx.alive && err.name !== 'AbortError') {
@@ -635,7 +638,7 @@ function renderStorage(ctx, data) {
 
   const db = data.database ?? {};
   const tables = db.tables ?? {};
-  const walNote = db.wal_bytes ? ` + ${formatBytes(db.wal_bytes)} WAL` : '';
+  const walNote = db.wal_bytes ? ` (incl. ${formatBytes(db.wal_bytes)} WAL)` : '';
   s.storageDbEl.textContent = `${formatBytes(db.total_bytes ?? 0)}${walNote} (${tables.conversations ?? 0} convs, ${tables.presets ?? 0} presets, ${tables.voices ?? 0} voices)`;
 
   const v = data.voices ?? {};

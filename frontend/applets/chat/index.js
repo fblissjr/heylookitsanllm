@@ -30,7 +30,7 @@ import {
   wirePasteAttach, wireDropAttach, addFiles, priceStagedImages,
   clearPendingAttachments, currentVisionGeometry, currentBudgetTokens,
 } from './attachments.js';
-import { renderMessages, scrollMessages } from './thread.js';
+import { renderMessages, scrollMessages, cleanupActiveEditor } from './thread.js';
 import {
   ABANDON, GENERATING_PREFIX, isGeneratingNote, isCold, abortStream,
   send, startStream, paintStream, stopStream,
@@ -104,7 +104,6 @@ export default createApplet({
     s.systemMedia = [];
     s.imageBudget = 'auto';
     s.appliedPresetIds = [];
-    s.appliedPresetId = null;
     s.stream = null;
     s.editingId = null;
     s.msgNodes = new Map();
@@ -153,8 +152,6 @@ export default createApplet({
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       docId: () => s.activeId,
       onIndicator: (info) => { paintPresetChip(s.presetChip, info); paintSysPromptChip(ctx); },
-      getStamp: () => s.appliedPresetId,
-      setStamp: (id) => setAppliedPresetStack(ctx, id ? [id] : []),
       getStack: () => s.appliedPresetIds,
       setStack: (ids) => setAppliedPresetStack(ctx, ids),
       model: () => currentModel(ctx),
@@ -1160,9 +1157,7 @@ function extractPresetIds(conv) {
 
 function setLocalPresetStack(ctx, ids) {
   const s = ctx.state;
-  const clean = Array.isArray(ids) ? ids.filter(Boolean) : [];
-  s.appliedPresetIds = clean;
-  s.appliedPresetId = clean[0] ?? null;
+  s.appliedPresetIds = Array.isArray(ids) ? ids.filter(Boolean) : [];
 }
 
 function setAppliedPresetStack(ctx, ids) {
@@ -1403,6 +1398,7 @@ async function deleteConversation(ctx, convId) {
     autoGrow(s.textarea);
     s.composerDrafts.delete(NO_DOC);
     clearPendingAttachments(ctx);
+    cleanupActiveEditor(ctx);
     s.activeId = null;
     s.messages = [];
     s.systemPrompt = null;
@@ -1469,8 +1465,7 @@ async function selectConversation(ctx, convId, { preserveAttachments = false } =
     setSendButton(s, false);
     notifyChatActivity(ctx);
   }
-  s.editingId = null;
-  s.orphanEditorId = null;
+  cleanupActiveEditor(ctx);
   s.msgNodes = new Map();
   if (!preserveAttachments) clearPendingAttachments(ctx);
   closePromptPreview(ctx);
@@ -1677,12 +1672,11 @@ async function refreshAfterResume(ctx) {
     if (list?.conversations) {
       const activeRow = list.conversations.find((c) => c.id === convId);
       if (convId && !activeRow && s.activeId === convId && !s.stream) {
+        cleanupActiveEditor(ctx);
         s.activeId = null;
         s.messages = [];
         s.systemPrompt = null;
         setLocalPresetStack(ctx, []);
-        s.editingId = null;
-        s.orphanEditorId = null;
         setRemoteGenerating(ctx, false);
         s.settingsBag.hydrate(null);
         refreshThinkBtn(ctx);

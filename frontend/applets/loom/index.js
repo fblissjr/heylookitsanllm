@@ -46,7 +46,7 @@ export default createApplet({
     s.modelId = '';
     s.substrate = 'raw';
     s.systemPrompt = '';
-    s.appliedPresetId = null;
+    s.appliedPresetIds = [];
     s.forkCount = 2;
     s.armOverrides = [
       { lensId: 'wild' },
@@ -84,8 +84,8 @@ export default createApplet({
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       docId: () => s.weave.id,
       onIndicator: () => {},
-      getStamp: () => s.appliedPresetId,
-      setStamp: (id) => { s.appliedPresetId = id; },
+      getStack: () => s.appliedPresetIds,
+      setStack: (ids) => { s.appliedPresetIds = Array.isArray(ids) ? ids.filter(Boolean) : []; },
       model: () => selectedRowModel(ctx),
     });
     s.presetBar.refresh().catch(() => {});

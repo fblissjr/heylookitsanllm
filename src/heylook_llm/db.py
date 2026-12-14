@@ -52,7 +52,8 @@ UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
     {"title", "model_id", "system_prompt", "system_media", "params", "applied_preset_id", "applied_preset_ids"}
 )
 
-_UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
+UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
+_UPDATABLE_MESSAGE_FIELDS: frozenset[str] = UPDATABLE_MESSAGE_FIELDS
 
 
 def _updatable(fields: dict, allowed: frozenset[str]) -> dict:
@@ -721,10 +722,6 @@ class Store:
     def path(self) -> str:
         return self._db_path
 
-    @property
-    def is_memory(self) -> bool:
-        return self._is_memory
-
     def _create_schema(self):
         for stmt in _SCHEMA_SQL.split(";\n\n"):
             if stmt.strip():
@@ -1077,6 +1074,11 @@ async def update_conversation(
     updates = {k: v for k, v in fields.items() if k in UPDATABLE_CONVERSATION_FIELDS}
     if not updates:
         return None
+    if "title" in updates:
+        raw_title = updates["title"]
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            raise ValueError("title must be a non-empty string")
+        updates["title"] = raw_title.strip()
 
     has_media_update = "system_media" in updates
     norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
@@ -1087,7 +1089,9 @@ async def update_conversation(
         updates["applied_preset_id"] = norm_ids[0] if norm_ids else None
     elif "applied_preset_id" in updates:
         pid = updates["applied_preset_id"]
-        updates["applied_preset_ids"] = [pid] if isinstance(pid, str) and pid.strip() else []
+        clean_pid = pid.strip() if isinstance(pid, str) and pid.strip() else None
+        updates["applied_preset_id"] = clean_pid
+        updates["applied_preset_ids"] = [clean_pid] if clean_pid else []
 
     sql_updates = dict(updates)
     if "params" in sql_updates:
@@ -1216,7 +1220,7 @@ async def clone_conversation(
 
             rewritten_blocks = []
             for b in blocks:
-                if isinstance(b, dict) and b.get("type") in ("image", "audio"):
+                if isinstance(b, dict) and b.get("type") in ("image", "audio", "video"):
                     src = b.get("source")
                     if isinstance(src, dict) and src.get("type") == "url":
                         b_copy = dict(b)

@@ -35,7 +35,10 @@ preset_router = APIRouter(
 
 PromptMode = Literal["replace", "prepend", "append"]
 PresetKind = Literal["base", "lens", "sampler", "bundle", "recipe"]
+assert frozenset(PresetKind.__args__) == db.VALID_PRESET_KINDS
 MAX_COMPOSITION_DEPTH = 4
+MAX_EXPANDED_PRESETS = 64
+_SNAPSHOT_THINKING_KEYS = frozenset({"enable_thinking", "reasoning_effort"})
 
 
 # `params` uses the INTERNAL sampler spellings, the same ones the conversation
@@ -372,7 +375,8 @@ async def _expand_preset_refs(
     """Expand an ordered list of preset references left-to-right, recursively
     expanding recipe ``composition`` stacks.
 
-    Fails loud (404) on any missing reference and 400 on cycles or excessive depth.
+    Fails loud (404) on any missing reference and 400 on cycles, excessive depth,
+    or expanded fanout beyond ``MAX_EXPANDED_PRESETS``.
     """
     cache: dict[str, dict[str, Any]] = {}
 
@@ -394,6 +398,14 @@ async def _expand_preset_refs(
         return preset
 
     expanded: list[dict[str, Any]] = []
+
+    def _append_expanded(preset: dict[str, Any]) -> None:
+        if len(expanded) >= MAX_EXPANDED_PRESETS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Preset composition exceeds maximum expanded preset count ({MAX_EXPANDED_PRESETS})",
+            )
+        expanded.append(preset)
 
     async def _walk(
         cur_refs: list[str],
@@ -441,9 +453,9 @@ async def _expand_preset_refs(
                     or any(v is not None for v in (preset.get("params") or {}).values())
                 )
                 if has_own:
-                    expanded.append(preset)
+                    _append_expanded(preset)
             else:
-                expanded.append(preset)
+                _append_expanded(preset)
 
     await _walk(refs, depth=0, visiting_ids=set(), visiting_labels=[])
     return expanded
@@ -860,7 +872,14 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                         out_ext_key = updated["external_key"]
                         out_sha = updated["prompt_sha256"]
                         out_seeded = updated["seeded_sha256"]
-                    if act.prompt_changed or act.update_media:
+                    thinking_changed = bool(
+                        act.update_params
+                        and any(
+                            (act.old_params or {}).get(k) != (act.new_params or {}).get(k)
+                            for k in _SNAPSHOT_THINKING_KEYS
+                        )
+                    )
+                    if act.prompt_changed or act.update_media or act.update_composition or thinking_changed:
                         await asyncio.to_thread(
                             preset_snapshots.delete_preset_snapshots, act.remote_id
                         )
@@ -1062,6 +1081,10 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
     # PresetUpdate's fields ARE the updatable set -- db.update_preset
     # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
     kwargs = {k: getattr(body, k) for k in body.model_fields_set}
+    prev_params = None
+    if "params" in kwargs:
+        existing = await db.get_preset(conn, preset_id)
+        prev_params = (existing or {}).get("params") or {}
     try:
         preset = await db.update_preset(conn, preset_id, **kwargs)
     except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
@@ -1070,7 +1093,11 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
         raise HTTPException(status_code=400, detail=str(e))
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset not found")
-    if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs:
+    new_params = preset.get("params") or {}
+    thinking_changed = prev_params is not None and any(
+        prev_params.get(k) != new_params.get(k) for k in _SNAPSHOT_THINKING_KEYS
+    )
+    if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs or thinking_changed:
         await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
     return preset
 
@@ -1088,12 +1115,11 @@ async def create_preset_snapshot(
     preset_id: str, request: Request, body: PresetSnapshotRequest
 ):
     conn = _get_db(request)
-    presets = await db.list_presets(conn)
-    preset = next((p for p in presets if p["id"] == preset_id), None)
+    preset = await db.get_preset(conn, preset_id)
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset not found")
-    sys_prompt = (preset.get("system_prompt") or "").strip()
-    if not sys_prompt:
+    sys_prompt = preset.get("system_prompt") or ""
+    if not sys_prompt.strip():
         raise HTTPException(
             status_code=400,
             detail="Preset has no system prompt to cache",
@@ -1164,12 +1190,11 @@ async def load_preset_snapshot(
     preset_id: str, request: Request, body: PresetSnapshotRequest
 ):
     conn = _get_db(request)
-    presets = await db.list_presets(conn)
-    preset = next((p for p in presets if p["id"] == preset_id), None)
+    preset = await db.get_preset(conn, preset_id)
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset not found")
-    sys_prompt = (preset.get("system_prompt") or "").strip()
-    if not sys_prompt:
+    sys_prompt = preset.get("system_prompt") or ""
+    if not sys_prompt.strip():
         raise HTTPException(status_code=404, detail="Preset has no cached prefix snapshot")
 
     snap_path = preset_snapshots.snapshot_path_for(preset_id, body.model_id)

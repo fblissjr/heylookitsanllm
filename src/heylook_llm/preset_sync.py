@@ -491,6 +491,10 @@ def _load_direct_file_entries(
                         source_kind="zip",
                         has_insert_rules=bool(insert_rules),
                         has_explicit_params=True,
+                        external_key=rec.external_key,
+                        prompt_mode=rec.prompt_mode,
+                        system_media=rec.system_media,
+                        composition=rec.composition,
                     )
                 )
             continue
@@ -522,6 +526,10 @@ def _load_direct_file_entries(
                 source_kind="json" if is_json else ("frontmatter_md" if has_fm else "raw_md"),
                 has_insert_rules=bool(insert_rules),
                 has_explicit_params=has_explicit,
+                external_key=rec.external_key,
+                prompt_mode=rec.prompt_mode,
+                system_media=rec.system_media,
+                composition=rec.composition,
             )
         )
     return entries
@@ -888,7 +896,7 @@ def plan_preset_pull(
     """Plan pulling remote ``system_prompt`` edits back into local source files."""
     actions: list[PullAction] = []
     for entry in entries:
-        remote = find_remote_preset(remote_presets, entry.target_name)
+        remote = find_remote_preset(remote_presets, entry.target_name, external_key=entry.external_key)
         if remote is None:
             actions.append(
                 PullAction(entry=entry, action="missing_remote", reason="preset not found on server")
@@ -974,6 +982,10 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 name=act.entry.name,
                 system_prompt=act.new_system_prompt,
                 params=dict(act.entry.params),
+                system_media=act.entry.system_media,
+                external_key=act.entry.external_key,
+                prompt_mode=act.entry.prompt_mode or "replace",
+                composition=act.entry.composition,
             )
             fp.write_text(serialize_preset_json(rec), encoding="utf-8")
         elif act.entry.source_kind == "frontmatter_md":
@@ -981,6 +993,10 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 name=act.entry.name,
                 system_prompt=act.new_system_prompt,
                 params=dict(act.entry.params),
+                system_media=act.entry.system_media,
+                external_key=act.entry.external_key,
+                prompt_mode=act.entry.prompt_mode or "replace",
+                composition=act.entry.composition,
             )
             fp.write_text(serialize_preset_markdown(rec), encoding="utf-8")
         else:

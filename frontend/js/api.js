@@ -151,20 +151,14 @@ const ROUTES = {
   previewPrompt:     ['POST', (id) => `/v1/conversations/${id}/prompt`, true],
   // Is a run going for this conversation? One small answer, no store read.
   generationStatus:  ['GET', (id) => `/v1/conversations/${id}/generate`],
-  endConversationReasoning: ['POST', (id) => `/v1/conversations/${id}/generate/reasoning-end`],
-  endRequestReasoning: ['POST', (id) => `/v1/requests/${encodeURIComponent(id)}/reasoning-end`],
   deleteMessage:     ['DELETE', (id, msgId) => `/v1/conversations/${id}/messages/${msgId}`],
 
   // presets (saved system prompt + sampler bundles)
   listPresets:       ['GET', () => '/v1/presets'],
-  getPreset:         ['GET', (idOrKey) => `/v1/presets/${encodeURIComponent(idOrKey)}`],
   createPreset:      ['POST', () => '/v1/presets', true],
   updatePreset:      ['PUT', (id) => `/v1/presets/${id}`, true],
   deletePreset:          ['DELETE', (id) => `/v1/presets/${id}`],
-  syncPresets:           ['POST', () => '/v1/presets/sync', true],
   resolvePresets:        ['POST', () => '/v1/presets/resolve', true],
-  resolvePreset:         ['GET', (idOrKey, model) =>
-    `/v1/presets/${encodeURIComponent(idOrKey)}/resolve?model=${encodeURIComponent(model)}`],
   listPresetSnapshots:   ['GET', () => '/v1/presets/snapshots'],
   savePresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`, true],
   loadPresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot/load`, true],
@@ -231,7 +225,6 @@ const ROUTES = {
   // operational settings + observability logs (/v1/admin/config)
   adminGetConfig:      ['GET', () => '/v1/admin/config'],
   adminSetConfig:      ['PUT', () => '/v1/admin/config', true],
-  adminResetConfigKey: ['DELETE', (key) => `/v1/admin/config/${encodeURIComponent(key)}`],
   adminGetLogs:        ['GET', (stream, limit) =>
     `/v1/admin/config/logs?stream=${encodeURIComponent(stream)}&limit=${encodeURIComponent(limit)}`],
 

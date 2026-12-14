@@ -3,7 +3,7 @@
 // server-side named voice management.
 
 import { createApplet } from '../../core/applet.js';
-import { createEl as el, armedConfirm, setStatus } from '../../js/utils.js';
+import { createEl as el, armedConfirm, setStatus, formatBytes } from '../../js/utils.js';
 import { api, requestId } from '../../js/api.js';
 import {
   isSttModel,
@@ -56,13 +56,6 @@ function buildLabeledField(id, labelText, control, { hint = null, cls = 'audio__
 
 function buildBadge(text, accent = false) {
   return el('span', { class: `audio__badge${accent ? ' audio__badge--accent' : ''}` }, [text]);
-}
-
-function fmtBytes(n) {
-  const v = Number(n) || 0;
-  if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
-  if (v >= 1024) return `${Math.round(v / 1024)} KB`;
-  return `${v} B`;
 }
 
 function fmtRelativeTime(iso) {
@@ -419,7 +412,7 @@ export default createApplet({
           if (meta.owner_app) infoKids.push(buildBadge(meta.owner_app));
           const details = [];
           if (meta.duration_s != null) details.push(`${Number(meta.duration_s).toFixed(1)}s`);
-          if (meta.bytes != null) details.push(fmtBytes(meta.bytes));
+          if (meta.bytes != null) details.push(formatBytes(meta.bytes));
           details.push(fmtRelativeTime(meta.last_used_at));
           infoKids.push(el('span', { class: 'muted small audio__voice-meta' }, [details.join(' · ')]));
         }
@@ -480,19 +473,25 @@ export default createApplet({
         instructLabel.textContent = isVD ? 'Voice design instruct (required)' : 'Speaking style (instruct)';
       }
 
-      // Prosody sliders gate
+      // Prosody sliders gate (preserve user slider state across keepAlive / voice CRUD when axes unchanged)
       const axes = Array.isArray(audio.prosody_axes) ? audio.prosody_axes : [];
       const hasProsody = (caps.has('tts_prosody') || Boolean(audio.supports_prosody)) && axes.length > 0;
       prosodyFieldset.hidden = !hasProsody;
       if (hasProsody) {
         const minW = limits.prosody_weight_min ?? -2.0;
         const maxW = limits.prosody_weight_max ?? 2.0;
-        s.prosodyValues = {};
-        s.prosodyEndValues = {};
-        prosodyEndToggle.checked = false;
-        prosodyEndGrid.hidden = true;
-        buildProsodySliders(prosodyGrid, s.prosodyValues, s.prosodySliders, axes, minW, maxW, 'audio-prosody');
-        buildProsodySliders(prosodyEndGrid, s.prosodyEndValues, s.prosodyEndSliders, axes, minW, maxW, 'audio-prosody-end');
+        const sig = JSON.stringify([row.id, axes, minW, maxW]);
+        if (s.prosodySig !== sig) {
+          s.prosodySig = sig;
+          s.prosodyValues = {};
+          s.prosodyEndValues = {};
+          prosodyEndToggle.checked = false;
+          prosodyEndGrid.hidden = true;
+          buildProsodySliders(prosodyGrid, s.prosodyValues, s.prosodySliders, axes, minW, maxW, 'audio-prosody');
+          buildProsodySliders(prosodyEndGrid, s.prosodyEndValues, s.prosodyEndSliders, axes, minW, maxW, 'audio-prosody-end');
+        }
+      } else {
+        s.prosodySig = '';
       }
 
       // Streaming button gate
@@ -689,6 +688,7 @@ export default createApplet({
 
     // Named voices mic recorder + form submit
     voiceRecBtn.addEventListener('click', async () => {
+      if (s.voiceRecStarting) return;
       if (s.voiceRecorder) {
         clearInterval(s.voiceRecTimer);
         s.voiceRecTimer = null;
@@ -703,6 +703,8 @@ export default createApplet({
         voiceRecInfo.textContent = `Recorded ${out.durationS.toFixed(1)}s WAV`;
         return;
       }
+      s.voiceRecStarting = true;
+      voiceRecBtn.disabled = true;
       try {
         s.recordedVoiceBlob = null;
         const rec = await startMicRecorder({ targetSampleRate: 16000 });
@@ -720,6 +722,9 @@ export default createApplet({
         }, 150);
       } catch (err) {
         if (ctx.alive) setStatus(voiceFormStatus, err.message, true);
+      } finally {
+        s.voiceRecStarting = false;
+        if (ctx.alive) voiceRecBtn.disabled = !micSupported();
       }
     });
 
@@ -853,6 +858,7 @@ export default createApplet({
     }
 
     sttRecBtn.addEventListener('click', async () => {
+      if (s.sttRecStarting) return;
       if (s.recorder) {
         clearInterval(s.recTimer);
         s.recTimer = null;
@@ -866,6 +872,8 @@ export default createApplet({
         await runTranscription(out.blob, 'mic-recording.wav');
         return;
       }
+      s.sttRecStarting = true;
+      sttRecBtn.disabled = true;
       try {
         const rec = await startMicRecorder({ targetSampleRate: 16000 });
         // Suspended (keepAlive) while the permission prompt was up: cancelActiveRecorders already ran.
@@ -882,6 +890,9 @@ export default createApplet({
         }, 150);
       } catch (err) {
         if (ctx.alive) setStatus(sttTelemetry, err.message, true);
+      } finally {
+        s.sttRecStarting = false;
+        if (ctx.alive) sttRecBtn.disabled = !micSupported();
       }
     });
 

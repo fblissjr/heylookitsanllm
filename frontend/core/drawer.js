@@ -127,7 +127,8 @@ export function requestRebuild({ force = false } = {}) {
 }
 
 function isEditingInDrawer() {
-  return Boolean(bodyEl?.contains(document.activeElement));
+  const el = document.activeElement;
+  return Boolean(el && bodyEl?.contains(el) && el.matches?.('input, textarea, select, [contenteditable]'));
 }
 
 export function openSettings(opener, opts = null) {
@@ -204,31 +205,48 @@ function render() {
 
       const tabButtons = new Map();
       const tabPanels = new Map();
-      const selectTab = (id) => {
+      const selectTab = (id, { focus = false } = {}) => {
         activeTabs.set(key, id);
         for (const t of builtTabs) {
           const active = t.id === id;
           const btn = tabButtons.get(t.id);
           const panel = tabPanels.get(t.id);
-          if (btn) btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          if (btn) {
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+            btn.tabIndex = active ? 0 : -1;
+          }
           if (panel) panel.hidden = !active;
         }
+        if (focus) tabButtons.get(id)?.focus();
       };
 
       const tabList = createEl('div', {
         class: 'drawer__tabs',
         role: 'tablist',
         'aria-label': 'Settings sections',
-      }, builtTabs.map((t) => {
+      }, builtTabs.map((t, idx) => {
+        const active = t.id === selectedId;
         const btn = createEl('button', {
           type: 'button',
           class: 'drawer__tab',
           role: 'tab',
           id: `drawer-tab-${t.id}`,
+          tabIndex: active ? 0 : -1,
           'aria-controls': `drawer-panel-${t.id}`,
-          'aria-selected': t.id === selectedId ? 'true' : 'false',
+          'aria-selected': active ? 'true' : 'false',
         }, [t.label]);
         btn.addEventListener('click', () => selectTab(t.id));
+        btn.addEventListener('keydown', (e) => {
+          let nextIdx = null;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % builtTabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + builtTabs.length) % builtTabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = builtTabs.length - 1;
+          if (nextIdx !== null) {
+            e.preventDefault();
+            selectTab(builtTabs[nextIdx].id, { focus: true });
+          }
+        });
         tabButtons.set(t.id, btn);
         return btn;
       }));
@@ -251,7 +269,6 @@ function render() {
     if (current?.sections) children.push(...current.sections());
     const panel = buildSamplersPanel(current);
     if (panel) children.push(panel);
-    if (current?.extras) children.push(...current.extras());
   }
 
   if (children.length === 0) {

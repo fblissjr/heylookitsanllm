@@ -461,9 +461,9 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   route below. `content_block_start` opens with its content field present and
   empty (`{type:"text",text:""}`). Remaining deliberate differences from
   Anthropic are enumerated in [api_integration.md](./api_integration.md).
-- Streaming: the Messages SSE grammar (message_start / content_block_* /
-  message_delta / message_stop) plus the namespaced extensions: `event:
-  (`heylook_logprobs` was REMOVED in v1.79.74 with the token explorer.)
+- Streaming: the Messages SSE grammar (`message_start` / `content_block_*` /
+  `message_delta` / `message_stop`) plus the namespaced `heylook_*` extensions
+  (`heylook_saved`, `heylook_progress`; `heylook_logprobs` was REMOVED in v1.79.74).
   `updated_at` is a change stamp for the WHOLE conversation: every message
   write (append, edit, delete, truncate, generate commit) bumps it, not only
   metadata PUTs. Clients may skip re-fetching the body when it is unchanged
@@ -682,10 +682,10 @@ Response bodies are typed in `/openapi.json` (`Preset`, `PresetList`, `PresetDel
   - `POST /{id}/snapshot` body `{model_id}` → prefills only `{id}`'s `system_prompt` on the currently loaded MLX `model_id` (400 if no prompt or non-MLX; 409 if not loaded) and saves a managed `heylook_prefix_snapshot_v1` file under `data/prefix_snapshots/`.
   - `POST /{id}/snapshot/load` body `{model_id}` → rehydrates an existing managed snapshot for `({id}, model_id)` into the loaded MLX model's prefix cache (404 if none; 409 if unloaded or stale). Called best-effort when applying a prompt-carrying preset in Chat.
   - `DELETE /{id}/snapshot` (optional `?model_id=`) → `{status:"deleted",preset_id,removed}`.
-- **`applied_preset_id` (schema v6, added v1.39.16)** — on conversations,
-  the preset a document is running. Written on EXPLICIT actions
-  only: Apply and Save stamp it, Del clears it for the active document, and
-  a NEW document created from the selected/stamped preset stamps at birth
+- **`applied_preset_ids` (added v2.0.433) / `applied_preset_id` (schema v6, added v1.39.16)** — on conversations,
+  the ordered preset provenance stack a document is running (with `applied_preset_id` bidirectionally mirrored to the first entry for legacy clients). Written on EXPLICIT actions
+  only: Apply, Layer, and Save stamp it, Del/Clear removes it for the active document, and
+  a NEW document created from the selected/stamped preset stack stamps at birth
   (v1.59.0 inheritance -- starting-as IS an apply).
   A document whose state merely *matches* a preset is labelled by live
   client-side inference and is NEVER stamped — storing an inference could
@@ -1213,18 +1213,10 @@ separate from `indicatorInfo()`, which answers the whole-document question:
 a chip claiming to track the prompt must not flip on a temperature nudge.
 
 **A prompt typed before any conversation exists is parked in localStorage**
-(`heylook.v3.chat.draft-prompt`) until a conversation adopts it, and both
-create paths clear it. Without this it lived in page state alone, so a reload
-or a trip to another page silently ate it -- while sampler params in the same
-window survived (settings.js parks those), which is exactly why the loss read
-as "everything else loads fine, just not the system prompt". An
-applied-preset chip (v1.39.6, `.preset-chip`) sits beside each page's model
-select naming the preset the active document is running -- "(edited)" once it
-drifts -- and opens the drawer on click. Provenance is session-local: only
-explicit Apply/Update/Save-as-new stamp it (delete clears it); a document whose state merely
-equals a preset is labeled by live inference and never stored, so a stale or
-coincidental match cannot persist as a false "(edited)" claim. The server
-stores no preset association.
+(`heylook.chat.draft-prompt`, migrated from `heylook.v3.chat.draft-prompt` in `storage.js`) until a conversation adopts it, and both
+create paths clear it. An
+applied-preset chip (`.preset-chip`) sits in the conversation bar naming the active preset or composed stack — `"(modified)"` once a single non-recipe preset
+drifts — and opens the drawer's `Prompt` tab on click. Provenance persists server-side on `conversations.applied_preset_ids` (mirrored to `applied_preset_id`) on explicit Apply/Layer/Save actions only; coincidental matches are never stamped.
 
 ### notebook (v2: 341 lines) — plain-text, no pretext, no markdown render
 Multi-doc: sidebar list (new/select/delete-confirm) + editor (title input, model select, collapsible system-

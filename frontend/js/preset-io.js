@@ -680,6 +680,7 @@ export function planImport(incomingList, existingPresets) {
         promptDiff: [],
         mediaChanged: false,
         promptModeChanged: false,
+        compositionChanged: false,
       };
     }
     const diff = diffPreset(existing, incoming);

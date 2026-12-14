@@ -163,7 +163,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 
 1. **`core/applet.js` (`createApplet`):** Single applet lifecycle contract with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `registerDrawer`, `openDrawer`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
 2. **`core/server.js`:** Single `EventTarget`-backed reactive cache for `/v1/models`, `/v1/admin/models` residency, auth session state, and active GPU generation ownership across applets. Invalidates cleanly on `onResume` without polling.
-3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned parameter bag** (no module-global singleton cache). Accepts `{ values, model, onChange }` so `Chat`, `Presets`, and `Loom` per-arm lenses can mount identical capability-gated sampler and thinking controls simultaneously without colliding.
+3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned `SettingsBag`** (no module-global singleton cache). Accepts `{ bag, caps, scope, modelDefaults, samplerDefaults, samplerSources, thinking, requestFields, disabled, idPrefix }` so `Chat` and `Loom` can mount identical capability-gated sampler and thinking controls simultaneously without colliding (`Presets` builds its own model-agnostic inline knob editor directly from `PARAM_META`).
 4. **`js/storage.js`:** Single sanctioned module for `localStorage` and `indexedDB` (enforced by `tests/unit/test_frontend_storage_guard.py`), backed by `STORAGE_REGISTRY` with startup retirement sweeps.
 5. **Native UI before Custom Elements:** Use native `<button>`, `<dialog>`, `[popover]`, `<details>`, and CSS Anchor Positioning first. Introduce lightweight Custom Elements (`<hl-*>`, `attachShadow({ mode: 'open' })` or light DOM) only when an interactive widget with encapsulated state is reused across 3+ applets (e.g. `<hl-model-picker>`, `<hl-markdown-stream>`).
 
@@ -178,10 +178,10 @@ Shared capabilities live in small, focused, non-singleton ES modules:
   - Analytical/interpretability surfaces (`Anatomy`) show special/control tokens (`<|im_start|>`, `<think>`, `</think>`, `<|im_end|>`) explicitly as mono chips so token position indices never drift from model reality.
 - **Presets, composition & override-box contract:**
   - What a model runs is one bag (the document's own prompt + system media + samplers); applying/composing presets copies the resolved result via `POST /v1/presets/resolve` (never a live link).
-  - Three derived roles from existing preset fields (zero manual tags): **Base** (`prompt_mode: "replace"` + prompt), **Layer** (`prompt_mode: "prepend" | "append"`), and **Knobs** (empty prompt + samplers only).
-  - Empty preset prompt = unclaimed (never blanks an existing system prompt); layering a `prepend`/`append` modifier never wipes an existing Base.
-  - `reconcileSettings(model)` / `POST /v1/presets/resolve` strips capabilities and depths the selected model cannot honor and reports what was dropped.
-  - Destructive writes (`Overwrite X`, delete conversation/weave/preset) always sit below safe actions and use `armedConfirm` with target-drift re-arming. Composed multi-preset documents only offer `Save as new preset` (never ambiguous overwrite).
+  - Server-derived preset roles (zero manual tags): **Base** (`prompt_mode: "replace"` + prompt), **Lens** (`prompt_mode: "prepend" | "append"` + prompt), **Knobs** (samplers only), **Bundle** (prompt + samplers), and **Recipe** (reference `composition` stack expanded recursively by `/v1/presets/resolve`).
+  - Empty preset prompt = unclaimed (never blanks an existing system prompt); layering a `Lens` never wipes an existing `Base` or knobs, and applying `Knobs` never overwrites a system prompt.
+  - `bag.reconcile(model)` and `POST /v1/presets/resolve` strip capabilities and depths the selected model cannot honor and report what was dropped.
+  - Destructive writes (`Overwrite X`, delete conversation/weave/preset) always sit below safe actions and use `armedConfirm` with target-drift re-arming. Composed multi-preset documents offer `Save as a new preset` and `Save stack as recipe` (never ambiguous overwrite).
 - **Ephemeral-by-default persistence & trust contract:**
   - External inference API calls never persist data.
   - Chat conversations and Presets persist in `data/conversations.db`; Chat TTS playback and STT mic recordings are strictly ephemeral and never persisted.

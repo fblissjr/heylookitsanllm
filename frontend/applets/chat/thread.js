@@ -72,9 +72,20 @@ function reconcileChildren(parent, nodes) {
   });
 }
 
+export function cleanupActiveEditor(ctx) {
+  const s = ctx.state;
+  if (s.editingId == null) return;
+  const prevNode = s.msgNodes?.get(s.editingId)?.node;
+  prevNode?.__revokeStaged?.();
+  prevNode?.__cleanupEdit?.();
+  s.editingId = null;
+  s.orphanEditorId = null;
+}
+
 export function renderMessages(ctx) {
   const s = ctx.state;
   if (!s.activeId) {
+    cleanupActiveEditor(ctx);
     s.msgNodes = new Map();
     s.messagesInner.replaceChildren(
       createEl('div', { class: 'empty-state' },
@@ -102,17 +113,27 @@ export function renderMessages(ctx) {
       let node = cached?.sig === sig ? cached.node : null;
       if (!node) {
         node = editing ? buildEditEl(ctx, msg) : buildMessageEl(ctx, msg, modelNote);
-        if (editing && cached) {
-          const changedElsewhere = cached.savedContent !== undefined && cached.savedContent !== msg.content;
-          carryEditorDraft(cached.node, node);
-          if (changedElsewhere) {
-            ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
+        if (cached?.node) {
+          if (editing) {
+            const changedElsewhere = cached.savedContent !== undefined && cached.savedContent !== msg.content;
+            carryEditorDraft(cached.node, node);
+            if (changedElsewhere) {
+              ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
+            }
           }
+          cached.node.__cleanupEdit?.();
+          if (!editing) cached.node.__revokeStaged?.();
         }
       }
       next.set(key, { node, sig, savedContent: msg.content });
       return node;
     });
+  for (const [key, entry] of prev) {
+    if (!next.has(key)) {
+      entry.node?.__cleanupEdit?.();
+      entry.node?.__revokeStaged?.();
+    }
+  }
   if (stream?.els?.msgEl) nodes.push(stream.els.msgEl);
   s.msgNodes = next;
   reconcileChildren(s.messagesInner, nodes);
@@ -350,11 +371,13 @@ function buildEditEl(ctx, msg) {
   const vv = window.visualViewport;
   vv?.addEventListener('resize', syncEditCaps);
   window.addEventListener('resize', syncEditCaps);
+  let offTeardown = () => {};
   const cleanupEdit = () => {
     vv?.removeEventListener('resize', syncEditCaps);
     window.removeEventListener('resize', syncEditCaps);
+    offTeardown();
   };
-  ctx.onTeardown(cleanupEdit);
+  offTeardown = ctx.onTeardown(cleanupEdit);
   const keptOf = (type) => (msg.content_blocks ?? [])
     .filter((b) => b.type === type).map((b) => ({ kept: b }));
   const editMedia = { image: keptOf('image'), audio: keptOf('audio'), video: keptOf('video') };

@@ -81,7 +81,9 @@ function presetKind(p) {
 }
 
 function resolveRefLabel(presets, ref) {
-  const match = presets.find((p) => p.id === ref || p.external_key === ref);
+  const match = presets.find((p) => p.id === ref)
+    ?? presets.find((p) => p.external_key === ref)
+    ?? presets.find((p) => p.name === ref);
   return match ? { label: match.name, kind: presetKind(match), missing: false } : { label: ref, kind: null, missing: true };
 }
 
@@ -735,9 +737,12 @@ function buildReadout(ctx, preset) {
         }, { signal: ctx.signal });
         if (!ctx.alive) return;
         const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
+        const srcCount = (res.resolved_presets ?? []).length;
+        const mediaCount = (res.resolved_system_media ?? []).length;
+        const mediaPart = mediaCount ? ` · ${mediaCount} system image${mediaCount === 1 ? '' : 's'}` : '';
         const lines = [
           createEl('div', { class: 'muted small' }, [
-            `Resolved against ${res.model} (${(res.resolved_from ?? []).length} source${(res.resolved_from ?? []).length === 1 ? '' : 's'}) · ${knobSummary(res.resolved_params)}`,
+            `Resolved against ${res.model} (${srcCount} source${srcCount === 1 ? '' : 's'}${mediaPart}) · ${knobSummary(res.resolved_params)}`,
           ]),
           dropped.length
             ? createEl('div', { class: 'preset-resolve-preview__warn small' }, [`Dropped: ${dropped.join(', ')}`])
@@ -1636,7 +1641,19 @@ function buildDiffBlock(item) {
 
   if (!item.changed) {
     children.push(createEl('div', { class: 'muted small' }, ['No differences from the stored preset.']));
-    return createEl('section', { class: 'preset-diff' }, children);
+    if (item.compositionChanged) {
+    const oldComp = (item.existing?.composition ?? []).join(' → ') || '(none)';
+    const newComp = (item.incoming.composition ?? []).join(' → ') || '(none)';
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['Composition']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldComp}`]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newComp}`]),
+      ]),
+    );
+  }
+
+  return createEl('section', { class: 'preset-diff' }, children);
   }
 
   if (item.promptModeChanged) {
@@ -1713,6 +1730,18 @@ function buildDiffBlock(item) {
         createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [
           `+ ${newN} image${newN === 1 ? '' : 's'}`,
         ]),
+      ]),
+    );
+  }
+
+  if (item.compositionChanged) {
+    const oldComp = (item.existing?.composition ?? []).join(' → ') || '(none)';
+    const newComp = (item.incoming.composition ?? []).join(' → ') || '(none)';
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['Composition']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldComp}`]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newComp}`]),
       ]),
     );
   }
@@ -2019,6 +2048,8 @@ function reconcileAppliedPresets(ctx, createdPresets, updatedPresets) {
     s.listEl.append(buildCard(ctx, created));
   }
   updateToolbar(ctx);
+  renderFilterBar(ctx);
+  applyFilter(ctx);
 }
 
 async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' }) {
@@ -2059,6 +2090,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           ...(item.incoming.system_media !== undefined
             ? { system_media: item.incoming.system_media }
             : {}),
+          ...(item.incoming.composition !== undefined
+            ? { composition: item.incoming.composition }
+            : {}),
         });
         createdPresets.push(createdRow);
         created += 1;
@@ -2085,6 +2119,7 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           ...(item.incoming.system_media !== undefined
             ? { system_media: item.incoming.system_media }
             : {}),
+          composition: item.incoming.composition?.length ? item.incoming.composition : null,
         });
         updatedPresets.push(savedRow);
         updated += 1;

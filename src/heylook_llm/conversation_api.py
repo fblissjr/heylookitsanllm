@@ -250,7 +250,7 @@ async def append_message(conv_id: str, request: Request, body: MessageCreate):
 async def update_message(conv_id: str, msg_id: str, request: Request, body: MessageUpdate):
     _refuse_while_generating(conv_id)
     conn = _get_db(request)
-    kwargs = {k: getattr(body, k) for k in body.model_fields_set if k in {"content", "thinking"}}
+    kwargs = {k: getattr(body, k) for k in body.model_fields_set if k in db.UPDATABLE_MESSAGE_FIELDS}
     try:
         msg = await db.update_message(conn, conv_id, msg_id, **kwargs)
     except ValueError as e:
