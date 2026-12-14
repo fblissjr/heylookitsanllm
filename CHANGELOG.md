@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.432] - 2026-12-14
+
+Hardened managed voice store & storage pruning lifecycle (`src/heylook_llm/{voice_store,storage_api,audio_api}.py`, `docs/api_integration.md`, `tests/contract/test_{storage,audio}_api.py`).
+- **Race-free FS/DB pruning & containment (`voice_store.py`, `storage_api.py`, `audio_api.py`):** added `mtime`/`is_temp` tracking to `scan_voice_disk_files()`, added `orphan_min_age_seconds` (default `60s`, `0..86400`) on `POST /v1/admin/storage/prune` so fresh unreferenced WAVs and in-flight atomic `.tmp` dotfiles cannot be clobbered during concurrent voice uploads, hid active fresh dotfiles from orphan counts in `GET /v1/admin/storage`, serialized live voice write/delete/prune mutations behind a per-app `get_voice_io_lock(request)`, and added symmetric `is_relative_to(snap_dir.resolve())` containment checks before snapshot unlinks.
+- **Runaway-client quotas & cross-owner visibility (`voice_store.py`, `audio_api.py`, `docs/api_integration.md`):** added env-overridable managed store quotas (`HEYLOOK_MAX_VOICES` default `256`, `HEYLOOK_MAX_VOICES_BYTES` default `512 MiB` unique WAV bytes) enforced with HTTP `413` on `POST /v1/audio/voices` (allowing in-place overwrites and content-deduped aliases under cap), logged an explicit `WARNING` whenever `overwrite=true` replaces a voice across different `owner_app` values, and documented the inference-key vs. admin-token trust boundary.
+- **Verification:** `uv run pytest tests/contract/test_storage_api.py tests/contract/test_audio_api.py tests/contract/test_access_gate.py tests/contract/test_openapi_conformance.py tests/unit/test_audio.py tests/unit/test_access_gate.py -q` on Metal, `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/vendor_frontend.py --verify`, and `scripts/guard_stable_channel.sh`. Uncovered: full preset/conversation suites (in-flight in sibling session `42193906`), browser `tests/e2e/run.mjs`, and `tests/smoke/`.
+
 ## [2.0.431] - 2026-12-14
 
 `#/perf` Storage inventory & dry-run/armed-confirm pruning section, plus interleaved multimodal (`[image, audio]`, `[image, text]`, `[audio, text]`, `[image, audio, text]`, `[video, text]`) parity coverage in `scripts/embedding_ane_parity_probe.py` (`frontend/js/api.js`, `frontend/applets/perf/{index.js,perf.css}`, `scripts/embedding_ane_parity_probe.py`, `tests/unit/test_coreai_embeddings.py`, `docs/{api_integration,frontend_v3_spec}.md`).

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -31,7 +32,12 @@ from .db import (
 )
 from .observability import current_level as current_observability_level
 from .preset_snapshots import inspect_preset_snapshot, preset_snapshot_dir
-from .voice_store import scan_voice_disk_files, voices_dir
+from .voice_store import (
+    DEFAULT_ORPHAN_MIN_AGE_S,
+    get_voice_io_lock,
+    scan_voice_disk_files,
+    voices_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +140,15 @@ class StoragePruneRequest(BaseModel):
     prune_stale_snapshots: bool = Field(default=True)
     prune_orphan_voice_files: bool = Field(default=True)
     checkpoint_wal: bool = Field(default=True)
+    orphan_min_age_seconds: int = Field(
+        default=DEFAULT_ORPHAN_MIN_AGE_S,
+        ge=0,
+        le=86400,
+        description=(
+            "Minimum file age in seconds before an unreferenced file under "
+            "`data/voices/` is eligible for pruning (prevents racing in-flight uploads)."
+        ),
+    )
 
 
 class PruneCandidate(BaseModel):
@@ -381,13 +396,18 @@ async def get_storage_inventory(request: Request):
             last_used_at=row.get("last_used_at"),
         ))
 
-    disk_bytes = sum(f["bytes"] for f in voice_disk)
-    orphans = [f for f in voice_disk if not f["sha256"] or f["sha256"] not in referenced_shas]
+    now_ts = time.time()
+    visible_voice_disk = [
+        f for f in voice_disk
+        if not (f.get("is_temp") and (now_ts - float(f.get("mtime") or 0.0)) < DEFAULT_ORPHAN_MIN_AGE_S)
+    ]
+    disk_bytes = sum(f["bytes"] for f in visible_voice_disk)
+    orphans = [f for f in visible_voice_disk if not f["sha256"] or f["sha256"] not in referenced_shas]
     orphan_bytes = sum(f["bytes"] for f in orphans)
     voices_summary = VoicesStorageSummary(
         count=len(voice_items),
         bytes=voice_ref_bytes,
-        disk_files=len(voice_disk),
+        disk_files=len(visible_voice_disk),
         disk_bytes=disk_bytes,
         orphan_files=len(orphans),
         orphan_bytes=orphan_bytes,
@@ -449,64 +469,90 @@ async def prune_storage(
     router = request.app.state.router_instance
     model_ids = {mc.id for mc in getattr(router.app_config, "models", [])}
 
-    preset_rows, referenced_shas = await asyncio.gather(
-        list_presets(db),
-        referenced_voice_sha256s(db),
-    )
-    presets_by_id = {p["id"]: p for p in preset_rows}
+    async def _run_prune():
+        preset_rows, referenced_shas = await asyncio.gather(
+            list_presets(db),
+            referenced_voice_sha256s(db),
+        )
+        presets_by_id = {p["id"]: p for p in preset_rows}
+        cutoff_ts = time.time() - float(opts.orphan_min_age_seconds)
 
-    def _plan_and_execute():
-        candidates: list[PruneCandidate] = []
-        snaps_pruned = 0
-        snaps_bytes = 0
-        voice_files_pruned = 0
-        voice_files_bytes = 0
+        def _plan_and_execute(live_referenced_shas: set[str]):
+            candidates: list[PruneCandidate] = []
+            snaps_pruned = 0
+            snaps_bytes = 0
+            voice_files_pruned = 0
+            voice_files_bytes = 0
 
-        if opts.prune_stale_snapshots:
-            for item, path in _classify_prefix_snapshots(presets_by_id, model_ids):
-                if item.status == "fresh":
-                    continue
-                candidates.append(PruneCandidate(
-                    kind="prefix_snapshot",
-                    name=item.filename,
-                    status=item.status,
-                    bytes=item.bytes,
-                ))
-                if not opts.dry_run:
-                    try:
-                        path.unlink()
-                        snaps_pruned += 1
-                        snaps_bytes += item.bytes
-                    except OSError:
-                        logger.warning("Failed to prune stale snapshot %s", item.filename, exc_info=True)
+            if opts.prune_stale_snapshots:
+                snap_root = preset_snapshot_dir()
+                snap_root_resolved = snap_root.resolve() if snap_root.exists() else None
+                for item, path in _classify_prefix_snapshots(presets_by_id, model_ids, root=snap_root):
+                    if item.status == "fresh":
+                        continue
+                    candidates.append(PruneCandidate(
+                        kind="prefix_snapshot",
+                        name=item.filename,
+                        status=item.status,
+                        bytes=item.bytes,
+                    ))
+                    if not opts.dry_run:
+                        try:
+                            if (
+                                snap_root_resolved is None
+                                or path.is_symlink()
+                                or not path.resolve().is_relative_to(snap_root_resolved)
+                            ):
+                                logger.warning("Refusing to prune unsafe snapshot path %s", item.filename)
+                                continue
+                            path.unlink()
+                            snaps_pruned += 1
+                            snaps_bytes += item.bytes
+                        except OSError:
+                            logger.warning("Failed to prune stale snapshot %s", item.filename, exc_info=True)
 
-        if opts.prune_orphan_voice_files:
-            vroot = voices_dir()
-            for entry in scan_voice_disk_files(vroot):
-                if entry["sha256"] and entry["sha256"] in referenced_shas:
-                    continue
-                candidates.append(PruneCandidate(
-                    kind="orphan_voice_file",
-                    name=entry["rel_path"],
-                    status="unreferenced",
-                    bytes=entry["bytes"],
-                ))
-                if not opts.dry_run:
-                    try:
-                        entry["path"].unlink()
-                        voice_files_pruned += 1
-                        voice_files_bytes += entry["bytes"]
-                        parent = entry["path"].parent
-                        if parent != vroot and parent.is_dir() and not any(parent.iterdir()):
-                            parent.rmdir()
-                    except OSError:
-                        logger.warning("Failed to prune orphan voice file %s", entry["rel_path"], exc_info=True)
+            if opts.prune_orphan_voice_files:
+                vroot = voices_dir()
+                vroot_resolved = vroot.resolve() if vroot.exists() else None
+                for entry in scan_voice_disk_files(vroot):
+                    if entry["sha256"] and entry["sha256"] in live_referenced_shas:
+                        continue
+                    if opts.orphan_min_age_seconds > 0 and float(entry.get("mtime") or 0.0) > cutoff_ts:
+                        continue
+                    candidates.append(PruneCandidate(
+                        kind="orphan_voice_file",
+                        name=entry["rel_path"],
+                        status="unreferenced",
+                        bytes=entry["bytes"],
+                    ))
+                    if not opts.dry_run:
+                        try:
+                            target = entry["path"]
+                            if (
+                                vroot_resolved is None
+                                or target.is_symlink()
+                                or not target.resolve().is_relative_to(vroot_resolved)
+                            ):
+                                logger.warning("Refusing to prune unsafe voice path %s", entry["rel_path"])
+                                continue
+                            target.unlink()
+                            voice_files_pruned += 1
+                            voice_files_bytes += entry["bytes"]
+                            parent = target.parent
+                            if parent != vroot and parent.is_dir() and not any(parent.iterdir()):
+                                parent.rmdir()
+                        except OSError:
+                            logger.warning("Failed to prune orphan voice file %s", entry["rel_path"], exc_info=True)
 
-        return candidates, snaps_pruned, snaps_bytes, voice_files_pruned, voice_files_bytes
+            return candidates, snaps_pruned, snaps_bytes, voice_files_pruned, voice_files_bytes
 
-    candidates, snaps_pruned, snaps_bytes, voice_files_pruned, voice_files_bytes = (
-        await asyncio.to_thread(_plan_and_execute)
-    )
+        return await asyncio.to_thread(_plan_and_execute, referenced_shas)
+
+    if opts.dry_run:
+        candidates, snaps_pruned, snaps_bytes, voice_files_pruned, voice_files_bytes = await _run_prune()
+    else:
+        async with get_voice_io_lock(request):
+            candidates, snaps_pruned, snaps_bytes, voice_files_pruned, voice_files_bytes = await _run_prune()
 
     wal_res: Optional[WalCheckpointResult] = None
     if not opts.dry_run and opts.checkpoint_wal:

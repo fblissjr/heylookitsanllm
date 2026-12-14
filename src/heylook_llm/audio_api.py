@@ -51,6 +51,9 @@ from .request_registry import get_request_registry, resolve_request_id, track_re
 from .utils import _download_remote_media
 from .voice_store import (
     VoiceRegistry,
+    get_voice_io_lock,
+    max_managed_voices,
+    max_managed_voices_bytes,
     unlink_voice_wav,
     validate_owner_app,
     voice_wav_path,
@@ -953,41 +956,93 @@ async def register_voice(
         )
 
     db = get_db(request)
-    if not overwrite and await db_get_voice(db, clean_name) is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Voice {clean_name!r} already exists (set overwrite=true to replace)",
-        )
-
     acoustics_dict = await asyncio.to_thread(
         analyze_wav_acoustics, raw, transcript_text=clean_ref_text or ""
     )
     sha256 = hashlib.sha256(raw).hexdigest()
 
-    try:
-        wav_path = await asyncio.to_thread(write_voice_wav, sha256, raw)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    prev_owner: Optional[str] = None
+    async with get_voice_io_lock(request):
+        existing = await db_get_voice(db, clean_name)
+        if existing is not None and not overwrite:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Voice {clean_name!r} already exists (set overwrite=true to replace)",
+            )
+        if existing is not None:
+            prev_owner = str(existing.get("owner_app") or "user")
 
-    try:
-        upserted = await db_upsert_voice(
-            db,
-            name=clean_name,
-            sha256=sha256,
-            byte_size=len(raw),
-            duration_s=duration_s,
-            sample_rate=int(sample_rate),
-            ref_text=clean_ref_text,
-            acoustics=acoustics_dict,
-            owner_app=clean_owner,
-            overwrite=overwrite,
+        all_voices = await db_list_voices(db)
+        voice_limit = max_managed_voices()
+        if existing is None and len(all_voices) >= voice_limit:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Managed voice limit reached ({len(all_voices)}/{voice_limit}); "
+                    "delete unused voices via DELETE /v1/audio/voices/{name} or raise HEYLOOK_MAX_VOICES."
+                ),
+            )
+
+        # Compute projected unique content-addressed bytes after this upsert.
+        sha_bytes: dict[str, int] = {}
+        sha_ref_counts: dict[str, int] = {}
+        for row in all_voices:
+            r_sha = str(row.get("sha256") or "")
+            if not r_sha:
+                continue
+            sha_bytes[r_sha] = int(row.get("byte_size") or 0)
+            sha_ref_counts[r_sha] = sha_ref_counts.get(r_sha, 0) + 1
+        if existing is not None:
+            old_sha = str(existing.get("sha256") or "")
+            if old_sha and old_sha != sha256 and sha_ref_counts.get(old_sha, 0) <= 1:
+                sha_bytes.pop(old_sha, None)
+        sha_bytes.setdefault(sha256, len(raw))
+        projected_bytes = sum(sha_bytes.values())
+        bytes_limit = max_managed_voices_bytes()
+        if projected_bytes > bytes_limit:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Managed voice storage limit exceeded ({projected_bytes} > {bytes_limit} bytes); "
+                    "delete unused voices via DELETE /v1/audio/voices/{name} or raise HEYLOOK_MAX_VOICES_BYTES."
+                ),
+            )
+
+        try:
+            wav_path = await asyncio.to_thread(write_voice_wav, sha256, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            upserted = await db_upsert_voice(
+                db,
+                name=clean_name,
+                sha256=sha256,
+                byte_size=len(raw),
+                duration_s=duration_s,
+                sample_rate=int(sample_rate),
+                ref_text=clean_ref_text,
+                acoustics=acoustics_dict,
+                owner_app=clean_owner,
+                overwrite=overwrite,
+            )
+        except VoiceNameTaken as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        existed = bool(upserted["existed"])
+        prev_sha = upserted.get("previous_sha256")
+        prev_refs = int(upserted.get("previous_sha256_refs") or 0)
+        if prev_sha and prev_sha != sha256 and prev_refs == 0:
+            try:
+                await asyncio.to_thread(unlink_voice_wav, prev_sha)
+            except Exception:
+                logger.debug("[AUDIO] Failed to unlink superseded voice wav %s", prev_sha, exc_info=True)
+
+    if prev_owner is not None and prev_owner != clean_owner:
+        logger.warning(
+            "[AUDIO] Voice %r overwritten across owner_app (%s -> %s)",
+            clean_name, prev_owner, clean_owner,
         )
-    except VoiceNameTaken as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    existed = bool(upserted["existed"])
-    prev_sha = upserted.get("previous_sha256")
-    prev_refs = int(upserted.get("previous_sha256_refs") or 0)
 
     registry = get_voice_registry(request)
     await registry.sync_from_db(db)
@@ -998,12 +1053,6 @@ async def register_voice(
         if prev_sha and prev_sha != sha256:
             prev_path = voice_wav_path(prev_sha).resolve()
             await audio_router.invalidate_voice(model_id=None, ref_audio_path=str(prev_path))
-
-    if prev_sha and prev_sha != sha256 and prev_refs == 0:
-        try:
-            await asyncio.to_thread(unlink_voice_wav, prev_sha)
-        except Exception:
-            logger.debug("[AUDIO] Failed to unlink superseded voice wav %s", prev_sha, exc_info=True)
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
     logger.info(
@@ -1061,22 +1110,30 @@ async def _delete_managed_voice(
         )
 
     db = get_db(request)
-    existing = await db_get_voice(db, clean_name)
-    if existing is None:
-        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+    async with get_voice_io_lock(request):
+        existing = await db_get_voice(db, clean_name)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
 
-    sha256 = str(existing["sha256"])
-    # Validate target path before mutating DB so symlink refusal leaves DB intact.
-    wav_path_raw = voice_wav_path(sha256)
-    if wav_path_raw.is_symlink() or wav_path_raw.parent.is_symlink() or wav_path_raw.parent.parent.is_symlink():
-        raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
+        sha256 = str(existing["sha256"])
+        # Validate target path before mutating DB so symlink refusal leaves DB intact.
+        wav_path_raw = voice_wav_path(sha256)
+        if wav_path_raw.is_symlink() or wav_path_raw.parent.is_symlink() or wav_path_raw.parent.parent.is_symlink():
+            raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
 
-    deleted = await db_delete_voice(db, clean_name)
-    if deleted is None:
-        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+        resolved_wav_str = str(wav_path_raw.resolve())
+        deleted = await db_delete_voice(db, clean_name)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
 
-    voice = deleted["voice"]
-    remaining_refs = int(deleted["remaining_sha256_refs"])
+        voice = deleted["voice"]
+        remaining_refs = int(deleted["remaining_sha256_refs"])
+
+        if remaining_refs == 0:
+            try:
+                await asyncio.to_thread(unlink_voice_wav, sha256)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     registry = get_voice_registry(request)
     await registry.sync_from_db(db)
@@ -1084,14 +1141,8 @@ async def _delete_managed_voice(
     audio_router = get_audio_router(request)
     if hasattr(audio_router, "invalidate_voice"):
         await audio_router.invalidate_voice(
-            model_id=None, ref_audio_path=str(wav_path_raw.resolve())
+            model_id=None, ref_audio_path=resolved_wav_str
         )
-
-    if remaining_refs == 0:
-        try:
-            await asyncio.to_thread(unlink_voice_wav, sha256)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
     logger.info("[AUDIO] Deleted voice %r (remaining_sha_refs=%d)", voice["name"], remaining_refs)

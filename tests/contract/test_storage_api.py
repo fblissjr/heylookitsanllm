@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import struct
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -134,6 +136,8 @@ def test_storage_inventory_classification_and_prune(storage_env):
     orphan_wav = tmp_path / "voices" / "ff" / ("f" * 64 + ".wav")
     orphan_wav.parent.mkdir(parents=True, exist_ok=True)
     orphan_wav.write_bytes(b"RIFForphan")
+    old_ts = time.time() - 120.0
+    os.utime(orphan_wav, (old_ts, old_ts))
 
     snap_dir = tmp_path / "prefix_snapshots"
     _write_fake_snapshot(snap_dir / "fresh.safetensors", preset_id=preset["id"], model_id="Qwen4-Test", p_sha=good_sha)
@@ -226,3 +230,34 @@ def test_storage_routes_gate_and_startup_summary(storage_env, monkeypatch):
         "/v1/admin/storage",
         headers={"x-api-key": "test-storage-key", "X-Heylook-Admin-Token": "test-admin-tok"},
     ).status_code == 200
+
+
+def test_storage_prune_respects_grace_window_and_skips_active_temp_files(storage_env):
+    client, _store, tmp_path = storage_env
+    fresh_orphan = tmp_path / "voices" / "aa" / ("a" * 64 + ".wav")
+    fresh_orphan.parent.mkdir(parents=True, exist_ok=True)
+    fresh_orphan.write_bytes(b"RIFFfresh")
+
+    active_tmp = tmp_path / "voices" / "aa" / ("." + "a" * 64 + ".wav.tmp123")
+    active_tmp.write_bytes(b"in-flight-write")
+
+    # Active fresh dotfiles are hidden from inventory orphans; fresh unreferenced WAVs are visible
+    inv = client.get("/v1/admin/storage").json()
+    assert inv["voices"]["orphan_files"] == 1
+
+    # Default orphan_min_age_seconds=60 spares both fresh unreferenced WAV and active temp file
+    r_default = client.post("/v1/admin/storage/prune", json={"dry_run": False})
+    assert r_default.status_code == 200, r_default.text
+    assert r_default.json()["voice_files_pruned"] == 0
+    assert fresh_orphan.is_file()
+    assert active_tmp.is_file()
+
+    # Explicit orphan_min_age_seconds=0 forces immediate prune of unreferenced files
+    r_force = client.post(
+        "/v1/admin/storage/prune",
+        json={"dry_run": False, "orphan_min_age_seconds": 0},
+    )
+    assert r_force.status_code == 200, r_force.text
+    assert r_force.json()["voice_files_pruned"] == 2
+    assert not fresh_orphan.exists()
+    assert not active_tmp.exists()

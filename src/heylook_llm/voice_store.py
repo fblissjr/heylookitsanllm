@@ -10,6 +10,7 @@ never opens SQLite on ``GET /v1/models``.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -24,12 +25,47 @@ logger = logging.getLogger(__name__)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _OWNER_APP_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _LAST_USED_MIN_INTERVAL_S = 3600.0
+DEFAULT_MAX_MANAGED_VOICES = 256
+DEFAULT_MAX_MANAGED_VOICES_BYTES = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_ORPHAN_MIN_AGE_S = 60
 
 
 def voices_dir() -> Path:
     """Return the managed root directory for content-addressed voice WAVs."""
     raw = os.environ.get("HEYLOOK_VOICES_DIR")
     return Path(raw).expanduser() if raw else Path("data/voices")
+
+
+def max_managed_voices() -> int:
+    """Return the maximum number of registered voices (env ``HEYLOOK_MAX_VOICES``)."""
+    raw = os.environ.get("HEYLOOK_MAX_VOICES")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_MANAGED_VOICES
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_MAX_MANAGED_VOICES
+
+
+def max_managed_voices_bytes() -> int:
+    """Return the maximum total unique bytes in the managed voice store (env ``HEYLOOK_MAX_VOICES_BYTES``)."""
+    raw = os.environ.get("HEYLOOK_MAX_VOICES_BYTES")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_MANAGED_VOICES_BYTES
+    try:
+        return max(1024, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_MAX_MANAGED_VOICES_BYTES
+
+
+def get_voice_io_lock(request: Any) -> asyncio.Lock:
+    """Return a per-app asyncio.Lock serializing voice mutations against orphan pruning."""
+    state = request.app.state
+    lock = getattr(state, "voice_io_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        state.voice_io_lock = lock
+    return lock
 
 
 def validate_owner_app(owner_app: Optional[str]) -> str:
@@ -138,15 +174,20 @@ def scan_voice_disk_files(root: Optional[Path] = None) -> list[dict[str, Any]]:
             if not resolved.is_relative_to(resolved_base):
                 continue
             rel = path.relative_to(base).as_posix()
-            size = int(path.stat().st_size)
+            st = path.stat()
+            size = int(st.st_size)
+            mtime = float(st.st_mtime)
         except OSError:
             continue
+        is_temp = path.name.startswith(".")
         stem = path.stem.lower()
-        sha = stem if (path.suffix.lower() == ".wav" and _SHA256_RE.match(stem)) else None
+        sha = stem if (not is_temp and path.suffix.lower() == ".wav" and _SHA256_RE.match(stem)) else None
         out.append({
             "rel_path": rel,
             "sha256": sha,
             "bytes": size,
+            "mtime": mtime,
+            "is_temp": is_temp,
             "path": path,
         })
     return out

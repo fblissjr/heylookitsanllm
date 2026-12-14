@@ -1322,10 +1322,16 @@ and model weight directories stay read-only:
   `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` RIFF/WAVE up to 16 MiB, optional
   `model`, optional `ref_text`, `overwrite` default `true`, optional
   `owner_app` default `"user"`). Rejects names colliding case-insensitively with
-  built-in speakers across all discovered TTS models (`422`), computes stateless
-  WAV `acoustics`, invalidates cached voice tensors across all loaded TTS models,
-  and returns `201` (new) or `200` (overwritten), `409` if `overwrite=false` and
-  the voice exists.
+  built-in speakers across all discovered TTS models (`422`), enforces total
+  store quotas (`HEYLOOK_MAX_VOICES` default `256`, `HEYLOOK_MAX_VOICES_BYTES`
+  default `512 MiB`, returning `413`), logs a `WARNING` if `overwrite=true`
+  changes `owner_app`, computes stateless WAV `acoustics`, invalidates cached
+  voice tensors across all loaded TTS models, and returns `201` (new) or `200`
+  (overwritten), `409` if `overwrite=false` and the voice exists. Note:
+  `/v1/audio/voices` shares the inference API-key trust boundary across clients
+  (whereas `/v1/admin/storage{/prune}` requires `HEYLOOK_ADMIN_TOKEN` when set,
+  and `POST /v1/admin/storage/prune` defaults to `dry_run: true` and
+  `orphan_min_age_seconds: 60` so active uploads are never raced).
 - `DELETE /v1/audio/voices/{name}` (and backward-compatible
   `DELETE /v1/audio/voices/{model}/{name}`) rejects built-in speaker names
   (`422`), deletes the voice globally, unlinks the WAV only when its `sha256`

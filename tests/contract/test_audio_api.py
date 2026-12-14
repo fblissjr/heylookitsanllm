@@ -779,6 +779,64 @@ def test_voices_refuses_symlinks(audio_env, tmp_path):
     assert outside.is_file()
 
 
+def test_voice_quotas_and_cross_owner_overwrite_warning(audio_env, monkeypatch, caplog):
+    import logging
+
+    client, _, _, _ = audio_env
+    wav_a = _make_wav(duration_s=0.3, sr=24000)
+    wav_b = _make_wav(duration_s=0.35, sr=24000)
+
+    # 1. Voice count cap (HEYLOOK_MAX_VOICES) rejects new voices with 413, while allowing in-place overwrite
+    monkeypatch.setenv("HEYLOOK_MAX_VOICES", "1")
+    r1 = client.post(
+        "/v1/audio/voices",
+        files={"file": ("a.wav", wav_a, "audio/wav")},
+        data={"name": "voice_one", "owner_app": "talking-head"},
+    )
+    assert r1.status_code == 201, r1.text
+
+    r_cap = client.post(
+        "/v1/audio/voices",
+        files={"file": ("b.wav", wav_b, "audio/wav")},
+        data={"name": "voice_two", "owner_app": "talking-head"},
+    )
+    assert r_cap.status_code == 413
+    assert "limit reached" in r_cap.json()["detail"].lower()
+
+    # Overwriting an existing voice across owner_app succeeds and logs a WARNING
+    with caplog.at_level(logging.WARNING, logger="heylook_llm.audio_api"):
+        r_over = client.post(
+            "/v1/audio/voices",
+            files={"file": ("a2.wav", wav_a, "audio/wav")},
+            data={"name": "voice_one", "owner_app": "audio-playground", "overwrite": "true"},
+        )
+    assert r_over.status_code == 200, r_over.text
+    assert any(
+        "overwritten across owner_app" in rec.message
+        and "talking-head" in rec.message
+        and "audio-playground" in rec.message
+        for rec in caplog.records
+    )
+
+    # 2. Unique byte cap (HEYLOOK_MAX_VOICES_BYTES) allows identical-content dedup, rejects net new bytes
+    monkeypatch.setenv("HEYLOOK_MAX_VOICES", "10")
+    monkeypatch.setenv("HEYLOOK_MAX_VOICES_BYTES", str(len(wav_a)))
+    r_dedup = client.post(
+        "/v1/audio/voices",
+        files={"file": ("same.wav", wav_a, "audio/wav")},
+        data={"name": "voice_alias", "owner_app": "talking-head"},
+    )
+    assert r_dedup.status_code == 201, r_dedup.text
+
+    r_bytes = client.post(
+        "/v1/audio/voices",
+        files={"file": ("big.wav", wav_b, "audio/wav")},
+        data={"name": "voice_big", "owner_app": "talking-head"},
+    )
+    assert r_bytes.status_code == 413
+    assert "storage limit exceeded" in r_bytes.json()["detail"].lower()
+
+
 def test_custom_voice_with_base_donor_supports_voice_registry_instruct_and_builtin_guard(audio_env):
     client, stub_audio, fake_llm_router, _ = audio_env
     base_dir = Path(
