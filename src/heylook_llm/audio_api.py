@@ -590,10 +590,16 @@ async def create_speech(body: SpeechRequest, request: Request):
     except AudioWorkerError as exc:
         registry.unregister(request_id, abort)
         err_ms = (time.perf_counter() - started) * 1000.0
-        logger.warning(
-            "[AUDIO] TTS open error %s model=%s status=%d (%.1fms): %s",
-            request_id, body.model, exc.status_code, err_ms, exc.detail,
-        )
+        if abort.is_set() or exc.status_code == 409:
+            logger.debug(
+                "[AUDIO] TTS open cancelled %s model=%s status=%d (%.1fms): %s",
+                request_id, body.model, exc.status_code, err_ms, exc.detail,
+            )
+        else:
+            logger.warning(
+                "[AUDIO] TTS open error %s model=%s status=%d (%.1fms): %s",
+                request_id, body.model, exc.status_code, err_ms, exc.detail,
+            )
         get_perf_collector().record_audio_event(AudioEvent(
             timestamp=time.time(),
             kind="tts",
@@ -655,7 +661,10 @@ async def create_speech(body: SpeechRequest, request: Request):
                 await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
                 raise
             except AudioWorkerError as exc:
-                logger.warning("[AUDIO] TTS stream error (%s): %s", request_id, exc.detail)
+                if abort.is_set() or exc.status_code == 409:
+                    logger.debug("[AUDIO] TTS stream cancelled (%s): %s", request_id, exc.detail)
+                else:
+                    logger.warning("[AUDIO] TTS stream error (%s): %s", request_id, exc.detail)
                 if not abort.is_set():
                     # The 200 and part of the audio are already sent. Raising
                     # aborts the chunked body (no terminating chunk), so the

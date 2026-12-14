@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.430] - 2026-12-14
+
+TTS log hygiene for intentional stream cancellations and `DEBUG` speaker-embedding conditioning receipts (`src/heylook_llm/{audio_api,audio_runtime}.py`).
+- **Cancel log level (`audio_api.py`):** log intentional barge-in / probe cancellations (`abort.is_set()` or HTTP `409`) at `DEBUG` instead of `WARNING` on both TTS stream open and active streaming paths so normal cancellations no longer emit false error warnings.
+- **Conditioning receipt (`audio_runtime.py`):** emit a single `DEBUG`-gated `[AUDIO-RUNTIME] speaker_embed_cond` line (`mode`, `raw_s->cond_s`, `gain_db`, `segments`) in `_extract_conditioned_speaker_embed` for both `custom_x_vector` and `base_icl` paths (zero overhead when `DEBUG` is disabled).
+- **Verification:** `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -q` on Metal, `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/vendor_frontend.py --verify`, and `scripts/guard_stable_channel.sh`. Uncovered: live checkpoint `tests/smoke/` audio arm and `tests/e2e/run.mjs`.
+
 ## [2.0.429] - 2026-12-14
 
 Unified managed voice registry (`data/voices/` + SQLite `voices`), admin storage visibility/pruning (`/v1/admin/storage{/prune}`), startup disk disclosure, and `#/audio` voice metadata (`src/heylook_llm/{db,voice_store,audio_models,audio_api,audio_router,audio_worker,storage_api,api,server}.py`, `src/heylook_llm/schema/audio.py`, `frontend/js/audio-client.js`, `frontend/applets/audio/{index.js,audio.css}`, `docs/{frontend_v3_spec,api_integration}.md`, `tests/unit/test_audio.py`, `tests/contract/{test_audio_api,test_storage_api}.py`).

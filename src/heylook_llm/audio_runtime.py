@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import struct
@@ -1746,9 +1747,31 @@ def bind_qwen3_tts_runtime(
         static_embeds_box.update(vals)
         return static_embeds_box
 
-    def _extract_conditioned_speaker_embed(ref_audio_mx: Any) -> Any:
-        cond_np = _condition_speaker_embed_audio(ref_audio_mx, int(model.sample_rate))
-        segments = _split_speaker_embed_segments(cond_np, int(model.sample_rate))
+    def _extract_conditioned_speaker_embed(ref_audio_mx: Any, *, mode: str = "x_vector") -> Any:
+        sr = int(model.sample_rate)
+        cond_np = _condition_speaker_embed_audio(ref_audio_mx, sr)
+        segments = _split_speaker_embed_segments(cond_np, sr)
+        if logger.isEnabledFor(logging.DEBUG):
+            import numpy as np
+
+            raw_np = np.asarray(ref_audio_mx, dtype=np.float32).reshape(-1)
+            raw_s = float(raw_np.size) / float(sr) if sr > 0 else 0.0
+            cond_s = float(cond_np.size) / float(sr) if sr > 0 else 0.0
+            raw_rms = (
+                float(np.sqrt(np.mean(np.square(raw_np - float(np.mean(raw_np))))))
+                if raw_np.size > 0
+                else 0.0
+            )
+            cond_rms = float(np.sqrt(np.mean(np.square(cond_np)))) if cond_np.size > 0 else 0.0
+            gain_db = (
+                20.0 * math.log10(cond_rms / raw_rms)
+                if (raw_rms > 1e-6 and cond_rms > 1e-6)
+                else 0.0
+            )
+            logger.debug(
+                "[AUDIO-RUNTIME] speaker_embed_cond mode=%s %.2fs->%.2fs gain=%+.1fdB segments=%d",
+                mode, raw_s, cond_s, gain_db, len(segments),
+            )
         if len(segments) == 1:
             return model.extract_speaker_embedding(
                 mx.array(segments[0], dtype=mx.float32)
@@ -1790,7 +1813,7 @@ def bind_qwen3_tts_runtime(
             voice_token = ""
 
         ref_audio_mx = load_audio(ref_audio_src, sample_rate=model.sample_rate)
-        raw_emb = _extract_conditioned_speaker_embed(ref_audio_mx)
+        raw_emb = _extract_conditioned_speaker_embed(ref_audio_mx, mode="custom_x_vector")
         if target_speaker_norm is not None and target_speaker_norm > 0.0:
             raw_norm = mx.linalg.norm(raw_emb, axis=-1, keepdims=True)
             scaled_emb = raw_emb * (float(target_speaker_norm) / mx.maximum(raw_norm, 1e-6))
@@ -2225,7 +2248,7 @@ def bind_qwen3_tts_runtime(
 
         speaker_embed = None
         if model.speaker_encoder is not None:
-            speaker_embed = _extract_conditioned_speaker_embed(audio_for_spk)
+            speaker_embed = _extract_conditioned_speaker_embed(audio_for_spk, mode="base_icl")
 
         mx.eval(ref_text_ids, codec_embed_icl)
         if speaker_embed is not None:
