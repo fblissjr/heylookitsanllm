@@ -327,20 +327,33 @@ export async function transcribeWav({
   return { ...data, requestId: reqId };
 }
 
+export async function listNamedVoices({ ownerApp = null, signal } = {}) {
+  const qs = ownerApp ? `?owner_app=${encodeURIComponent(ownerApp)}` : '';
+  const res = await fetch(`/v1/audio/voices${qs}`, {
+    method: 'GET',
+    headers: { 'X-Request-ID': requestId() },
+    signal,
+  });
+  if (!res.ok) throw await httpError(res);
+  return res.json();
+}
+
 export async function registerNamedVoice({
-  model,
+  model = null,
   name,
   file,
   refText = '',
   overwrite = true,
+  ownerApp = 'audio-playground',
   signal,
 }) {
   const form = new FormData();
-  form.append('model', model);
+  if (model) form.append('model', model);
   form.append('name', name);
   form.append('file', file, file.name || `${name}.wav`);
   if (refText && refText.trim()) form.append('ref_text', refText.trim());
   form.append('overwrite', overwrite ? 'true' : 'false');
+  if (ownerApp && ownerApp.trim()) form.append('owner_app', ownerApp.trim());
   const res = await fetch('/v1/audio/voices', {
     method: 'POST',
     headers: { 'X-Request-ID': requestId() },
@@ -351,15 +364,15 @@ export async function registerNamedVoice({
   return res.json();
 }
 
-export async function deleteNamedVoice({ model, name, signal }) {
-  const res = await fetch(
-    `/v1/audio/voices/${encodeURIComponent(model)}/${encodeURIComponent(name)}`,
-    {
-      method: 'DELETE',
-      headers: { 'X-Request-ID': requestId() },
-      signal,
-    },
-  );
+export async function deleteNamedVoice({ model = null, name, signal }) {
+  const path = model
+    ? `/v1/audio/voices/${encodeURIComponent(model)}/${encodeURIComponent(name)}`
+    : `/v1/audio/voices/${encodeURIComponent(name)}`;
+  const res = await fetch(path, {
+    method: 'DELETE',
+    headers: { 'X-Request-ID': requestId() },
+    signal,
+  });
   if (!res.ok) throw await httpError(res);
   return res.json();
 }

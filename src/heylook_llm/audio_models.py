@@ -170,42 +170,6 @@ def _coreai_speech_metadata(root: Path) -> Optional[tuple[dict[str, Any], str]]:
     return meta, coreai_arch
 
 
-def discover_named_voices(model_dir: Path) -> dict[str, dict[str, Any]]:
-    """Discover server-side named voices stored under ``<model_dir>/voices/``.
-
-    Each ``<name>.wav`` (case-insensitive stem) defines a server-side voice; an
-    optional sibling ``<name>.txt`` supplies its ICL ``ref_text`` transcript.
-    """
-    voices_dir = model_dir / "voices"
-    if not voices_dir.is_dir():
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    try:
-        entries = sorted(voices_dir.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return {}
-    for entry in entries:
-        if not entry.is_file() or entry.suffix.lower() != ".wav":
-            continue
-        name = entry.stem.strip()
-        if not name:
-            continue
-        txt_path = entry.with_suffix(".txt")
-        ref_text = None
-        if txt_path.is_file():
-            try:
-                content = txt_path.read_text(encoding="utf-8").strip()
-                if content:
-                    ref_text = content
-            except OSError:
-                ref_text = None
-        out[name] = {
-            "ref_audio_path": str(entry),
-            "ref_text": ref_text,
-        }
-    return out
-
-
 def _qwen3_builtin_speakers(cfg: dict) -> list[str]:
     talker = cfg.get("talker_config")
     if isinstance(talker, dict) and isinstance(talker.get("spk_id"), dict):
@@ -570,18 +534,11 @@ def audio_info(provider: str, config: dict) -> Optional[dict[str, Any]]:
         tts_model_size = str(cfg.get("tts_model_size") or "").lower()
         sample_rate = int(cfg.get("sample_rate") or 24000)
         builtin_speakers = _qwen3_builtin_speakers(cfg)
-        file_voices = discover_named_voices(root)
-        registered_voices = list(file_voices.keys())
-        # Preserve deterministic voice list: built-in speakers first (so
-        # voices[0] stays the checkpoint's default built-in speaker), followed
-        # by server-side named voices.
-        seen: set[str] = set()
-        voices: list[str] = []
-        for v in [*builtin_speakers, *registered_voices]:
-            key = v.lower()
-            if key not in seen:
-                seen.add(key)
-                voices.append(v)
+        # Pure checkpoint metadata only: managed voices live in data/voices/
+        # indexed by SQLite and are overlaid in effective_audio_info() from the
+        # in-memory VoiceRegistry snapshot (never touching SQLite or model_dir).
+        registered_voices: list[str] = []
+        voices = list(builtin_speakers)
         spk_donor = (
             resolve_qwen3_speaker_encoder_source(root, cfg)
             if tts_model_type == "custom_voice"
@@ -649,6 +606,28 @@ def apply_observed_audio_caps(
     return updated
 
 
+def apply_managed_voices(
+    info: dict[str, Any],
+    managed_voices: Optional[dict[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Overlay model-agnostic managed voices onto TTS ``audio_info`` when cloning is supported."""
+    if info.get("kind") != "tts" or not info.get("supports_ref_audio") or not managed_voices:
+        return info
+    updated = dict(info)
+    builtin = list(updated.get("builtin_voices") or [])
+    registered = list(managed_voices.keys())
+    seen: set[str] = set()
+    merged: list[str] = []
+    for v in [*builtin, *registered]:
+        key = v.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(v)
+    updated["registered_voices"] = registered
+    updated["voices"] = merged
+    return updated
+
+
 def effective_audio_info(
     provider: str,
     cfg: dict[str, Any],
@@ -656,16 +635,21 @@ def effective_audio_info(
     model_id: str = "",
     router: Any = None,
 ) -> Optional[dict[str, Any]]:
-    """Static ``audio_info`` overlaid with live worker binding state when loaded."""
+    """Static ``audio_info`` overlaid with live worker caps and managed voices."""
     info = audio_info(provider, cfg)
-    if info is None or not model_id or router is None:
+    if info is None or router is None:
         return info
-    audio_router = getattr(router, "audio_router", None)
-    getter = getattr(audio_router, "get_observed_audio_caps", None)
-    if not callable(getter):
-        return info
-    observed = getter(model_id)
-    return apply_observed_audio_caps(info, observed)
+    if model_id:
+        audio_router = getattr(router, "audio_router", None)
+        getter = getattr(audio_router, "get_observed_audio_caps", None)
+        if callable(getter):
+            observed = getter(model_id)
+            info = apply_observed_audio_caps(info, observed)
+    voice_registry = getattr(router, "voice_registry", None)
+    snap_fn = getattr(voice_registry, "snapshot", None)
+    if callable(snap_fn):
+        info = apply_managed_voices(info, snap_fn())
+    return info
 
 
 def audio_capabilities(info: dict[str, Any]) -> list[str]:
@@ -693,21 +677,23 @@ def resolve_tts_voice(
     requested_voice: Optional[str],
     *,
     has_ref_audio: bool,
+    managed_voices: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Resolve a requested voice against server-side named voices and built-in speakers.
+    """Resolve a requested voice against managed server voices and built-in speakers.
 
     Rules:
     - ``voice in (None, "", "default")`` resolves to the model default:
       1. If caller supplied explicit ``ref_audio``: leave speaker unset so cloning runs.
-      2. Else if ``<model_dir>/voices/default.wav`` exists: use that server-side reference.
+      2. Else if a managed voice named ``default`` exists (and model supports cloning):
+         use that managed voice reference.
       3. Else if the checkpoint has built-in speakers (CustomVoice): use the first speaker.
       4. Else (unconditioned Base): return ``speaker=None, ref_audio_path=None``.
-    - Any explicit non-default voice name must match either a server-side
-      ``<model_dir>/voices/<name>.wav`` or a checkpoint built-in speaker
+    - Any explicit non-default voice name must match either a managed voice (when
+      ``supports_ref_audio`` is true) or a checkpoint built-in speaker
       (case-insensitive); otherwise raises ``ValueError`` (mapped to HTTP 422).
     """
-    file_voices = discover_named_voices(model_dir)
-    file_voices_ci = {k.lower(): (k, v) for k, v in file_voices.items()}
+    active_managed = managed_voices if (managed_voices and info.get("supports_ref_audio")) else {}
+    managed_ci = {k.lower(): (k, v) for k, v in active_managed.items()}
     cfg = _read_json(model_dir / "config.json")
     builtin_speakers = _qwen3_builtin_speakers(cfg)
     builtin_ci = {s.lower(): s for s in builtin_speakers}
@@ -715,14 +701,15 @@ def resolve_tts_voice(
     norm = "" if requested_voice is None else requested_voice.strip()
     if norm.lower() in DEFAULT_VOICE_ALIASES:
         if has_ref_audio:
-            return {"mode": "ref_audio", "speaker": None, "ref_audio_path": None, "ref_text": None}
-        if "default" in file_voices_ci:
-            _, entry = file_voices_ci["default"]
+            return {"mode": "ref_audio", "speaker": None, "ref_audio_path": None, "ref_text": None, "voice_name": None}
+        if "default" in managed_ci:
+            canonical, entry = managed_ci["default"]
             return {
                 "mode": "server_voice",
                 "speaker": None,
                 "ref_audio_path": entry["ref_audio_path"],
-                "ref_text": entry["ref_text"],
+                "ref_text": entry.get("ref_text"),
+                "voice_name": canonical,
             }
         if builtin_speakers:
             return {
@@ -730,17 +717,19 @@ def resolve_tts_voice(
                 "speaker": builtin_speakers[0],
                 "ref_audio_path": None,
                 "ref_text": None,
+                "voice_name": None,
             }
-        return {"mode": "unconditioned", "speaker": None, "ref_audio_path": None, "ref_text": None}
+        return {"mode": "unconditioned", "speaker": None, "ref_audio_path": None, "ref_text": None, "voice_name": None}
 
     key = norm.lower()
-    if key in file_voices_ci:
-        _, entry = file_voices_ci[key]
+    if key in managed_ci:
+        canonical, entry = managed_ci[key]
         return {
             "mode": "server_voice",
             "speaker": None,
             "ref_audio_path": entry["ref_audio_path"],
-            "ref_text": entry["ref_text"],
+            "ref_text": entry.get("ref_text"),
+            "voice_name": canonical,
         }
     if key in builtin_ci:
         return {
@@ -748,6 +737,7 @@ def resolve_tts_voice(
             "speaker": builtin_ci[key],
             "ref_audio_path": None,
             "ref_text": None,
+            "voice_name": None,
         }
 
     offered = info.get("voices") or []

@@ -62,23 +62,15 @@ def get_api_endpoints(app_instance):
 
 
 def _log_disk_usage(args):
-    """Log disk usage of log directory at startup."""
+    """Log disk usage across all persistent stores at startup."""
     from pathlib import Path
+    from heylook_llm.storage_api import format_storage_startup_summary
 
-    parts = []
-
-    # Log directory
-    if args.file_log_level:
-        log_dir = Path(args.log_dir)
-        if log_dir.exists():
-            total = sum(f.stat().st_size for f in log_dir.iterdir() if f.is_file())
-            size_mb = total / (1024 * 1024)
-            parts.append(f"log dir: {size_mb:.1f}MB")
-    else:
-        parts.append("file logging: disabled")
-
-    if parts:
-        logging.info(f"Disk usage -- {', '.join(parts)}")
+    summary = format_storage_startup_summary(
+        log_dir=Path(args.log_dir),
+        file_logging_enabled=bool(args.file_log_level),
+    )
+    logging.info(summary)
 
 
 def main():

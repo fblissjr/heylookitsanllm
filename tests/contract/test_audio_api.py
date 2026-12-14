@@ -21,11 +21,13 @@ from heylook_llm.audio_api import audio_api_router
 from heylook_llm.audio_worker import encode_wav_bytes, float_to_pcm16_bytes
 from heylook_llm.auth import AccessGateMiddleware
 from heylook_llm.config import AppConfig
+from heylook_llm.db import Store, clear_all_data, create_conversation
 from heylook_llm.host_check import HostCheckMiddleware
 from heylook_llm.model_ops_api import model_ops_router, models_router
 from heylook_llm.monitoring_api import monitoring_router
 from heylook_llm.request_registry import RequestIdEchoMiddleware
 from heylook_llm.requests_api import requests_router
+from heylook_llm.voice_store import VoiceRegistry, voice_wav_path
 
 
 def _make_wav(duration_s: float = 0.25, sr: int = 16000) -> bytes:
@@ -40,7 +42,7 @@ class _StubAudioRouter:
     def __init__(self):
         self.loaded: set[str] = set()
         self.cancelled_ids: list[str] = []
-        self.invalidated_voices: list[tuple[str, str]] = []
+        self.invalidated_voices: list[tuple[str | None, str]] = []
         self.last_speech_kwargs: dict | None = None
         self.last_transcribe_kwargs: dict | None = None
         self.cancel_events: dict[str, threading.Event] = {}
@@ -67,7 +69,7 @@ class _StubAudioRouter:
         self.release_stream.set()
         return True
 
-    async def invalidate_voice(self, *, model_id: str, ref_audio_path: str) -> bool:
+    async def invalidate_voice(self, *, ref_audio_path: str, model_id: str | None = None) -> bool:
         self.invalidated_voices.append((model_id, ref_audio_path))
         return True
 
@@ -160,7 +162,11 @@ class _StubAudioRouter:
 
 
 @pytest.fixture
-def audio_env(tmp_path):
+def audio_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEYLOOK_VOICES_DIR", str(tmp_path / "managed_voices"))
+    store = Store(str(tmp_path / "test_audio.db"))
+    voice_registry = VoiceRegistry()
+
     stt_dir = tmp_path / "parakeet-tdt-0.6b-v3"
     stt_dir.mkdir()
     (stt_dir / "config.json").write_text(json.dumps({
@@ -212,6 +218,7 @@ def audio_env(tmp_path):
         app_config=app_cfg,
         providers=OrderedDict({"Qwen4-35B-A3B-MLX-8bit": object()}),
         audio_router=stub_audio,
+        voice_registry=voice_registry,
         get_loaded_models=lambda: dict({"Qwen4-35B-A3B-MLX-8bit": object()}),
         list_available_models=lambda: [m.id for m in app_cfg.models],
         get_provider=_get_provider,
@@ -233,9 +240,14 @@ def audio_env(tmp_path):
     app.include_router(requests_router)
     app.state.router_instance = fake_llm_router
     app.state.audio_router = stub_audio
+    app.state.db = store
+    app.state.voice_registry = voice_registry
 
-    with TestClient(app) as client:
-        yield client, stub_audio, fake_llm_router, llm_get_provider_calls
+    try:
+        with TestClient(app) as client:
+            yield client, stub_audio, fake_llm_router, llm_get_provider_calls
+    finally:
+        asyncio.run(store.close())
 
 
 def test_discovery_models_and_capabilities(audio_env):
@@ -521,19 +533,25 @@ def test_audio_routes_inherit_access_gate(audio_env, monkeypatch):
         files={"file": ("a.wav", _make_wav(), "audio/wav")},
         data={"model": "parakeet-tdt-0.6b-v3"},
     ).status_code == 401
+    assert client.get("/v1/audio/voices").status_code == 401
     assert client.post(
         "/v1/audio/voices",
         files={"file": ("v.wav", _make_wav(sr=24000), "audio/wav")},
         data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon"},
     ).status_code == 401
     assert client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon").status_code == 401
+    assert client.delete("/v1/audio/voices/dragon").status_code == 401
 
 
-def test_named_voice_registry_lifecycle_and_validation(audio_env):
-    client, stub_audio, _, _ = audio_env
+def test_named_voice_registry_lifecycle_and_validation(audio_env, tmp_path):
+    client, stub_audio, fake_llm_router, _ = audio_env
     wav = _make_wav(duration_s=0.5, sr=24000)
+    wav2 = _make_wav(duration_s=0.6, sr=24000)
+    base_dir = Path(
+        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-Base-bf16").config.model_path
+    )
 
-    # 1. Create new named voice on Base (supports_ref_audio=True)
+    # 1. Create new named voice on Base (supports_ref_audio=True) with owner_app + acoustics
     r1 = client.post(
         "/v1/audio/voices",
         files={"file": ("dragon.wav", wav, "audio/wav")},
@@ -541,6 +559,7 @@ def test_named_voice_registry_lifecycle_and_validation(audio_env):
             "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
             "name": "dragon_penny",
             "ref_text": "Hello from the dragon cave.",
+            "owner_app": "talking-head",
         },
         headers={"X-Request-ID": "th-voice-1"},
     )
@@ -550,30 +569,86 @@ def test_named_voice_registry_lifecycle_and_validation(audio_env):
     assert body1["name"] == "dragon_penny"
     assert body1["sample_rate"] == 24000
     assert body1["has_ref_text"] is True
+    assert body1["owner_app"] == "talking-head"
     assert len(body1["sha256"]) == 64
-    assert any(m == "Qwen3-TTS-12Hz-1.7B-Base-bf16" and p.endswith("dragon_penny.wav") for m, p in stub_audio.invalidated_voices)
+    assert body1["acoustics"] is not None
+    assert "rms_db" in body1["acoustics"]
+    assert "peak_db" in body1["acoustics"]
+    assert "voiced_ratio" in body1["acoustics"]
+    assert "pause_ratio" in body1["acoustics"]
+    # Never writes into <model_dir>/voices/
+    assert not (base_dir / "voices").exists()
+    wav1_disk = voice_wav_path(body1["sha256"])
+    assert wav1_disk.is_file()
+    # Multi-model invalidation uses model_id=None
+    assert any(m is None and p.endswith(f"{body1['sha256']}.wav") for m, p in stub_audio.invalidated_voices)
 
-    # 2. Immediately discoverable in GET /v1/models
+    # 2. Immediately discoverable in GET /v1/models and GET /v1/audio/voices (zero absolute paths)
     models = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
     assert "dragon_penny" in models["Qwen3-TTS-12Hz-1.7B-Base-bf16"]["engine"]["audio"]["voices"]
+    assert "dragon_penny" in models["Qwen3-TTS-12Hz-1.7B-Base-bf16"]["engine"]["audio"]["registered_voices"]
 
-    # 3. Overwrite=false returns 409; overwrite=true returns 200
+    r_list = client.get("/v1/audio/voices")
+    assert r_list.status_code == 200, r_list.text
+    list_body = r_list.json()
+    assert list_body["total"] == 1
+    assert list_body["voices"][0]["name"] == "dragon_penny"
+    assert list_body["voices"][0]["owner_app"] == "talking-head"
+    assert str(tmp_path) not in json.dumps(list_body)
+    assert client.get("/v1/audio/voices?owner_app=talking-head").json()["total"] == 1
+    assert client.get("/v1/audio/voices?owner_app=other-app").json()["total"] == 0
+
+    # 3. COLLATE NOCASE conflict on overwrite=false -> 409; overwrite=true with new WAV -> 200 & cleans old WAV
     r_conflict = client.post(
         "/v1/audio/voices",
         files={"file": ("dragon.wav", wav, "audio/wav")},
-        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny", "overwrite": "false"},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "DRAGON_PENNY", "overwrite": "false"},
     )
     assert r_conflict.status_code == 409
 
+    stub_audio.invalidated_voices.clear()
     r_over = client.post(
         "/v1/audio/voices",
-        files={"file": ("dragon.wav", wav, "audio/wav")},
+        files={"file": ("dragon.wav", wav2, "audio/wav")},
         data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny", "overwrite": "true"},
     )
     assert r_over.status_code == 200
-    assert r_over.json()["has_ref_text"] is False
+    body_over = r_over.json()
+    assert body_over["has_ref_text"] is False
+    assert body_over["sha256"] != body1["sha256"]
+    assert not wav1_disk.exists()
+    assert voice_wav_path(body_over["sha256"]).is_file()
+    invalidated_paths = {p for _, p in stub_audio.invalidated_voices}
+    assert any(p.endswith(f"{body1['sha256']}.wav") for p in invalidated_paths)
+    assert any(p.endswith(f"{body_over['sha256']}.wav") for p in invalidated_paths)
 
-    # 4. Rejects non-cloning CustomVoice, bad slugs, and non-WAV bytes with 422
+    # 3b. Cross-model built-in speaker collision: "Ryan" belongs to CustomVoice, so Base rejects it too
+    r_cross = client.post(
+        "/v1/audio/voices",
+        files={"file": ("ryan.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "ryan"},
+    )
+    assert r_cross.status_code == 422
+    assert "built-in speaker" in r_cross.json()["detail"]
+
+    # 3c. Content-addressed ref-counting: two voices sharing the same WAV keep file until both deleted
+    r_dup = client.post(
+        "/v1/audio/voices",
+        files={"file": ("twin.wav", wav2, "audio/wav")},
+        data={"name": "dragon_twin", "owner_app": "user"},
+    )
+    assert r_dup.status_code == 201, r_dup.text
+    assert r_dup.json()["sha256"] == body_over["sha256"]
+    assert r_dup.json()["model"] is None
+
+    # 3d. clear_all_data preserves registered voices while deleting conversations
+    db = client.app.state.db
+    asyncio.run(create_conversation(db, title="ephemeral chat"))
+    cleared = asyncio.run(clear_all_data(db))
+    assert cleared["conversations_deleted"] == 1
+    assert client.get("/v1/audio/voices").json()["total"] == 2
+
+    # 4. Rejects non-cloning CustomVoice, bad slugs, bad owner_app, and non-WAV bytes with 422
     assert client.post(
         "/v1/audio/voices",
         files={"file": ("x.wav", wav, "audio/wav")},
@@ -586,15 +661,28 @@ def test_named_voice_registry_lifecycle_and_validation(audio_env):
     ).status_code == 422
     assert client.post(
         "/v1/audio/voices",
+        files={"file": ("x.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "ok_name", "owner_app": "../bad"},
+    ).status_code == 422
+    assert client.post(
+        "/v1/audio/voices",
         files={"file": ("x.wav", b"not-a-wav", "audio/wav")},
         data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "ok_name"},
     ).status_code == 422
 
-    # 5. Delete removes voice and returns 404 on second delete
+    # 5. Delete via compat /{model}/{name} keeps shared WAV while twin still exists
     d1 = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon_penny")
     assert d1.status_code == 200, d1.text
     assert d1.json() == {"deleted": True, "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "dragon_penny"}
     assert client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/dragon_penny").status_code == 404
+    assert voice_wav_path(body_over["sha256"]).is_file()
+
+    # 6. Delete twin via model-agnostic DELETE /v1/audio/voices/{name} unlinks WAV cleanly
+    d2 = client.delete("/v1/audio/voices/dragon_twin")
+    assert d2.status_code == 200, d2.text
+    assert d2.json() == {"deleted": True, "model": None, "name": "dragon_twin"}
+    assert not voice_wav_path(body_over["sha256"]).exists()
+    assert client.delete("/v1/audio/voices/dragon_twin").status_code == 404
 
 
 def test_speech_forwards_bounded_tuning_knobs_and_request_id(audio_env):
@@ -656,16 +744,16 @@ def test_load_route_warm_vision_on_vlm_and_noop_on_audio(audio_env):
 
 
 def test_voices_refuses_symlinks(audio_env, tmp_path):
-    client, _, fake_llm_router, _ = audio_env
-    base_dir = Path(
-        fake_llm_router.app_config.get_model_config("Qwen3-TTS-12Hz-1.7B-Base-bf16").config.model_path
-    )
+    import hashlib
+
+    client, _, _, _ = audio_env
     wav = _make_wav(duration_s=0.5, sr=24000)
-    voices_dir = base_dir / "voices"
-    voices_dir.mkdir(parents=True, exist_ok=True)
+    sha = hashlib.sha256(wav).hexdigest()
+    target = voice_wav_path(sha)
+    target.parent.mkdir(parents=True, exist_ok=True)
     outside = tmp_path / "outside.wav"
     outside.write_bytes(wav)
-    (voices_dir / "sneaky.wav").symlink_to(outside)
+    target.symlink_to(outside)
 
     r_post = client.post(
         "/v1/audio/voices",
@@ -674,7 +762,18 @@ def test_voices_refuses_symlinks(audio_env, tmp_path):
     )
     assert r_post.status_code == 400
     assert "symlink" in r_post.json()["detail"].lower()
+    assert outside.is_file()
 
+    # Also verify symlink refusal on DELETE when an existing DB row's WAV was replaced with a symlink
+    target.unlink()
+    r_ok = client.post(
+        "/v1/audio/voices",
+        files={"file": ("sneaky.wav", wav, "audio/wav")},
+        data={"model": "Qwen3-TTS-12Hz-1.7B-Base-bf16", "name": "sneaky", "overwrite": "true"},
+    )
+    assert r_ok.status_code == 201
+    target.unlink()
+    target.symlink_to(outside)
     r_del = client.delete("/v1/audio/voices/Qwen3-TTS-12Hz-1.7B-Base-bf16/sneaky")
     assert r_del.status_code == 400
     assert outside.is_file()
@@ -755,7 +854,8 @@ def test_custom_voice_with_base_donor_supports_voice_registry_instruct_and_built
     assert cv_audio["builtin_voices"] == ["Ryan", "Vivian"]
     assert cv_audio["registered_voices"] == ["dirk_vd_e7c3db"]
 
-    # 4. Synthesize with cloned voice + instruct on CustomVoice -> forwards ref_audio_path + instruct!
+    # 4. Synthesize with cloned voice + instruct on CustomVoice -> forwards content-addressed ref_audio_path + instruct!
+    expected_sha = r_reg.json()["sha256"]
     r_speak = client.post(
         "/v1/audio/speech",
         json={
@@ -769,8 +869,23 @@ def test_custom_voice_with_base_donor_supports_voice_registry_instruct_and_built
     )
     assert r_speak.status_code == 200, r_speak.text
     assert stub_audio.last_speech_kwargs["speaker"] is None
-    assert stub_audio.last_speech_kwargs["ref_audio_path"].endswith("dirk_vd_e7c3db.wav")
+    assert stub_audio.last_speech_kwargs["ref_audio_path"].endswith(f"{expected_sha}.wav")
     assert stub_audio.last_speech_kwargs["instruct"] == "Speak in a hushed conspiratorial whisper."
+
+    # 4b. The SAME voice works immediately on Base too (model-agnostic store, zero duplicate upload)!
+    r_speak_base = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "input": "Same voice on Base.",
+            "voice": "dirk_vd_e7c3db",
+            "response_format": "pcm",
+            "stream": True,
+        },
+    )
+    assert r_speak_base.status_code == 200, r_speak_base.text
+    assert stub_audio.last_speech_kwargs["ref_audio_path"].endswith(f"{expected_sha}.wav")
+    assert stub_audio.last_speech_kwargs["ref_text"] == "Ohhh hey there!"
 
     # 5. Built-in default speaker still resolves cleanly alongside registered custom voices.
     r_def = client.post(

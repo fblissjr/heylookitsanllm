@@ -15,6 +15,7 @@ import {
   buildSpeechPayload,
   cancelAudioRequest,
   transcribeWav,
+  listNamedVoices,
   registerNamedVoice,
   deleteNamedVoice,
   synthesizeWav,
@@ -57,6 +58,24 @@ function buildBadge(text, accent = false) {
   return el('span', { class: `audio__badge${accent ? ' audio__badge--accent' : ''}` }, [text]);
 }
 
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+  if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+  return `${v} B`;
+}
+
+function fmtRelativeTime(iso) {
+  if (!iso) return 'never used';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'used';
+  const diffS = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffS < 60) return 'used just now';
+  if (diffS < 3600) return `used ${Math.floor(diffS / 60)}m ago`;
+  if (diffS < 86400) return `used ${Math.floor(diffS / 3600)}h ago`;
+  return `used ${Math.floor(diffS / 86400)}d ago`;
+}
+
 export default createApplet({
   async setup(ctx) {
     ctx.onTeardown(ctx.shell.registerDrawer({ samplers: 'hidden' }));
@@ -64,6 +83,7 @@ export default createApplet({
     const s = ctx.state;
     s.sttModels = [];
     s.ttsModels = [];
+    s.managedVoices = null;
     s.mode = 'tts';
     s.player = createPcmStreamPlayer();
     s.recorder = null;
@@ -368,17 +388,24 @@ export default createApplet({
     function renderVoicesList(row) {
       voicesList.replaceChildren();
       const { registered } = listTtsVoices(row);
-      if (!registered.length) {
-        voicesList.append(el('li', { class: 'muted small' }, ['No registered voices yet for this model.']));
+      const managedByLower = new Map(
+        (s.managedVoices ?? []).map((v) => [String(v.name || '').toLowerCase(), v]),
+      );
+      const names = registered.length
+        ? registered
+        : (s.managedVoices ?? []).map((v) => v.name);
+      if (!names.length) {
+        voicesList.append(el('li', { class: 'muted small' }, ['No registered voices yet.']));
         return;
       }
-      for (const name of registered) {
+      for (const name of names) {
+        const meta = managedByLower.get(name.toLowerCase()) || null;
         const delBtn = armedConfirm(
           el('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Delete']),
           async () => {
             try {
               setStatus(voiceFormStatus, `Deleting voice "${name}"…`);
-              await deleteNamedVoice({ model: row.id, name, signal: ctx.signal });
+              await deleteNamedVoice({ name, signal: ctx.signal });
               if (!ctx.alive) return;
               await refreshModels({ preserveSelection: true });
               if (ctx.alive) setStatus(voiceFormStatus, `Deleted voice "${name}".`);
@@ -387,8 +414,17 @@ export default createApplet({
             }
           },
         );
+        const infoKids = [el('span', { class: 'mono' }, [name])];
+        if (meta) {
+          if (meta.owner_app) infoKids.push(buildBadge(meta.owner_app));
+          const details = [];
+          if (meta.duration_s != null) details.push(`${Number(meta.duration_s).toFixed(1)}s`);
+          if (meta.bytes != null) details.push(fmtBytes(meta.bytes));
+          details.push(fmtRelativeTime(meta.last_used_at));
+          infoKids.push(el('span', { class: 'muted small audio__voice-meta' }, [details.join(' · ')]));
+        }
         voicesList.append(el('li', { class: 'audio__voice-item' }, [
-          el('span', { class: 'mono' }, [name]),
+          el('div', { class: 'audio__voice-info' }, infoKids),
           delBtn,
         ]));
       }
@@ -720,6 +756,7 @@ export default createApplet({
           file,
           refText: voiceRefTextInput.value,
           overwrite: true,
+          ownerApp: 'audio-playground',
           signal: ctx.signal,
         });
         if (!ctx.alive) return;
@@ -733,9 +770,12 @@ export default createApplet({
         if ([...ttsVoiceSelect.options].some((o) => o.value === name)) {
           ttsVoiceSelect.value = name;
         }
+        const rmsPart = res.acoustics?.rms_db != null
+          ? `, RMS ${Number(res.acoustics.rms_db).toFixed(1)} dB`
+          : '';
         setStatus(
           voiceFormStatus,
-          `Registered "${res.name}" (${Number(res.duration_s || 0).toFixed(1)}s, ${Math.round((res.sample_rate || 24000) / 1000)} kHz).`,
+          `Registered "${res.name}" (${Number(res.duration_s || 0).toFixed(1)}s, ${Math.round((res.sample_rate || 24000) / 1000)} kHz${rmsPart}).`,
         );
       } catch (err) {
         if (ctx.alive) setStatus(voiceFormStatus, `Register failed: ${err.message}`, true);
@@ -876,8 +916,12 @@ export default createApplet({
     async function refreshModels({ preserveSelection = false, force = preserveSelection } = {}) {
       const prevTts = ttsModelSelect.value;
       const prevStt = sttModelSelect.value;
-      const all = await ctx.server.getModels({ force, signal: ctx.signal });
+      const [all, voicesPayload] = await Promise.all([
+        ctx.server.getModels({ force, signal: ctx.signal }),
+        listNamedVoices({ signal: ctx.signal }).catch(() => null),
+      ]);
       if (!ctx.alive) return;
+      s.managedVoices = Array.isArray(voicesPayload?.voices) ? voicesPayload.voices : null;
       s.ttsModels = all.filter(isTtsModel);
       s.sttModels = all.filter(isSttModel);
 

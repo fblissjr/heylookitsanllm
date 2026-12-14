@@ -224,16 +224,37 @@ class TranscriptionResponse(BaseModel):
 
 
 class VoiceRegisterResponse(BaseModel):
-    model: str
+    model: Optional[str] = Field(default=None)
     name: str
     bytes: int
     duration_s: float
     sample_rate: int
     has_ref_text: bool
     sha256: str
+    owner_app: str = Field(default="user")
+    acoustics: Optional[TranscriptionAcoustics] = Field(default=None)
+
+
+class VoiceItem(BaseModel):
+    name: str
+    bytes: int
+    duration_s: float
+    sample_rate: int
+    has_ref_text: bool
+    sha256: str
+    owner_app: str = Field(default="user")
+    acoustics: Optional[TranscriptionAcoustics] = Field(default=None)
+    created_at: str
+    updated_at: str
+    last_used_at: Optional[str] = Field(default=None)
+
+
+class VoiceListResponse(BaseModel):
+    voices: list[VoiceItem] = Field(default_factory=list)
+    total: int = Field(default=0)
 
 
 class VoiceDeleteResponse(BaseModel):
     deleted: bool
-    model: str
+    model: Optional[str] = Field(default=None)
     name: str

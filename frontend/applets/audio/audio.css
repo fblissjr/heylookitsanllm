@@ -245,6 +245,7 @@
     }
     .audio__voice-item {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: var(--space-2);
@@ -252,6 +253,16 @@
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
       background: var(--surface);
+    }
+    .audio__voice-info {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--space-2);
+      min-width: 0;
+    }
+    .audio__voice-meta {
+      font-variant-numeric: tabular-nums;
     }
     .audio__voice-form {
       display: flex;

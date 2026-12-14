@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from heylook_llm.audio_models import (
+    apply_managed_voices,
     audio_capabilities,
     audio_info,
     resolve_tts_voice,
@@ -113,7 +114,6 @@ class TestAudioModelsRecognition:
         base = _write_qwen3_tts_dir(
             tmp_path / "Qwen3-TTS-12Hz-1.7B-Base-bf16",
             tts_model_type="base",
-            voices={"default": "Hello there.", "aria": "Warm voice."},
         )
         binfo = audio_info("mlx", {"model_path": str(base)})
         assert binfo is not None
@@ -122,12 +122,20 @@ class TestAudioModelsRecognition:
         assert binfo["supports_streaming_pcm"] is True
         assert binfo["supports_ref_audio"] is True
         assert binfo["supports_instruct"] is False
-        assert binfo["voices"] == ["aria", "default"]
+        assert binfo["voices"] == []
+        assert binfo["registered_voices"] == []
         assert binfo["limits"] == audio_schema.tts_limits()
         assert audio_capabilities(binfo) == ["tts", "tts_streaming", "voice_cloning"]
 
-        # Never leak absolute paths in engine.audio
-        assert str(tmp_path) not in json.dumps(binfo)
+        # Overlay managed voices onto cloning-capable model without leaking paths
+        managed = {
+            "aria": {"ref_audio_path": str(tmp_path / "aria.wav"), "ref_text": "Warm voice."},
+            "default": {"ref_audio_path": str(tmp_path / "default.wav"), "ref_text": "Hello there."},
+        }
+        overlaid = apply_managed_voices(binfo, managed)
+        assert overlaid["voices"] == ["aria", "default"]
+        assert overlaid["registered_voices"] == ["aria", "default"]
+        assert str(tmp_path) not in json.dumps(overlaid)
 
         cv = _write_qwen3_tts_dir(
             tmp_path / "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
@@ -140,6 +148,8 @@ class TestAudioModelsRecognition:
         assert cinfo["supports_instruct"] is True
         assert cinfo["voices"] == ["Ryan", "Vivian"]
         assert audio_capabilities(cinfo) == ["tts", "tts_streaming", "tts_instruct"]
+        # Models with supports_ref_audio=False do not receive managed clone voices
+        assert apply_managed_voices(cinfo, managed)["registered_voices"] == []
 
         # 0.6B CustomVoice does NOT support instruct (matches mlx-audio qwen3_tts)
         cv_small = _write_qwen3_tts_dir(
@@ -158,21 +168,31 @@ class TestAudioModelsRecognition:
         base_with_default = _write_qwen3_tts_dir(
             tmp_path / "tts-base-seeded",
             tts_model_type="base",
-            voices={"default": "Seed transcript."},
         )
         info = audio_info("mlx", {"model_path": str(base_with_default)})
+        managed = {
+            "default": {
+                "ref_audio_path": str(tmp_path / "data" / "voices" / "aa" / "default.wav"),
+                "ref_text": "Seed transcript.",
+            }
+        }
         for alias in (None, "", "default", "DEFAULT"):
-            r = resolve_tts_voice(base_with_default, info, alias, has_ref_audio=False)
+            r = resolve_tts_voice(
+                base_with_default, info, alias, has_ref_audio=False, managed_voices=managed
+            )
             assert r["mode"] == "server_voice"
-            assert r["ref_audio_path"].endswith("voices/default.wav")
+            assert r["ref_audio_path"].endswith("default.wav")
             assert r["ref_text"] == "Seed transcript."
+            assert r["voice_name"] == "default"
 
         # Explicit ref_audio overrides voice="default" cleanly
-        r_ref = resolve_tts_voice(base_with_default, info, "default", has_ref_audio=True)
+        r_ref = resolve_tts_voice(
+            base_with_default, info, "default", has_ref_audio=True, managed_voices=managed
+        )
         assert r_ref["mode"] == "ref_audio"
         assert r_ref["ref_audio_path"] is None
 
-        # Base without voices/default.wav falls back to unconditioned None
+        # Base without a managed "default" voice falls back to unconditioned None
         base_bare = _write_qwen3_tts_dir(tmp_path / "tts-base-bare", tts_model_type="base")
         bare_info = audio_info("mlx", {"model_path": str(base_bare)})
         r_bare = resolve_tts_voice(base_bare, bare_info, "default", has_ref_audio=False)
@@ -199,6 +219,36 @@ class TestAudioModelsRecognition:
         ids = sorted(e["id"] for e in entries)
         assert ids == ["Qwen3-TTS-12Hz-1.7B-Base-bf16", "parakeet-tdt-0.6b-v3"]
         assert "speech_tokenizer" not in ids
+
+    def test_audio_worker_invalidate_voice_clears_all_loaded_models_when_model_id_none(self):
+        class _FakeCache:
+            def __init__(self):
+                self.paths: list[str] = []
+
+            def invalidate_path(self, path: str) -> int:
+                self.paths.append(path)
+                return 1
+
+        class _FakeModel:
+            def __init__(self):
+                self._heylook_voice_cache = _FakeCache()
+                self._heylook_speaker_embed_cache = _FakeCache()
+                self._heylook_prefix_cache = _FakeCache()
+
+        engine = AudioWorkerEngine()
+        m1, m2 = _FakeModel(), _FakeModel()
+        engine._models["base"] = {"model": m1}
+        engine._models["custom"] = {"model": m2}
+
+        removed_all = engine.invalidate_voice(None, "/data/voices/ab/abcd.wav")
+        assert removed_all == 6
+        assert m1._heylook_voice_cache.paths == ["/data/voices/ab/abcd.wav"]
+        assert m2._heylook_prefix_cache.paths == ["/data/voices/ab/abcd.wav"]
+
+        removed_one = engine.invalidate_voice("custom", "/data/voices/cd/cdef.wav")
+        assert removed_one == 3
+        assert len(m1._heylook_voice_cache.paths) == 1
+        assert m2._heylook_voice_cache.paths[-1] == "/data/voices/cd/cdef.wav"
 
 
 class TestAudioSchemas:
@@ -1511,7 +1561,8 @@ class TestQwen3TTSFastPath:
         assert status["supports_ref_audio"] is True
         assert status["speaker_encoder_source"] == "sidecar"
         assert status["builtin_voices"] == ["Ryan", "Vivian"]
-        assert status["registered_voices"] == ["dirk_vd_1"]
+        # Managed voices live in data/voices/ + SQLite rather than <model_dir>/voices/
+        assert status["registered_voices"] == []
         assert str(tmp_path) not in json.dumps(status)
 
         # Verify bit-exact slice content inside <cv>/speaker_encoder/model.safetensors.

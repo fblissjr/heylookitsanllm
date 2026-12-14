@@ -317,22 +317,29 @@ class AudioWorkerEngine:
             logging.debug("[AUDIO-WORKER] Cancel %s active=False (recorded early)", request_id)
             return False
 
-    def invalidate_voice(self, model_id: str, ref_audio_path: str) -> int:
-        """Drop any cached voice/prefix tensors for ``ref_audio_path`` on ``model_id``."""
+    def invalidate_voice(self, model_id: Optional[str], ref_audio_path: str) -> int:
+        """Drop cached voice/prefix tensors for ``ref_audio_path`` on one or all loaded models."""
         with self._state_lock:
-            entry = self._models.get(model_id)
-        if entry is None:
+            if model_id:
+                entry = self._models.get(model_id)
+                targets = [(model_id, entry)] if entry is not None else []
+            else:
+                targets = list(self._models.items())
+        if not targets:
             return 0
-        model = entry.get("model")
         removed = 0
-        for attr in ("_heylook_voice_cache", "_heylook_speaker_embed_cache", "_heylook_prefix_cache"):
-            cache = getattr(model, attr, None)
-            if cache is not None and hasattr(cache, "invalidate_path"):
-                removed += int(cache.invalidate_path(ref_audio_path))
-        logging.info(
-            "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
-            model_id, ref_audio_path, removed,
-        )
+        for mid, entry in targets:
+            model = entry.get("model")
+            model_removed = 0
+            for attr in ("_heylook_voice_cache", "_heylook_speaker_embed_cache", "_heylook_prefix_cache"):
+                cache = getattr(model, attr, None)
+                if cache is not None and hasattr(cache, "invalidate_path"):
+                    model_removed += int(cache.invalidate_path(ref_audio_path))
+            removed += model_removed
+            logging.info(
+                "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
+                mid, ref_audio_path, model_removed,
+            )
         return removed
 
     def metrics(self) -> dict[str, Any]:
@@ -1075,8 +1082,9 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                 return
 
             if op == "invalidate_voice":
+                raw_mid = req.get("model_id")
                 removed = engine.invalidate_voice(
-                    str(req.get("model_id") or ""),
+                    str(raw_mid) if raw_mid else None,
                     str(req.get("ref_audio_path") or ""),
                 )
                 send_json_sync(sock, FRAME_DONE, {"removed": removed})

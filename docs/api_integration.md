@@ -981,7 +981,8 @@ sets no token); everything else is open.
 | `POST /v1/embeddings` | One pooled vector per input item, embedding models only (§10) |
 | `POST /v1/audio/transcriptions` | Multipart WAV speech-to-text on an isolated MLX or CoreAI ANE worker (§11) |
 | `POST /v1/audio/speech` | Streaming raw PCM16 or WAV text-to-speech on an isolated MLX worker (§11) |
-| `POST /v1/audio/voices`, `DELETE /v1/audio/voices/{model}/{name}` | Register or delete a server-side named TTS voice with live cache invalidation (§11) |
+| `GET /v1/audio/voices`, `POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}` | List, register, or delete model-agnostic server-side named TTS voices with live multi-model cache invalidation (§11) |
+| `GET /v1/admin/storage`, `POST /v1/admin/storage/prune` (admin) | Inspect managed disk usage and dry-run/prune stale prefix snapshots and unreferenced voice files |
 
 **Server-side conversation store** (spec §4, conversations; SQLite WAL-backed,
 what this repo's chat page uses). An alternative to keeping history
@@ -1302,18 +1303,29 @@ Strict JSON body (`extra="forbid"`, any unknown field is `422`):
 
 ### Named voice registry: `/v1/audio/voices`
 
-Upload a reusable reference WAV once so per-clause `/v1/audio/speech` calls
-never re-send base64 audio:
+Upload a reusable reference WAV once into `data/voices/` (content-addressed,
+indexed in SQLite `voices` with `COLLATE NOCASE`, preserved across
+`POST /v1/data/clear`) so per-clause `/v1/audio/speech` calls on any
+cloning-capable TTS model (`CustomVoice` or `Base`) never re-send base64 audio
+and model weight directories stay read-only:
 
-- `POST /v1/audio/voices` (`multipart/form-data`: `model`, `name` matching
+- `GET /v1/audio/voices` (optional `?owner_app=` filter) returns `{voices, total}`
+  with `name`, `bytes`, `duration_s`, `sample_rate`, `has_ref_text`, `sha256`,
+  `owner_app`, `acoustics`, `created_at`, `updated_at`, and `last_used_at` (zero
+  absolute paths).
+- `POST /v1/audio/voices` (`multipart/form-data`: `name` matching
   `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` RIFF/WAVE up to 16 MiB, optional
-  `ref_text`, `overwrite` default `true`). Rejects names colliding
-  case-insensitively with built-in checkpoint speakers (`422`). Returns `201`
-  (new) or `200` (overwritten), `409` if `overwrite=false` and the voice exists.
-- `DELETE /v1/audio/voices/{model}/{name}` rejects built-in speaker names
-  (`422`), removes the voice files, and immediately invalidates cached ICL,
-  speaker-embedding, and Talker prefix tensors for that voice in the audio
-  worker.
+  `model`, optional `ref_text`, `overwrite` default `true`, optional
+  `owner_app` default `"user"`). Rejects names colliding case-insensitively with
+  built-in speakers across all discovered TTS models (`422`), computes stateless
+  WAV `acoustics`, invalidates cached voice tensors across all loaded TTS models,
+  and returns `201` (new) or `200` (overwritten), `409` if `overwrite=false` and
+  the voice exists.
+- `DELETE /v1/audio/voices/{name}` (and backward-compatible
+  `DELETE /v1/audio/voices/{model}/{name}`) rejects built-in speaker names
+  (`422`), deletes the voice globally, unlinks the WAV only when its `sha256`
+  refcount hits `0`, and immediately invalidates cached ICL, speaker-embedding,
+  and Talker prefix tensors across all loaded TTS models.
 
 ## 12. Parallel residency pools and workload placement
 

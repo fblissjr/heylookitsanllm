@@ -90,20 +90,38 @@ async def lifespan(app: FastAPI):
 
     task = asyncio.create_task(_resource_snapshot_loop(app))
 
-    # Initialize conversation database
-    from heylook_llm.db import get_connection
+    # Initialize conversation database and managed voice registry snapshot
+    from heylook_llm.db import get_connection, get_storage_table_counts
+    from heylook_llm.voice_store import VoiceRegistry
     app.state.db = await get_connection()
+    voice_registry = VoiceRegistry()
+    await voice_registry.sync_from_db(app.state.db)
+    app.state.voice_registry = voice_registry
+    router.voice_registry = voice_registry
 
     # Wire the observability spine from the settings layer (the config file's
     # [settings] > default -- no env-var override layer, by design) and
     # disclose what's being written (open-source: user must see it's local).
     from heylook_llm.config_api import apply_runtime_settings, observability_log_dir
+    from heylook_llm.storage_api import format_storage_startup_summary
     _obs = apply_runtime_settings(app)
     logging.info(
         "Observability: level=%s · %s (JSONL) · %dd retention · nothing transmitted "
         "· configure/disable: /v1/admin/config",
         _obs.observability_level, observability_log_dir(), _obs.observability_retention_days,
     )
+    try:
+        db_counts = await get_storage_table_counts(app.state.db)
+        logging.info(
+            format_storage_startup_summary(
+                db_path=app.state.db.path,
+                log_dir=observability_log_dir(),
+                observability_level=_obs.observability_level,
+                db_counts=db_counts,
+            )
+        )
+    except Exception:
+        logging.debug("Storage startup summary skipped", exc_info=True)
     # AFTER the level is resolved from settings: log_startup_info honors the
     # kill switch, so calling it earlier would read the pre-configure default
     # and skip the record even when telemetry is enabled.
@@ -299,9 +317,11 @@ app.include_router(requests_router)
 
 # Import and include Admin API routers (order matters: fixed paths before catch-all)
 from heylook_llm.admin_api import scan_import_router, admin_router, admin_ops_router
+from heylook_llm.storage_api import storage_router
 app.include_router(scan_import_router)
 app.include_router(admin_router)
 app.include_router(admin_ops_router)
+app.include_router(storage_router)
 
 # Import and include Conversation API router
 from heylook_llm.conversation_api import conversation_router

@@ -147,6 +147,23 @@ CREATE TABLE IF NOT EXISTS system_media (
 CREATE INDEX IF NOT EXISTS idx_system_media_blob
     ON system_media(owner_kind, owner_id, media_id);
 
+CREATE TABLE IF NOT EXISTS voices (
+    name            TEXT PRIMARY KEY COLLATE NOCASE,
+    sha256          TEXT NOT NULL,
+    byte_size       INTEGER NOT NULL,
+    duration_s      REAL NOT NULL,
+    sample_rate     INTEGER NOT NULL,
+    ref_text        TEXT,
+    acoustics_json  TEXT NOT NULL DEFAULT '{}',
+    owner_app       TEXT NOT NULL DEFAULT 'user',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    last_used_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_voices_sha256
+    ON voices(sha256);
+
 CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -649,6 +666,7 @@ class Store:
     _BUSY_TIMEOUT_MS = 10_000
 
     def __init__(self, resolved: str):
+        self._db_path = resolved
         self._is_memory = resolved == ":memory:"
         self._conn = sqlite3.connect(
             resolved,
@@ -663,7 +681,6 @@ class Store:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.execute("PRAGMA cache_size = -64000")
             self._conn.execute("PRAGMA temp_store = MEMORY")
-            self._conn.execute("PRAGMA mmap_size = 268435456")
             self._conn.execute("PRAGMA journal_size_limit = 67108864")
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-store")
         self._create_schema()
@@ -677,8 +694,9 @@ class Store:
             )
         elif row[0] != str(_SCHEMA_VERSION):
             # Recreate versioned tables rather than writing migrations.
-            # `presets` is deliberately NOT in the drop list: it's versionless
-            # config promised to survive destructive operations.
+            # `presets` and `voices` are deliberately NOT in the drop list:
+            # both are versionless user/client config promised to survive
+            # destructive resets.
             logger.warning(
                 "SQLite schema v%s != v%d -- recreating (fresh-start store)",
                 row[0], _SCHEMA_VERSION,
@@ -695,6 +713,14 @@ class Store:
         self._conn.execute("DROP TABLE IF EXISTS notebooks")
         self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'notebook'")
         self._ensure_preset_columns()
+
+    @property
+    def path(self) -> str:
+        return self._db_path
+
+    @property
+    def is_memory(self) -> bool:
+        return self._is_memory
 
     def _create_schema(self):
         for stmt in _SCHEMA_SQL.split(";\n\n"):
@@ -736,12 +762,40 @@ class Store:
             return result
         return await asyncio.get_running_loop().run_in_executor(self._executor, op)
 
+    async def checkpoint_wal(self) -> dict[str, int]:
+        """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` outside any transaction."""
+        def _checkpoint():
+            if self._is_memory:
+                return {"busy": 0, "log_frames": 0, "checkpointed_frames": 0}
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is None:
+                return {"busy": 0, "log_frames": 0, "checkpointed_frames": 0}
+            result = {
+                "busy": int(row[0]),
+                "log_frames": int(row[1]),
+                "checkpointed_frames": int(row[2]),
+            }
+            if result["busy"] != 0:
+                logger.warning(
+                    "SQLite wal_checkpoint(TRUNCATE) incomplete: busy=%d log=%d checkpointed=%d",
+                    result["busy"], result["log_frames"], result["checkpointed_frames"],
+                )
+            return result
+
+        return await asyncio.get_running_loop().run_in_executor(self._executor, _checkpoint)
+
     async def close(self):
         def _close():
             try:
                 self._conn.execute("PRAGMA optimize")
                 if not self._is_memory:
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if row is not None and int(row[0]) != 0:
+                        logger.warning(
+                            "SQLite shutdown wal_checkpoint(TRUNCATE) incomplete: "
+                            "busy=%d log=%d checkpointed=%d",
+                            int(row[0]), int(row[1]), int(row[2]),
+                        )
             except Exception:
                 logger.debug("SQLite shutdown optimize/checkpoint skipped", exc_info=True)
             finally:
@@ -788,7 +842,8 @@ def new_id() -> str:
 async def clear_all_data(db: Store) -> dict:
     """Delete all conversations and messages. Returns counts.
 
-    Presets deliberately survive -- they're configuration, not data.
+    Presets and registered voices deliberately survive -- they're durable
+    configuration/assets, not ephemeral conversation transcripts.
     """
     def op(conn):
         conv_count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
@@ -1691,6 +1746,236 @@ async def delete_preset(db: Store, preset_id: str) -> bool:
             )
             conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
         return exists
+    return await db.run(op)
+
+
+# ---------------------------------------------------------------------------
+# Voice registry CRUD (model-agnostic, preserved across /v1/data/clear)
+# ---------------------------------------------------------------------------
+
+class VoiceNameTaken(ValueError):
+    """Raised when registering a voice name that already exists with overwrite=False."""
+
+
+_VOICE_NAMES = [
+    "name",
+    "sha256",
+    "byte_size",
+    "duration_s",
+    "sample_rate",
+    "ref_text",
+    "acoustics_json",
+    "owner_app",
+    "created_at",
+    "updated_at",
+    "last_used_at",
+]
+_VOICE_COLS = ", ".join(_VOICE_NAMES)
+
+
+def _voice_row_to_dict(row) -> dict:
+    d = dict(zip(_VOICE_NAMES, row))
+    raw_acoustics = d.pop("acoustics_json", "{}")
+    try:
+        parsed = json.loads(raw_acoustics) if raw_acoustics else {}
+    except ValueError:
+        parsed = {}
+    d["acoustics"] = parsed if isinstance(parsed, dict) and parsed else None
+    d["has_ref_text"] = bool(d.get("ref_text"))
+    return d
+
+
+async def list_voices(db: Store, *, owner_app: str | None = None) -> list[dict]:
+    """List managed voices ordered case-insensitively by name."""
+    def op(conn):
+        if owner_app is not None:
+            rows = conn.execute(
+                f"SELECT {_VOICE_COLS} FROM voices WHERE owner_app = ? ORDER BY LOWER(name)",
+                (owner_app,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {_VOICE_COLS} FROM voices ORDER BY LOWER(name)"
+            ).fetchall()
+        return [_voice_row_to_dict(r) for r in rows]
+    return await db.run(op)
+
+
+async def get_voice(db: Store, name: str) -> dict | None:
+    """Fetch one managed voice by case-insensitive name, or None."""
+    def op(conn):
+        row = conn.execute(
+            f"SELECT {_VOICE_COLS} FROM voices WHERE name = ?",
+            (name,),
+        ).fetchone()
+        return _voice_row_to_dict(row) if row is not None else None
+    return await db.run(op)
+
+
+async def upsert_voice(
+    db: Store,
+    *,
+    name: str,
+    sha256: str,
+    byte_size: int,
+    duration_s: float,
+    sample_rate: int,
+    ref_text: str | None,
+    acoustics: dict | None,
+    owner_app: str = "user",
+    overwrite: bool = True,
+) -> dict:
+    """Insert or replace a managed voice row.
+
+    Returns ``{"voice", "existed", "previous_sha256", "previous_sha256_refs"}``.
+    Raises ``VoiceNameTaken`` when a voice with the same case-insensitive name
+    already exists and ``overwrite`` is False.
+    """
+    now = _now_iso()
+    acoustics_str = json_codec.dumps(acoustics) if acoustics else "{}"
+
+    def op(conn):
+        existing = conn.execute(
+            "SELECT name, sha256, created_at, last_used_at FROM voices WHERE name = ?",
+            (name,),
+        ).fetchone()
+        existed = existing is not None
+        if existed and not overwrite:
+            raise VoiceNameTaken(
+                f"Voice {name!r} already exists (set overwrite=true to replace)"
+            )
+        prev_sha = str(existing[1]) if existed else None
+        created_at = str(existing[2]) if existed else now
+        last_used_at = existing[3] if existed else None
+
+        if existed:
+            conn.execute(
+                "UPDATE voices SET name=?, sha256=?, byte_size=?, duration_s=?, "
+                "sample_rate=?, ref_text=?, acoustics_json=?, owner_app=?, "
+                "updated_at=? WHERE name = ?",
+                (
+                    name,
+                    sha256,
+                    int(byte_size),
+                    float(duration_s),
+                    int(sample_rate),
+                    ref_text,
+                    acoustics_str,
+                    owner_app,
+                    now,
+                    existing[0],
+                ),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO voices "
+                "(name, sha256, byte_size, duration_s, sample_rate, ref_text, "
+                "acoustics_json, owner_app, created_at, updated_at, last_used_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    name,
+                    sha256,
+                    int(byte_size),
+                    float(duration_s),
+                    int(sample_rate),
+                    ref_text,
+                    acoustics_str,
+                    owner_app,
+                    created_at,
+                    now,
+                    last_used_at,
+                ),
+            )
+
+        prev_refs = 0
+        if prev_sha is not None:
+            prev_refs = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM voices WHERE sha256 = ?", (prev_sha,)
+                ).fetchone()[0]
+            )
+        row = conn.execute(
+            f"SELECT {_VOICE_COLS} FROM voices WHERE name = ?",
+            (name,),
+        ).fetchone()
+        return {
+            "voice": _voice_row_to_dict(row),
+            "existed": existed,
+            "previous_sha256": prev_sha,
+            "previous_sha256_refs": prev_refs,
+        }
+
+    return await db.run(op)
+
+
+async def delete_voice(db: Store, name: str) -> dict | None:
+    """Delete a managed voice by case-insensitive name.
+
+    Returns ``None`` if not found, else ``{"voice", "remaining_sha256_refs"}``.
+    """
+    def op(conn):
+        row = conn.execute(
+            f"SELECT {_VOICE_COLS} FROM voices WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            return None
+        voice = _voice_row_to_dict(row)
+        conn.execute("DELETE FROM voices WHERE name = ?", (voice["name"],))
+        remaining = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM voices WHERE sha256 = ?",
+                (voice["sha256"],),
+            ).fetchone()[0]
+        )
+        return {"voice": voice, "remaining_sha256_refs": remaining}
+
+    return await db.run(op)
+
+
+async def touch_voice_last_used(
+    db: Store, name: str, timestamp: str | None = None
+) -> bool:
+    """Record ``last_used_at`` for a managed voice. Returns True if matched."""
+    ts = timestamp or _now_iso()
+
+    def op(conn):
+        cur = conn.execute(
+            "UPDATE voices SET last_used_at = ? WHERE name = ?",
+            (ts, name),
+        )
+        return cur.rowcount > 0
+
+    return await db.run(op)
+
+
+async def referenced_voice_sha256s(db: Store) -> set[str]:
+    """Return every content SHA-256 currently referenced by the ``voices`` table."""
+    def op(conn):
+        rows = conn.execute("SELECT DISTINCT sha256 FROM voices").fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+
+    return await db.run(op)
+
+
+async def get_storage_table_counts(db: Store) -> dict[str, int]:
+    """Return exact row counts for all tables in the SQLite store."""
+    tables = (
+        "conversations",
+        "messages",
+        "media_blobs",
+        "message_stats",
+        "presets",
+        "system_media",
+        "voices",
+    )
+
+    def op(conn):
+        return {
+            table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in tables
+        }
+
     return await db.run(op)
 
 

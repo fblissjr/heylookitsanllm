@@ -12,13 +12,11 @@ import binascii
 import hashlib
 import logging
 import mimetypes
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
 from .audio_acoustics import analyze_wav_acoustics, finalize_acoustics_with_transcript
@@ -27,6 +25,7 @@ from .audio_models import (
     DEFAULT_VOICE_ALIASES,
     audio_info,
     audio_runtime_available,
+    effective_audio_info,
     is_coreai_audio,
     qwen3_builtin_speakers,
     resolve_tts_voice,
@@ -36,11 +35,27 @@ from .audio_router import AudioRouter, AudioWorkerError
 from .coreai_router import CoreAIRouter
 from .audio_worker import decode_wav_bytes
 from .capabilities import config_dict
+from .db import (
+    VoiceNameTaken,
+    delete_voice as db_delete_voice,
+    get_db,
+    get_voice as db_get_voice,
+    list_voices as db_list_voices,
+    touch_voice_last_used,
+    upsert_voice as db_upsert_voice,
+)
 from .observability import record_event
 from .perf_collector import AudioEvent, get_perf_collector
 from .providers.abort import AbortEvent
 from .request_registry import get_request_registry, resolve_request_id, track_request
 from .utils import _download_remote_media
+from .voice_store import (
+    VoiceRegistry,
+    unlink_voice_wav,
+    validate_owner_app,
+    voice_wav_path,
+    write_voice_wav,
+)
 from .schema.audio import (
     MAX_REF_AUDIO_BYTES,
     MAX_REF_TEXT_CHARS,
@@ -51,6 +66,8 @@ from .schema.audio import (
     TranscriptionPerformance,
     TranscriptionResponse,
     VoiceDeleteResponse,
+    VoiceItem,
+    VoiceListResponse,
     VoiceRegisterResponse,
 )
 
@@ -80,6 +97,65 @@ def get_coreai_router(request: Request) -> CoreAIRouter:
         coreai_router = CoreAIRouter()
         request.app.state.coreai_router = coreai_router
     return coreai_router
+
+
+def get_voice_registry(request: Request) -> VoiceRegistry:
+    registry = getattr(request.app.state, "voice_registry", None)
+    if registry is None:
+        registry = VoiceRegistry()
+        request.app.state.voice_registry = registry
+    router = getattr(request.app.state, "router_instance", None)
+    if router is not None and getattr(router, "voice_registry", None) is not registry:
+        router.voice_registry = registry
+    return registry
+
+
+async def _ensure_voice_registry_loaded(request: Request) -> VoiceRegistry:
+    registry = get_voice_registry(request)
+    if not registry.is_loaded:
+        db = getattr(request.app.state, "db", None)
+        if db is not None:
+            await registry.sync_from_db(db)
+    return registry
+
+
+def _all_builtin_tts_speakers(router) -> dict[str, tuple[str, str]]:
+    """Map lowercased built-in speaker name -> (canonical_name, model_id) across all TTS models."""
+    out: dict[str, tuple[str, str]] = {}
+    for mc in getattr(router.app_config, "models", []):
+        cfg = config_dict(mc.config)
+        info = audio_info(mc.provider, cfg)
+        if info is None or info.get("kind") != "tts":
+            continue
+        raw_path = cfg.get("model_path")
+        if not raw_path:
+            continue
+        model_dir = Path(str(raw_path)).expanduser()
+        for spk in qwen3_builtin_speakers(model_dir):
+            out.setdefault(spk.lower(), (spk, mc.id))
+    return out
+
+
+def _voice_dict_to_item(row: dict) -> VoiceItem:
+    raw_acoustics = row.get("acoustics")
+    acoustics = (
+        TranscriptionAcoustics(**raw_acoustics)
+        if isinstance(raw_acoustics, dict) and raw_acoustics
+        else None
+    )
+    return VoiceItem(
+        name=row["name"],
+        bytes=int(row["byte_size"]),
+        duration_s=float(row["duration_s"]),
+        sample_rate=int(row["sample_rate"]),
+        has_ref_text=bool(row.get("has_ref_text")),
+        sha256=row["sha256"],
+        owner_app=row.get("owner_app") or "user",
+        acoustics=acoustics,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        last_used_at=row.get("last_used_at"),
+    )
 
 
 def _looks_like_wav(raw: bytes) -> bool:
@@ -352,7 +428,8 @@ async def create_speech(body: SpeechRequest, request: Request):
         raise HTTPException(status_code=404, detail=f"Unknown TTS model: {body.model!r}")
 
     cfg = config_dict(model_config.config)
-    info = audio_info(model_config.provider, cfg)
+    voice_registry = await _ensure_voice_registry_loaded(request)
+    info = effective_audio_info(model_config.provider, cfg, model_id=body.model, router=router)
     if info is None or info.get("kind") != "tts":
         raise HTTPException(status_code=400, detail=f"Model {body.model!r} does not support TTS speech")
 
@@ -408,12 +485,30 @@ async def create_speech(body: SpeechRequest, request: Request):
         )
 
     model_dir = Path(str(cfg["model_path"])).expanduser()
+    managed_voices = voice_registry.snapshot() if info.get("supports_ref_audio") else None
     try:
         resolved_voice = resolve_tts_voice(
-            model_dir, info, body.voice, has_ref_audio=body.ref_audio is not None
+            model_dir,
+            info,
+            body.voice,
+            has_ref_audio=body.ref_audio is not None,
+            managed_voices=managed_voices,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if resolved_voice["mode"] == "server_voice" and resolved_voice.get("voice_name"):
+        db = getattr(request.app.state, "db", None)
+        used_name = str(resolved_voice["voice_name"])
+        if db is not None and voice_registry.should_touch_last_used(used_name):
+            async def _touch_voice(target_db, target_name, target_reg):
+                try:
+                    await touch_voice_last_used(target_db, target_name)
+                except Exception:
+                    target_reg.clear_touch_throttle(target_name)
+                    logger.debug("[AUDIO] Touch last_used_at failed for %r", target_name, exc_info=True)
+
+            asyncio.create_task(_touch_voice(db, used_name, voice_registry))
 
     ref_audio_bytes: Optional[bytes] = None
     ref_audio_suffix = ".wav"
@@ -728,40 +823,35 @@ async def create_speech(body: SpeechRequest, request: Request):
     return Response(content=out_bytes, media_type=media_type, headers=base_headers)
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    if target.is_symlink() or target.parent.is_symlink():
-        raise ValueError(f"Refusing to write voice file through symlink: {target.name}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp_name, target)
-    except Exception:
+@audio_api_router.get(
+    "/voices",
+    response_model=VoiceListResponse,
+    summary="List Registered Voices",
+    description=(
+        "List all server-side managed voices stored under `data/voices/` and "
+        "indexed in SQLite. Model-agnostic (shared across all cloning-capable "
+        "TTS models) and optionally filterable by `owner_app`. Never exposes "
+        "absolute filesystem paths."
+    ),
+)
+async def list_voices_route(
+    request: Request,
+    owner_app: Optional[str] = Query(default=None, description="Optional owner_app filter"),
+):
+    db = get_db(request)
+    clean_owner: Optional[str] = None
+    if owner_app is not None:
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            clean_owner = validate_owner_app(owner_app)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-
-def _safe_voice_paths(model_dir: Path, clean_name: str) -> tuple[Path, Path, Path]:
-    """Return ``(voices_dir, wav_path, txt_path)``, refusing symlinks or path escape."""
-    voices_dir = model_dir / "voices"
-    if voices_dir.is_symlink():
-        raise HTTPException(status_code=400, detail="Refusing to access symlinked voices directory")
-    resolved_model_dir = model_dir.resolve()
-    if voices_dir.exists() and not voices_dir.resolve().is_relative_to(resolved_model_dir):
-        raise HTTPException(status_code=400, detail="Voices directory escapes model directory")
-    wav_path = voices_dir / f"{clean_name}.wav"
-    txt_path = voices_dir / f"{clean_name}.txt"
-    if wav_path.is_symlink() or txt_path.is_symlink():
-        raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
-    if voices_dir.exists():
-        resolved_voices = voices_dir.resolve()
-        if not wav_path.resolve().is_relative_to(resolved_voices) or not txt_path.resolve().is_relative_to(resolved_voices):
-            raise HTTPException(status_code=400, detail=f"Voice path {clean_name!r} escapes voices directory")
-    return voices_dir, wav_path, txt_path
+    rows = await db_list_voices(db, owner_app=clean_owner)
+    registry = get_voice_registry(request)
+    if clean_owner is None and not registry.is_loaded:
+        registry.refresh_from_rows(rows)
+    items = [_voice_dict_to_item(r) for r in rows]
+    return VoiceListResponse(voices=items, total=len(items))
 
 
 @audio_api_router.post(
@@ -769,37 +859,47 @@ def _safe_voice_paths(model_dir: Path, clean_name: str) -> tuple[Path, Path, Pat
     response_model=VoiceRegisterResponse,
     summary="Register Named Voice",
     description=(
-        "Upload a reference WAV clip (and optional ref_text transcript) once under "
-        "`<model_dir>/voices/<name>.wav` so subsequent `/v1/audio/speech` calls can "
+        "Upload a reference WAV clip (and optional ref_text transcript) once into "
+        "the model-agnostic managed voice store (`data/voices/` + SQLite) so "
+        "subsequent `/v1/audio/speech` calls on any cloning-capable TTS model can "
         "reference it by `voice='<name>'` with zero per-clause base64 upload. "
-        "Automatically invalidates any cached voice tensors in the audio worker."
+        "Computes stateless WAV `acoustics` and invalidates cached voice tensors "
+        "across all loaded TTS models."
     ),
 )
 async def register_voice(
     request: Request,
-    model: str = Form(...),
+    model: Optional[str] = Form(default=None),
     name: str = Form(...),
     file: UploadFile = File(...),
     ref_text: Optional[str] = Form(default=None),
     overwrite: bool = Form(default=True),
+    owner_app: Optional[str] = Form(default=None),
 ):
     router = request.app.state.router_instance
-    model_config = router.app_config.get_model_config(model)
-    if model_config is None:
-        raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
-
-    cfg = config_dict(model_config.config)
-    info = audio_info(model_config.provider, cfg)
-    if info is None or info.get("kind") != "tts":
-        raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
-    if not info.get("supports_ref_audio"):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Model {model!r} does not support ref_audio voice cloning",
-        )
+    clean_model: Optional[str] = None
+    if model is not None and model.strip():
+        clean_model = model.strip()
+        model_config = router.app_config.get_model_config(clean_model)
+        if model_config is None:
+            raise HTTPException(status_code=404, detail=f"Unknown TTS model: {clean_model!r}")
+        cfg = config_dict(model_config.config)
+        info = audio_info(model_config.provider, cfg)
+        if info is None or info.get("kind") != "tts":
+            raise HTTPException(status_code=400, detail=f"Model {clean_model!r} does not support TTS speech")
+        if not info.get("supports_ref_audio"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Model {clean_model!r} does not support ref_audio voice cloning",
+            )
 
     try:
         clean_name = validate_voice_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        clean_owner = validate_owner_app(owner_app)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -834,49 +934,87 @@ async def register_voice(
         raise HTTPException(status_code=422, detail="Voice audio contains no samples")
     duration_s = round(float(samples.size) / float(sample_rate), 4)
 
-    model_dir = Path(str(cfg["model_path"])).expanduser()
-    builtin_ci = {s.lower() for s in qwen3_builtin_speakers(model_dir)}
-    if clean_name.lower() in builtin_ci:
+    all_builtins = _all_builtin_tts_speakers(router)
+    collision = all_builtins.get(clean_name.lower())
+    if collision is not None:
+        _spk, spk_model = collision
         raise HTTPException(
             status_code=422,
-            detail=f"Voice name {clean_name!r} is reserved by a built-in speaker on {model!r}",
+            detail=f"Voice name {clean_name!r} is reserved by a built-in speaker on {spk_model!r}",
         )
-    voices_dir, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
 
-    existed = wav_path.is_file()
-    if existed and not overwrite:
+    db = get_db(request)
+    if not overwrite and await db_get_voice(db, clean_name) is not None:
         raise HTTPException(
             status_code=409,
-            detail=f"Voice {clean_name!r} already exists on {model!r} (set overwrite=true to replace)",
+            detail=f"Voice {clean_name!r} already exists (set overwrite=true to replace)",
         )
 
-    await asyncio.to_thread(_atomic_write_bytes, wav_path, raw)
-    if clean_ref_text is not None:
-        await asyncio.to_thread(_atomic_write_bytes, txt_path, clean_ref_text.encode("utf-8"))
-    elif txt_path.is_file():
-        try:
-            txt_path.unlink()
-        except OSError:
-            pass
+    acoustics_dict = await asyncio.to_thread(
+        analyze_wav_acoustics, raw, transcript_text=clean_ref_text or ""
+    )
+    sha256 = hashlib.sha256(raw).hexdigest()
+
+    try:
+        wav_path = await asyncio.to_thread(write_voice_wav, sha256, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        upserted = await db_upsert_voice(
+            db,
+            name=clean_name,
+            sha256=sha256,
+            byte_size=len(raw),
+            duration_s=duration_s,
+            sample_rate=int(sample_rate),
+            ref_text=clean_ref_text,
+            acoustics=acoustics_dict,
+            owner_app=clean_owner,
+            overwrite=overwrite,
+        )
+    except VoiceNameTaken as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    existed = bool(upserted["existed"])
+    prev_sha = upserted.get("previous_sha256")
+    prev_refs = int(upserted.get("previous_sha256_refs") or 0)
+
+    registry = get_voice_registry(request)
+    await registry.sync_from_db(db)
 
     audio_router = get_audio_router(request)
     if hasattr(audio_router, "invalidate_voice"):
-        await audio_router.invalidate_voice(model_id=model, ref_audio_path=str(wav_path))
+        await audio_router.invalidate_voice(model_id=None, ref_audio_path=str(wav_path))
+        if prev_sha and prev_sha != sha256:
+            prev_path = voice_wav_path(prev_sha).resolve()
+            await audio_router.invalidate_voice(model_id=None, ref_audio_path=str(prev_path))
 
-    sha256 = hashlib.sha256(raw).hexdigest()
+    if prev_sha and prev_sha != sha256 and prev_refs == 0:
+        try:
+            await asyncio.to_thread(unlink_voice_wav, prev_sha)
+        except Exception:
+            logger.debug("[AUDIO] Failed to unlink superseded voice wav %s", prev_sha, exc_info=True)
+
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
     logger.info(
-        "[AUDIO] Registered voice %r on %r (%d bytes, %.2fs, %dHz, ref_text=%s, overwrite=%s)",
-        clean_name, model, len(raw), duration_s, sample_rate, clean_ref_text is not None, existed,
+        "[AUDIO] Registered voice %r (owner=%s, %d bytes, %.2fs, %dHz, ref_text=%s, overwrite=%s)",
+        clean_name, clean_owner, len(raw), duration_s, sample_rate, clean_ref_text is not None, existed,
     )
     body = VoiceRegisterResponse(
-        model=model,
+        model=clean_model,
         name=clean_name,
         bytes=len(raw),
         duration_s=duration_s,
         sample_rate=int(sample_rate),
         has_ref_text=clean_ref_text is not None,
         sha256=sha256,
+        owner_app=clean_owner,
+        acoustics=(
+            TranscriptionAcoustics(**acoustics_dict)
+            if isinstance(acoustics_dict, dict) and acoustics_dict
+            else None
+        ),
     )
     return Response(
         content=body.model_dump_json(),
@@ -886,55 +1024,99 @@ async def register_voice(
     )
 
 
-@audio_api_router.delete(
-    "/voices/{model}/{name}",
-    response_model=VoiceDeleteResponse,
-    summary="Delete Named Voice",
-    description="Delete a server-side named voice (`<model_dir>/voices/<name>.wav` and optional `.txt`) and evict it from the audio worker cache.",
-)
-async def delete_voice(model: str, name: str, request: Request):
+async def _delete_managed_voice(
+    request: Request, *, name: str, model: Optional[str] = None
+) -> Response:
     router = request.app.state.router_instance
-    model_config = router.app_config.get_model_config(model)
-    if model_config is None:
-        raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
-
-    cfg = config_dict(model_config.config)
-    info = audio_info(model_config.provider, cfg)
-    if info is None or info.get("kind") != "tts":
-        raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
+    if model is not None:
+        model_config = router.app_config.get_model_config(model)
+        if model_config is None:
+            raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
+        cfg = config_dict(model_config.config)
+        info = audio_info(model_config.provider, cfg)
+        if info is None or info.get("kind") != "tts":
+            raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
 
     try:
         clean_name = validate_voice_name(name)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    model_dir = Path(str(cfg["model_path"])).expanduser()
-    builtin_ci = {s.lower() for s in qwen3_builtin_speakers(model_dir)}
-    if clean_name.lower() in builtin_ci:
+    all_builtins = _all_builtin_tts_speakers(router)
+    collision = all_builtins.get(clean_name.lower())
+    if collision is not None:
+        _spk, spk_model = collision
         raise HTTPException(
             status_code=422,
-            detail=f"Cannot delete built-in speaker {clean_name!r} on {model!r}",
+            detail=f"Cannot delete built-in speaker {clean_name!r} on {spk_model!r}",
         )
-    _, wav_path, txt_path = _safe_voice_paths(model_dir, clean_name)
-    if not wav_path.is_file():
-        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found on {model!r}")
 
-    wav_path.unlink()
-    if txt_path.is_file():
-        try:
-            txt_path.unlink()
-        except OSError:
-            pass
+    db = get_db(request)
+    existing = await db_get_voice(db, clean_name)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+
+    sha256 = str(existing["sha256"])
+    # Validate target path before mutating DB so symlink refusal leaves DB intact.
+    wav_path_raw = voice_wav_path(sha256)
+    if wav_path_raw.is_symlink() or wav_path_raw.parent.is_symlink() or wav_path_raw.parent.parent.is_symlink():
+        raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
+
+    deleted = await db_delete_voice(db, clean_name)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+
+    voice = deleted["voice"]
+    remaining_refs = int(deleted["remaining_sha256_refs"])
+
+    registry = get_voice_registry(request)
+    await registry.sync_from_db(db)
 
     audio_router = get_audio_router(request)
     if hasattr(audio_router, "invalidate_voice"):
-        await audio_router.invalidate_voice(model_id=model, ref_audio_path=str(wav_path))
+        await audio_router.invalidate_voice(
+            model_id=None, ref_audio_path=str(wav_path_raw.resolve())
+        )
+
+    if remaining_refs == 0:
+        try:
+            await asyncio.to_thread(unlink_voice_wav, sha256)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="voice")
-    logger.info("[AUDIO] Deleted voice %r from %r", clean_name, model)
-    body = VoiceDeleteResponse(deleted=True, model=model, name=clean_name)
+    logger.info("[AUDIO] Deleted voice %r (remaining_sha_refs=%d)", voice["name"], remaining_refs)
+    body = VoiceDeleteResponse(deleted=True, model=model, name=voice["name"])
     return Response(
         content=body.model_dump_json(),
         media_type="application/json",
         headers={"X-Request-ID": request_id},
     )
+
+
+@audio_api_router.delete(
+    "/voices/{model}/{name}",
+    response_model=VoiceDeleteResponse,
+    summary="Delete Named Voice (Model-Scoped Compat)",
+    description=(
+        "Delete a managed named voice (backward-compatible path accepting `{model}`). "
+        "Voices are model-agnostic; deletes the voice globally and evicts cached "
+        "tensors across all loaded TTS models."
+    ),
+)
+async def delete_voice_with_model(model: str, name: str, request: Request):
+    return await _delete_managed_voice(request, name=name, model=model)
+
+
+@audio_api_router.delete(
+    "/voices/{name}",
+    response_model=VoiceDeleteResponse,
+    summary="Delete Named Voice",
+    description=(
+        "Delete a managed named voice globally, unlink its WAV if no other voice "
+        "references the same content hash, and evict cached tensors across all "
+        "loaded TTS models."
+    ),
+)
+async def delete_voice_global(name: str, request: Request):
+    return await _delete_managed_voice(request, name=name, model=None)

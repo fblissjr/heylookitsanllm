@@ -329,8 +329,10 @@ class AudioRouter:
             return False
         return False
 
-    async def invalidate_voice(self, *, model_id: str, ref_audio_path: str) -> bool:
-        """Evict cached voice tensors in the live worker if running (no-op if stopped)."""
+    async def invalidate_voice(
+        self, *, ref_audio_path: str, model_id: Optional[str] = None
+    ) -> bool:
+        """Evict cached voice tensors in the live worker (one model or all loaded models)."""
         if not self.is_running:
             return False
         with self._lock:
@@ -349,7 +351,7 @@ class AudioRouter:
                 removed = int(json.loads(payload.decode("utf-8")).get("removed", 0))
                 logger.debug(
                     "[AUDIO] invalidate_voice(%s, %s) -> removed=%d",
-                    model_id, ref_audio_path, removed,
+                    model_id or "*", ref_audio_path, removed,
                 )
                 return removed > 0
             return False
