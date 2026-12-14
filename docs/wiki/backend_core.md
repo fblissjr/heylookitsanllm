@@ -15,7 +15,7 @@ The entry point [`api.py`](../../src/heylook_llm/api.py) is intended as the **ap
 ```
 Route modules in src/heylook_llm/:
 ├── auth_api.py                  # Browser session sign-in & logout: GET/POST /login, POST /logout
-├── audio_api.py                 # Isolated MLX + CoreAI ANE STT (with stateless WAV acoustics via audio_acoustics.py), streaming PCM16 TTS, and named voices: /v1/audio/{transcriptions,speech,voices}
+├── audio_api.py                 # Isolated MLX + CoreAI ANE STT (with stateless WAV acoustics via audio_acoustics.py), streaming PCM16 TTS, and model-agnostic named voices (`voice_store.py`): /v1/audio/{transcriptions,speech,voices}
 ├── embeddings_api.py            # Multimodal embeddings: POST /v1/embeddings
 ├── messages_api.py              # THE inference wire: POST /v1/messages
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
@@ -31,6 +31,7 @@ Route modules in src/heylook_llm/:
 │                                #                          scan-config)
 │                                #   admin_ops_router    -> /v1/admin         (model-options, ops)
 ├── config_api.py                # Operational settings & JSONL log reader: /v1/admin/config, /v1/admin/config/logs
+├── storage_api.py               # Managed storage inventory & dry-run-default pruning: /v1/admin/storage, /v1/admin/storage/prune
 ├── monitoring_api.py            # /health, /v1/capabilities, /v1/system/metrics,
 │                                # /v1/performance/profile/{time_range}, /v1/cache/clear
 ├── requests_api.py              # Execution cancellation & mid-stream thinking end: DELETE /v1/requests/{id}, POST /v1/requests/{id}/reasoning-end
@@ -42,15 +43,15 @@ Not every route comes from a *_api.py router: `frontend_static.py`
 registers the asset routes, and `api.py` declares one inline route (see above).
 ```
 
-Four routers sit under a `/v1/admin*` prefix -- the three in `admin_api.py` plus the settings router in `config_api.py` -- and all four carry the optional `require_admin_token` second factor, as do the data-clear and cache-clear routes outside that prefix. That second factor is a **no-op unless `HEYLOOK_ADMIN_TOKEN` is set to a non-empty value**; when it is, a request must also present a matching `X-Heylook-Admin-Token` header or get a 401.
+Five routers sit under a `/v1/admin*` prefix -- the three in `admin_api.py`, the settings router in `config_api.py`, and the managed storage router in `storage_api.py` -- and all five carry the optional `require_admin_token` second factor, as do the data-clear and cache-clear routes outside that prefix. That second factor is a **no-op unless `HEYLOOK_ADMIN_TOKEN` is set to a non-empty value**; when it is, a request must also present a matching `X-Heylook-Admin-Token` header or get a 401.
 
 Model *load* is deliberately not behind it -- a generate request already loads and can evict, so the token would be gating nothing.
 
 ### Application Lifespan
 The FastAPI `lifespan` handler coordinates subsystem lifecycle. Note that the `ModelRouter` is **not** built here -- `server.py` constructs it and passes it in on `app.state`. Nothing is warmed *by the lifespan*; a model named with `--model-id` is pre-warmed inside the router's own construction, before the lifespan runs.
 
-1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for MLX STT/TTS models via `audio_worker.py` + `audio_runtime.py`), a [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) (non-evicting child-worker supervisor for co-resident Apple Neural Engine `.aimodel`/`.mlmodelc` speech bundles and standalone CoreML ANE `EmbeddingGemma 2` embedding bundles via `heylook-coreai-worker`), and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, then resolves operational settings and configures the observability spine from them (`apply_runtime_settings`). The startup telemetry record is written *after* that, so it honours the level it just resolved rather than the pre-configure default.
-2. **Shutdown**: `audio_router.shutdown()`, `coreai_router.shutdown()`, and `router.unload_all()` run **first and in their own `try` blocks**. The isolated MLX audio worker (`audio_worker.py`), the Swift `heylook-coreai-worker`, and any gguf `llama-server` subprocess all live in their own process groups (`start_new_session=True`, with parent-death `stdin` EOF guards on the audio/CoreAI workers), which the terminal's Ctrl-C never reaches; ordering teardown ahead of the DB close prevents multi-GB orphans reparented to PID 1. The database connection is closed next, then the snapshot task is cancelled.
+1. **Startup**: attaches an [`AudioRouter`](../../src/heylook_llm/audio_router.py) (non-evicting child-worker supervisor for MLX STT/TTS models via `audio_worker.py` + `audio_runtime.py`), a [`CoreAIRouter`](../../src/heylook_llm/coreai_router.py) (non-evicting child-worker supervisor for co-resident Apple Neural Engine `.aimodel`/`.mlmodelc` speech bundles and standalone CoreML ANE `EmbeddingGemma 2` embedding bundles via `heylook-coreai-worker`), and a `MemoryManager` sharing the router's lifetime, starts the resource-snapshot loop task, opens the SQLite (WAL) connection, hydrates the thread-safe in-memory [`VoiceRegistry`](../../src/heylook_llm/voice_store.py) snapshot from SQLite `voices`, resolves operational settings and configures the observability spine from them (`apply_runtime_settings`), and logs a one-line startup storage disclosure (`format_storage_startup_summary`) covering the database, managed voices, prefix snapshots, and logs. The startup telemetry record is written *after* `apply_runtime_settings`, so it honours the level it just resolved rather than the pre-configure default.
+2. **Shutdown**: `audio_router.shutdown()`, `coreai_router.shutdown()`, and `router.unload_all()` run **first and in their own `try` blocks**. The isolated MLX audio worker (`audio_worker.py`), the Swift `heylook-coreai-worker`, and any gguf `llama-server` subprocess all live in their own process groups (`start_new_session=True`, with parent-death `stdin` EOF guards on the audio/CoreAI workers), which the terminal's Ctrl-C never reaches; ordering teardown ahead of the DB close prevents multi-GB orphans reparented to PID 1. The database connection is closed next (running `PRAGMA wal_checkpoint(TRUNCATE)` outside any transaction and logging a warning if `busy != 0`), then the snapshot task is cancelled.
 
 ---
 
@@ -111,7 +112,8 @@ The conversation set is deliberately **public** while the others are private: th
 To maintain simplicity and prevent migration drift in a local workstation context:
 - Adding a new table uses `CREATE TABLE IF NOT EXISTS`.
 - Modifying existing table structures increments `_SCHEMA_VERSION`, which **drops and recreates** the versioned tables: `message_stats`, `media_blobs`, `messages`, `conversations`, `schema_meta` (startup also drops any retired `notebooks` table and deletes orphaned `owner_kind = 'notebook'` `system_media` rows without wiping conversations or presets).
-- `presets` and `settings` are deliberately **not** in that drop list. They are versionless config -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive operations. Additive preset columns (`external_key`, `seeded_sha256`, `prompt_mode`, plus the partial unique index `idx_presets_external_key`) are applied idempotently at startup via `Store._ensure_preset_columns()` inspecting `PRAGMA table_info(presets)` so existing user presets are never dropped.
+- `presets`, `settings`, and `voices` are deliberately **not** in that drop list. They are versionless config/asset registries -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive schema resets and `POST /v1/data/clear`. Additive preset columns (`external_key`, `seeded_sha256`, `prompt_mode`, plus the partial unique index `idx_presets_external_key`) are applied idempotently at startup via `Store._ensure_preset_columns()` inspecting `PRAGMA table_info(presets)` so existing user presets are never dropped.
+- **Managed voice & cache disk stores (`voice_store.py`, `storage_api.py`):** named TTS voices live in a model-agnostic, content-addressed store under `data/voices/<sha[:2]>/<sha>.wav` (`HEYLOOK_VOICES_DIR`) indexed by SQLite `voices` (`COLLATE NOCASE`, attributed by `owner_app` with stateless upload `acoustics`, bounded by env-overridable `HEYLOOK_MAX_VOICES` and `HEYLOOK_MAX_VOICES_BYTES`), keeping model weight directories read-only. Voice writes, deletes, and live `POST /v1/admin/storage/prune` runs serialize through a per-app `get_voice_io_lock`, and orphan voice pruning enforces a default `orphan_min_age_seconds` grace window plus symlink/containment checks so active uploads and `.tmp` files are never raced. `GET /v1/admin/storage` exposes byte sizes, table counts, voice attribution, and prefix snapshot staleness with zero absolute filesystem paths.
 
 ---
 
