@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.443] - 2026-12-14
+
+The CoreAI worker builds without code-coverage instrumentation (`scripts/build_coreai_worker.py`, `scripts/README.md`, `docs/architecture/sharp_edges.md`).
+- **Cause:** `heylookitsanllm-macos` has a test target, so Xcode's auto-generated package scheme compiled every target of a Release `xcodebuild build` with `-fprofile-instr-generate -fcoverage-mapping`. The staged worker carried `__llvm_prf_*`/`__llvm_cov*` sections and wrote `default.profraw` into its working directory on exit. A one-file package reproduces it with a test target and not without.
+- **Fix:** the build passes `CLANG_COVERAGE_MAPPING=NO` (`-enableCodeCoverage NO` is refused outside `test`; `CLANG_ENABLE_CODE_COVERAGE=NO` has no effect), and the script refuses to stage a binary that still has those sections (`_instrumentation_sections`, via `otool -l`).
+- **Not ours:** the worker's LC_BUILD_VERSION reads `sdk 27.2` under Xcode 27.3 because the Swift link step calls clang without `SDKROOT`; it compiles and links against the 27.3 SDK.
+- **Verification:** a scratch build of `heylookitsanllm-macos@b125720` with the setting has no coverage flags in its log and no instrumentation sections, transcribes the script's silent smoke clip on the ANE with the local parakeet speech bundle, and writes no `default.profraw`; the guard flags the previously installed worker and passes clean binaries (the test package, `libmlx.dylib`). `uv run pytest tests/unit/ tests/contract/` green. Uncovered: `tests/smoke/`, `tests/eval/` (script-only change).
+
 ## [2.0.442] - 2026-12-14
 
 `setup.py` pins the Metal Toolchain download to the Xcode build (`scripts/setup.py`, `scripts/build_mlx.py`, `tests/unit/test_setup.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/architecture/sharp_edges.md`).

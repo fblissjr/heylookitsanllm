@@ -2577,6 +2577,24 @@ offered (and could auto-run) the same bare download; since v2.0.442 it imports
 `build_mlx.metal_toolchain_download_cmd` and pins it to the build of the Xcode
 its fix makes active, or asks for a rerun when that build cannot be read yet.
 
+The CoreAI worker shipped with code-coverage instrumentation (2026-12-14,
+v2.0.443). Checking the post-27.3 rebuild of `heylook-coreai-worker` found
+`__llvm_prf_*` and `__llvm_cov*` sections: every target, dependencies
+included, compiled with `-fprofile-instr-generate -fcoverage-mapping`, and the
+worker wrote `default.profraw` into its cwd on exit (the server runs it in a
+temp work dir it removes, so nothing piled up). No scheme or manifest asked for
+it: `heylookitsanllm-macos` has a test target, and Xcode's auto-generated
+package scheme then builds a plain Release `xcodebuild build` with coverage. A
+one-file package reproduces it with a test target and not without.
+`-enableCodeCoverage NO` is refused outside `test` and
+`CLANG_ENABLE_CODE_COVERAGE=NO` changes nothing; `CLANG_COVERAGE_MAPPING=NO`
+removes it, and `build_coreai_worker.py` now passes it and refuses to stage a
+binary that still has those sections. The same check found the worker's
+LC_BUILD_VERSION reading `sdk 27.2` under Xcode 27.3: the Swift driver's link
+step calls clang without `SDKROOT`, so clang records the deployment target as
+the SDK version. The compile and link used the 27.3 SDK; only the label is
+wrong, and it is not ours to fix.
+
 (v2.0.88) mlx-lm is no longer a dependency: plan W10 moved every MLX model
 onto mlx-vlm's engine. Its streaming detokenizer is vendored, because
 mlx-vlm's BPE one holds space-free text. Samplers come from mlx-vlm's

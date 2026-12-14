@@ -18,6 +18,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,12 @@ def _default_source_dir() -> Path:
 
 def _stamp_path(output: Path) -> Path:
     return output.with_suffix(output.suffix + ".json")
+
+
+def _instrumentation_sections(binary: Path) -> list[str]:
+    """LLVM profiling/coverage sections in ``binary``; empty for a clean build."""
+    out = subprocess.run(["otool", "-l", str(binary)], capture_output=True, text=True, check=True).stdout
+    return sorted(set(re.findall(r"sectname (__llvm_(?:prf|cov)\w*)", out)))
 
 
 def _git_head(repo_dir: Path) -> Optional[str]:
@@ -155,6 +162,13 @@ def _build_and_install(args: argparse.Namespace) -> int:
             str(dd_path),
             "-skipPackagePluginValidation",
             "-skipMacroValidation",
+            # The package has a test target, so Xcode's auto-generated scheme
+            # compiles every target (dependencies too) with code coverage even
+            # for a Release `build`: the worker then carries profiling counters
+            # and writes default.profraw into its cwd on exit.
+            # `-enableCodeCoverage NO` is refused outside `test` and
+            # CLANG_ENABLE_CODE_COVERAGE=NO changes nothing; this is the switch.
+            "CLANG_COVERAGE_MAPPING=NO",
         ]
         print(f"Building heylook-cli ({args.configuration}, CoreAI=1, MLX={env['HEYLOOK_ENABLE_NATIVE_MLX']})...")
         subprocess.run(cmd, cwd=str(source_dir), env=env, check=True)
@@ -162,6 +176,12 @@ def _build_and_install(args: argparse.Namespace) -> int:
         built_bin = dd_path / "Build" / "Products" / args.configuration / "heylook-cli"
         if not built_bin.is_file():
             raise SystemExit(f"Build succeeded but expected binary was not found at {built_bin}")
+        instrumented = _instrumentation_sections(built_bin)
+        if instrumented:
+            raise SystemExit(
+                f"Built binary carries coverage instrumentation ({', '.join(instrumented)}); "
+                "not staging it. Xcode turned coverage on despite CLANG_COVERAGE_MAPPING=NO."
+            )
 
         tmp_target = output.with_name(f".{output.name}.tmp.{os.getpid()}")
         try:
