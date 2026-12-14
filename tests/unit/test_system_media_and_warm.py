@@ -22,11 +22,18 @@ from heylook_llm import db
 from heylook_llm.chat_template_files import template_supports_system_media
 from heylook_llm.config import ChatMessage, MLXModelConfig, ModelConfig
 from heylook_llm.conversation_api import conversation_router
-from heylook_llm.conversation_generate_api import _build_chat_request, _system_media_ids_for_wire
+from heylook_llm.conversation_generate_api import (
+    _build_chat_request,
+    _system_media_ids_for_wire,
+    _system_media_placement,
+)
 from heylook_llm.messages_api import messages_router
 from heylook_llm.preset_api import preset_router
 from heylook_llm.providers.base import CacheReport, GenerationChunk, InvalidGenerationRequest
-from heylook_llm.providers.common.vlm_inputs import render_warm_prompt
+from heylook_llm.providers.common.vlm_inputs import (
+    leading_user_image_prefix_tokens,
+    render_warm_prompt,
+)
 from heylook_llm.providers.mlx_describe import _vision as mlx_describe_vision
 from heylook_llm.providers.mlx_provider import _non_user_image_roles
 from heylook_llm.request_registry import get_request_registry
@@ -531,14 +538,56 @@ async def test_system_media_store_presets_sparse_patch_and_cross_owner_copy(tmp_
         assert isinstance(req_sup.messages[0].content, list)
         assert [p.type for p in req_sup.messages[0].content] == ["text", "image_url"]
 
-        # Non-supporting model drops system image with disclosure and keeps system text
-        assert _system_media_ids_for_wire(conv_full, ["chat", "vision"]) == []
+        # Vision-only model (without native system_media) hoists system images to the
+        # start of the first user turn (keeping role="system" plain text, zero drops).
+        ids_vis = _system_media_ids_for_wire(conv_full, ["chat", "vision"])
+        assert ids_vis == ids_sup
+        vis_rows = [
+            {
+                "role": "user",
+                "content_blocks": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _TINY_PNG_B64_ALT}},
+                    {"type": "text", "text": "Hi"},
+                ],
+            },
+            {"role": "assistant", "content_blocks": [{"type": "text", "text": "Hello"}]},
+            {"role": "user", "content_blocks": [{"type": "text", "text": "Follow up"}]},
+        ]
+        assert _system_media_placement(conv_full, vis_rows, ["chat", "vision"]) == "first_user"
+        dropped_vis = {"images": 0, "audio": 0}
+        req_vis = _build_chat_request(
+            conv_full,
+            vis_rows,
+            ["chat", "vision"],
+            "gemma4-vision",
+            {},
+            continuing=False,
+            dropped=dropped_vis,
+            media={},
+            system_media_blobs=blobs,
+        )
+        assert dropped_vis == {"images": 0, "audio": 0}
+        assert req_vis.messages[0].role == "system"
+        assert req_vis.messages[0].content == "Updated prompt only."
+        # First user turn receives [hoisted_system_image, user_image, "Hi"]
+        assert req_vis.messages[1].role == "user"
+        assert isinstance(req_vis.messages[1].content, list)
+        assert [p.type for p in req_vis.messages[1].content] == ["image_url", "image_url", "text"]
+        assert _TINY_PNG_B64 in req_vis.messages[1].content[0].image_url.url
+        assert _TINY_PNG_B64_ALT in req_vis.messages[1].content[1].image_url.url
+        # Later user turns are untouched
+        assert req_vis.messages[3].role == "user"
+        assert req_vis.messages[3].content == "Follow up"
+
+        # Text-only model drops system image with disclosure and keeps system text
+        assert _system_media_ids_for_wire(conv_full, ["chat"]) == []
+        assert _system_media_placement(conv_full, [{"role": "user", "content_blocks": [{"type": "text", "text": "Hi"}]}], ["chat"]) == "dropped"
         dropped_no = {"images": 0, "audio": 0}
         req_no = _build_chat_request(
             conv_full,
             [{"role": "user", "content_blocks": [{"type": "text", "text": "Hi"}]}],
-            ["chat", "vision"],
-            "qwen3.5",
+            ["chat"],
+            "text-only",
             {},
             continuing=False,
             dropped=dropped_no,
@@ -547,5 +596,93 @@ async def test_system_media_store_presets_sparse_patch_and_cross_owner_copy(tmp_
         assert dropped_no == {"images": 1, "audio": 0}
         assert req_no.messages[0].role == "system"
         assert req_no.messages[0].content == "Updated prompt only."
+
+        # Edge case: vision-only model with no user row yet drops cleanly instead of crashing
+        dropped_nouser = {"images": 0, "audio": 0}
+        assert _system_media_placement(conv_full, [{"role": "assistant", "content_blocks": [{"type": "text", "text": "hi"}]}], ["chat", "vision"]) == "dropped"
+        _build_chat_request(
+            conv_full,
+            [{"role": "assistant", "content_blocks": [{"type": "text", "text": "hi"}]}],
+            ["chat", "vision"],
+            "gemma4-vision",
+            {},
+            continuing=False,
+            dropped=dropped_nouser,
+            media={},
+            system_media_blobs=blobs,
+        )
+        assert dropped_nouser == {"images": 1, "audio": 0}
     finally:
         await store.close()
+
+
+@pytest.mark.unit
+def test_leading_user_image_prefix_tokens_cuts_right_after_hoisted_images():
+    def render(msgs):
+        out = []
+        for m in msgs:
+            role = m["role"]
+            c = m["content"]
+            if isinstance(c, list):
+                body = "".join("<IMG>" if p["type"] == "image" else p["text"] for p in c)
+            else:
+                body = c
+            out.append(f"<{role}>{body}</{role}>")
+        return "".join(out)
+
+    vocab = {"<system>": 1, "You": 2, "help": 3, "</system>": 4, "<user>": 5, "<IMG>": 6, "a": 7, "b": 8, "</user>": 9}
+
+    def tokenize(text):
+        # Tokenize by matching vocab keys left-to-right
+        ids = []
+        i = 0
+        while i < len(text):
+            for k, v in vocab.items():
+                if text.startswith(k, i):
+                    ids.append(v)
+                    i += len(k)
+                    break
+            else:
+                i += 1
+        return ids
+
+    prefix = leading_user_image_prefix_tokens("You help", 2, render, tokenize)
+    # Must include full system message + <user> + both <IMG> tokens, stopping right before user text ("a"/"b")
+    assert prefix == [1, 2, 3, 4, 5, 6, 6]
+    # Works without a system prompt too
+    prefix_nosys = leading_user_image_prefix_tokens(None, 1, render, tokenize)
+    assert prefix_nosys == [5, 6]
+    assert leading_user_image_prefix_tokens("You help", 0, render, tokenize) is None
+
+
+@pytest.mark.unit
+def test_multiturn_hoisted_first_user_image_stays_on_turn_one():
+    """mlx_vlm.prompt_utils.apply_chat_template must preserve explicit Turn-1
+    hoisted image blocks on Turn 1 across multi-turn conversations (never
+    relocating them onto the latest user turn)."""
+    from mlx_vlm.prompt_utils import apply_chat_template
+
+    messages = [
+        {"role": "system", "content": "Be terse."},
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Turn 1"}]},
+        {"role": "assistant", "content": "Reply 1"},
+        {"role": "user", "content": "Turn 2"},
+    ]
+    formatted = apply_chat_template(
+        processor=None,
+        config={"model_type": "gemma4"},
+        prompt=messages,
+        num_images=1,
+        return_messages=True,
+    )
+    assert len(formatted) == 4
+    # Turn 1 user message keeps the image block
+    turn1_content = formatted[1]["content"]
+    assert isinstance(turn1_content, list)
+    assert sum(1 for item in turn1_content if isinstance(item, dict) and item.get("type") == "image") == 1
+    # Turn 2 user message has NO relocated image block
+    turn2_content = formatted[3]["content"]
+    if isinstance(turn2_content, list):
+        assert not any(isinstance(item, dict) and item.get("type") == "image" for item in turn2_content)
+    else:
+        assert "<image>" not in str(turn2_content)

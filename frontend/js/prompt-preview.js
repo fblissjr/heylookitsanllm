@@ -75,6 +75,11 @@ export function paintPromptPreview(host, body, onClose, { stagedMedia } = {}) {
       + `${body.provider === 'mlx' ? 'MLX renders the text template only' : 'this engine has no text render for media'}.`,
     ]));
   }
+  if (body.system_media_placement === 'first_user') {
+    children.push(createEl('div', { class: 'prompt-preview__note muted small', role: 'note' }, [
+      'System prompt images are placed at the start of the first message for this model.',
+    ]));
+  }
   // Media the model will NOT receive is a different statement, and stays one.
   const dropped = body.dropped_media ?? {};
   const lost = [

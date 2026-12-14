@@ -119,6 +119,36 @@ def system_prefix_tokens(system_content: str | list, render, tokenize) -> list[i
     return list(a[:n]) or None
 
 
+def leading_user_image_prefix_tokens(
+    system_content: str | None,
+    num_images: int,
+    render,
+    tokenize,
+) -> list[int] | None:
+    """Tokens shared by any conversation opening with ``system_content`` (if any)
+    and ``num_images`` leading images on the first user turn (e.g. hoisted
+    ``system_media`` on vision models without native system-role media).
+
+    Uses the same two-word diff as ``system_prefix_tokens`` so a second chat
+    reusing the same preset + reference image(s) restores past the image tokens.
+    """
+    if num_images <= 0:
+        return None
+    head = [{"role": "system", "content": system_content}] if system_content else []
+    img_blocks = [{"type": "image"} for _ in range(num_images)]
+    renders = [
+        render([*head, {"role": "user", "content": [*img_blocks, {"type": "text", "text": word}]}])
+        for word in ("a", "b")
+    ]
+    a, b = (tokenize(r) for r in renders)
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return list(a[:n]) or None
+
+
 def carry_message_extras(source: list, rebuilt: list) -> list:
     """``rebuilt`` (mlx-vlm's per-model message shapes) with every key of
     the matching ``source`` message it lacks put back.

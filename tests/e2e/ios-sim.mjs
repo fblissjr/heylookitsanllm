@@ -68,11 +68,11 @@
 // under the OS temp dir; the paths are printed.
 //
 // Config: IOS_SIM_BASE (default http://127.0.0.1:8000), IOS_SIM_DEVICE (default
-// "iPhone 15 Pro" -- the newest available iOS runtime carrying that name wins;
-// no 17 Pro exists in the simulator list, safe-area sizes differ by a few
-// points), IOS_SIM_UDID (bypass the name lookup), IOS_SIM_PORT (safaridriver
-// port, default 4445), IOS_SIM_SHOTS (screenshot dir), IOS_SIM_KEEP (set to
-// leave the simulator booted afterwards).
+// "iPhone 17 Pro" -- the newest available iOS runtime carrying that name wins;
+// override if your Xcode runtime only lists an older model), IOS_SIM_UDID (or
+// IOS_DEVICE_UDID when IOS_REAL_DEVICE=1), IOS_SIM_PORT (safaridriver port,
+// default 4445), IOS_SIM_SHOTS (screenshot dir), IOS_SIM_KEEP (set to leave the
+// simulator booted afterwards).
 
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -82,7 +82,7 @@ import path from 'node:path';
 import { Suite, printSummary, assert, waitFor, sleep, skip } from './lib/harness.mjs';
 
 const BASE = process.env.IOS_SIM_BASE || 'http://127.0.0.1:8000';
-const DEVICE = process.env.IOS_SIM_DEVICE || 'iPhone 15 Pro';
+const DEVICE = process.env.IOS_SIM_DEVICE || 'iPhone 17 Pro';
 // The Simulator under safaridriver focuses a field but never raises the
 // software keyboard (measured 2026-09-06: Element Send Keys sets
 // document.activeElement to TEXTAREA and visualViewport stays full height).
@@ -169,22 +169,23 @@ class Driver {
     return json.value;
   }
 
-  async newSession(udid) {
+  async newSession(udid, { useSimulator = true } = {}) {
     try {
+      const alwaysMatch = {
+        platformName: 'iOS',
+        'safari:useSimulator': useSimulator,
+        ...(udid ? { 'safari:deviceUDID': udid } : {}),
+      };
       const v = await this.call('POST', '/session', {
-        capabilities: {
-          alwaysMatch: {
-            platformName: 'iOS',
-            'safari:useSimulator': true,
-            'safari:deviceUDID': udid,
-          },
-        },
+        capabilities: { alwaysMatch },
       });
       this.sid = v.sessionId;
     } catch (err) {
+      const targetHint = useSimulator
+        ? 'in the simulator turn on Settings > Safari > Advanced > Remote Automation (once per device)'
+        : 'on the USB-connected iPhone turn on Settings > Apps > Safari > Advanced > Web Inspector & Remote Automation';
       throw new Error(`${err.message}\n\n` +
-        'If this names authorization or automation: run `safaridriver --enable` on the Mac (once), and in the\n' +
-        'simulator turn on Settings > Safari > Advanced > Remote Automation (once per device), then retry.');
+        `If this names authorization or automation: run \`safaridriver --enable\` on the Mac (once), and ${targetHint}, then retry.`);
     }
   }
 
@@ -247,8 +248,14 @@ function describe(label, m) {
 
 async function main() {
   fs.mkdirSync(SHOTS, { recursive: true });
-  const udid = findDeviceUdid();
-  bootSimulator(udid);
+  const udid = REAL_DEVICE
+    ? (process.env.IOS_DEVICE_UDID || process.env.IOS_SIM_UDID || null)
+    : findDeviceUdid();
+  if (REAL_DEVICE) {
+    console.log(`[ios] targeting physical iOS device${udid ? ` ${udid}` : ' (first USB device)'}`);
+  } else {
+    bootSimulator(udid);
+  }
   const driverProc = await startDriver();
   const d = new Driver(PORT);
   const suite = new Suite('ios-sim');
@@ -256,9 +263,12 @@ async function main() {
   let after = null;
 
   try {
-    await suite.check('a WebDriver session opens on the simulator', async () => {
-      await d.newSession(udid);
-    });
+    await suite.check(
+      REAL_DEVICE ? 'a WebDriver session opens on the iOS device' : 'a WebDriver session opens on the simulator',
+      async () => {
+        await d.newSession(udid, { useSimulator: !REAL_DEVICE });
+      },
+    );
     if (!d.sid) throw new Error('no session -- nothing below can run');
 
     await suite.check('the chat page loads with its composer', async () => {
@@ -326,7 +336,7 @@ async function main() {
   } finally {
     await d.quit();
     driverProc.kill('SIGTERM');
-    if (!KEEP) { try { simctl('shutdown', udid); } catch { /* already down */ } }
+    if (!REAL_DEVICE && !KEEP && udid) { try { simctl('shutdown', udid); } catch { /* already down */ } }
   }
 
   const failed = printSummary([suite]);

@@ -15,7 +15,7 @@ One sentence: **mobile-first, warm-minimal, zero-build applet platform for one p
 - **macOS 27.x — Google Chrome** — **secondary surface**
 
 **Zero polyfills. Zero build step. Zero framework.**
-- Native platform primitives are used directly without third-party polyfill packages: `<dialog>` (`closedby="any"`), `[popover="auto"|"manual"]`, Invoker Commands (`commandfor`, `command`), CSS Anchor Positioning (`anchor()`, `position-area`, `position-try-fallbacks`), Container Queries (`container-type: inline-size`), CSS Cascade Layers (`@layer`), CSS `@scope`, native nesting, `:has()`, `light-dark()`, OKLCH, Same-Document View Transitions (`document.startViewTransition()`), Scroll-Driven Animations (`animation-timeline: scroll()` / `view()`), CSS Scroll-Snap, Navigation API, `inert`, `@starting-style`, and `transition-behavior: allow-discrete`.
+- Native platform primitives are used directly without third-party polyfill packages: `<dialog>` (`closedby="any"` with lightweight Safari backdrop-click fallback), `[popover="auto"|"manual"]`, CSS Anchor Positioning (`anchor()`, `position-area`, `position-try-fallbacks`), Container Queries (`container-type: inline-size`), CSS Cascade Layers (`@layer`), CSS `@scope`, native nesting, `:has()`, `light-dark()`, OKLCH, Same-Document View Transitions (`document.startViewTransition()`), Scroll-Driven Animations (`animation-timeline: scroll()` / `view()`), CSS Scroll-Snap, `inert`, `@starting-style`, and `transition-behavior: allow-discrete`. Routing stays on native hash URLs (`#/applet`).
 - Only use lightweight inline feature-detection (<= 20 lines, zero dependencies) where WebKit still diverges from Chromium (e.g. `onscrollsnapchange` -> `IntersectionObserver`, `scroll-initial-target` -> 2-rAF snap init).
 - External JS dependencies remain strictly minimal and vendored under `frontend/js/vendor/` (`marked`, `DOMPurify`), pinned by `vendor.json`.
 - If a future experimental applet truly requires a compiled third-party library (e.g. WebGL/graph engine), that single applet may ship a pre-built ES module inside `frontend/applets/<id>/` while the shell and core remain 100% zero-build vanilla JS.
@@ -165,7 +165,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 2. **`core/server.js`:** Single `EventTarget`-backed reactive cache for `/v1/models`, `/v1/admin/models` residency, auth session state, and active GPU generation ownership across applets. Invalidates cleanly on `onResume` without polling.
 3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned `SettingsBag`** (no module-global singleton cache). Accepts `{ bag, caps, scope, modelDefaults, samplerDefaults, samplerSources, thinking, requestFields, disabled, idPrefix }` so `Chat` and `Loom` can mount identical capability-gated sampler and thinking controls simultaneously without colliding (`Presets` builds its own model-agnostic inline knob editor directly from `PARAM_META`).
 4. **`js/storage.js`:** Single sanctioned module for `localStorage` and `indexedDB` (enforced by `tests/unit/test_frontend_storage_guard.py`), backed by `STORAGE_REGISTRY` with startup retirement sweeps.
-5. **Native UI before Custom Elements:** Use native `<button>`, `<dialog>`, `[popover]`, `<details>`, and CSS Anchor Positioning first. Introduce lightweight Custom Elements (`<hl-*>`, `attachShadow({ mode: 'open' })` or light DOM) only when an interactive widget with encapsulated state is reused across 3+ applets (e.g. `<hl-model-picker>`, `<hl-markdown-stream>`).
+5. **Native UI & plain ES modules:** Use native `<button>`, `<dialog>`, `[popover]`, `<details>`, and CSS Anchor Positioning directly from plain ES module factories under `frontend/core/` and `frontend/js/`—no custom-element or shadow-DOM boilerplate required.
 
 ---
 
@@ -185,7 +185,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 - **Ephemeral-by-default persistence & trust contract:**
   - External inference API calls never persist data.
   - Chat conversations and Presets persist in `data/conversations.db`; Chat TTS playback and STT mic recordings are strictly ephemeral and never persisted.
-  - Loom weaves, Audio clips, and Embeddings start as ephemeral scratchpads and only write to disk/SQLite (`data/loom.db`, saved `voices`, Anatomy captures) on an explicit, visibly badged user save action (`Scratchpad` vs. `Saved`).
+  - Saved Audio voices (`POST /v1/audio/voices`) and Anatomy captures persist only on explicit user action. Loom weaves and Embeddings scratchpads stay ephemeral in memory today; opt-in `data/loom.db` persistence with explicit `Scratchpad` vs. `Saved` badges is planned for Track 2.
 
 ---
 

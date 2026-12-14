@@ -146,7 +146,7 @@ export function createPromptSection(ctx, adapter) {
     if (!hasMediaAdapter || !files?.length || adapter.owner() !== builtFor) return;
     const canAttach = adapter.canAttachMedia ? Boolean(adapter.canAttachMedia()) : true;
     if (!canAttach) {
-      adapter.onStatus?.('Selected model does not support system images.', true);
+      adapter.onStatus?.('Selected model cannot read images.', true);
       return;
     }
     const existing = adapter.getMedia() ?? [];
@@ -201,10 +201,14 @@ export function createPromptSection(ctx, adapter) {
     }));
 
     const unsupported = blocks.length > 0 && !canAttach;
-    mediaNoteEl.hidden = !unsupported;
+    const placement = adapter.mediaPlacement ? adapter.mediaPlacement() : 'native';
+    const hoisted = blocks.length > 0 && canAttach && placement === 'first_user';
+    mediaNoteEl.hidden = !unsupported && !hoisted;
     mediaNoteEl.textContent = unsupported
-      ? 'Selected model does not support system images — these attachments will be omitted until you switch to a supporting model.'
-      : '';
+      ? 'Selected model cannot read images — these attachments will be omitted until you switch to a vision model.'
+      : hoisted
+        ? 'Sent at the start of the first message for this model.'
+        : '';
   }
 
   if (hasMediaAdapter) {

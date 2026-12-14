@@ -925,9 +925,9 @@ function switchWarnings(ctx, to) {
   const audio = count('audio');
   const video = count('video');
   const sysImages = s.systemMedia?.length ?? 0;
-  if (sysImages && !caps.includes('system_media')) {
+  if (sysImages && !caps.includes('system_media') && !caps.includes('vision')) {
     lines.push(`This conversation has ${sysImages} system prompt image${sysImages === 1 ? '' : 's'}. `
-      + 'They will be dropped from every request to this model — its template does not support system media.');
+      + 'They will be dropped from every request to this model — it cannot read images.');
   }
   if (images && !caps.includes('vision')) {
     lines.push(`This conversation has ${images} image${images === 1 ? '' : 's'}. `
@@ -1193,7 +1193,16 @@ function buildPromptSection(ctx) {
     persist: (v, id, opts) => putSystemPrompt(ctx, id, v, opts),
     getMedia: () => s.systemMedia,
     setMedia: (blocks, id) => setSystemMedia(ctx, blocks, id),
-    canAttachMedia: () => currentCaps(ctx).includes('system_media'),
+    canAttachMedia: () => {
+      const caps = currentCaps(ctx);
+      return caps.includes('system_media') || caps.includes('vision');
+    },
+    mediaPlacement: () => {
+      const caps = currentCaps(ctx);
+      if (caps.includes('system_media')) return 'native';
+      if (caps.includes('vision')) return 'first_user';
+      return 'none';
+    },
     getVision: () => currentVisionGeometry(ctx),
     getImageBudget: () => currentBudgetTokens(ctx),
     onStatus: (text, isError) => showStatus(ctx, text, isError),

@@ -295,6 +295,12 @@ class PromptPreviewResponse(BaseModel):
                     "this: a preview silently missing the picture reads as "
                     "'no image will be sent'.")
     char_count: int = 0
+    system_media_placement: Literal["native", "first_user", "dropped"] | None = Field(
+        default=None,
+        description="Where conversation system_media was placed: 'native' (system turn), "
+                    "'first_user' (hoisted to start of first user turn), 'dropped' (model lacks "
+                    "vision or no user turn exists), or null when no system_media is present.",
+    )
 
 
 # The ONE media-type -> capability mapping. Both the prefetch filter
@@ -413,9 +419,28 @@ def _wire_content(blocks: list[dict], caps: list[str], dropped: dict,
     return parts if parts else "\n".join(text_parts)
 
 
+def _system_media_placement(
+    conv: dict,
+    rows: list[dict],
+    caps: list[str],
+) -> Literal["native", "first_user", "dropped"] | None:
+    """How conversation system_media will be wired for this model and row list."""
+    sys_media = [
+        b for b in (conv.get("system_media") or [])
+        if isinstance(b, dict) and b.get("type") == "image"
+    ]
+    if not sys_media:
+        return None
+    if "system_media" in caps:
+        return "native"
+    if "vision" in caps and any(r.get("role") == "user" for r in rows):
+        return "first_user"
+    return "dropped"
+
+
 def _system_media_ids_for_wire(conv: dict, caps: list[str]) -> list[str]:
-    """System-media blob ids needed on the wire (only when model supports system_media)."""
-    if "system_media" not in caps:
+    """System-media blob ids needed on the wire (native system_media OR vision first_user hoist)."""
+    if "system_media" not in caps and "vision" not in caps:
         return []
     ids = []
     for b in conv.get("system_media") or []:
@@ -434,25 +459,36 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
     messages: list[ChatMessage] = []
     sys_prompt = conv.get("system_prompt")
     sys_media = conv.get("system_media") or []
-    if sys_media:
-        if "system_media" in caps:
-            sys_blocks: list[dict] = []
-            if sys_prompt:
-                sys_blocks.append({"type": "text", "text": sys_prompt})
-            sys_blocks.extend(sys_media)
-            messages.append(ChatMessage(
-                role="system",
-                content=cast(
-                    "str | list",
-                    _wire_content(sys_blocks, caps, dropped, system_media_blobs or {}),
-                ),
-            ))
-        else:
-            dropped["images"] += sum(1 for b in sys_media if b.get("type") == "image")
-            if sys_prompt:
-                messages.append(ChatMessage(role="system", content=sys_prompt))
+    placement = _system_media_placement(conv, rows, caps)
+    hoisted_sys_media: list[dict] = []
+    if placement == "native":
+        sys_blocks: list[dict] = []
+        if sys_prompt:
+            sys_blocks.append({"type": "text", "text": sys_prompt})
+        sys_blocks.extend(sys_media)
+        messages.append(ChatMessage(
+            role="system",
+            content=cast(
+                "str | list",
+                _wire_content(sys_blocks, caps, dropped, system_media_blobs or {}),
+            ),
+        ))
+    elif placement == "first_user":
+        hoisted_sys_media = [
+            b for b in sys_media if isinstance(b, dict) and b.get("type") == "image"
+        ]
+        if sys_prompt:
+            messages.append(ChatMessage(role="system", content=sys_prompt))
+    elif placement == "dropped":
+        dropped["images"] += sum(
+            1 for b in sys_media if isinstance(b, dict) and b.get("type") == "image"
+        )
+        if sys_prompt:
+            messages.append(ChatMessage(role="system", content=sys_prompt))
     elif sys_prompt:
         messages.append(ChatMessage(role="system", content=sys_prompt))
+
+    hoisted_used = False
     for row in rows:
         # cast: pydantic validates the dict parts into ContentPart at
         # construction (same shape converters.to_chat_request builds).
@@ -461,9 +497,25 @@ def _build_chat_request(conv: dict, rows: list[dict], caps: list[str],
         # by default, gemma-4 only the last), and a `continue` from a reply
         # stopped mid-thought resumes INSIDE the block instead of restarting
         # it -- before this the column never reached the wire at all.
+        if hoisted_sys_media and not hoisted_used and row["role"] == "user":
+            hoisted_used = True
+            hoisted_parts = _wire_content(
+                hoisted_sys_media, caps, dropped, system_media_blobs or {}
+            )
+            row_parts = _wire_content(row.get("content_blocks") or [], caps, dropped, media)
+            combined_parts: list[dict] = []
+            if isinstance(hoisted_parts, list):
+                combined_parts.extend(hoisted_parts)
+            if isinstance(row_parts, list):
+                combined_parts.extend(row_parts)
+            elif isinstance(row_parts, str) and row_parts:
+                combined_parts.append({"type": "text", "text": row_parts})
+            wire_content: str | list = combined_parts
+        else:
+            wire_content = _wire_content(row.get("content_blocks") or [], caps, dropped, media)
         messages.append(ChatMessage(
             role=row["role"],
-            content=cast("str | list", _wire_content(row.get("content_blocks") or [], caps, dropped, media)),
+            content=cast("str | list", wire_content),
             thinking=(row.get("thinking") or None) if row["role"] == "assistant" else None,
         ))
 
@@ -701,12 +753,13 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         # Built from the REQUEST the provider was handed (post-strip), so the
         # parser starts in the state the engine's prompt is in.
         make_parser = parser_factory_for(provider, chat_request)
+        sys_placement = _system_media_placement(conv, prompt_rows, caps)
         perf_ctx = {"request_start_time": request_start_time,
                     "provider_get_ms": provider_get_ms,
                     "had_images": any(
                         b.get("type") in ("image", "video")
                         for r in prompt_rows for b in (r.get("content_blocks") or []))
-                    or bool("system_media" in caps and conv.get("system_media"))}
+                    or sys_placement in ("native", "first_user")}
 
         # The stream generator's finally owns the _ACTIVE release -- but a
         # generator that is CANCELLED before its first step runs no code at
@@ -907,6 +960,7 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
         continuation=(None if continue_row is None
                       else "thinking" if chat_request.resumes_thinking() else "content"),
         dropped_media=dropped, unrendered_media=unrendered, char_count=len(prompt),
+        system_media_placement=_system_media_placement(conv, prompt_rows, caps),
         markers=sorted((t for t in provider.added_tokens() if t in prompt),
                        key=lambda t: (-len(t), t)),
     )

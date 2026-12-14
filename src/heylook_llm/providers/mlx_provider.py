@@ -829,6 +829,90 @@ def _system_prefixes(
     return [cache[ck]] if cache[ck] else []
 
 
+def _leading_user_image_prefixes(
+    cache: dict,
+    request: ChatRequest,
+    key: tuple,
+    render,
+    processor,
+    *,
+    images: list | None,
+    image_keys: tuple[str, ...],
+    image_token_index: int | None = None,
+) -> list[list[int]]:
+    """Extra APC checkpoint right after leading image blocks on the first user
+    turn (e.g. hoisted ``system_media`` on vision models without native
+    ``system_media``). Lets a second conversation sharing the same preset +
+    reference image(s) skip both vision encoding and visual token prefill."""
+    messages = request.messages
+    if not messages or not images:
+        return []
+    sys_text: str | None = None
+    first_user_idx = 0
+    if messages[0].role == "system":
+        if isinstance(messages[0].content, list) and any(
+            getattr(p, "type", None) == "image_url" for p in messages[0].content
+        ):
+            return []  # native system_media already checkpointed by _system_prefixes
+        sys_text = (
+            messages[0].content
+            if isinstance(messages[0].content, str)
+            else " ".join(
+                getattr(p, "text", "")
+                for p in messages[0].content
+                if getattr(p, "type", None) == "text"
+            )
+        )
+        first_user_idx = 1
+    if len(messages) <= first_user_idx or messages[first_user_idx].role != "user":
+        return []
+    first_content = messages[first_user_idx].content
+    if not isinstance(first_content, list):
+        return []
+    n_lead = 0
+    for p in first_content:
+        if getattr(p, "type", None) == "image_url":
+            n_lead += 1
+        else:
+            break
+    if n_lead <= 0 or len(images) < n_lead:
+        return []
+    lead_images = images[:n_lead]
+    lead_keys = (
+        image_keys[:n_lead]
+        if len(image_keys) >= n_lead
+        else tuple((getattr(im, "size", None), getattr(im, "mode", None)) for im in lead_images)
+    )
+    ck = ("first_user_images", sys_text, n_lead, lead_keys, key)
+    if ck not in cache:
+        from .common.vlm_inputs import leading_user_image_prefix_tokens
+
+        def tokenize(prompt):
+            if not isinstance(prompt, str):
+                return list(prompt)
+            ids = vlm_prepare_inputs(
+                processor,
+                images=lead_images,
+                prompts=prompt,
+                image_token_index=image_token_index,
+            )["input_ids"]
+            return ids.reshape(-1).tolist()
+
+        try:
+            cache[ck] = leading_user_image_prefix_tokens(
+                sys_text,
+                n_lead,
+                lambda msgs: render(msgs, n_lead),
+                tokenize,
+            )
+        except Exception as e:  # noqa: BLE001 - reuse hint only, never breaks generation
+            logging.info(f"Leading user-image checkpoint not derived: {e}")
+            cache[ck] = None
+        while len(cache) > 16:
+            cache.pop(next(iter(cache)))
+    return [cache[ck]] if cache[ck] else []
+
+
 def _has_audio_parts(messages) -> bool:
     """True if any message carries an input_audio content part.
 
@@ -1072,6 +1156,20 @@ class VLMVisionStrategy:
             system_image_keys=sys_img_keys,
             image_token_index=image_token_index,
         )
+        if not n_sys_images and images:
+            shared = shared + _leading_user_image_prefixes(
+                self._system_prefixes,
+                request,
+                (enable_thinking, reasoning_effort),
+                lambda msgs, n_img: vlm_apply_chat_template(
+                    processor, model.config, msgs, num_images=n_img,
+                    enable_thinking=enable_thinking, depth=depth,
+                    model_id=self.model_id),
+                processor,
+                images=images,
+                image_keys=tuple(embed_extras.get("_per_image_keys", ())),
+                image_token_index=image_token_index,
+            )
         yield from vlm_engine.generate(
             model=model, processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),

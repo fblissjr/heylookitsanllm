@@ -316,6 +316,17 @@ class PresetResolveResponse(BaseModel):
         default_factory=list,
         description="Final composed system_media image blocks (empty if dropped for model capability).",
     )
+    system_media_placement: Literal["native", "first_user", "dropped"] | None = Field(
+        default=None,
+        description=(
+            "Where resolved_system_media is placed for this model: 'native' (inside "
+            "messages_payload['system'] when model has system_media), 'first_user' "
+            "(vision model without native system_media — messages_payload['system'] "
+            "stays plain text and callers/conversation generate hoist resolved_system_media "
+            "to the start of the first user turn), 'dropped' (model lacks vision), or null "
+            "when no system media is present."
+        ),
+    )
     resolved_params: dict[str, Any] = Field(
         default_factory=dict,
         description="Model-filtered sampler parameters in internal SamplerParams spellings (1:1 with messages_payload).",
@@ -533,15 +544,21 @@ async def _resolve_presets_for_model(
             raw_media_entries.append((pid, block))
 
     resolved_media_blocks: list[dict[str, Any]] = []
+    system_media_placement: Literal["native", "first_user", "dropped"] | None = None
     if raw_media_entries:
-        if "system_media" not in caps:
+        if "system_media" in caps:
+            system_media_placement = "native"
+        elif "vision" in caps:
+            system_media_placement = "first_user"
+        else:
+            system_media_placement = "dropped"
             dropped.append(
                 DroppedResolutionItem(
                     key="system_media",
-                    reason=f"model '{model_id}' lacks system_media capability",
+                    reason=f"model '{model_id}' lacks vision capability",
                 )
             )
-        else:
+        if system_media_placement in ("native", "first_user"):
             blobs_by_preset: dict[str, dict[str, tuple[str, bytes]]] = {}
             needed_by_preset: dict[str, list[str]] = {}
             for pid, block in raw_media_entries:
@@ -610,7 +627,7 @@ async def _resolve_presets_for_model(
     #    incompatible knobs with explicit reasons.
     payload: dict[str, Any] = {"model": model_id}
     resolved_params: dict[str, Any] = {}
-    if resolved_media_blocks:
+    if resolved_media_blocks and system_media_placement == "native":
         sys_blocks: list[dict[str, Any]] = []
         if composed_prompt is not None:
             sys_blocks.append({"type": "text", "text": composed_prompt})
@@ -726,6 +743,7 @@ async def _resolve_presets_for_model(
         messages_payload=payload,
         resolved_system_prompt=composed_prompt,
         resolved_system_media=resolved_media_blocks,
+        system_media_placement=system_media_placement,
         resolved_params=resolved_params,
         resolved_presets=resolved_refs,
         dropped=dropped,

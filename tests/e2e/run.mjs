@@ -1448,9 +1448,15 @@ async function main() {
         assert(uiState.chip.includes('+1 img'), `expected chip to mention +1 img, got ${uiState.chip}`);
         const models = (await api('GET', '/v1/models')).data ?? [];
         const activeRow = models.find((m) => m.id === MODEL);
-        if (!activeRow?.capabilities?.includes('system_media')) {
-          assert(uiState.noteVisible && uiState.noteText.includes('does not support system images'),
-            `expected unsupported disclosure note, got ${JSON.stringify(uiState)}`);
+        const caps = activeRow?.capabilities ?? [];
+        if (!caps.includes('system_media')) {
+          if (caps.includes('vision')) {
+            assert(uiState.noteVisible && uiState.noteText.includes('start of the first message'),
+              `expected first-user placement note, got ${JSON.stringify(uiState)}`);
+          } else {
+            assert(uiState.noteVisible && uiState.noteText.includes('cannot read images'),
+              `expected unsupported disclosure note, got ${JSON.stringify(uiState)}`);
+          }
         }
 
         // Remove thumbnail from drawer and confirm server clears system_media
@@ -1559,7 +1565,7 @@ async function main() {
         const models = (await api('GET', '/v1/models')).data ?? [];
         const activeRow = models.find((m) => m.id === MODEL);
 
-        if (activeRow?.capabilities?.includes('system_media')) {
+        if (activeRow?.capabilities?.includes('system_media') || activeRow?.capabilities?.includes('vision')) {
           await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
           await page.waitFor(() => Boolean(document.querySelector('.sysprompt-input')), 'drawer sysprompt-input');
           await page.js((b64) => {

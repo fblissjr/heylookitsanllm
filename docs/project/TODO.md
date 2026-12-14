@@ -2,7 +2,7 @@
 
 Cross-session task backlog organized by priority.
 
-*Last reviewed: 2026-12-09 (addendum & stale-item sweep at v2.0.365; prior full triage 2026-10-30 through v2.0.221 and 2026-09-25 through v2.0.154). Every section was classed done, obsolete, open or mixed with evidence (`internal/claude/todo_triage.md`); the done and obsolete ones moved verbatim to `internal/archive/todo_closed_2026-09-25.md`. Mixed sections stay whole: their checked-off items are history kept beside the open ones.*
+*Last reviewed: 2026-12-14 (stale-item cleanup at v2.0.436+; prior sweeps at v2.0.365, v2.0.221, and v2.0.154). Every section was classed done, obsolete, open or mixed with evidence (`internal/claude/todo_triage.md`); the done and obsolete ones moved verbatim to `internal/archive/todo_closed_2026-09-25.md`. Mixed sections stay whole: their checked-off items are history kept beside the open ones.*
 
 Sections dated 2026-10-05 and earlier, and the P2/P3 lists, moved unchanged
 to [BACKLOG.md](./BACKLOG.md) on 2026-12-11. A reference elsewhere to an item
@@ -24,7 +24,7 @@ to [BACKLOG.md](./BACKLOG.md) on 2026-12-11. A reference elsewhere to an item
 
 - [ ] **Step 2b -- `Qwen4 -> Qwen3-TTS` clause-onset prosody ridge probe (parked after `v2.0.353` / `v2.0.358`).** Decoupled from Step 2a's LLM-agnostic `prosody` / `prosody_end` wire controls on `POST /v1/audio/speech`. Revisit only if live `talking-head` sessions expose an expressive gap that explicit mood tags, intra-clause trajectories, and X-Ray sliders cannot bridge. Constraints if built: tap **non-thinking** clause-onset residuals rather than post-`</think>`, target the 8 post-prefix `prosody_axes` floats via a tiny linear/ridge probe so `TalkerPrefixCache` stays hot and wire values remain inspectable, and pre-dump Qwen4 activations offline rather than co-loading Qwen4 + TTS during probe fitting.
 - [ ] **Step 3 Tier-2 -- Audio Conformer -> Qwen4 soft-token projector (parked after `v2.0.363`).** Skipped in favor of Tier-1: zero-Metal-contention CoreAI ANE STT running in parallel with Metal `POST /v1/cache/warm`, paired with stateless physical `acoustics` on `POST /v1/audio/transcriptions`. Feeding raw audio soft-tokens into Qwen4 on Metal would serialize STT behind Metal prefill, expand per-turn KV length, and risk ASR regressions on names and accents; revisit only if native omni-audio weights land upstream in `mlx-vlm`.
-- [ ] **Standalone `heylookitsanllm-macos` HTTP server & SwiftUI parity beyond `v2.0.251` (parked while Python `heylookllm` is primary host).** `heylook-coreai-worker` is in lockstep with `v2.0.364` for ANE STT, ANE `EmbeddingGemma 2`, and `video_windows.stride`, whereas the standalone Swift HTTP server/UI in `heylookitsanllm-macos` does not yet mirror `/v1/audio/speech` `Qwen3-TTS` prosody/voices, standalone Swift `acoustics`, or `/v1/cache/warm` + video blocks; only needed if serving directly from the standalone Swift app.
+- [ ] **Standalone `heylookitsanllm-macos` HTTP server & SwiftUI parity beyond `v2.0.251` (parked while Python `heylookllm` is primary host).** `heylook-coreai-worker` is in lockstep with `v2.0.372`+ for ANE STT, multi-bucket ANE `EmbeddingGemma 2`, and `video_windows.stride`, whereas the standalone Swift HTTP server/UI in `heylookitsanllm-macos` does not yet mirror `/v1/audio/speech` `Qwen3-TTS` prosody/voices, standalone Swift `acoustics`, or `/v1/cache/warm` + video blocks; only needed if serving directly from the standalone Swift app.
 
 ## From the 2026-12-05 Qwen4 bring-up (v2.0.300)
 
@@ -119,16 +119,14 @@ Summary of what shipped for converted Gemma 4 Dense (`31B-it`) + MoE (`26B-A4B-i
   - Remaining: Scroller ownership check on Safari 27 + off-grid spacing/radius sweep for Step 7 (Graphite palette evaluation).
 - [x] **4.3 Phase 5 CSS/DOM paint & background-tab cuts (`v2.0.215`, `e2e:cost` probe recorded in `v2.0.218`):**
   - Step 1 (`bun run e2e:cost` paint-cost probe) shipped in `v2.0.201`.
-  - Step 3 (`v2.0.215`): streaming paragraphs/list items use greedy `text-wrap: wrap` during active streaming (`.message--streaming .message-content :is(p, li) { text-wrap: wrap; }`) and settle to `text-wrap: pretty` when complete; backgrounded tabs toggle `html.tab-hidden` on `visibilitychange` (`frontend/js/app.js`) to pause all CSS animations (`animation-play-state: paused !important`). (`content-visibility` stays deliberately absent per `.claude/rules/frontend.md`.)
+  - Step 3 (`v2.0.215`): streaming paragraphs/list items use greedy `text-wrap: wrap` during active streaming (`.message--streaming .message-content :is(p, li) { text-wrap: wrap; }`) and settle to `text-wrap: pretty` when complete. (`html.tab-hidden` was trialed here and removed in `v2.0.282` below; `content-visibility` stays deliberately absent per `.claude/rules/frontend.md`.)
   - Step 4 (`v2.0.218`): ran `bun run e2e:cost` A/B/A/B comparison (`wrap` vs `pretty` during streaming) and recorded in `internal/claude/perf/paint_cost_2026-10-30.md`.
 
 ### Track 5: Embedding Workbench Extensions (`#/embeddings`, `jspace`, Notebook)
 - [x] **5.1 Unified `#/embeddings` studio (`frontend/js/pages/embeddings.js`, `frontend/js/embed-kit.js`, `frontend/js/storage.js`, `tests/e2e/embed-kit.test.mjs`, `tests/unit/test_frontend_storage_guard.py`): Compare and Embedding Lab (`v2.0.205` - `v2.0.206`, folded into `#/embeddings` and standalone apps retired in `v2.0.232` / `v2.0.240` - `v2.0.241`; browser Media Finder tab retired in `v2.0.243`), windowed video embeddings (`v2.0.233` - `v2.0.235`, default `"fps"` sampling and duration-scaled `"content"` budget in `v2.0.243`), `engine.embedding.limits` (`v2.0.238` - `v2.0.240`), audio attachment E2E check (`v2.0.213`), and Notebook `refreshAfterResume` (`v2.0.211`).**
 - [x] **5.2 Shared Keyboard Shortcuts (`frontend/js/hotkeys.js`, `v2.0.218` - `v2.0.219`):**
   - Added `frontend/js/hotkeys.js` (`mountHotkeysModal` + `registerPageHotkeys`) wired across `app.js`, `chat.js`, `notebook.js`, `models.js`, and `presets.js`: `Cmd/Ctrl+Enter` sends/generates, `Escape` stops an active stream or closes open bar/preview/config/editor/dialog overlays, and `?` (outside editable fields) toggles a native `<dialog class="hotkeys-dialog" closedby="any">` shortcut sheet with Safari backdrop light-dismiss fallback (`render.mjs` 109/109).
-- [ ] **5.3 `jspace` Part 2 (`docs/jspace_integration_plan.md`):**
-  - Flip `jspace` analyze to chat-turn default, display special tokens, and add assistant prefill / per-token possibility-horizon inspection.
-- [x] **5.3 Notebook Save-to-Conversations:** retired in `v2.0.364` alongside Notebook (`/v1/notebooks`, `#/notebook`) in favor of Chat and `/loom`.
+- [x] **5.3 Notebook Save-to-Conversations & `jspace`:** Notebook (`/v1/notebooks`, `#/notebook`) retired in `v2.0.364` in favor of Chat and `#/loom`; `jspace` superseded by the `#/anatomy` steering/CoT microscope applet.
 - [ ] **5.4 Live browser verification & expanded evaluation sets:** run `#/embeddings` Compare and Embedding Lab across audio/video and larger multimodal corpora on MLX and GGUF embedding models.
 
 ## From the 2026-11-24 frontend review (v2.0.279)

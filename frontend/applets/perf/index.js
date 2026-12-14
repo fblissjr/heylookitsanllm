@@ -12,7 +12,7 @@
 //   full replaceChildren() is expected -- row counts change with the range.
 
 import { createApplet } from '../../core/applet.js';
-import { armedConfirm, causeWords, createEl, formatBytes, formatTokens } from '../../js/utils.js';
+import { armedConfirm, causeWords, createEl, debounce, formatBytes, formatTokens } from '../../js/utils.js';
 import { api, hasActiveSession, logoutSession } from '../../js/api.js';
 
 const RANGES = ['1h', '6h', '24h', '7d'];
@@ -52,11 +52,21 @@ export default createApplet({
     s.obsLevelSelect.addEventListener('change', () => updateObsSetting(ctx, {
       observability_level: s.obsLevelSelect.value,
     }));
-    s.obsRetentionInput.addEventListener('change', () => {
-      const days = Number.parseInt(s.obsRetentionInput.value, 10);
-      if (Number.isNaN(days) || days < 0) return;
+    let lastRetentionDays = null;
+    const commitRetention = (raw) => {
+      const days = Number.parseInt(raw, 10);
+      if (Number.isNaN(days) || days < 0 || days === lastRetentionDays) return;
+      lastRetentionDays = days;
       updateObsSetting(ctx, { observability_retention_days: days });
+    };
+    const scheduleRetention = debounce((raw) => commitRetention(raw), 350);
+    s.obsRetentionInput.addEventListener('input', () => {
+      scheduleRetention(s.obsRetentionInput.value);
     });
+    s.obsRetentionInput.addEventListener('change', () => {
+      scheduleRetention.flush(s.obsRetentionInput.value);
+    });
+    ctx.onTeardown(() => scheduleRetention.flush(s.obsRetentionInput.value));
 
     await Promise.all([
       loadMetrics(ctx, false),

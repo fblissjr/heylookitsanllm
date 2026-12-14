@@ -333,7 +333,25 @@ class TestPresetResolveEndpoints:
             encoding="utf-8",
         )
 
-        # 3. GGUF model: thinking + thinking_budget, NO MLX-only keys, NO depth
+        # 3. Gemma4-vision MLX dir: vision WITHOUT native system_media (tests first_user hoisting)
+        gemma_vis_dir = tmp_path / "gemma4_vision"
+        gemma_vis_dir.mkdir()
+        (gemma_vis_dir / "config.json").write_text(
+            '{"model_type": "gemma4", "num_hidden_layers": 24, "vision_config": {"hidden_size": 768}}',
+            encoding="utf-8",
+        )
+        (gemma_vis_dir / "chat_template.jinja").write_text(
+            "{% for m in messages %}"
+            "{% if m['role'] == 'system' %}{{ m['role'] }}: {{ m['content'] if m['content'] is string else ' ' }}\n"
+            "{% else %}{{ m['role'] }}: "
+            "{% if m['content'] is string %}{{ m['content'] }}"
+            "{% else %}{% for p in m['content'] %}{% if p['type'] == 'image' %}<|image|>{% else %}{{ p['text'] }}{% endif %}{% endfor %}{% endif %}\n"
+            "{% endif %}{% endfor %}"
+            "{% if enable_thinking is defined and enable_thinking %}<|channel>thought\n<channel|>{% endif %}",
+            encoding="utf-8",
+        )
+
+        # 4. GGUF model: thinking + thinking_budget, NO MLX-only keys, NO depth
         gguf_file = tmp_path / "model.gguf"
         gguf_file.write_bytes(b"")
 
@@ -347,6 +365,11 @@ class TestPresetResolveEndpoints:
                 id="gemma4-mlx",
                 provider="mlx",
                 config=MLXModelConfig(model_path=str(gemma_dir), modalities=["text"]),
+            ),
+            ModelConfig(
+                id="gemma4-vision-mlx",
+                provider="mlx",
+                config=MLXModelConfig(model_path=str(gemma_vis_dir), modalities=["text", "vision"]),
             ),
             ModelConfig(
                 id="llama-gguf",
@@ -426,6 +449,7 @@ class TestPresetResolveEndpoints:
         assert r_qwen.status_code == 200
         qwen = r_qwen.json()
         assert qwen["dropped"] == []
+        assert qwen["system_media_placement"] == "native"
         assert [p["name"] for p in qwen["resolved_presets"]] == ["Noir Voice", "Keep Short", "Settings Only"]
         payload = qwen["messages_payload"]
         assert payload["model"] == "qwen4-mlx"
@@ -468,7 +492,7 @@ class TestPresetResolveEndpoints:
             "messages": [{"role": "user", "content": "Go"}],
         })
 
-        # 3. Gemma4: drops reasoning_effort and system_media, keeps thinking_budget + layer_contrast.
+        # 3. Gemma4 (text-only): drops reasoning_effort and system_media, keeps thinking_budget + layer_contrast.
         r_gemma = await client.post("/v1/presets/resolve", json={
             "presets": ["style/noir"],
             "model": "gemma4-mlx",
@@ -476,6 +500,8 @@ class TestPresetResolveEndpoints:
         assert r_gemma.status_code == 200
         gemma = r_gemma.json()
         assert {d["key"] for d in gemma["dropped"]} == {"reasoning_effort", "system_media"}
+        assert gemma["system_media_placement"] == "dropped"
+        assert gemma["resolved_system_media"] == []
         assert gemma["messages_payload"]["system"] == "Write hardboiled prose."
         assert gemma["messages_payload"]["thinking"] == {"type": "enabled", "budget_tokens": 384}
         assert gemma["messages_payload"]["layer_contrast"] == 0.8
@@ -484,7 +510,35 @@ class TestPresetResolveEndpoints:
             "messages": [{"role": "user", "content": "Go"}],
         })
 
-        # 4. GGUF: drops layer_contrast (MLX-only), reasoning_effort, and system_media.
+        # 3b. Gemma4-vision (vision WITHOUT native system_media): preserves resolved_system_media
+        #     with system_media_placement="first_user" while keeping messages_payload.system plain text.
+        r_gemma_vis = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir"],
+            "model": "gemma4-vision-mlx",
+        })
+        assert r_gemma_vis.status_code == 200
+        gemma_vis = r_gemma_vis.json()
+        assert {d["key"] for d in gemma_vis["dropped"]} == {"reasoning_effort"}
+        assert gemma_vis["system_media_placement"] == "first_user"
+        assert gemma_vis["messages_payload"]["system"] == "Write hardboiled prose."
+        assert len(gemma_vis["resolved_system_media"]) == 1
+        assert gemma_vis["resolved_system_media"][0]["source"]["type"] == "base64"
+        assert gemma_vis["resolved_system_media"][0]["source"]["data"] == png_1px
+        MessageCreateRequest.model_validate({
+            **gemma_vis["messages_payload"],
+            "messages": [{"role": "user", "content": [*gemma_vis["resolved_system_media"], {"type": "text", "text": "Go"}]}],
+        })
+        # Compact URL mode also preserves system_media for first_user models
+        r_gemma_vis_url = await client.post("/v1/presets/resolve", json={
+            "presets": ["style/noir"],
+            "model": "gemma4-vision-mlx",
+            "inline_media": False,
+        })
+        assert r_gemma_vis_url.status_code == 200
+        assert r_gemma_vis_url.json()["system_media_placement"] == "first_user"
+        assert r_gemma_vis_url.json()["resolved_system_media"][0]["source"]["type"] == "url"
+
+        # 4. GGUF (text-only): drops layer_contrast (MLX-only), reasoning_effort, and system_media.
         r_gguf = await client.post("/v1/presets/resolve", json={
             "presets": ["style/noir"],
             "model": "llama-gguf",

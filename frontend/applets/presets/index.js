@@ -739,7 +739,10 @@ function buildReadout(ctx, preset) {
         const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
         const srcCount = (res.resolved_presets ?? []).length;
         const mediaCount = (res.resolved_system_media ?? []).length;
-        const mediaPart = mediaCount ? ` · ${mediaCount} system image${mediaCount === 1 ? '' : 's'}` : '';
+        const placementNote = res.system_media_placement === 'first_user' ? ' (first user turn)' : '';
+        const mediaPart = mediaCount
+          ? ` · ${mediaCount} system image${mediaCount === 1 ? '' : 's'}${placementNote}`
+          : '';
         const lines = [
           createEl('div', { class: 'muted small' }, [
             `Resolved against ${res.model} (${srcCount} source${srcCount === 1 ? '' : 's'}${mediaPart}) · ${knobSummary(res.resolved_params)}`,
@@ -1641,19 +1644,7 @@ function buildDiffBlock(item) {
 
   if (!item.changed) {
     children.push(createEl('div', { class: 'muted small' }, ['No differences from the stored preset.']));
-    if (item.compositionChanged) {
-    const oldComp = (item.existing?.composition ?? []).join(' → ') || '(none)';
-    const newComp = (item.incoming.composition ?? []).join(' → ') || '(none)';
-    children.push(
-      createEl('div', { class: 'preset-diff__label small muted' }, ['Composition']),
-      createEl('div', { class: 'preset-diff__code' }, [
-        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldComp}`]),
-        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newComp}`]),
-      ]),
-    );
-  }
-
-  return createEl('section', { class: 'preset-diff' }, children);
+    return createEl('section', { class: 'preset-diff' }, children);
   }
 
   if (item.promptModeChanged) {
