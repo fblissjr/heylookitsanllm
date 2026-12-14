@@ -178,7 +178,7 @@ class TestAudioModelsRecognition:
         }
         for alias in (None, "", "default", "DEFAULT"):
             r = resolve_tts_voice(
-                base_with_default, info, alias, has_ref_audio=False, managed_voices=managed
+                info, alias, has_ref_audio=False, managed_voices=managed
             )
             assert r["mode"] == "server_voice"
             assert r["ref_audio_path"].endswith("default.wav")
@@ -187,7 +187,7 @@ class TestAudioModelsRecognition:
 
         # Explicit ref_audio overrides voice="default" cleanly
         r_ref = resolve_tts_voice(
-            base_with_default, info, "default", has_ref_audio=True, managed_voices=managed
+            info, "default", has_ref_audio=True, managed_voices=managed
         )
         assert r_ref["mode"] == "ref_audio"
         assert r_ref["ref_audio_path"] is None
@@ -195,7 +195,7 @@ class TestAudioModelsRecognition:
         # Base without a managed "default" voice falls back to unconditioned None
         base_bare = _write_qwen3_tts_dir(tmp_path / "tts-base-bare", tts_model_type="base")
         bare_info = audio_info("mlx", {"model_path": str(base_bare)})
-        r_bare = resolve_tts_voice(base_bare, bare_info, "default", has_ref_audio=False)
+        r_bare = resolve_tts_voice(bare_info, "default", has_ref_audio=False)
         assert r_bare["mode"] == "unconditioned"
         assert r_bare["speaker"] is None
 
@@ -204,13 +204,13 @@ class TestAudioModelsRecognition:
             tmp_path / "tts-cv", tts_model_type="custom_voice", speakers=["Vivian", "Ryan"]
         )
         cv_info = audio_info("mlx", {"model_path": str(cv)})
-        r_cv = resolve_tts_voice(cv, cv_info, "default", has_ref_audio=False)
+        r_cv = resolve_tts_voice(cv_info, "default", has_ref_audio=False)
         assert r_cv["mode"] == "builtin_speaker"
         assert r_cv["speaker"] == "Ryan"
 
         # Unknown voice raises ValueError
         with pytest.raises(ValueError, match="Unknown voice"):
-            resolve_tts_voice(cv, cv_info, "nonexistent", has_ref_audio=False)
+            resolve_tts_voice(cv_info, "nonexistent", has_ref_audio=False)
 
     def test_model_importer_discovers_audio_and_skips_nested_speech_tokenizer(self, tmp_path):
         _write_parakeet_dir(tmp_path / "parakeet-tdt-0.6b-v3")
@@ -1547,12 +1547,6 @@ class TestQwen3TTSFastPath:
         ext_again = mod.extract_speaker_encoder_sidecar(cv, overwrite=False)
         assert ext_again["status"] == "already_present"
 
-        # Sync voices: copies dirk_vd_1 (+ .txt) and skips colliding "ryan".
-        sync_res = mod.sync_named_voices(cv)
-        assert sync_res["copied"] == ["dirk_vd_1"]
-        assert sync_res["skipped_builtin"] == ["ryan"]
-        assert (cv / "voices" / "dirk_vd_1.txt").read_text() == "Hello from Dirk."
-
         # Remove donor Base completely -> CustomVoice remains self-contained via sidecar!
         import shutil
 
@@ -2757,6 +2751,52 @@ class TestSpeakerEmbedConditioning:
         for seg in seen_spk_segments:
             rms = float(np.sqrt(np.mean(seg * seg)))
             assert 0.09 <= rms <= 0.14
-        # Natural ECAPA norm preserved (not collapsed to unit length)
+        # Natural ECAPA norm preserved (not collapsed to unit length) and raw waveform not pinned
         spk_norm = float(mx.linalg.norm(entry["speaker_embed"].astype(mx.float32)).item())
         assert spk_norm > 3.0
+        assert "ref_audio" not in entry
+
+
+class TestAudioCoreAIHardening:
+    def test_coreai_start_counted_honors_early_cancel(self, monkeypatch):
+        from heylook_llm.audio_router import AudioWorkerError
+        from heylook_llm.coreai_router import CoreAIRouter
+
+        router = CoreAIRouter()
+        monkeypatch.setattr(router, "_ensure_worker_started", lambda mid, mpath: "http://127.0.0.1:1")
+        router.cancel_request_sync("req-early-1")
+
+        with pytest.raises(AudioWorkerError) as exc_info:
+            router._start_counted("ane-model", "/tmp/ane", "req-early-1")
+        assert exc_info.value.status_code == 499
+        assert router._requests_active == {}
+        assert "req-early-1" not in router._cancelled_requests
+
+    def test_invalidate_voice_serializes_with_infer_lock(self):
+        from types import SimpleNamespace
+        from heylook_llm.audio_worker import AudioWorkerEngine
+
+        engine = AudioWorkerEngine()
+        observed_locked = []
+
+        class _CheckingCache:
+            def invalidate_path(self, _path):
+                observed_locked.append(engine._infer_lock.locked())
+                return 1
+
+        fake_model = SimpleNamespace(_heylook_voice_cache=_CheckingCache())
+        engine._models["tts-1"] = {"model": fake_model}
+        removed = engine.invalidate_voice("tts-1", "/tmp/v.wav")
+        assert removed == 1
+        assert observed_locked == [True]
+
+    def test_finalize_acoustics_silent_clip_matches_analyze_wav_acoustics(self):
+        from heylook_llm.audio_acoustics import analyze_wav_acoustics, finalize_acoustics_with_transcript
+        from heylook_llm.audio_worker import encode_wav_bytes
+
+        silent_wav = encode_wav_bytes(np.zeros(16000 * 5, dtype=np.float32), 16000)
+        direct = analyze_wav_acoustics(silent_wav, transcript_text="hello")
+        base = analyze_wav_acoustics(silent_wav)
+        finalized = finalize_acoustics_with_transcript(base, transcript_text="hello", duration_s=5.0)
+        assert direct is not None and finalized is not None
+        assert finalized["words_per_sec"] == direct["words_per_sec"] == 0.2

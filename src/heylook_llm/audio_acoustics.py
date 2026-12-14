@@ -42,12 +42,16 @@ def analyze_wav_acoustics(
     raw_wav: bytes,
     *,
     transcript_text: str = "",
+    decoded: Optional[tuple[np.ndarray, int]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Compute raw stateless acoustic metrics from RIFF/WAVE bytes."""
-    try:
-        samples, sr = decode_wav_bytes(raw_wav)
-    except Exception:
-        return None
+    """Compute raw stateless acoustic metrics from RIFF/WAVE bytes (or pre-decoded PCM)."""
+    if decoded is not None:
+        samples, sr = decoded
+    else:
+        try:
+            samples, sr = decode_wav_bytes(raw_wav)
+        except Exception:
+            return None
     if samples.size == 0 or sr <= 0:
         return None
 
@@ -242,7 +246,10 @@ def finalize_acoustics_with_transcript(
         out["words_per_sec"] = 0.0
         return out
     pause_ratio = float(out.get("pause_ratio") or 0.0)
-    est_active_s = max(0.0, duration_s * (1.0 - pause_ratio))
-    speaking_s = max(est_active_s, min(max(duration_s, 0.1), 0.25), 0.1)
+    if pause_ratio >= 1.0:
+        speaking_s = max(duration_s, 0.25)
+    else:
+        est_active_s = max(0.0, duration_s * (1.0 - pause_ratio))
+        speaking_s = max(est_active_s, min(max(duration_s, 0.1), 0.25), 0.1)
     out["words_per_sec"] = round(float(n_words) / speaking_s, 2)
     return out

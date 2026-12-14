@@ -319,28 +319,29 @@ class AudioWorkerEngine:
 
     def invalidate_voice(self, model_id: Optional[str], ref_audio_path: str) -> int:
         """Drop cached voice/prefix tensors for ``ref_audio_path`` on one or all loaded models."""
-        with self._state_lock:
-            if model_id:
-                entry = self._models.get(model_id)
-                targets = [(model_id, entry)] if entry is not None else []
-            else:
-                targets = list(self._models.items())
-        if not targets:
-            return 0
-        removed = 0
-        for mid, entry in targets:
-            model = entry.get("model")
-            model_removed = 0
-            for attr in ("_heylook_voice_cache", "_heylook_speaker_embed_cache", "_heylook_prefix_cache"):
-                cache = getattr(model, attr, None)
-                if cache is not None and hasattr(cache, "invalidate_path"):
-                    model_removed += int(cache.invalidate_path(ref_audio_path))
-            removed += model_removed
-            logging.info(
-                "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
-                mid, ref_audio_path, model_removed,
-            )
-        return removed
+        with self._infer_lock:
+            with self._state_lock:
+                if model_id:
+                    entry = self._models.get(model_id)
+                    targets = [(model_id, entry)] if entry is not None else []
+                else:
+                    targets = list(self._models.items())
+            if not targets:
+                return 0
+            removed = 0
+            for mid, entry in targets:
+                model = entry.get("model")
+                model_removed = 0
+                for attr in ("_heylook_voice_cache", "_heylook_speaker_embed_cache", "_heylook_prefix_cache"):
+                    cache = getattr(model, attr, None)
+                    if cache is not None and hasattr(cache, "invalidate_path"):
+                        model_removed += int(cache.invalidate_path(ref_audio_path))
+                removed += model_removed
+                logging.info(
+                    "[AUDIO-WORKER] Invalidated voice cache for %s (%s): removed=%d",
+                    mid, ref_audio_path, model_removed,
+                )
+            return removed
 
     def metrics(self) -> dict[str, Any]:
         with self._state_lock:
@@ -373,6 +374,7 @@ class AudioWorkerEngine:
         )
         configure_audio_worker_mlx()
         is_parakeet = False
+        use_bf16_audio = False
         if kind == "stt":
             from mlx_audio.stt import load as stt_load
 
@@ -389,7 +391,8 @@ class AudioWorkerEngine:
             )
             if is_parakeet:
                 try:
-                    bind_parakeet_runtime(model)
+                    bind_info = bind_parakeet_runtime(model)
+                    use_bf16_audio = bool(isinstance(bind_info, dict) and bind_info.get("bf16"))
                 except Exception:
                     logging.warning("[AUDIO-WORKER] Parakeet runtime overlay failed; using stock", exc_info=True)
         elif kind == "tts":
@@ -415,6 +418,7 @@ class AudioWorkerEngine:
             "kind": kind,
             "sample_rate": sample_rate,
             "is_parakeet": is_parakeet,
+            "use_bf16_audio": use_bf16_audio,
             "runtime_caps": _derive_tts_runtime_caps(model) if kind == "tts" else None,
         }
         with self._state_lock:
@@ -441,7 +445,7 @@ class AudioWorkerEngine:
                             import inspect
 
                             sr = entry["sample_rate"]
-                            silence_dtype = mx.bfloat16 if entry.get("is_parakeet") else mx.float32
+                            silence_dtype = mx.bfloat16 if entry.get("use_bf16_audio") else mx.float32
                             silence = mx.zeros((sr // 2,), dtype=silence_dtype)
                             warm_stt_kwargs: dict[str, Any] = {}
                             sig = inspect.signature(model.generate)
@@ -582,7 +586,7 @@ class AudioWorkerEngine:
                     from heylook_llm.audio_runtime import suppress_per_call_clear_cache
 
                     t0 = time.perf_counter()
-                    audio_dtype = mx.bfloat16 if entry.get("is_parakeet") else mx.float32
+                    audio_dtype = mx.bfloat16 if entry.get("use_bf16_audio") else mx.float32
                     audio_mx = mx.array(samples, dtype=audio_dtype)
                     kwargs: dict[str, Any] = {}
                     # Forward language only if the underlying model accepts it.

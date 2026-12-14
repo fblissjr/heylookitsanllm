@@ -5,9 +5,7 @@
   2. `--extract-speaker-encoder`: slice only `speaker_encoder.*` tensors (~23 MB, bit-exact)
      from a donor Qwen3-TTS `Base` checkpoint into `<model_dir>/speaker_encoder/` so
      `CustomVoice` remains 100% self-contained even if `Base` is removed (zero MLX imports).
-  3. `--sync-voices`: copy server-side `.wav`/`.txt` voices from a donor or sibling Qwen3-TTS
-     `voices/` folder into `<model_dir>/voices/`, skipping built-in speaker collisions.
-  4. `--build-prosody-pack`: reproducibly extract the speaker-orthogonalized mid-layer
+  3. `--build-prosody-pack`: reproducibly extract the speaker-orthogonalized mid-layer
      Talker prosody steering pack (`<model_dir>/prosody_axes/{model.safetensors,config.json}`)
      on Apple Silicon Metal.
 """
@@ -234,73 +232,6 @@ def extract_speaker_encoder_sidecar(
         "bytes": len(blob),
         "enc_dim": donor_dim,
         "donor_source": donor["source"],
-    }
-
-
-def sync_named_voices(
-    model_dir: Path,
-    *,
-    donor_dir: Optional[Path] = None,
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """Copy named `.wav` (+ optional `.txt`) voices into ``<model_dir>/voices/``."""
-    source_voices_dirs: list[Path] = []
-    if donor_dir is not None:
-        vdir = donor_dir / "voices" if (donor_dir / "voices").is_dir() else donor_dir
-        if vdir.is_dir():
-            source_voices_dirs.append(vdir)
-    else:
-        for sib in sorted(model_dir.parent.iterdir(), key=lambda p: p.name.lower()):
-            if not sib.is_dir() or sib.resolve() == model_dir.resolve():
-                continue
-            sib_cfg_path = sib / "config.json"
-            if not sib_cfg_path.is_file():
-                continue
-            try:
-                sib_cfg = json.loads(sib_cfg_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if str(sib_cfg.get("model_type") or "").lower() == "qwen3_tts" and (sib / "voices").is_dir():
-                source_voices_dirs.append(sib / "voices")
-
-    builtin_ci = {s.lower() for s in qwen3_builtin_speakers(model_dir)}
-    dst_voices = model_dir / "voices"
-    dst_voices.mkdir(parents=True, exist_ok=True)
-
-    copied: list[str] = []
-    skipped_existing: list[str] = []
-    skipped_builtin: list[str] = []
-
-    for src_dir in source_voices_dirs:
-        for wav_file in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not wav_file.is_file() or wav_file.suffix.lower() != ".wav":
-                continue
-            stem = wav_file.stem.strip()
-            if not stem:
-                continue
-            if stem.lower() in builtin_ci:
-                skipped_builtin.append(stem)
-                continue
-            dst_wav = dst_voices / f"{stem}.wav"
-            if dst_wav.is_file() and not overwrite:
-                skipped_existing.append(stem)
-                continue
-            _atomic_write_bytes(dst_wav, wav_file.read_bytes())
-            src_txt = wav_file.with_suffix(".txt")
-            dst_txt = dst_voices / f"{stem}.txt"
-            if src_txt.is_file():
-                _atomic_write_bytes(dst_txt, src_txt.read_bytes())
-            elif overwrite and dst_txt.is_file():
-                try:
-                    dst_txt.unlink()
-                except OSError:
-                    pass
-            copied.append(stem)
-
-    return {
-        "copied": copied,
-        "skipped_existing": skipped_existing,
-        "skipped_builtin": skipped_builtin,
     }
 
 
@@ -546,7 +477,7 @@ def build_prosody_axes_pack(
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inspect or package standalone speaker_encoder, voices, and prosody_axes sidecars for Qwen3-TTS."
+        description="Inspect or package standalone speaker_encoder and prosody_axes sidecars for Qwen3-TTS."
     )
     parser.add_argument(
         "--model",
@@ -556,22 +487,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--donor",
         default=None,
-        help="Optional donor Qwen3-TTS Base directory path or model ID for --extract-speaker-encoder / --sync-voices.",
+        help="Optional donor Qwen3-TTS Base directory path or model ID for --extract-speaker-encoder.",
     )
     parser.add_argument(
         "--status",
         action="store_true",
-        help="Print current sidecar, voice, and capability status (default when no write action is passed).",
+        help="Print current sidecar and capability status (default when no write action is passed).",
     )
     parser.add_argument(
         "--extract-speaker-encoder",
         action="store_true",
         help="Slice bit-exact speaker_encoder.* tensors (~23 MB) into <model_dir>/speaker_encoder/.",
-    )
-    parser.add_argument(
-        "--sync-voices",
-        action="store_true",
-        help="Copy .wav/.txt voices from --donor or sibling Qwen3-TTS voices/ into <model_dir>/voices/.",
     )
     parser.add_argument(
         "--build-prosody-pack",
@@ -586,7 +512,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Overwrite existing sidecar files or named voices when extracting/syncing.",
+        help="Overwrite existing sidecar files when extracting.",
     )
     args = parser.parse_args(argv)
 
@@ -599,12 +525,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.extract_speaker_encoder:
         did_action = True
         result["extract_speaker_encoder"] = extract_speaker_encoder_sidecar(
-            model_dir, donor_dir=donor_dir, overwrite=args.overwrite
-        )
-
-    if args.sync_voices:
-        did_action = True
-        result["sync_voices"] = sync_named_voices(
             model_dir, donor_dir=donor_dir, overwrite=args.overwrite
         )
 

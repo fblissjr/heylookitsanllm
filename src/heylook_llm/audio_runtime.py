@@ -1212,10 +1212,6 @@ class _ProsodySteerState:
         alpha = 1.0 if u >= 1.0 else (0.0 if u <= 0.0 else u)
         return self.start_gain / (1.0 + (u * u * u)), alpha
 
-    def gain(self, seq_len: int, is_first_steered_layer: bool) -> float:
-        g, _ = self.step_envelope(seq_len, is_first_steered_layer)
-        return g
-
 
 class _ProsodySteeredLayer:
     """Ephemeral single-step wrapper applied around ``talker(...)`` (never held across ``yield``)."""
@@ -2263,7 +2259,6 @@ def bind_qwen3_tts_runtime(
             primed_decoder = snapshot_decoder_streaming_state(dec)
 
         entry = {
-            "ref_audio": ref_audio_mx,
             "ref_codes": ref_codes,
             "ref_text_ids": ref_text_ids,
             "codec_embed_icl": codec_embed_icl,

@@ -386,8 +386,10 @@ class CoreAIRouter:
         with self._spawn_lock:
             base_url = self._ensure_worker_started(model_id, model_path)
             with self._inflight_lock:
+                if request_id in self._cancelled_requests:
+                    self._cancelled_requests.pop(request_id, None)
+                    raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
                 self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
-                self._cancelled_requests.pop(request_id, None)
             return base_url
 
     def _uncount(self, model_id: str, request_id: str) -> None:
@@ -408,6 +410,11 @@ class CoreAIRouter:
 
     def _cleanup_dead_locked(self) -> None:
         if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except Exception:
+                pass
             with _ACTIVE_COREAI_PROCS_LOCK:
                 _ACTIVE_COREAI_PROCS.discard(self._proc)
             self._proc = None
@@ -667,7 +674,8 @@ class CoreAIRouter:
                 if resp.get("warm_error"):
                     result["warm_error"] = str(resp["warm_error"])[:500]
             with self._lock:
-                self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
+                if self._proc is not None and self._proc.poll() is None:
+                    self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
             return result
 
         await asyncio.to_thread(
@@ -700,7 +708,8 @@ class CoreAIRouter:
                 result["warm_error"] = str(exc)[:500]
                 logger.warning("[COREAI] Warmup failed for '%s': %s", model_id, exc)
         with self._lock:
-            self._loaded_models[model_id] = {"kind": kind, "compute": "ane"}
+            if self._proc is not None and self._proc.poll() is None:
+                self._loaded_models[model_id] = {"kind": kind, "compute": "ane"}
         return result
 
     async def embed(
@@ -726,7 +735,8 @@ class CoreAIRouter:
             self._uncount(model_id, request_id)
 
         with self._lock:
-            self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
+            if self._proc is not None and self._proc.poll() is None:
+                self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         return resp
 
     async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
@@ -801,8 +811,10 @@ class CoreAIRouter:
         duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))
         rtf = (latency_ms / 1000.0) / duration_s if duration_s > 0 else 0.0
         with self._lock:
-            self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
-            pid = self._proc.pid if self._proc is not None and self._proc.poll() is None else None
+            alive = self._proc is not None and self._proc.poll() is None
+            if alive:
+                self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
+            pid = self._proc.pid if alive else None
         rss_mb = _proc_rss_mb(pid) if pid is not None else 0.0
         return {
             "text": str(resp.get("text") or ""),

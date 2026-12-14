@@ -27,12 +27,11 @@ from .audio_models import (
     audio_runtime_available,
     effective_audio_info,
     is_coreai_audio,
-    qwen3_builtin_speakers,
     resolve_tts_voice,
     validate_voice_name,
 )
 from .audio_router import AudioRouter, AudioWorkerError
-from .coreai_router import CoreAIRouter
+from .coreai_router import CoreAIRouter, collect_coreai_models_from_config
 from .audio_worker import decode_wav_bytes
 from .capabilities import config_dict
 from .db import (
@@ -51,6 +50,7 @@ from .request_registry import get_request_registry, resolve_request_id, track_re
 from .utils import _download_remote_media
 from .voice_store import (
     VoiceRegistry,
+    _ensure_safe_voice_target,
     get_voice_io_lock,
     max_managed_voices,
     max_managed_voices_bytes,
@@ -87,18 +87,32 @@ _ALLOWED_WAV_MIMES = frozenset({
 
 
 def get_audio_router(request: Request) -> AudioRouter:
-    audio_router = getattr(request.app.state, "audio_router", None)
+    router = getattr(request.app.state, "router_instance", None)
+    audio_router = (
+        getattr(request.app.state, "audio_router", None)
+        or (getattr(router, "audio_router", None) if router is not None else None)
+    )
     if audio_router is None:
         audio_router = AudioRouter()
-        request.app.state.audio_router = audio_router
+    request.app.state.audio_router = audio_router
+    if router is not None and getattr(router, "audio_router", None) is not audio_router:
+        router.audio_router = audio_router
     return audio_router
 
 
 def get_coreai_router(request: Request) -> CoreAIRouter:
-    coreai_router = getattr(request.app.state, "coreai_router", None)
+    router = getattr(request.app.state, "router_instance", None)
+    coreai_router = (
+        getattr(request.app.state, "coreai_router", None)
+        or (getattr(router, "coreai_router", None) if router is not None else None)
+    )
     if coreai_router is None:
         coreai_router = CoreAIRouter()
-        request.app.state.coreai_router = coreai_router
+        if router is not None and getattr(router, "app_config", None) is not None:
+            coreai_router.sync_registered_models(collect_coreai_models_from_config(router.app_config))
+    request.app.state.coreai_router = coreai_router
+    if router is not None and getattr(router, "coreai_router", None) is not coreai_router:
+        router.coreai_router = coreai_router
     return coreai_router
 
 
@@ -130,11 +144,7 @@ def _all_builtin_tts_speakers(router) -> dict[str, tuple[str, str]]:
         info = audio_info(mc.provider, cfg)
         if info is None or info.get("kind") != "tts":
             continue
-        raw_path = cfg.get("model_path")
-        if not raw_path:
-            continue
-        model_dir = Path(str(raw_path)).expanduser()
-        for spk in qwen3_builtin_speakers(model_dir):
+        for spk in info.get("builtin_voices") or ():
             out.setdefault(spk.lower(), (spk, mc.id))
     return out
 
@@ -259,12 +269,22 @@ async def create_transcription(
                 ),
                 asyncio.to_thread(analyze_wav_acoustics, raw),
             )
+    except asyncio.CancelledError:
+        abort.set()
+        raise
     except AudioWorkerError as exc:
         err_ms = (time.perf_counter() - started) * 1000.0
-        logger.warning(
-            "[AUDIO] STT error %s model=%s status=%d (%.1fms): %s",
-            request_id, model, exc.status_code, err_ms, exc.detail,
-        )
+        status_code = 409 if (exc.status_code == 499 or abort.is_set()) else exc.status_code
+        if status_code == 409:
+            logger.debug(
+                "[AUDIO] STT cancelled %s model=%s (%.1fms): %s",
+                request_id, model, err_ms, exc.detail,
+            )
+        else:
+            logger.warning(
+                "[AUDIO] STT error %s model=%s status=%d (%.1fms): %s",
+                request_id, model, status_code, err_ms, exc.detail,
+            )
         get_perf_collector().record_audio_event(AudioEvent(
             timestamp=time.time(),
             kind="stt",
@@ -281,12 +301,12 @@ async def create_transcription(
                 "request_id": request_id,
                 "kind": "stt",
                 "model": model,
-                "status": exc.status_code,
+                "status": status_code,
                 "latency_ms": round(err_ms, 2),
                 "error": str(exc.detail)[:200],
             },
         )
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=status_code, detail=exc.detail) from exc
 
     perf = result.get("performance") or {}
     timings = result.get("timings") or {}
@@ -491,7 +511,6 @@ async def create_speech(body: SpeechRequest, request: Request):
     managed_voices = voice_registry.snapshot() if info.get("supports_ref_audio") else None
     try:
         resolved_voice = resolve_tts_voice(
-            model_dir,
             info,
             body.voice,
             has_ref_audio=body.ref_audio is not None,
@@ -626,7 +645,9 @@ async def create_speech(body: SpeechRequest, request: Request):
             },
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    except Exception:
+    except BaseException as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            abort.set()
         registry.unregister(request_id, abort)
         raise
 
@@ -778,7 +799,11 @@ async def create_speech(body: SpeechRequest, request: Request):
             elif kind == "done":
                 summary = payload or {}
                 break
+    except asyncio.CancelledError:
+        abort.set()
+        raise
     except AudioWorkerError as exc:
+        status_code = 409 if abort.is_set() else exc.status_code
         get_perf_collector().record_audio_event(AudioEvent(
             timestamp=time.time(),
             kind="tts",
@@ -787,7 +812,7 @@ async def create_speech(body: SpeechRequest, request: Request):
             latency_ms=(time.perf_counter() - started) * 1000.0,
             was_streaming=False,
         ))
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=status_code, detail=exc.detail) from exc
     finally:
         try:
             await events.aclose()
@@ -896,7 +921,7 @@ async def register_voice(
         if model_config is None:
             raise HTTPException(status_code=404, detail=f"Unknown TTS model: {clean_model!r}")
         cfg = config_dict(model_config.config)
-        info = audio_info(model_config.provider, cfg)
+        info = effective_audio_info(model_config.provider, cfg, model_id=clean_model, router=router)
         if info is None or info.get("kind") != "tts":
             raise HTTPException(status_code=400, detail=f"Model {clean_model!r} does not support TTS speech")
         if not info.get("supports_ref_audio"):
@@ -957,7 +982,10 @@ async def register_voice(
 
     db = get_db(request)
     acoustics_dict = await asyncio.to_thread(
-        analyze_wav_acoustics, raw, transcript_text=clean_ref_text or ""
+        analyze_wav_acoustics,
+        raw,
+        transcript_text=clean_ref_text or "",
+        decoded=(samples, sample_rate),
     )
     sha256 = hashlib.sha256(raw).hexdigest()
 
@@ -1091,7 +1119,7 @@ async def _delete_managed_voice(
         if model_config is None:
             raise HTTPException(status_code=404, detail=f"Unknown TTS model: {model!r}")
         cfg = config_dict(model_config.config)
-        info = audio_info(model_config.provider, cfg)
+        info = effective_audio_info(model_config.provider, cfg, model_id=model, router=router)
         if info is None or info.get("kind") != "tts":
             raise HTTPException(status_code=400, detail=f"Model {model!r} does not support TTS speech")
 
@@ -1116,10 +1144,11 @@ async def _delete_managed_voice(
             raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
 
         sha256 = str(existing["sha256"])
-        # Validate target path before mutating DB so symlink refusal leaves DB intact.
-        wav_path_raw = voice_wav_path(sha256)
-        if wav_path_raw.is_symlink() or wav_path_raw.parent.is_symlink() or wav_path_raw.parent.parent.is_symlink():
-            raise HTTPException(status_code=400, detail=f"Refusing to access symlinked voice file {clean_name!r}")
+        # Validate target path before mutating DB so symlink/escape refusal leaves DB intact.
+        try:
+            _base, _shard, wav_path_raw = _ensure_safe_voice_target(sha256)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         resolved_wav_str = str(wav_path_raw.resolve())
         deleted = await db_delete_voice(db, clean_name)

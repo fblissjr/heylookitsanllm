@@ -239,6 +239,11 @@ class AudioRouter:
 
     def _cleanup_dead_locked(self) -> None:
         if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except Exception:
+                pass
             with _ACTIVE_AUDIO_PROCS_LOCK:
                 _ACTIVE_AUDIO_PROCS.discard(self._proc)
             self._proc = None
@@ -339,7 +344,10 @@ class AudioRouter:
             sock_path = self._socket_path
         if not sock_path or not os.path.exists(sock_path):
             return False
-        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock_path)
+        except OSError:
+            return False
         try:
             await write_json_async(writer, FRAME_JSON, {
                 "op": "invalidate_voice",
@@ -355,7 +363,7 @@ class AudioRouter:
                 )
                 return removed > 0
             return False
-        except OSError:
+        except (OSError, asyncio.IncompleteReadError):
             return False
         finally:
             writer.close()
@@ -408,7 +416,10 @@ class AudioRouter:
         self, *, model_id: str, model_path: str, kind: str, warm: bool = False
     ) -> dict[str, Any]:
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
-        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock_path)
+        except OSError as exc:
+            raise AudioWorkerError(502, f"Audio worker connection failed during load: {exc}") from exc
         try:
             await write_json_async(writer, FRAME_JSON, {
                 "op": "load",
@@ -430,6 +441,8 @@ class AudioRouter:
                     entry["runtime_caps"] = prev["runtime_caps"]
                 self._loaded_models[model_id] = entry
             return data
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            raise AudioWorkerError(502, f"Audio worker disconnected during load: {exc}") from exc
         finally:
             writer.close()
             try:
@@ -444,7 +457,10 @@ class AudioRouter:
             sock_path = self._socket_path
         if not sock_path:
             return []
-        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock_path)
+        except OSError:
+            return []
         try:
             await write_json_async(writer, FRAME_JSON, {"op": "unload", "model_id": model_id})
             ftype, payload = await read_frame_async(reader)
@@ -456,6 +472,8 @@ class AudioRouter:
                 for mid in unloaded:
                     self._loaded_models.pop(mid, None)
             return unloaded
+        except (OSError, asyncio.IncompleteReadError):
+            return []
         finally:
             writer.close()
             try:
@@ -473,7 +491,10 @@ class AudioRouter:
         language: Optional[str] = None,
     ) -> dict[str, Any]:
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
-        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock_path)
+        except OSError as exc:
+            raise AudioWorkerError(502, f"Audio worker connection failed during transcription: {exc}") from exc
         try:
             await write_json_async(writer, FRAME_JSON, {
                 "op": "transcribe",
@@ -490,6 +511,8 @@ class AudioRouter:
             with self._lock:
                 self._loaded_models[model_id] = {"kind": "stt"}
             return data
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            raise AudioWorkerError(502, f"Audio worker disconnected during transcription: {exc}") from exc
         finally:
             writer.close()
             try:
@@ -530,7 +553,10 @@ class AudioRouter:
         finally ``("done", summary_dict)``.
         """
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
-        reader, writer = await asyncio.open_unix_connection(sock_path)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock_path)
+        except OSError as exc:
+            raise AudioWorkerError(502, f"Audio worker connection failed opening speech stream: {exc}") from exc
         try:
             await write_json_async(writer, FRAME_JSON, {
                 "op": "speech",
@@ -586,7 +612,14 @@ class AudioRouter:
                 elif isinstance(prev.get("runtime_caps"), dict):
                     entry["runtime_caps"] = prev["runtime_caps"]
                 self._loaded_models[model_id] = entry
-        except Exception:
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise AudioWorkerError(502, f"Audio worker disconnected opening speech stream: {exc}") from exc
+        except BaseException:
             writer.close()
             try:
                 await writer.wait_closed()

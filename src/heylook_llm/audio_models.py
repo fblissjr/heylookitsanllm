@@ -21,16 +21,6 @@ from .schema.audio import stt_limits, tts_limits
 PARAKEET_STT_MODEL_TYPES = frozenset({"parakeet", "parakeet_tdt"})
 NEMOTRON_STT_MODEL_TYPES = frozenset({"nemotron_asr", "nemotron_asr_streaming"})
 COHERE_ASR_STT_MODEL_TYPES = frozenset({"cohere_asr", "cohere_asr_v2"})
-COREAI_STT_ARCHITECTURES = frozenset({
-    "parakeet_tdt",
-    "parakeet",
-    "whisper",
-    "cohere_asr_v2",
-    "cohere_asr",
-})
-STT_MODEL_TYPES = (
-    PARAKEET_STT_MODEL_TYPES | NEMOTRON_STT_MODEL_TYPES | COHERE_ASR_STT_MODEL_TYPES
-)
 TTS_MODEL_TYPES = frozenset({"qwen3_tts"})
 
 
@@ -672,7 +662,6 @@ def audio_capabilities(info: dict[str, Any]) -> list[str]:
 
 
 def resolve_tts_voice(
-    model_dir: Path,
     info: dict[str, Any],
     requested_voice: Optional[str],
     *,
@@ -694,8 +683,7 @@ def resolve_tts_voice(
     """
     active_managed = managed_voices if (managed_voices and info.get("supports_ref_audio")) else {}
     managed_ci = {k.lower(): (k, v) for k, v in active_managed.items()}
-    cfg = _read_json(model_dir / "config.json")
-    builtin_speakers = _qwen3_builtin_speakers(cfg)
+    builtin_speakers = list(info.get("builtin_voices") or [])
     builtin_ci = {s.lower(): s for s in builtin_speakers}
 
     norm = "" if requested_voice is None else requested_voice.strip()
