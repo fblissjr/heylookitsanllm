@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.441] - 2026-12-14
+
+`build_mlx.py` tracks the Xcode/Metal toolchain, and `--rebuild` compiles from scratch (`scripts/build_mlx.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/architecture/sharp_edges.md`).
+- **Toolchain in the manifest:** `metal_toolchain()` fingerprints the active Xcode build, Metal compiler version and macOS SDK; `sync_mlx` records it in `heylook-build.json`, and `mlx_is_up_to_date` treats a change as out of date. A changed or unrecorded toolchain builds from a fresh tree, because MLX's kernel build steps depend on their `.metal` sources only and an incremental build after an Xcode update kept every `.air` and `mlx.metallib` from the old compiler. `--status` and `--verify-compile` report the toolchain.
+- **`--rebuild` is a from-scratch compile:** it empties the build tree (`_drop_build_tree`, manifest and wheels kept) so every C++ object and Metal kernel recompiles; before, it only skipped the up-to-date check and reran the incremental build.
+- **Toolchain preflight:** before any compile, `sync_mlx` and `--verify-compile` stop when `xcrun metal` cannot run and print the fix: `xcodebuild -downloadComponent MetalToolchain -buildVersion <active Xcode build>` (a bare download can install another Xcode's toolchain), or `xcode-select -s` when Command Line Tools are active.
+- **Verification:** `uv run pytest tests/unit/test_build_mlx.py tests/unit/test_setup.py tests/unit/test_mlx_overlay.py -q` (three new checks; each failed under a spot mutation of the behaviour it guards); the real probe and `--status` on Xcode 27.3 (27C47). Not run: a real `build_mlx.py` compile with this change (the next plain run rebuilds from a fresh tree, since the current manifest predates the toolchain field). Uncovered: `tests/smoke/`, `tests/eval/` (script-only change).
+
 ## [2.0.440] - 2026-12-14
 
 Zero-jump stream-to-settled handoff, iPhone 17 Pro pixel-review polish, and `prompt-section.js` `setValue()` reorder (`frontend/applets/chat/{stream,thread,chat.css}`, `frontend/js/{preset-bar,prompt-section}.js`, `frontend/css/{shell,app}.css`, `docs/project/CURRENT.md`).

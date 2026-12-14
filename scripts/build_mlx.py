@@ -24,6 +24,14 @@ overlays like ``mlx-vlm`` track upstream git commits directly with no PRs), and
 unchanged revisions skip staging and C++ compilation unless ``--rebuild`` or
 ``--clean`` is passed.
 
+The manifest records the Xcode build, Metal compiler and SDK that compiled the
+overlay. MLX's kernel build steps depend on their ``.metal`` sources only, so an
+incremental build after a toolchain update would keep kernels from the old
+compiler: a changed toolchain counts as out of date and builds from a fresh
+tree, as ``--rebuild`` always does. Before compiling, the script checks that
+``xcrun metal`` runs and otherwise stops with the Metal Toolchain download pinned
+to the active Xcode build.
+
 ``--verify-compile`` answers "does this mlx revision still compile with the
 installed Metal toolchain?" without staging anything: it builds the recorded
 revision (or ``--rev``/``--pr``) from scratch in a throwaway git worktree, so
@@ -54,6 +62,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -492,6 +501,81 @@ def _drop_cmake_caches(build_root: Path) -> bool:
     return removed
 
 
+def _drop_build_tree(path: Path) -> None:
+    """Empty the CMake/setuptools build tree under ``path``, keeping the manifest.
+
+    The next build then recompiles every C++ object and Metal kernel. Wheels in
+    ``dist/`` stay, so the previous build remains a rollback.
+    """
+    build_dir = _manifest_dir(path)
+    if not build_dir.is_dir():
+        return
+    keep = manifest_path(path)
+    for child in build_dir.iterdir():
+        if child == keep:
+            continue
+        print(dim(f"removing {child}"))
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def _capture(cmd: list[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", str(exc)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def metal_toolchain_download_cmd(xcode_build: str) -> list[str]:
+    """The Metal Toolchain download pinned to ``xcode_build``.
+
+    Without ``-buildVersion`` the download can fetch a toolchain built for another
+    Xcode, which the active Xcode then reports as uninstalled.
+    """
+    return ["xcodebuild", "-downloadComponent", "MetalToolchain", "-buildVersion", xcode_build]
+
+
+def metal_toolchain() -> dict[str, str]:
+    """Fingerprint the toolchain that compiles mlx, or stop with the fix.
+
+    Returns the active Xcode build, the Metal compiler's version line and the
+    macOS SDK version, which the manifest records. Dies before any compile when
+    ``xcrun metal`` cannot run, naming the command that repairs it.
+    """
+    rc, out, _ = _capture(["xcodebuild", "-version"])
+    match = re.search(r"Build version (\S+)", out) if rc == 0 else None
+    xcode_build = match.group(1) if match else ""
+    rc, out, err = _capture(["xcrun", "-sdk", "macosx", "metal", "--version"])
+    if rc != 0 or not out:
+        reason = (err or out or f"exit {rc}").splitlines()[0]
+        if not xcode_build:
+            _, dev_dir, _ = _capture(["xcode-select", "-p"])
+            fix = (
+                f"the active developer dir ({dev_dir or 'unset'}) is not an Xcode.app; "
+                "run: sudo xcode-select -s /Applications/Xcode.app, then rerun this script"
+            )
+        else:
+            fix = shlex.join(metal_toolchain_download_cmd(xcode_build))
+        die(
+            "the Metal compiler cannot run, so mlx's Metal kernels cannot compile\n"
+            f"  xcrun: {reason}\n"
+            f"  fix:   {fix}"
+        )
+    rc_sdk, sdk, _ = _capture(["xcrun", "-sdk", "macosx", "--show-sdk-version"])
+    return {
+        "xcode_build": xcode_build,
+        "metal": out.splitlines()[0],
+        "sdk": sdk if rc_sdk == 0 else "",
+    }
+
+
+def _describe_toolchain(toolchain: dict[str, str]) -> str:
+    return f"Xcode {toolchain.get('xcode_build')}, SDK {toolchain.get('sdk')}, {toolchain.get('metal')}"
+
+
 def mlx_is_up_to_date(
     path: Path,
     overlay_dir: Path,
@@ -500,12 +584,15 @@ def mlx_is_up_to_date(
     applied_prs: list[dict[str, object]],
     cmake_args: list[str],
     target_py: Path,
+    toolchain: dict[str, str],
 ) -> dict | None:
-    """Return existing manifest if built MLX overlay matches resolved source + config."""
+    """Return existing manifest if built MLX overlay matches resolved source + config + toolchain."""
     prev = read_manifest(path)
     if not prev:
         return None
     if prev.get("base_sha") != base_sha:
+        return None
+    if prev.get("toolchain") != toolchain:
         return None
     if (prev.get("prs") or []) != applied_prs:
         return None
@@ -530,7 +617,10 @@ def build_wheel(
     jobs: int,
     clean: bool,
     cmake_args: list[str],
+    fresh: bool = False,
 ) -> Path:
+    """Build the mlx wheel. ``fresh`` empties the build tree first (manifest and
+    wheels kept); ``clean`` also deletes old wheels and the manifest."""
     uv = shutil.which("uv")
     if not uv:
         die("uv not found on PATH")
@@ -549,6 +639,8 @@ def build_wheel(
                 shutil.rmtree(tree)
         for old_whl in dist_dir.glob("mlx-*.whl"):
             old_whl.unlink(missing_ok=True)
+    elif fresh:
+        _drop_build_tree(path)
     if build_dir.is_dir():
         for stale in build_dir.glob("bdist.*"):
             shutil.rmtree(stale, ignore_errors=True)
@@ -1109,6 +1201,12 @@ def print_status(
                 print(f"  wheels   {len(cached_whls)} cached ({total_mib} MiB) in {dim(str(dist_dir))}")
         if "has_window_size_sdpa" in manifest:
             print(f"  sdpa_ws  {manifest['has_window_size_sdpa']}")
+        built_with = manifest.get("toolchain")
+        print(
+            f"  toolchain {_describe_toolchain(built_with)}"
+            if built_with
+            else yellow("  toolchain not recorded (next build uses a fresh tree)")
+        )
     canonical_overlay = path / "overlay"
     if (canonical_overlay / "mlx").is_dir():
         print(f"  auto     {green(str(canonical_overlay))} (heylookllm canonical build)")
@@ -1221,6 +1319,9 @@ def sync_mlx(
         f"\n{bold('mlx')} {yellow(rev)} -> {path}"
         f"{dim('  (fresh clone + build tree)') if fresh else ''}"
     )
+    toolchain = metal_toolchain()
+    print(dim(f"  toolchain  {_describe_toolchain(toolchain)}"))
+    prev_toolchain = read_manifest(path).get("toolchain")
 
     ensure_checkout(path, offline=offline)
     base_sha = checkout_rev(path, rev, offline=offline)
@@ -1236,6 +1337,7 @@ def sync_mlx(
             applied_prs=applied_prs,
             cmake_args=cmake_args,
             target_py=target_py,
+            toolchain=toolchain,
         )
         if existing is not None:
             pr_note = (
@@ -1260,12 +1362,25 @@ def sync_mlx(
                 )
             return existing
 
+    # The kernel build steps depend on their .metal sources only, so an incremental
+    # build keeps kernels from whatever compiler last built them.
+    if rebuild:
+        fresh_reason = "--rebuild"
+    elif prev_toolchain is None:
+        fresh_reason = "no toolchain recorded for the last build"
+    elif prev_toolchain != toolchain:
+        fresh_reason = f"toolchain changed from {_describe_toolchain(prev_toolchain)}"
+    else:
+        fresh_reason = ""
+    if fresh_reason and not clean and _manifest_dir(path).is_dir():
+        print(yellow(f"  fresh build tree ({fresh_reason}): every C++ object and Metal kernel recompiles"))
     wheel = build_wheel(
         path,
         target_py=target_py,
         jobs=jobs,
         clean=clean,
         cmake_args=cmake_args,
+        fresh=bool(fresh_reason),
     )
     unpack_wheel_to_overlay(wheel, overlay_dir)
     info = verify_overlay(target_py, overlay_dir, head_sha, short_sha=short_sha)
@@ -1280,6 +1395,7 @@ def sync_mlx(
         "sha": head_sha,
         "prs": applied_prs,
         "cmake_args": list(cmake_args),
+        "toolchain": toolchain,
         "wheel": str(wheel),
         "wheel_sha256": sha256(wheel),
         "overlay": str(overlay_dir),
@@ -1342,6 +1458,7 @@ def verify_mlx_compile(
     """
     if not (path / ".git").exists():
         die(f"mlx checkout missing at {path} -- run build_mlx.py once to clone it")
+    toolchain = metal_toolchain()
     if not offline:
         run(["git", "-C", str(path), "fetch", "--tags", "--force", "origin"])
     target = resolve_fetched_rev(path, rev)
@@ -1382,9 +1499,11 @@ def verify_mlx_compile(
             "metal": bool(info.get("metal")),
             "window_size": bool(info.get("window_size")),
             "metallib_bytes": metallib.stat().st_size,
+            "toolchain": toolchain,
             "elapsed_s": round(elapsed, 1),
         }
         print(green(f"\n  compiled  {head_sha[:12]} from scratch in {elapsed / 60:.1f} min"))
+        print(f"  toolchain {_describe_toolchain(toolchain)}")
         print(
             f"  version   {result['version']}  (metal={result['metal']}, "
             f"window_size={result['window_size']}, metallib={result['metallib_bytes']} bytes)"
@@ -1537,7 +1656,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--rebuild",
         action="store_true",
-        help="force rebuild/re-stage even if already up to date (rebuilds manifest base_sha+PRs for mlx when no --rev/--pr given)",
+        help=(
+            "force a from-scratch mlx compile (fresh build tree: every C++ object and Metal kernel "
+            "recompiles; wheels kept) and re-stage pure-Python overlays, even if up to date; "
+            "rebuilds the manifest's base_sha+PRs for mlx when no --rev/--pr given"
+        ),
     )
     ap.add_argument(
         "--status",

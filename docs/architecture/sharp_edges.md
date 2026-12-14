@@ -2549,13 +2549,30 @@ unless `HEYLOOK_ALLOW_CHANNEL_COMMIT=1` is set (`tests/unit/test_guard_stable_ch
 `MetalToolchain` item done after `build_mlx.py` ran, but the recorded mlx
 revision had not moved, so `mlx_is_up_to_date` skipped the C++ build and no
 Metal kernel was compiled; only `xcrun metal -v` had run. `--rebuild` would
-not have settled it either: it reuses the incremental CMake tree (unchanged
-objects and `mlx.metallib` are not rebuilt) and it re-stages over the overlay a
-running server has loaded. `--clean` forces a full compile but also re-stages.
+not have settled it either: it reused the incremental CMake tree (unchanged
+objects and `mlx.metallib` were not rebuilt; v2.0.441 changed that, below) and it
+re-stages over the overlay a running server has loaded. `--clean` forces a full
+compile but also re-stages.
 `--verify-compile` builds the recorded rev (or `--rev`/`--pr`) in a throwaway
 `git worktree` with an empty build tree, imports the wheel from a temp dir, and
 deletes it, so a toolchain claim rests on a real compile and the live overlay,
 manifest, checkout and `.venv` are left as they were.
+
+A toolchain update never reaches the kernels in an existing build tree
+(2026-12-14, v2.0.441). After the macOS and Xcode 27.3 update, a bare
+`xcodebuild -downloadComponent metaltoolchain` installed the toolchain for the
+previous Xcode build; the active Xcode reported its own as uninstalled and
+`xcrun metal` refused to run. The download pinned with `-buildVersion <Xcode
+build>` fixed it. The owner's next `build_mlx.py --rebuild` recompiled the C++
+but kept every `.air` and `mlx.metallib` from an older Metal compiler: MLX's
+kernel build steps depend on their `.metal` sources and headers only
+(`mlx/backend/metal/kernels/CMakeLists.txt`), so neither a new compiler nor a
+new SDK reruns them. The kernels still matched the CPU on the GPU, so this was
+a provenance gap, not a wrong result. `build_mlx.py` now records the Xcode
+build, Metal compiler version and SDK in the manifest and treats a change as
+out of date, building from a fresh tree; `--rebuild` always builds from a fresh
+tree (wheels kept); and `metal_toolchain()` stops before any compile with the
+pinned download command when `xcrun metal` cannot run.
 
 (v2.0.88) mlx-lm is no longer a dependency: plan W10 moved every MLX model
 onto mlx-vlm's engine. Its streaming detokenizer is vendored, because

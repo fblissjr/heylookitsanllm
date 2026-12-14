@@ -15,6 +15,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import build_mlx  # noqa: E402
 
+TOOLCHAIN = {
+    "xcode_build": "27C47",
+    "metal": "Apple metal version 32023.928 (metalfe-32023.928.1)",
+    "sdk": "27.3",
+}
+_real_metal_toolchain = build_mlx.metal_toolchain
+
+
+@pytest.fixture(autouse=True)
+def _fixed_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test here may depend on the machine's Xcode."""
+    monkeypatch.setattr(build_mlx, "metal_toolchain", lambda: dict(TOOLCHAIN))
+
 
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(
@@ -363,6 +376,7 @@ class TestUnifiedBuildMlx:
                     "cmake_args": [],
                     "python": str(target_py),
                     "overlay": str(ov),
+                    "toolchain": TOOLCHAIN,
                 }
             ),
             encoding="utf-8",
@@ -375,6 +389,7 @@ class TestUnifiedBuildMlx:
                 applied_prs=prs,
                 cmake_args=[],
                 target_py=target_py,
+                toolchain=TOOLCHAIN,
             )
             is not None
         )
@@ -386,6 +401,7 @@ class TestUnifiedBuildMlx:
                 applied_prs=prs,
                 cmake_args=[],
                 target_py=target_py,
+                toolchain=TOOLCHAIN,
             )
             is None
         )
@@ -397,6 +413,7 @@ class TestUnifiedBuildMlx:
                 applied_prs=[],
                 cmake_args=[],
                 target_py=target_py,
+                toolchain=TOOLCHAIN,
             )
             is None
         )
@@ -409,6 +426,7 @@ class TestUnifiedBuildMlx:
                 applied_prs=prs,
                 cmake_args=[],
                 target_py=target_py,
+                toolchain=TOOLCHAIN,
             )
             is None
         )
@@ -804,3 +822,105 @@ class TestPruneWheels:
         assert result["wheel"] == str(w3)
         assert not w1.exists()
         assert w2.exists() and w3.exists()
+
+
+@pytest.mark.unit
+class TestToolchain:
+    METAL_CMD = ("xcrun", "-sdk", "macosx", "metal", "--version")
+
+    def test_metal_toolchain_fingerprints_or_names_the_fix(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ):
+        outputs = {
+            ("xcodebuild", "-version"): (0, "Xcode 27.3\nBuild version 27C47", ""),
+            self.METAL_CMD: (
+                1,
+                "",
+                "error: error: cannot execute tool 'metal' due to missing Metal Toolchain; "
+                "use: xcodebuild -downloadComponent MetalToolchain",
+            ),
+            ("xcrun", "-sdk", "macosx", "--show-sdk-version"): (0, "27.3", ""),
+            ("xcode-select", "-p"): (0, "/Library/Developer/CommandLineTools", ""),
+        }
+        monkeypatch.setattr(build_mlx, "_capture", lambda cmd: outputs[tuple(cmd)])
+
+        # Toolchain missing or built for another Xcode: the fix is pinned to this Xcode's build.
+        with pytest.raises(SystemExit):
+            _real_metal_toolchain()
+        assert "xcodebuild -downloadComponent MetalToolchain -buildVersion 27C47" in capsys.readouterr().err
+
+        # Command Line Tools active: no Xcode build to pin, so point at Xcode.app first.
+        outputs[("xcodebuild", "-version")] = (1, "", "xcode-select: error: tool 'xcodebuild' requires Xcode")
+        with pytest.raises(SystemExit):
+            _real_metal_toolchain()
+        err = capsys.readouterr().err
+        assert "xcode-select -s /Applications/Xcode.app" in err and "-buildVersion" not in err
+
+        outputs[("xcodebuild", "-version")] = (0, "Xcode 27.3\nBuild version 27C47", "")
+        outputs[self.METAL_CMD] = (0, TOOLCHAIN["metal"] + "\nTarget: air64-apple-darwin27.3.0", "")
+        assert _real_metal_toolchain() == TOOLCHAIN
+
+    def test_sync_mlx_fresh_tree_on_toolchain_change_or_rebuild_only(
+        self, mlx_clone: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        fresh_flags: list[bool] = []
+
+        def _fake_build_wheel(path, *, target_py, jobs, clean, cmake_args, fresh=False):
+            fresh_flags.append(fresh)
+            whl = path / "dist" / f"mlx-0.32.5.dev{len(fresh_flags)}-cp314-cp314-macosx_27_0_arm64.whl"
+            whl.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(whl, "w") as zf:
+                zf.writestr("mlx/lib/mlx.metallib", b"m")
+                zf.writestr("mlx/lib/libmlx.dylib", b"d")
+            return whl
+
+        monkeypatch.setattr(build_mlx, "ensure_checkout", lambda *_a, **_kw: None)
+        monkeypatch.setattr(build_mlx, "build_wheel", _fake_build_wheel)
+        monkeypatch.setattr(build_mlx, "verify_overlay", lambda *_a, **_kw: {"version": "0.32.5"})
+
+        def _sync(rev: str = "v0.32.5", rebuild: bool = False) -> None:
+            build_mlx.sync_mlx(
+                path=mlx_clone,
+                overlay_dir=mlx_clone / "overlay",
+                target_py=Path(sys.executable),
+                rev=rev,
+                prs_to_apply=[],
+                jobs=2,
+                clean=False,
+                rebuild=rebuild,
+                offline=True,
+                install=False,
+                cmake_args=[],
+            )
+
+        manifest = build_mlx.manifest_path(mlx_clone)
+        _sync()  # nothing recorded yet: fresh
+        assert json.loads(manifest.read_text(encoding="utf-8"))["toolchain"] == TOOLCHAIN
+        _sync()  # same source, same toolchain: up to date, no build
+        assert fresh_flags == [True]
+
+        recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        old = {**TOOLCHAIN, "metal": "Apple metal version 32023.925 (metalfe-32023.925.6)"}
+        manifest.write_text(json.dumps({**recorded, "toolchain": old}), encoding="utf-8")
+        _sync()  # toolchain changed: fresh
+        _sync(rebuild=True)  # --rebuild: fresh even though up to date
+        _sync(rev="v0.32.4")  # source changed, toolchain unchanged: incremental
+        _sync(rev="v0.32.4")  # up to date
+        assert fresh_flags == [True, True, True, False]
+
+    def test_drop_build_tree_keeps_manifest_and_wheels(self, tmp_path: Path):
+        mlx = tmp_path / "mlx"
+        kernels = mlx / "build" / "temp.macosx-11.0-arm64-cpython-314" / "mlx.core" / "kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "arg_reduce.air").write_bytes(b"air")
+        (mlx / "build" / "lib.macosx-11.0-arm64-cpython-314").mkdir()
+        manifest = build_mlx.manifest_path(mlx)
+        manifest.write_text("{}", encoding="utf-8")
+        wheel = mlx / "dist" / "mlx-0.33.0-cp314-cp314-macosx_27_0_arm64.whl"
+        wheel.parent.mkdir()
+        wheel.write_bytes(b"w")
+
+        build_mlx._drop_build_tree(mlx)
+
+        assert [p.name for p in (mlx / "build").iterdir()] == [manifest.name]
+        assert wheel.exists()
