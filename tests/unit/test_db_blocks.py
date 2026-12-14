@@ -389,3 +389,41 @@ class TestStoreWalAndPragmas:
         wal_path = tmp_path / "wal_check.db-wal"
         if wal_path.exists():
             assert wal_path.stat().st_size == 0
+
+    @pytest.mark.asyncio
+    async def test_no_duplicate_msg_index_and_schema_reset_cleans_conv_system_media(self, tmp_path):
+        db_path = tmp_path / "reset_check.db"
+        store = await db.get_connection(db_path)
+        try:
+            def _indexes(c):
+                return [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()]
+            assert "idx_messages_conv_pos" not in await store.run(_indexes, readonly=True)
+
+            png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            media = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]
+            await db.create_conversation(store, title="c1", system_media=media)
+            await db.create_preset(store, name="p1", system_prompt="keep", system_media=media)
+
+            def _force_old_version(c):
+                c.execute("UPDATE schema_meta SET value = '1' WHERE key = 'version'")
+            await store.run(_force_old_version)
+        finally:
+            await store.close()
+
+        reopened = await db.get_connection(db_path)
+        try:
+            def _media_kinds(c):
+                return [r[0] for r in c.execute("SELECT owner_kind FROM system_media").fetchall()]
+            assert await reopened.run(_media_kinds, readonly=True) == ["preset"]
+        finally:
+            await reopened.close()
+
+    def test_derive_preset_namespace_supports_colon_and_slash(self):
+        assert db.derive_preset_namespace("h3:h3-image-t2i") == "h3"
+        assert db.derive_preset_namespace("talking-head/system/character_draft") == "talking-head"
+        assert db.derive_preset_namespace("writing/persona:draft") == "writing"
+        assert db.derive_preset_namespace("app:sub/key") == "app"
+        assert db.derive_preset_namespace(":leading") is None
+        assert db.derive_preset_namespace("/leading") is None
+        assert db.derive_preset_namespace("plain-key") is None
+        assert db.derive_preset_namespace(None) is None

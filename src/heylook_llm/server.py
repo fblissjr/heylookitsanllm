@@ -61,18 +61,6 @@ def get_api_endpoints(app_instance):
     return sorted(p for p in paths if p.startswith("/v1/"))
 
 
-def _log_disk_usage(args):
-    """Log disk usage across all persistent stores at startup."""
-    from pathlib import Path
-    from heylook_llm.storage_api import format_storage_startup_summary
-
-    summary = format_storage_startup_summary(
-        log_dir=Path(args.log_dir),
-        file_logging_enabled=bool(args.file_log_level),
-    )
-    logging.info(summary)
-
-
 def main():
     """
     The main entry point for the heylookllm command-line tool.
@@ -316,17 +304,20 @@ def main():
     # wired between requests. Without this, the OS can page out model weights
     # between requests, causing memory churn and slower time-to-first-token.
     # The per-generation wired_limit() context manager still applies on top of this.
-    import mlx.core as mx
+    try:
+        import mlx.core as mx
+    except ImportError:
+        mx = None
 
-    log_mlx_runtime(mx.__version__, getattr(mx, "__file__", None), mlx_decision)
-
-    if mx.metal.is_available():
-        wired_limit = int(mx.device_info()["max_recommended_working_set_size"])
-        mx.set_wired_limit(wired_limit)
-        logging.info(
-            f"Set wired memory limit: {wired_limit / (1024**3):.1f} GB "
-            f"(max recommended working set)"
-        )
+    if mx is not None:
+        log_mlx_runtime(mx.__version__, getattr(mx, "__file__", None), mlx_decision)
+        if mx.metal.is_available():
+            wired_limit = int(mx.device_info()["max_recommended_working_set_size"])
+            mx.set_wired_limit(wired_limit)
+            logging.info(
+                f"Set wired memory limit: {wired_limit / (1024**3):.1f} GB "
+                f"(max recommended working set)"
+            )
 
     # Initialize the router and store it in the app's state
     from heylook_llm.router import CONFIG_FILENAME, HAS_MLX, ModelRouter
@@ -349,9 +340,6 @@ def main():
     # Attach router and audio log config to app state
     app.state.router_instance = router
     app.state.audio_log_config = audio_log_config
-
-    # Log disk usage of persistent storage
-    _log_disk_usage(args)
 
     # Display startup info with dynamic endpoint discovery
     endpoints = get_api_endpoints(app)

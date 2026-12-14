@@ -2071,6 +2071,10 @@ class AdminModelResponse(BaseModel):
                     "actually means. False for a model without the thinking "
                     "capability.",
     )
+    warning: Optional[str] = Field(
+        default=None,
+        description="Non-fatal config reload warning returned on write routes when applicable.",
+    )
 
 
 class AdminModelListResponse(BaseModel):

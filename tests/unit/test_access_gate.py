@@ -94,12 +94,22 @@ class TestKeyResolutionAndPermissions:
         def _health():
             return {"status": "ok"}
 
+        @mini.get("/login")
+        def _login():
+            return {"page": "login"}
+
+        @mini.get("/css/app.css")
+        def _css():
+            return "body{}"
+
         @mini.get("/v1/models")
         def _models():
             return {"data": []}
 
         with TestClient(mini, raise_server_exceptions=False) as c:
             assert c.get("/health").status_code == 200
+            assert c.get("/login").status_code == 200
+            assert c.get("/css/app.css").status_code == 200
             res = c.get("/v1/models", headers={"x-api-key": "leaked-secret"})
             assert res.status_code == 503
             assert res.json()["error"]["code"] == "auth_misconfigured"

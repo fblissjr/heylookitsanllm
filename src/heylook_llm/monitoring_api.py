@@ -3,6 +3,7 @@
 server capabilities, and the prompt-cache clear. Split out of api.py in
 v1.79.67; the resource-snapshot loop in api.py shares the metrics collector
 through get_metrics_collector()."""
+import asyncio
 import threading
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -91,7 +92,7 @@ async def get_system_metrics(request: Request, force_refresh: bool = False):
     """
     router = request.app.state.router_instance
     collector = get_metrics_collector(router)
-    return collector.collect(force_refresh=force_refresh)
+    return await asyncio.to_thread(collector.collect, force_refresh=force_refresh)
 
 
 @monitoring_router.get("/v1/performance/profile/{time_range}",

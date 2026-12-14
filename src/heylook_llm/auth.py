@@ -853,16 +853,10 @@ class AccessGateMiddleware:
         if not state.enabled:
             return await self.app(scope, receive, send_out)
 
-        # /health stays up even when the key file is misconfigured, revealing nothing;
-        # /login reaches auth_api's own fail-closed 503 HTML/JSON handlers so browsers
-        # see a readable error page instead of raw JSON.
-        if scope_type == "http" and (path, method) in {
-            ("/health", "GET"),
-            ("/health", "HEAD"),
-            ("/login", "GET"),
-            ("/login", "HEAD"),
-            ("/login", "POST"),
-        }:
+        # /health, /login, and /login's four static assets stay reachable even
+        # when the key file is misconfigured so browsers see a styled fail-closed
+        # 503 error page on /login instead of raw JSON or unstyled HTML.
+        if scope_type == "http" and (path, method) in EXEMPT_ROUTES:
             return await self.app(scope, receive, send_out)
 
         # Fail closed when a key file exists with bad permissions or is empty.
@@ -882,9 +876,6 @@ class AccessGateMiddleware:
             return await _send_asgi_response(
                 send_out, scope, status=503, content_type=b"application/json", body=payload,
             )
-
-        if scope_type == "http" and (path, method) in EXEMPT_ROUTES:
-            return await self.app(scope, receive, send_out)
 
         expected = state.key
         failure_reason = "missing_credentials"
@@ -1158,8 +1149,6 @@ def clear_access_key(*, key_path: Path | None = None) -> tuple[bool, Path]:
 def manage_access_key(args: Any) -> int:
     """CLI handler for ``heylookllm key [status|create|clear]`` (plain mode-0600 file only)."""
     action = getattr(args, "action", "status") or "status"
-    target = target_api_key_path()
-    shown = _display_path(target)
 
     if action == "status":
         state = resolve_access_key()

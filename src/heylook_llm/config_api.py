@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
@@ -46,6 +47,7 @@ def observability_log_dir() -> Path:
 
 # Captured on the first cap so clearing the override can restore MLX's own
 # default (mx.set_cache_limit returns the previous limit). None = never capped.
+_STATE_LOCK = threading.Lock()
 _mlx_default_cache_limit: int | None = None
 
 
@@ -54,28 +56,34 @@ def _apply_mlx_cache_limit(gb: float | None) -> None:
     global _mlx_default_cache_limit
     try:
         import mlx.core as mx
-        if gb is None:
-            if _mlx_default_cache_limit is not None:
-                mx.set_cache_limit(_mlx_default_cache_limit)
-                _mlx_default_cache_limit = None
-            return
-        prev = mx.set_cache_limit(int(gb * 1024**3))
-        if _mlx_default_cache_limit is None:
-            _mlx_default_cache_limit = prev
+        with _STATE_LOCK:
+            if gb is None:
+                if _mlx_default_cache_limit is not None:
+                    mx.set_cache_limit(_mlx_default_cache_limit)
+                    _mlx_default_cache_limit = None
+                return
+            prev = mx.set_cache_limit(int(gb * 1024**3))
+            if _mlx_default_cache_limit is None:
+                _mlx_default_cache_limit = prev
     except Exception as e:
         logger.warning("MLX cache limit not applied: %s", e)
 
 
 # A read-only instance's settings writes, held for its own lifetime (option
 # (a), 2026-09-24): its logging level must still be settable, and the file is
-# the daily server's.
+# the daily server's. _CLEARED masks a file-backed key when reset in memory.
+_CLEARED = object()
 _MEMORY_ONLY: dict = {}
 
 
 def _service(app):
     from heylook_llm.model_service import ModelService
 
-    return ModelService(app.state.router_instance.config_path)
+    service = getattr(app.state, "model_service", None)
+    if service is None:
+        service = ModelService(app.state.router_instance.config_path)
+        app.state.model_service = service
+    return service
 
 
 def stored_settings(app) -> dict:
@@ -88,7 +96,15 @@ def stored_settings(app) -> dict:
             stored = dict(_service(app)._read_toml().get("settings") or {})
         except Exception as e:  # noqa: BLE001 - settings fall back to defaults
             logger.warning("Settings not read from the config file: %s", e)
-    return {**stored, **_MEMORY_ONLY}
+    with _STATE_LOCK:
+        mem_copy = dict(_MEMORY_ONLY)
+    merged = dict(stored)
+    for key, val in mem_copy.items():
+        if val is _CLEARED:
+            merged.pop(key, None)
+        else:
+            merged[key] = val
+    return merged
 
 
 def apply_runtime_settings(app) -> SettingsSchema:
@@ -121,8 +137,10 @@ def _snapshot(app) -> dict:
         "stored": stored,                       # only explicitly set values
         "access": access_config_view(),         # gate state & source only, never the key
     }
-    if _MEMORY_ONLY:
-        snap["memory_only"] = sorted(_MEMORY_ONLY)  # held by this read-only instance
+    with _STATE_LOCK:
+        mem_keys = sorted(_MEMORY_ONLY)
+    if mem_keys:
+        snap["memory_only"] = mem_keys          # held by this read-only instance
     if err:
         snap["error"] = err                     # surface an invalid stored value, don't 500
     return snap
@@ -133,11 +151,21 @@ def _write(app, changes: dict) -> None:
     from heylook_llm.model_registry import readonly
 
     if readonly():
-        for key, value in changes.items():
-            if value is None:
-                _MEMORY_ONLY.pop(key, None)
-            else:
-                _MEMORY_ONLY[key] = value
+        file_keys: set[str] = set()
+        if getattr(app.state, "router_instance", None) is not None:
+            try:
+                file_keys = set((_service(app)._read_toml().get("settings") or {}).keys())
+            except Exception:
+                file_keys = set()
+        with _STATE_LOCK:
+            for key, value in changes.items():
+                if value is None:
+                    if key in file_keys:
+                        _MEMORY_ONLY[key] = _CLEARED
+                    else:
+                        _MEMORY_ONLY.pop(key, None)
+                else:
+                    _MEMORY_ONLY[key] = value
         return
     service = _service(app)
     with service._lock:

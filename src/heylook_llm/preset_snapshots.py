@@ -33,8 +33,9 @@ def preset_snapshot_dir() -> Path:
 
 
 def prompt_sha256(system_prompt: str) -> str:
-    """Deterministic SHA-256 hex digest of a preset's system prompt."""
-    return hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+    """Deterministic SHA-256 hex digest of a preset's system prompt (CRLF-normalized)."""
+    normalized = (system_prompt or "").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def _slug(value: str, *, max_len: int = 40) -> str:

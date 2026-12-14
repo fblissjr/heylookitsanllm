@@ -36,13 +36,13 @@ async def _resource_snapshot_loop(app: FastAPI) -> None:
         try:
             router: ModelRouter = app.state.router_instance
             metrics_collector = get_metrics_collector(router)
-            metrics = metrics_collector.collect(force_refresh=True)
+            metrics = await asyncio.to_thread(metrics_collector.collect, force_refresh=True)
 
             # Compute rolling TPS from events in the last 60s. Success-only:
             # failed/503 events carry 0.0 tok/s and would drag the average
             # toward zero (same defect class as the trends aggregation).
             now = time.time()
-            recent = [e for e in collector._events if e.timestamp >= now - 60]
+            recent = collector.recent_events(now - 60)
             recent_ok = [e for e in recent if e.success]
             avg_tps = (sum(e.tokens_per_second for e in recent_ok) / len(recent_ok)) if recent_ok else 0.0
 

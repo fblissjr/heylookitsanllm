@@ -269,7 +269,6 @@ def format_storage_startup_summary(
     snapshots_root: Optional[Path] = None,
     log_dir: Optional[Path] = None,
     observability_level: Optional[str] = None,
-    file_logging_enabled: Optional[bool] = None,
     db_counts: Optional[dict[str, int]] = None,
 ) -> str:
     """Format one concise startup disclosure line covering all managed stores."""
@@ -299,8 +298,6 @@ def format_storage_startup_summary(
             log_part = "logs: off"
         else:
             log_part = f"logs: {observability_level} ({l_files} files / {l_bytes / (1024 * 1024):.1f} MB)"
-    elif file_logging_enabled is False and l_files == 0:
-        log_part = "logs: disabled"
     else:
         log_part = f"logs: {l_files} files / {l_bytes / (1024 * 1024):.1f} MB"
 
@@ -340,11 +337,13 @@ async def get_storage_inventory(request: Request):
     referenced_shas = {str(v["sha256"]) for v in voice_rows if v.get("sha256")}
 
     def _scan_fs():
+        from .applets.anatomy_api import get_anatomy_dir
+
         fname, main_b, wal_b, shm_b = _database_file_sizes(db.path)
         voice_disk = scan_voice_disk_files()
         snaps = _classify_prefix_snapshots(presets_by_id, model_ids)
         eval_files, eval_bytes = _dir_file_stats(Path("data/steering_evals"))
-        anat_files, anat_bytes = _dir_file_stats(Path("apps/steering-lab/data/anatomy"))
+        anat_files, anat_bytes = _dir_file_stats(get_anatomy_dir())
         log_files, log_bytes = _dir_file_stats(observability_log_dir(), recursive=False)
         return (
             (fname, main_b, wal_b, shm_b),

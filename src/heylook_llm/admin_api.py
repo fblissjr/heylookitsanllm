@@ -10,8 +10,8 @@ protected nothing an inference request could not already do. ``unload`` and
 ``reload`` stay, because they stop a model out from under other clients.
 """
 
+import asyncio
 import logging
-import time
 from dataclasses import asdict
 
 from typing import Any
@@ -60,17 +60,23 @@ def _get_service(request: Request) -> ModelService:
     return request.app.state.model_service
 
 
+def _iter_worker_routers(request: Request):
+    router = request.app.state.router_instance
+    for attr in ("audio_router", "coreai_router"):
+        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
+        if worker is not None:
+            yield worker
+
+
 def _get_loaded_model_ids(request: Request) -> set[str]:
     """Get the set of currently loaded model IDs (LLM + isolated audio/CoreAI workers)."""
     router = request.app.state.router_instance
     loaded = set(router.get_loaded_models().keys())
-    for attr in ("audio_router", "coreai_router"):
-        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
-        if worker is not None:
-            try:
-                loaded |= set(worker.get_loaded_model_ids())
-            except Exception:
-                pass
+    for worker in _iter_worker_routers(request):
+        try:
+            loaded |= set(worker.get_loaded_model_ids())
+        except Exception:
+            pass
     return loaded
 
 
@@ -280,12 +286,9 @@ def add_model_config(request: Request, body: dict):
     response_model=ModelStatusResponse,
 )
 async def get_model_status(model_id: str, request: Request):
-    import asyncio
-
     router = request.app.state.router_instance
-    for attr in ("audio_router", "coreai_router"):
-        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
-        if worker is not None and model_id in worker.get_loaded_model_ids():
+    for worker in _iter_worker_routers(request):
+        if model_id in worker.get_loaded_model_ids():
             metrics = (await asyncio.to_thread(worker.collect_metrics_sync) or {}).get(model_id) or {}
             return ModelStatusResponse(
                 loaded=True,
@@ -314,8 +317,6 @@ def evaluate_model_fit(model_id: str, request: Request, body: FitRequest):
     # stats + vm_stat/sysctl subprocess calls off the event loop. The only
     # MLX touched is mx.device_info() (a device query, no stream work) and
     # ram_fit caches it after the first call.
-    from dataclasses import asdict
-
     from heylook_llm.ram_fit import fit_for_config, unsizeable_reason
 
     mc = _resolve_config(request, model_id)
@@ -406,7 +407,7 @@ async def reload_model(
                        f"{', '.join(sorted(offered)) or 'none'}",
             )
         service = _get_service(request)
-        written = service.get_config(model_id) or mc
+        written = await asyncio.to_thread(service.get_config, model_id) or mc
         stored = written.config.model_dump(exclude_unset=True)
         changes = {k: v for k, v in settings.items() if v != stored.get(k)}
         if changes:
@@ -440,9 +441,8 @@ async def reload_model(
             detail=f"A load of '{model_id}' is already in flight; "
                    f"reload after it completes.",
         )
-    for attr in ("audio_router", "coreai_router"):
-        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
-        if worker is not None and model_id in worker.get_loaded_model_ids():
+    for worker in _iter_worker_routers(request):
+        if model_id in worker.get_loaded_model_ids():
             await worker.unload_model(model_id)
             return await load_and_warm(router, model_id, warm)
 
@@ -476,12 +476,9 @@ async def reload_model(
     description="Explicitly unload a model from the LRU cache.",
 )
 async def unload_model(model_id: str, request: Request):
-    import asyncio
-
     router = request.app.state.router_instance
-    for attr in ("audio_router", "coreai_router"):
-        worker = getattr(request.app.state, attr, None) or getattr(router, attr, None)
-        if worker is not None and model_id in worker.get_loaded_model_ids():
+    for worker in _iter_worker_routers(request):
+        if model_id in worker.get_loaded_model_ids():
             unloaded_worker = await worker.unload_model(model_id)
             if unloaded_worker:
                 return {"status": "unloaded", "model_id": model_id}
@@ -759,7 +756,9 @@ def get_model_config(model_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
     loaded_ids = _get_loaded_model_ids(request)
-    return _model_config_to_response(config, loaded_ids, router)
+    return _model_config_to_response(
+        config, loaded_ids, router, written_ids=_written_down_ids(request)
+    )
 
 
 @admin_router.patch(
@@ -807,14 +806,15 @@ def update_model_config(model_id: str, request: Request, updates: ModelUpdateReq
     ),
 )
 async def remove_model_config(model_id: str, request: Request):
-    import asyncio
-
     service = _get_service(request)
     router = request.app.state.router_instance
 
     # Unload if currently loaded -- off the event loop, and a refusal (the
     # model is generating) is a 409 BEFORE the config row is deleted: removing
     # a model mid-generation would be the worse half of the failure.
+    for worker in _iter_worker_routers(request):
+        if model_id in worker.get_loaded_model_ids():
+            await worker.unload_model(model_id)
     try:
         await asyncio.to_thread(router.unload_model, model_id)
     except RuntimeError as e:
@@ -842,7 +842,7 @@ async def remove_model_config(model_id: str, request: Request):
 
 # --- Validate ---
 
-async def _validate_config(request: Request, validate_request: ModelValidateRequest):
+def _validate_config(request: Request, validate_request: ModelValidateRequest):
     """Validate a model config without saving."""
     service = _get_service(request)
     result = service.validate_config(validate_request.model_dump())
@@ -1064,17 +1064,19 @@ async def get_model_options():
         "the new model list."
     ),
 )
-def reload_models(request: Request):
+async def reload_models(request: Request):
     """Reload model configuration without restarting.
 
-    Sync handler (threadpool): clear_cache drains and unloads every provider
-    and reload_config re-runs discovery -- both would freeze in-flight streams
-    from the event loop.
+    Off the event loop: worker unloads, clear_cache, and reload_config
+    (which re-runs discovery) would otherwise freeze in-flight streams.
     """
     router = request.app.state.router_instance
     try:
-        router.clear_cache()
-        router.reload_config()
+        for worker in _iter_worker_routers(request):
+            if worker.get_loaded_model_ids():
+                await worker.unload_model(None)
+        await asyncio.to_thread(router.clear_cache)
+        await asyncio.to_thread(router.reload_config)
         return {
             "status": "success",
             "message": "Model configuration reloaded",

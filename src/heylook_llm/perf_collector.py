@@ -398,6 +398,11 @@ class PerfCollector:
         with self._lock:
             self._resource_snapshots.append(snapshot)
 
+    def recent_events(self, since_ts: float) -> list[RequestEvent]:
+        """Thread-safe snapshot of request events at or after ``since_ts``."""
+        with self._lock:
+            return [e for e in self._events if e.timestamp >= since_ts]
+
     # -- Aggregation --------------------------------------------------------
 
     def build_profile(self, time_range: str) -> dict:

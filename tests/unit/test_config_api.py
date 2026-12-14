@@ -174,6 +174,33 @@ class TestTheFileHoldsTheSettings:
         assert observability.current_level() == "debug"
         await client.put("/v1/admin/config", json={"observability_level": "off"})
 
+    @pytest.mark.asyncio
+    async def test_read_only_delete_masks_file_backed_key(self, client, config_file, monkeypatch):
+        """DELETE in read-only mode must mask a key stored in heylook.toml via _CLEARED."""
+        from heylook_llm.model_registry import READONLY_ENV
+        await client.put("/v1/admin/config", json={"observability_level": "debug"})
+        before = config_file.read_text()
+        assert 'observability_level = "debug"' in before
+
+        monkeypatch.setenv(READONLY_ENV, "1")
+        res = await client.delete("/v1/admin/config/observability_level")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["effective"]["observability_level"] == "off"
+        assert "observability_level" not in body["stored"]
+        assert body["memory_only"] == ["observability_level"]
+        assert config_file.read_text() == before
+        assert observability.current_level() == "off"
+
+    def test_service_reuses_app_state_model_service(self, config_file):
+        """config_api._service shares app.state.model_service (and its _lock) with admin_api."""
+        from heylook_llm.model_service import ModelService
+        app = FastAPI()
+        shared = ModelService(str(config_file))
+        app.state.router_instance = SimpleNamespace(config_path=str(config_file))
+        app.state.model_service = shared
+        assert config_api._service(app) is shared
+
 
 @pytest.mark.unit
 class TestObservabilityLogsEndpoint:

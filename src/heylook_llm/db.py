@@ -99,9 +99,6 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE(conversation_id, position)
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_conv_pos
-    ON messages(conversation_id, position);
-
 CREATE TABLE IF NOT EXISTS media_blobs (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     id              TEXT NOT NULL,
@@ -360,7 +357,7 @@ async def get_media_blob(db: Store, conv_id: str, media_id: str) -> tuple[str, b
             (conv_id, media_id),
         ).fetchone()
         return (row[0], bytes(row[1])) if row else None
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_media_blobs(db: Store, conv_id: str, media_ids: list[str]) -> dict[str, tuple[str, bytes]]:
@@ -374,7 +371,7 @@ async def get_media_blobs(db: Store, conv_id: str, media_ids: list[str]) -> dict
             (conv_id, *media_ids),
         ).fetchall()
         return {r[0]: (r[1], bytes(r[2])) for r in rows}
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +592,7 @@ async def get_system_media_blob(
             (owner_kind, owner_id, media_id),
         ).fetchone()
         return (row[0], bytes(row[1])) if row else None
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_system_media_blobs(
@@ -613,7 +610,7 @@ async def get_system_media_blobs(
             (owner_kind, owner_id, *media_ids),
         ).fetchall()
         return {r[0]: (r[1], bytes(r[2])) for r in rows}
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def set_message_stats(db: Store, conv_id: str, message_id: str, stats: dict) -> None:
@@ -704,17 +701,14 @@ class Store:
                 "SQLite schema v%s != v%d -- recreating (fresh-start store)",
                 row[0], _SCHEMA_VERSION,
             )
-            for table in ("message_stats", "media_blobs", "messages", "conversations", "notebooks", "schema_meta"):
+            for table in ("message_stats", "media_blobs", "messages", "conversations", "schema_meta"):
                 self._conn.execute(f"DROP TABLE IF EXISTS {table}")
+            self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
             self._create_schema()
             self._conn.execute(
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
                 (str(_SCHEMA_VERSION),),
             )
-        # Reclaim any retired notebook table or orphaned notebook system_media rows
-        # without requiring a full schema-version wipe of conversations or presets.
-        self._conn.execute("DROP TABLE IF EXISTS notebooks")
-        self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'notebook'")
         self._ensure_preset_columns()
         self._ensure_conversation_columns()
 
@@ -759,10 +753,12 @@ class Store:
         if "applied_preset_ids" not in cols:
             self._conn.execute("ALTER TABLE conversations ADD COLUMN applied_preset_ids TEXT")
 
-    async def run(self, fn, *args):
+    async def run(self, fn, *args, readonly: bool = False):
         """Run a sync store operation, transactionally, on the store thread."""
+        begin_sql = "BEGIN DEFERRED" if readonly else "BEGIN IMMEDIATE"
+
         def op():
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(begin_sql)
             try:
                 result = fn(self._conn, *args)
             except BaseException:
@@ -979,7 +975,7 @@ async def list_conversations(db: Store) -> list[dict]:
             f"SELECT {_CONV_LIST_COLS} FROM conversations ORDER BY updated_at DESC"
         ).fetchall()
         return [_conv_list_row_to_dict(r) for r in rows]
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_conversation(db: Store, conv_id: str) -> dict | None:
@@ -998,7 +994,7 @@ async def get_conversation(db: Store, conv_id: str) -> dict | None:
         ).fetchall()
         conv["messages"] = [_message_row_to_dict(_MSG_READ_NAMES, m) for m in msgs]
         return conv
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def create_conversation(
@@ -1128,19 +1124,13 @@ async def update_conversation(
 
 
 async def delete_conversation(db: Store, conv_id: str) -> bool:
-    """Delete a conversation and its messages. Returns True if it existed.
-
-    DuckDB has no ON DELETE CASCADE -- messages are deleted explicitly first.
-    """
+    """Delete a conversation and its cascaded child rows. Returns True if it existed."""
     def op(conn):
         exists = conn.execute(
             "SELECT 1 FROM conversations WHERE id = ?", (conv_id,)
         ).fetchone() is not None
         if not exists:
             return False
-        conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
-        conn.execute("DELETE FROM message_stats WHERE conversation_id = ?", (conv_id,))
-        conn.execute("DELETE FROM media_blobs WHERE conversation_id = ?", (conv_id,))
         conn.execute(
             "DELETE FROM system_media WHERE owner_kind = 'conversation' AND owner_id = ?",
             (conv_id,),
@@ -1610,11 +1600,17 @@ def normalize_preset_composition(value: Any) -> list[str] | None:
     return out or None
 
 
+_NAMESPACE_DELIM_RE = re.compile(r"[:/]")
+
+
 def derive_preset_namespace(external_key: str | None) -> str | None:
-    """Derive client/app namespace from an `external_key` prefix before `:`."""
-    if not isinstance(external_key, str) or ":" not in external_key:
+    """Derive client/app namespace from an `external_key` prefix before `:` or `/`."""
+    if not isinstance(external_key, str):
         return None
-    prefix = external_key.split(":", 1)[0].strip()
+    m = _NAMESPACE_DELIM_RE.search(external_key)
+    if m is None:
+        return None
+    prefix = external_key[:m.start()].strip()
     return prefix or None
 
 
@@ -1752,7 +1748,7 @@ async def list_presets(db: Store) -> list[dict]:
             p["system_media"] = media_map.get(p["id"], [])
             _attach_preset_derived(p)
         return presets
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_preset(db: Store, id_or_key: str) -> dict | None:
@@ -1770,7 +1766,7 @@ async def get_preset(db: Store, id_or_key: str) -> dict | None:
         preset = _preset_row_to_dict(row)
         preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
         return _attach_preset_derived(preset)
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
@@ -1785,7 +1781,7 @@ async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
                 preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
                 return _attach_preset_derived(preset)
         return None
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def create_preset(
@@ -1971,7 +1967,7 @@ async def list_voices(db: Store, *, owner_app: str | None = None) -> list[dict]:
                 f"SELECT {_VOICE_COLS} FROM voices ORDER BY LOWER(name)"
             ).fetchall()
         return [_voice_row_to_dict(r) for r in rows]
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_voice(db: Store, name: str) -> dict | None:
@@ -1982,7 +1978,7 @@ async def get_voice(db: Store, name: str) -> dict | None:
             (name,),
         ).fetchone()
         return _voice_row_to_dict(row) if row is not None else None
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def upsert_voice(
@@ -2128,7 +2124,7 @@ async def referenced_voice_sha256s(db: Store) -> set[str]:
         rows = conn.execute("SELECT DISTINCT sha256 FROM voices").fetchall()
         return {str(r[0]) for r in rows if r[0]}
 
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 
 async def get_storage_table_counts(db: Store) -> dict[str, int]:
@@ -2149,6 +2145,6 @@ async def get_storage_table_counts(db: Store) -> dict[str, int]:
             for table in tables
         }
 
-    return await db.run(op)
+    return await db.run(op, readonly=True)
 
 

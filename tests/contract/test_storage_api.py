@@ -261,3 +261,31 @@ def test_storage_prune_respects_grace_window_and_skips_active_temp_files(storage
     assert r_force.json()["voice_files_pruned"] == 2
     assert not fresh_orphan.exists()
     assert not active_tmp.exists()
+
+
+def test_prompt_sha256_matches_db_normalization_and_anatomy_env(storage_env, monkeypatch):
+    from heylook_llm.db import compute_prompt_sha256
+
+    client, store, tmp_path = storage_env
+    raw_prompt = "Line one.\r\nLine two.\r\n"
+    assert prompt_sha256(raw_prompt) == compute_prompt_sha256(raw_prompt)
+
+    preset = asyncio.run(create_preset(store, name="P_CRLF", system_prompt=raw_prompt))
+    snap_dir = tmp_path / "prefix_snapshots"
+    _write_fake_snapshot(
+        snap_dir / "crlf_fresh.safetensors",
+        preset_id=preset["id"],
+        model_id="Qwen4-Test",
+        p_sha=prompt_sha256(raw_prompt),
+    )
+
+    anatomy_dir = tmp_path / "custom_anatomy"
+    anatomy_dir.mkdir()
+    (anatomy_dir / "trace_1.json").write_text('{"id": "trace_1"}')
+    monkeypatch.setenv("HEYLOOK_ANATOMY_DIR", str(anatomy_dir))
+
+    inv = client.get("/v1/admin/storage").json()
+    snaps = {s["filename"]: s["status"] for s in inv["prefix_snapshots"]["items"]}
+    assert snaps["crlf_fresh.safetensors"] == "fresh"
+    assert inv["research_artifacts"]["anatomy"]["files"] == 1
+    assert inv["research_artifacts"]["anatomy"]["bytes"] == len('{"id": "trace_1"}')
