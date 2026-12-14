@@ -86,6 +86,7 @@ class PresetRecord:
     system_media: tuple[dict[str, Any], ...] | None = None
     external_key: str | None = None
     prompt_mode: str = "replace"
+    composition: tuple[str, ...] | None = None
 
     def to_export_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -99,6 +100,8 @@ class PresetRecord:
             out["external_key"] = self.external_key
         if self.prompt_mode and self.prompt_mode != "replace":
             out["prompt_mode"] = self.prompt_mode
+        if self.composition:
+            out["composition"] = list(self.composition)
         return out
 
 
@@ -120,6 +123,7 @@ class ImportItem:
     prompt_changed: bool = False
     media_changed: bool = False
     prompt_mode_changed: bool = False
+    composition_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +231,19 @@ def normalize_prompt_mode(value: Any) -> str:
     return cleaned
 
 
+def normalize_composition(value: Any) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise PresetFormatError("Preset 'composition' must be a list of preset references or null")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PresetFormatError("Each entry in preset 'composition' must be a non-empty string")
+        out.append(item.strip())
+    return tuple(out) if out else None
+
+
 def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> PresetRecord:
     if not isinstance(raw, dict):
         raise PresetFormatError("Preset entry must be a JSON object")
@@ -238,6 +255,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
     media = normalize_system_media(raw.get("system_media")) if "system_media" in raw else None
     external_key = normalize_external_key(raw.get("external_key"))
     prompt_mode = normalize_prompt_mode(raw.get("prompt_mode"))
+    composition = normalize_composition(raw.get("composition")) if "composition" in raw else None
     return PresetRecord(
         name=name.strip(),
         system_prompt=prompt,
@@ -245,6 +263,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
         system_media=media,
         external_key=external_key,
         prompt_mode=prompt_mode,
+        composition=composition,
     )
 
 
@@ -398,6 +417,10 @@ def serialize_preset_markdown(preset: PresetRecord | dict[str, Any]) -> str:
         lines.append(f"external_key: {_format_yaml_scalar(rec.external_key)}")
     if rec.prompt_mode and rec.prompt_mode != "replace":
         lines.append(f"prompt_mode: {_format_yaml_scalar(rec.prompt_mode)}")
+    if rec.composition:
+        lines.append("composition:")
+        for ref in rec.composition:
+            lines.append(f"  - {_format_yaml_scalar(ref)}")
     if rec.params:
         lines.append("params:")
         for key in sorted(rec.params.keys()):
@@ -426,6 +449,7 @@ def parse_preset_markdown(
     name: str | None = None
     external_key: str | None = None
     prompt_mode: str | None = None
+    composition: list[str] | None = None
     params: dict[str, Any] = {}
     body_text = cleaned
 
@@ -440,12 +464,14 @@ def parse_preset_markdown(
 
         fm_lines = lines[1:end_idx]
         in_params = False
+        in_composition = False
         for line in fm_lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if indent == 0:
                 in_params = False
+                in_composition = False
                 if ":" not in line:
                     raise PresetFormatError(f"Malformed frontmatter line: {line!r}")
                 key, rest = line.split(":", 1)
@@ -457,6 +483,20 @@ def parse_preset_markdown(
                     external_key = _parse_yaml_scalar(rest_s, as_string=True) or None
                 elif key == "prompt_mode":
                     prompt_mode = _parse_yaml_scalar(rest_s, as_string=True) or None
+                elif key == "composition":
+                    if not rest_s:
+                        in_composition = True
+                        composition = []
+                    elif rest_s.startswith("["):
+                        try:
+                            parsed_c = json.loads(rest_s)
+                        except json.JSONDecodeError as exc:
+                            raise PresetFormatError(f"Invalid inline composition JSON: {exc}") from None
+                        if not isinstance(parsed_c, list):
+                            raise PresetFormatError("Frontmatter 'composition' must be a list")
+                        composition = parsed_c
+                    else:
+                        raise PresetFormatError(f"Unexpected value for 'composition': {rest_s!r}")
                 elif key == "params":
                     if not rest_s:
                         in_params = True
@@ -479,6 +519,14 @@ def parse_preset_markdown(
                 val = _parse_yaml_scalar(p_rest.strip())
                 if val is not None:
                     params[p_key] = val
+            elif in_composition:
+                stripped = line.strip()
+                if not stripped.startswith("- "):
+                    raise PresetFormatError(f"Malformed composition item: {line!r}")
+                item_val = _parse_yaml_scalar(stripped[2:].strip(), as_string=True)
+                if composition is None:
+                    composition = []
+                composition.append(item_val)
             else:
                 raise PresetFormatError(f"Unexpected indented frontmatter line: {line!r}")
 
@@ -506,6 +554,8 @@ def parse_preset_markdown(
         raw_rec["external_key"] = external_key
     if prompt_mode is not None:
         raw_rec["prompt_mode"] = prompt_mode
+    if composition is not None:
+        raw_rec["composition"] = composition
     return normalize_preset(raw_rec, validate_params=validate_params)
 
 
@@ -1018,7 +1068,10 @@ def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool,
     )
     existing_mode = existing.get("prompt_mode") or "replace"
     mode_changed = existing_mode != (incoming.prompt_mode or "replace")
-    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed)
+    existing_comp = tuple(existing.get("composition") or ())
+    incoming_comp = tuple(incoming.composition or ())
+    comp_changed = existing_comp != incoming_comp
+    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed or comp_changed)
     return changed, tuple(param_diffs), prompt_changed, tuple(prompt_diff)
 
 
@@ -1036,6 +1089,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                 and _media_fingerprint(cur.get("system_media")) != _media_fingerprint(rec.system_media)
             )
             mode_changed = (cur.get("prompt_mode") or "replace") != (rec.prompt_mode or "replace")
+            comp_changed = tuple(cur.get("composition") or ()) != tuple(rec.composition or ())
             items.append(
                 ImportItem(
                     incoming=rec,
@@ -1046,6 +1100,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                     prompt_changed=prompt_changed,
                     media_changed=media_changed,
                     prompt_mode_changed=mode_changed,
+                    composition_changed=comp_changed,
                 )
             )
     return ImportPlan(items=tuple(items))
@@ -1061,6 +1116,11 @@ def format_item_diff(item: ImportItem) -> str:
     if item.prompt_mode_changed:
         old_mode = (item.existing or {}).get("prompt_mode") or "replace"
         lines.append(f"Prompt mode: {old_mode} -> {item.incoming.prompt_mode}")
+
+    if item.composition_changed:
+        old_comp = list((item.existing or {}).get("composition") or [])
+        new_comp = list(item.incoming.composition or [])
+        lines.append(f"Composition: {old_comp} -> {new_comp}")
 
     if item.param_diffs:
         lines.append("Params:")

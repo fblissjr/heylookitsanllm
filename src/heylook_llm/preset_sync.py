@@ -89,6 +89,7 @@ class SyncPresetEntry:
     external_key: str | None = None
     prompt_mode: str | None = None
     system_media: tuple[dict[str, Any], ...] | None = None
+    composition: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -111,6 +112,9 @@ class SyncAction:
     old_prompt_mode: str = "replace"
     new_prompt_mode: str = "replace"
     update_prompt_mode: bool = False
+    old_composition: tuple[str, ...] | None = None
+    new_composition: tuple[str, ...] | None = None
+    update_composition: bool = False
     update_media: bool = False
     media_changed: bool = False
     remote_prompt_sha256: str | None = None
@@ -702,6 +706,8 @@ def plan_preset_sync(
             k: v for k, v in ((remote or {}).get("params") or {}).items() if v is not None
         }
         old_mode = str((remote or {}).get("prompt_mode") or "replace")
+        raw_old_comp = (remote or {}).get("composition")
+        old_comp: tuple[str, ...] | None = tuple(raw_old_comp) if raw_old_comp else None
 
         new_sys = normalize_prompt(entry.system_prompt)
         new_sha = compute_prompt_sha256(new_sys)
@@ -711,9 +717,14 @@ def plan_preset_sync(
         if remote is None:
             new_params = dict(entry.params)
             new_mode = entry.prompt_mode or "replace"
+            new_comp: tuple[str, ...] | None = entry.composition if entry.composition else None
         else:
             new_params = dict(entry.params) if entry_updates_params else dict(old_params)
             new_mode = entry.prompt_mode if entry.prompt_mode is not None else old_mode
+            if entry.composition is None:
+                new_comp = old_comp
+            else:
+                new_comp = entry.composition if entry.composition else None
 
         if remote is None:
             prompt_diff = tuple(
@@ -748,6 +759,9 @@ def plan_preset_sync(
                     old_prompt_mode="replace",
                     new_prompt_mode=new_mode,
                     update_prompt_mode=True,
+                    old_composition=None,
+                    new_composition=new_comp,
+                    update_composition=new_comp is not None,
                     update_media=entry.system_media is not None,
                     media_changed=bool(entry.system_media),
                     remote_prompt_sha256=None,
@@ -771,6 +785,7 @@ def plan_preset_sync(
             params=new_params if entry_updates_params else old_params,
             system_media=entry.system_media,
             prompt_mode=new_mode,
+            composition=new_comp,
         )
         changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
         media_changed = (
@@ -778,6 +793,7 @@ def plan_preset_sync(
             and _media_fingerprint(remote.get("system_media")) != _media_fingerprint(entry.system_media)
         )
         mode_changed = old_mode != new_mode
+        comp_changed = old_comp != new_comp
 
         if not changed:
             if stamp_external_key is not None:
@@ -810,6 +826,9 @@ def plan_preset_sync(
                 old_prompt_mode=old_mode,
                 new_prompt_mode=new_mode,
                 update_prompt_mode=mode_changed,
+                old_composition=old_comp,
+                new_composition=new_comp,
+                update_composition=comp_changed,
                 update_media=media_changed,
                 media_changed=media_changed,
                 remote_prompt_sha256=old_sha,

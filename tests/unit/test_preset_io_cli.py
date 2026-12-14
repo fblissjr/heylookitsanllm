@@ -379,6 +379,41 @@ class TestPresetDiffAndPlan:
         assert "=== Same (existing -> incoming) ===" in combined
         assert "(no differences)" in combined
 
+    def test_composition_round_trip_json_markdown_and_diff(self):
+        rec = PresetRecord(
+            name="Ideogram Warm",
+            external_key="shrugtools:ideogram-warm",
+            composition=("shrugtools:ideogram46-t2i-neutral", "h3:lens-lighting"),
+            params={"temperature": 1.0},
+        )
+        as_json = serialize_preset_json(rec)
+        parsed_json = parse_preset_json(as_json)
+        assert parsed_json.composition == ("shrugtools:ideogram46-t2i-neutral", "h3:lens-lighting")
+
+        as_md = serialize_preset_markdown(rec)
+        assert "composition:" in as_md
+        parsed_md = parse_preset_markdown(as_md)
+        assert parsed_md.composition == ("shrugtools:ideogram46-t2i-neutral", "h3:lens-lighting")
+
+        inline_md = (
+            "---\n"
+            "name: Inline Recipe\n"
+            'composition: ["a", "b"]\n'
+            "---\n"
+        )
+        assert parse_preset_markdown(inline_md).composition == ("a", "b")
+
+        existing = [{
+            "name": "Ideogram Warm",
+            "system_prompt": None,
+            "params": {"temperature": 1.0},
+            "composition": ["shrugtools:ideogram46-t2i-neutral"],
+        }]
+        plan = plan_import([rec], existing)
+        assert len(plan.changed_existing_items) == 1
+        assert plan.changed_existing_items[0].composition_changed is True
+        assert "Composition:" in format_item_diff(plan.changed_existing_items[0])
+
 
 @pytest.mark.unit
 class TestHeylookCliPresets:

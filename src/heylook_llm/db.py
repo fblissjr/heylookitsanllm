@@ -49,7 +49,7 @@ _SCHEMA_VERSION = 7
 # and the UPDATE silently drop it -- the repo's named defect class, on the
 # widest table in the store. One name, two consumers.
 UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
-    {"title", "model_id", "system_prompt", "system_media", "params", "applied_preset_id"}
+    {"title", "model_id", "system_prompt", "system_media", "params", "applied_preset_id", "applied_preset_ids"}
 )
 
 _UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     system_prompt TEXT,
     params        TEXT NOT NULL DEFAULT '{}',
     applied_preset_id TEXT,
+    applied_preset_ids TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -117,6 +118,7 @@ CREATE TABLE IF NOT EXISTS presets (
     external_key  TEXT,
     seeded_sha256 TEXT,
     prompt_mode   TEXT NOT NULL DEFAULT 'replace',
+    composition   TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -713,6 +715,7 @@ class Store:
         self._conn.execute("DROP TABLE IF EXISTS notebooks")
         self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'notebook'")
         self._ensure_preset_columns()
+        self._ensure_conversation_columns()
 
     @property
     def path(self) -> str:
@@ -742,10 +745,22 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE presets ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'replace'"
             )
+        if "composition" not in cols:
+            self._conn.execute("ALTER TABLE presets ADD COLUMN composition TEXT")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_presets_external_key "
             "ON presets(external_key) WHERE external_key IS NOT NULL"
         )
+
+    def _ensure_conversation_columns(self):
+        """Idempotently add additive columns to existing conversations tables
+        without dropping user conversations."""
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(conversations)").fetchall()
+        }
+        if "applied_preset_ids" not in cols:
+            self._conn.execute("ALTER TABLE conversations ADD COLUMN applied_preset_ids TEXT")
 
     async def run(self, fn, *args):
         """Run a sync store operation, transactionally, on the store thread."""
@@ -862,7 +877,10 @@ async def clear_all_data(db: Store) -> dict:
 
 # Single source of truth per table: the SELECT string derives from the names
 # list, so the two can never drift (zip would silently mispair otherwise).
-_CONV_NAMES = ["id", "title", "model_id", "system_prompt", "params", "applied_preset_id", "created_at", "updated_at"]
+_CONV_NAMES = [
+    "id", "title", "model_id", "system_prompt", "params",
+    "applied_preset_id", "applied_preset_ids", "created_at", "updated_at",
+]
 _MSG_NAMES = ["id", "role", "content_blocks", "thinking", "model_id", "position", "created_at", "updated_at"]
 # What the LIST needs, which is not what a single conversation needs. The
 # sidebar renders a title and orders by recency; it reads neither the stored
@@ -904,13 +922,49 @@ def _encode_params(params) -> str:
         raise ValueError(f"'params' is not JSON-serializable: {e}")
 
 
+def _normalize_applied_preset_ids(value: Any) -> list[str]:
+    """Validate and normalize an ordered list of preset IDs for conversation provenance."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("'applied_preset_ids' must be a list of strings")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Each entry in 'applied_preset_ids' must be a non-empty string")
+        out.append(item.strip())
+    if len(out) > MAX_COMPOSITION_REFS:
+        raise ValueError(f"'applied_preset_ids' exceeds maximum length ({MAX_COMPOSITION_REFS})")
+    return out
+
+
+def _decode_applied_preset_ids(d: dict) -> dict:
+    """Decode `applied_preset_ids`, backfilling from legacy `applied_preset_id` when null."""
+    raw = d.get("applied_preset_ids")
+    parsed: list[str] | None = None
+    if isinstance(raw, list):
+        parsed = [str(x) for x in raw if isinstance(x, str) and x.strip()]
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                parsed = [str(x) for x in loaded if isinstance(x, str) and x.strip()]
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+    if parsed is None:
+        legacy = d.get("applied_preset_id")
+        parsed = [legacy] if isinstance(legacy, str) and legacy.strip() else []
+    d["applied_preset_ids"] = parsed
+    return d
+
+
 def _conv_row_to_dict(row) -> dict:
-    return _decode_params(dict(zip(_CONV_NAMES, row)))
+    return _decode_applied_preset_ids(_decode_params(dict(zip(_CONV_NAMES, row))))
 
 
 def _conv_list_row_to_dict(row) -> dict:
     # No params column to decode -- the list does not carry one.
-    return dict(zip(_CONV_LIST_NAMES, row))
+    return _decode_applied_preset_ids(dict(zip(_CONV_LIST_NAMES, row)))
 
 
 def _touch_conversation(conn, conv_id: str, now: str) -> None:
@@ -959,24 +1013,38 @@ async def create_conversation(
     system_media: list[dict] | None = None,
     params: dict | None = None,
     applied_preset_id: str | None = None,
+    applied_preset_ids: list[str] | None = None,
 ) -> dict:
     """Create a new conversation and return it.
 
-    ``applied_preset_id`` at creation is the new-document preset inheritance:
-    the document explicitly STARTS as that preset, which is an apply, so the
-    stamp is legitimate under the explicit-stamps-only rule. A dangling id
-    stays harmless -- readers resolve stamps against the live preset list.
+    ``applied_preset_id`` / ``applied_preset_ids`` at creation is the
+    new-document preset inheritance: the document explicitly STARTS as that
+    preset stack, which is an apply, so the stamp is legitimate under the
+    explicit-stamps-only rule. A dangling id stays harmless -- readers resolve
+    stamps against the live preset list.
     """
     conv_id = new_id()
     now = _now_iso()
     params = params or {}
     params_json = _encode_params(params)
     norm_media = normalize_system_media(system_media)
+    if applied_preset_ids is not None:
+        norm_preset_ids = _normalize_applied_preset_ids(applied_preset_ids)
+        eff_preset_id = norm_preset_ids[0] if norm_preset_ids else None
+    elif applied_preset_id:
+        eff_preset_id = applied_preset_id
+        norm_preset_ids = [applied_preset_id]
+    else:
+        eff_preset_id = None
+        norm_preset_ids = []
+    preset_ids_json = json_codec.dumps(norm_preset_ids) if norm_preset_ids else None
+
     def op(conn):
         conn.execute(
-            "INSERT INTO conversations (id, title, model_id, system_prompt, params, applied_preset_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (conv_id, title, model_id, system_prompt, params_json, applied_preset_id, now, now),
+            "INSERT INTO conversations "
+            "(id, title, model_id, system_prompt, params, applied_preset_id, applied_preset_ids, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (conv_id, title, model_id, system_prompt, params_json, eff_preset_id, preset_ids_json, now, now),
         )
         return _write_system_media(conn, "conversation", conv_id, norm_media, now) if norm_media else []
     stored_media = await db.run(op)
@@ -987,7 +1055,8 @@ async def create_conversation(
         "system_prompt": system_prompt,
         "system_media": stored_media,
         "params": params,
-        "applied_preset_id": applied_preset_id,
+        "applied_preset_id": eff_preset_id,
+        "applied_preset_ids": norm_preset_ids,
         "created_at": now,
         "updated_at": now,
         "messages": [],
@@ -1012,9 +1081,20 @@ async def update_conversation(
     has_media_update = "system_media" in updates
     norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
 
+    if "applied_preset_ids" in updates:
+        norm_ids = _normalize_applied_preset_ids(updates["applied_preset_ids"])
+        updates["applied_preset_ids"] = norm_ids
+        updates["applied_preset_id"] = norm_ids[0] if norm_ids else None
+    elif "applied_preset_id" in updates:
+        pid = updates["applied_preset_id"]
+        updates["applied_preset_ids"] = [pid] if isinstance(pid, str) and pid.strip() else []
+
     sql_updates = dict(updates)
     if "params" in sql_updates:
         sql_updates["params"] = _encode_params(sql_updates["params"])
+    if "applied_preset_ids" in sql_updates:
+        ids_val = sql_updates["applied_preset_ids"]
+        sql_updates["applied_preset_ids"] = json_codec.dumps(ids_val) if ids_val else None
 
     now = _now_iso()
     def op(conn):
@@ -1089,9 +1169,11 @@ async def clone_conversation(
 
         cloned_title = title if (title is not None and title.strip()) else f"Copy of {src_conv['title']}"
 
+        cloned_preset_ids = src_conv["applied_preset_ids"]
         conn.execute(
-            "INSERT INTO conversations (id, title, model_id, system_prompt, params, applied_preset_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations "
+            "(id, title, model_id, system_prompt, params, applied_preset_id, applied_preset_ids, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 new_conv_id,
                 cloned_title,
@@ -1099,6 +1181,7 @@ async def clone_conversation(
                 src_conv["system_prompt"],
                 _encode_params(src_conv["params"]),
                 src_conv["applied_preset_id"],
+                json_codec.dumps(cloned_preset_ids) if cloned_preset_ids else None,
                 now,
                 now,
             ),
@@ -1185,6 +1268,7 @@ async def clone_conversation(
             "system_media": cloned_sys_media,
             "params": src_conv["params"],
             "applied_preset_id": src_conv["applied_preset_id"],
+            "applied_preset_ids": cloned_preset_ids,
             "created_at": now,
             "updated_at": now,
             "messages": cloned_msgs,
@@ -1483,6 +1567,8 @@ class PresetExternalKeyTaken(ValueError):
 
 
 VALID_PROMPT_MODES: frozenset[str] = frozenset({"replace", "prepend", "append"})
+VALID_PRESET_KINDS: frozenset[str] = frozenset({"base", "lens", "sampler", "bundle", "recipe"})
+MAX_COMPOSITION_REFS = 32
 
 
 def normalize_preset_prompt(system_prompt: str | None) -> str | None:
@@ -1501,15 +1587,75 @@ def compute_prompt_sha256(system_prompt: str | None) -> str | None:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def normalize_preset_composition(value: Any) -> list[str] | None:
+    """Validate and normalize an ordered list of preset composition refs.
+
+    Empty lists normalize to None (clears composition).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("Preset 'composition' must be a list of preset references or null")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Each entry in preset 'composition' must be a non-empty string")
+        out.append(item.strip())
+    if len(out) > MAX_COMPOSITION_REFS:
+        raise ValueError(f"Preset 'composition' exceeds maximum length ({MAX_COMPOSITION_REFS})")
+    return out or None
+
+
+def derive_preset_namespace(external_key: str | None) -> str | None:
+    """Derive client/app namespace from an `external_key` prefix before `:`."""
+    if not isinstance(external_key, str) or ":" not in external_key:
+        return None
+    prefix = external_key.split(":", 1)[0].strip()
+    return prefix or None
+
+
+def derive_preset_kind(preset: dict[str, Any]) -> str:
+    """Derive a preset's semantic role strictly from its stored fields.
+
+    - ``recipe``: carries a non-empty ``composition`` stack of preset references.
+    - ``lens``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt/media.
+    - ``sampler``: no prompt/media, carries sampler ``params``.
+    - ``bundle``: ``replace`` prompt/media AND non-empty ``params``.
+    - ``base``: ``replace`` prompt/media without ``params`` (or empty shell).
+    """
+    if preset.get("composition"):
+        return "recipe"
+    has_prompt = normalize_preset_prompt(preset.get("system_prompt")) is not None
+    has_media = bool(preset.get("system_media"))
+    has_content = has_prompt or has_media
+    params = preset.get("params") or {}
+    has_params = any(v is not None for v in params.values()) if isinstance(params, dict) else False
+    mode = (preset.get("prompt_mode") or "replace").lower()
+    if has_content and mode in ("prepend", "append"):
+        return "lens"
+    if not has_content and has_params:
+        return "sampler"
+    if has_content and has_params:
+        return "bundle"
+    return "base"
+
+
+def _attach_preset_derived(preset: dict[str, Any]) -> dict[str, Any]:
+    """Attach server-derived ``kind`` and ``namespace`` once ``system_media`` is populated."""
+    preset["kind"] = derive_preset_kind(preset)
+    preset["namespace"] = derive_preset_namespace(preset.get("external_key"))
+    return preset
+
+
 _PRESET_NAMES = [
     "id", "name", "system_prompt", "params",
-    "external_key", "seeded_sha256", "prompt_mode",
+    "external_key", "seeded_sha256", "prompt_mode", "composition",
     "created_at", "updated_at",
 ]
 _PRESET_COLS = ", ".join(_PRESET_NAMES)
 _UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({
     "name", "system_prompt", "system_media", "params",
-    "external_key", "seeded_sha256", "prompt_mode",
+    "external_key", "seeded_sha256", "prompt_mode", "composition",
 })
 
 
@@ -1552,6 +1698,8 @@ def _validate_preset_fields(fields: dict) -> dict:
                     f"Preset 'prompt_mode' must be one of {sorted(VALID_PROMPT_MODES)}"
                 )
             out["prompt_mode"] = pm.strip().lower()
+    if "composition" in out:
+        out["composition"] = normalize_preset_composition(out["composition"])
     return out
 
 
@@ -1559,6 +1707,17 @@ def _preset_row_to_dict(row) -> dict:
     d = dict(zip(_PRESET_NAMES, row))
     d["params"] = json.loads(d["params"])
     d["prompt_mode"] = d.get("prompt_mode") or "replace"
+    raw_comp = d.get("composition")
+    if isinstance(raw_comp, str) and raw_comp.strip():
+        try:
+            loaded = json.loads(raw_comp)
+            d["composition"] = loaded if isinstance(loaded, list) and loaded else None
+        except (json.JSONDecodeError, TypeError):
+            d["composition"] = None
+    elif isinstance(raw_comp, list) and raw_comp:
+        d["composition"] = raw_comp
+    else:
+        d["composition"] = None
     d["prompt_sha256"] = compute_prompt_sha256(d.get("system_prompt"))
     return d
 
@@ -1587,6 +1746,7 @@ async def list_presets(db: Store) -> list[dict]:
         media_map = _read_system_media_map(conn, "preset", [p["id"] for p in presets])
         for p in presets:
             p["system_media"] = media_map.get(p["id"], [])
+            _attach_preset_derived(p)
         return presets
     return await db.run(op)
 
@@ -1605,7 +1765,7 @@ async def get_preset(db: Store, id_or_key: str) -> dict | None:
             return None
         preset = _preset_row_to_dict(row)
         preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
-        return preset
+        return _attach_preset_derived(preset)
     return await db.run(op)
 
 
@@ -1619,7 +1779,7 @@ async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
             if row is not None:
                 preset = _preset_row_to_dict(row)
                 preset["system_media"] = _read_system_media(conn, "preset", preset["id"])
-                return preset
+                return _attach_preset_derived(preset)
         return None
     return await db.run(op)
 
@@ -1634,6 +1794,7 @@ async def create_preset(
     external_key: str | None = None,
     seeded_sha256: str | None = None,
     prompt_mode: str = "replace",
+    composition: list[str] | None = None,
 ) -> dict:
     """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
     fields = _validate_preset_fields({
@@ -1642,10 +1803,12 @@ async def create_preset(
         "external_key": external_key,
         "seeded_sha256": seeded_sha256,
         "prompt_mode": prompt_mode,
+        "composition": composition,
     })
     norm_media = normalize_system_media(system_media)
     preset_id = new_id()
     now = _now_iso()
+    comp_json = json_codec.dumps(fields["composition"]) if fields["composition"] else None
 
     def op(conn):
         if _preset_name_taken(conn, fields["name"]):
@@ -1653,8 +1816,9 @@ async def create_preset(
         if fields["external_key"] is not None and _preset_external_key_taken(conn, fields["external_key"]):
             raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
         conn.execute(
-            "INSERT INTO presets (id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO presets "
+            "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 preset_id,
                 fields["name"],
@@ -1663,13 +1827,14 @@ async def create_preset(
                 fields["external_key"],
                 fields["seeded_sha256"],
                 fields["prompt_mode"],
+                comp_json,
                 now,
                 now,
             ),
         )
         return _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
     stored_media = await db.run(op)
-    return {
+    return _attach_preset_derived({
         "id": preset_id,
         "name": fields["name"],
         "system_prompt": system_prompt,
@@ -1678,10 +1843,11 @@ async def create_preset(
         "external_key": fields["external_key"],
         "seeded_sha256": fields["seeded_sha256"],
         "prompt_mode": fields["prompt_mode"],
+        "composition": fields["composition"],
         "prompt_sha256": compute_prompt_sha256(system_prompt),
         "created_at": now,
         "updated_at": now,
-    }
+    })
 
 
 async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
@@ -1697,6 +1863,9 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
     updates = _validate_preset_fields(updates)
     if "params" in updates:
         updates["params"] = json_codec.dumps(updates["params"])
+    if "composition" in updates:
+        comp_val = updates["composition"]
+        updates["composition"] = json_codec.dumps(comp_val) if comp_val else None
 
     now = _now_iso()
     def op(conn):
@@ -1729,7 +1898,7 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
         existing.update(**updates, updated_at=now)
         out = _preset_row_to_dict([existing[k] for k in _PRESET_NAMES])
         out["system_media"] = stored_media
-        return out
+        return _attach_preset_derived(out)
     return await db.run(op)
 
 

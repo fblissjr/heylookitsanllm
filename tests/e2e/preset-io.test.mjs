@@ -606,3 +606,29 @@ test('preset JSON, Markdown, and diff preserve external_key and prompt_mode', ()
   assert.equal(diffMode.changed, true);
   assert.equal(diffMode.promptModeChanged, true);
 });
+
+test('preset JSON, Markdown, and diff preserve composition stacks', () => {
+  const rec = {
+    name: 'Ideogram Warm',
+    system_prompt: null,
+    params: { temperature: 1.0 },
+    external_key: 'shrugtools:ideogram-warm',
+    composition: ['shrugtools:ideogram46-t2i-neutral', 'h3:lens-lighting'],
+  };
+  assert.deepEqual(parsePresetJson(serializePresetJson(rec)), rec);
+
+  const mdText = serializePresetMarkdown(rec);
+  assert.ok(mdText.includes('composition:'));
+  assert.deepEqual(parsePresetMarkdown(mdText), rec);
+
+  const inlineMd = '---\nname: Inline\ncomposition: ["a", "b"]\n---\n';
+  assert.deepEqual(parsePresetMarkdown(inlineMd).composition, ['a', 'b']);
+
+  const diffSame = diffPreset(rec, rec);
+  assert.equal(diffSame.changed, false);
+  assert.equal(diffSame.compositionChanged, false);
+
+  const diffComp = diffPreset(rec, { ...rec, composition: ['shrugtools:ideogram46-t2i-neutral'] });
+  assert.equal(diffComp.changed, true);
+  assert.equal(diffComp.compositionChanged, true);
+});

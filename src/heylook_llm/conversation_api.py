@@ -61,7 +61,11 @@ class ConversationCreate(BaseModel):
     # A new document can START as a preset (v3's new-conversation inheritance)
     # -- that is an explicit apply at birth, so it stamps. Same contract as
     # ConversationUpdate.applied_preset_id otherwise.
-    applied_preset_id: str | None = None
+    applied_preset_id: str | None = Field(default=None)
+    applied_preset_ids: list[str] | None = Field(
+        default=None,
+        description="Ordered list of preset IDs explicitly applied/composed onto this conversation.",
+    )
 
 
 class ConversationUpdate(BaseModel):
@@ -70,12 +74,16 @@ class ConversationUpdate(BaseModel):
     system_prompt: str | None = None
     system_media: list[dict] | None = Field(default=None)
     params: SamplerParams | None = None
-    # Which preset this conversation is running. EXPLICIT stamps only (an
+    # Which preset(s) this conversation is running. EXPLICIT stamps only (an
     # Apply or a Save writes it); a document whose state merely happens to
     # match a preset is labelled by live client-side inference and never
     # stamped -- storing an inference could bind stale state to the wrong
-    # document (the v1.39.7 lesson). null clears the association.
-    applied_preset_id: str | None = None
+    # document (the v1.39.7 lesson). null / [] clears the association.
+    applied_preset_id: str | None = Field(default=None)
+    applied_preset_ids: list[str] | None = Field(
+        default=None,
+        description="Ordered list of preset IDs explicitly applied/composed onto this conversation.",
+    )
 
 
 class ConversationClone(BaseModel):
@@ -132,6 +140,7 @@ async def create_conversation(request: Request, body: ConversationCreate):
             conn, title=body.title, model_id=body.model_id,
             system_prompt=body.system_prompt, system_media=body.system_media,
             params=body.params, applied_preset_id=body.applied_preset_id,
+            applied_preset_ids=body.applied_preset_ids,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

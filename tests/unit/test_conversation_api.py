@@ -396,3 +396,53 @@ class TestConversationCloneEndpoints:
             assert data["id"] != conv_id
             if expected_contents is not None:
                 assert [m["content"] for m in data["messages"]] == expected_contents
+
+    @pytest.mark.asyncio
+    async def test_applied_preset_ids_stack_round_trip_clone_and_legacy_backfill(self, app, conn):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # Create with multi-preset stack: applied_preset_id mirrors first item.
+            r_create = await client.post("/v1/conversations", json={
+                "title": "Composed Chat",
+                "applied_preset_ids": ["p-base", "p-lens-1", "p-sampler"],
+            })
+            assert r_create.status_code == 201
+            created = r_create.json()
+            assert created["applied_preset_ids"] == ["p-base", "p-lens-1", "p-sampler"]
+            assert created["applied_preset_id"] == "p-base"
+
+            # List and Get both carry the ordered stack.
+            listed = (await client.get("/v1/conversations")).json()["conversations"]
+            assert listed[0]["applied_preset_ids"] == ["p-base", "p-lens-1", "p-sampler"]
+            fetched = (await client.get(f"/v1/conversations/{created['id']}")).json()
+            assert fetched["applied_preset_ids"] == ["p-base", "p-lens-1", "p-sampler"]
+
+            # Clone preserves applied_preset_ids.
+            cloned = (await client.post(f"/v1/conversations/{created['id']}/clone")).json()
+            assert cloned["applied_preset_ids"] == ["p-base", "p-lens-1", "p-sampler"]
+            assert cloned["applied_preset_id"] == "p-base"
+
+            # Legacy single applied_preset_id update syncs applied_preset_ids.
+            u_single = (await client.put(f"/v1/conversations/{created['id']}", json={
+                "applied_preset_id": "p-only",
+            })).json()
+            assert u_single["applied_preset_id"] == "p-only"
+            assert u_single["applied_preset_ids"] == ["p-only"]
+
+            # Clearing via empty list clears both.
+            u_clear = (await client.put(f"/v1/conversations/{created['id']}", json={
+                "applied_preset_ids": [],
+            })).json()
+            assert u_clear["applied_preset_id"] is None
+            assert u_clear["applied_preset_ids"] == []
+
+        # Legacy DB row with NULL applied_preset_ids backfills from applied_preset_id on read.
+        legacy = await db.create_conversation(conn, title="Legacy", applied_preset_id="p-legacy")
+        await conn.run(lambda c: c.execute(
+            "UPDATE conversations SET applied_preset_ids = NULL WHERE id = ?",
+            (legacy["id"],),
+        ))
+        read_back = await db.get_conversation(conn, legacy["id"])
+        assert read_back is not None
+        assert read_back["applied_preset_id"] == "p-legacy"
+        assert read_back["applied_preset_ids"] == ["p-legacy"]

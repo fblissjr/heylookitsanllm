@@ -515,3 +515,158 @@ class TestPresetResolveEndpoints:
 
         # Unloaded models were NEVER loaded.
         assert load_calls == []
+
+    @pytest.mark.asyncio
+    async def test_kind_namespace_filters_recipes_cycles_missing_ref_and_resolved_params(self, resolve_client):
+        client, load_calls = resolve_client
+        png_1px = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+
+        # Create one preset of every server-derived kind across namespaces.
+        p_base = (await client.post("/v1/presets", json={
+            "name": "Ideogram Neutral",
+            "external_key": "shrugtools:ideogram46-t2i-neutral",
+            "system_prompt": "Neutral T2I contract.",
+            "system_media": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_1px}}
+            ],
+        })).json()
+        assert p_base["kind"] == "base"
+        assert p_base["namespace"] == "shrugtools"
+
+        p_lens = (await client.post("/v1/presets", json={
+            "name": "Lighting Warm",
+            "external_key": "h3:lens-lighting-warm",
+            "system_prompt": "Warm tungsten lighting.",
+            "prompt_mode": "append",
+        })).json()
+        assert p_lens["kind"] == "lens"
+        assert p_lens["namespace"] == "h3"
+
+        p_sampler = (await client.post("/v1/presets", json={
+            "name": "Creative Pure MinP",
+            "params": {"temperature": 1.0, "min_p": 0.05, "top_k": 0, "enable_thinking": True, "thinking_budget_tokens": 384},
+        })).json()
+        assert p_sampler["kind"] == "sampler"
+        assert p_sampler["namespace"] is None
+
+        p_bundle = (await client.post("/v1/presets", json={
+            "name": "Legacy Coupled",
+            "system_prompt": "Old bundle.",
+            "params": {"temperature": 0.7},
+        })).json()
+        assert p_bundle["kind"] == "bundle"
+        assert p_bundle["namespace"] is None
+
+        p_recipe = (await client.post("/v1/presets", json={
+            "name": "Ideogram Warm Recipe",
+            "external_key": "shrugtools:ideogram46-warm-recipe",
+            "composition": [
+                "shrugtools:ideogram46-t2i-neutral",
+                "h3:lens-lighting-warm",
+                p_sampler["id"],
+            ],
+        })).json()
+        assert p_recipe["kind"] == "recipe"
+        assert p_recipe["namespace"] == "shrugtools"
+        assert p_recipe["composition"] == [
+            "shrugtools:ideogram46-t2i-neutral",
+            "h3:lens-lighting-warm",
+            p_sampler["id"],
+        ]
+
+        # Server-side list filtering by kind and namespace (including empty string for personal).
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=lens")).json()["presets"]] == ["Lighting Warm"]
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=recipe")).json()["presets"]] == ["Ideogram Warm Recipe"]
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=sampler")).json()["presets"]] == ["Creative Pure MinP"]
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=bundle")).json()["presets"]] == ["Legacy Coupled"]
+        assert {p["name"] for p in (await client.get("/v1/presets?namespace=shrugtools")).json()["presets"]} == {
+            "Ideogram Neutral",
+            "Ideogram Warm Recipe",
+        }
+        assert {p["name"] for p in (await client.get("/v1/presets?namespace=")).json()["presets"]} == {
+            "Creative Pure MinP",
+            "Legacy Coupled",
+        }
+
+        # Resolve recipe by GET and POST (inline_media=False preserves compact blob URL ref).
+        r_res = await client.post("/v1/presets/resolve", json={
+            "presets": ["shrugtools:ideogram46-warm-recipe"],
+            "model": "qwen4-mlx",
+            "inline_media": False,
+        })
+        assert r_res.status_code == 200
+        body = r_res.json()
+        assert body["resolved_system_prompt"] == "Neutral T2I contract.\n\nWarm tungsten lighting."
+        assert body["resolved_params"] == {
+            "enable_thinking": True,
+            "thinking_budget_tokens": 384,
+            "temperature": 1.0,
+            "min_p": 0.05,
+            "top_k": 0,
+        }
+        assert len(body["resolved_system_media"]) == 1
+        assert body["resolved_system_media"][0]["source"]["type"] == "url"
+        assert "/v1/presets/" in body["resolved_system_media"][0]["source"]["url"]
+        assert [(p["name"], p["kind"], p["namespace"]) for p in body["resolved_presets"]] == [
+            ("Ideogram Neutral", "base", "shrugtools"),
+            ("Lighting Warm", "lens", "h3"),
+            ("Creative Pure MinP", "sampler", None),
+        ]
+
+        # Editing the referenced lens updates the recipe live on next resolve (zero stale copies).
+        r_edit = await client.put(f"/v1/presets/{p_lens['id']}", json={
+            "system_prompt": "Warm tungsten 35mm lighting.",
+        })
+        assert r_edit.status_code == 200
+        r_get_res = await client.get("/v1/presets/shrugtools:ideogram46-warm-recipe/resolve?model=qwen4-mlx")
+        assert r_get_res.status_code == 200
+        assert r_get_res.json()["resolved_system_prompt"] == (
+            "Neutral T2I contract.\n\nWarm tungsten 35mm lighting."
+        )
+        assert r_get_res.json()["resolved_system_media"][0]["source"]["type"] == "base64"
+
+        # Cycle detection (A -> B -> A) -> 400.
+        r_a = (await client.post("/v1/presets", json={"name": "Cycle A", "composition": ["Cycle B"]})).json()
+        await client.post("/v1/presets", json={"name": "Cycle B", "composition": [r_a["id"]]})
+        r_cyc = await client.post("/v1/presets/resolve", json={"presets": ["Cycle A"], "model": "qwen4-mlx"})
+        assert r_cyc.status_code == 400
+        assert "cycle" in r_cyc.json()["detail"].lower()
+
+        # Max depth guard (chain > 4 deep) -> 400.
+        prev = "Ideogram Neutral"
+        for i in range(5):
+            r_d = (await client.post("/v1/presets", json={"name": f"Depth {i}", "composition": [prev]})).json()
+            prev = r_d["id"]
+        r_deep = await client.post("/v1/presets/resolve", json={"presets": [prev], "model": "qwen4-mlx"})
+        assert r_deep.status_code == 400
+        assert "depth" in r_deep.json()["detail"].lower()
+
+        # Deleting a referenced lens makes resolving the recipe fail loud (404 naming missing ref + parent).
+        assert (await client.delete(f"/v1/presets/{p_lens['id']}")).status_code == 200
+        r_missing = await client.post("/v1/presets/resolve", json={
+            "presets": ["shrugtools:ideogram46-warm-recipe"],
+            "model": "qwen4-mlx",
+        })
+        assert r_missing.status_code == 404
+        assert "h3:lens-lighting-warm" in r_missing.json()["detail"]
+        assert "Ideogram Warm Recipe" in r_missing.json()["detail"]
+
+        # POST /v1/presets/sync preserves and updates composition cleanly.
+        r_sync = await client.post("/v1/presets/sync", json={
+            "mode": "apply",
+            "presets": [{
+                "external_key": "h3:synced-recipe",
+                "name": "Synced Recipe",
+                "composition": ["shrugtools:ideogram46-t2i-neutral", p_sampler["id"]],
+            }],
+        })
+        assert r_sync.status_code == 200
+        synced = (await client.get("/v1/presets/h3:synced-recipe")).json()
+        assert synced["kind"] == "recipe"
+        assert synced["namespace"] == "h3"
+        assert synced["composition"] == ["shrugtools:ideogram46-t2i-neutral", p_sampler["id"]]
+
+        # Unloaded models were NEVER loaded.
+        assert load_calls == []

@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-13, v2.0.428, `main`.
+Last updated: 2026-12-14, v2.0.433, `main`.
 
 This file is STATUS: what is verified, what is open, where to start. Mechanisms
 live in `AGENTS.md` and `.claude/rules/`, the backlog in [TODO.md](./TODO.md), and
@@ -57,6 +57,7 @@ rather than carried forward as green.
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.433 backend-first preset `kind`/`namespace`, reference `composition` recursive `/v1/presets/resolve`, `resolved_*` outputs, & `conversations.applied_preset_ids` (`db.py`, `preset_{api,io,sync}.py`, `conversation_api.py`, `frontend/js/preset-io.js`, `docs/{api_integration,frontend_v3_spec}.md`) | `uv run pytest tests/unit/ tests/contract/ -q` on Metal (`2358 passed, 0 failed, 2 subtests passed`); `node --test tests/e2e/*.test.mjs` (`64/64`); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, `scripts/vendor_frontend.py --verify` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`. | v2.0.433 |
 | v2.0.427–v2.0.428 `DEBUG` `instruct_chars`/`prosody` TTS start logs & shared pre-ECAPA-TDNN conditioning on `Base` ICL `speaker_embed` (`audio_{api,worker,runtime}.py`, `tests/unit/test_audio.py`, `CHANGELOG.md`) | `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`69/69`, incl. `test_base_icl_conditions_speaker_embed_while_leaving_ref_codes_untouched`); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, `scripts/vendor_frontend.py --verify` clean. | v2.0.428 |
 | v2.0.426 pre-ECAPA-TDNN audio conditioning & multi-segment embedding averaging for `CustomVoice` `x_vector_only` cloning (`audio_runtime.py`, `tests/unit/test_audio.py`, `CHANGELOG.md`) | `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`68/68`); full `uv run pytest tests/unit/ tests/contract/ -q` on Metal (`2349 passed, 0 failed, 2 subtests passed`); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, `scripts/vendor_frontend.py --verify` clean. NOT run: live `tests/smoke/` audio arm, `tests/e2e/run.mjs`. | v2.0.426 |
 | v2.0.425 decoupled TTS `top_k` and Code Predictor `subtalker_{temperature,top_k,top_p}` on `POST /v1/audio/speech` (`schema/audio.py`, `audio_{api,router,worker,runtime}.py`, `CHANGELOG.md`) | `uv run pytest tests/unit/test_audio.py tests/contract/test_audio_api.py -v` on Metal (`64/64`, incl. `_resolve_subtalker_sampling` precedence, greedy `subtalker_temperature=0.0` on `bind_qwen3_tts_runtime`, and `422` validation); `uv run pytest tests/unit/ tests/contract/ -q` on Metal (`2345 passed, 0 failed, 2 subtests passed` after `CURRENT.md` trim); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, `scripts/vendor_frontend.py --verify` clean. NOT run: live `tests/smoke/` audio arm, `tests/e2e/run.mjs`. | v2.0.425 |

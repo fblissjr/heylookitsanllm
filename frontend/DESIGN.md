@@ -1,6 +1,6 @@
 # heylook Frontend Design Language & Applet Architecture (v4)
 
-Last updated: 2026-12-10
+Last updated: 2026-12-14
 
 Design system, platform architecture, and mobile-first UX invariants for `frontend/`. Product context and anti-references live in repo-root [PRODUCT.md](../PRODUCT.md) and [VISION.md](../VISION.md).
 
@@ -44,17 +44,17 @@ No global `*` resets (they fight lower layers and web components). Prefer logica
 
 All color lives in `:root` as single-line `light-dark(light, dark)` OKLCH pairs (`color-scheme: light dark`), verified automatically by `tests/unit/test_css_token_contrast.py` across both themes and under `@media (prefers-contrast: more)`. **No color literals are allowed outside `:root` in core CSS or any applet stylesheet.**
 
-| Role | Token | Light | Dark (Lamplight) |
+| Role | Token | Light (Warm Paper) | Dark (Lamplight) |
 | :--- | :--- | :--- | :--- |
-| Page ground | `--bg` | Pure white | Warm near-black |
-| Panels / bars | `--surface`, `--surface-2` | Warm paper; `-2` hover/code | One / two steps above `--bg` |
-| Ink | `--ink`, `--ink-muted` | `>= 4.5:1` on `--bg` and `--surface` | Cream; `>= 4.5:1` on every surface |
-| Placeholders only | `--ink-faint` | Never real body text | `>= 3:1` non-text floor only |
-| Hairlines | `--line`, `--line-strong` | `--line-strong >= 3:1` on `--bg`/`--surface` | Same |
-| Selection glints | `--brand`, `--brand-tint` | Honey gold seed (identical both themes) | Darkened honey tint |
-| Actions / focus | `--accent`, `--accent-hover`, `--on-accent` | Deep bronze, white text | Lit honey, deep brown text |
-| Destructive | `--danger`, `--danger-tint` | Red-brown ink / tint | Lifted ink on dark red-brown |
-| Degraded / warning | `--warn`, `--warn-tint` | Amber (never for refusals) | Hue 62, distinct from `--accent` |
+| Page ground | `--bg` | Pure white (`#ffffff`) | Warm near-black (`#110f0c`) |
+| Panels / bars | `--surface`, `--surface-2` | Warm paper (`#f8f6f1`); `-2` hover/code (`#f0eee6`) | One / two steps above `--bg` (`#191713`, `#24211c`) |
+| Ink | `--ink`, `--ink-muted` | Espresso (`#2e281e`, `#666054`); `>= 4.5:1` | Warm cream (`#ebe7df`, `#afaaa0`); `>= 4.5:1` |
+| Placeholders only | `--ink-faint` | `#858074` — never real body text | `#7e7a71` — `>= 3:1` non-text floor only |
+| Hairlines | `--line`, `--line-strong` | `#e3dfd7` / `#908c82` (`--line-strong >= 3:1`) | `#2e2b26` / `#6d6860` |
+| Selection glints | `--brand`, `--brand-tint` | Honey gold (`#f3c624`) / `#fdf3cd` | Honey gold (`#f3c624`) / `#392c07` |
+| Actions / focus | `--accent`, `--accent-hover`, `--on-accent` | Deep bronze (`#795200` / `#643f00`), white (`#ffffff`) | Lit honey (`#e1b761` / `#eecd83`), deep brown (`#1d1406`) |
+| Destructive | `--danger`, `--danger-tint` | `#b3241b` / `#ffece7` | `#f47c6c` / `#3b1c18` |
+| Degraded / warning | `--warn`, `--warn-tint` | `#9a6500` / `#fff1d5` (never for refusals) | `#f2a359` / `#36210d` (distinct from `--accent`) |
 | Overlay surfaces | `--scrim`, `--shadow-ink` | Low-alpha ink | Higher-alpha black |
 
 - **`theme-color` metas** in `index.html` and `login.html` derive their `#rrggbb` hex directly from `--surface` (enforced by `test_css_token_contrast.py`) and sit before `<link rel="stylesheet">` so first paint never flashes white.
@@ -176,11 +176,16 @@ Shared capabilities live in small, focused, non-singleton ES modules:
   - Message edit mode always exposes raw text (never round-trip through a lossy stripped render).
   - `renderMarkdown` escapes raw HTML tags instead of letting DOMPurify silently delete tag names while keeping inner text; URL schemes are allowlisted after single-pass entity decoding, with DOMPurify as the second defense layer.
   - Analytical/interpretability surfaces (`Anatomy`) show special/control tokens (`<|im_start|>`, `<think>`, `</think>`, `<|im_end|>`) explicitly as mono chips so token position indices never drift from model reality.
-- **Presets & override-box contract:**
-  - What a model runs is one bag (the document's own prompt + samplers); a preset is a copy, never a live link.
-  - Empty preset prompt = unclaimed (never blanks an existing system prompt).
-  - `reconcileSettings(model)` strips capabilities and depths the selected model cannot honor and reports what was dropped.
-  - Destructive writes (`Overwrite X`, delete conversation/weave/preset) always sit below safe actions and use `armedConfirm` with target-drift re-arming.
+- **Presets, composition & override-box contract:**
+  - What a model runs is one bag (the document's own prompt + system media + samplers); applying/composing presets copies the resolved result via `POST /v1/presets/resolve` (never a live link).
+  - Three derived roles from existing preset fields (zero manual tags): **Base** (`prompt_mode: "replace"` + prompt), **Layer** (`prompt_mode: "prepend" | "append"`), and **Knobs** (empty prompt + samplers only).
+  - Empty preset prompt = unclaimed (never blanks an existing system prompt); layering a `prepend`/`append` modifier never wipes an existing Base.
+  - `reconcileSettings(model)` / `POST /v1/presets/resolve` strips capabilities and depths the selected model cannot honor and reports what was dropped.
+  - Destructive writes (`Overwrite X`, delete conversation/weave/preset) always sit below safe actions and use `armedConfirm` with target-drift re-arming. Composed multi-preset documents only offer `Save as new preset` (never ambiguous overwrite).
+- **Ephemeral-by-default persistence & trust contract:**
+  - External inference API calls never persist data.
+  - Chat conversations and Presets persist in `data/conversations.db`; Chat TTS playback and STT mic recordings are strictly ephemeral and never persisted.
+  - Loom weaves, Audio clips, and Embeddings start as ephemeral scratchpads and only write to disk/SQLite (`data/loom.db`, saved `voices`, Anatomy captures) on an explicit, visibly badged user save action (`Scratchpad` vs. `Saved`).
 
 ---
 
