@@ -680,6 +680,23 @@ def test_tier2_vision_tokens_audio_windows_and_oom_503_on_ane(tmp_path: Path):
         "seconds": 10.0, "stride": 5.0,
     }
 
+    # Interleaved multimodal items ([image, audio], [image, text]+prompt_name, [image, audio, text])
+    # preserve exact block order, prompt_name, and vision_tokens across the CoreAI ANE wire.
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "eA=="}}
+    r_inter = client.post("/v1/embeddings", json={
+        "model": ane_dir.name,
+        "vision_tokens": 140,
+        "input": [{
+            "prompt_name": "Retrieval-query",
+            "content": [img, aud, {"type": "text", "text": "teasing smile"}],
+        }],
+    })
+    assert r_inter.status_code == 200
+    sent_payload = mock_coreai.embed.await_args.kwargs["payload"]
+    assert sent_payload["vision_tokens"] == 140
+    assert sent_payload["input"][0]["prompt_name"] == "Retrieval-query"
+    assert [b["type"] for b in sent_payload["input"][0]["content"]] == ["image", "audio", "text"]
+
     # Transient OOM from ANE worker -> returns retryable 503 with Retry-After
     # without touching Python's MLX allocator from the asyncio event loop.
     mock_coreai.embed = AsyncMock(

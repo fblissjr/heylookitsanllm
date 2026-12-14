@@ -234,6 +234,10 @@ const ROUTES = {
   adminResetConfigKey: ['DELETE', (key) => `/v1/admin/config/${encodeURIComponent(key)}`],
   adminGetLogs:        ['GET', (stream, limit) =>
     `/v1/admin/config/logs?stream=${encodeURIComponent(stream)}&limit=${encodeURIComponent(limit)}`],
+
+  // managed storage inventory & safe pruning (/v1/admin/storage)
+  adminGetStorage:   ['GET', () => '/v1/admin/storage'],
+  adminPruneStorage: ['POST', () => '/v1/admin/storage/prune', true],
 };
 
 // A call's arguments are split by the builder's declared arity: path

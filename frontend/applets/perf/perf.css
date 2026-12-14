@@ -155,9 +155,9 @@
     }
     .perf-table__pct-text { font-family: var(--mono); white-space: nowrap; }
 
-    /* ---- access & observability sections ---- */
+    /* ---- access, storage & observability sections ---- */
 
-    .perf__access-note { margin-top: var(--space-2); }
+    .perf__access-note, .perf__storage-status { margin-top: var(--space-2); }
 
     .perf__obs-controls {
       display: flex;

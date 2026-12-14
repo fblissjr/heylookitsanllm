@@ -3,8 +3,10 @@
 
 Verifies cosine agreement, unit-norm/finiteness hygiene, and latency across:
 - text (short SearchQuery + long near-2048 tokens exercising seq_2048 on ANE)
-- image (compact 140-token ANE bucket 480x672 + large 280-token bucket 960x672)
+- image (compact 140-token ANE bucket 672x480 + large 280-token bucket 960x672)
 - audio (short 1.0s + ragged 1.3s + long 26.0s near the 30s AudioANE cap)
+- interleaved multimodal ([image, audio], [image, text], [image, text]+prompt,
+  [text, image]+prompt, [audio, text], [image, audio, text], and [video, text])
 - video (optional 4.0s synthetic MP4 with video_windows when ffmpeg is installed)
 
 Usage:
@@ -174,6 +176,7 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
         for i in range(65)
     )
     compact_jpg = _make_synthetic_jpeg_b64(672, 480, seed=1)
+    short_wav = _make_synthetic_wav_b64(1.0)
     wav_26s = _make_synthetic_wav_b64(26.0)
     wav_36s = _make_synthetic_wav_b64(36.0)
     cases: list[dict[str, Any]] = [
@@ -332,7 +335,7 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
                         "source": {
                             "type": "base64",
                             "media_type": "audio/wav",
-                            "data": _make_synthetic_wav_b64(1.0),
+                            "data": short_wav,
                         },
                     }
                 ]
@@ -404,6 +407,145 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
                 ]
             },
         },
+        {
+            "name": "interleaved_image_audio",
+            "modality": "interleaved",
+            "vision_tokens": 140,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    },
+                    {
+                        "type": "audio",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "audio/wav",
+                            "data": short_wav,
+                        },
+                    },
+                ]
+            },
+        },
+        {
+            "name": "interleaved_image_text",
+            "modality": "interleaved",
+            "vision_tokens": 140,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "Smiling playfully while teasing a friend.",
+                    },
+                ]
+            },
+        },
+        {
+            "name": "interleaved_img_txt_prompt",
+            "modality": "interleaved",
+            "vision_tokens": 140,
+            "item": {
+                "prompt_name": "SearchQuery",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "geometric shapes on a colorful gradient",
+                    },
+                ],
+            },
+        },
+        {
+            "name": "interleaved_txt_img_prompt",
+            "modality": "interleaved",
+            "vision_tokens": 140,
+            "item": {
+                "prompt_name": "SearchQuery",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "geometric shapes on a colorful gradient ",
+                    },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    },
+                ],
+            },
+        },
+        {
+            "name": "interleaved_audio_text",
+            "modality": "interleaved",
+            "item": {
+                "content": [
+                    {
+                        "type": "audio",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "audio/wav",
+                            "data": short_wav,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "A steady harmonic tone with slow modulation.",
+                    },
+                ]
+            },
+        },
+        {
+            "name": "interleaved_img_aud_txt",
+            "modality": "interleaved",
+            "vision_tokens": 140,
+            "item": {
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": compact_jpg,
+                        },
+                    },
+                    {
+                        "type": "audio",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "audio/wav",
+                            "data": short_wav,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "Live camera frame paired with spoken audio.",
+                    },
+                ]
+            },
+        },
     ]
 
     if include_video:
@@ -424,6 +566,28 @@ def _build_cases(include_video: bool) -> list[dict[str, Any]]:
                                     "data": vid_b64,
                                 },
                             }
+                        ]
+                    },
+                }
+            )
+            cases.append(
+                {
+                    "name": "interleaved_video_text",
+                    "modality": "interleaved",
+                    "item": {
+                        "content": [
+                            {
+                                "type": "video",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "video/mp4",
+                                    "data": vid_b64,
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": "Color bars and moving test pattern.",
+                            },
                         ]
                     },
                 }
@@ -560,6 +724,9 @@ def main(argv: list[str] | None = None) -> int:
         ("text_short_search_query", "audio_long_26s"),
         ("audio_short_1s", "audio_long_26s"),
         ("text_short_search_query", "text_long_seq2048"),
+        ("interleaved_image_audio", "image_compact_vt140"),
+        ("interleaved_image_audio", "audio_short_1s"),
+        ("interleaved_img_aud_txt", "interleaved_image_audio"),
     ]
     cross_modal: list[dict[str, Any]] = []
     for a_name, b_name in cross_modal_pairs:

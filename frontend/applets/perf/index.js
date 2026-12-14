@@ -12,7 +12,7 @@
 //   full replaceChildren() is expected -- row counts change with the range.
 
 import { createApplet } from '../../core/applet.js';
-import { causeWords, createEl, formatBytes, formatTokens } from '../../js/utils.js';
+import { armedConfirm, causeWords, createEl, formatBytes, formatTokens } from '../../js/utils.js';
 import { api, hasActiveSession, logoutSession } from '../../js/api.js';
 
 const RANGES = ['1h', '6h', '24h', '7d'];
@@ -34,6 +34,7 @@ export default createApplet({
     s.refreshBtn.addEventListener('click', () => {
       loadMetrics(ctx, true);
       loadProfile(ctx, s.activeRange);
+      loadStorage(ctx);
       loadObservability(ctx);
     });
     for (const btn of s.rangeButtons) {
@@ -60,6 +61,7 @@ export default createApplet({
     await Promise.all([
       loadMetrics(ctx, false),
       loadProfile(ctx, DEFAULT_RANGE),
+      loadStorage(ctx),
       loadObservability(ctx),
     ]);
   },
@@ -196,11 +198,46 @@ function buildSkeleton(ctx) {
     ]),
   ]);
 
+  // storage ---------------------------------------------------------------
+  s.storageTotalEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageDbEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageVoicesEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageSnapshotsEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageLogsEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageResearchEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageResearchRow = sysRow('Research artifacts', s.storageResearchEl);
+  s.storageResearchRow.hidden = true;
+  s.storageStatusEl = createEl('div', { class: 'small muted perf__storage-status', role: 'status' }, ['']);
+
+  s.storageDryRunBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Dry-run prune']);
+  s.storageDryRunBtn.addEventListener('click', () => runStoragePrune(ctx, true));
+  s.storagePruneBtn = armedConfirm(
+    createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Prune stale']),
+    () => runStoragePrune(ctx, false),
+  );
+
+  const storageSection = createEl('section', { class: 'perf__section perf__storage' }, [
+    createEl('div', { class: 'perf__section-head' }, [
+      createEl('h2', { class: 'perf__section-title' }, ['Storage']),
+      createEl('div', { class: 'perf__range-buttons' }, [s.storageDryRunBtn, s.storagePruneBtn]),
+    ]),
+    createEl('div', { class: 'perf__rows' }, [
+      sysRow('Total managed', s.storageTotalEl),
+      sysRow('Database', s.storageDbEl),
+      sysRow('Voices', s.storageVoicesEl),
+      sysRow('Prefix snapshots', s.storageSnapshotsEl),
+      sysRow('Logs', s.storageLogsEl),
+      s.storageResearchRow,
+    ]),
+    s.storageStatusEl,
+  ]);
+
   ctx.el.append(createEl('div', { class: 'perf' }, [
     s.errorEl,
     header,
     systemSection,
     profileSection,
+    storageSection,
     accessSection,
     obsSection,
   ]));
@@ -573,6 +610,87 @@ function renderObsLogs(ctx, data) {
       createEl('tbody', {}, rows),
     ]),
   ]));
+}
+
+// ---------------------------------------------------------------------------
+// managed storage (/v1/admin/storage)
+// ---------------------------------------------------------------------------
+
+async function loadStorage(ctx) {
+  const s = ctx.state;
+  try {
+    const data = await api.adminGetStorage({ signal: ctx.signal });
+    if (!ctx.alive) return;
+    renderStorage(ctx, data);
+  } catch (err) {
+    if (ctx.alive && err.name !== 'AbortError') {
+      s.storageStatusEl.textContent = `Could not load storage inventory: ${err.message}`;
+    }
+  }
+}
+
+function renderStorage(ctx, data) {
+  const s = ctx.state;
+  s.storageTotalEl.textContent = formatBytes(data.total_managed_bytes ?? 0);
+
+  const db = data.database ?? {};
+  const tables = db.tables ?? {};
+  const walNote = db.wal_bytes ? ` + ${formatBytes(db.wal_bytes)} WAL` : '';
+  s.storageDbEl.textContent = `${formatBytes(db.total_bytes ?? 0)}${walNote} (${tables.conversations ?? 0} convs, ${tables.presets ?? 0} presets, ${tables.voices ?? 0} voices)`;
+
+  const v = data.voices ?? {};
+  const owners = Object.entries(v.by_owner_app ?? {})
+    .map(([app, info]) => `${app}: ${info.count}`)
+    .join(', ');
+  const ownerNote = owners ? ` · ${owners}` : '';
+  const orphanNote = v.orphan_files ? ` · ${v.orphan_files} orphan` : '';
+  s.storageVoicesEl.textContent = `${v.count ?? 0} registered (${formatBytes(v.disk_bytes ?? 0)})${ownerNote}${orphanNote}`;
+
+  const snaps = data.prefix_snapshots ?? {};
+  s.storageSnapshotsEl.textContent = `${snaps.fresh_count ?? 0} fresh, ${snaps.stale_count ?? 0} stale (${formatBytes(snaps.bytes ?? 0)})`;
+
+  const logs = data.logs ?? {};
+  s.storageLogsEl.textContent = `${logs.observability_level ?? 'off'} · ${logs.files ?? 0} files (${formatBytes(logs.bytes ?? 0)})`;
+
+  const res = data.research_artifacts ?? {};
+  const evals = res.steering_evals ?? { files: 0, bytes: 0 };
+  const anat = res.anatomy ?? { files: 0, bytes: 0 };
+  const totalResFiles = (evals.files ?? 0) + (anat.files ?? 0);
+  s.storageResearchRow.hidden = totalResFiles === 0;
+  if (totalResFiles > 0) {
+    s.storageResearchEl.textContent = `evals ${evals.files} (${formatBytes(evals.bytes)}), anatomy ${anat.files} (${formatBytes(anat.bytes)})`;
+  }
+}
+
+async function runStoragePrune(ctx, dryRun) {
+  const s = ctx.state;
+  s.storageDryRunBtn.disabled = true;
+  s.storagePruneBtn.disabled = true;
+  s.storageStatusEl.textContent = dryRun ? 'Checking reclaimable files…' : 'Pruning stale caches…';
+  try {
+    const res = await api.adminPruneStorage({ dry_run: dryRun });
+    if (!ctx.alive) return;
+    if (dryRun) {
+      const n = (res.candidates ?? []).length;
+      const bytes = (res.candidates ?? []).reduce((sum, c) => sum + (c.bytes ?? 0), 0);
+      s.storageStatusEl.textContent = n === 0
+        ? 'Dry-run: nothing stale or orphaned to prune.'
+        : `Dry-run: ${n} candidate${n === 1 ? '' : 's'} (${formatBytes(bytes)}) ready to prune.`;
+    } else {
+      const removed = (res.snapshots_pruned ?? 0) + (res.voice_files_pruned ?? 0);
+      const freed = (res.snapshots_bytes ?? 0) + (res.voice_files_bytes ?? 0);
+      const wal = res.wal_checkpoint ? ` · WAL checkpoint busy=${res.wal_checkpoint.busy}` : '';
+      s.storageStatusEl.textContent = `Pruned ${removed} item${removed === 1 ? '' : 's'} (${formatBytes(freed)})${wal}.`;
+      await loadStorage(ctx);
+    }
+  } catch (err) {
+    if (ctx.alive) s.storageStatusEl.textContent = `Prune failed: ${err.message}`;
+  } finally {
+    if (ctx.alive) {
+      s.storageDryRunBtn.disabled = false;
+      s.storagePruneBtn.disabled = false;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
