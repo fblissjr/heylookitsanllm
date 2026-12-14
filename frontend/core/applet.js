@@ -11,6 +11,7 @@ import { server as defaultServer } from './server.js';
 const NOOP_SHELL = Object.freeze({
   setHeader() {},
   setBusy() {},
+  setSettingsBadge() {},
   registerDrawer() { return () => {}; },
   openDrawer() {},
   requestDrawerRebuild() {},

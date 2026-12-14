@@ -49,7 +49,7 @@ export function availableForkLenses(modelRow = null) {
 
 export function resolveArmOverride(
   overrideSpec = {},
-  { defaultModelId = '', models = [], presets = [] } = {},
+  { defaultModelId = '', models = [], presets = [], resolvedPreset = null } = {},
 ) {
   const spec = overrideSpec || {};
   const model = spec.model || defaultModelId || '';
@@ -66,8 +66,9 @@ export function resolveArmOverride(
       appliedLens = lens;
     }
   }
-  if (preset?.params && typeof preset.params === 'object') {
-    Object.assign(params, preset.params);
+  const presetParams = resolvedPreset?.resolved_params ?? preset?.params;
+  if (presetParams && typeof presetParams === 'object') {
+    Object.assign(params, presetParams);
   }
   if (spec.temperature !== undefined && spec.temperature !== '' && spec.temperature !== null) {
     params.temperature = Number(spec.temperature);
@@ -98,11 +99,15 @@ export function resolveArmOverride(
     labelParts.push(`loop ${spec.loop_contrast}`);
   }
 
+  const resolvedPrompt = resolvedPreset
+    ? (resolvedPreset.resolved_system_prompt ?? '')
+    : (preset?.system_prompt ? String(preset.system_prompt) : '');
+
   return {
     model,
     modelRow,
     params,
-    systemPrompt: preset?.system_prompt ? String(preset.system_prompt) : '',
+    systemPrompt: resolvedPrompt ? String(resolvedPrompt) : '',
     recipe: labelParts.length ? labelParts.join(' · ') : 'Base',
   };
 }

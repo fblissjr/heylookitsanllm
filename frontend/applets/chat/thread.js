@@ -31,11 +31,12 @@ export function msgKey(msg) {
   return msg.id;
 }
 
-function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false }) {
+function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false, compactActions = false }) {
   return [
     msg.role,
     msg.position,
     editing ? `edit:${provider}` : 'view',
+    compactActions ? 'compact' : 'full',
     hasMediaBlocks(msg) ? capsKey : '',
     msg.role === 'assistant' && ttsAvail ? 'tts' : '',
     modelNote,
@@ -97,37 +98,44 @@ export function renderMessages(ctx) {
   const prev = s.msgNodes ?? new Map();
   const next = new Map();
   const capsKey = ctx.chat.currentCaps().join('|');
-  const provider = s.adminRows.get(s.modelSelect.value)?.provider ?? '?';
-  const mixedModels = new Set(s.messages.map((m) => m.model_id).filter(Boolean)).size > 1;
+  const activeModelId = s.modelSelect?.value ?? '';
+  const provider = s.adminRows.get(activeModelId)?.provider ?? '?';
   const stream = s.stream?.targetConvId === s.activeId ? s.stream : null;
   const continued = stream?.continueMsg?.id ?? null;
-  const nodes = s.messages
-    .filter((msg) => continued == null || msg.id !== continued)
-    .map((msg) => {
-      const key = msgKey(msg);
-      const editing = s.editingId != null && msg.id === s.editingId;
-      const modelNote = mixedModels && msg.model_id ? msg.model_id : '';
-      const ttsAvail = Boolean(s.ttsModels?.length);
-      const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail });
-      const cached = prev.get(key);
-      let node = cached?.sig === sig ? cached.node : null;
-      if (!node) {
-        node = editing ? buildEditEl(ctx, msg) : buildMessageEl(ctx, msg, modelNote);
-        if (cached?.node) {
-          if (editing) {
-            const changedElsewhere = cached.savedContent !== undefined && cached.savedContent !== msg.content;
-            carryEditorDraft(cached.node, node);
-            if (changedElsewhere) {
-              ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
-            }
+  const visibleMsgs = s.messages.filter((msg) => continued == null || msg.id !== continued);
+  const fullActionsFrom = Math.max(0, visibleMsgs.length - 2);
+  const nodes = visibleMsgs.map((msg, idx) => {
+    const key = msgKey(msg);
+    const editing = s.editingId != null && msg.id === s.editingId;
+    const compactActions = idx < fullActionsFrom;
+    // Per-row provenance against the active model: stable across new replies
+    // from the same model (avoids flipping every older row's signature).
+    const modelNote = (msg.role === 'assistant' && msg.model_id && activeModelId && msg.model_id !== activeModelId)
+      ? msg.model_id
+      : '';
+    const ttsAvail = Boolean(s.ttsModels?.length);
+    const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail, compactActions });
+    const cached = prev.get(key);
+    let node = cached?.sig === sig ? cached.node : null;
+    if (!node) {
+      node = editing
+        ? buildEditEl(ctx, msg)
+        : buildMessageEl(ctx, msg, modelNote, { compactActions });
+      if (cached?.node) {
+        if (editing) {
+          const changedElsewhere = cached.savedContent !== undefined && cached.savedContent !== msg.content;
+          carryEditorDraft(cached.node, node);
+          if (changedElsewhere) {
+            ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
           }
-          cached.node.__cleanupEdit?.();
-          if (!editing) cached.node.__revokeStaged?.();
         }
+        cached.node.__cleanupEdit?.();
+        if (!editing) cached.node.__revokeStaged?.();
       }
-      next.set(key, { node, sig, savedContent: msg.content });
-      return node;
-    });
+    }
+    next.set(key, { node, sig, savedContent: msg.content });
+    return node;
+  });
   for (const [key, entry] of prev) {
     if (!next.has(key)) {
       entry.node?.__cleanupEdit?.();
@@ -140,8 +148,16 @@ export function renderMessages(ctx) {
   ctx.chat.paintReadout();
 }
 
-export function buildThinkingEl(thinking, open = false, onEndThinking = null) {
-  const summaryChildren = [createEl('span', { class: 'thinking__label' }, ['Thinking'])];
+export function formatThinkingSummary(thinking) {
+  const trimmed = String(thinking ?? '').trim();
+  if (!trimmed) return 'Thought';
+  const words = trimmed.split(/\s+/).length;
+  return `Thought · ${words.toLocaleString()} ${words === 1 ? 'word' : 'words'}`;
+}
+
+export function buildThinkingEl(thinking, open = false, onEndThinking = null, { streaming = false } = {}) {
+  const label = streaming ? 'Thinking…' : formatThinkingSummary(thinking);
+  const summaryChildren = [createEl('span', { class: 'thinking__label' }, [label])];
   if (onEndThinking) {
     const endBtn = createEl('button', {
       type: 'button',
@@ -189,7 +205,7 @@ function formatStats(stats) {
   return parts.join(' · ');
 }
 
-function buildMessageEl(ctx, msg, modelNote = '') {
+function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {}) {
   const content = createEl('div', { class: 'message-content' });
   if (msg.role === 'assistant') content.innerHTML = renderMarkdown(msg.content);
   else content.textContent = msg.content;
@@ -266,20 +282,20 @@ function buildMessageEl(ctx, msg, modelNote = '') {
   if (statsLine) {
     children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));
   }
-  children.push(buildActions(ctx, msg));
+  children.push(buildActions(ctx, msg, { compact: compactActions }));
 
   return createEl('div', { class: `message message--${msg.role}` }, children);
 }
 
-function buildActions(ctx, msg) {
+function buildActions(ctx, msg, { compact = false } = {}) {
   const btn = (label, fn) => {
     const b = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, [label]);
     b.addEventListener('click', fn);
     return b;
   };
-  const actions = [];
+  let copyBtn = null;
   if (msg.content) {
-    const copyBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Copy']);
+    copyBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Copy']);
     let copyTimer = null;
     copyBtn.addEventListener('click', async () => {
       if (!navigator.clipboard?.writeText) {
@@ -296,9 +312,10 @@ function buildActions(ctx, msg) {
         if (ctx.alive) ctx.chat.showStatus(`Copy failed: ${err.message}`, true);
       }
     });
-    actions.push(copyBtn);
   }
-  actions.push(btn('Edit', () => {
+
+  const secondary = [];
+  secondary.push(btn('Edit', () => {
     if (ctx.chat.refuseWhileStreaming()) return;
     if (ctx.state.editingId != null && ctx.state.editingId !== msg.id) {
       const prevNode = ctx.state.msgNodes?.get(ctx.state.editingId)?.node;
@@ -319,7 +336,7 @@ function buildActions(ctx, msg) {
         dataset: { msgKey: key },
       }, [speaking ? 'Stop' : 'Speak']);
       speakBtn.addEventListener('click', () => speakChatMessage(ctx, msg));
-      actions.push(speakBtn);
+      secondary.push(speakBtn);
     }
     if (msg.content) {
       const branchBtn = createEl('button', {
@@ -328,15 +345,35 @@ function buildActions(ctx, msg) {
         title: 'Open this turn in Loom to branch and compare continuations',
       }, ['Branch in Loom']);
       branchBtn.addEventListener('click', () => ctx.chat.branchInLoom(msg));
-      actions.push(branchBtn);
+      secondary.push(branchBtn);
     }
-    actions.push(btn('Regenerate', () => ctx.chat.regenerate(msg)));
+    secondary.push(btn('Regenerate', () => ctx.chat.regenerate(msg)));
   }
-  actions.push(armedConfirm(
+  secondary.push(armedConfirm(
     createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Delete']),
     () => ctx.chat.deleteMessage(msg),
   ));
-  return createEl('div', { class: 'message__actions' }, actions);
+
+  if (compact && secondary.length) {
+    const extraWrap = createEl('span', { class: 'message__actions-extra', hidden: true }, secondary);
+    const moreBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost message__more-btn',
+      'aria-expanded': 'false',
+      'aria-label': 'More message actions',
+      title: 'More actions',
+    }, ['⋯']);
+    moreBtn.addEventListener('click', () => {
+      const expanded = !extraWrap.hidden;
+      extraWrap.hidden = expanded;
+      moreBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      moreBtn.textContent = expanded ? '⋯' : '×';
+    });
+    const row = [copyBtn, moreBtn, extraWrap].filter(Boolean);
+    return createEl('div', { class: 'message__actions message__actions--compact' }, row);
+  }
+
+  return createEl('div', { class: 'message__actions' }, [copyBtn, ...secondary].filter(Boolean));
 }
 
 function buildEditEl(ctx, msg) {

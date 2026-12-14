@@ -8,7 +8,9 @@ import { MarkdownStream, appendPlainText } from '../../js/markdown-stream.js';
 import * as drawer from '../../core/drawer.js';
 import { stopChatSpeech, cancelChatRecording, speakChatMessage } from './voice.js';
 import { ATTACH_KINDS, buildContentBlocks, renderAttachStrip } from './attachments.js';
-import { buildThinkingEl, renderMessages, scrollMessages, followingTail, pinToTail } from './thread.js';
+import {
+  buildThinkingEl, formatThinkingSummary, renderMessages, scrollMessages, followingTail, pinToTail,
+} from './thread.js';
 
 const LAST_CONV_KEY = STORAGE_KEYS.CHAT_LAST_CONVERSATION;
 export const GENERATING_PREFIX = 'Still generating on the server';
@@ -242,6 +244,7 @@ export function startStream(ctx, opts = {}) {
         }
       }
     } : null,
+    { streaming: true },
   );
   thinkingEl.hidden = !continueMsg?.thinking;
   const endThinkingBtn = thinkingEl.querySelector('.thinking__end');
@@ -308,7 +311,9 @@ export function startStream(ctx, opts = {}) {
     },
     onComplete: (result) => {
       finishGenerate(ctx, stream, result);
-      if (ctx.alive) ctx.chat.refreshLoadedIds();
+      // Battery cut: warm turns already know the resident model; only refetch
+      // /v1/admin/models when this reply loaded a cold model or residency was unknown.
+      if (ctx.alive && (cold || !s.loadedKnown)) ctx.chat.refreshLoadedIds();
     },
     onError: (err) => {
       if (err.inBand) {
@@ -342,7 +347,7 @@ export function paintStream(ctx) {
       stream.els.endThinkingBtn.hidden = true;
     }
     if (stream.content && stream.els.thinkingLabel) {
-      stream.els.thinkingLabel.textContent = 'Thinking';
+      stream.els.thinkingLabel.textContent = formatThinkingSummary(stream.baseThinking + stream.thinking);
     }
     stream.md.render(stream.baseContent + stream.content);
   }

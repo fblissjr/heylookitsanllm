@@ -238,6 +238,13 @@ export async function mountShell() {
     else headerSlot.replaceChildren(...nodes);
   }
 
+  function renderSettingsBadge(badge) {
+    if (!gearBtn) return;
+    const active = Boolean(badge?.active);
+    gearBtn.classList.toggle('shell-gear-btn--active', active);
+    gearBtn.title = (active && badge?.title) ? badge.title : 'Settings';
+  }
+
   function makeHost(entry, intent) {
     return {
       manifest: entry.manifest,
@@ -250,6 +257,10 @@ export async function mountShell() {
         },
         setBusy(busy, label = 'busy') {
           setAppletBusy(entry.id, Boolean(busy), label);
+        },
+        setSettingsBadge(active, title = '') {
+          entry.settingsBadge = { active: Boolean(active), title: title || '' };
+          if (activeEntry === entry) renderSettingsBadge(entry.settingsBadge);
         },
         registerDrawer(contrib) {
           return drawer.registerSettings(contrib, entry.id);
@@ -323,6 +334,7 @@ export async function mountShell() {
     const previous = activeEntry;
     activeEntry = null;
     renderHeaderSlot([]);
+    renderSettingsBadge(null);
 
     if (previous) {
       await leaveEntry(previous);
@@ -345,6 +357,7 @@ export async function mountShell() {
         cached.pane.hidden = false;
         cached.pane.inert = false;
         renderHeaderSlot(cached.headerNodes);
+        renderSettingsBadge(cached.settingsBadge);
       }, { animate: hasMountedOnce });
       if (token !== navToken) return;
       await cached.instance.activate?.(intent);
@@ -382,6 +395,7 @@ export async function mountShell() {
         pane,
         instance,
         headerNodes: [],
+        settingsBadge: null,
         mounted: false,
         mountCalled: false,
         dispose: null,

@@ -427,6 +427,7 @@ function buildSkeleton(ctx) {
 
   const convsToggle = createEl('button', { type: 'button', class: 'btn btn--sm chat__convs-toggle' }, ['Chats']);
   convsToggle.addEventListener('click', () => s.rootEl.classList.toggle('chat--convs-open'));
+  s.convsToggleBtn = convsToggle;
 
   const newChatBarBtn = createEl('button', {
     type: 'button',
@@ -436,6 +437,7 @@ function buildSkeleton(ctx) {
   });
   newChatBarBtn.innerHTML = ICON_NEW_CHAT;
   newChatBarBtn.addEventListener('click', () => newConversation(ctx));
+  s.newChatBarBtn = newChatBarBtn;
 
   s.messagesInner = createEl('div', { class: 'chat__messages-inner' });
   s.messagesEl = createEl('div', { class: 'chat__messages' }, [s.messagesInner]);
@@ -471,15 +473,56 @@ function buildSkeleton(ctx) {
   s.attachBtn.innerHTML = ICON_IMAGE;
   s.attachBtn.addEventListener('click', () => s.fileInput.click());
 
+  s.thinkLabel = createEl('span', { class: 'chat__think-label' }, ['Think']);
   s.thinkBtn = createEl('button', {
     type: 'button',
-    class: 'btn btn--icon', title: 'Thinking', 'aria-label': 'Toggle thinking',
+    class: 'btn btn--sm chat__think-chip', title: 'Thinking', 'aria-label': 'Toggle thinking',
     'aria-pressed': 'false', hidden: true,
   });
   s.thinkBtn.innerHTML = ICON_THINK;
+  s.thinkBtn.append(s.thinkLabel);
   s.thinkBtn.addEventListener('click', () => {
     const thinking = currentThinking(ctx);
+    const caps = currentCaps(ctx);
     const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
+    const depths = thinking?.depths ?? [];
+    const onDepths = depths.filter((d) => !isOffDepth(thinking, d));
+    const canDisable = caps.includes(PARAM_META.enable_thinking.requiresCap)
+      || depths.some((d) => isOffDepth(thinking, d));
+
+    if (onDepths.length > 1 && caps.includes('reasoning_effort')) {
+      const isOn = effectiveThinking(ctx);
+      if (!isOn) {
+        const firstDepth = defaultOnDepthLevel(thinking) || onDepths[0];
+        s.settingsBag.setMany({
+          ...(caps.includes('thinking') ? { enable_thinking: true } : {}),
+          reasoning_effort: firstDepth,
+        });
+        return;
+      }
+      const curDepth = s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? defaultOnDepthLevel(thinking);
+      const curIdx = onDepths.indexOf(curDepth);
+      const nextIdx = curIdx >= 0 ? curIdx + 1 : 1;
+      if (nextIdx < onDepths.length) {
+        s.settingsBag.setMany({
+          ...(caps.includes('thinking') ? { enable_thinking: true } : {}),
+          reasoning_effort: onDepths[nextIdx],
+        });
+        return;
+      }
+      if (canDisable) {
+        const offDepth = depths.find((d) => isOffDepth(thinking, d));
+        if (caps.includes('thinking')) {
+          s.settingsBag.setMany({ enable_thinking: false, reasoning_effort: null });
+        } else if (offDepth) {
+          s.settingsBag.set('reasoning_effort', offDepth);
+        }
+        return;
+      }
+      s.settingsBag.set('reasoning_effort', onDepths[0]);
+      return;
+    }
+
     if (effectiveThinking(ctx)) {
       s.settingsBag.set('enable_thinking', false);
     } else if (defaultDepthIsOff(thinking, rowDefaults)) {
@@ -562,9 +605,9 @@ function buildSkeleton(ctx) {
   s.sysPromptChip.addEventListener('click', () => {
     ctx.shell.openDrawer(s.sysPromptChip, { tab: 'prompt' });
     queueMicrotask(() => {
-      const input = document.querySelector('.sysprompt-input');
-      input?.focus();
-      input?.scrollIntoView({ block: 'nearest' });
+      const target = document.querySelector('.sysprompt-card__preview') || document.querySelector('.sysprompt-input');
+      target?.focus();
+      target?.scrollIntoView({ block: 'nearest' });
     });
   });
 
@@ -624,6 +667,31 @@ function buildSkeleton(ctx) {
   wirePasteAttach(ctx);
   wireDropAttach(ctx, thread);
   ctx.el.append(s.rootEl);
+
+  // Move Chats + Model + New into the 48px #shell-bar header slot on narrow /
+  // coarse-landscape screens so mobile Chat collapses from 3 stacked bars to 2
+  // (~50px reclaimed), while desktop keeps #shell-quick-nav and full .chat__bar.
+  const compactBarQuery = matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))');
+  const syncHeaderPlacement = () => {
+    if (!ctx.alive) return;
+    if (compactBarQuery.matches) {
+      ctx.shell.setHeader([s.convsToggleBtn, s.modelSelect, s.newChatBarBtn]);
+    } else {
+      ctx.shell.setHeader([]);
+      if (s.barEl && s.modelSelect.parentNode !== s.barEl) {
+        s.barEl.insertBefore(s.convsToggleBtn, s.readoutBtn);
+        s.barEl.insertBefore(s.modelSelect, s.readoutBtn);
+        s.barEl.insertBefore(s.newChatBarBtn, s.readoutBtn);
+      }
+    }
+  };
+  syncHeaderPlacement();
+  compactBarQuery.addEventListener('change', syncHeaderPlacement);
+  ctx.onActivate(syncHeaderPlacement);
+  ctx.onTeardown(() => {
+    compactBarQuery.removeEventListener('change', syncHeaderPlacement);
+    ctx.shell.setHeader([]);
+  });
 }
 
 const ICON_NEW_CHAT =
@@ -862,6 +930,19 @@ function paintReadout(ctx) {
   const text = parts.join(' · ');
   s.readoutBtn.textContent = text;
   s.readoutBtn.setAttribute('aria-label', `${text}. Tap to toggle load controls and engine details.`);
+  syncSettingsBadge(ctx);
+}
+
+function syncSettingsBadge(ctx) {
+  const s = ctx.state;
+  const activeParts = [];
+  if (s.appliedPresetIds?.length) activeParts.push(`${s.appliedPresetIds.length} preset${s.appliedPresetIds.length === 1 ? '' : 's'}`);
+  if (s.systemPrompt) activeParts.push('system prompt');
+  if (s.systemMedia?.length) activeParts.push(`${s.systemMedia.length} system image${s.systemMedia.length === 1 ? '' : 's'}`);
+  const paramCount = Object.keys(s.settingsBag?.snapshot?.() ?? {}).length;
+  if (paramCount) activeParts.push(`${paramCount} sampler override${paramCount === 1 ? '' : 's'}`);
+  const active = activeParts.length > 0;
+  ctx.shell.setSettingsBadge(active, active ? `Settings — active: ${activeParts.join(', ')}` : 'Settings');
 }
 
 async function loadModelNow(ctx) {
@@ -1005,13 +1086,28 @@ function commitModelSwitch(ctx, to) {
 
 function refreshThinkBtn(ctx) {
   const s = ctx.state;
-  s.thinkBtn.hidden = !currentCaps(ctx).includes(PARAM_META.enable_thinking.requiresCap);
+  const caps = currentCaps(ctx);
+  const thinking = currentThinking(ctx);
+  const hasSwitch = caps.includes(PARAM_META.enable_thinking.requiresCap);
+  const hasDepth = caps.includes('reasoning_effort') && (thinking?.depths?.length ?? 0) > 0;
+  s.thinkBtn.hidden = !(hasSwitch || hasDepth);
   const explicit = s.settingsBag.get('enable_thinking');
   const on = effectiveThinking(ctx);
+  const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
+  const activeDepth = on
+    ? (s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? null)
+    : null;
+  const fmtDepth = (d) => (d ? `${d[0].toUpperCase()}${d.slice(1)}` : '');
+  const label = !on
+    ? 'Think: Off'
+    : (hasDepth && activeDepth && !isOffDepth(thinking, activeDepth))
+      ? `Think: ${fmtDepth(activeDepth)}`
+      : 'Think';
+  if (s.thinkLabel) s.thinkLabel.textContent = label;
   s.thinkBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  s.thinkBtn.title = explicit == null
-    ? `Thinking: ${on ? 'on' : 'off'} (model default)`
-    : `Thinking: ${on ? 'on' : 'off'}`;
+  s.thinkBtn.title = explicit == null && !s.settingsBag.get('reasoning_effort')
+    ? `${label} (model default) — click to change`
+    : `${label} — click to change`;
   paintDecodingChip(ctx);
   paintReadout(ctx);
 }

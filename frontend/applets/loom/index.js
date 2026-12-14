@@ -83,7 +83,15 @@ export default createApplet({
       },
       onStatus: (text, isError) => showStatus(ctx, text, isError),
       docId: () => s.weave.id,
-      onIndicator: () => {},
+      onIndicator: (info) => {
+        const hasOverrides = Boolean(
+          info || s.appliedPresetIds?.length || s.systemPrompt || Object.keys(s.settingsBag.snapshot()).length,
+        );
+        ctx.shell.setSettingsBadge(
+          hasOverrides,
+          info ? `Settings — active preset: ${info.name}` : 'Settings — active weave overrides',
+        );
+      },
       getStack: () => s.appliedPresetIds,
       setStack: (ids) => { s.appliedPresetIds = Array.isArray(ids) ? ids.filter(Boolean) : []; },
       model: () => selectedRowModel(ctx),
@@ -2086,19 +2094,39 @@ async function startFork(ctx, {
   const specs = [];
   const allWarnings = [];
   for (let i = 0; i < count; i += 1) {
-    const resolvedArm = i === 0
-      ? {
-          model: s.modelId,
-          modelRow: selectedModelRow(ctx),
-          params: {},
-          systemPrompt: '',
-          recipe: 'Base',
+    let resolvedArm;
+    if (i === 0) {
+      resolvedArm = {
+        model: s.modelId,
+        modelRow: selectedModelRow(ctx),
+        params: {},
+        systemPrompt: '',
+        recipe: 'Base',
+      };
+    } else {
+      const ov = s.armOverrides[i - 1] || {};
+      const targetModelId = ov.model || s.modelId;
+      let resolvedPreset = null;
+      if (ov.presetId && targetModelId) {
+        try {
+          resolvedPreset = await api.resolvePresets({
+            presets: [ov.presetId],
+            model: targetModelId,
+            ...(s.systemPrompt ? { system: s.systemPrompt } : {}),
+            inline_media: false,
+          }, { signal: ctx.signal });
+          if (!ctx.alive) return;
+        } catch (err) {
+          allWarnings.push(`Arm ${i + 1} preset resolve failed (${err.message}); using raw preset fields.`);
         }
-      : resolveArmOverride(s.armOverrides[i - 1], {
-          defaultModelId: s.modelId,
-          models: s.models,
-          presets: s.presets,
-        });
+      }
+      resolvedArm = resolveArmOverride(ov, {
+        defaultModelId: s.modelId,
+        models: s.models,
+        presets: s.presets,
+        resolvedPreset,
+      });
+    }
 
     const compiled = compileMessagesRequest(s.weave, parentId, {
       substrate: s.substrate,

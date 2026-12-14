@@ -523,46 +523,64 @@ async function main() {
         const tabs = await page.js(() => [...document.querySelectorAll('.drawer__tab')].map((b) => b.textContent.trim()));
         assert(tabs.includes('Prompt') && tabs.includes('Samplers'), `expected Prompt & Samplers tabs, got ${JSON.stringify(tabs)}`);
 
-        // Open preset picker and apply Base -> Layer Lens -> Hand-edit -> Use knobs
+        // Compose Base -> Lens (stays open on toggle!) -> Hand-edit in full-screen sheet -> Knobs
         const resolveMark = page.requests.length;
-        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
-        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker to open');
-
+        await page.js(() => document.querySelector('.preset-slot[data-slot="base"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open]')), 'Base picker dialog');
         await page.js(() => {
-          const opt = document.querySelector('.preset-option[data-name="E2E Base Neutral"]');
+          const opt = document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Base Neutral"]');
           opt?.querySelector('button')?.click();
         });
-        await page.waitFor(() => (document.querySelector('.sysprompt-input')?.value ?? '') === 'Neutral base prompt.',
+        await page.waitFor(() => (document.querySelector('.sysprompt-card__preview')?.textContent ?? '') === 'Neutral base prompt.',
           'base preset prompt applied');
+        await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'),
+          'Base picker auto-closed on select');
 
-        // Re-open picker (rebuild closes sheet) and layer Lens
-        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
-        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for lens');
+        // Layer Lens: picker must STAY OPEN on toggle while checkmarks update in place, then close via Done
+        await page.js(() => document.querySelector('.preset-slot[data-slot="lens"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="lens"]')),
+          'Lens picker dialog');
         await page.js(() => {
-          const opt = document.querySelector('.preset-option[data-name="E2E Lens Cinema"]');
+          const opt = document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Lens Cinema"]');
           opt?.querySelector('button')?.click();
         });
         await page.waitFor(() => {
-          const val = document.querySelector('.sysprompt-input')?.value ?? '';
-          return val.includes('Neutral base prompt.') && val.includes('Editorial cinema lighting.');
+          const txt = document.querySelector('.sysprompt-card__preview')?.textContent ?? '';
+          return txt.includes('Neutral base prompt.') && txt.includes('Editorial cinema lighting.');
         }, 'layered lens resolved onto base prompt');
+        const lensStillOpen = await page.js(() => Boolean(
+          document.querySelector('.preset-picker-dialog[open][data-role="lens"]')
+          && document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Lens Cinema"] button')?.getAttribute('aria-pressed') === 'true',
+        ));
+        assert(lensStillOpen, 'Lens picker closed unexpectedly or did not update checkmark in place');
+        await page.js(() => document.querySelector('.preset-picker-dialog__done')?.click());
+        await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'), 'Lens picker closed via Done');
 
-        // Hand-edit prompt, then apply sampler knobs: prompt must stay untouched (P0 #2)
+        // Hand-edit prompt in full-screen editor sheet, verify Escape/Done keeps drawer open, then apply Knobs
+        await page.js(() => document.querySelector('.sysprompt-card__preview')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.sysprompt-sheet[open] .sysprompt-input')),
+          'full-screen prompt editor sheet');
         await page.js(() => {
-          const box = document.querySelector('.sysprompt-input');
+          const box = document.querySelector('.sysprompt-sheet .sysprompt-input');
           box.value = `${box.value} [HAND_EDITED]`;
           box.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('.sysprompt-sheet__done')?.click();
         });
-        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
-        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for knobs');
+        await page.waitFor(() => !document.querySelector('.sysprompt-sheet[open]'), 'prompt editor sheet closed');
+        assert(await page.js(() => Boolean(document.querySelector('.drawer[open]'))),
+          'closing prompt editor sheet unexpectedly closed the underlying drawer');
+
+        await page.js(() => document.querySelector('.preset-slot[data-slot="sampler"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="sampler"]')),
+          'Knobs picker dialog');
         await page.js(() => {
-          const opt = document.querySelector('.preset-option[data-name="E2E Knobs Crisp"]');
+          const opt = document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs Crisp"]');
           opt?.querySelector('button')?.click();
         });
         await page.waitFor(() => document.querySelectorAll('.preset-stack__chip').length === 3,
           'three active chips in preset stack');
 
-        const promptAfterKnobs = await page.js(() => document.querySelector('.sysprompt-input')?.value ?? '');
+        const promptAfterKnobs = await page.js(() => document.querySelector('.sysprompt-card__preview')?.textContent ?? '');
         assert(promptAfterKnobs.includes('[HAND_EDITED]'),
           `applying sampler knobs clobbered hand-edited prompt: ${JSON.stringify(promptAfterKnobs)}`);
 
@@ -598,20 +616,25 @@ async function main() {
           `expected saved recipe with 3 composition refs, got ${JSON.stringify(recipe)}`);
         savedRecipeId = recipe.id;
 
-        // Re-apply the saved Recipe in Chat to verify server-side recipe expansion (P0 #1)
+        // Re-apply the saved Recipe via Base -> Swap (proves Base picker includes recipes!)
+        await page.js(() => document.querySelector('.sysprompt-card__preview')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.sysprompt-sheet[open] .sysprompt-input')), 'sheet to clear');
         await page.js(() => {
-          const box = document.querySelector('.sysprompt-input');
+          const box = document.querySelector('.sysprompt-sheet .sysprompt-input');
           box.value = '';
           box.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('.sysprompt-sheet__done')?.click();
         });
-        await page.js(() => document.querySelector('button[aria-controls="preset-picker"]')?.click());
-        await page.waitFor(() => !document.getElementById('preset-picker')?.hidden, 'preset picker for recipe');
+        await page.waitFor(() => !document.querySelector('.sysprompt-sheet[open]'), 'sheet closed after clear');
+        await page.js(() => document.querySelector('.preset-slot[data-slot="base"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="base"]')),
+          'Base picker for recipe');
         await page.js(() => {
-          const opt = document.querySelector('.preset-option[data-name="E2E Saved Recipe"]');
+          const opt = document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Saved Recipe"]');
           opt?.querySelector('button')?.click();
         });
         await page.waitFor(() => {
-          const val = document.querySelector('.sysprompt-input')?.value ?? '';
+          const val = document.querySelector('.sysprompt-card__preview')?.textContent ?? '';
           return val.includes('Neutral base prompt.') && val.includes('Editorial cinema lighting.');
         }, 'saved recipe expanded via /v1/presets/resolve in Chat');
         await page.press('Escape');
@@ -1567,14 +1590,14 @@ async function main() {
 
         if (activeRow?.capabilities?.includes('system_media') || activeRow?.capabilities?.includes('vision')) {
           await page.js(() => document.querySelector('.chat__sysprompt-chip')?.click());
-          await page.waitFor(() => Boolean(document.querySelector('.sysprompt-input')), 'drawer sysprompt-input');
+          await page.waitFor(() => Boolean(document.querySelector('.sysprompt-card')), 'drawer sysprompt-card');
           await page.js((b64) => {
             const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
             const file = new File([bytes], 'drawer-paste.png', { type: 'image/png' });
             const dt = new DataTransfer();
             dt.items.add(file);
             const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-            document.querySelector('.sysprompt-input').dispatchEvent(ev);
+            document.querySelector('.sysprompt-card').dispatchEvent(ev);
           }, PNG_1PX);
           await page.waitFor(() => document.querySelectorAll('.drawer .sysprompt__thumb img').length === 1,
             'pasted system image in chat drawer');

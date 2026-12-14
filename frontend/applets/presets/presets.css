@@ -50,6 +50,21 @@
       flex-wrap: wrap;
       gap: 0.3rem;
     }
+    .preset-kind-pill {
+      padding: 0.2rem 0.55rem;
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      background: var(--surface);
+      color: var(--ink-muted);
+      font: inherit;
+      font-size: var(--text-xs);
+      cursor: pointer;
+    }
+    .preset-kind-pill[aria-pressed="true"] {
+      background: var(--brand-tint);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
     .presets__status { min-height: 1.2rem; margin-top: var(--space-2); font-size: var(--text-ui); }
     .presets__list { margin-top: var(--space-3); display: flex; flex-direction: column; gap: var(--space-3); }
     .presets__list .empty-state,
@@ -420,8 +435,12 @@
       .preset-assist__instruction { max-height: 320px; }
     }
 
-    @media (pointer: coarse), (hover: none), (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
+    @container applet (max-width: 767px) {
       .presets { padding: var(--space-4) var(--space-4) var(--space-10); }
+    }
+    @media (pointer: coarse), (hover: none), ((max-height: 500px) and (pointer: coarse)) {
+      .presets { padding: var(--space-4) var(--space-4) var(--space-10); }
+      .preset-kind-pill,
       .presets__toolbar .btn,
       .preset-card__actions .btn,
       .preset-card__comp-row .btn,

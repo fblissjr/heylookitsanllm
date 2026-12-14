@@ -22,10 +22,6 @@ import { createSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from 
 import { paramValuesEqual } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
 
-const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
-  'eleven', 'twelve'];
-const countWord = (n) => COUNT_WORDS[n] ?? String(n);
-
 const KIND_LABELS = Object.freeze({
   base: 'Base',
   lens: 'Lens',
@@ -34,14 +30,40 @@ const KIND_LABELS = Object.freeze({
   bundle: 'Bundle',
 });
 
-const KIND_FILTERS = Object.freeze([
-  ['all', 'All'],
-  ['base', 'Bases'],
-  ['lens', 'Lenses'],
-  ['sampler', 'Knobs'],
-  ['recipe', 'Recipes'],
-  ['bundle', 'Bundles'],
-]);
+const ROLE_CONFIG = Object.freeze({
+  base: Object.freeze({
+    title: 'Choose Base',
+    matches: (k) => k === 'base' || k === 'recipe' || k === 'bundle',
+    autoClose: true,
+    empty: 'No base, recipe, or bundle presets match this filter.',
+  }),
+  lens: Object.freeze({
+    title: 'Add Lenses',
+    matches: (k) => k === 'lens',
+    autoClose: false,
+    empty: 'No lens presets match this filter.',
+  }),
+  sampler: Object.freeze({
+    title: 'Choose Knobs',
+    matches: (k) => k === 'sampler',
+    autoClose: true,
+    empty: 'No sampler knob presets match this filter.',
+  }),
+});
+
+function wireSafariLightDismiss(dialog) {
+  if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) return;
+  const outside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  dialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && outside(e) && dialog.open) dialog.close();
+    pressedOutside = false;
+  });
+}
 
 const presetKind = (p) => p?.kind || (p?.composition?.length
   ? 'recipe'
@@ -59,13 +81,31 @@ export function createPresetBar(ctx, {
   model = () => null, noun = 'document', bag = createSettingsBag(),
 }) {
   let presets = [];
-  let provEl = null;
+  let modBadgeEl = null;
   let stackEl = null;
   let drawerStatusEl = null;
   let drawerStatus = { text: '', isError: false };
   let syncUpdate = null;
-  let pickerState = { query: '', kind: 'all', namespace: '__all__' };
+  let pickerState = { role: 'base', query: '', namespace: '__all__' };
+  let pickerDialog = null;
+  let pickerTitleEl = null;
+  let pickerSearchEl = null;
+  let pickerNsEl = null;
+  let pickerListEl = null;
   let resolving = false;
+
+  ctx.onSuspend?.(() => {
+    if (pickerDialog?.open) pickerDialog.close();
+  });
+  ctx.onTeardown(() => {
+    if (pickerDialog?.open) pickerDialog.close();
+    pickerDialog?.remove();
+    pickerDialog = null;
+    pickerTitleEl = null;
+    pickerSearchEl = null;
+    pickerNsEl = null;
+    pickerListEl = null;
+  });
 
   const readStackIds = () => {
     if (getStack) {
@@ -211,30 +251,6 @@ export function createPresetBar(ctx, {
     };
   }
 
-  function provenanceText() {
-    const p = provenance();
-    if (!p) return { lead: 'No preset', detail: '' };
-    if (p.stack.length > 1) {
-      return {
-        lead: `Composed (${p.stack.length})`,
-        detail: ': copy-on-apply; edits below stay in this ' + noun,
-      };
-    }
-    if (!p.modified) {
-      return {
-        lead: `From preset ${p.name}`,
-        detail: p.carriesPrompt ? '' : ' (settings only: the prompt is not the preset\'s)',
-      };
-    }
-    const what = [];
-    if (p.prompt) what.push('prompt');
-    if (p.media) what.push('system images');
-    if (p.fields.length) {
-      what.push(`${countWord(p.fields.length)} ${p.fields.length === 1 ? 'knob' : 'knobs'} (${p.fields.join(', ')})`);
-    }
-    return { lead: `${p.name}, modified`, detail: `: ${what.join(' and ')}` };
-  }
-
   function wouldReplacePrompt(preset) {
     const kind = presetKind(preset);
     if (kind === 'lens' || kind === 'sampler') return false;
@@ -274,21 +290,22 @@ export function createPresetBar(ctx, {
     onIndicator?.(indicatorInfo());
   }
 
-  function paintProvenance(el) {
-    const { lead, detail } = provenanceText();
-    const [leadEl, detailEl] = el.children;
-    if (leadEl.textContent !== lead) leadEl.textContent = lead;
-    if (detailEl.textContent !== detail) detailEl.textContent = detail;
+  function paintModifiedBadge(el) {
+    if (!el) return;
+    const p = provenance();
+    const modified = Boolean(p && !p.composed && p.modified);
+    el.hidden = !modified;
+    el.textContent = modified ? 'modified' : '';
   }
 
   function updateProvenance() {
     syncIndicator();
-    if (provEl) paintProvenance(provEl);
+    paintModifiedBadge(modBadgeEl);
     syncUpdate?.();
   }
 
   ctx.onTeardown(bag.onChange(ctx.guard(() => {
-    if (provEl && !provEl.isConnected) { provEl = null; stackEl = null; syncUpdate = null; }
+    if (modBadgeEl && !modBadgeEl.isConnected) { modBadgeEl = null; stackEl = null; syncUpdate = null; }
     updateProvenance();
   })));
 
@@ -374,6 +391,7 @@ export function createPresetBar(ctx, {
         reportStatus(`${baseMsg}${dropMsg}`);
         drawer.requestRebuild({ force: true });
         syncIndicator();
+        if (pickerDialog?.open) renderRolePickerList();
       } catch (err) {
         if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
         reportStatus(`Preset resolve failed: ${err.message}`, true);
@@ -411,6 +429,7 @@ export function createPresetBar(ctx, {
     reportStatus((statusNote || `Preset "${first.name}" applied.`) + (removed ? ` ${removed}` : ''));
     drawer.requestRebuild({ force: true });
     syncIndicator();
+    if (pickerDialog?.open) renderRolePickerList();
   }
 
   // Context-aware preset action based on server-derived `kind`.
@@ -607,32 +626,40 @@ export function createPresetBar(ctx, {
     }
   }
 
-  function buildOption(preset, current, activeSet) {
+  function buildOption(preset, current, activeSet, roleCfg) {
     const kind = presetKind(preset);
     const carries = presetPrompt(preset);
     const carriesMedia = presetMedia(preset);
     const inStack = activeSet.has(preset.id);
 
     const actionLabel = kind === 'lens'
-      ? (inStack ? 'Remove' : '+ Layer')
+      ? (inStack ? '✓ Added' : '+ Add')
       : kind === 'sampler'
-        ? (inStack ? 'Active' : 'Use knobs')
-        : 'Apply';
+        ? (inStack ? 'Active' : 'Use')
+        : (inStack ? 'Active' : 'Choose');
+
+    const runAction = async () => {
+      await activatePreset(preset);
+      if (roleCfg?.autoClose && pickerDialog?.open) {
+        pickerDialog.close();
+      } else if (pickerDialog?.open) {
+        renderRolePickerList();
+      }
+    };
 
     const applyBtn = armedConfirm(
       createEl('button', {
         type: 'button',
         class: `btn btn--sm${inStack ? ' btn--ghost' : ''}`,
+        'aria-pressed': kind === 'lens' ? String(inStack) : undefined,
         title: kind === 'lens'
           ? (inStack ? 'Remove this lens from the stack' : `Layer (${preset.prompt_mode}) onto the current prompt`)
           : kind === 'sampler'
             ? 'Apply sampler knobs without changing your system prompt'
-            : (carries || carriesMedia.length || kind === 'recipe')
-              ? 'Copy this preset here'
-              : 'Copy this preset\'s settings here',
+            : 'Apply this preset to the document',
         'aria-label': `${actionLabel} ${preset.name}`,
       }, [actionLabel]),
-      () => activatePreset(preset),
+      runAction,
       'Replace prompt?',
       () => wouldReplacePrompt(preset),
       () => JSON.stringify([preset.id, getPrompt() ?? null]),
@@ -651,8 +678,8 @@ export function createPresetBar(ctx, {
     }
     if (inStack) {
       const label = (!current?.composed && current?.modified)
-        ? 'applied here, modified since'
-        : 'in stack';
+        ? 'modified'
+        : 'active';
       marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' }, [label]));
     }
 
@@ -665,7 +692,7 @@ export function createPresetBar(ctx, {
       previewNode = createEl('div', { class: 'preset-option__prompt' }, [carries]);
     } else {
       previewNode = createEl('div', { class: 'preset-option__prompt preset-option__prompt--none' }, [
-        'Carries no system prompt: applies sampler settings and leaves the prompt untouched.',
+        'Sampler settings only — leaves system prompt untouched.',
       ]);
     }
 
@@ -679,24 +706,126 @@ export function createPresetBar(ctx, {
     ]);
   }
 
-  function buildSection() {
-    provEl = createEl('div', {
-      class: 'preset-provenance', role: 'status',
-      title: 'A preset is copied on apply; server /v1/presets/resolve composes stacked bases, lenses, and knobs.',
-    }, [
-      createEl('strong', { class: 'preset-provenance__lead' }),
-      createEl('span', { class: 'preset-provenance__detail muted' }),
-    ]);
-    paintProvenance(provEl);
+  function syncPickerNamespaces() {
+    if (!pickerNsEl) return;
+    const namespaces = [...new Set(presets.map((p) => p.namespace).filter(Boolean))].sort();
+    pickerNsEl.replaceChildren(
+      createEl('option', { value: '__all__' }, ['All sources']),
+      createEl('option', { value: '__personal__' }, ['Personal']),
+      ...namespaces.map((ns) => createEl('option', { value: ns }, [ns])),
+    );
+    pickerNsEl.value = (namespaces.includes(pickerState.namespace) || pickerState.namespace === '__personal__')
+      ? pickerState.namespace
+      : '__all__';
+    pickerNsEl.hidden = namespaces.length === 0;
+  }
 
-    // Compact active recipe chip strip
+  function renderRolePickerList() {
+    if (!pickerListEl) return;
+    const cfg = ROLE_CONFIG[pickerState.role] ?? ROLE_CONFIG.base;
+    const current = provenance();
+    const activeSet = new Set(readStackIds());
+    const q = pickerState.query.trim().toLowerCase();
+    const filtered = presets.filter((p) => {
+      if (!cfg.matches(presetKind(p))) return false;
+      if (pickerState.namespace === '__personal__' && p.namespace != null) return false;
+      if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
+          && p.namespace !== pickerState.namespace) return false;
+      if (q) {
+        const hay = `${p.name} ${p.external_key ?? ''} ${p.system_prompt ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    pickerListEl.replaceChildren(...(filtered.length
+      ? filtered.map((p) => buildOption(p, current, activeSet, cfg))
+      : [createEl('div', { class: 'settings-note muted small' }, [
+        presets.length ? cfg.empty : 'No presets yet. Save makes one from what is shown here.',
+      ])]));
+  }
+
+  function ensureRolePickerDialog() {
+    if (pickerDialog) return pickerDialog;
+    pickerTitleEl = createEl('h2', {
+      id: 'preset-picker-title',
+      class: 'preset-picker-dialog__title',
+    }, ['Choose Base']);
+    const doneBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--primary preset-picker-dialog__done',
+    }, ['Done']);
+    doneBtn.addEventListener('click', () => pickerDialog?.close());
+
+    pickerSearchEl = createEl('input', {
+      type: 'search',
+      class: 'input preset-picker-dialog__search',
+      placeholder: 'Search…',
+      'aria-label': 'Search presets',
+      autofocus: true,
+    });
+    pickerSearchEl.addEventListener('input', () => {
+      pickerState.query = pickerSearchEl.value;
+      renderRolePickerList();
+    });
+
+    pickerNsEl = createEl('select', {
+      class: 'input preset-picker-dialog__ns',
+      'aria-label': 'Filter by source',
+    });
+    pickerNsEl.addEventListener('change', () => {
+      pickerState.namespace = pickerNsEl.value;
+      renderRolePickerList();
+    });
+
+    pickerListEl = createEl('div', { class: 'preset-picker-dialog__list' });
+
+    pickerDialog = createEl('dialog', {
+      class: 'preset-picker-dialog',
+      closedby: 'any',
+      'aria-labelledby': 'preset-picker-title',
+    }, [
+      createEl('header', { class: 'preset-picker-dialog__head' }, [
+        createEl('div', { class: 'preset-picker-dialog__top' }, [pickerTitleEl, doneBtn]),
+        createEl('div', { class: 'preset-picker-dialog__filters' }, [pickerSearchEl, pickerNsEl]),
+      ]),
+      pickerListEl,
+    ]);
+
+    wireSafariLightDismiss(pickerDialog);
+    pickerDialog.addEventListener('close', () => {
+      if (pickerDialog) pickerDialog.returnValue = '';
+    });
+    document.body.append(pickerDialog);
+    return pickerDialog;
+  }
+
+  function openRolePicker(role) {
+    const dlg = ensureRolePickerDialog();
+    const cfg = ROLE_CONFIG[role] ?? ROLE_CONFIG.base;
+    pickerState.role = role;
+    pickerState.query = '';
+    dlg.dataset.role = role;
+    pickerTitleEl.textContent = cfg.title;
+    pickerSearchEl.value = '';
+    syncPickerNamespaces();
+    renderRolePickerList();
+    if (!dlg.open && typeof dlg.showModal === 'function') {
+      dlg.showModal();
+    }
+    refresh().then((changed) => {
+      if (ctx.alive && changed && dlg.open) {
+        syncPickerNamespaces();
+        renderRolePickerList();
+      }
+    });
+  }
+
+  function buildSection() {
+    // 3-row Recipe Card (Base / Lenses / Knobs) — renders each active preset
+    // as a removable .preset-stack__chip inside its role row and opens the
+    // body-mounted top-layer Role Picker <dialog> for that role.
     const stackList = stampedStack();
-    stackEl = createEl('div', {
-      class: 'preset-stack',
-      hidden: !stackList.length,
-      role: 'list',
-      'aria-label': 'Active preset stack',
-    }, stackList.map((p) => {
+    const makeStackChip = (p) => {
       const kind = presetKind(p);
       const rmBtn = createEl('button', {
         type: 'button',
@@ -710,99 +839,43 @@ export function createPresetBar(ctx, {
         createEl('span', { class: 'preset-stack__name' }, [p.name]),
         rmBtn,
       ]);
-    }));
+    };
 
-    // ---- Picker sheet (search + server kind + namespace filters) ----------
-    const pickerEl = createEl('div', {
-      class: 'preset-sheet preset-picker', id: 'preset-picker', hidden: true,
-      role: 'group', 'aria-label': 'Presets and lenses to apply',
+    const baseItems = stackList.filter((p) => {
+      const k = presetKind(p);
+      return k === 'base' || k === 'bundle' || k === 'recipe';
     });
-    const listWrap = createEl('div', { class: 'preset-picker__list' });
+    const lensItems = stackList.filter((p) => presetKind(p) === 'lens');
+    const knobItems = stackList.filter((p) => presetKind(p) === 'sampler');
 
-    const renderPickerList = () => {
-      const current = provenance();
-      const activeSet = new Set(readStackIds());
-      const q = pickerState.query.trim().toLowerCase();
-      const filtered = presets.filter((p) => {
-        if (pickerState.kind !== 'all' && presetKind(p) !== pickerState.kind) return false;
-        if (pickerState.namespace === '__personal__' && p.namespace != null) return false;
-        if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
-            && p.namespace !== pickerState.namespace) return false;
-        if (q) {
-          const hay = `${p.name} ${p.external_key ?? ''} ${p.system_prompt ?? ''}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      });
-      listWrap.replaceChildren(...(filtered.length
-        ? filtered.map((p) => buildOption(p, current, activeSet))
-        : [createEl('div', { class: 'settings-note muted small' }, [
-          presets.length ? 'No presets match this filter.' : 'No presets yet. Save makes one from what is shown here.',
-        ])]));
-    };
-
-    const fillPicker = () => {
-      const searchInput = createEl('input', {
-        type: 'search',
-        class: 'input preset-picker__search',
-        placeholder: 'Filter bases, lenses, knobs…',
-        'aria-label': 'Filter presets',
-        value: pickerState.query,
-      });
-      searchInput.addEventListener('input', () => {
-        pickerState.query = searchInput.value;
-        renderPickerList();
-      });
-
-      const namespaces = [...new Set(presets.map((p) => p.namespace).filter(Boolean))].sort();
-      const nsSelect = createEl('select', {
-        class: 'input preset-picker__ns',
-        'aria-label': 'Filter by namespace',
-      }, [
-        createEl('option', { value: '__all__' }, ['All sources']),
-        createEl('option', { value: '__personal__' }, ['Personal']),
-        ...namespaces.map((ns) => createEl('option', { value: ns }, [ns])),
+    const makeSlotRow = (label, items, emptyText, actionText, targetRole) => {
+      const pickSlotBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost preset-slot__btn',
+        'aria-label': `${actionText} ${label}`,
+      }, [actionText]);
+      pickSlotBtn.addEventListener('click', () => openRolePicker(targetRole));
+      const chipsWrap = createEl('div', {
+        class: 'preset-slot__chips',
+        role: items.length ? 'list' : undefined,
+      }, items.length
+        ? items.map(makeStackChip)
+        : [createEl('span', { class: 'preset-slot__empty muted small' }, [emptyText])]);
+      return createEl('div', { class: 'preset-slot', dataset: { slot: targetRole } }, [
+        createEl('span', { class: 'preset-slot__label muted small' }, [label]),
+        chipsWrap,
+        pickSlotBtn,
       ]);
-      nsSelect.value = namespaces.includes(pickerState.namespace) || pickerState.namespace === '__personal__'
-        ? pickerState.namespace
-        : '__all__';
-      nsSelect.addEventListener('change', () => {
-        pickerState.namespace = nsSelect.value;
-        renderPickerList();
-      });
-
-      const kindCounts = new Map();
-      for (const p of presets) {
-        const k = presetKind(p);
-        kindCounts.set(k, (kindCounts.get(k) ?? 0) + 1);
-      }
-      const kindRow = createEl('div', { class: 'preset-picker__kinds', role: 'group', 'aria-label': 'Filter by role' });
-      const kindBtns = [];
-      for (const [k, label] of KIND_FILTERS) {
-        if (k !== 'all' && !(kindCounts.get(k) > 0)) continue;
-        const btn = createEl('button', {
-          type: 'button',
-          class: 'preset-kind-pill',
-          'aria-pressed': pickerState.kind === k ? 'true' : 'false',
-        }, [k === 'all' ? `${label} (${presets.length})` : `${label} (${kindCounts.get(k)})`]);
-        btn.addEventListener('click', () => {
-          pickerState.kind = k;
-          for (const [otherK, otherBtn] of kindBtns) {
-            otherBtn.setAttribute('aria-pressed', otherK === k ? 'true' : 'false');
-          }
-          renderPickerList();
-        });
-        kindBtns.push([k, btn]);
-        kindRow.append(btn);
-      }
-
-      pickerEl.replaceChildren(
-        createEl('div', { class: 'preset-picker__controls' }, [searchInput, nsSelect]),
-        kindRow,
-        listWrap,
-      );
-      renderPickerList();
     };
+
+    stackEl = createEl('div', {
+      class: 'preset-slots',
+      'aria-label': 'Active preset slots',
+    }, [
+      makeSlotRow('Base', baseItems, getPrompt() ? 'Custom prompt' : 'None', baseItems.length ? 'Swap' : 'Choose', 'base'),
+      makeSlotRow('Lenses', lensItems, 'None', '+ Lens', 'lens'),
+      makeSlotRow('Knobs', knobItems, Object.keys(bag.snapshot()).length ? 'Custom' : 'Model defaults', knobItems.length ? 'Change' : 'Choose', 'sampler'),
+    ]);
 
     // ---- Save sheet -------------------------------------------------------
     const nameInput = createEl('input', {
@@ -853,32 +926,17 @@ export function createPresetBar(ctx, {
       updateBtn,
     ].filter(Boolean));
 
-    // ---- Two verbs --------------------------------------------------------
-    const pickBtn = createEl('button', {
-      type: 'button', class: 'btn btn--sm', 'aria-expanded': 'false', 'aria-controls': 'preset-picker',
-      title: 'Apply a base preset, layer lenses, or pick sampler knobs',
-    }, [stackList.length ? 'Compose / Add lens…' : 'Apply preset…']);
+    modBadgeEl = createEl('span', { class: 'preset-modified-badge small', hidden: true });
+    paintModifiedBadge(modBadgeEl);
+
     const saveBtn = createEl('button', {
       type: 'button', class: 'btn btn--sm', 'aria-expanded': 'false', 'aria-controls': 'preset-save',
       title: 'Store this prompt and these settings as a preset or recipe',
     }, ['Save…']);
-
-    const show = (which) => {
-      for (const [btn, sheet] of [[pickBtn, pickerEl], [saveBtn, saveEl]]) {
-        const open = sheet === which;
-        sheet.hidden = !open;
-        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      }
-    };
-    pickBtn.addEventListener('click', () => {
-      if (!pickerEl.hidden) { show(null); return; }
-      fillPicker();
-      show(pickerEl);
-      refresh().then((changed) => { if (ctx.alive && changed && !pickerEl.hidden) fillPicker(); });
-    });
     saveBtn.addEventListener('click', () => {
-      if (!saveEl.hidden) { show(null); return; }
-      show(saveEl);
+      const open = saveEl.hidden;
+      saveEl.hidden = !open;
+      saveBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     });
 
     drawerStatusEl = createEl('div', {
@@ -888,15 +946,14 @@ export function createPresetBar(ctx, {
     }, [drawerStatus.text]);
 
     return createEl('div', { class: 'preset-section' }, [
-      provEl,
       stackEl,
       createEl('div', { class: 'preset-row' }, [
-        pickBtn, saveBtn,
+        saveBtn,
+        modBadgeEl,
         createEl('a', { class: 'preset-manage', href: '#/presets' }, ['Manage presets']),
       ]),
       drawerStatusEl,
       saveEl,
-      pickerEl,
     ]);
   }
 

@@ -31,7 +31,7 @@
 //             per drawer render (chat) releases the one it replaces; a page
 //             that keeps one for the mount (notebook) never calls it
 
-import { createEl, autoGrow, debounce, armedConfirm } from './utils.js';
+import { createEl, debounce, armedConfirm } from './utils.js';
 import { prepareImage, blobToBase64 } from './image-prep.js';
 import {
   extractDataTransferMediaFiles,
@@ -87,51 +87,54 @@ export async function filesToSystemMediaBlocks(
   return blocks;
 }
 
-export function createPromptSection(ctx, adapter) {
-  const labelText = adapter.label ?? 'System prompt for this document';
-  const input = createEl('textarea', {
-    class: 'sysprompt-input', rows: 6,
-    'aria-label': labelText,
-    placeholder: 'Optional system prompt for this document…',
-    value: adapter.get() ?? '',
-  });
+function promptWordCountLabel(text) {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return 'Empty';
+  const words = trimmed.split(/\s+/).length;
+  return `${words.toLocaleString()} ${words === 1 ? 'word' : 'words'}`;
+}
 
-  // The document this widget is currently anchored to. A page that builds a
-  // fresh instance per document (chat: one per drawer build) captures this
-  // once and never calls setValue; a page that reuses one instance across
-  // documents (notebook) calls setValue on every switch, which re-anchors
-  // this to the live owner -- so the anchor tracks "live" there in effect.
+export function createPromptSection(ctx, adapter) {
+  const labelText = adapter.label ?? 'System prompt';
+  let rawText = adapter.get() ?? '';
+
+  // The document this widget is currently anchored to.
   let builtFor = adapter.owner();
 
-  // Commit state per keystroke, debounce only the persist. The old
-  // save-on-blur commit lost the text whenever the field was removed under
-  // focus (drawer close via Escape/hashchange): a removed textarea never
-  // fires `change`, and a preset saved in that window captured
-  // system_prompt=null, so applying it later erased the prompt outright.
-  // RETURNS the persist's promise (adapter.persist returns one), so a flush
-  // is awaitable all the way down -- see flush() below. A block body that
-  // dropped it made the flush settle instantly and the await meaningless.
   const schedulePersist = debounce((value, opts) => (
-    // null: a pre-create draft, or -- for a reused instance -- no document
-    // loaded yet. State rides along until something gives it a home.
     builtFor != null ? adapter.persist(value, builtFor, opts) : undefined
   ), 400);
 
-  const currentValue = () => normalize(input.value);
+  const currentValue = () => normalize(rawText);
 
-  // One path for every edit, typed or cleared.
-  function edited() {
-    autoGrow(input, 480);
-    const value = currentValue();
-    // A stale editor (document changed under an unrebuilt/unresynced widget)
-    // must not write onto the NEW document -- the edit still belongs to the
-    // one it was typed for.
-    if (adapter.owner() === builtFor) adapter.set(value, builtFor);
-    schedulePersist(value);
-    adapter.onEdit?.();
-    clearBtn.disabled = !value;
+  let previewBodyEl = null;
+  let previewTextEl = null;
+  let previewMetaEl = null;
+  let sheetDialog = null;
+  let sheetArea = null;
+  let sheetClearBtn = null;
+  let detachSheetVv = null;
+  let openSnapshot = null;
+
+  function paintPreview() {
+    if (previewMetaEl) previewMetaEl.textContent = promptWordCountLabel(rawText);
+    if (previewBodyEl && previewTextEl) {
+      const trimmed = rawText.trim();
+      previewTextEl.textContent = trimmed || 'No system prompt — tap to write one…';
+      previewBodyEl.classList.toggle('sysprompt-card__preview--empty', !trimmed);
+    }
+    if (sheetClearBtn) sheetClearBtn.disabled = !normalize(rawText);
   }
-  input.addEventListener('input', edited);
+
+  function commitRaw(nextRaw, { flushNow = false } = {}) {
+    rawText = nextRaw ?? '';
+    const value = currentValue();
+    if (adapter.owner() === builtFor) adapter.set(value, builtFor);
+    if (flushNow) schedulePersist.flush(value);
+    else schedulePersist(value);
+    adapter.onEdit?.();
+    paintPreview();
+  }
 
   // ---- Optional system-prompt image strip ----
   const hasMediaAdapter = typeof adapter.getMedia === 'function' && typeof adapter.setMedia === 'function';
@@ -264,48 +267,134 @@ export function createPromptSection(ctx, adapter) {
     renderMedia();
   }
 
-  // Clear, in one tap and one confirm (owner, 2026-09-26): select-all-delete
-  // in a box that can hold tens of thousands of characters was the only way
-  // to say "no system prompt". Armed, because the text is typed work. It
-  // writes null, which the store takes as "no prompt" -- and with no
-  // document open the page creates the next one with exactly this box's
-  // content, so a cleared box stays cleared.
-  const clearBtn = armedConfirm(
-    createEl('button', {
-      type: 'button', class: 'btn btn--sm btn--ghost sysprompt-clear',
-      title: 'Remove the system prompt', disabled: !normalize(input.value),
-    }, ['Clear']),
-    () => {
-      input.value = '';
-      edited();
-      schedulePersist.flush(null);
-    },
-    'Clear prompt?',
-    null,
-    () => builtFor,
-  );
-  // blur flushes immediately so a follow-up action (preset save/apply, a
-  // document switch) can never race the debounce timer.
-  input.addEventListener('change', () => schedulePersist.flush(currentValue()));
+  // Full-screen prompt editor (<dialog> mounted on document.body): eliminates
+  // the iOS Safari nested-scroll trap of editing a textarea inside a scrolling
+  // drawer. Cancel reverts; Done / Escape commits & flushes.
+  const closeSheet = (reason = 'done') => {
+    if (sheetDialog?.open) sheetDialog.close(reason);
+  };
 
-  // grow to fit existing content once the drawer has appended it
-  queueMicrotask(() => autoGrow(input, 480));
+  const openFullScreenSheet = () => {
+    openSnapshot = rawText;
+    if (!sheetDialog) {
+      const cancelBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--ghost sysprompt-sheet__cancel',
+      }, ['Cancel']);
+      cancelBtn.addEventListener('click', () => closeSheet('cancel'));
 
-  // Always expanded: a collapsed-when-empty details hid the field behind an
-  // extra click and read as "my prompt disappeared".
-  // The summary NAMES ITS OWNER: this is the DOCUMENT's prompt, the one the
-  // model reads, whatever preset it came from. Labelled only "System prompt"
-  // under the old preset select, it read as the selected preset's, so every
-  // preset appeared to hold the same text and a Save "to keep what I'm
-  // looking at" overwrote a preset with the document's prompt (2026-08-28).
-  // A preset's own prompt is shown in the Apply picker and on the Presets
-  // page; nothing in the drawer overwrites one any more.
-  const actionChildren = [addMediaBtn, pasteMediaBtn, clearBtn].filter(Boolean);
-  const element = createEl('details', { class: 'sysprompt', open: true }, [
-    createEl('summary', {}, [adapter.label ?? 'System prompt for this document']),
-    input,
+      sheetClearBtn = armedConfirm(
+        createEl('button', {
+          type: 'button',
+          class: 'btn btn--sm btn--ghost sysprompt-clear',
+          title: 'Remove the system prompt',
+          disabled: !normalize(rawText),
+        }, ['Clear']),
+        () => {
+          if (sheetArea) sheetArea.value = '';
+          commitRaw('', { flushNow: true });
+        },
+        'Clear prompt?',
+        null,
+        () => builtFor,
+      );
+
+      const doneBtn = createEl('button', {
+        type: 'button',
+        class: 'btn btn--sm btn--primary sysprompt-sheet__done',
+      }, ['Done']);
+      doneBtn.addEventListener('click', () => closeSheet('done'));
+
+      sheetArea = createEl('textarea', {
+        class: 'sysprompt-sheet__input sysprompt-input',
+        'aria-label': labelText,
+        placeholder: 'Write system prompt…',
+        autofocus: true,
+      });
+      sheetArea.addEventListener('input', () => {
+        commitRaw(sheetArea.value);
+      });
+
+      const titleId = `sysprompt-sheet-title-${Math.random().toString(36).slice(2, 8)}`;
+      // closedby="closerequest": Esc / Cancel / Done close it, but accidental
+      // edge taps on the backdrop never dismiss an edited prompt.
+      sheetDialog = createEl('dialog', {
+        class: 'sysprompt-sheet',
+        closedby: 'closerequest',
+        'aria-labelledby': titleId,
+      }, [
+        createEl('header', { class: 'sysprompt-sheet__head' }, [
+          cancelBtn,
+          createEl('h2', { id: titleId, class: 'sysprompt-sheet__title' }, ['System Prompt']),
+          sheetClearBtn,
+          doneBtn,
+        ]),
+        sheetArea,
+      ]);
+
+      // Always clean up visualViewport listener & reset returnValue on close
+      // (covers Done, Cancel, and Escape equally).
+      sheetDialog.addEventListener('close', () => {
+        detachSheetVv?.();
+        detachSheetVv = null;
+        sheetClearBtn?.disarm();
+        const reason = sheetDialog?.returnValue ?? '';
+        if (sheetDialog) sheetDialog.returnValue = '';
+        if (reason === 'cancel' && openSnapshot !== null) {
+          commitRaw(openSnapshot, { flushNow: true });
+        } else {
+          schedulePersist.flush(currentValue());
+        }
+        openSnapshot = null;
+      });
+      document.body.append(sheetDialog);
+    }
+
+    sheetArea.value = rawText;
+    sheetClearBtn.disabled = !normalize(rawText);
+    const syncVv = () => {
+      const h = Math.round(window.visualViewport?.height || window.innerHeight || 640);
+      sheetDialog?.style.setProperty('--sheet-vh', `${h}px`);
+    };
+    syncVv();
+    detachSheetVv?.();
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncVv);
+      detachSheetVv = () => window.visualViewport?.removeEventListener('resize', syncVv);
+    }
+    if (!sheetDialog.open && typeof sheetDialog.showModal === 'function') {
+      sheetDialog.showModal();
+    }
+    sheetArea.focus();
+  };
+
+  previewMetaEl = createEl('span', { class: 'sysprompt-card__meta muted small' }, ['']);
+  const editBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost sysprompt-card__edit',
+    title: 'Edit system prompt in full-screen editor',
+  }, ['Edit']);
+  editBtn.addEventListener('click', openFullScreenSheet);
+
+  previewTextEl = createEl('span', { class: 'sysprompt-card__preview-text' }, ['']);
+  previewBodyEl = createEl('button', {
+    type: 'button',
+    class: 'sysprompt-card__preview',
+    title: 'Tap to edit system prompt',
+  }, [previewTextEl]);
+  previewBodyEl.addEventListener('click', openFullScreenSheet);
+  paintPreview();
+
+  const mediaActions = [addMediaBtn, pasteMediaBtn].filter(Boolean);
+  const element = createEl('section', { class: 'sysprompt-card', 'aria-label': labelText }, [
+    createEl('div', { class: 'sysprompt-card__head' }, [
+      createEl('span', { class: 'sysprompt-card__label' }, ['System prompt']),
+      previewMetaEl,
+      editBtn,
+    ]),
+    previewBodyEl,
     mediaEl,
-    createEl('div', { class: 'sysprompt__actions' }, actionChildren),
+    mediaActions.length ? createEl('div', { class: 'sysprompt__actions' }, mediaActions) : null,
   ].filter(Boolean));
 
   if (hasMediaAdapter) {
@@ -324,14 +413,18 @@ export function createPromptSection(ctx, adapter) {
   }
 
   function setValue(value) {
-    input.value = value ?? '';
-    clearBtn.disarm();
-    clearBtn.disabled = !normalize(input.value);
-    autoGrow(input, 480);
+    const nextOwner = adapter.owner();
+    const ownerChanged = nextOwner !== builtFor;
+    rawText = value ?? '';
+    openSnapshot = rawText;
+    if (ownerChanged && sheetDialog?.open) sheetDialog.close('done');
+    else if (sheetArea && sheetDialog?.open) sheetArea.value = rawText;
+    sheetClearBtn?.disarm();
     // this sync IS the document-switch point for a reused instance
-    builtFor = adapter.owner();
+    builtFor = nextOwner;
     // an external sync must not be followed by a stale write racing behind it
     schedulePersist.cancel();
+    paintPreview();
     renderMedia();
   }
 
@@ -339,9 +432,6 @@ export function createPromptSection(ctx, adapter) {
     renderMedia();
   }
 
-  // Returns the pending persist's promise (undefined when nothing is
-  // pending), so a caller that reads the document back from the server right
-  // after -- chat's Send -- can wait for it.
   function cancel() {
     schedulePersist.cancel();
   }
@@ -350,33 +440,32 @@ export function createPromptSection(ctx, adapter) {
     return schedulePersist.flush(currentValue(), opts);
   }
 
-  // On teardown FLUSH, never cancel: navigating away within the debounce
-  // window is the same data-loss shape as the drawer closing under focus --
-  // the text is typed, the user believes it is saved, and no `change` fires
-  // for a removed field. The write targets the captured document id, so it
-  // stays correct after the mount is gone; flush() is a no-op when nothing
-  // is pending.
-  const offTeardown = ctx.onTeardown(() => flush());
+  const cleanupSheet = () => {
+    detachSheetVv?.();
+    detachSheetVv = null;
+    if (sheetDialog?.open) sheetDialog.close('done');
+    sheetDialog?.remove();
+    sheetDialog = null;
+    sheetArea = null;
+    sheetClearBtn = null;
+  };
 
-  // The phone's version of the same window: backgrounding Safari (home,
-  // app switch, lock) fires no teardown and no `change` -- the tab is frozen
-  // with the debounce timer unfired, and a frozen tab may later be discarded
-  // or resurrected with its old heap, either of which loses or re-plays the
-  // edit. Flush at the last moment the page is known to be running, with
-  // keepalive so the write survives an unload. The hook lives as long as the
-  // section: a detached section is NOT a dead one (notebook keeps its single
-  // section through every drawer close), so only an explicit release() --
-  // chat, replacing a section -- drops it.
+  const offSuspend = ctx.onSuspend?.(() => {
+    if (sheetDialog?.open) sheetDialog.close('done');
+  });
+  const offTeardown = ctx.onTeardown(() => {
+    cleanupSheet();
+    flush();
+  });
   const offHide = ctx.onHide(() => flush({ keepalive: true }));
 
-  // Both hooks go, not only the hide one: the teardown hook closes over this
-  // section's textarea, and chat builds a section per drawer render, so one
-  // left behind per render pins a detached field for the life of the mount.
   function release() {
+    cleanupSheet();
     flush();
+    offSuspend?.();
     offHide();
     offTeardown();
   }
 
-  return { element, setValue, refreshMedia, flush, cancel, release };
+  return { element, setValue, refreshMedia, openEditor: openFullScreenSheet, flush, cancel, release };
 }

@@ -127,6 +127,7 @@ export function requestRebuild({ force = false } = {}) {
 }
 
 function isEditingInDrawer() {
+  if (document.querySelector('.sysprompt-sheet[open], .preset-picker-dialog[open]')) return true;
   const el = document.activeElement;
   return Boolean(el && bodyEl?.contains(el) && el.matches?.('input, textarea, select, [contenteditable]'));
 }

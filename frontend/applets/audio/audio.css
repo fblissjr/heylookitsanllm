@@ -271,7 +271,11 @@
       margin-top: var(--space-2);
     }
 
-    @media (hover: none), (max-width: 767px) {
+    @container applet (max-width: 767px) {
+      .audio-page { padding-top: var(--space-4); }
+      .audio-page .btn, .audio-page .input, .audio-page select { min-height: var(--ctrl-h-touch); }
+    }
+    @media (hover: none), (pointer: coarse) {
       .audio-page { padding-top: var(--space-4); }
       .audio-page .btn, .audio-page .input, .audio-page select { min-height: var(--ctrl-h-touch); }
     }

@@ -299,10 +299,13 @@
     }
     .message__actions {
       display: flex;
+      flex-wrap: wrap;
+      align-items: center;
       gap: 0.15rem;
       margin-top: 0.2rem;
       visibility: hidden;
     }
+    .message__actions .btn { white-space: nowrap; }
     .message:hover .message__actions,
     .message__actions:focus-within,
     .message__actions:has(.btn--armed) { visibility: visible; }
@@ -633,6 +636,43 @@
       margin-left: auto;
       border-radius: 999px;
     }
+    .chat__think-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      min-height: 36px;
+      padding: 0 0.65rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .chat__think-chip svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+    .chat__think-chip[aria-pressed="true"] {
+      background: var(--brand-tint);
+      border-color: var(--accent);
+      color: var(--ink);
+    }
+    @media (pointer: coarse), (hover: none) {
+      .chat__think-chip { min-height: var(--ctrl-h-touch); }
+    }
+    .message__actions-extra {
+      display: inline-flex;
+      align-items: center;
+      gap: inherit;
+      flex-wrap: wrap;
+    }
+    .message__more-btn {
+      min-width: 28px;
+      letter-spacing: 0.08em;
+    }
     /* `field-sizing: content` lets the browser size the textarea, so autoGrow()
        returns early where it is supported -- WITH ITS PIXEL CAP. Three of these
        fields had no CSS max-height, so their caps were silently dropped on every
@@ -650,7 +690,7 @@
       .message-edit textarea.message-edit__thinking { max-height: var(--edit-think-max-h, min(180px, 24dvh)); }
     }
 
-    @media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
+    @container applet (max-width: 767px) {
       .chat { grid-template-columns: 1fr; }
       /* Positioned inside .chat (below #shell-bar) so #main's view-transition
          stacking context never lets #shell-bar cover .chat__convs-head / New. */
@@ -678,35 +718,6 @@
       .chat__convs-head {
         padding: var(--space-2) var(--space-3);
       }
-      .chat__convs-toggle {
-        display: inline-flex;
-        align-items: center;
-        min-height: 40px;
-        padding: var(--space-1) 0.65rem;
-        font-size: var(--text-sm);
-        font-weight: 550;
-        border-radius: var(--r-ctl);
-      }
-      .chat__new-btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        flex: 0 0 auto;
-        min-width: 40px;
-        min-height: 40px;
-        padding: var(--space-1);
-        border-radius: var(--r-ctl);
-        color: var(--ink);
-      }
-      @media (pointer: coarse) {
-        .chat__convs-toggle,
-        .chat__new-btn {
-          min-height: var(--ctrl-h-touch);
-        }
-        .chat__new-btn {
-          min-width: var(--ctrl-h-touch);
-        }
-      }
       .message-bubble { max-width: 92%; }
       /* §7 touch targets for the bar's selects, Load button + the switch-warning actions. */
       .chat__bar select { min-height: var(--ctrl-h-touch); }
@@ -715,31 +726,17 @@
         min-height: var(--ctrl-h-touch);
         padding: 0.35rem var(--space-3);
       }
-      /* Two tiers on a phone (Phase 4 step 5). Tier one is what must stay one tap
-         away at all times -- Chats and the model select (stretched to what is left
-         of the line, with ellipsis for long names); the settings gear lives in
-         #phone-nav right above, so the bar's own gear is hidden on the phone.
-         Tier two is the compact mono readout line (.chat__readout), showing
-         runtime, context, cold state, cache reuse, tok/s, preset and system-prompt
-         state without a tap. Tapping the readout line opens the panel beneath it
-         (.chat__bar--panel-open .chat__bar-detail + #chat-engine-panel), which
-         holds the load controls and chips. */
+      /* Two tiers on a phone: Tier 1 lives in the 48px #shell-bar (via
+         ctx.shell.setHeader: Chats + Model + New). Tier 2 here is just the
+         slim single-line mono readout (.chat__readout), expanding into
+         .chat__bar-detail + #chat-engine-panel on tap (or auto-showing Load
+         when a cold model is selected). */
       .chat__bar {
         flex-wrap: wrap;
+        min-height: 0;
         row-gap: var(--space-1);
         column-gap: 0.4rem;
-        padding: 0.35rem 0.6rem 0.3rem;
-      }
-      .chat__bar > select {
-        flex: 1 1 0;
-        min-width: 0;
-        max-width: none;
-        min-height: var(--ctrl-h-touch);
-        padding: var(--space-1) var(--space-2);
-        font-size: var(--text-ui);
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        overflow: hidden;
+        padding: 0.15rem 0.6rem 0.2rem;
       }
       .chat__bar-spacer { display: none; }
       .chat__readout {
@@ -803,15 +800,6 @@
       .chat__bar-detail::-webkit-scrollbar {
         display: none;
       }
-      /* The load settings and Load are one group that never grows past the
-         strip's VISIBLE width: a percentage max-width on a flex item resolves
-         against the scroller's own box, not its scrolled content. Inside it the
-         selects give way and Load never does, so Load is on screen at any text
-         size. The context select gives way first: its width comes from its
-         longest option, not from what it shows.
-         Load was cut off at the right edge once the root followed the iOS Text
-         Size (v2.0.202, reverted), and sat a few pixels over it before that. The
-         chips after the group still scroll. */
       .chat__bar-load {
         display: flex;
         align-items: center;
@@ -820,10 +808,6 @@
         max-width: 100%;
         min-width: 0;
       }
-      /* Flat: the selects are the group's own flex items, so each one's
-         min-width holds when the group runs out of room. As shrinkable boxes
-         around them, these wrappers shrank past their own select and the two
-         selects overlapped. */
       .chat__load,
       .chat__load-extras,
       .chat__ctx { display: contents; }
@@ -837,12 +821,7 @@
         font-size: var(--text-sm);
         text-overflow: ellipsis;
       }
-      /* First to give way, all the way to its min-width, before a load setting
-         loses any of its label: that label is the setting's current value. */
       .chat__ctx-select { flex-shrink: 100; }
-      /* DESIGN.md §7: the custom box is a touch target like everything else on
-         this bar, and it appears BESIDE the select, so it gets its own width
-         rather than inheriting the select's. */
       .chat__ctx-custom { max-width: 6rem; }
       .chat__load-btn {
         flex: 0 0 auto;
@@ -878,14 +857,6 @@
           min-height: var(--ctrl-h-touch);
         }
       }
-
-      /* The composer is two rows on a phone: the field spans the width, and the
-         tool buttons plus Send sit on a row beneath it. In the desktop single-row
-         shape the three 44px icon buttons and Send cost ~250px of a 402pt line
-         and left the field 147px wide -- a prompt box you could not see a
-         sentence in. Splitting the row is what phone chat clients do, and it
-         hides nothing: every button keeps its §7 touch size, and the field keeps
-         its pixel cap so the toolbar and Send stay on screen as it grows. */
       .chat__messages { padding: var(--space-4) var(--space-3) var(--space-2); }
       .chat__composer {
         width: calc(100% - 2 * var(--space-3));
@@ -896,6 +867,45 @@
       .chat__composer textarea {
         min-height: var(--ctrl-h-touch);
         padding: var(--space-1);
+      }
+    }
+
+    @media (max-height: 500px) and (pointer: coarse) {
+      .chat { grid-template-columns: 1fr; }
+      .chat__convs {
+        display: none;
+        position: absolute;
+        inset: 0 20% 0 0;
+        z-index: var(--z-drawer);
+        border-right: 1px solid var(--line-strong);
+      }
+      .chat--convs-open .chat__convs { display: flex; }
+      .chat--convs-open::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        z-index: calc(var(--z-drawer) - 1);
+        background: var(--scrim);
+      }
+      .chat__bar {
+        flex-wrap: wrap;
+        min-height: 0;
+        row-gap: var(--space-1);
+        column-gap: 0.4rem;
+        padding: 0.15rem 0.6rem 0.2rem;
+      }
+      .chat__bar-spacer { display: none; }
+      .chat__readout { display: block; flex: 1 0 100%; width: 100%; }
+      .chat__bar:not(.chat__bar--panel-open):not(.chat__bar--load-offered) .chat__bar-detail {
+        display: none;
+      }
+      .chat__bar--panel-open .chat__bar-detail,
+      .chat__bar--load-offered .chat__bar-detail {
+        display: flex;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        flex: 1 0 100%;
+        order: 1;
       }
     }
 

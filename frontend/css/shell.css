@@ -145,11 +145,40 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    overflow-x: auto;
-    scrollbar-width: none;
+    gap: var(--space-1);
+    overflow: hidden;
   }
-  .shell-bar__slot::-webkit-scrollbar { display: none; }
+  .shell-bar__slot > select {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-ui);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .shell-bar__slot .chat__convs-toggle {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    min-height: 36px;
+    padding: var(--space-1) 0.5rem;
+    font-size: var(--text-sm);
+    font-weight: 550;
+    border-radius: var(--r-ctl);
+  }
+  .shell-bar__slot .chat__new-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    min-width: 36px;
+    min-height: 36px;
+    padding: var(--space-1);
+    border-radius: var(--r-ctl);
+    color: var(--ink);
+  }
 
   .shell-bar__actions {
     flex: 0 0 auto;
@@ -159,6 +188,7 @@
   }
 
   .shell-gear-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -175,6 +205,21 @@
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .shell-gear-btn--active {
+    color: var(--ink);
+  }
+  .shell-gear-btn--active::after {
+    content: '';
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 0 2px var(--surface);
+    pointer-events: none;
   }
   .shell-gear-btn:where(:hover) {
     background: var(--surface-2);
@@ -207,10 +252,33 @@
     #shell-bar:has(#shell-header-slot:not(:empty)) .shell-quick-nav { display: none; }
   }
 
+  @media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
+    #shell-bar:has(#shell-header-slot:not(:empty)) {
+      gap: var(--space-1);
+      padding-inline: var(--space-2);
+    }
+    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn {
+      padding: 0.2rem 0.4rem;
+      gap: 0.2rem;
+    }
+    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn .brand,
+    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn__sep {
+      display: none;
+    }
+  }
+
   @media (pointer: coarse) {
     .shell-switcher-btn,
     .shell-gear-btn {
       min-height: var(--ctrl-h-touch);
+      min-width: var(--ctrl-h-touch);
+    }
+    .shell-bar__slot > select,
+    .shell-bar__slot .chat__convs-toggle,
+    .shell-bar__slot .chat__new-btn {
+      min-height: var(--ctrl-h-touch);
+    }
+    .shell-bar__slot .chat__new-btn {
       min-width: var(--ctrl-h-touch);
     }
   }

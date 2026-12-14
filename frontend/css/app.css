@@ -78,14 +78,26 @@
 .settings-panel summary { cursor: pointer; color: var(--ink-muted); font-size: var(--text-sm); }
 .settings-panel details > div { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
 
+/* Modern modal scroll containment (prevents backdrop/inner scroll chaining to
+   the page underneath; progressive enhancement in Safari). */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 /* drawer lead sections: the preset section (preset-bar.js) + the per-document
-   system prompt (prompt-section.js's createPromptSection) */
-.preset-section { display: flex; flex-direction: column; gap: 0.4rem; }
-/* Where the document's prompt and settings came from, and whether they still
-   match (preset-bar.js provenanceText). The lead is bold and stands alone;
-   the detail says what moved. Wraps: a modified line names its knobs. */
-.preset-provenance { font-size: var(--text-ui); line-height: 1.4; overflow-wrap: anywhere; }
-.preset-provenance__detail { font-weight: 400; }
+   system prompt preview card (prompt-section.js) */
+.preset-section { display: flex; flex-direction: column; gap: 0.45rem; }
+.preset-modified-badge {
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--brand-tint);
+  color: var(--accent);
+  font-weight: 550;
+}
 .preset-status { font-size: var(--text-sm); color: var(--ink-muted); line-height: 1.35; }
 .preset-status:empty { display: none; }
 .preset-status--error { color: var(--danger); }
@@ -130,6 +142,42 @@
 .preset-kind--recipe { background: var(--warn-tint); color: var(--warn); border-color: transparent; }
 .preset-kind--bundle { background: var(--surface-2); color: var(--ink-muted); border-style: dashed; }
 
+.preset-slots {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--bg);
+}
+.preset-slot {
+  display: grid;
+  grid-template-columns: 3.8rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.35rem var(--space-2);
+}
+.preset-slot + .preset-slot {
+  border-top: 1px solid var(--line);
+}
+.preset-slot__label {
+  font-weight: 550;
+  white-space: nowrap;
+}
+.preset-slot__chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.preset-slot__empty {
+  font-style: italic;
+}
+.preset-slot__btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .preset-stack {
   display: flex;
   flex-wrap: wrap;
@@ -171,38 +219,80 @@
 }
 .preset-stack__rm:hover { color: var(--danger); }
 
-.preset-picker__controls {
-  display: flex;
-  gap: 0.4rem;
-  flex-wrap: wrap;
-}
-.preset-picker__search { flex: 1 1 9rem; min-width: 0; text-align: left; }
-.preset-picker__ns { flex: 0 1 7.5rem; min-width: 0; }
-.preset-picker__kinds {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3rem;
-}
-.preset-kind-pill {
-  padding: 0.2rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: var(--r-ctl);
+/* Top-layer Role Picker <dialog> (Base / Lenses / Knobs) */
+.preset-picker-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: 100dvh;
+  max-width: 100dvw;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
   background: var(--surface);
-  color: var(--ink-muted);
-  font: inherit;
-  font-size: var(--text-xs);
-  cursor: pointer;
+  color: var(--ink);
+  overflow: hidden;
 }
-.preset-kind-pill[aria-pressed="true"] {
-  background: var(--brand-tint);
-  border-color: var(--accent);
-  color: var(--accent);
+.preset-picker-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
-.preset-picker__list {
+.preset-picker-dialog::backdrop { background: var(--scrim); }
+.preset-picker-dialog__head {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  padding: max(var(--space-2), env(safe-area-inset-top, 0px)) max(var(--space-3), env(safe-area-inset-right, 0px)) var(--space-2) max(var(--space-3), env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
 }
+.preset-picker-dialog__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 36px;
+}
+.preset-picker-dialog__title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+.preset-picker-dialog__filters {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+.preset-picker-dialog__search { flex: 1 1 9rem; min-width: 0; text-align: left; }
+.preset-picker-dialog__ns { flex: 0 1 8rem; min-width: 0; }
+.preset-picker-dialog__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: var(--space-3);
+  scroll-padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) max(var(--space-3), env(safe-area-inset-right, 0px)) calc(var(--space-5) + env(safe-area-inset-bottom, 0px)) max(var(--space-3), env(safe-area-inset-left, 0px));
+  background: var(--bg);
+}
+@media (min-width: 56rem) {
+  .preset-picker-dialog {
+    width: min(42rem, 92dvw);
+    height: min(80dvh, 44rem);
+    max-width: 42rem;
+    max-height: 80dvh;
+    margin: auto;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-big);
+  }
+}
+
 .preset-option__head .btn { margin-left: auto; }
 .preset-option__prompt {
   max-height: 7rem;
@@ -215,19 +305,64 @@
   color: var(--ink-muted);
 }
 .preset-option__prompt--none { font-style: italic; }
-.sysprompt {
+
+/* Calm 3-4 line clamped prompt preview card inside the drawer (zero nested scroll) */
+.sysprompt-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
   border: 1px solid var(--line);
   border-radius: var(--r-card);
   background: var(--surface);
   padding: var(--space-2) var(--space-3);
 }
-.sysprompt summary {
-  cursor: pointer;
-  color: var(--ink-muted);
-  font-size: var(--text-sm);
-  user-select: none;
+.sysprompt-card__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
-.sysprompt__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
+.sysprompt-card__label {
+  font-size: var(--text-sm);
+  font-weight: 550;
+  color: var(--ink-muted);
+}
+.sysprompt-card__meta {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.sysprompt-card__edit {
+  margin-left: auto;
+}
+.sysprompt-card__preview {
+  display: block;
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+.sysprompt-card__preview-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sysprompt-card__preview:where(:hover) {
+  border-color: var(--line-strong);
+}
+.sysprompt-card__preview--empty {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+.sysprompt__actions { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: var(--space-2); }
 .sysprompt--dragover {
   outline: 2px dashed var(--accent);
   outline-offset: 3px;
@@ -291,20 +426,78 @@
   }
 }
 .sysprompt__media-note { margin-top: var(--space-1); }
-.sysprompt-input {
-  width: 100%;
-  border: none;
-  background: none;
-  resize: vertical;
-  min-height: 9rem;
-  margin-top: var(--space-2);
-  padding: 0;
-  font-size: var(--text-ui);
-  line-height: 1.5;
-}
-/* NB: no focus-visible reset here: .sysprompt-input is a discrete control in
-   the settings drawer and keeps the shared focus ring (DESIGN.md section 7). */
 
+/* Full-screen mobile prompt editor sheet (<dialog>) */
+.sysprompt-sheet {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: var(--sheet-vh, 100dvh);
+  max-width: 100dvw;
+  max-height: var(--sheet-vh, 100dvh);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  overflow: hidden;
+}
+.sysprompt-sheet[open] {
+  display: flex;
+  flex-direction: column;
+}
+.sysprompt-sheet::backdrop { background: var(--scrim); }
+.sysprompt-sheet__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 48px;
+  padding: max(var(--space-2), env(safe-area-inset-top, 0px)) max(var(--space-3), env(safe-area-inset-right, 0px)) var(--space-2) max(var(--space-3), env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex: 0 0 auto;
+}
+.sysprompt-sheet__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sysprompt-sheet__input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  padding: var(--space-3) max(var(--space-4), env(safe-area-inset-right, 0px)) calc(var(--space-4) + env(safe-area-inset-bottom, 0px)) max(var(--space-4), env(safe-area-inset-left, 0px));
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: max(16px, 1rem);
+  line-height: 1.55;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: var(--space-3);
+  scroll-padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 56rem) {
+  .sysprompt-sheet {
+    width: min(42.5rem, 92dvw);
+    height: min(80dvh, 46rem);
+    max-width: 42.5rem;
+    max-height: 80dvh;
+    margin: auto;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-big);
+  }
+}
 /* a muted footnote inside a settings panel (e.g. the greedy note) */
 .settings-note { margin-top: var(--space-1); }
 
@@ -389,13 +582,6 @@
 
 /* Scroll anchoring opt-out for document, applet stage, and textareas. */
 html, #main, textarea { overflow-anchor: none; }
-
-@supports (field-sizing: content) {
-  .sysprompt-input {
-    field-sizing: content;
-    max-height: 480px;
-  }
-}
 
 /* ================= shared engine contract & drawer sections =================
    Engine contract (js/engine.js): one renderer for Models rows and Chat's
@@ -550,7 +736,13 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   .auth-form__toggle,
   .auth-form__submit,
   .drawer__logout,
-  .preset-kind-pill,
+  .preset-slot__btn,
+  .preset-picker-dialog__done,
+  .preset-picker-dialog__search,
+  .preset-picker-dialog__ns,
+  .sysprompt-card__edit,
+  .sysprompt-sheet__cancel,
+  .sysprompt-sheet__done,
   .preset-row .btn--sm,
   .preset-option__head .btn--sm,
   .preset-save__update,

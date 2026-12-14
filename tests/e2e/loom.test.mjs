@@ -395,6 +395,24 @@ test('substrates: Fork lenses, resolveArmOverride, reticleFocus, and voiceCastFr
   assert.equal(presetRes.systemPrompt, 'Write clipped noir.');
   assert.match(presetRes.recipe, /Plain-8B · Noir · t=1\.1/);
 
+  // Server-resolved Recipe/Lens via POST /v1/presets/resolve overrides empty raw recipe fields
+  const recipeRes = resolveArmOverride(
+    { presetId: 'r1' },
+    {
+      defaultModelId: fullModel.id,
+      models: [fullModel],
+      presets: [{ id: 'r1', name: 'Noir Recipe', system_prompt: null, params: {}, composition: ['base/1', 'lens/2'] }],
+      resolvedPreset: {
+        resolved_system_prompt: 'Base text.\n\nNoir lighting lens.',
+        resolved_params: { temperature: 0.85, top_k: 0 },
+      },
+    },
+  );
+  assert.equal(recipeRes.systemPrompt, 'Base text.\n\nNoir lighting lens.');
+  assert.equal(recipeRes.params.temperature, 0.85);
+  assert.equal(recipeRes.params.top_k, 0);
+  assert.equal(recipeRes.recipe, 'Noir Recipe');
+
   // reticleFocus + voiceCastFromImage prompt cues
   const w = createWeave({ text: '' });
   const ref = ensureMedia(w, SAMPLE_IMG);
