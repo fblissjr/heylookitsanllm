@@ -521,12 +521,24 @@ def _drop_build_tree(path: Path) -> None:
             child.unlink(missing_ok=True)
 
 
-def _capture(cmd: list[str]) -> tuple[int, str, str]:
+def _capture(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=120)
+        proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=120, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, "", str(exc)
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def xcode_build_version(developer_dir: str | None = None) -> str:
+    """Build number of the Xcode at ``developer_dir`` (default: the active one), or "".
+
+    Pointing ``DEVELOPER_DIR`` at an Xcode.app reads its build before it is selected
+    (``scripts/setup.py`` pins the download that way ahead of ``xcode-select -s``).
+    """
+    env = {**os.environ, "DEVELOPER_DIR": developer_dir} if developer_dir else None
+    rc, out, _ = _capture(["xcodebuild", "-version"], env=env)
+    match = re.search(r"Build version (\S+)", out) if rc == 0 else None
+    return match.group(1) if match else ""
 
 
 def metal_toolchain_download_cmd(xcode_build: str) -> list[str]:
@@ -545,9 +557,7 @@ def metal_toolchain() -> dict[str, str]:
     macOS SDK version, which the manifest records. Dies before any compile when
     ``xcrun metal`` cannot run, naming the command that repairs it.
     """
-    rc, out, _ = _capture(["xcodebuild", "-version"])
-    match = re.search(r"Build version (\S+)", out) if rc == 0 else None
-    xcode_build = match.group(1) if match else ""
+    xcode_build = xcode_build_version()
     rc, out, err = _capture(["xcrun", "-sdk", "macosx", "metal", "--version"])
     if rc != 0 or not out:
         reason = (err or out or f"exit {rc}").splitlines()[0]

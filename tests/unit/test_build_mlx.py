@@ -842,7 +842,7 @@ class TestToolchain:
             ("xcrun", "-sdk", "macosx", "--show-sdk-version"): (0, "27.3", ""),
             ("xcode-select", "-p"): (0, "/Library/Developer/CommandLineTools", ""),
         }
-        monkeypatch.setattr(build_mlx, "_capture", lambda cmd: outputs[tuple(cmd)])
+        monkeypatch.setattr(build_mlx, "_capture", lambda cmd, env=None: outputs[tuple(cmd)])
 
         # Toolchain missing or built for another Xcode: the fix is pinned to this Xcode's build.
         with pytest.raises(SystemExit):

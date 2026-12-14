@@ -36,6 +36,7 @@ def _make_probe(
     metal_compiler_ok: bool | None = True,
     config_exists: bool = False,
     existing_folders: tuple[str, ...] = (),
+    xcode_build: str | None = "27C47",
 ) -> setup_mod.EnvProbe:
     return setup_mod.EnvProbe(
         platform="darwin",
@@ -53,6 +54,7 @@ def _make_probe(
         config_path=tmp_path / "heylook.toml",
         existing_folders=existing_folders,
         config_exists=config_exists,
+        xcode_build=xcode_build,
     )
 
 
@@ -117,7 +119,9 @@ class TestPrereqCalculation:
         missing = setup_mod.compute_missing_prereqs(probe, plan)
         assert [m.name for m in missing] == ["cmake", "Xcode Metal Toolchain"]
         assert all(m.auto_runnable for m in missing)
-        assert missing[1].commands == (("xcodebuild", "-downloadComponent", "MetalToolchain"),)
+        assert missing[1].commands == (
+            ("xcodebuild", "-downloadComponent", "MetalToolchain", "-buildVersion", "27C47"),
+        )
 
     def test_mlx_overlay_without_xcode_app_is_manual(self, tmp_path: Path):
         probe = _make_probe(
@@ -130,7 +134,68 @@ class TestPrereqCalculation:
         missing = setup_mod.compute_missing_prereqs(probe, plan)
         assert [m.name for m in missing] == ["Xcode + Metal Toolchain"]
         assert missing[0].auto_runnable is False
-        assert any("MetalToolchain" in s for s in missing[0].manual_steps)
+        assert missing[0].manual_steps[-1].startswith("uv run scripts/setup.py --mlx-overlay")
+
+    def test_metal_toolchain_download_is_pinned_or_not_offered(self, tmp_path: Path):
+        # Every Metal branch, Xcode build known or not: a bare -downloadComponent can
+        # install another Xcode's toolchain, so a download is pinned or replaced by a rerun.
+        for dev_dir, installed in (
+            ("/Applications/Xcode.app/Contents/Developer", True),  # Xcode active
+            ("/Library/Developer/CommandLineTools", True),  # Xcode installed, not active
+            ("/Library/Developer/CommandLineTools", False),  # no Xcode.app
+        ):
+            for build in ("27C47", None):
+                probe = _make_probe(
+                    tmp_path,
+                    xcode_dev_dir=dev_dir,
+                    xcode_app_installed=installed,
+                    metal_compiler_ok=False,
+                    xcode_build=build,
+                )
+                plan = setup_mod.SetupPlan(config_path=probe.config_path, mlx_overlay=True)
+                [item] = setup_mod.compute_missing_prereqs(probe, plan)
+                downloads = [c for c in item.commands if "-downloadComponent" in c]
+                assert all(c[-2:] == ("-buildVersion", "27C47") for c in downloads), (dev_dir, build)
+                assert not any("-downloadComponent" in s for s in item.manual_steps), (dev_dir, build)
+                assert bool(downloads) == bool(build and installed), (dev_dir, build)
+                if not downloads:
+                    assert any(s.startswith("uv run scripts/setup.py --mlx-overlay") for s in item.manual_steps)
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="probe_environment reads Xcode on macOS only")
+    def test_probe_reads_build_of_the_xcode_the_fix_activates(self, tmp_path: Path):
+        xcode_app = tmp_path / "Xcode.app" / "Contents" / "Developer"
+        xcode_app.mkdir(parents=True)
+        asked: list[str] = []
+
+        def probe_with(active_dev_dir: str, metal_rc: int):
+            def fake_capture(cmd, *, timeout=10.0):
+                if cmd[0] == "xcode-select":
+                    return 0, active_dev_dir, ""
+                if cmd[0] == "xcrun":
+                    return metal_rc, "", ""
+                return 1, "", ""
+
+            def fake_build(developer_dir):
+                asked.append(developer_dir)
+                return "27C47"
+
+            with (
+                patch.object(setup_mod, "_run_capture", side_effect=fake_capture),
+                patch.object(setup_mod, "XCODE_APP_DEV_DIR", xcode_app),
+                patch.object(setup_mod, "xcode_build_version", side_effect=fake_build),
+            ):
+                return setup_mod.probe_environment(tmp_path / "heylook.toml")
+
+        # Command Line Tools active: the fix selects Xcode.app, so its build is read.
+        assert probe_with("/Library/Developer/CommandLineTools", 1).xcode_build == "27C47"
+        assert asked == [str(xcode_app)]
+        # Another Xcode.app active: that one's build is read.
+        other = "/Applications/Xcode-beta.app/Contents/Developer"
+        probe_with(other, 1)
+        assert asked[-1] == other
+        # Metal compiler works: nothing is asked.
+        assert probe_with(other, 0).xcode_build is None
+        assert len(asked) == 2
 
     def test_llama_missing_clt_and_cmake(self, tmp_path: Path):
         probe = _make_probe(

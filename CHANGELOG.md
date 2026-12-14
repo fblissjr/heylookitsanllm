@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.442] - 2026-12-14
+
+`setup.py` pins the Metal Toolchain download to the Xcode build (`scripts/setup.py`, `scripts/build_mlx.py`, `tests/unit/test_setup.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/architecture/sharp_edges.md`).
+- **One pinned download:** `setup.py` imports `metal_toolchain_download_cmd` and the new `xcode_build_version(developer_dir)` from `build_mlx.py` (the `convert_gguf.py` -> `build_llama.py` pattern) instead of offering, and in two branches auto-running, a bare `xcodebuild -downloadComponent MetalToolchain`, which can install another Xcode's toolchain. `probe_environment` reads the build of the Xcode the fix makes active (the active Xcode.app, else `/Applications/Xcode.app` through `DEVELOPER_DIR`) only when the Metal compiler fails; when no build can be read, the step becomes a rerun of `setup.py --mlx-overlay`.
+- **Verification:** `uv run pytest tests/unit/ tests/contract/` green; two new `test_setup.py` checks (every Metal branch, build known or not, offers a pinned download or a rerun; the probe reads the build of the Xcode the fix activates), each failing under a spot mutation; `uv run scripts/setup.py --check --mlx-overlay` on this machine. Uncovered: `tests/smoke/`, `tests/eval/` (script-only change).
+
 ## [2.0.441] - 2026-12-14
 
 `build_mlx.py` tracks the Xcode/Metal toolchain, and `--rebuild` compiles from scratch (`scripts/build_mlx.py`, `tests/unit/test_build_mlx.py`, `scripts/README.md`, `docs/architecture/sharp_edges.md`).

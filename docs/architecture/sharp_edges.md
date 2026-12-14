@@ -2572,7 +2572,10 @@ a provenance gap, not a wrong result. `build_mlx.py` now records the Xcode
 build, Metal compiler version and SDK in the manifest and treats a change as
 out of date, building from a fresh tree; `--rebuild` always builds from a fresh
 tree (wheels kept); and `metal_toolchain()` stops before any compile with the
-pinned download command when `xcrun metal` cannot run.
+pinned download command when `xcrun metal` cannot run. `scripts/setup.py`
+offered (and could auto-run) the same bare download; since v2.0.442 it imports
+`build_mlx.metal_toolchain_download_cmd` and pins it to the build of the Xcode
+its fix makes active, or asks for a rerun when that build cannot be read yet.
 
 (v2.0.88) mlx-lm is no longer a dependency: plan W10 moved every MLX model
 onto mlx-vlm's engine. Its streaming detokenizer is vendored, because

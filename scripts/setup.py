@@ -39,7 +39,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -50,6 +50,11 @@ import subprocess
 import sys
 import tomllib
 from typing import Callable, Sequence
+
+# The Metal Toolchain download lives in build_mlx.py, which also prints it when a
+# compile cannot start: one definition, so the pin to the Xcode build cannot drift.
+sys.path.insert(0, str(Path(__file__).parent))
+from build_mlx import metal_toolchain_download_cmd, xcode_build_version  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +111,8 @@ class EnvProbe:
     config_path: Path
     existing_folders: tuple[str, ...] = ()
     config_exists: bool = False
+    # Build of the Xcode the Metal fix makes active; probed only when the compiler fails.
+    xcode_build: str | None = None
 
     @property
     def is_macos(self) -> bool:
@@ -244,7 +251,7 @@ def probe_environment(
             metal_ok = rc_m == 0
 
     exists, folders = read_existing_scan_folders(config_path)
-    return EnvProbe(
+    probe = EnvProbe(
         platform=plat,
         arch=arch,
         total_ram_gb=total_ram_gb,
@@ -261,6 +268,16 @@ def probe_environment(
         existing_folders=folders,
         config_exists=exists,
     )
+    if probe.metal_compiler_ok is False:
+        # The download must match the Xcode that will be active once the fix runs.
+        target = (
+            probe.xcode_dev_dir
+            if probe.xcode_app_active
+            else (str(XCODE_APP_DEV_DIR) if probe.xcode_app_installed else None)
+        )
+        if target:
+            probe = replace(probe, xcode_build=xcode_build_version(target) or None)
+    return probe
 
 
 def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqAction]:
@@ -354,6 +371,15 @@ def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqActi
         )
 
     if probe.is_macos and plan.mlx_overlay and probe.metal_compiler_ok is not True:
+        # A bare -downloadComponent can install another Xcode's toolchain, which the
+        # active Xcode reports as uninstalled: the download is always pinned.
+        download = (
+            (tuple(metal_toolchain_download_cmd(probe.xcode_build)),) if probe.xcode_build else ()
+        )
+        rerun = (
+            "uv run scripts/setup.py --mlx-overlay  "
+            "(again: it downloads the Metal Toolchain pinned to the active Xcode's build)"
+        )
         if not probe.xcode_app_active and not probe.xcode_app_installed:
             missing.append(
                 PrereqAction(
@@ -363,7 +389,7 @@ def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqActi
                         "Install Xcode from the Mac App Store (or https://developer.apple.com/xcode/)",
                         f"sudo xcode-select -s {XCODE_APP_DEV_DIR}",
                         "sudo xcodebuild -license accept",
-                        "xcodebuild -downloadComponent MetalToolchain",
+                        rerun,
                     ),
                     auto_runnable=False,
                 )
@@ -376,10 +402,20 @@ def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqActi
                     commands=(
                         ("sudo", "xcode-select", "-s", str(XCODE_APP_DEV_DIR)),
                         ("sudo", "xcodebuild", "-license", "accept"),
-                        ("xcodebuild", "-downloadComponent", "MetalToolchain"),
+                        *download,
                     ),
+                    manual_steps=() if download else (rerun,),
                     auto_runnable=True,
                     requires_sudo=True,
+                )
+            )
+        elif download:
+            missing.append(
+                PrereqAction(
+                    name="Xcode Metal Toolchain",
+                    needed_for=("compiled MLX overlay (mlx.metallib)",),
+                    commands=download,
+                    auto_runnable=True,
                 )
             )
         else:
@@ -387,8 +423,8 @@ def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqActi
                 PrereqAction(
                     name="Xcode Metal Toolchain",
                     needed_for=("compiled MLX overlay (mlx.metallib)",),
-                    commands=(("xcodebuild", "-downloadComponent", "MetalToolchain"),),
-                    auto_runnable=True,
+                    manual_steps=("xcodebuild -version  (fix what it reports, e.g. sudo xcodebuild -license accept)", rerun),
+                    auto_runnable=False,
                 )
             )
 
