@@ -670,12 +670,11 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
         # the generation finishes, so an abandoned client is undetectable and
         # the run continues; registering the abort signal under the client's
         # own id is what makes it nameable from another connection.
-        with track_request(request_id, abort_event):
-            result = await _non_stream_messages(
-                generator, msg_request, request_id, request_start_time, perf_ctx=perf_ctx,
-                provider=provider, make_parser=make_parser,
-                abort_event=abort_event, tool_filter=tool_filter,
-            )
+        result = await _non_stream_messages(
+            generator, msg_request, request_id, request_start_time, perf_ctx=perf_ctx,
+            provider=provider, make_parser=make_parser,
+            abort_event=abort_event, tool_filter=tool_filter,
+        )
         # Echo the id the server actually tracked. This is the one path DELETE
         # /v1/requests/{id} exists for, and it was the one giving the client no
         # way to learn its header had been rejected (a space, a slash, >128
@@ -988,7 +987,7 @@ async def translate_stream(generator, translator, telemetry, outcome, *,
             # The provider speaks OpenAI's finish_reason vocabulary; the ONE
             # mapper renames it at this boundary.
             chunk_finish = getattr(chunk, "finish_reason", None)
-            if chunk_finish:
+            if chunk_finish and not translator.stopped and translator.stop_reason != "tool_use":
                 translator.stop_reason = to_stop_reason(chunk_finish)
             telemetry.absorb(chunk)
             translator.prompt_tokens = telemetry.prompt_tokens

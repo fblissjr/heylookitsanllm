@@ -109,13 +109,14 @@ class RequestRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._live: dict[str, set[AbortEvent]] = {}
+        self._live: dict[str, dict[AbortEvent, int]] = {}
 
     def register(self, request_id: str, abort_event: AbortEvent) -> None:
         if not request_id:
             return
         with self._lock:
-            self._live.setdefault(request_id, set()).add(abort_event)
+            counts = self._live.setdefault(request_id, {})
+            counts[abort_event] = counts.get(abort_event, 0) + 1
 
     def unregister(self, request_id: str, abort_event: AbortEvent) -> None:
         """Drop one registration. Never raises: this runs in a ``finally`` on
@@ -124,11 +125,15 @@ class RequestRegistry:
         if not request_id:
             return
         with self._lock:
-            events = self._live.get(request_id)
-            if events is None:
+            counts = self._live.get(request_id)
+            if counts is None:
                 return
-            events.discard(abort_event)
-            if not events:
+            remaining = counts.get(abort_event, 0) - 1
+            if remaining > 0:
+                counts[abort_event] = remaining
+            else:
+                counts.pop(abort_event, None)
+            if not counts:
                 del self._live[request_id]
 
     def cancel(self, request_id: str) -> int:
@@ -197,33 +202,60 @@ class track_request:
         _registry.unregister(self.request_id, self.abort_event)
 
 
-async def tracked_stream(agen, request_id: str, abort_event: AbortEvent):
-    """Wrap a streaming body so it is registered for exactly its own lifetime.
+class _TrackedAsyncStream:
+    """Async iterator that registers eagerly on construction and unregisters
+    once on exhaustion, ``aclose()``, error, or GC of an uniterated stream.
 
-    A streaming response's body outlives the route function, so a ``with``
-    block around the ``return`` would unregister before the first token. And
-    the bodies themselves are long generators whose error paths ``return``
-    rather than fall through a ``finally``, so hand-placed enter/exit calls
-    inside them are easy to get wrong and easy to break later. Wrapping is the
-    version that cannot: the ``with`` exits when this generator is exhausted
-    OR closed, which covers a completed stream, a client hang-up, and an
-    exception identically.
+    Eager registration closes the window between returning ``StreamingResponse``
+    (exiting the route's outer ``with track_request``) and Starlette advancing
+    the body iterator for the first time.
     """
-    with track_request(request_id, abort_event):
+
+    __slots__ = ("_agen", "_request_id", "_abort_event", "_released", "_closed")
+
+    def __init__(self, agen, request_id: str, abort_event: AbortEvent) -> None:
+        self._agen = agen
+        self._request_id = request_id
+        self._abort_event = abort_event
+        self._released = False
+        self._closed = False
+        _registry.register(request_id, abort_event)
+
+    def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            _registry.unregister(self._request_id, self._abort_event)
+
+    def __aiter__(self) -> "_TrackedAsyncStream":
+        return self
+
+    async def __anext__(self):
         try:
-            async for item in agen:
-                yield item
+            return await self._agen.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            self._release()
+            return
+        self._closed = True
+        try:
+            await self._agen.aclose()
         finally:
-            # Close the WRAPPED generator before the registration drops.
-            # Starlette never calls aclose on a response body_iterator (it just
-            # `async for`s it), and an `async for` interrupted by GeneratorExit
-            # does not close the iterable either -- so without this the id
-            # disappeared while the real generator was still suspended, still
-            # holding the generation gate and the executor lease. A DELETE in
-            # that window answered 404 on a demonstrably live run, which is the
-            # opposite of the "the client learns it was too late" contract this
-            # module documents.
-            await agen.aclose()
+            self._release()
+
+    def __del__(self) -> None:
+        self._release()
+
+
+def tracked_stream(agen, request_id: str, abort_event: AbortEvent) -> _TrackedAsyncStream:
+    """Wrap a streaming body so it is registered from construction through close."""
+    return _TrackedAsyncStream(agen, request_id, abort_event)
 
 
 class RequestIdEchoMiddleware:

@@ -19,6 +19,8 @@ DB path defaults to ``data/conversations.db`` relative to the working
 directory, overridable with the ``HEYLOOK_DB_PATH`` environment variable.
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import hashlib

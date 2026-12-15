@@ -47,6 +47,22 @@ def get_loom_db_path() -> Path:
     return Path("data/loom.db")
 
 
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _connect_rw(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _is_no_such_table(exc: sqlite3.OperationalError) -> bool:
+    return "no such table" in str(exc).lower()
+
+
 def _safe_file_size(path: Path) -> int:
     try:
         return int(path.stat().st_size) if path.is_file() else 0
@@ -74,7 +90,7 @@ def get_loom_storage_summary() -> dict[str, Any] | None:
         weave_count = 0
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = _connect_ro(path)
             row = conn.execute("SELECT COUNT(*) FROM weaves").fetchone()
             weave_count = int(row[0]) if row else 0
         except sqlite3.Error:
@@ -123,7 +139,7 @@ def _validate_and_measure_weave(
     node_count = len(nodes)
 
     raw_title = title_override if (title_override is not None and title_override.strip()) else weave.get("title")
-    title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else "Untitled weave"
+    title = (raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else "Untitled weave")[:256]
 
     payload_json = json.dumps(weave, separators=(",", ":"), ensure_ascii=False)
     if len(payload_json.encode("utf-8")) > MAX_WEAVE_PAYLOAD_BYTES:
@@ -158,7 +174,7 @@ class LoomWeaveDetailResponse(LoomWeaveSummary):
 
 
 class LoomWeaveSaveRequest(BaseModel):
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=256)
     weave: dict[str, Any]
 
 
@@ -181,7 +197,7 @@ def _list_weaves_sync() -> list[LoomWeaveSummary]:
             return []
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = _connect_ro(path)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT id, title, node_count, media_count, created_at, updated_at "
@@ -198,8 +214,10 @@ def _list_weaves_sync() -> list[LoomWeaveSummary]:
                 )
                 for r in rows
             ]
-        except sqlite3.OperationalError:
-            return []
+        except sqlite3.OperationalError as exc:
+            if _is_no_such_table(exc):
+                return []
+            raise
         finally:
             if conn is not None:
                 conn.close()
@@ -214,7 +232,7 @@ def _get_weave_sync(weave_id: str) -> LoomWeaveDetailResponse | None:
             return None
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = _connect_ro(path)
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT id, title, node_count, media_count, payload_json, created_at, updated_at "
@@ -223,6 +241,13 @@ def _get_weave_sync(weave_id: str) -> LoomWeaveDetailResponse | None:
             ).fetchone()
             if row is None:
                 return None
+            try:
+                parsed = json.loads(row["payload_json"])
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Corrupted weave payload for '{weave_id}'",
+                ) from exc
             return LoomWeaveDetailResponse(
                 id=str(row["id"]),
                 title=str(row["title"]),
@@ -230,10 +255,12 @@ def _get_weave_sync(weave_id: str) -> LoomWeaveDetailResponse | None:
                 media_count=int(row["media_count"]),
                 created_at=float(row["created_at"]),
                 updated_at=float(row["updated_at"]),
-                weave=json.loads(row["payload_json"]),
+                weave=parsed,
             )
-        except sqlite3.OperationalError:
-            return None
+        except sqlite3.OperationalError as exc:
+            if _is_no_such_table(exc):
+                return None
+            raise
         finally:
             if conn is not None:
                 conn.close()
@@ -252,7 +279,7 @@ def _save_weave_sync(
         path.parent.mkdir(parents=True, exist_ok=True)
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(str(path))
+            conn = _connect_rw(path)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(_SCHEMA_SQL)
@@ -298,12 +325,14 @@ def _delete_weave_sync(weave_id: str) -> bool:
             return False
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(str(path))
+            conn = _connect_rw(path)
             cur = conn.execute("DELETE FROM weaves WHERE id = ?", (weave_id,))
             conn.commit()
             return cur.rowcount > 0
-        except sqlite3.OperationalError:
-            return False
+        except sqlite3.OperationalError as exc:
+            if _is_no_such_table(exc):
+                return False
+            raise
         finally:
             if conn is not None:
                 conn.close()
@@ -313,7 +342,11 @@ def _delete_weave_sync(weave_id: str) -> bool:
 # Router
 # ---------------------------------------------------------------------------
 
-loom_router = APIRouter(prefix="/api/applets/loom", tags=["Loom"])
+loom_router = APIRouter(
+    prefix="/api/applets/loom",
+    tags=["Loom"],
+    include_in_schema=False,
+)
 
 
 @loom_router.get("/weaves", response_model=LoomWeaveListResponse)

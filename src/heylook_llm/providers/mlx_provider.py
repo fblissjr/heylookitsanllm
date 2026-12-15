@@ -1,11 +1,13 @@
 # src/heylook_llm/providers/mlx_provider.py
+from __future__ import annotations
+
 import gc
 import logging
 import json
 import threading
 import time
 from pathlib import Path
-from typing import Generator, Dict, List, Optional, Tuple
+from typing import Any, Generator, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 from PIL import Image

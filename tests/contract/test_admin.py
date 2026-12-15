@@ -93,6 +93,36 @@ class TestAdminEngineRow:
             assert field in resp.text
         assert client.get("/v1/admin/models/test-mlx-model").json()["config"] == before
 
+    def test_post_create_also_refuses_file_only_fields_over_http(self, client):
+        from heylook_llm.config import FILE_ONLY_FIELDS
+
+        for field in sorted(FILE_ONLY_FIELDS):
+            resp = client.post(
+                "/v1/admin/models",
+                json={
+                    "id": "evil-model",
+                    "provider": "gguf",
+                    "config": {"model_path": "/tmp/fake.gguf", field: "x"},
+                },
+            )
+            assert resp.status_code == 422, (field, resp.text)
+            assert field in resp.text
+
+    def test_delete_missing_or_readonly_does_not_unload_resident_model(
+        self, client, mock_router, monkeypatch
+    ):
+        unloaded: list[str] = []
+        monkeypatch.setattr(mock_router, "unload_model", lambda mid, force=False: unloaded.append(mid) or True)
+
+        resp = client.delete("/v1/admin/models/not-in-toml")
+        assert resp.status_code == 404
+        assert unloaded == []
+
+        monkeypatch.setenv("HEYLOOK_READONLY_MODEL_CONFIG", "1")
+        resp_ro = client.delete("/v1/admin/models/test-mlx-model")
+        assert resp_ro.status_code == 409
+        assert unloaded == []
+
 
 class TestAdminModelStatus:
     """Tests for GET /v1/admin/models/{model_id}/status."""

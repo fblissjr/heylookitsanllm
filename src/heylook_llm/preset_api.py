@@ -1161,7 +1161,8 @@ async def create_preset_snapshot(
             detail=f"Model '{body.model_id}' is not loaded; load it first",
         )
 
-    out_path = preset_snapshots.snapshot_path_for(preset_id, body.model_id)
+    canonical_id = preset["id"]
+    out_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
     p_hash = preset_snapshots.prompt_sha256(sys_prompt)
     params = preset.get("params") or {}
     from heylook_llm.streaming_utils import run_on_pinned_worker
@@ -1173,7 +1174,7 @@ async def create_preset_snapshot(
                 system_prompt=sys_prompt,
                 reasoning_effort=params.get("reasoning_effort"),
                 enable_thinking=params.get("enable_thinking"),
-                preset_id=preset_id,
+                preset_id=canonical_id,
                 prompt_sha256=p_hash,
             )
         )
@@ -1183,7 +1184,7 @@ async def create_preset_snapshot(
         raise HTTPException(status_code=409, detail=str(e))
 
     return PresetSnapshotInfo(
-        preset_id=preset_id,
+        preset_id=canonical_id,
         model_id=body.model_id,
         filename=exported["filename"],
         tokens=int(exported["tokens"]),
@@ -1215,12 +1216,13 @@ async def load_preset_snapshot(
     if not sys_prompt.strip():
         raise HTTPException(status_code=404, detail="Preset has no cached prefix snapshot")
 
-    snap_path = preset_snapshots.snapshot_path_for(preset_id, body.model_id)
+    canonical_id = preset["id"]
+    snap_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
     info = await asyncio.to_thread(preset_snapshots.inspect_preset_snapshot, snap_path)
     if info is None:
         raise HTTPException(
             status_code=404,
-            detail=f"No cached prefix snapshot for preset '{preset_id}' on '{body.model_id}'",
+            detail=f"No cached prefix snapshot for preset '{canonical_id}' on '{body.model_id}'",
         )
     if info.get("prompt_sha256") and info["prompt_sha256"] != preset_snapshots.prompt_sha256(sys_prompt):
         raise HTTPException(
@@ -1246,7 +1248,7 @@ async def load_preset_snapshot(
 
     return PresetSnapshotLoadResponse(
         status="loaded",
-        preset_id=preset_id,
+        preset_id=canonical_id,
         model_id=body.model_id,
         filename=imp["filename"],
         tokens=int(imp["tokens"]),
@@ -1261,11 +1263,16 @@ async def load_preset_snapshot(
     description="Delete managed disk prefix snapshot(s) belonging to this preset.",
     response_model=PresetSnapshotDeleted,
 )
-async def delete_preset_snapshot(preset_id: str, model_id: str | None = None):
+async def delete_preset_snapshot(
+    preset_id: str, request: Request, model_id: str | None = None
+):
+    conn = _get_db(request)
+    preset = await db.get_preset(conn, preset_id)
+    canonical_id = preset["id"] if preset is not None else preset_id
     removed = await asyncio.to_thread(
-        preset_snapshots.delete_preset_snapshots, preset_id, model_id=model_id
+        preset_snapshots.delete_preset_snapshots, canonical_id, model_id=model_id
     )
-    return {"status": "deleted", "preset_id": preset_id, "removed": removed}
+    return {"status": "deleted", "preset_id": canonical_id, "removed": removed}
 
 
 @preset_router.delete(
@@ -1277,8 +1284,10 @@ async def delete_preset_snapshot(preset_id: str, model_id: str | None = None):
 )
 async def delete_preset(preset_id: str, request: Request):
     conn = _get_db(request)
+    preset = await db.get_preset(conn, preset_id)
+    canonical_id = preset["id"] if preset is not None else preset_id
     deleted = await db.delete_preset(conn, preset_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Preset not found")
-    await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
-    return {"status": "deleted", "id": preset_id}
+    await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, canonical_id)
+    return {"status": "deleted", "id": canonical_id}

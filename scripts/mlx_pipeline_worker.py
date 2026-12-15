@@ -282,8 +282,9 @@ def run_daemon(
                     files = list(req.get("files") or [])
                     host_present = req.get("host_present")
 
-                    target_dir = (models_root / model_rel_path).resolve()
-                    if not str(target_dir).startswith(str(models_root)):
+                    models_root_resolved = models_root.resolve()
+                    target_dir = (models_root_resolved / model_rel_path).resolve()
+                    if not target_dir.is_relative_to(models_root_resolved) or target_dir == models_root_resolved:
                         _send_json_msg(
                             conn,
                             {"status": "error", "error": "invalid model_rel_path"},

@@ -308,11 +308,19 @@ def format_storage_startup_summary(
     else:
         log_part = f"logs: {l_files} files / {l_bytes / (1024 * 1024):.1f} MB"
 
+    from .applets.loom_api import get_loom_storage_summary
+    loom_info = get_loom_storage_summary()
+    loom_part = (
+        f", loom: {loom_info['weave_count']} weaves / {loom_info['bytes'] / (1024 * 1024):.1f} MB"
+        if loom_info is not None
+        else ""
+    )
+
     return (
         f"Storage -- {db_part}, "
         f"voices: {v_files} files / {v_bytes / (1024 * 1024):.1f} MB, "
         f"snapshots: {s_files} files / {s_bytes / (1024 * 1024):.1f} MB, "
-        f"{log_part}"
+        f"{log_part}{loom_part}"
     )
 
 

@@ -105,6 +105,31 @@ class TestRegistrationLifetime:
         await agen.aclose()
         assert "stream-2" not in get_request_registry().live_ids()
 
+    def test_refcounted_nested_registrations_do_not_drop_early(self):
+        reg = RequestRegistry()
+        ev = AbortEvent()
+        reg.register("nested-1", ev)
+        reg.register("nested-1", ev)
+        reg.unregister("nested-1", ev)
+        assert "nested-1" in reg.live_ids()
+        assert reg.cancel("nested-1") == 1
+        reg.unregister("nested-1", ev)
+        assert "nested-1" not in reg.live_ids()
+
+    @pytest.mark.asyncio
+    async def test_tracked_stream_is_registered_before_first_anext_and_cleans_up(self):
+        from heylook_llm.request_registry import get_request_registry
+
+        async def body():
+            yield "first"
+
+        ev = AbortEvent()
+        stream = tracked_stream(body(), "stream-eager", ev)
+        # Registered immediately on construction (zero 404 window before Starlette iterates).
+        assert "stream-eager" in get_request_registry().live_ids()
+        await stream.aclose()
+        assert "stream-eager" not in get_request_registry().live_ids()
+
 
 @pytest.mark.unit
 class TestRequestIdResolution:

@@ -257,7 +257,10 @@ class MemoryManager:
     def register_model_unload(
         self,
         model_id: str,
-        reason: Literal["lru_evict", "idle_timeout", "manual", "reload", "shutdown"] = "manual",
+        reason: Literal[
+            "lru_evict", "idle_timeout", "manual", "reload", "shutdown",
+            "provider_switch", "clear_cache",
+        ] = "manual",
     ) -> None:
         with self._lock:
             self.model_metadata.pop(model_id, None)

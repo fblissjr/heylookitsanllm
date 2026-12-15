@@ -115,16 +115,4 @@ exclude-dependencies = ["orjson"]
 # Public pyproject.toml / uv.lock stay on clean PyPI releases (zero external git
 # SHAs). Local bleeding-edge builds live outside the repo under ~/.heylook/ via
 # scripts/build_llama.py and scripts/build_mlx.py.
-
-# ── Pytest ──────────────────────────────────────────────────────────────────
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = [
-    "unit: Unit tests (no external dependencies)",
-    "contract: Contract tests (TestClient, no running server)",
-    "mlx_perf: MLX performance optimization tests (requires MLX and model)",
-    "slow: Slow tests (deselect with '-m \"not slow\"')",
-]
-filterwarnings = [
-    "ignore::DeprecationWarning",
-]
+# Pytest configuration lives solely in pytest.ini (which takes precedence).

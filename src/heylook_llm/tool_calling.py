@@ -219,9 +219,14 @@ def normalize_tool_calls_for_openai_wire(tool_calls: Optional[list[dict[str, Any
 
 def _with_tool_choice_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
     copied = [dict(m) for m in messages]
-    if copied and copied[0].get("role") == "system" and isinstance(copied[0].get("content"), str):
-        copied[0]["content"] = f"{copied[0]['content']}\n\n{instruction}".strip()
-        return copied
+    if copied and copied[0].get("role") == "system":
+        sys_content = copied[0].get("content")
+        if isinstance(sys_content, str):
+            copied[0]["content"] = f"{sys_content}\n\n{instruction}".strip()
+            return copied
+        if isinstance(sys_content, list):
+            copied[0]["content"] = [*sys_content, {"type": "text", "text": f"\n\n{instruction}"}]
+            return copied
     copied.insert(0, {"role": "system", "content": instruction})
     return copied
 

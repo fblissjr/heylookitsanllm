@@ -233,6 +233,10 @@ app = FastAPI(
             "description": "Saved presets: named system prompt + sampler parameter bundles"
         },
         {
+            "name": "Frontend",
+            "description": "Frontend applet manifest discovery",
+        },
+        {
             "name": "Auth",
             "description": "Browser session sign-in and logout when the server-wide access gate is enabled"
         },
@@ -376,8 +380,8 @@ async def clear_all_data(request: Request):
     result = await _clear(conn)
     return result
 
-# Optional applet backend routers under /api/applets/<id>/* (0% GPU read-only
-# workbenches, automatically gated by AccessGateMiddleware and CSRF checks).
+# Optional applet backend routers under /api/applets/<id>/* (automatically
+# gated by AccessGateMiddleware and CSRF checks).
 from heylook_llm.applets.anatomy_api import anatomy_router
 app.include_router(anatomy_router)
 from heylook_llm.applets.loom_api import loom_router

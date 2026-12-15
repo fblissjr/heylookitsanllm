@@ -912,6 +912,8 @@ async def preview_prompt(conv_id: str, request: Request, body: PromptPreviewRequ
             continuing=continue_row is not None, dropped=dropped, media=media,
             thinking=thinking_controls(model_config),
             system_media_blobs=sys_media_blobs)
+    except ValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1025,7 +1027,17 @@ async def _persist_result(conn, conv_id: str, *,
     anchor's original stamp: the merged row was co-written, and any single
     stamp would misattribute half of it (see replace_tail_with_update)."""
     if continue_row is not None:
-        combined = (continue_row.get("content") or "") + content
+        existing_blocks = continue_row.get("content_blocks")
+        if isinstance(existing_blocks, list) and any(
+            isinstance(b, dict) and b.get("type") != "text" for b in existing_blocks
+        ):
+            combined: str | list[dict] = [dict(b) for b in existing_blocks if isinstance(b, dict)]
+            if combined and combined[-1].get("type") == "text":
+                combined[-1] = {**combined[-1], "text": (combined[-1].get("text") or "") + content}
+            elif content:
+                combined.append({"type": "text", "text": content})
+        else:
+            combined = (continue_row.get("content") or "") + content
         combined_thinking = None
         new_thinking = thinking or ""
         if continue_row.get("thinking") or new_thinking:

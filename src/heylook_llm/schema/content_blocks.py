@@ -102,7 +102,8 @@ def _require_source_type(self):
             "object carrying `type`"
         )
     payload = "data" if self.source_type == "base64" else "url"
-    if getattr(self, payload, None) is None:
+    val = getattr(self, payload, None)
+    if val is None or (isinstance(val, str) and not val.strip()):
         raise ValueError(
             f"{type(self).__name__} declares source_type="
             f"{self.source_type!r} but carries no `{payload}` -- it would be "
@@ -165,6 +166,15 @@ class ImageBlock(BaseModel):
     _flatten = model_validator(mode="before")(_flatten_source)
     _require = model_validator(mode="after")(_require_source_type)
 
+    @model_validator(mode="after")
+    def _require_base64_media_type(self):
+        if self.source_type == "base64" and not (self.media_type or "").strip():
+            raise ValueError(
+                "ImageBlock with source_type='base64' requires a non-empty `media_type` "
+                "(e.g. 'image/jpeg')"
+            )
+        return self
+
 
 class AudioBlock(BaseModel):
     """Audio content block (plan Phase 7d). Mirrors ImageBlock's shape.
@@ -200,6 +210,15 @@ class AudioBlock(BaseModel):
 
     _flatten = model_validator(mode="before")(_flatten_source)
     _require = model_validator(mode="after")(_require_source_type)
+
+    @model_validator(mode="after")
+    def _require_base64_media_type(self):
+        if self.source_type == "base64" and not (self.media_type or "").strip():
+            raise ValueError(
+                "ImageBlock with source_type='base64' requires a non-empty `media_type` "
+                "(e.g. 'image/jpeg')"
+            )
+        return self
 
 
 class VideoFrame(BaseModel):

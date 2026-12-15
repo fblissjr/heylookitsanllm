@@ -39,7 +39,12 @@ def main() -> int:
         return 2
     try:
         from heylook_llm.config import AppConfig
-        cfg = AppConfig(**data)
+        from heylook_llm.settings import SettingsSchema
+        cfg = AppConfig(**{"models": [], **data})
+        if "settings" in data:
+            if not isinstance(data["settings"], dict):
+                raise ValueError("[settings] must be a TOML table")
+            SettingsSchema(**data["settings"])
     except ImportError as exc:
         # The venv is not synced. That is not a heylook.toml problem, so do not
         # block the edit over it.

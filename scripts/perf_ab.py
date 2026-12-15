@@ -274,7 +274,7 @@ def _apply_base_config(model_id: str, base_payload: dict, overrides: dict) -> tu
     cfg_cls = (
         getattr(cfg_mod, "MLXModelConfig", None)
         if provider == "mlx"
-        else getattr(cfg_mod, "LlamaServerModelConfig", None)
+        else (getattr(cfg_mod, "GGUFModelConfig", None) or getattr(cfg_mod, "LlamaServerModelConfig", None))
     )
     known = set(getattr(cfg_cls, "model_fields", ())) if cfg_cls is not None else set()
     if known:
@@ -311,7 +311,7 @@ def _resolve_config(model_id: str, overrides: dict) -> tuple[str, dict]:
             cfg_cls = (
                 getattr(cfg_mod, "MLXModelConfig", None)
                 if provider == "mlx"
-                else getattr(cfg_mod, "LlamaServerModelConfig", None)
+                else (getattr(cfg_mod, "GGUFModelConfig", None) or getattr(cfg_mod, "LlamaServerModelConfig", None))
             )
             known = set(getattr(cfg_cls, "model_fields", ())) if cfg_cls is not None else set()
             if known and isinstance(m.get("config"), dict):

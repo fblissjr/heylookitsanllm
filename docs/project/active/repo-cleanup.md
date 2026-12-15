@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Waves 1–5 documented; Wave 1 next)
+- **Status:** Active (Wave 1 Part 1 shipped in `v2.0.446`; Wave 1 Part 2 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -31,27 +31,27 @@ Done means:
 ## Wave 1 — Surgical Bug & Security Fixes
 
 ### 1A. Security & Boundary Bypasses
-- [ ] **`POST /v1/admin/models` bypasses `FILE_ONLY_FIELDS`** (`src/heylook_llm/admin_api.py:256-278`, `model_service.py:257-294`): validate via `ModelCreateRequest` or `allow_file_only=False` to reject `server_binary`/`extra_args`/`chat_template_path`/`rpc`/`pipeline_peers` with HTTP 422; add contract test in `tests/contract/test_admin.py`.
-- [ ] **Pipeline worker path-traversal bypass** (`scripts/mlx_pipeline_worker.py:285-286`, `src/heylook_llm/providers/common/mlx_pipeline.py:514-540`): replace `str(target_dir).startswith(str(models_root))` with `target_dir.is_relative_to(models_root)` (and reject `target_dir == models_root`); cap 8-byte recv lengths and validate resolved symlinks on file receive.
+- [x] **`POST /v1/admin/models` bypasses `FILE_ONLY_FIELDS`** (`v2.0.446` — `ModelCreateRequest` in `config.py`, `admin_api.py`, contract test in `tests/contract/test_admin.py`).
+- [x] **Pipeline worker path-traversal bypass** (`v2.0.446` — `scripts/mlx_pipeline_worker.py` `is_relative_to`, `mlx_pipeline.py` 64 MiB recv cap + resolved symlink guard, unit test in `test_wave1_backend_fixes.py`).
 - [ ] **Anatomy `innerHTML` XSS sinks** `[coord: frontend-refactor]` (`frontend/applets/anatomy/index.js:241-289, 882-969, 1567-1601`): escape all capture JSON fields via `escapeHtml()` before `innerHTML`/`<title>` interpolation.
-- [ ] **`HostCheckMiddleware._reported` unbounded set & log injection** (`src/heylook_llm/host_check.py:91-103`): cap `_reported` size (e.g., 256) and strip CR/LF/control chars before logging.
+- [x] **`HostCheckMiddleware._reported` unbounded set & log injection** (`v2.0.446` — capped at 256 + `_sanitize_log_host` in `host_check.py`, unit test in `test_wave1_backend_fixes.py`).
 
 ### 1B. Backend Core, API, Store & Audio/CoreAI
-- [ ] **Streaming `translate_stream` clobbers `stop_reason`** (`src/heylook_llm/messages_api.py:990-992`): guard `if chunk_finish and not translator.stopped and translator.stop_reason != "tool_use":` (or resolve precedence once in `finalize()`).
-- [ ] **`ModelRouter` lock-holding teardown, unsafe `clear_cache`, & `unload_model` leak** (`src/heylook_llm/router.py:434-446, 683-698, 851-882`): release `cache_lock` before calling `_teardown_provider` in `_evict_foreign_providers` and `clear_cache`; check `_is_generating()` + run GC/Metal cleanup in `clear_cache`; delegate `unload_model` to `_teardown_provider` and pop `_last_used_ts`.
-- [ ] **Non-refcounted `RequestRegistry` streaming cancel 404 window & early-disconnect leak** (`src/heylook_llm/messages_api.py:575-579, 652-673`, `request_registry.py:112-135`, `audio_api.py:584-702`): refcount `(request_id, abort_event)` or transfer ownership cleanly to streaming generator; remove redundant inner `with track_request` at `messages_api.py:673`.
-- [ ] **Python 3.12/3.13 import crashes masked by Python 3.14 PEP 649** (`src/heylook_llm/db.py:352-616`, `providers/mlx_provider.py:2524-2692`): add `from __future__ import annotations` and import `Any` in `mlx_provider.py`.
-- [ ] **`tool_calling` duplicate `system` message with `system_media`** (`src/heylook_llm/tool_calling.py:220-226`): append instruction text block when `copied[0]["content"]` is a multimodal list instead of inserting a second `role="system"` message.
-- [ ] **`continue` mode wipes message media blocks & triggers blob GC** (`src/heylook_llm/conversation_generate_api.py:1027-1035`): preserve existing non-text `content_blocks` when appending continuation text.
-- [ ] **`GGUFModelConfig` missing `unload_after_idle_seconds` & unbounded sampler defaults** (`src/heylook_llm/config.py:457-520, 833-1646`): add `unload_after_idle_seconds` to `GGUFModelConfig` and derive sampler field bounds from `ChatRequest.model_fields`.
-- [ ] **`ImageBlock`/`AudioBlock`/`ToolResultBlock` silent drops & `data:None`** (`src/heylook_llm/schema/content_blocks.py:99-151`, `schema/converters.py:55-60, 138-151`): reject blank `data`/`url`, require valid `image/*` `media_type` on base64 `ImageBlock`, and surface/handle `ToolResultBlock` `ImageBlock`s & `is_error`.
+- [x] **Streaming `translate_stream` clobbers `stop_reason`** (`v2.0.446` — guarded in `messages_api.py:991`, unit test in `test_messages_api.py`).
+- [x] **`ModelRouter` lock-holding teardown, unsafe `clear_cache`, & `unload_model` leak** (`v2.0.446` — lock-free `_evict_foreign_providers`/`clear_cache`, busy check, `unload_model` via `_teardown_provider` + `_last_used_ts` cleanup, `memory.py` reasons).
+- [x] **Non-refcounted `RequestRegistry` streaming cancel 404 window & early-disconnect leak** (`v2.0.446` — refcounted `RequestRegistry` + eager `_TrackedAsyncStream` in `request_registry.py`, `messages_api.py`, unit tests in `test_request_registry.py`; `audio_api.py:584-702` streaming TTS guard remains for Wave 1 Part 2).
+- [x] **Python 3.12/3.13 import crashes masked by Python 3.14 PEP 649** (`v2.0.446` — `from __future__ import annotations` in `db.py` & `mlx_provider.py`, imported `Any` in `mlx_provider.py`).
+- [x] **`tool_calling` duplicate `system` message with `system_media`** (`v2.0.446` — appends text part to multimodal `system` list in `tool_calling.py`, unit test in `test_wave1_backend_fixes.py`).
+- [x] **`continue` mode wipes message media blocks & triggers blob GC** (`v2.0.446` — preserves non-text `content_blocks` in `conversation_generate_api.py:_persist_result`, unit test in `test_wave1_backend_fixes.py`).
+- [x] **`GGUFModelConfig` missing `unload_after_idle_seconds`** (`v2.0.446` — added to `GGUFModelConfig` in `config.py`, unit test in `test_wave1_backend_fixes.py`; sampler default range bounds remain for Wave 1 Part 2).
+- [x] **`ImageBlock`/`AudioBlock` blank payload & missing base64 `media_type`** (`v2.0.446` — rejected in `schema/content_blocks.py`, unit test in `test_messages_api.py`; `ToolResultBlock` `ImageBlock`/`is_error` remains for Wave 1 Part 2).
 - [ ] **`capabilities.py` & `mlx_describe.py` ignore `chat_template_source`** (`src/heylook_llm/capabilities.py:111-177`, `providers/mlx_describe.py:422-429`): thread `chat_template_source` into `template_supports_{thinking,thinking_budget,tools}` and `_template_stamp`.
-- [ ] **`DELETE /v1/admin/models/{id}` unloads before checking existence/read-only** (`src/heylook_llm/admin_api.py:808-827`): validate read-only mode & config existence before unloading.
-- [ ] **`preset_api.py` snapshot endpoints key by raw `preset_id` instead of canonical `preset["id"]`** (`src/heylook_llm/preset_api.py:1132-1255`): use canonical `preset["id"]` after lookup.
-- [ ] **`service_manager.py` macOS status checks `stderr` instead of `stdout`** (`src/heylook_llm/service_manager.py:372-383`): check `'"PID"' in result.stdout`.
+- [x] **`DELETE /v1/admin/models/{id}` unloads before checking existence/read-only** (`v2.0.446` — `refuse_if_readonly` + `has_explicit_config` before unload in `admin_api.py`, contract test in `tests/contract/test_admin.py`).
+- [x] **`preset_api.py` snapshot endpoints key by raw `preset_id` instead of canonical `preset["id"]`** (`v2.0.446` — canonical `preset["id"]` across create/load/delete in `preset_api.py`).
+- [x] **`service_manager.py` macOS status checks `stderr` instead of `stdout`** (`v2.0.446` — checks `'"PID"' in result.stdout`, unit test in `test_wave1_backend_fixes.py`).
 - [ ] **`cli.py` & `preset_sync.py` metadata drops / false orphan prune** (`src/heylook_llm/cli.py:799-806, 1365-1375`, `preset_sync.py:403-450, 872-889`): preserve `prompt_mode`/`composition` in CLI updates, propagate all 4 fields in `_load_manifest_entries`, and honor `external_key` in `find_orphan_presets`.
 - [ ] **Audio/CoreAI worker & router hardening** (`src/heylook_llm/audio_worker.py:316, 866`, `audio_router.py:156-189, 432-646`, `coreai_router.py:300-327, 541, 742-780`, `audio_api.py:1040-1187`): preserve `seed` on ICL cache miss, bound `_early_cancels`, clean up `mkdtemp` on `Popen` failure, guard `json.loads` -> `AudioWorkerError(502/503)`, lock/drain in `CoreAIRouter.unload_model`, sync `VoiceRegistry` in `finally` & unlink orphaned WAV on DB error, use `{model:path}` on `/voices/{model}/{name}`.
-- [ ] **`loom_api.py` hardening (`v2.0.444`)** (`src/heylook_llm/applets/loom_api.py:77-236, 316`, `api.py:196-239, 379-380`, `storage_api.py:272-316`): set `include_in_schema=False` on `loom_router` (or declare `"Loom"`/`"Frontend"` in `openapi_tags` and drop unused `"Auth"`), percent-escape SQLite URI + add `busy_timeout`, narrow `OperationalError` to `"no such table"`, bound `title` length, update stale "read-only workbenches" comment, include `loom.db` in `format_storage_startup_summary`.
+- [x] **`loom_api.py` hardening (`v2.0.444`)** (`v2.0.446` — `include_in_schema=False`, `"Frontend"` OpenAPI tag, URI-escaped `_connect_ro` + `busy_timeout`, narrow `"no such table"` handling, 256-char `title` cap, startup summary in `storage_api.py`, unit tests in `test_loom_api.py`).
 - [ ] **Secondary backend hardening:**
   - `schema/messages.py:360-402`: add retired-field guard to `CacheWarmRequest`.
   - `chat_template_files.py:375`: use `tempfile.mkstemp` instead of `.tmp.<pid>`.
@@ -102,10 +102,10 @@ Done means:
   - `frontend/applets/presets/index.js:1474-1533, 2276-2320` & `anatomy/index.js:1650-1689`: prevent `armedConfirm` clobbering dynamic bulk label, disable save/rename during await, add sequence guard to `loadPrimaryAndCompare`.
 
 ### 1E. Scripts & Hooks
-- [ ] **`scripts/hooks/config_toml_posttool.py:42`**: validate override-only `heylook.toml` with `AppConfig(**{"models": [], **data})` and validate `[settings]` via `SettingsSchema`.
-- [ ] **`scripts/perf_ab.py:277, 314`**: replace `LlamaServerModelConfig` with `GGUFModelConfig`.
-- [ ] **`scripts/gguf_probe.py:167, 225-227`**: omit `"seed"` when `args.seed < 0` so documented `--seed -1` works.
-- [ ] **Consolidate `pytest.ini` vs `pyproject.toml [tool.pytest.ini_options]`** (`pytest.ini:1-27`, `pyproject.toml:120-130`): keep one authoritative pytest config with `contract` marker registered and `filterwarnings` active.
+- [x] **`scripts/hooks/config_toml_posttool.py:42`** (`v2.0.446` — validates override-only `heylook.toml` + `[settings]` via `SettingsSchema`, unit test in `test_wave1_backend_fixes.py`).
+- [x] **`scripts/perf_ab.py:277, 314`** (`v2.0.446` — uses `GGUFModelConfig` with `LlamaServerModelConfig` fallback).
+- [x] **`scripts/gguf_probe.py:167, 225-227`** (`v2.0.446` — omits `"seed"` when `< 0`).
+- [x] **Consolidate `pytest.ini` vs `pyproject.toml [tool.pytest.ini_options]`** (`v2.0.446` — added `contract` marker to `pytest.ini`, removed dead shadowed block from `pyproject.toml`).
 
 **Wave 1 Verification Gate:** `uv run pytest tests/unit/ tests/contract/ -q`, `scripts/syntax_check.py`, `scripts/vendor_frontend.py --verify`, plus `node --test tests/e2e/*.test.mjs` & `cd tests/e2e && node run.mjs` for any 1D frontend edits.
 

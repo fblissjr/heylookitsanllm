@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.445, `main`.
+Last updated: 2026-12-15, v2.0.446, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -10,7 +10,7 @@ Pre-`v2.0.433` verification rows and earlier handoff history are archived in git
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Waves 1–5 documented; Wave 1 next |
+| Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Wave 1 Part 1 shipped (`v2.0.446`); Wave 1 Part 2 next |
 
 Parallel sessions (e.g., frontend refactoring) add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above so workstreams stay isolated and discoverable. Remove both the file (`git rm`) and its row when done.
 
@@ -27,6 +27,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.446 Wave 1 Part 1 — security (`POST /v1/admin/models` `FILE_ONLY_FIELDS`, pipeline path/length guards, `HostCheckMiddleware` cap/log sanitize), tooling (`config_toml_posttool`, `perf_ab`, `gguf_probe`, `pytest.ini` consolidation), & core backend fixes (`stop_reason`, refcounted `RequestRegistry` + eager `tracked_stream`, lock-free `ModelRouter` teardown, `tool_calling` multimodal system, `continue` media preserve, `GGUFModelConfig.unload_after_idle_seconds`, `ImageBlock` validation, `DELETE` pre-check, canonical preset snapshots, macOS `launchctl` check, `loom_api` hardening; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2406/2406 passed** (2 subtests); `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (backend/tooling-only). | v2.0.446 |
 | v2.0.445 Mini-project PM workflow (`docs/project/active/`), `repo-cleanup.md` 5-wave plan, `CURRENT.md` dashboard trim, `AGENTS.md`/`docs/README.md` updates, 4 broken-link fixes & `tests/unit/test_docs_hygiene.py` (`CHANGELOG.md`) | `uv run pytest tests/unit/ tests/contract/ -q` on Metal **2391/2391 passed** (2 subtests, incl. 3 new `test_docs_hygiene.py` checks); `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (docs/test-guard-only release). | v2.0.445 |
 | v2.0.444 iOS Safari streaming scroll-up detach, granular Preset/Lens creation (`#/presets` + drawer + Role Picker), Loom Track 2 opt-in `data/loom.db` + 2-finger pinch canvas, & combined 4-arm live smoke/eval sweep (`CHANGELOG.md`) | `uv run pytest tests/unit/ tests/contract/ -q` on Metal **2388/2388 passed** (2 subtests); `node --test tests/e2e/*.test.mjs` **64/64**; Chrome CDP `cd tests/e2e && node run.mjs` **50/50 passed** (`0` page errors); isolated `:8991` live `tests/smoke/run.py --arm mlx-text --arm mlx-vision --arm gguf --arm audio` **108/108 passed, 5 skipped** (uncovered: `mlx-text` depth/vision, `mlx-vision` depth, `gguf` audio); live `tests/eval/run.py` on `Qwen3.5-0.8B-MLX-8bit` **12/12 passed**; `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. | v2.0.444 |
 | v2.0.440 Zero-jump stream -> settled handoff, iPhone 17 Pro pixel-review polish & `prompt-section.js` `setValue()` reorder (`CHANGELOG.md`) | Chrome CDP `node tests/e2e/run.mjs` **47/47 passed** (`0` page errors); `node --test tests/e2e/*.test.mjs` **64/64**; targeted pytest **121/121**; live `402×874` dark/light screenshot verification; `syntax_check`, `vendor_frontend --verify`, `check_version_sync`, `guard_stable_channel` clean. NOT run: `tests/smoke/`, `tests/eval/` (frontend-only). | v2.0.440 |

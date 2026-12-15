@@ -1308,6 +1308,16 @@ class GGUFModelConfig(BaseModel):
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD,
                            "arg": "--sleep-idle-seconds"},
     )
+    unload_after_idle_seconds: Optional[int] = Field(
+        default=None, ge=0,
+        description=(
+            "Seconds idle before this model is unloaded. Unset = the global "
+            "`idle_unload_seconds`; 0 = never idle-unload this one. Pinned "
+            "models are exempt regardless. applies_live, not load_time_only: "
+            "the router re-reads it each idle sweep, so a change takes effect "
+            "on an already-loaded model with no reload."),
+        json_schema_extra={"effect": EFFECT_APPLIES_LIVE},
+    )
     # -cram: prompt-cache budget in MiB. llama-server defaults to only 8192;
     # unset = AUTO at spawn (sized from working-set headroom up to 32768 MiB
     # when headroom clears THIN_HEADROOM_GB, else llama-server's 8192);
@@ -1954,6 +1964,33 @@ class ScanConfigResponse(BaseModel):
     )
     warning: Optional[str] = Field(
         default=None, description="Saved, but the router reload failed.")
+
+
+class ModelCreateRequest(BaseModel):
+    """Create a new explicit model entry in heylook.toml over HTTP.
+
+    Refuses ``FILE_ONLY_FIELDS`` with 422 just like ``ModelUpdateRequest``:
+    subprocess paths, arbitrary argv, external template paths, and cluster
+    peers are file-only and must never be writable over HTTP.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    provider: Literal["mlx", "gguf"]
+    config: Dict
+    description: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
+    capabilities: Optional[List[str]] = None
+    kind: Optional[Literal["chat", "embedding", "stt", "tts"]] = None
+
+    @model_validator(mode="after")
+    def _refuse_file_only_fields(self):
+        refused = sorted(FILE_ONLY_FIELDS & set(self.config or {}))
+        if refused:
+            raise ValueError(
+                f"{', '.join(refused)} can only be set by editing heylook.toml "
+                "or model.heylook.toml directly, not over HTTP")
+        return self
 
 
 class ModelUpdateRequest(BaseModel):

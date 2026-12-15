@@ -218,3 +218,47 @@ def test_oversized_payload_returns_413(loom_db_path: Path, monkeypatch: pytest.M
     r = client.put("/api/applets/loom/weaves/w_big", json={"weave": big_weave})
     assert r.status_code == 413
     assert not loom_db_path.exists()
+
+
+def test_uri_special_chars_in_db_path_and_title_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    special_dir = tmp_path / "dir#with?chars"
+    db_file = special_dir / "loom.db"
+    monkeypatch.setenv("HEYLOOK_LOOM_DB_PATH", str(db_file))
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    r_long = client.put(
+        "/api/applets/loom/weaves/w_long",
+        json={"title": "x" * 257, "weave": _sample_weave("w_long")},
+    )
+    assert r_long.status_code == 422
+
+    r_put = client.put(
+        "/api/applets/loom/weaves/w_uri",
+        json={"title": "Special URI", "weave": _sample_weave("w_uri")},
+    )
+    assert r_put.status_code == 200
+    r_get = client.get("/api/applets/loom/weaves/w_uri")
+    assert r_get.status_code == 200
+    assert r_get.json()["title"] == "Special URI"
+    summary = loom_api.get_loom_storage_summary()
+    assert summary is not None and summary["weave_count"] == 1
+
+
+def test_loom_router_excluded_from_openapi_and_errors_propagate(
+    loom_db_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+
+    schema = app.openapi()
+    assert not any(p.startswith("/api/applets/loom") for p in schema["paths"])
+
+    # Create the DB file so _list_weaves_sync opens it, then simulate a lock error.
+    loom_db_path.parent.mkdir(parents=True, exist_ok=True)
+    loom_db_path.write_bytes(b"")
+
+    def _locked(_path):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(loom_api, "_connect_ro", _locked)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        loom_api._list_weaves_sync()

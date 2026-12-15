@@ -377,8 +377,8 @@ def status_service_macos() -> dict:
         )
 
         installed = plist_path.exists()
-        # If launchctl list succeeds and shows PID, it's running
-        active = result.returncode == 0 and "PID" not in result.stderr
+        # If launchctl list succeeds and stdout includes a PID entry, it's running
+        active = result.returncode == 0 and '"PID"' in result.stdout
 
         # Parse the output for more details
         status_lines = result.stdout.strip().split("\n") if result.stdout else []

@@ -431,6 +431,7 @@ class ModelRouter:
                 f"Stop the generation or wait for it to finish."
             )
 
+        evicted = []
         for mid in foreign:
             was = self._provider_kind(mid) or "other"   # read BEFORE the pop
             provider = self.providers.pop(mid)
@@ -442,7 +443,14 @@ class ModelRouter:
                 fields={"model": mid, "reason": "provider_switch"})
             from heylook_llm.memory import safe_mm_call
             safe_mm_call(self.memory_manager, "register_model_unload", mid, reason="provider_switch")
-            self._teardown_provider(provider)
+            evicted.append(provider)
+
+        self.cache_lock.release()
+        try:
+            for provider in evicted:
+                self._teardown_provider(provider)
+        finally:
+            self.cache_lock.acquire()
         return True
 
     def _evict_lru_model(self):
@@ -683,19 +691,27 @@ class ModelRouter:
     def clear_cache(self):
         """Clear all loaded models from cache."""
         with self.cache_lock:
-            # Unload all models
-            for model_id in list(self.providers.keys()):
-                provider = self.providers[model_id]
-                try:
-                    provider.unload()
-                    logging.info(f"Unloaded model: {model_id}")
-                except Exception as e:
-                    logging.error(f"Error unloading model {model_id}: {e}")
-
-            # Clear the cache (OrderedDict maintains order automatically)
+            busy = [mid for mid in self.providers if self._is_generating(mid)]
+            if busy:
+                from heylook_llm.providers.common.generation_gate import ModelBusyError
+                raise ModelBusyError(
+                    f"MODEL_BUSY: cannot clear cache while {busy} "
+                    f"{'is' if len(busy) == 1 else 'are'} generating. "
+                    f"Stop the generation or wait for it to finish."
+                )
+            evicted = list(self.providers.items())
             self.providers.clear()
             self._last_used_ts.clear()
-            logging.info("Model cache cleared")
+
+        from heylook_llm.memory import safe_mm_call
+        for model_id, provider in evicted:
+            observability.record_event(
+                "model_unload", tier="events", min_level="minimal",
+                fields={"model": model_id, "reason": "clear_cache"})
+            safe_mm_call(self.memory_manager, "register_model_unload", model_id, reason="clear_cache")
+            self._teardown_provider(provider)
+            logging.info(f"Unloaded model: {model_id}")
+        logging.info("Model cache cleared")
     
     # Set by the app's lifespan, never by construction: unit tests build
     # routers directly over a mocked MLX tree, and a background thread
@@ -864,21 +880,16 @@ class ModelRouter:
                 return False
 
             provider = self.providers.pop(model_id)
+            self._last_used_ts.pop(model_id, None)
 
-        # Unload outside the cache lock to avoid holding it during slow ops.
-        # provider_name is the BaseProvider class attribute (7a); the old
-        # `provider.provider` gate matched nothing (dead cache-clear).
-        is_mlx = getattr(provider, "provider_name", "") == "mlx"
-        try:
-            provider.unload()
-            del provider
-            gc.collect()
-            if HAS_MLX and is_mlx:
-                mx.clear_cache()
-            logging.info(f"Explicitly unloaded model: {model_id}")
-        except Exception as e:
-            logging.error(f"Error unloading model {model_id}: {e}")
-
+        diag_event("model_unload", model=model_id)
+        observability.record_event(
+            "model_unload", tier="events", min_level="minimal",
+            fields={"model": model_id, "reason": "manual"})
+        from heylook_llm.memory import safe_mm_call
+        safe_mm_call(self.memory_manager, "register_model_unload", model_id, reason="manual")
+        self._teardown_provider(provider)
+        logging.info(f"Explicitly unloaded model: {model_id}")
         return True
 
     def unload_all(self) -> List[str]:

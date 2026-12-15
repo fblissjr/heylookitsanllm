@@ -34,6 +34,7 @@ from heylook_llm.config import (
     load_setting_fields,
     FitRequest,
     FitResponse,
+    ModelCreateRequest,
     ModelStatusResponse,
     ModelUpdateRequest,
     ModelValidateRequest,
@@ -260,11 +261,11 @@ def list_model_configs(request: Request):
     response_model=AdminModelResponse,
     status_code=201,
 )
-def add_model_config(request: Request, body: dict):
+def add_model_config(request: Request, body: ModelCreateRequest):
     service = _get_service(request)
     router = request.app.state.router_instance
     try:
-        config = service.add_config(body)
+        config = service.add_config(body.model_dump(exclude_none=True))
         warning = _safe_reload_config(request)
         loaded_ids = _get_loaded_model_ids(request)
         response = _model_config_to_response(
@@ -808,6 +809,12 @@ def update_model_config(model_id: str, request: Request, updates: ModelUpdateReq
 async def remove_model_config(model_id: str, request: Request):
     service = _get_service(request)
     router = request.app.state.router_instance
+
+    # Refuse read-only mode and missing/discovered-only models BEFORE unloading
+    # anything resident in memory.
+    model_registry.refuse_if_readonly(service.config_path.name)
+    if not await asyncio.to_thread(service.has_explicit_config, model_id):
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
     # Unload if currently loaded -- off the event loop, and a refusal (the
     # model is generating) is a 409 BEFORE the config row is deleted: removing

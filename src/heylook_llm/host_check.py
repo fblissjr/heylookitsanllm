@@ -82,6 +82,14 @@ def _configured(scope) -> frozenset[str]:
     return frozenset(host_only(h) if h != "*" else h for h in hosts)
 
 
+_MAX_REPORTED_HOSTS = 256
+
+
+def _sanitize_log_host(name: str) -> str:
+    cleaned = "".join(ch if 0x20 <= ord(ch) < 0x7F else " " for ch in name)
+    return cleaned[:256]
+
+
 class HostCheckMiddleware:
     """Pure ASGI, so it also covers the static frontend and streaming routes."""
 
@@ -99,10 +107,11 @@ class HostCheckMiddleware:
             return await self.app(scope, receive, send)
 
         name = host_only(host)
-        if name not in self._reported:
+        safe_name = _sanitize_log_host(name)
+        if name not in self._reported and len(self._reported) < _MAX_REPORTED_HOSTS:
             self._reported.add(name)
             logger.warning(
-                f"Refused a request for Host '{name}': not an IP address, not one of "
+                f"Refused a request for Host '{safe_name}': not an IP address, not one of "
                 f"this machine's names, and not in heylook.toml's allowed_hosts. If "
                 f"you reach this server by that name, add it there.")
         if scope["type"] == "websocket":

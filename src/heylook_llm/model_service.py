@@ -456,6 +456,11 @@ class ModelService:
 
             return validated, changed_reload_fields
 
+    def has_explicit_config(self, model_id: str) -> bool:
+        """Return True if ``model_id`` has an explicit [[models]] entry in heylook.toml."""
+        data = self._read_toml()
+        return any(m.get("id") == model_id for m in data.get("models", []))
+
     def remove_config(self, model_id: str) -> bool:
         """Remove a model's entry from config. Files stay on disk.
 

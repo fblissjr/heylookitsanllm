@@ -216,12 +216,16 @@ class MockModelService:
 
     def __init__(self):
         self.app_config = AppConfig(**TEST_MODELS_DATA)
+        self.config_path = Path("heylook.toml")
 
     def list_configs(self):
         return list(self.app_config.models)
 
     def get_config(self, model_id):
         return self.app_config.get_model_config(model_id)
+
+    def has_explicit_config(self, model_id):
+        return self.get_config(model_id) is not None
 
 
     def update_config(self, model_id, updates):

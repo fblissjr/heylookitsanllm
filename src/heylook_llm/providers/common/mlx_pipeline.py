@@ -511,9 +511,14 @@ def _send_json_msg(sock: socket.socket, payload: dict[str, Any]) -> None:
     sock.sendall(struct.pack("!Q", len(raw)) + raw)
 
 
+_MAX_CONTROL_MSG_BYTES = 64 * 1024 * 1024  # 64 MiB
+
+
 def _recv_json_msg(sock: socket.socket) -> dict[str, Any]:
     hdr = _recv_exact(sock, 8)
     (length,) = struct.unpack("!Q", hdr)
+    if length > _MAX_CONTROL_MSG_BYTES:
+        raise ValueError(f"Control message length {length} exceeds cap {_MAX_CONTROL_MSG_BYTES}")
     raw = _recv_exact(sock, length)
     return json.loads(raw.decode("utf-8"))
 
@@ -533,11 +538,18 @@ def _receive_file_from_sock(sock: socket.socket, base_dir: Path) -> tuple[str, i
     meta = _recv_json_msg(sock)
     rel_name = str(meta["name"])
     fsize = int(meta["size"])
-    # Prevent path traversal outside base_dir
-    clean_parts = [p for p in Path(rel_name).parts if p not in ("", ".", "..", "/")]
+    if fsize < 0:
+        raise ValueError(f"Negative file size in stream: {fsize}")
+    raw_parts = Path(rel_name).parts
+    if not raw_parts or rel_name.startswith("/") or any(p == ".." for p in raw_parts):
+        raise ValueError(f"Invalid relative filename in stream: {rel_name!r}")
+    clean_parts = [p for p in raw_parts if p not in ("", ".", "/")]
     if not clean_parts:
         raise ValueError(f"Invalid relative filename in stream: {rel_name!r}")
-    final_path = base_dir.joinpath(*clean_parts)
+    base_resolved = base_dir.resolve()
+    final_path = (base_resolved / Path(*clean_parts)).resolve()
+    if not final_path.is_relative_to(base_resolved) or final_path == base_resolved:
+        raise ValueError(f"Stream path escapes base directory: {rel_name!r}")
     final_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = final_path.parent / f".{final_path.name}.part.{os.getpid()}"
     _log.info(

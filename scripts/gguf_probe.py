@@ -164,7 +164,8 @@ def run_gen(p, args, label: str, extra: dict) -> tuple:
     t = time.time()
     chunks = list(p.create_chat_completion(ChatRequest.model_validate({
         "messages": [{"role": "user", "content": args.prompt}],
-        "max_tokens": args.max_tokens, "seed": args.seed,
+        "max_tokens": args.max_tokens,
+        **({} if args.seed is None or args.seed < 0 else {"seed": args.seed}),
         **({} if args.temp is None else {"temperature": args.temp}),
         **({} if args.top_p is None else {"top_p": args.top_p}),
         **({} if args.top_k is None else {"top_k": args.top_k}),

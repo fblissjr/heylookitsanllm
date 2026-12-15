@@ -818,3 +818,57 @@ class TestRoutesGetTheirParserFromOneFactory:
         src = _REPO_ROOT / "src" / "heylook_llm"
         for name in ("messages_api.py", "conversation_generate_api.py"):
             assert "parser_factory_for" in self._calls(src / name), name
+
+
+@pytest.mark.unit
+class TestWave1MessageValidationAndStopReason:
+    @pytest.mark.asyncio
+    async def test_translate_stream_preserves_stop_sequence_and_tool_use_over_trailing_stop(self):
+        from types import SimpleNamespace
+        from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, translate_stream
+        from heylook_llm.perf_collector import ChunkTelemetry
+
+        async def _run(chunks, stop_sequences=None):
+            tr = StreamingEventTranslator("msg_1", "m", stop_sequences=stop_sequences)
+            frames = []
+            async for frame in translate_stream(
+                iter(chunks), tr, ChunkTelemetry(), StreamOutcome(),
+                http_request=None, abort_event=None,
+                abort_on_disconnect=False, log_prefix="[TEST]",
+            ):
+                frames.append(frame)
+            return tr, frames
+
+        # Stop sequence matched on chunk 1, followed by draining chunk with finish_reason="stop".
+        tr_stop, _ = await _run(
+            [
+                SimpleNamespace(text="hello STOP world", finish_reason=None),
+                SimpleNamespace(text="", finish_reason="stop"),
+            ],
+            stop_sequences=["STOP"],
+        )
+        assert tr_stop.stop_reason == "stop_sequence"
+
+        # Tool call emitted on chunk 1, followed by final chunk with finish_reason="stop".
+        tr_tool, _ = await _run(
+            [
+                SimpleNamespace(
+                    text="",
+                    finish_reason=None,
+                    tool_calls=[{"id": "tc_1", "function": {"name": "ping", "arguments": "{}"}}],
+                ),
+                SimpleNamespace(text="", finish_reason="stop"),
+            ],
+        )
+        assert tr_tool.stop_reason == "tool_use"
+
+    def test_image_block_rejects_blank_data_and_missing_base64_media_type(self):
+        from pydantic import ValidationError
+        from heylook_llm.schema.content_blocks import ImageBlock
+
+        with pytest.raises(ValidationError):
+            ImageBlock(source_type="base64", media_type="image/png", data="   ")
+        with pytest.raises(ValidationError):
+            ImageBlock(source_type="url", url="")
+        with pytest.raises(ValidationError, match="media_type"):
+            ImageBlock(source_type="base64", data="AAAA")
