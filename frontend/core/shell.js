@@ -459,7 +459,17 @@ export async function mountShell() {
 
   await navigate();
   server.refresh({ force: false }).catch(() => {});
-  api.presetSchema().then(hydratePresetSchema).catch((err) => {
-    console.warn('Could not load /v1/presets/schema:', err?.message ?? err);
-  });
+  api.presetSchema()
+    .then((schema) => {
+      hydratePresetSchema(schema);
+      server.clearWarning('preset-schema');
+    })
+    .catch((err) => {
+      const detail = err?.message ?? String(err);
+      server.setWarning(
+        'preset-schema',
+        `Preset schema unavailable (/v1/presets/schema: ${detail}) — using bundled settings metadata.`,
+      );
+      console.warn('Could not load /v1/presets/schema:', detail);
+    });
 }

@@ -536,8 +536,8 @@ async function main() {
           'Base picker auto-closed on select');
 
         // Layer Lens: picker must STAY OPEN on toggle while checkmarks update in place, then close via Done
-        await page.js(() => document.querySelector('.preset-slot[data-slot="lens"] .preset-slot__btn')?.click());
-        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="lens"]')),
+        await page.js(() => document.querySelector('.preset-slot[data-slot="addon"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="addon"]')),
           'Lens picker dialog');
         await page.js(() => {
           const opt = document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Lens Cinema"]');
@@ -548,7 +548,7 @@ async function main() {
           return txt.includes('Neutral base prompt.') && txt.includes('Editorial cinema lighting.');
         }, 'layered lens resolved onto base prompt');
         const lensStillOpen = await page.js(() => Boolean(
-          document.querySelector('.preset-picker-dialog[open][data-role="lens"]')
+          document.querySelector('.preset-picker-dialog[open][data-role="addon"]')
           && document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Lens Cinema"] button')?.getAttribute('aria-pressed') === 'true',
         ));
         assert(lensStillOpen, 'Lens picker closed unexpectedly or did not update checkmark in place');
@@ -2817,7 +2817,7 @@ async function main() {
         await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Granular Add-on"]')), 'created Add-on card');
         let all = (await api('GET', '/v1/presets')).presets ?? [];
         const addonRow = all.find((p) => p.name === 'E2E Granular Add-on');
-        assert(addonRow && addonRow.kind === 'lens' && addonRow.prompt_mode === 'append'
+        assert(addonRow && addonRow.kind === 'addon' && addonRow.prompt_mode === 'append'
           && Object.keys(addonRow.params ?? {}).length === 0
           && JSON.stringify(addonRow.tags) === JSON.stringify(['summary', 'contract']),
           `expected pure append add-on with tags, got ${JSON.stringify(addonRow)}`);
@@ -2874,7 +2874,7 @@ async function main() {
         await page.waitFor(() => !document.getElementById('preset-save')?.hidden, 'drawer Save sheet');
         await page.js(() => {
           const sel = document.querySelector('#preset-save .preset-save__role');
-          sel.value = 'lens_append';
+          sel.value = 'addon_append';
           sel.dispatchEvent(new Event('change', { bubbles: true }));
           const inp = document.querySelector('#preset-save input');
           inp.value = 'E2E Drawer Add-on';
@@ -2885,11 +2885,11 @@ async function main() {
         await sleep(300);
         all = (await api('GET', '/v1/presets')).presets ?? [];
         const drawerAddon = all.find((p) => p.name === 'E2E Drawer Add-on');
-        assert(drawerAddon && drawerAddon.kind === 'lens' && drawerAddon.prompt_mode === 'append' && Object.keys(drawerAddon.params ?? {}).length === 0,
+        assert(drawerAddon && drawerAddon.kind === 'addon' && drawerAddon.prompt_mode === 'append' && Object.keys(drawerAddon.params ?? {}).length === 0,
           `expected drawer-saved append add-on with empty params, got ${JSON.stringify(drawerAddon)}`);
         createdIds.push(drawerAddon.id);
 
-        await page.js(() => document.querySelector('.preset-slot[data-slot="lens"] .preset-slot__btn')?.click());
+        await page.js(() => document.querySelector('.preset-slot[data-slot="addon"] .preset-slot__btn')?.click());
         await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open] .preset-picker-dialog__new')),
           'Role Picker + New add-on button');
         await page.js(() => document.querySelector('.preset-picker-dialog__new')?.click());

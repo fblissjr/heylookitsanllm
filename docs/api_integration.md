@@ -1030,7 +1030,7 @@ empty), `prompt_mode` (`"replace" | "prepend" | "append"`, default
 `"replace"`), `composition` (optional ordered `list[str]` of preset references
 expanded recursively by `/v1/presets/resolve`), `tags` (optional normalized
 lowercase `list[str]`, max 32, for declared contract/behavior metadata), plus
-server-derived read-only `kind` (`"base" | "lens" | "media" | "sampler" | "bundle" | "recipe"`),
+server-derived read-only `kind` (`"base" | "addon" | "media" | "sampler" | "bundle" | "recipe"`),
 `channels` (active orthogonal channels among `text`, `media`, `params`, `tags`),
 and `namespace` (`external_key` prefix before `:`, or `null` for personal
 presets). Conversations likewise persist an ordered `applied_preset_ids`
@@ -1040,7 +1040,7 @@ retired in v2.0.364.)
 | Route | Purpose |
 |---|---|
 | `GET /v1/presets/schema` | Machine-readable preset & sampler contract (`{channels, kinds, sampler_fields}`) derived from `samplers.SAMPLER_FIELD_SPECS` and `ChatRequest` bounds — eliminates hand-copied sampler tables in external clients |
-| `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}` | List (optional `?kind=` incl. `addon` alias for `lens`, `?namespace=` empty for personal, and `?tag=` filters), create, patch, and delete named bases, add-ons (`lens`), media packs (`media`), sampler profiles, bundles, and reference-based recipes; bundled creative presets pin `top_k: 0` so `min_p` / vendor sampling is not clipped |
+| `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}` | List (optional `?kind=`, `?namespace=` empty for personal, and `?tag=` filters), create, patch, and delete named bases, add-ons (`addon`), media packs (`media`), sampler profiles, bundles, and reference-based recipes; bundled creative presets pin `top_k: 0` so `min_p` / vendor sampling is not clipped |
 | `GET /v1/presets/{id_or_key}` | Fetch one preset by internal `id` first, falling back to `external_key` (accepts slash-containing keys such as `writing/editor` raw or percent-encoded) |
 | `GET /v1/presets/{id}/system-media/{media_id}` | Serve one stored `system_media` image blob attached to a preset |
 | `POST /v1/presets/sync` | Idempotent batch sync (`mode: "dry_run" \| "apply"`, default `"dry_run"`; flags `overwrite`, `auto_update`, `sync_params`, `reset_params`). Matches `external_key` first (preserving user-renamed `name`), falling back to `name` with key stamping (`409` on collision). Preserves/updates `prompt_mode`, `composition`, and `tags`. With `auto_update: true`, performs a 3-way check (`seeded_sha256 != null && prompt_sha256 == seeded_sha256`) so user-edited or unseeded presets are never clobbered (returning `skip_existing` with `remote_system_prompt`). `apply` stamps `seeded_sha256` and invalidates cached prefix snapshots on prompt/media changes. |

@@ -180,7 +180,6 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix)
 export function createSettingsPanel({
   bag = createSettingsBag(),
   caps = [],
-  provider = null,
   scope = null,
   modelDefaults = {},
   samplerDefaults = null,
@@ -192,7 +191,7 @@ export function createSettingsPanel({
 } = {}) {
   const rows = { thinking: [], core: [], advanced: [] };
   const controls = [];
-  const model = { caps, thinking, provider };
+  const model = { caps, thinking };
 
   const lookup = (key) => {
     if (key === 'enable_thinking') return caps.includes('thinking') ? (modelDefaults[key] ?? null) : null;

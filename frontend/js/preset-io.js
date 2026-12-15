@@ -28,7 +28,7 @@ const FLOAT_RE = /^-?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)$/;
 
 export const PRESET_KIND_LABELS = Object.freeze({
   base: 'Base',
-  lens: 'Add-on',
+  addon: 'Add-on',
   media: 'Media',
   sampler: 'Knobs',
   recipe: 'Recipe',
@@ -41,7 +41,7 @@ export function derivePresetKind(p) {
   const hasText = Boolean(p?.system_prompt);
   const hasMedia = Boolean(p?.system_media?.length);
   const hasParams = Object.keys(p?.params ?? {}).length > 0;
-  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
+  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'addon';
   if (!hasText && hasMedia && !hasParams) return 'media';
   if (!hasText && !hasMedia && hasParams) return 'sampler';
   if ((hasText || hasMedia) && hasParams) return 'bundle';

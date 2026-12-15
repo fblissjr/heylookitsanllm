@@ -41,7 +41,7 @@ preset_router = APIRouter(
 )
 
 PromptMode = Literal["replace", "prepend", "append"]
-PresetKind = Literal["base", "lens", "media", "sampler", "bundle", "recipe"]
+PresetKind = Literal["base", "addon", "media", "sampler", "bundle", "recipe"]
 assert frozenset(PresetKind.__args__) == db.VALID_PRESET_KINDS
 MAX_COMPOSITION_DEPTH = 4
 MAX_EXPANDED_PRESETS = 64
@@ -1308,9 +1308,9 @@ async def resolve_presets(request: Request, body: PresetResolveRequest):
 )
 async def list_presets(
     request: Request,
-    kind: Literal["base", "lens", "addon", "media", "sampler", "bundle", "recipe"] | None = Query(
+    kind: PresetKind | None = Query(
         default=None,
-        description="Optional filter by server-derived preset kind ('addon' aliases 'lens').",
+        description="Optional filter by server-derived preset kind.",
     ),
     namespace: str | None = Query(
         default=None,
@@ -1324,8 +1324,7 @@ async def list_presets(
     conn = _get_db(request)
     presets = await db.list_presets(conn)
     if kind is not None:
-        target_kind = "lens" if kind == "addon" else kind
-        presets = [p for p in presets if p.get("kind") == target_kind]
+        presets = [p for p in presets if p.get("kind") == kind]
     if namespace is not None:
         if namespace == "":
             presets = [p for p in presets if p.get("namespace") is None]

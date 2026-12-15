@@ -2,14 +2,14 @@
 // document carries a system prompt + sampler params (Chat, Loom).
 //
 // Inherits the backend /v1/presets contract directly (v2.0.433):
-//   - Server-derived `kind` ('base' | 'lens' | 'sampler' | 'bundle' | 'recipe')
+//   - Server-derived `kind` ('base' | 'addon' | 'media' | 'sampler' | 'bundle' | 'recipe')
 //     and `namespace` (external_key prefix before ':', null = personal) drive
 //     filtering and role actions without client-side name regexes.
 //   - Composition runs through POST /v1/presets/resolve (inline_media: false)
 //     so Chat, Loom, CLI, and external clients share one server compiler.
 //   - A document's bag stays a copy (never a live link), stamped with its
 //     ordered `applied_preset_ids` provenance stack.
-//   - Decoupled edits: applying/toggling a prompt-only `base` or `lens` leaves
+//   - Decoupled edits: applying/toggling a prompt-only `base` or `addon` leaves
 //     existing samplers alone; applying a `sampler` profile leaves the prompt
 //     and active lenses alone.
 //   - Safe Save: "Save as a new preset" is always first; multi-preset stacks
@@ -33,9 +33,9 @@ const ROLE_CONFIG = Object.freeze({
     autoClose: true,
     empty: 'No base, recipe, or bundle presets match this filter.',
   }),
-  lens: Object.freeze({
+  addon: Object.freeze({
     title: 'Add-ons',
-    matches: (k) => k === 'lens',
+    matches: (k) => k === 'addon',
     autoClose: false,
     empty: 'No add-on presets match this filter.',
   }),
@@ -243,7 +243,7 @@ export function createPresetBar(ctx, {
       const k = presetKind(p);
       return k !== 'sampler' && k !== 'media';
     }) ?? list[0];
-    const addons = list.filter((p) => presetKind(p) === 'lens');
+    const addons = list.filter((p) => presetKind(p) === 'addon');
     const summaryName = addons.length
       ? `${primary.name} + ${addons.length} ${addons.length === 1 ? 'add-on' : 'add-ons'}`
       : `${primary.name} + ${list.length - 1}`;
@@ -263,7 +263,7 @@ export function createPresetBar(ctx, {
 
   function wouldReplacePrompt(preset) {
     const kind = presetKind(preset);
-    if (kind === 'lens' || kind === 'media' || kind === 'sampler') return false;
+    if (kind === 'addon' || kind === 'media' || kind === 'sampler') return false;
     const incoming = presetPrompt(preset);
     const prompt = getPrompt();
     if (kind === 'recipe') return Boolean(prompt);
@@ -450,7 +450,7 @@ export function createPresetBar(ctx, {
     const map = byId();
     const curPresets = curIds.map((id) => map.get(id)).filter(Boolean);
 
-    if (kind === 'lens') {
+    if (kind === 'addon') {
       if (curIds.includes(preset.id)) {
         const nextIds = curIds.filter((id) => id !== preset.id);
         return applyStack(nextIds, {
@@ -547,10 +547,10 @@ export function createPresetBar(ctx, {
     }
 
     // `base` or `bundle`: replace existing base/bundle/recipe at the front while
-    // preserving active `lens`, `media`, and (for `base`) `sampler` layers.
+    // preserving active `addon`, `media`, and (for `base`) `sampler` layers.
     const keptLayers = curIds.filter((id) => {
       const k = presetKind(map.get(id));
-      return k === 'lens' || k === 'media' || (k === 'sampler' && kind === 'base');
+      return k === 'addon' || k === 'media' || (k === 'sampler' && kind === 'base');
     });
     const nextIds = [preset.id, ...keptLayers];
     const shouldApplyParams = kind === 'bundle' || keptLayers.some((id) => presetKind(map.get(id)) === 'sampler');
@@ -627,7 +627,7 @@ export function createPresetBar(ctx, {
           params: {},
           composition: refs,
         };
-      } else if (role === 'base' || role === 'lens_append' || role === 'lens_prepend') {
+      } else if (role === 'base' || role === 'addon_append' || role === 'addon_prepend') {
         const prompt = getPrompt();
         const media = getMedia ? (getMedia() ?? []) : [];
         if (!prompt) {
@@ -643,7 +643,7 @@ export function createPresetBar(ctx, {
         }
         payload = {
           name,
-          prompt_mode: role === 'lens_prepend' ? 'prepend' : (role === 'lens_append' ? 'append' : 'replace'),
+          prompt_mode: role === 'addon_prepend' ? 'prepend' : (role === 'addon_append' ? 'append' : 'replace'),
           system_prompt: prompt,
           system_media: media,
           params: {},
@@ -755,7 +755,7 @@ export function createPresetBar(ctx, {
     const carriesMedia = presetMedia(preset);
     const inStack = activeSet.has(preset.id);
 
-    const isMultiToggle = kind === 'lens' || kind === 'media' || kind === 'sampler';
+    const isMultiToggle = kind === 'addon' || kind === 'media' || kind === 'sampler';
     const actionLabel = isMultiToggle
       ? (inStack ? '✓ Added' : '+ Add')
       : (inStack ? 'Active' : 'Choose');
@@ -774,7 +774,7 @@ export function createPresetBar(ctx, {
         type: 'button',
         class: `btn btn--sm${inStack ? ' btn--ghost' : ''}`,
         'aria-pressed': isMultiToggle ? String(inStack) : undefined,
-        title: kind === 'lens'
+        title: kind === 'addon'
           ? (inStack ? 'Remove this add-on from the stack' : `Layer (${preset.prompt_mode}) onto the current prompt`)
           : kind === 'media'
             ? (inStack ? 'Remove this media pack from the stack' : 'Attach reference images without replacing your system prompt')
@@ -948,7 +948,7 @@ export function createPresetBar(ctx, {
     dlg.dataset.role = role;
     pickerTitleEl.textContent = cfg.title;
     if (pickerNewBtn) {
-      pickerNewBtn.textContent = role === 'lens'
+      pickerNewBtn.textContent = role === 'addon'
         ? '+ New add-on'
         : role === 'media'
           ? '+ New media'
@@ -998,7 +998,7 @@ export function createPresetBar(ctx, {
       const k = presetKind(p);
       return k === 'base' || k === 'bundle' || k === 'recipe';
     });
-    const lensItems = stackList.filter((p) => presetKind(p) === 'lens');
+    const addonItems = stackList.filter((p) => presetKind(p) === 'addon');
     const mediaItems = stackList.filter((p) => presetKind(p) === 'media');
     const knobItems = stackList.filter((p) => presetKind(p) === 'sampler');
 
@@ -1027,7 +1027,7 @@ export function createPresetBar(ctx, {
       'aria-label': 'Active preset slots',
     }, [
       makeSlotRow('Base', baseItems, getPrompt() ? 'Custom prompt' : 'None', baseItems.length ? 'Swap' : 'Choose', 'base'),
-      makeSlotRow('Add-ons', lensItems, 'None', '+ Add-on', 'lens'),
+      makeSlotRow('Add-ons', addonItems, 'None', '+ Add-on', 'addon'),
       makeSlotRow('Media', mediaItems, (getMedia?.() ?? []).length ? 'Custom media' : 'None', '+ Media', 'media'),
       makeSlotRow('Knobs', knobItems, Object.keys(bag.snapshot()).length ? 'Custom' : 'Model defaults', '+ Knobs', 'sampler'),
     ]);
@@ -1043,8 +1043,8 @@ export function createPresetBar(ctx, {
     }, [
       createEl('option', { value: 'full' }, ['Prompt + knobs (default)']),
       createEl('option', { value: 'base' }, ['Base (prompt only)']),
-      createEl('option', { value: 'lens_append' }, ['Add-on — Append']),
-      createEl('option', { value: 'lens_prepend' }, ['Add-on — Prepend']),
+      createEl('option', { value: 'addon_append' }, ['Add-on — Append']),
+      createEl('option', { value: 'addon_prepend' }, ['Add-on — Prepend']),
       createEl('option', { value: 'media' }, ['Media only']),
       createEl('option', { value: 'sampler' }, ['Knobs only']),
     ]);
@@ -1067,7 +1067,7 @@ export function createPresetBar(ctx, {
       ? createEl('button', {
         type: 'button',
         class: 'btn btn--sm btn--ghost',
-        title: 'Save this ordered stack as a live reference recipe (editing a lens updates this recipe automatically)',
+        title: 'Save this ordered stack as a live reference recipe (editing an add-on updates this recipe automatically)',
       }, ['Save stack as recipe'])
       : null;
     saveRecipeBtn?.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: true }));

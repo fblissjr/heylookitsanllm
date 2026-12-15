@@ -192,10 +192,17 @@ class TestRequestSchemaParity:
         block = re.search(r"export const PARAM_META = \{(.*?)\n\};", settings_js, re.S)
         assert block, "could not locate PARAM_META block in frontend/js/settings.js"
         param_meta_caps: dict[str, str | None] = {}
+        param_meta_bounds: dict[str, tuple[float | None, float | None]] = {}
         for m in re.finditer(r"^\s{2}([a-z_]+):\s*\{([^}]*)\}", block.group(1), re.M | re.S):
             key, body = m.group(1), m.group(2)
             cap_m = re.search(r"requiresCap:\s*'([^']+)'", body)
             param_meta_caps[key] = cap_m.group(1) if cap_m else None
+            min_m = re.search(r"\bmin:\s*(-?\d+(?:\.\d+)?)", body)
+            max_m = re.search(r"\bmax:\s*(-?\d+(?:\.\d+)?)", body)
+            param_meta_bounds[key] = (
+                float(min_m.group(1)) if min_m else None,
+                float(max_m.group(1)) if max_m else None,
+            )
 
         assert set(param_meta_caps.keys()) == set(schema.keys()), (
             f"PARAM_META keys drifted from /v1/presets/schema: "
@@ -208,3 +215,22 @@ class TestRequestSchemaParity:
             if param_meta_caps[k] != schema[k]["capability"]
         ]
         assert not cap_mismatches, "PARAM_META capability drift:\n" + "\n".join(cap_mismatches)
+
+        bound_mismatches: list[str] = []
+        for k, (w_min, w_max) in sorted(param_meta_bounds.items()):
+            spec = schema[k]
+            if w_min is not None:
+                if "min" in spec and w_min < spec["min"]:
+                    bound_mismatches.append(f"{k}: widget min {w_min} < server min {spec['min']}")
+                if "exclusive_min" in spec and w_min <= spec["exclusive_min"]:
+                    bound_mismatches.append(
+                        f"{k}: widget min {w_min} <= server exclusive_min {spec['exclusive_min']}"
+                    )
+            if w_max is not None:
+                if "max" in spec and w_max > spec["max"]:
+                    bound_mismatches.append(f"{k}: widget max {w_max} > server max {spec['max']}")
+                if "exclusive_max" in spec and w_max >= spec["exclusive_max"]:
+                    bound_mismatches.append(
+                        f"{k}: widget max {w_max} >= server exclusive_max {spec['exclusive_max']}"
+                    )
+        assert not bound_mismatches, "PARAM_META widget bounds outside ChatRequest:\n" + "\n".join(bound_mismatches)

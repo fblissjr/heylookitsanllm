@@ -1628,7 +1628,7 @@ class PresetExternalKeyTaken(ValueError):
 
 
 VALID_PROMPT_MODES: frozenset[str] = frozenset({"replace", "prepend", "append"})
-VALID_PRESET_KINDS: frozenset[str] = frozenset({"base", "lens", "media", "sampler", "bundle", "recipe"})
+VALID_PRESET_KINDS: frozenset[str] = frozenset({"base", "addon", "media", "sampler", "bundle", "recipe"})
 MAX_COMPOSITION_REFS = 32
 
 
@@ -1709,7 +1709,7 @@ def derive_preset_kind(preset: dict[str, Any]) -> str:
     """Derive a preset's semantic display label strictly from its stored fields.
 
     - ``recipe``: carries a non-empty ``composition`` stack of preset references.
-    - ``lens``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt text.
+    - ``addon``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt text.
     - ``media``: carries ``system_media`` without prompt text or sampler ``params``.
     - ``sampler``: no prompt/media, carries sampler ``params``.
     - ``bundle``: ``replace`` prompt/media AND non-empty ``params``.
@@ -1724,7 +1724,7 @@ def derive_preset_kind(preset: dict[str, Any]) -> str:
     has_params = any(v is not None for v in params.values()) if isinstance(params, dict) else False
     mode = (preset.get("prompt_mode") or "replace").lower()
     if has_prompt and mode in ("prepend", "append"):
-        return "lens"
+        return "addon"
     if has_media and not has_prompt and not has_params:
         return "media"
     if not has_content and has_params:

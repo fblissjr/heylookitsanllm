@@ -186,7 +186,7 @@ test('createServerStore deduplicates in-flight fetches, tracks residency and cap
   assert.ok(events.includes('models') && events.includes('admin') && events.includes('busy'));
 });
 
-test('hydratePresetSchema enforces provider gating and dependsOn without dead hard-bound writes', () => {
+test('hydratePresetSchema hydrates capability and dependsOn without dead writes', () => {
   const prevContrast = { ...PARAM_META.layer_contrast };
   const prevBudget = { ...PARAM_META.thinking_budget_tokens };
   try {
@@ -208,25 +208,24 @@ test('hydratePresetSchema enforces provider gating and dependsOn without dead ha
       },
     });
     assert.equal(ok, true);
-    assert.deepEqual(PARAM_META.layer_contrast.providers, ['mlx']);
+    assert.equal(PARAM_META.layer_contrast.requiresCap, 'layer_contrast');
     assert.deepEqual(PARAM_META.thinking_budget_tokens.dependsOn, { enable_thinking: true });
     assert.equal('hardMin' in PARAM_META.layer_contrast, false);
     assert.equal('hardMax' in PARAM_META.layer_contrast, false);
+    assert.equal('providers' in PARAM_META.layer_contrast, false);
 
-    const ggufModel = rowModel({ id: 'm-gguf', provider: 'gguf', capabilities: ['layer_contrast'] });
-    const mlxModel = rowModel({ id: 'm-mlx', provider: 'mlx', capabilities: ['layer_contrast'] });
-    assert.equal(keyOffered('layer_contrast', ggufModel), false);
-    assert.equal(keyOffered('layer_contrast', mlxModel), true);
+    const noCapModel = rowModel({ id: 'm-gguf', capabilities: [] });
+    const capModel = rowModel({ id: 'm-mlx', capabilities: ['layer_contrast'] });
+    assert.equal(keyOffered('layer_contrast', noCapModel), false);
+    assert.equal(keyOffered('layer_contrast', capModel), true);
 
     const bag = createSettingsBag({ enable_thinking: false });
     const panel = createSettingsPanel({
       bag,
-      idPrefix: 'prov-test',
-      caps: ['thinking', 'thinking_budget', 'layer_contrast'],
-      provider: 'gguf',
+      idPrefix: 'dep-test',
+      caps: ['thinking', 'thinking_budget'],
     });
-    assert.equal(panel.querySelector('#prov-test-layer_contrast'), null);
-    const budgetInput = panel.querySelector('#prov-test-thinking_budget_tokens');
+    const budgetInput = panel.querySelector('#dep-test-thinking_budget_tokens');
     assert.ok(budgetInput);
   } finally {
     Object.keys(PARAM_META.layer_contrast).forEach((k) => delete PARAM_META.layer_contrast[k]);
@@ -234,4 +233,18 @@ test('hydratePresetSchema enforces provider gating and dependsOn without dead ha
     Object.keys(PARAM_META.thinking_budget_tokens).forEach((k) => delete PARAM_META.thinking_budget_tokens[k]);
     Object.assign(PARAM_META.thinking_budget_tokens, prevBudget);
   }
+});
+
+test('createServerStore tracks and emits boot warnings for #/perf visibility', () => {
+  const store = createServerStore({});
+  const seen = [];
+  store.on('warnings', (d) => seen.push(d.warnings.map((w) => w.id)));
+  assert.deepEqual(store.warnings, []);
+  store.setWarning('preset-schema', 'Preset schema unavailable');
+  assert.equal(store.warnings.length, 1);
+  assert.equal(store.warnings[0].id, 'preset-schema');
+  assert.equal(store.warnings[0].message, 'Preset schema unavailable');
+  store.clearWarning('preset-schema');
+  assert.deepEqual(store.warnings, []);
+  assert.deepEqual(seen, [['preset-schema'], []]);
 });

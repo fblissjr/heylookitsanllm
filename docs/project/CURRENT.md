@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.454, `main`.
+Last updated: 2026-12-15, v2.0.456, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -11,6 +11,7 @@ Pre-`v2.0.433` verification rows and earlier handoff history are archived in git
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
 | Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Wave 1 complete (`v2.0.446`–`v2.0.451`); Wave 2 Part 1 + optloop/archive retired (`v2.0.452`–`v2.0.453`); Wave 2 Part 2 stale docs next |
+| Preset schema finalization & sampling receipts | [active/preset-schema-and-receipts.md](./active/preset-schema-and-receipts.md) | `samplers`, `capabilities`, `preset_api`, `perf_collector`, `providers`, `frontend` settings/presets/chat/perf, `api_integration.md`, `heylook-provider` | Active — Wave 1 complete (`v2.0.456`); Wave 2 (`v2.0.457`) next |
 
 Parallel sessions (e.g., frontend refactoring) add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above so workstreams stay isolated and discoverable. Remove both the file (`git rm`) and its row when done.
 
@@ -27,6 +28,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.456 Wave 1 `preset-schema-and-receipts` — single UI capability gate (`settings.js`, `settings-panel.js`), `PARAM_META` widget bounds parity (`test_request_schema_parity.py`), visible `#/perf` schema warnings (`server.js`, `shell.js`, `perf/index.js`), & clean wire `kind: "lens"` -> `"addon"` rename (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2417/2417 passed** (2 subtests); `node --test tests/e2e/*.test.mjs` **67/67**; `scripts/syntax_check.py` (`129/129`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs` (runs with Wave 2), `tests/smoke/`, `tests/eval/`. | v2.0.456 |
 | v2.0.454 Hydrated preset schema enforcement in frontend settings widgets (`settings.js` `keyOffered` `providers` + `rowModel.provider`, `settings-panel.js` `provider` + `dependsOn`, `shell.js` warn on schema fetch failure, dead `hardMin`/`hardMax` removed) & `PARAM_META`/derived-sampler parity tests (`CHANGELOG.md`) | `node --test tests/e2e/*.test.mjs` **66/66**; targeted Metal pytest (`test_request_schema_parity`, `test_preset_api`, `test_samplers`) **39/39**; `scripts/syntax_check.py` (`129/129`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: full pytest suite, `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`. | v2.0.454 |
 | v2.0.453 Wave 2 Part 1 + `apps/optloop-lib` & `apps/archive/` retirement — backend dead code (`utils.py` logging/metrics, Linux systemd in `service_manager.py`, `_alternative_vlm_load`, zero-caller symbols, 6 superseded test-only helpers; `lm_detokenizer.py` evaluated & kept), optloop/archive/orphan-asset removal & doc/rule cleanup (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2416/2416 passed** (2 subtests); `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (backend/dead-code/docs cleanup). | v2.0.453 |
 | v2.0.452 Backend sampler schema SSOT (`ChatRequest` `json_schema_extra` -> derived `SAMPLER_FIELD_SPECS`/`EFFECTIVE_SAMPLER_KEYS`/`MLX_ONLY_SAMPLER_KEYS`, `_annotation_type_name` `Annotated` fix, `sampler_params.make_params_bag`), metadata-driven `depends_on` in `fit_composed_to_model`, recipe own-`tags` + SHA-256 media dedupe, & `test_request_schema_parity.py` bounds check (`CHANGELOG.md`) | Targeted Metal pytest (`test_{preset_api,request_schema_parity,config_effects,samplers,preset_sync,status_doc_size,rule_paths}.py`) **74/74 passed**; `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: full suite (parallel session mid-Wave 2A), `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`. | v2.0.452 |

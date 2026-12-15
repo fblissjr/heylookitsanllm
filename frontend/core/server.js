@@ -54,6 +54,7 @@ export function createServerStore(client = api) {
   let adminInFlight = null;
 
   const busyApplets = new Map(); // appletId -> label
+  const warnings = new Map(); // id -> { id, message, at }
   let session = hasActiveSession();
   let autoSyncWired = false;
 
@@ -137,6 +138,21 @@ export function createServerStore(client = api) {
     emit('busy', { appletId: id, busy: Boolean(next), label: next });
   }
 
+  function setWarning(id, message) {
+    if (!id || !message) return;
+    const text = String(message);
+    const prev = warnings.get(id);
+    if (prev && prev.message === text) return;
+    warnings.set(id, { id, message: text, at: Date.now() });
+    emit('warnings', { warnings: [...warnings.values()] });
+  }
+
+  function clearWarning(id) {
+    if (!id || !warnings.has(id)) return;
+    warnings.delete(id);
+    emit('warnings', { warnings: [...warnings.values()] });
+  }
+
   function hasCapability(cap) {
     if (modelsLoadedAt === 0) return true; // unknown until first list lands
     return models.some((row) => modelHasCapability(row, cap));
@@ -177,6 +193,7 @@ export function createServerStore(client = api) {
     get adminLoadedAt() { return adminLoadedAt; },
     get hasSession() { return session; },
     get busyApplets() { return busyApplets; },
+    get warnings() { return [...warnings.values()]; },
     loadedModels() { return adminModels.filter((m) => m.loaded); },
     loadedMlxModels() { return adminModels.filter((m) => m.loaded && m.provider === 'mlx'); },
     hasAnyBusy(exceptId = null) {
@@ -192,6 +209,8 @@ export function createServerStore(client = api) {
     refresh,
     updateAdminRow,
     setAppletBusy,
+    setWarning,
+    clearWarning,
     startAutoSync,
     on(type, fn, opts) {
       const handler = (e) => fn(e.detail, e);

@@ -12,6 +12,7 @@
 //   full replaceChildren() is expected -- row counts change with the range.
 
 import { createApplet } from '../../core/applet.js';
+import { server } from '../../core/server.js';
 import { armedConfirm, causeWords, createEl, debounce, formatBytes, formatTokens } from '../../js/utils.js';
 import { api, hasActiveSession, logoutSession } from '../../js/api.js';
 
@@ -28,6 +29,8 @@ export default createApplet({
     s.activeStream = 'events';
 
     buildSkeleton(ctx);
+    renderWarnings(ctx);
+    ctx.onTeardown(server.on('warnings', () => renderWarnings(ctx)));
     // No sampler/page settings here -- register so the drawer hides the sampler panel.
     ctx.onTeardown(ctx.shell.registerDrawer({ samplers: 'hidden' }));
 
@@ -85,6 +88,7 @@ function buildSkeleton(ctx) {
   const s = ctx.state;
 
   s.errorEl = createEl('div', { class: 'error-note', role: 'alert', hidden: true });
+  s.warningsEl = createEl('div', { class: 'perf__warnings', role: 'status', hidden: true });
 
   s.updatedEl = createEl('span', { class: 'perf__updated small muted' }, ['']);
   s.refreshBtn = createEl('button', { class: 'btn btn--sm' }, ['Refresh']);
@@ -244,6 +248,7 @@ function buildSkeleton(ctx) {
 
   ctx.el.append(createEl('div', { class: 'perf' }, [
     s.errorEl,
+    s.warningsEl,
     header,
     systemSection,
     profileSection,
@@ -256,6 +261,19 @@ function buildSkeleton(ctx) {
 function setError(ctx, text) {
   ctx.state.errorEl.textContent = text;
   ctx.state.errorEl.hidden = !text;
+}
+
+function renderWarnings(ctx) {
+  const el = ctx.state.warningsEl;
+  if (!el) return;
+  const list = server.warnings;
+  if (!list.length) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  el.replaceChildren(...list.map((w) => createEl('div', { class: 'error-note' }, [w.message])));
+  el.hidden = false;
 }
 
 // ---------------------------------------------------------------------------

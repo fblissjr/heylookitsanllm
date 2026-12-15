@@ -595,7 +595,7 @@ class TestPresetResolveEndpoints:
             "system_prompt": "Warm tungsten lighting.",
             "prompt_mode": "append",
         })).json()
-        assert p_lens["kind"] == "lens"
+        assert p_lens["kind"] == "addon"
         assert p_lens["namespace"] == "h3"
 
         p_sampler = (await client.post("/v1/presets", json={
@@ -631,7 +631,8 @@ class TestPresetResolveEndpoints:
         ]
 
         # Server-side list filtering by kind and namespace (including empty string for personal).
-        assert [p["name"] for p in (await client.get("/v1/presets?kind=lens")).json()["presets"]] == ["Lighting Warm"]
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=addon")).json()["presets"]] == ["Lighting Warm"]
+        assert (await client.get("/v1/presets?kind=lens")).status_code == 422
         assert [p["name"] for p in (await client.get("/v1/presets?kind=recipe")).json()["presets"]] == ["Ideogram Warm Recipe"]
         assert [p["name"] for p in (await client.get("/v1/presets?kind=sampler")).json()["presets"]] == ["Creative Pure MinP"]
         assert [p["name"] for p in (await client.get("/v1/presets?kind=bundle")).json()["presets"]] == ["Legacy Coupled"]
@@ -665,7 +666,7 @@ class TestPresetResolveEndpoints:
         assert "/v1/presets/" in body["resolved_system_media"][0]["source"]["url"]
         assert [(p["name"], p["kind"], p["namespace"]) for p in body["resolved_presets"]] == [
             ("Ideogram Neutral", "base", "shrugtools"),
-            ("Lighting Warm", "lens", "h3"),
+            ("Lighting Warm", "addon", "h3"),
             ("Creative Pure MinP", "sampler", None),
         ]
 
@@ -796,7 +797,7 @@ class TestPresetResolveEndpoints:
         })
         assert r_addon.status_code == 201
         p_addon = r_addon.json()
-        assert p_addon["kind"] == "lens"
+        assert p_addon["kind"] == "addon"
 
         assert [p["name"] for p in (await client.get("/v1/presets?kind=media")).json()["presets"]] == ["Ref Sheet"]
         assert [p["name"] for p in (await client.get("/v1/presets?kind=addon")).json()["presets"]] == ["Strict JSON"]

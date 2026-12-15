@@ -46,9 +46,9 @@ export const PARAM_META = {
   seed:                    { label: 'Seed', type: 'number', min: 0, max: 4294967294, step: 1, section: 'advanced' },
 };
 
-// Merge server-authoritative capability, provider, dependency, and hard bound
-// rules from GET /v1/presets/schema onto PARAM_META without clobbering local
-// UI presentation hints (label, section, step, min/max widget hints, note).
+// Merge server-authoritative capability and dependency rules from
+// GET /v1/presets/schema onto PARAM_META without clobbering local UI
+// presentation hints (label, section, step, min/max widget hints, note).
 export function hydratePresetSchema(schema) {
   const fields = schema?.sampler_fields;
   if (!fields || typeof fields !== 'object') return false;
@@ -60,7 +60,6 @@ export function hydratePresetSchema(schema) {
       if (spec.capability) meta.requiresCap = spec.capability;
       else delete meta.requiresCap;
     }
-    if ('providers' in spec) meta.providers = Array.isArray(spec.providers) ? [...spec.providers] : null;
     if ('depends_on' in spec) meta.dependsOn = spec.depends_on ? { ...spec.depends_on } : null;
     updated = true;
   }
@@ -122,7 +121,6 @@ export function rowModel(row) {
   return row
     ? {
       id: row.id ?? null,
-      provider: row.provider ?? row.engine?.provider ?? null,
       caps: row.capabilities ?? [],
       thinking: rowThinking(row),
     }
@@ -132,7 +130,6 @@ export function rowModel(row) {
 export function keyOffered(key, model) {
   const meta = PARAM_META[key];
   if (meta.requiresCap && !model.caps.includes(meta.requiresCap)) return false;
-  if (Array.isArray(meta.providers) && model.provider && !meta.providers.includes(model.provider)) return false;
   if (key === 'thinking_budget_tokens' && model.thinking?.budget?.enforced === false) return false;
   return true;
 }

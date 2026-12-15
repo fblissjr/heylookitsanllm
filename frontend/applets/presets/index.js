@@ -60,7 +60,7 @@ const presetKind = derivePresetKind;
 const KIND_FILTERS = Object.freeze([
   ['all', 'All'],
   ['base', 'Bases'],
-  ['lens', 'Add-ons'],
+  ['addon', 'Add-ons'],
   ['media', 'Media'],
   ['sampler', 'Knobs'],
   ['recipe', 'Recipes'],
@@ -266,10 +266,9 @@ export default createApplet({
 });
 
 function applyIntent(ctx, intent) {
-  const raw = intent?.createKind;
-  if (!raw) return;
-  const kind = raw === 'addon' ? 'lens' : raw;
-  if (kind === 'base' || kind === 'lens' || kind === 'media' || kind === 'sampler') {
+  const kind = intent?.createKind;
+  if (!kind) return;
+  if (kind === 'base' || kind === 'addon' || kind === 'media' || kind === 'sampler') {
     toggleNewPresetForm(ctx, kind, { forceOpen: true });
   } else if (kind === 'recipe') {
     if (ctx.state.newRecipeHost.hidden) toggleNewRecipeForm(ctx);
@@ -524,12 +523,12 @@ function buildCompositionEditor(presets, initialRefs, { excludeId = null, onChan
 
 const NEW_PRESET_ROLES = Object.freeze([
   ['base', 'Base', 'System prompt only (replaces the document prompt)'],
-  ['lens', 'Add-on', 'Composable prompt layer (appends or prepends)'],
+  ['addon', 'Add-on', 'Composable prompt layer (appends or prepends)'],
   ['media', 'Media', 'Reference image(s) only (attaches without replacing the prompt)'],
   ['sampler', 'Knobs', 'Sampler settings only (leaves prompt unchanged)'],
 ]);
 
-function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = {}) {
+function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } = {}) {
   const s = ctx.state;
   if (!s.newPresetHost.hidden && !forceOpen) {
     s.newPresetHost.hidden = true;
@@ -539,7 +538,7 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
   s.newRecipeHost.hidden = true;
   s.newRecipeHost.replaceChildren();
 
-  let role = NEW_PRESET_ROLES.some(([k]) => k === initialRole) ? initialRole : 'lens';
+  let role = NEW_PRESET_ROLES.some(([k]) => k === initialRole) ? initialRole : 'addon';
   let draftMedia = [];
 
   const previewTag = createEl('span', { class: 'preset-card__tag presets__new-preset-preview' });
@@ -710,10 +709,10 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
       btn.setAttribute('aria-pressed', k === role ? 'true' : 'false');
     }
     promptTextWrap.hidden = role === 'sampler' || role === 'media';
-    lensModeRow.hidden = role !== 'lens';
+    lensModeRow.hidden = role !== 'addon';
     mediaWrap.hidden = role === 'sampler';
     knobsBlock.hidden = role !== 'sampler';
-    const label = role === 'lens'
+    const label = role === 'addon'
       ? `Add-on (${lensModeSelect.value || 'append'})`
       : (KIND_LABELS[role] ?? role);
     previewTag.textContent = `Will save as: ${label}`;
@@ -758,7 +757,7 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
     const externalKey = externalKeyInput.value.trim();
     const tags = parseTagsInput(tagsInput.value);
 
-    if ((role === 'base' || role === 'lens') && !promptText) {
+    if ((role === 'base' || role === 'addon') && !promptText) {
       status(
         ctx,
         draftMedia.length
@@ -780,7 +779,7 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
 
     const payload = {
       name,
-      prompt_mode: role === 'lens' ? (lensModeSelect.value || 'append') : 'replace',
+      prompt_mode: role === 'addon' ? (lensModeSelect.value || 'append') : 'replace',
       system_prompt: (role === 'sampler' || role === 'media') ? null : promptText,
       params: role === 'sampler' ? params : {},
     };
