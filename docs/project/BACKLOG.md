@@ -145,7 +145,7 @@ Record: `internal/claude/improve/archive/runs-2026-09-24/` (report.html has the 
 
 ## Runtime visibility + one behaviour across engines (2026-09-23) — APPROVED
 
-Plan: [`plan_runtime_visibility.md`](./plan_runtime_visibility.md). Evidence:
+Plan: `plan_runtime_visibility.md` (retired, in git history). Evidence:
 [`../testing/gguf_runtime_audit_2026-09-23.md`](../testing/gguf_runtime_audit_2026-09-23.md).
 
 Its W0 IS the entry below (registry sidecars), and it runs in parallel rather
@@ -199,7 +199,7 @@ hookify comes back as a native PostToolUse hook (logic in `scripts/hooks/`).
 
 ## Retire per-model entries from models.toml (2026-09-08)
 
-Phases 0-4 of [`plan_registry_sidecars.md`](./plan_registry_sidecars.md) are
+Phases 0-4 of `plan_registry_sidecars.md` (retired, in git history) are
 done (v2.0.107-115): models.toml holds no per-model entries, a model's own
 settings live in its folder's `model.heylook.toml`, admin edits write that
 file, only the daily server writes, and discovery pairs drafters wherever

@@ -479,5 +479,5 @@ than the difference between adjacent levels.
 
 ## Follow-up
 
-Everything this record found that should change in the product is planned in
-[project/plan_runtime_visibility.md](../project/plan_runtime_visibility.md).
+Everything this record found that should change in the product was planned in
+`docs/project/plan_runtime_visibility.md` (retired, in git history).

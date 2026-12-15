@@ -53,8 +53,9 @@ on, and both of these found checks that could not.
   one model's multi-turn cache.
 
 ## Project -- status / backlog
-- [project/CURRENT.md](./project/CURRENT.md) -- graded done/left status
-- [project/TODO.md](./project/TODO.md) -- active backlog; older open items in [project/BACKLOG.md](./project/BACKLOG.md)
+- [project/CURRENT.md](./project/CURRENT.md) -- active mini-projects dashboard & recent verification baseline
+- [project/active/](./project/active/README.md) -- active multi-day mini-projects (one file per parallel workstream, listed in `CURRENT.md`, deleted when complete)
+- [project/TODO.md](./project/TODO.md) -- small standalone backlog items; older open items in [project/BACKLOG.md](./project/BACKLOG.md)
 - [project/frontend_open_bugs.md](./project/frontend_open_bugs.md) -- open frontend
   defects from the 2026-11-24 review, each with its location, status and smallest fix
 

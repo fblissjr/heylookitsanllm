@@ -1935,7 +1935,7 @@ the cost was lost reuse, never a reply decoded from a wrong position.
 The vision feature cache is keyed by the request's whole image list in order,
 so adding one image to a conversation re-encodes every image in it. A
 per-image key is part of W10 of
-[plan_runtime_visibility.md](../project/plan_runtime_visibility.md). Two
+`plan_runtime_visibility.md` (retired, in git history). Two
 things it got wrong until 2026-09-25 (v2.0.135):
 - **It never ran for qwen3_5, the owner's daily vision family.** heylook
   cached features only for models with `encode_image()`, which qwen3_5 lacks,
