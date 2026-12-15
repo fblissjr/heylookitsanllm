@@ -13,13 +13,13 @@ Start the server (`heylookllm`) and open **`http://localhost:8000/loom`**.
 A slim top bar, a **50/50 resizable split** (drag the center divider `25%`–`75%`, use Left/Right arrows when focused, or double-click to reset to `50%`), and a thin bottom telemetry/stats footer:
 
 - **Top bar**:
-  - `Weaves ▾` popover (`New weave`, `Import .loom.json…`, `Export .loom.json`, node count) + inline editable weave title.
+  - `Weaves ▾` popover (`Save weave`, `New weave`, `Import .loom.json…`, `Export .loom.json`, `Scratchpad` / `Saved` / `Saved · edited` badge, node count, and saved weaves list) + inline editable weave title.
   - Model selector (automatically excludes embedding and audio-only models) + mode switcher (**Weave** · **Voices** · **Slot**).
   - `Aa / Mono` prose font toggle + shared **Settings** drawer (samplers, presets, system prompt override).
 - **Left Pane — Visual Stage + Branch Explorer**:
   - **Visual & Reticle Stage** (docked at the top of the Left Pane): takes **`0px` (hidden)** when no images are attached on the active path. Expands automatically when an image is attached, with a horizontal drag handle and 1-click **Strip** / **Split** / **Full** toggles.
   - **Tree** (default): indented multi-line node tree with collapse/expand toggles (`▾`/`▸`), vertical branch guides, active-path highlight, `★` starring, inline `Fork` / `×` (two-tap `Del?`) actions, and mouse-hover ghost preview of sibling branches.
-  - **Canvas**: 2D pan/zoom dot-grid node graph with SVG cubic Bezier edges, active-path highlight, animated dashed edges while streaming, HUD controls (`−`, `100%`, `+`, `Fit`, `Active`), scroll-wheel zoom around the pointer, and double-click to fit.
+  - **Canvas**: 2D pan/zoom dot-grid node graph with SVG cubic Bezier edges, active-path highlight, animated dashed edges while streaming, HUD controls (`−`, `100%`, `+`, `Fit`, `Active`), scroll-wheel zoom around the pointer, two-finger pinch-to-zoom and midpoint pan on touchscreens, and double-click to fit.
   - **Compare**: side-by-side sibling cards with `1`/`2`/`3` keycaps, Arm recipe pills, full prose, cache/tok/s telemetry, `★`, **Adopt**, **Reroll**, and two-tap **Delete**. Automatically opens during desktop `Fork ×2`/`×3` runs so siblings stream live next to your document.
   - **`★ N` filter**: appears whenever at least one node is starred; filters Tree, Canvas, and Compare to bookmarked branches (keeping ancestor context readable).
 - **Right Pane — Seamless Inline-Flow Document**:
@@ -72,16 +72,18 @@ On narrow viewports, a full-width **`Write` | `Explore (N)`** segmented bar swit
 
 ---
 
-## Persistence & `.loom.json`
+## Persistence (`data/loom.db` & `.loom.json`)
 
-Weaves stay **in memory** during a browser session — `/loom` writes nothing to `localStorage` or `IndexedDB` (the retired `heylook.loom.draft` key is swept on load via `sweepRetiredStorage()`).
+Weaves start as an **in-memory scratchpad** — `/loom` writes nothing to `localStorage` or `IndexedDB`, never autosaves, and never creates `data/loom.db` on reads or startup.
 
-Use **`Weaves ▾`** in the top bar to:
+Use **`Weaves ▾`** in the top bar (which shows a quiet `Scratchpad`, `Saved`, or `Saved · edited` status pill) to:
+- **Save weave**: explicitly persists the active weave (nodes + deduplicated image blobs) to `data/loom.db` via `PUT /api/applets/loom/weaves/{id}` (creating the SQLite WAL file lazily on first save).
+- **Saved weaves**: opens any previously saved weave from `data/loom.db` (guarded by two-tap `Replace?` when the current weave has unsaved edits) or deletes it with two-tap `Del?`.
 - **Export `.loom.json`**: downloads the full weave tree and deduplicated image blobs.
 - **Import `.loom.json…`**: restores a saved weave after allowlisting base64 raster data URLs (`png`, `jpeg`, `webp`, `gif`, `avif`, `heic`, `heif`; external URLs and SVG are dropped) and filtering prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
 - **New weave**: two-tap `armedConfirm` (`New weave?`) whenever the current weave has content.
 
-The `Weaves ▾` popover also reserves the entry point for a dedicated SQLite weave library (`data/loom.db`) when persistence is added later.
+When `data/loom.db` exists, `/v1/admin/storage` reports its filename, byte size, and weave count under `loom_weaves`.
 
 ---
 
@@ -116,5 +118,7 @@ Press **`?`** (outside editable fields) or click `?` in the footer to open the s
 | [frontend/applets/loom/canvas.js](../frontend/applets/loom/canvas.js) | 2D pan/zoom SVG Bezier tree canvas controller |
 | [frontend/applets/loom/stage.js](../frontend/applets/loom/stage.js) | Collapsible Visual & Reticle Stage docked in the Left Pane |
 | [frontend/applets/loom/index.js](../frontend/applets/loom/index.js) | `createApplet` controller wiring toolbar, inline-flow editor, Tree/Canvas/Compare, Arm popovers, resizers, hotkeys (active-guarded), shell busy state, and phone companion mode |
+| [src/heylook_llm/applets/loom_api.py](../src/heylook_llm/applets/loom_api.py) | Opt-in SQLite WAL persistence API (`/api/applets/loom/weaves`) creating `data/loom.db` lazily only on explicit `PUT` |
+| [tests/unit/test_loom_api.py](../tests/unit/test_loom_api.py) | Pytest unit tests for lazy DB creation, CRUD roundtrip, validation (`400`/`413`/`422`), and zero path leaks |
 | [tests/e2e/loom.test.mjs](../tests/e2e/loom.test.mjs) | Pure Node unit tests (`node --test tests/e2e/loom.test.mjs`) |
 | [tests/e2e/run.mjs](../tests/e2e/run.mjs) | Live Chrome E2E checks (desktop 50/50 split + live Fork + `armedConfirm`, iPhone 17 Pro companion mode, and `keepAlive` state retention across applet switches) |

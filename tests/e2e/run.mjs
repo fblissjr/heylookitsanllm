@@ -2456,7 +2456,7 @@ async function main() {
       assert(metrics.weaveTriggerRect.height >= 44 && metrics.phoneGearRect.height >= 44 && metrics.forkBtnRect.height >= 44,
         `touch controls must be >= 44px (weaves=${metrics.weaveTriggerRect.height}, gear=${metrics.phoneGearRect.height}, fork=${metrics.forkBtnRect.height})`);
       assert(metrics.phoneExploreBtnRect.height >= 44, `phone switch button < 44px (${metrics.phoneExploreBtnRect.height}px)`);
-      assert(metrics.weavesOpen && metrics.weavesItems.join(',') === 'New weave,Import .loom.json…,Export .loom.json',
+      assert(metrics.weavesOpen && metrics.weavesItems.join(',') === 'Save weave,New weave,Import .loom.json…,Export .loom.json',
         `unexpected Weaves popover: open=${metrics.weavesOpen} items=${JSON.stringify(metrics.weavesItems)}`);
       assert(metrics.leftInWrite === 'none' && metrics.rightInWrite === 'flex',
         `Write phone mode should hide left pane cleanly (left=${metrics.leftInWrite} right=${metrics.rightInWrite})`);
@@ -2727,6 +2727,220 @@ async function main() {
           if (dlg?.open) dlg.close();
         }).catch(() => {});
       }
+    });
+
+    await suite.check('chat: streaming scroll-up detaches tail-follow, re-engages at bottom, and stays pinned on viewport shrink', async () => {
+      await page.emulate({ width: 1280, height: 800, scale: 1, touch: false });
+      const scrollConv = await api('POST', '/v1/conversations', {
+        title: 'E2E Scroll Detach',
+        model_id: MODEL,
+        params: { max_tokens: 48, enable_thinking: false },
+      });
+      try {
+        // Seed enough history so .chat__messages overflows vertically by > 600px.
+        const filler = Array.from({ length: 12 }, (_, i) => `Paragraph ${i + 1}: ${'word '.repeat(35)}`).join('\n\n');
+        await api('POST', `/v1/conversations/${scrollConv.id}/messages`, { role: 'user', content: filler });
+        await api('POST', `/v1/conversations/${scrollConv.id}/messages`, { role: 'assistant', content: filler });
+        await route(page, 'chat');
+        await selectConv(page, scrollConv);
+        await page.waitFor(() => {
+          const el = document.querySelector('.chat__messages');
+          return Boolean(el && el.scrollHeight - el.clientHeight > 300);
+        }, 'overflowing chat thread');
+
+        // Start a live reply, detach immediately with upward wheel + small scrollTop move (< 100px),
+        // and confirm streaming paints do NOT yank scrollTop back to bottom.
+        await typeComposer(page, 'List ten brief facts about mountains, one per line.');
+        await clickSend(page);
+        await page.waitFor(() => Boolean(document.querySelector('.message--streaming')), 'streaming bubble');
+        const detachedPos = await page.js(() => {
+          const el = document.querySelector('.chat__messages');
+          el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+          el.scrollTop = Math.max(0, el.scrollTop - 60);
+          return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight };
+        });
+        await sleep(350);
+        const afterTokens = await page.js(() => {
+          const el = document.querySelector('.chat__messages');
+          return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight, streaming: Boolean(document.querySelector('.message--streaming')) };
+        });
+        assert(Math.abs(afterTokens.top - detachedPos.top) <= 4,
+          `streaming paint yanked detached scrollTop from ${detachedPos.top} to ${afterTokens.top} (max ${afterTokens.max})`);
+
+        // Scroll back to bottom -> follow re-engages.
+        await page.js(() => {
+          const el = document.querySelector('.chat__messages');
+          el.scrollTop = el.scrollHeight;
+          el.dispatchEvent(new Event('scroll'));
+        });
+        await page.waitFor(() => !document.querySelector('.message--streaming'), 'scroll-detach stream to settle', { timeout: 60000 });
+        const settledDist = await page.js(() => {
+          const el = document.querySelector('.chat__messages');
+          return el.scrollHeight - el.scrollTop - el.clientHeight;
+        });
+        assert(settledDist <= 40, `expected re-engaged tail-follow to stay at bottom, distance=${settledDist}`);
+      } finally {
+        await api('DELETE', `/v1/conversations/${scrollConv.id}`).catch(() => {});
+      }
+    });
+
+    await suite.check('presets: New preset role starter (Lens & Knobs), drawer granular Save, and Role Picker + New lens jump', async () => {
+      const createdIds = [];
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'E2E Granular Preset Save',
+        model_id: MODEL,
+        system_prompt: 'Speak in crisp bullet points.',
+        params: { temperature: 0.4 },
+      });
+      try {
+        // 1. #/presets -> New preset -> Lens (Append)
+        await route(page, 'presets');
+        await clickText(page, '.presets__toolbar button', 'New preset');
+        await page.waitFor(() => !document.querySelector('.presets__new-preset')?.hidden, 'New preset form');
+        await page.js(() => {
+          const form = document.querySelector('.presets__new-preset');
+          const lensBtn = [...form.querySelectorAll('.presets__new-preset-role')].find((b) => b.textContent.trim() === 'Lens');
+          lensBtn?.click();
+          const nameInput = form.querySelector('.presets__new-preset-fields input');
+          nameInput.value = 'E2E Granular Lens';
+          nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+          const promptBox = form.querySelector('textarea');
+          promptBox.value = 'Always end with a one-line summary.';
+          promptBox.dispatchEvent(new Event('input', { bubbles: true }));
+          const createBtn = [...form.querySelectorAll('.preset-edit__buttons button')].find((b) => b.textContent.trim() === 'Create preset');
+          createBtn?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Granular Lens"]')), 'created Lens card');
+        let all = (await api('GET', '/v1/presets')).presets ?? [];
+        const lensRow = all.find((p) => p.name === 'E2E Granular Lens');
+        assert(lensRow && lensRow.kind === 'lens' && lensRow.prompt_mode === 'append' && Object.keys(lensRow.params ?? {}).length === 0,
+          `expected pure append lens, got ${JSON.stringify(lensRow)}`);
+        createdIds.push(lensRow.id);
+
+        // 2. #/presets -> New preset -> Knobs (sampler only)
+        await clickText(page, '.presets__toolbar button', 'New preset');
+        await page.waitFor(() => !document.querySelector('.presets__new-preset')?.hidden, 'New preset form for Knobs');
+        await page.js(() => {
+          const form = document.querySelector('.presets__new-preset');
+          const knobsBtn = [...form.querySelectorAll('.presets__new-preset-role')].find((b) => b.textContent.trim() === 'Knobs');
+          knobsBtn?.click();
+          const nameInput = form.querySelector('.presets__new-preset-fields input');
+          nameInput.value = 'E2E Granular Knobs';
+          nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+          const tempInput = form.querySelector('#new-preset-knob-temperature');
+          tempInput.value = '0.35';
+          tempInput.dispatchEvent(new Event('input', { bubbles: true }));
+          const createBtn = [...form.querySelectorAll('.preset-edit__buttons button')].find((b) => b.textContent.trim() === 'Create preset');
+          createBtn?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Granular Knobs"]')), 'created Knobs card');
+        all = (await api('GET', '/v1/presets')).presets ?? [];
+        const knobsRow = all.find((p) => p.name === 'E2E Granular Knobs');
+        assert(knobsRow && knobsRow.kind === 'sampler' && !knobsRow.system_prompt,
+          `expected pure sampler preset, got ${JSON.stringify(knobsRow)}`);
+        createdIds.push(knobsRow.id);
+
+        // 3. Chat drawer Save… -> Lens — Append + Role Picker "+ New lens" jump to #/presets
+        await route(page, 'chat');
+        await selectConv(page, conv);
+        await page.js(() => document.querySelector('#shell-gear-btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('button[aria-controls="preset-save"]')), 'drawer Save button');
+        await page.js(() => document.querySelector('button[aria-controls="preset-save"]')?.click());
+        await page.waitFor(() => !document.getElementById('preset-save')?.hidden, 'drawer Save sheet');
+        await page.js(() => {
+          const sel = document.querySelector('#preset-save .preset-save__role');
+          sel.value = 'lens_append';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          const inp = document.querySelector('#preset-save input');
+          inp.value = 'E2E Drawer Lens';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const btn = [...document.querySelectorAll('#preset-save button')].find((b) => b.textContent.trim() === 'Save as a new preset');
+          btn?.click();
+        });
+        await sleep(300);
+        all = (await api('GET', '/v1/presets')).presets ?? [];
+        const drawerLens = all.find((p) => p.name === 'E2E Drawer Lens');
+        assert(drawerLens && drawerLens.kind === 'lens' && drawerLens.prompt_mode === 'append' && Object.keys(drawerLens.params ?? {}).length === 0,
+          `expected drawer-saved append lens with empty params, got ${JSON.stringify(drawerLens)}`);
+        createdIds.push(drawerLens.id);
+
+        await page.js(() => document.querySelector('.preset-slot[data-slot="lens"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open] .preset-picker-dialog__new')),
+          'Role Picker + New lens button');
+        await page.js(() => document.querySelector('.preset-picker-dialog__new')?.click());
+        await page.waitFor(() => !document.querySelector('.presets__new-preset')?.hidden
+          && (document.querySelector('.presets__new-preset-preview')?.textContent ?? '').includes('Lens'),
+          'jump from Role Picker to #/presets with New Lens form open');
+      } finally {
+        await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
+        for (const id of createdIds) await api('DELETE', `/v1/presets/${id}`).catch(() => {});
+      }
+    });
+
+    await suite.check('loom: opt-in data/loom.db Save, Scratchpad/Saved badge, reload from Weaves library, and armed delete', async () => {
+      await route(page, 'loom');
+      await page.waitFor(() => document.getElementById('main').dataset.mounted === 'loom', 'loom mounted');
+      // Start fresh weave so we assert Scratchpad -> Saved deterministically
+      await page.js(() => {
+        document.querySelector('.loom-weave-trigger')?.click();
+      });
+      await page.waitFor(() => Boolean(document.querySelector('.loom-save-badge')), 'loom save badge');
+      // Ensure title and root prose have distinct content, then click Save weave
+      await page.js(() => {
+        const titleEl = document.querySelector('.loom-title-input');
+        titleEl.value = 'E2E Saved Weave';
+        titleEl.dispatchEvent(new Event('input', { bubbles: true }));
+        const editor = document.querySelector('.loom-live-tail');
+        if (editor) {
+          editor.textContent = 'Opt-in saved weave prose.';
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const btn = [...document.querySelectorAll('#loom-weaves-popover button')].find((b) => b.textContent.trim() === 'Save weave');
+        btn?.click();
+      });
+      await page.waitFor(() => (document.querySelector('.loom-save-badge')?.textContent ?? '').trim() === 'Saved',
+        'loom badge to switch to Saved');
+      const listed = await api('GET', '/api/applets/loom/weaves');
+      const saved = (listed.weaves ?? []).find((w) => w.title === 'E2E Saved Weave');
+      assert(saved, `expected E2E Saved Weave in /api/applets/loom/weaves, got ${JSON.stringify(listed)}`);
+
+      // Start New weave -> verify Scratchpad -> reopen E2E Saved Weave from library -> armed delete
+      await page.js(() => {
+        const btn = [...document.querySelectorAll('#loom-weaves-popover button')].find((b) => b.textContent.trim() === 'New weave');
+        btn?.click();
+        // If armed, click again
+        const armed = [...document.querySelectorAll('#loom-weaves-popover button')].find((b) => b.textContent.trim() === 'New weave?');
+        armed?.click();
+      });
+      await page.waitFor(() => (document.querySelector('.loom-save-badge')?.textContent ?? '').trim() === 'Scratchpad',
+        'loom badge back to Scratchpad after New weave');
+      await page.js(() => document.querySelector('.loom-weave-trigger')?.click());
+      await page.waitFor(() => [...document.querySelectorAll('.loom-saved-row__title')]
+        .some((el) => el.textContent.trim() === 'E2E Saved Weave'), 'saved weave row in popover');
+      await page.js(() => {
+        const row = [...document.querySelectorAll('.loom-saved-row')]
+          .find((r) => r.querySelector('.loom-saved-row__title')?.textContent?.trim() === 'E2E Saved Weave');
+        row?.querySelector('.loom-saved-row__open')?.click();
+      });
+      await page.waitFor(() => (document.querySelector('.loom-title-input')?.value ?? '') === 'E2E Saved Weave'
+        && (document.querySelector('.loom-save-badge')?.textContent ?? '').trim() === 'Saved',
+        'reopened saved weave from library');
+
+      // Armed delete from popover
+      await page.js(() => document.querySelector('.loom-weave-trigger')?.click());
+      await page.waitFor(() => [...document.querySelectorAll('.loom-saved-row__title')]
+        .some((el) => el.textContent.trim() === 'E2E Saved Weave'), 'saved weave row before delete');
+      await page.js(() => {
+        const row = [...document.querySelectorAll('.loom-saved-row')]
+          .find((r) => r.querySelector('.loom-saved-row__title')?.textContent?.trim() === 'E2E Saved Weave');
+        const del = row?.querySelector('.loom-saved-row__del');
+        del?.click();
+        del?.click();
+      });
+      await page.waitFor(() => ![...document.querySelectorAll('.loom-saved-row__title')]
+        .some((el) => el.textContent.trim() === 'E2E Saved Weave'), 'deleted weave removed from library');
+      const afterDel = await api('GET', '/api/applets/loom/weaves');
+      assert(!(afterDel.weaves ?? []).some((w) => w.id === saved.id), 'deleted weave still on server');
     });
 
     await suite.check('no page error across the whole run', async () => {

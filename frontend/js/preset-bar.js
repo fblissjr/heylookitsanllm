@@ -89,6 +89,7 @@ export function createPresetBar(ctx, {
   let pickerState = { role: 'base', query: '', namespace: '__all__' };
   let pickerDialog = null;
   let pickerTitleEl = null;
+  let pickerNewBtn = null;
   let pickerSearchEl = null;
   let pickerNsEl = null;
   let pickerListEl = null;
@@ -102,6 +103,7 @@ export function createPresetBar(ctx, {
     pickerDialog?.remove();
     pickerDialog = null;
     pickerTitleEl = null;
+    pickerNewBtn = null;
     pickerSearchEl = null;
     pickerNsEl = null;
     pickerListEl = null;
@@ -532,7 +534,7 @@ export function createPresetBar(ctx, {
   const nameTakenNote = (name) =>
     `A preset named "${name}" already exists. Pick another name, or edit that one on the Presets page.`;
 
-  async function saveAsNew(name, { asRecipe = false } = {}) {
+  async function saveAsNew(name, { asRecipe = false, role = 'full' } = {}) {
     name = name.trim();
     if (!name) return false;
     const startDocId = docId?.() ?? null;
@@ -556,6 +558,38 @@ export function createPresetBar(ctx, {
           system_prompt: null,
           params: {},
           composition: refs,
+        };
+      } else if (role === 'base' || role === 'lens_append' || role === 'lens_prepend') {
+        const prompt = getPrompt();
+        const media = getMedia ? (getMedia() ?? []) : [];
+        if (!prompt && !media.length) {
+          reportStatus(
+            role === 'base'
+              ? 'Cannot save base preset: add a system prompt or system image first.'
+              : 'Cannot save lens preset: add a system prompt or system image first.',
+            true,
+          );
+          return false;
+        }
+        payload = {
+          name,
+          prompt_mode: role === 'lens_prepend' ? 'prepend' : (role === 'lens_append' ? 'append' : 'replace'),
+          system_prompt: prompt,
+          system_media: media,
+          params: {},
+        };
+      } else if (role === 'sampler') {
+        const params = bag.samplerParams(model());
+        if (!Object.keys(params).length) {
+          reportStatus('Cannot save knobs preset: set at least one sampler override first.', true);
+          return false;
+        }
+        payload = {
+          name,
+          prompt_mode: 'replace',
+          system_prompt: null,
+          system_media: [],
+          params,
         };
       } else {
         payload = {
@@ -750,6 +784,16 @@ export function createPresetBar(ctx, {
       id: 'preset-picker-title',
       class: 'preset-picker-dialog__title',
     }, ['Choose Base']);
+    pickerNewBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost preset-picker-dialog__new',
+    }, ['+ New base']);
+    pickerNewBtn.addEventListener('click', () => {
+      const targetRole = pickerState.role;
+      pickerDialog?.close();
+      drawer.closeSettings();
+      ctx.bus.open('presets', { createKind: targetRole });
+    });
     const doneBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm btn--primary preset-picker-dialog__done',
@@ -785,7 +829,10 @@ export function createPresetBar(ctx, {
       'aria-labelledby': 'preset-picker-title',
     }, [
       createEl('header', { class: 'preset-picker-dialog__head' }, [
-        createEl('div', { class: 'preset-picker-dialog__top' }, [pickerTitleEl, doneBtn]),
+        createEl('div', { class: 'preset-picker-dialog__top' }, [
+          pickerTitleEl,
+          createEl('div', { class: 'preset-picker-dialog__actions' }, [pickerNewBtn, doneBtn]),
+        ]),
         createEl('div', { class: 'preset-picker-dialog__filters' }, [pickerSearchEl, pickerNsEl]),
       ]),
       pickerListEl,
@@ -806,6 +853,13 @@ export function createPresetBar(ctx, {
     pickerState.query = '';
     dlg.dataset.role = role;
     pickerTitleEl.textContent = cfg.title;
+    if (pickerNewBtn) {
+      pickerNewBtn.textContent = role === 'lens'
+        ? '+ New lens'
+        : role === 'sampler'
+          ? '+ New knobs'
+          : '+ New base';
+    }
     pickerSearchEl.value = '';
     syncPickerNamespaces();
     renderRolePickerList();
@@ -885,10 +939,20 @@ export function createPresetBar(ctx, {
       class: 'input', placeholder: 'Name for a new preset',
       'aria-label': 'Name for a new preset',
     });
+    const roleSelect = createEl('select', {
+      class: 'input preset-save__role',
+      'aria-label': 'Save preset as',
+    }, [
+      createEl('option', { value: 'full' }, ['Prompt + knobs (default)']),
+      createEl('option', { value: 'base' }, ['Base (prompt only)']),
+      createEl('option', { value: 'lens_append' }, ['Lens — Append']),
+      createEl('option', { value: 'lens_prepend' }, ['Lens — Prepend']),
+      createEl('option', { value: 'sampler' }, ['Knobs only']),
+    ]);
     const createBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save as a new preset']);
-    createBtn.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: false }));
+    createBtn.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: false, role: roleSelect.value }));
     nameInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') saveAsNew(nameInput.value, { asRecipe: false });
+      if (e.key === 'Enter') saveAsNew(nameInput.value, { asRecipe: false, role: roleSelect.value });
     });
 
     const saveRecipeBtn = stackList.length > 1
@@ -925,7 +989,7 @@ export function createPresetBar(ctx, {
       class: 'preset-sheet preset-save', id: 'preset-save', hidden: true,
       role: 'group', 'aria-label': 'Save this prompt and these settings',
     }, [
-      createEl('div', { class: 'preset-row' }, [nameInput, createBtn, saveRecipeBtn].filter(Boolean)),
+      createEl('div', { class: 'preset-row' }, [nameInput, roleSelect, createBtn, saveRecipeBtn].filter(Boolean)),
       updateBtn,
     ].filter(Boolean));
 

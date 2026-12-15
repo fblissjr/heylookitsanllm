@@ -105,6 +105,7 @@ export async function startServer({ port, dbPath, modelId, repoRoot, logPath }) 
     env: {
       ...process.env,
       HEYLOOK_DB_PATH: dbPath,
+      HEYLOOK_LOOM_DB_PATH: path.join(path.dirname(dbPath), 'loom.db'),
       HEYLOOK_LOGS_DIR: path.join(path.dirname(dbPath), 'logs'),
       HEYLOOK_READONLY_MODEL_CONFIG: '1',
       HEYLOOK_API_KEY: '',

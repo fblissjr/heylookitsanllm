@@ -79,6 +79,15 @@
       border-color: var(--line-strong);
     }
 
+    .loom-weave-trigger[data-save-state="saved"] {
+      border-color: color-mix(in oklch, var(--accent) 45%, var(--line));
+    }
+
+    .loom-weave-trigger[data-save-state="dirty"] {
+      border-color: var(--accent);
+      color: var(--ink);
+    }
+
     .loom-title-input {
       border: 1px solid transparent;
       background: transparent;
@@ -238,6 +247,99 @@
       inline-size: 100%;
       text-align: left;
       justify-content: flex-start;
+    }
+
+    .loom-popover__head-pills {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      text-transform: none;
+      letter-spacing: normal;
+      font-weight: 500;
+    }
+
+    .loom-save-badge[data-state="saved"] {
+      background: var(--accent-tint);
+      color: var(--accent);
+    }
+
+    .loom-save-badge[data-state="dirty"] {
+      background: var(--brand-tint);
+      color: var(--ink);
+    }
+
+    .loom-saved-section {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+      border-block-start: 1px solid var(--line);
+      padding-block-start: var(--space-2);
+    }
+
+    .loom-saved-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-block-size: 200px;
+      overflow-y: auto;
+    }
+
+    .loom-saved-empty {
+      font-size: var(--text-xs);
+      color: var(--ink-muted);
+      padding: var(--space-1) 0;
+    }
+
+    .loom-saved-row {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      border-radius: var(--r-ctl);
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 2px 4px;
+    }
+
+    .loom-saved-row--current {
+      border-color: var(--accent);
+      background: var(--brand-tint);
+    }
+
+    .loom-saved-row__open {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: var(--text-xs);
+      text-align: left;
+      padding: 4px var(--space-1);
+      cursor: pointer;
+    }
+
+    .loom-saved-row__title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 550;
+    }
+
+    .loom-saved-row__meta {
+      flex: 0 0 auto;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--ink-muted);
+    }
+
+    .loom-saved-row__del {
+      flex: 0 0 auto;
+      padding: 2px 6px;
+      font-size: var(--text-xs);
     }
 
     .loom-lens-grid {

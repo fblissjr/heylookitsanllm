@@ -380,6 +380,8 @@ async def clear_all_data(request: Request):
 # workbenches, automatically gated by AccessGateMiddleware and CSRF checks).
 from heylook_llm.applets.anatomy_api import anatomy_router
 app.include_router(anatomy_router)
+from heylook_llm.applets.loom_api import loom_router
+app.include_router(loom_router)
 
 # The frontend at `/`. Registration order is NOT load-bearing: there is no
 # catch-all, and the two path params are scoped under /js/ and /css/, so no

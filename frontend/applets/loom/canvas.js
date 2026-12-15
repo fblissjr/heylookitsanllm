@@ -141,37 +141,124 @@ export function createCanvasController({
   fitBtn.addEventListener('click', fit);
   centerBtn.addEventListener('click', centerOnActive);
 
-  // Drag-to-pan on empty canvas background
+  // 1-pointer drag-to-pan on empty canvas background + 2-pointer pinch-to-zoom & midpoint pan
+  const activePointers = new Map();
   let panState = null;
-  wrap.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
-    if (e.target.closest('.loom-cnode, .loom-canvas-hud')) return;
-    panState = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      origTx: view.tx,
-      origTy: view.ty,
+  let pinchState = null;
+
+  function beginPinch() {
+    const pts = [...activePointers.values()];
+    if (pts.length < 2) return;
+    const [p1, p2] = pts;
+    const rect = wrap.getBoundingClientRect();
+    const startDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+    const startMidX = (p1.x + p2.x) / 2 - rect.left;
+    const startMidY = (p1.y + p2.y) / 2 - rect.top;
+    pinchState = {
+      startDist,
+      startScale: view.scale,
+      worldX: (startMidX - view.tx) / view.scale,
+      worldY: (startMidY - view.ty) / view.scale,
     };
+    panState = null;
     wrap.classList.add('loom-canvas-wrap--panning');
-    wrap.setPointerCapture?.(e.pointerId);
+  }
+
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.target.closest('.loom-canvas-hud')) return;
+
+    const startedOnNode = Boolean(e.target.closest('.loom-cnode'));
+    activePointers.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      startedOnNode,
+    });
+
+    if (activePointers.size === 1) {
+      if (startedOnNode) return;
+      panState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origTx: view.tx,
+        origTy: view.ty,
+      };
+      wrap.classList.add('loom-canvas-wrap--panning');
+      try { wrap.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    } else if (activePointers.size === 2) {
+      for (const pid of activePointers.keys()) {
+        try { wrap.setPointerCapture?.(pid); } catch { /* ignore */ }
+      }
+      beginPinch();
+    }
   });
 
   wrap.addEventListener('pointermove', (e) => {
-    if (!panState || e.pointerId !== panState.pointerId) return;
-    view.tx = panState.origTx + (e.clientX - panState.startX);
-    view.ty = panState.origTy + (e.clientY - panState.startY);
-    applyTransform();
+    const rec = activePointers.get(e.pointerId);
+    if (!rec) return;
+    rec.x = e.clientX;
+    rec.y = e.clientY;
+
+    if (activePointers.size >= 2 && pinchState) {
+      const [p1, p2] = activePointers.values();
+      const rect = wrap.getBoundingClientRect();
+      const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const midX = (p1.x + p2.x) / 2 - rect.left;
+      const midY = (p1.y + p2.y) / 2 - rect.top;
+      const nextScale = clamp(
+        pinchState.startScale * (dist / pinchState.startDist),
+        MIN_SCALE,
+        MAX_SCALE,
+      );
+      view.scale = nextScale;
+      view.tx = midX - pinchState.worldX * nextScale;
+      view.ty = midY - pinchState.worldY * nextScale;
+      applyTransform();
+      return;
+    }
+
+    if (activePointers.size === 1 && panState && e.pointerId === panState.pointerId) {
+      view.tx = panState.origTx + (e.clientX - panState.startX);
+      view.ty = panState.origTy + (e.clientY - panState.startY);
+      applyTransform();
+    }
   });
 
-  const endPan = (e) => {
-    if (!panState || e.pointerId !== panState.pointerId) return;
-    wrap.classList.remove('loom-canvas-wrap--panning');
+  const endPointer = (e) => {
+    if (!activePointers.has(e.pointerId)) return;
+    activePointers.delete(e.pointerId);
     try { wrap.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+
+    if (activePointers.size >= 2) {
+      beginPinch();
+      return;
+    }
+
+    pinchState = null;
+    if (activePointers.size === 1) {
+      const [remId, rem] = activePointers.entries().next().value;
+      if (!rem.startedOnNode) {
+        panState = {
+          pointerId: remId,
+          startX: rem.x,
+          startY: rem.y,
+          origTx: view.tx,
+          origTy: view.ty,
+        };
+        wrap.classList.add('loom-canvas-wrap--panning');
+      } else {
+        panState = null;
+        wrap.classList.remove('loom-canvas-wrap--panning');
+      }
+      return;
+    }
+
     panState = null;
+    wrap.classList.remove('loom-canvas-wrap--panning');
   };
-  wrap.addEventListener('pointerup', endPan);
-  wrap.addEventListener('pointercancel', endPan);
+  wrap.addEventListener('pointerup', endPointer);
+  wrap.addEventListener('pointercancel', endPointer);
 
   wrap.addEventListener('wheel', (e) => {
     e.preventDefault();

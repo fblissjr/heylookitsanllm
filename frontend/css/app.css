@@ -112,6 +112,7 @@ dialog::backdrop {
    per-document box), because reading one as the other is what once aimed a
    write at the wrong preset. */
 .preset-sheet { display: flex; flex-direction: column; gap: var(--space-2); }
+.preset-save__role { flex: 1 1 10rem; min-width: 0; }
 /* The Save sheet's "Update X" option: a full-width choice that names its
    target, so its label wraps rather than truncating the preset's name. */
 .preset-save__update { text-align: left; white-space: normal; height: auto; }
@@ -261,6 +262,12 @@ dialog::backdrop {
   margin: 0;
   font-size: var(--text-body);
   font-weight: 600;
+}
+.preset-picker-dialog__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
 }
 .preset-picker-dialog__filters {
   display: flex;
@@ -738,6 +745,7 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   .auth-form__submit,
   .drawer__logout,
   .preset-slot__btn,
+  .preset-picker-dialog__new,
   .preset-picker-dialog__done,
   .preset-picker-dialog__search,
   .preset-picker-dialog__ns,
@@ -745,6 +753,7 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
   .sysprompt-sheet__cancel,
   .sysprompt-sheet__done,
   .preset-row .btn--sm,
+  .preset-save__role,
   .preset-option__head .btn--sm,
   .preset-save__update,
   .chat-voice-panel__body > .btn {

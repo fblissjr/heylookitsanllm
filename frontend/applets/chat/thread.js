@@ -25,7 +25,10 @@ import {
   editedContentBlocks,
 } from './attachments.js';
 
-const STICK_SLACK_PX = 100;
+const STICK_SLACK_PX = 36;
+const REENGAGE_SLACK_PX = 24;
+const TOUCH_DETACH_PX = 8;
+const SCROLL_UP_DETACH_PX = 8;
 
 export function msgKey(msg) {
   return msg.id;
@@ -686,25 +689,91 @@ function buildEditEl(ctx, msg) {
   return el;
 }
 
+export function bindScrollIntent(ctx) {
+  const s = ctx.state;
+  const el = s.messagesEl;
+  if (!el) return () => {};
+
+  const onTouchStart = (e) => {
+    s.scrollTouchActive = true;
+    s.scrollTouchStartY = e.touches?.[0]?.clientY ?? null;
+  };
+  const onTouchMove = (e) => {
+    if (s.scrollTouchStartY != null && e.touches?.[0]) {
+      const dy = e.touches[0].clientY - s.scrollTouchStartY;
+      // Finger pulling down scrolls content up toward earlier messages.
+      if (dy > TOUCH_DETACH_PX) {
+        s.scrollUserDetached = true;
+        s.pinnedTop = null;
+      }
+    }
+  };
+  const onTouchEnd = () => {
+    s.scrollTouchActive = false;
+    s.scrollTouchStartY = null;
+    if (s.scrollUserDetached && (el.scrollHeight - el.scrollTop - el.clientHeight) <= REENGAGE_SLACK_PX) {
+      s.scrollUserDetached = false;
+      s.pinnedTop = el.scrollTop;
+    }
+  };
+  const onWheel = (e) => {
+    if (e.deltaY < 0) {
+      s.scrollUserDetached = true;
+      s.pinnedTop = null;
+    }
+  };
+  const onScroll = () => {
+    if (!s.scrollUserDetached && s.pinnedTop != null && el.scrollTop < s.pinnedTop - SCROLL_UP_DETACH_PX) {
+      s.scrollUserDetached = true;
+      s.pinnedTop = null;
+    } else if (s.scrollUserDetached && !s.scrollTouchActive
+        && (el.scrollHeight - el.scrollTop - el.clientHeight) <= REENGAGE_SLACK_PX) {
+      s.scrollUserDetached = false;
+      s.pinnedTop = el.scrollTop;
+    }
+  };
+
+  const passive = { passive: true };
+  el.addEventListener('touchstart', onTouchStart, passive);
+  el.addEventListener('touchmove', onTouchMove, passive);
+  el.addEventListener('touchend', onTouchEnd, passive);
+  el.addEventListener('touchcancel', onTouchEnd, passive);
+  el.addEventListener('wheel', onWheel, passive);
+  el.addEventListener('scroll', onScroll, passive);
+
+  return () => {
+    el.removeEventListener('touchstart', onTouchStart);
+    el.removeEventListener('touchmove', onTouchMove);
+    el.removeEventListener('touchend', onTouchEnd);
+    el.removeEventListener('touchcancel', onTouchEnd);
+    el.removeEventListener('wheel', onWheel);
+    el.removeEventListener('scroll', onScroll);
+  };
+}
+
 export function scrollMessages(ctx, force = false) {
-  const el = ctx.state.messagesEl;
-  if (!force && !followingTail(ctx)) return;
+  const s = ctx.state;
+  const el = s.messagesEl;
+  if (force) s.scrollUserDetached = false;
+  else if (!followingTail(ctx)) return;
   el.scrollTop = el.scrollHeight;
-  ctx.state.pinnedTop = el.scrollTop;
+  s.pinnedTop = el.scrollTop;
 }
 
 export function followingTail(ctx) {
   const s = ctx.state;
   const el = s.messagesEl;
-  if (ctx.state.pinnedTop != null
-      && Math.abs(el.scrollTop - ctx.state.pinnedTop) < 2) return true;
+  if (s.scrollTouchActive || s.scrollUserDetached) return false;
+  if (s.pinnedTop != null && Math.abs(el.scrollTop - s.pinnedTop) < 2) return true;
   return el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK_PX;
 }
 
 export function pinToTail(ctx) {
-  const el = ctx.state.messagesEl;
+  const s = ctx.state;
+  if (s.scrollTouchActive || s.scrollUserDetached) return;
+  const el = s.messagesEl;
   el.scrollTop = el.scrollHeight;
-  ctx.state.pinnedTop = el.scrollTop;
+  s.pinnedTop = el.scrollTop;
 }
 
 function keepRowInView(ctx, msg) {

@@ -69,6 +69,9 @@ export default createApplet({
     s.streamingNodeIds = new Set();
     s.running = null; // { controller }
     s.weave = createWeave();
+    s.savedWeaveId = null;
+    s.weaveDirty = false;
+    s.savedWeaves = [];
     s.settingsBag = createSettingsBag();
 
     buildShell(ctx);
@@ -256,6 +259,7 @@ function applyHandoffIntent(ctx, intent) {
     s.phonePane = 'write';
     if (s.splitEl) s.splitEl.dataset.phonePane = 'write';
   }
+  s.weaveDirty = true;
   renderAll(ctx);
   showStatus(ctx, `Branched from ${intent.source || 'another applet'} — ready to fork.`);
 }
@@ -267,6 +271,30 @@ function hasWeaveContent(weave) {
   if (!root) return false;
   if (nodeText(root).trim().length > 0) return true;
   return (root.blocks || []).some((b) => b.type === 'image');
+}
+
+function hasUnsavedWeaveChanges(s) {
+  return hasWeaveContent(s.weave) && (s.savedWeaveId !== s.weave.id || s.weaveDirty);
+}
+
+function markWeaveDirty(ctx) {
+  ctx.state.weaveDirty = true;
+  renderSaveState(ctx);
+}
+
+function renderSaveState(ctx) {
+  const s = ctx.state;
+  const isSaved = s.savedWeaveId === s.weave.id;
+  const state = !isSaved ? 'scratchpad' : (s.weaveDirty ? 'dirty' : 'saved');
+  const label = !isSaved ? 'Scratchpad' : (s.weaveDirty ? 'Saved · edited' : 'Saved');
+  if (s.saveBadgeEl) {
+    s.saveBadgeEl.textContent = label;
+    s.saveBadgeEl.dataset.state = state;
+  }
+  if (s.weavesTriggerEl) {
+    s.weavesTriggerEl.dataset.saveState = state;
+    s.weavesTriggerEl.title = `Weave actions (${label})`;
+  }
 }
 
 function isPhoneViewport(ctx = null) {
@@ -384,6 +412,8 @@ function buildShell(ctx) {
       const text = await file.text();
       if (s.running) stopRun(ctx);
       s.weave = deserializeWeave(text);
+      s.savedWeaveId = null;
+      s.weaveDirty = false;
       s.splitTarget = null;
       s.editingAncId = null;
       s.hoverSiblingId = null;
@@ -409,13 +439,23 @@ function buildShell(ctx) {
     type: 'button',
     class: 'btn btn--sm btn--ghost loom-weave-trigger',
     popovertarget: weavesPopoverId,
-    title: 'Weave actions (New, Import, Export)',
+    dataset: { saveState: 'scratchpad' },
+    title: 'Weave actions (Scratchpad)',
   }, ['Weaves ▾']);
+  s.weavesTriggerEl = weavesTrigger;
 
+  const saveWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Save weave']);
   const newWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['New weave']);
   const importWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Import .loom.json…']);
   const exportWeaveBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Export .loom.json']);
+  s.saveWeaveBtn = saveWeaveBtn;
+  s.saveBadgeEl = createEl('span', {
+    class: 'loom-pill loom-save-badge',
+    dataset: { state: 'scratchpad' },
+  }, ['Scratchpad']);
   s.weavesStatsEl = createEl('span', { class: 'loom-pill' }, ['1 node']);
+  s.savedWeavesCountEl = createEl('span', { class: 'loom-pill' }, ['0']);
+  s.savedWeavesListEl = createEl('div', { class: 'loom-saved-list' });
 
   s.weavesPopover = createEl('div', {
     id: weavesPopoverId,
@@ -424,15 +464,26 @@ function buildShell(ctx) {
   }, [
     createEl('div', { class: 'loom-popover__head' }, [
       createEl('span', {}, ['Current weave']),
-      s.weavesStatsEl,
+      createEl('span', { class: 'loom-popover__head-pills' }, [
+        s.saveBadgeEl,
+        s.weavesStatsEl,
+      ]),
     ]),
     createEl('div', { class: 'loom-popover__actions' }, [
+      saveWeaveBtn,
       newWeaveBtn,
       importWeaveBtn,
       exportWeaveBtn,
     ]),
+    createEl('div', { class: 'loom-saved-section' }, [
+      createEl('div', { class: 'loom-popover__head' }, [
+        createEl('span', {}, ['Saved weaves']),
+        s.savedWeavesCountEl,
+      ]),
+      s.savedWeavesListEl,
+    ]),
     createEl('p', { class: 'loom-popover__note' }, [
-      'Weaves live in memory during your session. Export .loom.json anytime to save (SQLite weave library slot reserved here next).',
+      'Weaves start as an in-memory scratchpad. Click "Save weave" to persist to data/loom.db, or export .loom.json anytime.',
     ]),
   ]);
 
@@ -441,6 +492,8 @@ function buildShell(ctx) {
   const onNewWeave = () => {
     if (s.running) stopRun(ctx);
     s.weave = createWeave();
+    s.savedWeaveId = null;
+    s.weaveDirty = false;
     s.splitTarget = null;
     s.editingAncId = null;
     s.hoverSiblingId = null;
@@ -452,6 +505,7 @@ function buildShell(ctx) {
     showStatus(ctx, 'Started new weave.');
   };
 
+  saveWeaveBtn.addEventListener('click', () => saveCurrentWeave(ctx));
   armedConfirm(
     newWeaveBtn,
     onNewWeave,
@@ -460,7 +514,14 @@ function buildShell(ctx) {
     () => s.weave.id,
   );
   s.weavesPopover.addEventListener('toggle', (e) => {
-    if (e.newState !== 'open') newWeaveBtn.disarm?.();
+    if (e.newState === 'open') {
+      refreshSavedWeaves(ctx);
+    } else {
+      newWeaveBtn.disarm?.();
+      for (const btn of s.savedWeavesListEl.querySelectorAll('button')) {
+        btn.disarm?.();
+      }
+    }
   });
   importWeaveBtn.addEventListener('click', () => {
     s.weavesPopover.hidePopover?.();
@@ -480,6 +541,7 @@ function buildShell(ctx) {
   });
   s.titleInput.addEventListener('input', () => {
     s.weave.title = s.titleInput.value.trim() || 'Untitled weave';
+    markWeaveDirty(ctx);
   });
 
   weaveSlot?.replaceChildren(weavesTrigger, s.weavesPopover, s.titleInput);
@@ -601,6 +663,7 @@ function buildShell(ctx) {
     onHover: (id) => setHoverSibling(ctx, id),
     onToggleStar: (id) => {
       toggleStar(s.weave, id);
+      markWeaveDirty(ctx);
       renderAll(ctx);
     },
     isStreaming: (id) => s.streamingNodeIds.has(id),
@@ -860,6 +923,7 @@ function renderAll(ctx) {
   if (s.titleInput && document.activeElement !== s.titleInput) {
     s.titleInput.value = s.weave.title || '';
   }
+  renderSaveState(ctx);
   renderStage(ctx);
   renderLeftPane(ctx);
   renderModeStrip(ctx);
@@ -892,18 +956,22 @@ function renderStage(ctx) {
     onAddImageClick: () => s.imageInput.click(),
     onAddReticle: (nodeId, blobRef, coords) => {
       addReticle(s.weave, nodeId, blobRef, coords);
+      markWeaveDirty(ctx);
       renderStage(ctx);
     },
     onRemoveReticle: (nodeId, blobRef, pinNum) => {
       removeReticle(s.weave, nodeId, blobRef, pinNum);
+      markWeaveDirty(ctx);
       renderStage(ctx);
     },
     onToggleRole: (nodeId, blockIdx, nextRole) => {
       setImageRole(s.weave, nodeId, blockIdx, nextRole);
+      markWeaveDirty(ctx);
       renderStage(ctx);
     },
     onRemoveImage: (nodeId, blockIdx) => {
       removeImageBlock(s.weave, nodeId, blockIdx);
+      markWeaveDirty(ctx);
       renderAll(ctx);
     },
     onRiffOnPin: (pinNum) => {
@@ -915,6 +983,7 @@ function renderStage(ctx) {
           (b) => b.type !== 'image' || Boolean(s.weave.media[b.blobRef]),
         );
       }
+      markWeaveDirty(ctx);
       renderStage(ctx);
     },
   });
@@ -1036,6 +1105,7 @@ function renderTreeView(ctx) {
     starBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       toggleStar(s.weave, id);
+      markWeaveDirty(ctx);
       renderAll(ctx);
     });
 
@@ -1064,6 +1134,7 @@ function renderTreeView(ctx) {
           delBtn,
           () => {
             deleteSubtree(s.weave, id);
+            markWeaveDirty(ctx);
             renderAll(ctx);
           },
           'Del?',
@@ -1166,6 +1237,7 @@ function renderCompareView(ctx, siblings) {
     }, [starred ? '★' : '☆']);
     starBtn.addEventListener('click', () => {
       toggleStar(s.weave, sib.id);
+      markWeaveDirty(ctx);
       renderAll(ctx);
     });
 
@@ -1214,6 +1286,7 @@ function renderCompareView(ctx, siblings) {
         delBtn,
         () => {
           deleteSubtree(s.weave, sib.id);
+          markWeaveDirty(ctx);
           renderAll(ctx);
         },
         'Delete?',
@@ -1405,6 +1478,7 @@ function renderDocument(ctx) {
       const res = splitNodeAt(s.weave, targetNode.id, offset);
       if (!res) return;
       s.splitTarget = null;
+      markWeaveDirty(ctx);
       renderAll(ctx);
       startFork(ctx, { isSeedRoll: false });
     });
@@ -1418,6 +1492,7 @@ function renderDocument(ctx) {
       const res = splitNodeAt(s.weave, targetNode.id, offset);
       if (!res) return;
       s.splitTarget = null;
+      markWeaveDirty(ctx);
       renderAll(ctx);
       focusEndOfEditable(s.tailEl);
       showStatus(ctx, 'Split ancestor — ready to fork from here.');
@@ -1479,6 +1554,7 @@ function renderDocument(ctx) {
     saveBtn.addEventListener('click', () => {
       setNodeText(s.weave, ancNode.id, ta.value);
       s.editingAncId = null;
+      markWeaveDirty(ctx);
       renderAll(ctx);
     });
     const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
@@ -1581,6 +1657,7 @@ function renderDocument(ctx) {
       const next = readEditableText(tailEl);
       if (!next && tailEl.childNodes.length) tailEl.replaceChildren();
       setNodeText(s.weave, activeNode.id, next);
+      markWeaveDirty(ctx);
       tailEl.classList.toggle('loom-tail--empty', ancestors.length === 0 && next.length === 0);
       s.startersEl.hidden = hasWeaveContent(s.weave) || Boolean(s.running);
       s.syncEditMirrors();
@@ -1729,6 +1806,7 @@ function renderActionBar(ctx) {
     }, [starred ? '★' : '☆']);
     starBtn.addEventListener('click', () => {
       toggleStar(s.weave, activeNode.id);
+      markWeaveDirty(ctx);
       renderAll(ctx);
     });
     rightItems.push(starBtn);
@@ -1752,6 +1830,7 @@ function renderActionBar(ctx) {
           showStatus(ctx, 'Move the cursor away from the very start or end to split.');
           return;
         }
+        markWeaveDirty(ctx);
         renderAll(ctx);
         showStatus(ctx, 'Split at cursor — press Fork to branch from here.');
       });
@@ -1781,6 +1860,7 @@ function renderActionBar(ctx) {
         delBtn,
         () => {
           deleteSubtree(s.weave, activeNode.id);
+          markWeaveDirty(ctx);
           renderAll(ctx);
         },
         'Delete?',
@@ -2018,6 +2098,7 @@ async function attachImageFiles(ctx, files, role = 'scene') {
   if (added) {
     if (lastKey) s.activeImageKey = lastKey;
     if (s.stageMode === 'strip') s.stageMode = 'split';
+    markWeaveDirty(ctx);
     renderAll(ctx);
     showStatus(ctx, `Attached ${added} image${added > 1 ? 's' : ''} — click image to pin ① reticles.`);
   }
@@ -2189,6 +2270,7 @@ async function startFork(ctx, {
           };
           createdIds[i] = parentId;
           s.streamingNodeIds.add(parentId);
+          markWeaveDirty(ctx);
           renderDocument(ctx);
           renderLeftPane(ctx);
           renderFooter(ctx);
@@ -2211,6 +2293,7 @@ async function startFork(ctx, {
         });
         createdIds[i] = child.id;
         s.streamingNodeIds.add(child.id);
+        markWeaveDirty(ctx);
         if (i === 0) renderDocument(ctx);
         renderLeftPane(ctx);
         renderFooter(ctx);
@@ -2321,6 +2404,144 @@ function exportWeaveJson(ctx) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+async function refreshSavedWeaves(ctx) {
+  const s = ctx.state;
+  try {
+    const res = await api.listLoomWeaves({ signal: ctx.signal });
+    if (!ctx.alive) return;
+    s.savedWeaves = Array.isArray(res?.weaves) ? res.weaves : [];
+    renderSavedWeavesList(ctx);
+  } catch (err) {
+    if (!ctx.alive) return;
+    s.savedWeavesListEl?.replaceChildren(
+      createEl('div', { class: 'loom-saved-empty' }, [`Could not load saved weaves: ${err.message}`]),
+    );
+  }
+}
+
+function renderSavedWeavesList(ctx) {
+  const s = ctx.state;
+  if (!s.savedWeavesListEl) return;
+  const items = s.savedWeaves || [];
+  if (s.savedWeavesCountEl) {
+    s.savedWeavesCountEl.textContent = String(items.length);
+  }
+  if (!items.length) {
+    s.savedWeavesListEl.replaceChildren(
+      createEl('div', { class: 'loom-saved-empty' }, ['No saved weaves yet.']),
+    );
+    return;
+  }
+
+  const rows = items.map((item) => {
+    const isCurrent = item.id === s.savedWeaveId;
+    const metaParts = [`${item.node_count}n`];
+    if (item.media_count) metaParts.push(`${item.media_count} img`);
+
+    const openBtn = createEl('button', {
+      type: 'button',
+      class: 'loom-saved-row__open',
+      title: `Open "${item.title}"`,
+    }, [
+      createEl('span', { class: 'loom-saved-row__title' }, [item.title || 'Untitled weave']),
+      createEl('span', { class: 'loom-saved-row__meta' }, [metaParts.join(' · ')]),
+    ]);
+
+    armedConfirm(
+      openBtn,
+      () => openSavedWeave(ctx, item.id),
+      'Replace?',
+      () => hasUnsavedWeaveChanges(s),
+      () => `${item.id}:${s.weave.id}`,
+    );
+
+    const delBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost loom-saved-row__del',
+      title: `Delete "${item.title}"`,
+      'aria-label': `Delete ${item.title || 'saved weave'}`,
+    }, ['×']);
+    delBtn.addEventListener('click', (e) => e.stopPropagation());
+    armedConfirm(
+      delBtn,
+      () => deleteSavedWeave(ctx, item.id),
+      'Del?',
+      null,
+      () => item.id,
+    );
+
+    return createEl('div', {
+      class: `loom-saved-row${isCurrent ? ' loom-saved-row--current' : ''}`,
+      dataset: { weaveId: item.id },
+    }, [openBtn, delBtn]);
+  });
+
+  s.savedWeavesListEl.replaceChildren(...rows);
+}
+
+async function saveCurrentWeave(ctx) {
+  const s = ctx.state;
+  if (s.saveWeaveBtn) s.saveWeaveBtn.disabled = true;
+  try {
+    const payload = serializeWeave(s.weave, { includeMedia: true });
+    await api.saveLoomWeave(
+      s.weave.id,
+      { title: s.weave.title, weave: payload },
+      { signal: ctx.signal },
+    );
+    if (!ctx.alive) return;
+    s.savedWeaveId = s.weave.id;
+    s.weaveDirty = false;
+    renderSaveState(ctx);
+    await refreshSavedWeaves(ctx);
+    showStatus(ctx, `Saved "${s.weave.title}" to data/loom.db.`);
+  } catch (err) {
+    if (ctx.alive) showStatus(ctx, `Save failed: ${err.message}`, true);
+  } finally {
+    if (ctx.alive && s.saveWeaveBtn) s.saveWeaveBtn.disabled = false;
+  }
+}
+
+async function openSavedWeave(ctx, id) {
+  const s = ctx.state;
+  try {
+    const res = await api.getLoomWeave(id, { signal: ctx.signal });
+    if (!ctx.alive) return;
+    if (s.running) stopRun(ctx);
+    s.weave = deserializeWeave(res.weave);
+    s.savedWeaveId = res.id || s.weave.id;
+    s.weaveDirty = false;
+    s.splitTarget = null;
+    s.editingAncId = null;
+    s.hoverSiblingId = null;
+    s.collapsedIds.clear();
+    s.activeImageKey = null;
+    s.canvasCtrl?.resetFit();
+    s.weavesPopover.hidePopover?.();
+    renderAll(ctx);
+    showStatus(ctx, `Opened "${s.weave.title}".`);
+  } catch (err) {
+    if (ctx.alive) showStatus(ctx, `Open failed: ${err.message}`, true);
+  }
+}
+
+async function deleteSavedWeave(ctx, id) {
+  const s = ctx.state;
+  try {
+    await api.deleteLoomWeave(id, { signal: ctx.signal });
+    if (!ctx.alive) return;
+    if (s.savedWeaveId === id) {
+      s.savedWeaveId = null;
+      s.weaveDirty = hasWeaveContent(s.weave);
+      renderSaveState(ctx);
+    }
+    await refreshSavedWeaves(ctx);
+    showStatus(ctx, 'Deleted saved weave.');
+  } catch (err) {
+    if (ctx.alive) showStatus(ctx, `Delete failed: ${err.message}`, true);
+  }
+}
+
 function isEditableEl(el) {
   if (!el || !(el instanceof HTMLElement)) return false;
   if (el.isContentEditable) return true;
@@ -2390,6 +2611,7 @@ function handleGlobalKey(ctx, e) {
   if (e.key === 's') {
     e.preventDefault();
     toggleStar(s.weave, s.weave.activeId);
+    markWeaveDirty(ctx);
     renderAll(ctx);
   } else if (e.key === 't') {
     e.preventDefault();

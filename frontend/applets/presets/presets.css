@@ -21,6 +21,7 @@
       gap: 0.4rem;
       margin-top: var(--space-3);
     }
+    .presets__new-preset,
     .presets__new-recipe {
       margin-top: var(--space-3);
       padding: var(--space-3);
@@ -31,7 +32,46 @@
       flex-direction: column;
       gap: var(--space-2);
     }
+    .presets__new-preset-form {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    .presets__new-preset-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .presets__new-preset-title,
     .presets__new-recipe-title { font-size: var(--text-body); margin: 0; }
+    .presets__new-preset-preview {
+      font-size: var(--text-xs);
+    }
+    .presets__new-preset-roles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .presets__new-preset-fields {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .presets__new-preset-fields .input {
+      flex: 1 1 13rem;
+      min-width: 0;
+    }
+    .presets__new-preset-section {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    .presets__new-preset-section > label {
+      font-size: var(--text-sm);
+      font-weight: 550;
+    }
     .presets__filters {
       margin-top: var(--space-3);
       display: flex;
@@ -463,8 +503,10 @@
       .preset-edit__row .input,
       .presets__search,
       .presets__ns,
+      .presets__new-preset .input,
       .presets__new-recipe .input,
       .preset-comp__select { min-height: var(--ctrl-h-touch); }
+      .presets__new-preset .btn,
       .preset-comp__add .btn { min-height: var(--ctrl-h-touch); }
       .preset-comp__step-btns .btn { min-height: var(--ctrl-h-touch); min-width: var(--ctrl-h-touch); }
     }

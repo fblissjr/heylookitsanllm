@@ -30,7 +30,7 @@ import {
   wirePasteAttach, wireDropAttach, addFiles, priceStagedImages,
   clearPendingAttachments, currentVisionGeometry, currentBudgetTokens,
 } from './attachments.js';
-import { renderMessages, scrollMessages, cleanupActiveEditor } from './thread.js';
+import { renderMessages, scrollMessages, cleanupActiveEditor, bindScrollIntent } from './thread.js';
 import {
   ABANDON, GENERATING_PREFIX, isGeneratingNote, isCold, abortStream,
   send, startStream, paintStream, stopStream,
@@ -106,6 +106,9 @@ export default createApplet({
     s.appliedPresetIds = [];
     s.stream = null;
     s.editingId = null;
+    s.scrollTouchActive = false;
+    s.scrollTouchStartY = null;
+    s.scrollUserDetached = false;
     s.msgNodes = new Map();
     s.composerDrafts = new Map();
     s.settingsBag = createSettingsBag();
@@ -441,6 +444,7 @@ function buildSkeleton(ctx) {
 
   s.messagesInner = createEl('div', { class: 'chat__messages-inner' });
   s.messagesEl = createEl('div', { class: 'chat__messages' }, [s.messagesInner]);
+  ctx.onTeardown(bindScrollIntent(ctx));
 
   s.statusEl = createEl('div', { class: 'chat__status', role: 'status' });
   s.switchWarnEl = createEl('div', { class: 'chat__status chat__switch-host', role: 'status', hidden: true });

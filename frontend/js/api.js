@@ -231,6 +231,12 @@ const ROUTES = {
   // managed storage inventory & safe pruning (/v1/admin/storage)
   adminGetStorage:   ['GET', () => '/v1/admin/storage'],
   adminPruneStorage: ['POST', () => '/v1/admin/storage/prune', true],
+
+  // loom opt-in weave persistence (/api/applets/loom/weaves)
+  listLoomWeaves:    ['GET', () => '/api/applets/loom/weaves'],
+  getLoomWeave:      ['GET', (id) => `/api/applets/loom/weaves/${encodeURIComponent(id)}`],
+  saveLoomWeave:     ['PUT', (id) => `/api/applets/loom/weaves/${encodeURIComponent(id)}`, true],
+  deleteLoomWeave:   ['DELETE', (id) => `/api/applets/loom/weaves/${encodeURIComponent(id)}`],
 };
 
 // A call's arguments are split by the builder's declared arity: path

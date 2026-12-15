@@ -124,12 +124,19 @@ class LogsStorageSummary(BaseModel):
     bytes: int
 
 
+class LoomStorageInfo(BaseModel):
+    filename: str
+    bytes: int
+    weave_count: int
+
+
 class StorageInventoryResponse(BaseModel):
     database: DatabaseStorageSummary
     voices: VoicesStorageSummary
     prefix_snapshots: SnapshotsStorageSummary
     research_artifacts: ResearchArtifactsSummary
     logs: LogsStorageSummary
+    loom_weaves: Optional[LoomStorageInfo] = Field(default=None)
     total_managed_bytes: int
 
 
@@ -338,6 +345,7 @@ async def get_storage_inventory(request: Request):
 
     def _scan_fs():
         from .applets.anatomy_api import get_anatomy_dir
+        from .applets.loom_api import get_loom_storage_summary
 
         fname, main_b, wal_b, shm_b = _database_file_sizes(db.path)
         voice_disk = scan_voice_disk_files()
@@ -345,6 +353,7 @@ async def get_storage_inventory(request: Request):
         eval_files, eval_bytes = _dir_file_stats(Path("data/steering_evals"))
         anat_files, anat_bytes = _dir_file_stats(get_anatomy_dir())
         log_files, log_bytes = _dir_file_stats(observability_log_dir(), recursive=False)
+        loom_info = get_loom_storage_summary()
         return (
             (fname, main_b, wal_b, shm_b),
             voice_disk,
@@ -352,6 +361,7 @@ async def get_storage_inventory(request: Request):
             (eval_files, eval_bytes),
             (anat_files, anat_bytes),
             (log_files, log_bytes),
+            loom_info,
         )
 
     (
@@ -361,6 +371,7 @@ async def get_storage_inventory(request: Request):
         (eval_files, eval_bytes),
         (anat_files, anat_bytes),
         (log_files, log_bytes),
+        loom_info,
     ) = await asyncio.to_thread(_scan_fs)
 
     db_total = main_b + wal_b + shm_b
@@ -438,13 +449,17 @@ async def get_storage_inventory(request: Request):
         bytes=log_bytes,
     )
 
+    loom_summary = LoomStorageInfo(**loom_info) if loom_info is not None else None
+    loom_bytes = loom_summary.bytes if loom_summary is not None else 0
+
     return StorageInventoryResponse(
         database=db_summary,
         voices=voices_summary,
         prefix_snapshots=snapshots_summary,
         research_artifacts=research_summary,
         logs=logs_summary,
-        total_managed_bytes=db_total + disk_bytes + snap_bytes + log_bytes,
+        loom_weaves=loom_summary,
+        total_managed_bytes=db_total + disk_bytes + snap_bytes + log_bytes + loom_bytes,
     )
 
 

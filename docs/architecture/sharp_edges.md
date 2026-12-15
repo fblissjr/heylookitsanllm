@@ -1345,12 +1345,27 @@ stranding the tail-follow and opening conversations thousands of px above
 their end; the layout it saved was one-time and desktop-only.) And only
 before the write is the measurement honest: measured after, one paint
 appending more than the slack (a code block, a table) reads as "the reader
-scrolled away" and strands the view for the rest of the generation. A cached
-flag fed by scroll events was tried and is wrong: pinning coalesces scroll
-events to a handful across a whole generation, so the flag goes stale exactly
-when the viewport changes under it, which on a phone is every keyboard open
-(the render suite resized mid-stream and was shown red against it; that
+scrolled away" and strands the view for the rest of the generation. A purely
+scroll-event-driven cached flag was tried and is wrong: pinning coalesces
+scroll events to a handful across a whole generation, so the flag goes stale
+exactly when the viewport changes under it, which on a phone is every keyboard
+open (the render suite resized mid-stream and was shown red against it; that
 check went with the suite in v2.0.281 and has not been ported).
+
+To stop iOS WebKit from fighting a reader trying to scroll up during 66 ms
+streaming paint ticks (where a 100 px slack and `scrollTop == pinnedTop`
+snapped the thread right back to the bottom before the swipe could clear the
+slack or commit scroll offsets), `bindScrollIntent` adds a passive
+input-intent detachment latch (`scrollTouchActive` + `scrollUserDetached`)
+layered in front of the layout check. Any active touch (`touchstart`..`touchend`/`touchcancel`)
+suspends auto-pinning immediately; pulling downward (`dy > 8 px`), upward wheel
+(`deltaY < 0`), or an upward `scrollTop` jump past `pinnedTop - 8 px` sets
+`scrollUserDetached` and clears `pinnedTop`, and only re-engages once the
+reader is no longer touching and returns within `24 px` of the bottom (or on a
+forced `scrollMessages(ctx, true)`). Because neither a keyboard open nor a
+viewport shrink fires touch/wheel or moves `scrollTop` upward, `pinnedTop`
+stays intact and `Math.abs(el.scrollTop - s.pinnedTop) < 2` still preserves
+mid-stream tail-following across viewport resizes.
 
 ### Scroll anchoring
 
