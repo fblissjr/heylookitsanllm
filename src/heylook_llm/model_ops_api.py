@@ -128,7 +128,7 @@ async def load_model(
     warm_vision: bool = False,
 ):
     router = request.app.state.router_instance
-    return await load_and_warm(router, model_id, warm, warm_vision=warm_vision)
+    return await load_and_warm(router, model_id, warm, warm_vision=warm_vision, request=request)
 
 
 def _synthetic_vision_data_url() -> str:
@@ -143,7 +143,14 @@ def _synthetic_vision_data_url() -> str:
     return f"data:image/png;base64,{b64}"
 
 
-async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = False):
+async def load_and_warm(
+    router,
+    model_id: str,
+    warm: bool,
+    warm_vision: bool = False,
+    *,
+    request: Optional[Request] = None,
+):
     """Returns the load result dict, or a 503 JSONResponse when the model
     is busy -- FastAPI passes a returned Response straight through, and
     both callers (`/v1/models/{id}/load`, admin `/reload`) return this
@@ -154,25 +161,20 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
     mc = router.app_config.get_model_config(model_id) if hasattr(router, "app_config") else None
     if mc is not None:
         from pathlib import Path
+        from heylook_llm.audio_api import get_audio_router, get_coreai_router
         from heylook_llm.audio_models import audio_info, is_coreai_audio
-        from heylook_llm.audio_router import AudioRouter, AudioWorkerError
+        from heylook_llm.audio_router import AudioWorkerError
         from heylook_llm.capabilities import config_dict
-        from heylook_llm.coreai_router import CoreAIRouter
         from heylook_llm.embedding_models import embedding_info, is_coreai_embedding
 
         cfg = config_dict(mc.config)
         ainfo = audio_info(mc.provider, cfg)
         if ainfo is not None:
-            if is_coreai_audio(ainfo):
-                worker_router = getattr(router, "coreai_router", None)
-                if worker_router is None:
-                    worker_router = CoreAIRouter()
-                    router.coreai_router = worker_router
-            else:
-                worker_router = getattr(router, "audio_router", None)
-                if worker_router is None:
-                    worker_router = AudioRouter()
-                    router.audio_router = worker_router
+            worker_router = (
+                get_coreai_router(request, router=router)
+                if is_coreai_audio(ainfo)
+                else get_audio_router(request, router=router)
+            )
             try:
                 return await worker_router.load_model(
                     model_id=model_id,
@@ -185,10 +187,7 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
 
         einfo = embedding_info(mc.provider, cfg)
         if is_coreai_embedding(einfo):
-            worker_router = getattr(router, "coreai_router", None)
-            if worker_router is None:
-                worker_router = CoreAIRouter()
-                router.coreai_router = worker_router
+            worker_router = get_coreai_router(request, router=router)
             try:
                 return await worker_router.load_model(
                     model_id=model_id,

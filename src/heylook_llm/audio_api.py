@@ -87,31 +87,37 @@ _ALLOWED_WAV_MIMES = frozenset({
 })
 
 
-def get_audio_router(request: Request) -> AudioRouter:
-    router = getattr(request.app.state, "router_instance", None)
+def get_audio_router(request: Optional[Request] = None, *, router=None) -> AudioRouter:
+    app_state = getattr(getattr(request, "app", None), "state", None) if request is not None else None
+    if router is None and app_state is not None:
+        router = getattr(app_state, "router_instance", None)
     audio_router = (
-        getattr(request.app.state, "audio_router", None)
+        (getattr(app_state, "audio_router", None) if app_state is not None else None)
         or (getattr(router, "audio_router", None) if router is not None else None)
     )
     if audio_router is None:
         audio_router = AudioRouter()
-    request.app.state.audio_router = audio_router
+    if app_state is not None:
+        app_state.audio_router = audio_router
     if router is not None and getattr(router, "audio_router", None) is not audio_router:
         router.audio_router = audio_router
     return audio_router
 
 
-def get_coreai_router(request: Request) -> CoreAIRouter:
-    router = getattr(request.app.state, "router_instance", None)
+def get_coreai_router(request: Optional[Request] = None, *, router=None) -> CoreAIRouter:
+    app_state = getattr(getattr(request, "app", None), "state", None) if request is not None else None
+    if router is None and app_state is not None:
+        router = getattr(app_state, "router_instance", None)
     coreai_router = (
-        getattr(request.app.state, "coreai_router", None)
+        (getattr(app_state, "coreai_router", None) if app_state is not None else None)
         or (getattr(router, "coreai_router", None) if router is not None else None)
     )
     if coreai_router is None:
         coreai_router = CoreAIRouter()
         if router is not None and getattr(router, "app_config", None) is not None:
             coreai_router.sync_registered_models(collect_coreai_models_from_config(router.app_config))
-    request.app.state.coreai_router = coreai_router
+    if app_state is not None:
+        app_state.coreai_router = coreai_router
     if router is not None and getattr(router, "coreai_router", None) is not coreai_router:
         router.coreai_router = coreai_router
     return coreai_router

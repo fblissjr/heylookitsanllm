@@ -12,7 +12,6 @@
 //   full replaceChildren() is expected -- row counts change with the range.
 
 import { createApplet } from '../../core/applet.js';
-import { server } from '../../core/server.js';
 import { armedConfirm, causeWords, createEl, debounce, formatBytes, formatTokens } from '../../js/utils.js';
 import { api, hasActiveSession, logoutSession } from '../../js/api.js';
 
@@ -30,7 +29,7 @@ export default createApplet({
 
     buildSkeleton(ctx);
     renderWarnings(ctx);
-    ctx.onTeardown(server.on('warnings', () => renderWarnings(ctx)));
+    ctx.onTeardown(ctx.server.on('warnings', () => renderWarnings(ctx)));
     // No sampler/page settings here -- register so the drawer hides the sampler panel.
     ctx.onTeardown(ctx.shell.registerDrawer({ samplers: 'hidden' }));
 
@@ -221,6 +220,9 @@ function buildSkeleton(ctx) {
   s.storageResearchEl = createEl('span', { class: 'perf-row__value' }, ['--']);
   s.storageResearchRow = sysRow('Research artifacts', s.storageResearchEl);
   s.storageResearchRow.hidden = true;
+  s.storageLoomEl = createEl('span', { class: 'perf-row__value' }, ['--']);
+  s.storageLoomRow = sysRow('Loom weaves', s.storageLoomEl);
+  s.storageLoomRow.hidden = true;
   s.storageStatusEl = createEl('div', { class: 'small muted perf__storage-status', role: 'status' }, ['']);
 
   s.storageDryRunBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Dry-run prune']);
@@ -241,6 +243,7 @@ function buildSkeleton(ctx) {
       sysRow('Voices', s.storageVoicesEl),
       sysRow('Prefix snapshots', s.storageSnapshotsEl),
       sysRow('Logs', s.storageLogsEl),
+      s.storageLoomRow,
       s.storageResearchRow,
     ]),
     s.storageStatusEl,
@@ -266,7 +269,7 @@ function setError(ctx, text) {
 function renderWarnings(ctx) {
   const el = ctx.state.warningsEl;
   if (!el) return;
-  const list = server.warnings;
+  const list = ctx.server.warnings;
   if (!list.length) {
     el.replaceChildren();
     el.hidden = true;
@@ -682,6 +685,13 @@ function renderStorage(ctx, data) {
 
   const logs = data.logs ?? {};
   s.storageLogsEl.textContent = `${logs.observability_level ?? 'off'} · ${logs.files ?? 0} files (${formatBytes(logs.bytes ?? 0)})`;
+
+  const loom = data.loom_weaves ?? null;
+  s.storageLoomRow.hidden = !loom;
+  if (loom) {
+    const count = loom.weave_count ?? 0;
+    s.storageLoomEl.textContent = `${count} ${count === 1 ? 'weave' : 'weaves'} (${formatBytes(loom.bytes ?? 0)})`;
+  }
 
   const res = data.research_artifacts ?? {};
   const evals = res.steering_evals ?? { files: 0, bytes: 0 };

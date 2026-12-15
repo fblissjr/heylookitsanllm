@@ -325,14 +325,16 @@ def resolve_effective_sampling_trace(
             import logging
             if check_depth(merged['reasoning_effort'], thinking) is None:
                 logging.debug("stored reasoning_effort not sent: %s", why)
+                drop_reason = "thinking_disabled"
             else:
                 logging.warning("stored reasoning_effort not sent: %s", why)
+                drop_reason = "unsupported_depth"
             prev_source = sources.pop('reasoning_effort', 'model')
             merged.pop('reasoning_effort')
             dropped.append({
                 "key": "reasoning_effort",
                 "source": prev_source,
-                "reason": why,
+                "reason": drop_reason,
             })
     return SamplingTrace(values=merged, sources=sources, dropped=tuple(dropped))
 
@@ -384,6 +386,7 @@ def sampler_defaults_and_sources(
     *,
     thinking_capable: bool,
     vendor: dict | None = None,
+    thinking: dict | None = None,
     thinking_budget_capable: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Every sampler key's unset answer AND its winning cascade layer, from ONE pass."""
@@ -392,6 +395,7 @@ def sampler_defaults_and_sources(
         model_config,
         vendor,
         thinking_capable=thinking_capable,
+        thinking=thinking,
         thinking_budget_capable=thinking_budget_capable,
     )
     defaults = {k: trace.values[k] for k in REQUEST_SAMPLER_FIELDS if k in trace.values}
@@ -401,12 +405,14 @@ def sampler_defaults_and_sources(
 
 def sampler_defaults(model_config: dict, *, thinking_capable: bool,
                      vendor: dict | None = None,
+                     thinking: dict | None = None,
                      thinking_budget_capable: bool | None = None) -> dict[str, Any]:
     """What EVERY sampler key resolves to when a request says nothing."""
     defaults, _ = sampler_defaults_and_sources(
         model_config,
         thinking_capable=thinking_capable,
         vendor=vendor,
+        thinking=thinking,
         thinking_budget_capable=thinking_budget_capable,
     )
     return defaults

@@ -325,13 +325,17 @@ def _has_yaml_frontmatter(text: str) -> bool:
     return norm.startswith("---\n") and ("\n---\n" in norm[4:] or norm[4:].endswith("\n---"))
 
 
-def _frontmatter_declares_params(text: str) -> bool:
+def _frontmatter_declares_key(text: str, key: str) -> bool:
     norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not norm.startswith("---\n"):
         return False
     end = norm.find("\n---\n", 4)
     header = norm[4:end] if end != -1 else (norm[4:-4] if norm[4:].endswith("\n---") else "")
-    return bool(re.search(r"(?m)^params\s*:", header))
+    return bool(re.search(rf"(?m)^{re.escape(key)}\s*:", header))
+
+
+def _frontmatter_declares_params(text: str) -> bool:
+    return _frontmatter_declares_key(text, "params")
 
 
 def _read_fenced_block(raw_text: str, index: int, *, label: str) -> str:
@@ -422,7 +426,7 @@ def _load_manifest_entries(
             file_prompt_mode = rec.prompt_mode
             file_system_media = rec.system_media
             file_composition = rec.composition
-            file_tags = rec.tags or None
+            file_tags = rec.tags
             source_kind = "json"
         elif _has_yaml_frontmatter(raw_text):
             rec = parse_preset_markdown(raw_text, fallback_name=raw_name, validate_params=True)
@@ -432,8 +436,16 @@ def _load_manifest_entries(
             file_external_key = rec.external_key
             file_prompt_mode = rec.prompt_mode
             file_system_media = rec.system_media
-            file_composition = rec.composition
-            file_tags = rec.tags or None
+            file_composition = (
+                ()
+                if (rec.composition is None and _frontmatter_declares_key(raw_text, "composition"))
+                else rec.composition
+            )
+            file_tags = (
+                rec.tags
+                if (_frontmatter_declares_key(raw_text, "tags") or rec.tags)
+                else None
+            )
             source_kind = "frontmatter_md"
         else:
             prompt_text = normalize_prompt(raw_text.strip())
@@ -465,11 +477,11 @@ def _load_manifest_entries(
             if "prompt_mode" in item
             else file_prompt_mode
         )
-        eff_composition = (
-            normalize_composition(item.get("composition"))
-            if "composition" in item
-            else file_composition
-        )
+        if "composition" in item:
+            norm_comp = normalize_composition(item.get("composition"))
+            eff_composition = () if norm_comp is None else norm_comp
+        else:
+            eff_composition = file_composition
         eff_tags = (
             normalize_tags(item.get("tags"))
             if "tags" in item
@@ -544,7 +556,7 @@ def _load_direct_file_entries(
                         prompt_mode=rec.prompt_mode,
                         system_media=rec.system_media,
                         composition=rec.composition,
-                        tags=rec.tags or None,
+                        tags=rec.tags,
                     )
                 )
             continue
@@ -554,6 +566,8 @@ def _load_direct_file_entries(
             rec = load_presets_from_paths([f], validate_params=True)[0]
             has_fm = False
             has_explicit = True
+            direct_comp = rec.composition
+            direct_tags: tuple[str, ...] | None = rec.tags
         else:
             try:
                 raw_text = f.read_text(encoding="utf-8")
@@ -562,6 +576,16 @@ def _load_direct_file_entries(
             has_fm = _has_yaml_frontmatter(raw_text)
             rec = parse_preset_markdown(raw_text, fallback_name=f.stem, validate_params=True)
             has_explicit = bool((has_fm and _frontmatter_declares_params(raw_text)) or rec.params)
+            direct_comp = (
+                ()
+                if (has_fm and rec.composition is None and _frontmatter_declares_key(raw_text, "composition"))
+                else rec.composition
+            )
+            direct_tags = (
+                rec.tags
+                if (has_fm and (_frontmatter_declares_key(raw_text, "tags") or rec.tags))
+                else None
+            )
         prompt_text = apply_insert_rules(rec.system_prompt, insert_rules, strict=insert_strict)
         group = f.parent.name if path.is_dir() and f.parent != path else ""
         entries.append(
@@ -579,8 +603,8 @@ def _load_direct_file_entries(
                 external_key=rec.external_key,
                 prompt_mode=rec.prompt_mode,
                 system_media=rec.system_media,
-                composition=rec.composition,
-                tags=rec.tags or None,
+                composition=direct_comp,
+                tags=direct_tags,
             )
         )
     return entries

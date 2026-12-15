@@ -2273,7 +2273,7 @@ def bind_qwen3_tts_runtime(
         prepared: dict[str, Any],
         text: str,
         language: str,
-    ) -> tuple[Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any]:
         cfg = model.config.talker_config
         target_chat = f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
         target_ids = mx.array(model.tokenizer.encode(target_chat))[None, :]

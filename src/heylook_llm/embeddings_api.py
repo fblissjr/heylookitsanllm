@@ -92,17 +92,10 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
     # CoreAI ANE embeddings run in the isolated, non-evicting CoreAIRouter
     # subprocess -- never touching ModelRouter's LRU cache or GenerationGate.
     if is_coreai_embedding(info):
+        from .audio_api import get_coreai_router
         from .audio_router import AudioWorkerError
-        from .coreai_router import CoreAIRouter
 
-        coreai_router = (
-            getattr(request.app.state, "coreai_router", None)
-            or getattr(router, "coreai_router", None)
-        )
-        if coreai_router is None:
-            coreai_router = CoreAIRouter()
-            request.app.state.coreai_router = coreai_router
-            router.coreai_router = coreai_router
+        coreai_router = get_coreai_router(request)
         abort.set_abort_callback(lambda: coreai_router.cancel_request_sync(request_id))
         model_path = str(Path(str(cfg["model_path"])).expanduser())
         payload = body.model_dump(exclude_none=True)

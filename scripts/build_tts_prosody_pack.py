@@ -520,16 +520,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     donor_dir = resolve_tts_model_dir(args.donor) if args.donor else None
 
     result: dict[str, Any] = {}
-    did_action = False
 
     if args.extract_speaker_encoder:
-        did_action = True
         result["extract_speaker_encoder"] = extract_speaker_encoder_sidecar(
             model_dir, donor_dir=donor_dir, overwrite=args.overwrite
         )
 
     if args.build_prosody_pack:
-        did_action = True
         custom_prompts = None
         if args.axes_json:
             custom_prompts = json.loads(Path(args.axes_json).expanduser().read_text(encoding="utf-8"))

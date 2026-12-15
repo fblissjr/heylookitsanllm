@@ -91,7 +91,7 @@ export function mountDrawer({ triggerBtn = null } = {}) {
   // event so page-level Escape actions (like Chat stop-generation) do not run.
   document.addEventListener('keydown', (e) => {
     if (isOpen && e.key === 'Escape') {
-      if (document.querySelector('.sysprompt-sheet[open], .preset-picker-dialog[open]')) return;
+      if (hasNestedOpenDialog()) return;
       e.preventDefault();
       closeSettings();
     }
@@ -127,8 +127,15 @@ export function requestRebuild({ force = false } = {}) {
   render();
 }
 
+function hasNestedOpenDialog() {
+  for (const dlg of document.querySelectorAll('dialog[open]')) {
+    if (dlg !== dialogEl) return true;
+  }
+  return false;
+}
+
 function isEditingInDrawer() {
-  if (document.querySelector('.sysprompt-sheet[open], .preset-picker-dialog[open]')) return true;
+  if (hasNestedOpenDialog()) return true;
   const el = document.activeElement;
   return Boolean(el && bodyEl?.contains(el) && el.matches?.('input, textarea, select, [contenteditable]'));
 }

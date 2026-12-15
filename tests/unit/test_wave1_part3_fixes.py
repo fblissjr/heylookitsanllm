@@ -560,3 +560,93 @@ def test_ram_fit_shard_isolation_and_telemetry_and_monitoring_and_conv_db(tmp_pa
             await conn.close()
 
     asyncio.run(_run_db_checks())
+
+
+@pytest.mark.unit
+def test_pass1_tracked_stream_gc_telemetry_type_preset_slash_and_empty_clear(tmp_path: Path):
+    import gc
+    from heylook_llm import db
+    from heylook_llm.preset_api import preset_router
+    from heylook_llm.preset_sync import load_sync_entries, plan_preset_sync
+    from heylook_llm.providers.abort import AbortEvent
+    from heylook_llm.request_registry import tracked_stream
+    from heylook_llm.telemetry_api import telemetry_router
+
+    # 1. _TrackedAsyncStream.__del__ signals abort_event when GC'd unclosed
+    async def _never_iterated():
+        yield b"x"
+
+    abort = AbortEvent()
+    ts = tracked_stream(_never_iterated(), "gc-abort-1", abort)
+    del ts
+    gc.collect()
+    assert abort.is_set()
+
+    # 2. telemetry_api validates non-string event 'type' -> 422 and caps lengths to 128
+    t_app = FastAPI()
+    t_app.include_router(telemetry_router)
+    t_client = TestClient(t_app)
+    assert t_client.post("/v1/telemetry/events", json={"events": [{"type": 123}]}).status_code == 422
+    long_key = "k" * 200
+    long_type = "t" * 200
+    captured: list[tuple[str, dict]] = []
+    with patch(
+        "heylook_llm.telemetry_api.observability.record_event",
+        side_effect=lambda ev_type, **kw: captured.append((ev_type, kw["fields"])),
+    ):
+        resp = t_client.post(
+            "/v1/telemetry/events",
+            json={"events": [{"type": long_type, long_key: "v"}]},
+        )
+    assert resp.status_code == 200
+    assert len(captured[0][0]) == 128
+    assert all(len(k) <= 128 for k in captured[0][1])
+
+    # 3. preset_sync preserves explicit empty tags: [] and composition: [] so sync can clear them
+    md = tmp_path / "clear.md"
+    md.write_text("---\nname: ClearMe\ntags: []\ncomposition: []\n---\nBody.\n", encoding="utf-8")
+    entries = load_sync_entries([md])
+    assert entries[0].tags == ()
+    assert entries[0].composition == ()
+    actions = plan_preset_sync(
+        entries,
+        [{
+            "id": "p1",
+            "name": "ClearMe",
+            "system_prompt": "Body.",
+            "params": {},
+            "tags": ["old"],
+            "composition": ["other"],
+        }],
+        overwrite=True,
+    )
+    assert actions[0].action == "update"
+    assert actions[0].new_tags == ()
+    assert actions[0].new_composition is None
+
+    # 4. preset_api {preset_id:path} routes slash-containing external_key on PUT/DELETE/snapshot
+    async def _run_preset_routes():
+        conn = await db.get_connection(path=tmp_path / "presets.db")
+        try:
+            app = FastAPI()
+            app.state.db = conn
+            app.include_router(preset_router)
+            client = TestClient(app)
+            created = client.post(
+                "/v1/presets",
+                json={"name": "SlashPreset", "system_prompt": "Hi", "external_key": "ns/item"},
+            )
+            assert created.status_code == 201
+            upd = client.put("/v1/presets/ns/item", json={"system_prompt": "Updated"})
+            assert upd.status_code == 200
+            assert upd.json()["system_prompt"] == "Updated"
+            snap_del = client.delete("/v1/presets/ns/item/snapshot")
+            assert snap_del.status_code == 200
+            assert snap_del.json()["preset_id"] == created.json()["id"]
+            deleted = client.delete("/v1/presets/ns/item")
+            assert deleted.status_code == 200
+            assert deleted.json()["id"] == created.json()["id"]
+        finally:
+            await conn.close()
+
+    asyncio.run(_run_preset_routes())

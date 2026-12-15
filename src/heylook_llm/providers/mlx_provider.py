@@ -2051,14 +2051,22 @@ class MLXProvider(BaseProvider):
         if self._vendor_sampling is None:
             self._vendor_sampling = load_vendor_sampling(self.config.get('model_path', ''))
 
+        tinfo = getattr(self, "_template_info", None)
+        tinfo_tmpl = getattr(tinfo, "chat_template", None)
+        thinking_budget_capable = (
+            bool(self.thinking_capable and thinking_budget_markers(tinfo) is not None)
+            if tinfo_tmpl
+            else None
+        )
         trace = resolve_effective_sampling_trace(
             request, self.config, vendor=self._vendor_sampling,
             thinking_capable=self.thinking_capable,
-            thinking=detect_thinking(getattr(getattr(self, "_template_info", None),
-                                             "chat_template", None)))
+            thinking=detect_thinking(tinfo_tmpl),
+            thinking_budget_capable=thinking_budget_capable)
         merged_config = dict(trace.values)
         sampling_values = dict(trace.values)
         sampling_sources = dict(trace.sources)
+        dropped = list(trace.dropped)
 
         for key in MLX_RUNTIME_DEFAULT_FIELDS:
             if key not in merged_config and key in self.config:
@@ -2069,10 +2077,55 @@ class MLXProvider(BaseProvider):
             sampling_values["max_tokens"] = 0
             sampling_sources["max_tokens"] = "request"
 
+        if self.is_diffusion:
+            # Diffusion models only honor temperature/max_tokens when explicitly
+            # requested, plus thinking controls from the template trace.
+            kept_values: dict[str, Any] = {}
+            kept_sources: dict[str, str] = {}
+            for key in ("enable_thinking", "reasoning_effort"):
+                if key in sampling_values:
+                    kept_values[key] = sampling_values[key]
+                    if key in sampling_sources:
+                        kept_sources[key] = sampling_sources[key]
+            if request.temperature is not None and "temperature" in sampling_values:
+                kept_values["temperature"] = sampling_values["temperature"]
+                kept_sources["temperature"] = sampling_sources.get("temperature", "request")
+            if request.warm_only:
+                kept_values["max_tokens"] = 0
+                kept_sources["max_tokens"] = "request"
+            elif request.max_tokens is not None and "max_tokens" in sampling_values:
+                kept_values["max_tokens"] = sampling_values["max_tokens"]
+                kept_sources["max_tokens"] = sampling_sources.get("max_tokens", "request")
+            for key, src in sampling_sources.items():
+                if key not in kept_values and src in ("model", "request"):
+                    dropped.append({
+                        "key": key,
+                        "source": src,
+                        "reason": "unsupported_capability",
+                    })
+            sampling_values = kept_values
+            sampling_sources = kept_sources
+        elif "thinking_budget_tokens" in sampling_values:
+            budget_inactive_reason = None
+            if thinking_budget_capable is False:
+                budget_inactive_reason = "unsupported_capability"
+            elif not bool(merged_config.get("enable_thinking")):
+                budget_inactive_reason = "thinking_disabled"
+            if budget_inactive_reason is not None:
+                # Keep merged_config["thinking_budget_tokens"] intact so
+                # channel-hop 400 guards still fire; only remove from receipt.
+                prev_source = sampling_sources.pop("thinking_budget_tokens", "request")
+                sampling_values.pop("thinking_budget_tokens", None)
+                dropped.append({
+                    "key": "thinking_budget_tokens",
+                    "source": prev_source,
+                    "reason": budget_inactive_reason,
+                })
+
         return merged_config, SamplingReport(
             values=sampling_values,
             sources=sampling_sources,
-            dropped=trace.dropped,
+            dropped=tuple(dropped),
         )
 
     def _apply_model_defaults(self, request: ChatRequest) -> dict:

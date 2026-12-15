@@ -248,3 +248,31 @@ test('createServerStore tracks and emits boot warnings for #/perf visibility', (
   assert.deepEqual(store.warnings, []);
   assert.deepEqual(seen, [['preset-schema'], []]);
 });
+
+test('toMessagesParams export and Loom sanitizeParamsForModel honor depthOffered and budget.enforced', async () => {
+  const { toMessagesParams } = await import('../../frontend/js/settings.js');
+  const { sanitizeParamsForModel } = await import('../../frontend/applets/loom/substrates.js');
+
+  assert.deepEqual(toMessagesParams({ temperature: 0.7, enable_thinking: true, thinking_budget_tokens: 256 }), {
+    temperature: 0.7,
+    thinking: { budget_tokens: 256, type: 'enabled' },
+  });
+
+  const modelRow = {
+    id: 'm1',
+    capabilities: ['chat', 'thinking', 'reasoning_effort', 'thinking_budget'],
+    engine: {
+      thinking: {
+        depth: { values: ['low', 'high'], off: [], aliases: {}, unknown: 'reject' },
+        budget: { enforced: false },
+      },
+    },
+  };
+  const { params } = sanitizeParamsForModel(
+    { temperature: 9.9, reasoning_effort: 'bogus', thinking_budget_tokens: 512 },
+    modelRow,
+  );
+  assert.equal(params.temperature, 2.0);
+  assert.equal(params.reasoning_effort, undefined);
+  assert.equal(params.thinking, undefined);
+});

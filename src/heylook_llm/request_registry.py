@@ -256,6 +256,11 @@ class _TrackedAsyncStream:
             self._release()
 
     def __del__(self) -> None:
+        if not self._closed:
+            try:
+                self._abort_event.set()
+            except Exception:
+                pass
         self._release()
 
 

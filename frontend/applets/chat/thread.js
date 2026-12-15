@@ -10,6 +10,7 @@ import {
   wireElementDropFiles,
 } from '../../js/clipboard-media.js';
 import { formatDecodingStats } from '../../js/engine.js';
+import { PARAM_META } from '../../js/settings.js';
 import { paintPromptPreview, paintPromptPreviewError } from '../../js/prompt-preview.js';
 import { speakChatMessage } from './voice.js';
 import {
@@ -131,9 +132,15 @@ export function renderMessages(ctx) {
           if (changedElsewhere) {
             ctx.chat.showStatus('This message changed elsewhere — your local draft was kept.');
           }
-        } else if (cached.node.querySelector('details.thinking')?.open) {
-          const nextThinking = node.querySelector('details.thinking');
-          if (nextThinking) nextThinking.open = true;
+        } else {
+          if (cached.node.querySelector('details.thinking')?.open) {
+            const nextThinking = node.querySelector('details.thinking');
+            if (nextThinking) nextThinking.open = true;
+          }
+          if (cached.node.querySelector('details.message-stats-details')?.open) {
+            const nextStats = node.querySelector('details.message-stats-details');
+            if (nextStats) nextStats.open = true;
+          }
         }
         cached.node.__cleanupEdit?.();
         if (!editing) cached.node.__revokeStaged?.();
@@ -215,22 +222,7 @@ function buildSamplingReceiptEl(sampling) {
   const values = sampling?.values;
   const sources = sampling?.sources ?? {};
   const dropped = Array.isArray(sampling?.dropped) ? sampling.dropped : [];
-  const preferredOrder = [
-    'enable_thinking',
-    'reasoning_effort',
-    'thinking_budget_tokens',
-    'temperature',
-    'top_p',
-    'top_k',
-    'min_p',
-    'max_tokens',
-    'repetition_penalty',
-    'repetition_context_size',
-    'presence_penalty',
-    'loop_contrast',
-    'layer_contrast',
-    'seed',
-  ];
+  const preferredOrder = Object.keys(PARAM_META);
   const keys = Object.keys(values ?? {});
   const ordered = [
     ...preferredOrder.filter((k) => keys.includes(k)),

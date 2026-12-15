@@ -624,7 +624,7 @@ class TestPayload:
          {"temperature": 0.1, "repeat_penalty": 1.3, "max_tokens": 64, "seed": 7,
           "presence_penalty": 1.5, "top_k": 20},
          ("repetition_penalty", "reasoning_budget_tokens")),
-        ({}, dict(thinking_budget_tokens=128), {"reasoning_budget_tokens": 128}, ()),
+        ({"supports_thinking": True}, dict(thinking_budget_tokens=128), {"reasoning_budget_tokens": 128}, ()),
         ({"max_tokens": 8000}, {}, {"max_tokens": 8000}, ()),
         ({"max_tokens": 8000}, {"max_tokens": 64}, {"max_tokens": 64}, ()),
         ({"presence_penalty": 1.5}, {"enable_thinking": True}, {"presence_penalty": 1.5}, ()),

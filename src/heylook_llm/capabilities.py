@@ -537,8 +537,10 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
         vendor = dict(_vendor_sampling_pairs(
             model_config.provider, str(resolved["model_path"]))) or None
     thinking_budget_capable = "thinking_budget" in capabilities
+    engine = describe(model_config, router)
     defaults, all_sources = sampler_defaults_and_sources(
         resolved, thinking_capable="thinking" in capabilities, vendor=vendor,
+        thinking=engine.thinking,
         thinking_budget_capable=thinking_budget_capable)
     sources = {k: v for k, v in all_sources.items() if k != "enable_thinking"}
     return ModelFacts(
@@ -548,14 +550,16 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
         sampler_defaults=defaults,
         sampler_sources=sources,
         engine=_engine_with_sampler_answers(
-            describe(model_config, router), defaults, resolved,
+            engine, defaults, resolved,
             thinking_capable="thinking" in capabilities, vendor=vendor,
+            thinking=engine.thinking,
             thinking_budget_capable=thinking_budget_capable),
     )
 
 
 def _engine_with_sampler_answers(engine, defaults: dict, resolved: dict, *,
                                  thinking_capable: bool, vendor,
+                                 thinking: dict | None = None,
                                  thinking_budget_capable: bool | None = None):
     """The engine's settings, with every sampler key carrying the CASCADE's
     answer rather than a second derivation.
@@ -574,6 +578,7 @@ def _engine_with_sampler_answers(engine, defaults: dict, resolved: dict, *,
     unstored = sampler_defaults(
         {k: v for k, v in resolved.items() if k not in stored},
         thinking_capable=thinking_capable, vendor=vendor,
+        thinking=thinking,
         thinking_budget_capable=thinking_budget_capable) if stored else defaults
     cascade = ("the sampling cascade: this model's stored value, else its own "
                "vendor defaults, else heylook's floor")

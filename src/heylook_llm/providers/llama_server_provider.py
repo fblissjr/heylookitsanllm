@@ -1904,7 +1904,8 @@ class LlamaServerProvider(BaseProvider):
         trace = resolve_effective_sampling_trace(
             request, self.config, vendor=self._vendor_defaults(),
             thinking_capable=self.thinking_capable,
-            thinking=self.thinking_controls)
+            thinking=self.thinking_controls,
+            thinking_budget_capable=self.thinking_capable)
         merged = trace.values
 
         loop_contrast = merged.get("loop_contrast")
@@ -2033,10 +2034,30 @@ class LlamaServerProvider(BaseProvider):
         }
         s_vals = {k: v for k, v in trace.values.items() if k in sent_keys}
         s_srcs = {k: trace.sources[k] for k in s_vals if k in trace.sources}
+        dropped = list(trace.dropped)
+        if merged.get("thinking_budget_tokens") is not None:
+            budget_inactive_reason = None
+            if not self.thinking_capable:
+                budget_inactive_reason = "unsupported_capability"
+            elif not bool(enable_thinking) and not request.resumes_thinking():
+                budget_inactive_reason = "thinking_disabled"
+            if budget_inactive_reason is not None:
+                payload.pop("reasoning_budget_tokens", None)
+                if "thinking_budget_tokens" in s_vals:
+                    prev_source = s_srcs.pop("thinking_budget_tokens", "request")
+                    s_vals.pop("thinking_budget_tokens", None)
+                    dropped.append({
+                        "key": "thinking_budget_tokens",
+                        "source": prev_source,
+                        "reason": budget_inactive_reason,
+                    })
+        if s_vals.get("reasoning_effort") == "":
+            s_vals.pop("reasoning_effort", None)
+            s_srcs.pop("reasoning_effort", None)
         if request.warm_only:
             s_vals["max_tokens"] = 0
             s_srcs["max_tokens"] = "request"
-        return payload, SamplingReport(values=s_vals, sources=s_srcs, dropped=trace.dropped)
+        return payload, SamplingReport(values=s_vals, sources=s_srcs, dropped=tuple(dropped))
 
     def _build_payload(self, request: ChatRequest) -> dict:
         return self._build_payload_with_sampling(request)[0]

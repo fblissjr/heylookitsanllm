@@ -746,14 +746,14 @@ class CoreAIRouter:
                 self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         return resp
 
-    def _unload_sync(self, model_id: Optional[str]) -> tuple[list[str], Optional[str], bool]:
+    def _unload_sync(self, model_id: Optional[str]) -> list[str]:
         """Serialized, drain-aware unload (runs off the event loop)."""
         with self._spawn_lock:
             with self._lock:
                 if not self._loaded_models:
-                    return [], None, False
+                    return []
                 if model_id is not None and model_id not in self._loaded_models:
-                    return [], None, False
+                    return []
                 stop_whole_worker = model_id is None or len(self._loaded_models) <= 1
 
             with self._inflight_cv:
@@ -780,12 +780,12 @@ class CoreAIRouter:
             unloaded: list[str] = []
             with self._lock:
                 if not self._loaded_models:
-                    return [], None, False
+                    return []
                 if model_id is None:
                     unloaded = list(self._loaded_models.keys())
                     stale = self._detach_locked()
                 elif model_id not in self._loaded_models:
-                    return [], None, False
+                    return []
                 elif len(self._loaded_models) <= 1:
                     unloaded = [model_id]
                     stale = self._detach_locked()
@@ -796,26 +796,22 @@ class CoreAIRouter:
                     self._loaded_models.pop(model_id, None)
             if unloaded:
                 self._stop_detached(*stale)
-                return unloaded, None, False
-            return [model_id], base_url, should_unload_remote
+                return unloaded
+            if should_unload_remote and base_url is not None and model_id is not None:
+                encoded_id = urllib.parse.quote(model_id, safe="")
+                try:
+                    self._http_json(
+                        "POST",
+                        f"{base_url}/v1/admin/models/{encoded_id}/unload",
+                        None,
+                        timeout_s=15.0,
+                    )
+                except Exception as exc:
+                    logger.debug("[COREAI] Per-model unload for '%s' ignored: %s", model_id, exc)
+            return [model_id] if model_id is not None else []
 
     async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
-        unloaded, base_url, should_unload_remote = await asyncio.to_thread(
-            self._unload_sync, model_id
-        )
-        if should_unload_remote and base_url is not None and model_id is not None:
-            encoded_id = urllib.parse.quote(model_id, safe="")
-            try:
-                await asyncio.to_thread(
-                    self._http_json,
-                    "POST",
-                    f"{base_url}/v1/admin/models/{encoded_id}/unload",
-                    None,
-                    timeout_s=15.0,
-                )
-            except Exception as exc:
-                logger.debug("[COREAI] Per-model unload for '%s' ignored: %s", model_id, exc)
-        return unloaded
+        return await asyncio.to_thread(self._unload_sync, model_id)
 
     async def transcribe(
         self,

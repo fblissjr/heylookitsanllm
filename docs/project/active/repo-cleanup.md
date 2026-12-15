@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; `api_contract.md` split & plugin sync deferred behind `preset-schema-and-receipts`; Wave 3 & Wave 5 next)
+- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; reshaped into **Passes 1–4** after 4-agent verification & architecture review; **Pass 1 complete (`v2.0.459`)**; Passes 2–4 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -130,22 +130,61 @@ Done means:
 
 ---
 
-## Wave 3 — High-Leverage Deduplication
+## Reshaped 4-Pass Execution Plan (Post 4-Agent Verification & Architecture Review)
 
-- [ ] **Consolidate speculative verify `_walk()` (~645 LOC triplicated) & draft sampling (4×)** across `speculative_session.py`, `dflash_runtime.py`, `mlx_vlm_patches.py`, and `gemma4_runtime.py` into one shared module (permanently fixes `RequestRNG` & `_heylook_sparse_spec_probs_checked` drift).
-- [ ] **Hoist shared request prep out of `vlm_engine.py` vs `b1_runner.py`** (media detection, vision-feature cache prep, `drafting_blocker_info`, `end_thinking` tracking).
-- [ ] **Deduplicate backend boilerplate:**
-  - Shared subprocess supervision helper for `audio_router.py` & `coreai_router.py` (~120 LOC).
-  - Parameterize `mlx_overlay.py` paired MLX/Python overlay helpers (~250 LOC).
-  - Single `get_audio_router` / `get_coreai_router` helper across `audio_api`, `embeddings_api`, `model_ops_api`.
-  - Unify `audio_runtime.py` streaming decode loop & LRU cache; unify `RequestEvent` logging across `messages_api` & `conversation_generate_api`; return typed `PresetDiff` from `preset_io.diff_preset`.
-  - Fix "Derive, don't copy" violations: `router._identity` -> `model_registry.path_identity`, `monitoring_api.valid_ranges`, `ram_fit._SHARD_RE` -> `SPLIT_RE`, `host_check` headers -> `auth`, `model_importer` `"embedding_gemma2"`, `schema/audio` bounds, `template_info` -> `LlamaServerProvider` layering inversion.
-- [ ] **Deduplicate frontend primitives** `[coord: frontend-refactor]`:
-  - [x] Extract `wireDialogLightDismiss(dialog)` into `frontend/js/utils.js` (`v2.0.451` — replaced copies in `hotkeys.js`, `preset-bar.js`, `presets/index.js`, `anatomy/index.js`, `embeddings/index.js`).
-  - [ ] Route `frontend/js/preset-assist.js` through `parseSseStream` (`js/streaming.js`).
-  - [ ] Share `PRESET_KIND_LABELS`/`derivePresetKind` (`v2.0.451` — done in `preset-io.js`) + remaining form/knob/system-media builder across `preset-bar.js`, `prompt-section.js`, and `presets/index.js`; align Loom `sanitizeLoomParams` with `js/settings.js`.
+### Pass 1 — Surgical Bug & Regression Sweep (`v2.0.459` — Complete)
+- [x] **Sampling receipt & cascade truthfulness** (`samplers.py`, `capabilities.py`, `mlx_provider.py`, `llama_server_provider.py`): short enum `dropped[].reason` (`"thinking_disabled"` / `"unsupported_depth"` / `"unsupported_capability"`), thread `thinking` through `sampler_defaults_and_sources`/`capabilities.py`, pass `thinking_budget_capable` on MLX/GGUF, constrain MLX diffusion `SamplingReport`, drop inactive `thinking_budget_tokens` and empty `reasoning_effort` from receipts/payloads.
+- [x] **Backend lifecycle, API, preset & CLI fixes**:
+  - `coreai_router.py`: move per-model unload HTTP call inside `_unload_sync` under `_spawn_lock`.
+  - `embeddings_api.py`, `model_ops_api.py`: use `get_coreai_router` / `get_audio_router` from `audio_api.py` (no duplicate routers).
+  - `request_registry.py`: `_TrackedAsyncStream.__del__` signals `_abort_event.set()` before `_release()`.
+  - `cli.py:803`: `elif act.action == "update":` so `stamp_external_key` and `auto_update` apply without `--overwrite`.
+  - `preset_sync.py`: preserve explicit empty `tags: []` and `"composition": []` -> `()` so sync can clear them.
+  - `preset_api.py`: `{preset_id:path}` on `PUT`/`DELETE`/snapshot routes (snapshots registered before bare `/{preset_id:path}`) + fix `"lens"` docstrings -> `"addon"`.
+  - `telemetry_api.py`: validate `isinstance(ev["type"], str)` (422), cap lengths to 128 chars, count accepted non-reserved fields separately.
+  - Small cleanups: `loom_api.py` `tags=["Applets"]`, `audio_runtime.py` 3-tuple return annotation, `build_tts_prosody_pack.py` unused `did_action`, `batch-labeler/cli.py` Rich `escape(...)`, `docs/wiki/{performance_optimizations,backend_core}.md`, `conversation_api.py` docstring.
+- [x] **Frontend regression & drift fixes**:
+  - `preset-bar.js`: look up full model row in `modelsById` for snapshot preload gating; disable `saveRecipeBtn` during await; clean stale comments.
+  - `preset-assist.js`, `presets/index.js`, `preset-io.js`: preserve `prompt_mode`/`composition`/`tags`/`system_media`/`external_key` across Assist-with-AI; preserve explicit `tags: []` and avoid clobbering `prompt_mode`/`composition` when omitted; remove unused `hasPromptOrMedia`.
+  - `chat/thread.js` & `chat.css`: derive receipt key order from `Object.keys(PARAM_META)`, preserve `details.message-stats-details.open` across re-renders, add coarse-pointer 44px touch target and `--ink-muted` dropped text.
+  - `core/shell.js` & `core/drawer.js`: preload `api.presetSchema()` before `navigate()` + `drawer.requestRebuild()`; generic `hasNestedOpenDialog()`.
+  - `chat/index.js`: canonicalize `curDepth` via `aliases` and start at `onDepths[0]` when turning thinking ON.
+  - `js/settings.js` & `loom/substrates.js`: export `toMessagesParams`; align `sanitizeParamsForModel` with `PARAM_META` bounds, `depthOffered`, and `budget.enforced`.
+  - `anatomy/index.js` (`data/anatomy/`), `perf/index.js` (`ctx.server` + optional `data.loom_weaves`).
 
-**Wave 3 Verification Gate:** Full `pytest tests/unit/ tests/contract/`, `scripts/chain_probe.py` on Gemma 4 & Qwen3.5/Qwen4 for speculative/cache refactors, `cd tests/e2e && node run.mjs` for frontend deduplication.
+### Pass 2 — Unified Data Paths & Test Harness Hardening
+- [ ] **Unified `src/heylook_llm/paths.py`**: introduce `HEYLOOK_DATA_DIR` root while honoring existing per-store env overrides (`HEYLOOK_DB_PATH`, `HEYLOOK_LOOM_DB_PATH`, `HEYLOOK_ANATOMY_DIR`, `HEYLOOK_VOICES_DIR`, `HEYLOOK_CARTRIDGES_DIR`, etc.).
+- [ ] **Test isolation & silent-pass fixes**:
+  - Isolate `HEYLOOK_ANATOMY_DIR` & `HEYLOOK_LOOM_DB_PATH` in `tests/e2e/lib/server.mjs`, `tests/contract/conftest.py`, and `test_storage_api.py`; add autouse `mock_router.providers.clear()`.
+  - Fix `tests/e2e/package.json`, `tests/e2e/run.mjs` (exclude audio from `chatModels`, real viewport shrink + debounce/streaming checks), `tests/e2e/settings-bag.test.mjs`, and `tests/e2e/ios-sim.mjs` (`skip()` instead of silent pass).
+  - Fix `tests/smoke/{run,embeddings}.py` and `tests/eval/{run,lifecycle}.py`.
+  - Fix `tests/unit/test_mlx_pipeline.py` env leak & `tests/unit/test_cache_clear.py` top-level `import mlx.core`.
+  - Move `TestOwnedGemma4Runtime` out of `tests/contract/test_mlxvlm_surface.py` into `tests/unit/test_gemma4_runtime.py`.
+
+### Pass 3 — Structural Simplifications (3A MLX/Research Boundary + 3B Server-First Presets/SSE)
+- [ ] **3A. MLX & Research Boundary:**
+  - Extract pure stateless `speculative_verify.py` (`sample_draft_from_logits` + `verify_speculative_round`), permanently fixing `RequestRNG` & sparse-nucleus drift.
+  - Demote MLX `BatchGenerator` fallback to thin unpatched passthrough (deleting ~1,200+ LOC of `mlx_vlm_patches.py`, keeping load-time shims such as `PATCH_QWEN4_MOE_MTP`).
+  - Extract `mlx_qmv_kernels.py` + `qwen4_runtime.py` behind a 1-file-per-family `ModelBinding` registry with `HEYLOOK_MLX_SPECIALIZATIONS=off` escape hatch.
+  - Move offline `cartridge.py` & `mlx_pipeline.py` out of `providers/common/` into clean subsystem modules.
+  - Extract `config.py` HTTP DTOs -> `schema/` & `llama_server_provider.py` spawn builder -> `gguf_spawn.py`.
+  - Fix "Derive, don't copy" seams (`router._identity` -> `model_registry.path_identity`, `monitoring_api.valid_ranges`, `ram_fit._SHARD_RE` -> `SPLIT_RE`, `host_check` headers -> `auth`, `model_importer` `"embedding_gemma2"`, `schema/audio` bounds, `template_info` -> `LlamaServerProvider` layering inversion).
+- [ ] **3B. Server-First Presets & SSE:**
+  - Add `GET /v1/presets/export` + `POST /v1/presets/import?dry_run=...` backed by `preset_io.py`, and delete the ~1,200-LOC JS codec/ZIP/diff twin in `frontend/js/preset-io.js`.
+  - Export `streamTypedSSE` from `frontend/js/streaming.js` and route `preset-assist.js` through it.
+  - Extract shared `createSystemMediaStrip` helper across preset/chat editors.
+
+### Pass 4 — API Contract Split, Docs Scrub & Provider Skill Lockstep
+- [ ] Split `docs/frontend_v3_spec.md` §4 into standalone `docs/api_contract.md` (adding missing `/v1/admin/reload`, `/v1/telemetry/events`, `/v1/ui/applets`, `/api/applets/{anatomy,loom}/*`, `loom_weaves`, `GET /v1/presets/export`, `POST /v1/presets/import`, removing false "503 analytics extra").
+- [ ] Scrub `docs/architecture/sharp_edges.md` rot & trim stale `docs/wiki/frontend/*.md`.
+- [ ] Sync `docs/api_integration.md` and `fb-gemini-plugins/skills/heylook-provider` in one final lockstep commit.
+
+### Explicitly Cut Busywork (Not Doing)
+- No `WorkerRouterBase` hierarchy (`audio_router.py` vs `coreai_router.py`).
+- No merged `vlm_engine`/`b1_runner` execution context.
+- No merged `preset-bar`/`presets` form builders.
+- No speculative file splits of `chat/index.js`, `loom.css`, or `preset-io.js` (replaced by server-first export/import in 3B).
+- No folding 16 small test files just for file count.
 
 ---
 
@@ -157,24 +196,6 @@ Done means:
 - [x] **Fix `apps/batch-labeler` bugs:** escaped dynamic filenames/paths/models/tasks in Rich markup (`cli.py`) and removed unsupported `.heic`/`.heif` from `scanner.py` with unit tests (`v2.0.455`).
 - [x] **Fix minor script bugs:** forwarded `--rpc-cache-dir` via `LLAMA_CACHE` in `scripts/worker_node.py`, fixed `overwrite=args.overwrite` + duplicate status branch in `scripts/build_tts_prosody_pack.py`, fixed relative `--path`/`--config` before `os.chdir` in `scripts/ram_report.py`, and updated `scripts/README.md` (`v2.0.455`).
 
----
-
-## Wave 5 — Test Harness Hardening & Opportunistic Monolith Splits
-
-- [ ] **Fix test isolation & harness bugs:**
-  - Add autouse `mock_router.providers.clear()` reset + `HEYLOOK_LOOM_DB_PATH` & `HEYLOOK_ANATOMY_DIR` isolation in `tests/contract/conftest.py` and `test_storage_api.py`.
-  - Fix `tests/e2e/package.json:8` (`"test:unit": "node --test *.test.mjs"`), `tests/e2e/run.mjs:213` (exclude audio from `chatModels`), `tests/e2e/run.mjs:2732-2785` (real viewport shrink + non-vacuous streaming check), and `tests/e2e/ios-sim.mjs:329-335` (`skip()` instead of silent pass).
-  - Fix `tests/smoke/run.py` (non-200 check, stop-race skip, `--model audio=ID`, `quote(..., safe="")`), `tests/smoke/embeddings.py` (`import urllib.error`, dynamic dim), `tests/eval/run.py` (non-zero exit on missing `--models`), and `tests/eval/lifecycle.py` (thinking-safe wait, `try/finally` conversation cleanup, quoted model IDs).
-  - Fix `tests/unit/test_mlx_pipeline.py:98-108` env leak & `tests/unit/test_cache_clear.py:4` top-level `import mlx.core`.
-- [ ] **Consolidate fragmented & misplaced tests:**
-  - Move `TestOwnedGemma4Runtime` (1,186 LOC) out of `tests/contract/test_mlxvlm_surface.py` + stray Gemma 4 tests into `tests/unit/test_gemma4_runtime.py`.
-  - Split `tests/unit/test_prefix_cache_and_b1_runner.py` (3,038 LOC) into `test_prefix_cache.py` + `test_b1_runner.py` (folding `test_qsa_prefix_cache.py`).
-  - Fold 16 tiny/misfiled test files (including `tests/unit/mlx_perf/` dir & `tests/contract/test_admin_config_clear.py`).
-  - Extract `tests/helpers/http.py` (5 copies), reuse `tests/helpers/sse.py` (5 hand-rolled parsers), and extract `tests/e2e/lib/fake-dom.mjs` (4 FakeDOMs).
-- [ ] **Opportunistic monolith splits (apply only when next touching each file):**
-  - Backend: `mlx_provider.py` -> `mlx_strategies.py` + `mlx_snapshots.py`; `llama_server_provider.py` -> `gguf_spawn.py`; `audio_runtime.py` -> split `bind_qwen3_tts_runtime` (1,040 LOC); `mlx_pipeline.py` -> `transport` vs `runtime`; `config.py` -> move admin/monitoring/fit DTOs to `schema/`; `db.py` -> `store/` package; `qwen3_5_runtime.py` -> extract `qwen4_runtime.py`; `gemma4_runtime.py` -> extract shared `mlx_qmv_kernels.py`.
-  - Frontend `[coord: frontend-refactor]`: `loom/index.js`, `presets/index.js`, `anatomy/index.js`, `chat/index.js`, `loom.css` (via manifest `styles` array), `preset-io.js` -> `codec`/`diff`/`zip`.
-
 ## Exit Rule
 
-When all waves are complete (or any remaining opportunistic splits are consciously deferred to `../BACKLOG.md`), remove this file (`git rm docs/project/active/repo-cleanup.md`) and its row from `../CURRENT.md` in the closing commit.
+When all passes are complete (or any remaining items are consciously deferred to `../BACKLOG.md`), remove this file (`git rm docs/project/active/repo-cleanup.md`) and its row from `../CURRENT.md` in the closing commit.

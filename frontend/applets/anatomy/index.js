@@ -860,7 +860,7 @@ export default createApplet({
         pill.textContent = 'No captures loaded';
         pill.className = 'anatomy-pill';
         ref('run-title').textContent = 'No anatomy capture available';
-        ref('run-notes').textContent = 'Drop a heylook_anatomy_v1 JSON capture in apps/steering-lab/data/anatomy/ or click Live Capture to trace a loaded MLX model.';
+        ref('run-notes').textContent = 'Drop a heylook_anatomy_v1 JSON capture in data/anatomy/ or click Live Capture to trace a loaded MLX model.';
         ref('run-model-badges').replaceChildren();
         ref('run-kpi-grid').replaceChildren();
         return;

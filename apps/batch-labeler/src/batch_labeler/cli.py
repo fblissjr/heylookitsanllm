@@ -272,7 +272,7 @@ def _print_models_table(models: list[dict], console: Console) -> None:
         caps.discard("text")
         marks = " ".join(sorted(caps)) or "-"
         style = "bold green" if is_vision_model(m) else ""
-        table.add_row(m.get("id", "?"), m.get("provider", "?"), marks, style=style)
+        table.add_row(escape(str(m.get("id", "?"))), escape(str(m.get("provider", "?"))), marks, style=style)
     console.print(table)
 
 
@@ -382,7 +382,7 @@ def cmd_try(args, console: Console) -> int:
             ))
             missing = missing_required_keys(parsed, task)
             if missing:
-                console.print(f"[yellow]Missing required keys: {missing}[/yellow]")
+                console.print(f"[yellow]Missing required keys: {escape(str(missing))}[/yellow]")
     else:
         console.print(Panel(Text(result.content), title="output"))
 
@@ -534,7 +534,7 @@ def cmd_run(args, console: Console) -> int:
     summary.add_row("skipped (resume)", str(skipped))
     if tps_samples:
         summary.add_row("avg speed", f"{sum(tps_samples) / len(tps_samples):.1f} tok/s")
-    summary.add_row("results", args.output)
+    summary.add_row("results", escape(str(args.output)))
     console.print(summary)
     return 0 if failed == 0 else 1
 

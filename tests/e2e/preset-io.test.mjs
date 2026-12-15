@@ -656,4 +656,50 @@ test('preset JSON, Markdown, and diff preserve normalized tags', () => {
   const diffTags = diffPreset(rec, { ...rec, tags: ['video-contract'] });
   assert.equal(diffTags.changed, true);
   assert.equal(diffTags.tagsChanged, true);
+
+  // Explicit empty tags: [] is preserved and triggers tagsChanged; omitted tags does not.
+  const cleared = parsePresetJson(JSON.stringify({ name: 'Tagged Base', system_prompt: 'Hello.', params: {}, tags: [] }));
+  assert.deepEqual(cleared.tags, []);
+  assert.equal(diffPreset(rec, cleared).tagsChanged, true);
+  assert.equal(diffPreset(rec, { name: 'Tagged Base', system_prompt: 'Hello.', params: {} }).tagsChanged, false);
+});
+
+test('runPresetAssist preserves prompt_mode, composition, tags, system_media, and external_key', async () => {
+  const existing = {
+    id: '1',
+    name: 'Lens',
+    system_prompt: 'Be terse.',
+    params: { temperature: 0.4 },
+    prompt_mode: 'append',
+    composition: ['base-1'],
+    tags: ['concise'],
+    system_media: [{ type: 'image', media_id: 'm1' }],
+    external_key: 'app:lens',
+  };
+  const replies = [
+    {
+      content: [
+        {
+          type: 'tool_use',
+          id: 'tu_1',
+          name: 'propose_preset_update',
+          input: { name: 'Lens', system_prompt: 'Be even terser.' },
+        },
+      ],
+    },
+    { content: [{ type: 'text', text: 'Done.' }] },
+  ];
+  const res = await runPresetAssist({
+    createMessage: async () => replies.shift(),
+    model: 'tool-llm',
+    instruction: 'Tighten.',
+    presets: [existing],
+    targetNames: ['Lens'],
+  });
+  assert.equal(res.proposals.length, 1);
+  assert.equal(res.proposals[0].prompt_mode, 'append');
+  assert.deepEqual(res.proposals[0].composition, ['base-1']);
+  assert.deepEqual(res.proposals[0].tags, ['concise']);
+  assert.deepEqual(res.proposals[0].system_media, [{ type: 'image', media_id: 'm1' }]);
+  assert.equal(res.proposals[0].external_key, 'app:lens');
 });

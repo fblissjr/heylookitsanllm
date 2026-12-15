@@ -337,6 +337,7 @@ class TestResolveEffectiveSamplingTrace:
                 "off": [],
                 "aliases": {},
                 "unknown": "reject",
+                "off_rejects_depth": True,
             },
         }
         # Stored thinking_budget_tokens dropped when thinking is explicitly off;
@@ -386,3 +387,109 @@ class TestResolveEffectiveSamplingTrace:
         assert report.sources["temperature"] == "request"
         assert "loop_contrast" not in report.values
         assert "loop_contrast" not in report.sources
+
+    def test_pass1_short_enum_drop_reasons_and_provider_receipt_truthfulness(self):
+        from types import SimpleNamespace
+        from heylook_llm.config import ChatRequest
+        from heylook_llm.providers.llama_server_provider import LlamaServerProvider
+        from heylook_llm.providers.mlx_provider import MLXProvider
+        from heylook_llm.samplers import resolve_effective_sampling_trace, sampler_defaults_and_sources
+
+        thinking_spec = {
+            "switch": {"variable": "enable_thinking", "default": True},
+            "depth": {
+                "variable": "reasoning_effort",
+                "values": ["low", "high"],
+                "off": [],
+                "aliases": {},
+                "unknown": "reject",
+                "off_rejects_depth": True,
+            },
+        }
+        # Stored valid depth dropped because thinking is disabled -> "thinking_disabled"
+        trace_off = resolve_effective_sampling_trace(
+            SimpleNamespace(enable_thinking=False),
+            {"reasoning_effort": "high"},
+            thinking_capable=True,
+            thinking=thinking_spec,
+        )
+        assert trace_off.dropped == ({
+            "key": "reasoning_effort",
+            "source": "model",
+            "reason": "thinking_disabled",
+        },)
+        # Stored unknown depth -> "unsupported_depth"
+        trace_bad = resolve_effective_sampling_trace(
+            SimpleNamespace(enable_thinking=True),
+            {"reasoning_effort": "bogus"},
+            thinking_capable=True,
+            thinking=thinking_spec,
+        )
+        assert trace_bad.dropped == ({
+            "key": "reasoning_effort",
+            "source": "model",
+            "reason": "unsupported_depth",
+        },)
+        # sampler_defaults_and_sources forwards thinking= so invalid stored depth is dropped
+        defaults, sources = sampler_defaults_and_sources(
+            {"reasoning_effort": "bogus"},
+            thinking_capable=True,
+            thinking=thinking_spec,
+        )
+        assert "reasoning_effort" not in defaults
+        assert "reasoning_effort" not in sources
+
+        # GGUF strips inactive thinking_budget_tokens from payload + receipt and drops empty reasoning_effort
+        gguf = LlamaServerProvider(
+            "test-gguf",
+            {"model_path": "/nonexistent.gguf", "supports_thinking": True, "reasoning_effort": ""},
+            verbose=False,
+        )
+        req_gguf = ChatRequest.model_validate({
+            "model": "test-gguf",
+            "messages": [{"role": "user", "content": "hi"}],
+            "enable_thinking": False,
+            "thinking_budget_tokens": 256,
+        })
+        payload, report = gguf._build_payload_with_sampling(req_gguf)
+        assert "reasoning_budget_tokens" not in payload
+        assert "thinking_budget_tokens" not in report.values
+        assert "reasoning_effort" not in report.values
+        assert any(
+            d["key"] == "thinking_budget_tokens" and d["reason"] == "thinking_disabled"
+            for d in report.dropped
+        )
+
+        # MLX diffusion constrains SamplingReport to thinking + explicit temp/max_tokens
+        mlx = MLXProvider("diff-1", {"model_path": "", "top_p": 0.9}, verbose=False)
+        mlx._vendor_sampling = {}
+        mlx._template_info = SimpleNamespace(chat_template=None, supports_enable_thinking=False)
+        mlx.is_diffusion = True
+        req_diff = ChatRequest.model_validate({
+            "model": "diff-1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "top_k": 40,
+        })
+        _, diff_report = mlx._apply_model_defaults_with_sampling(req_diff)
+        assert set(diff_report.values.keys()) == {"temperature", "enable_thinking"}
+        diff_dropped = {d["key"]: d["reason"] for d in diff_report.dropped}
+        assert diff_dropped["top_p"] == "unsupported_capability"
+        assert diff_dropped["top_k"] == "unsupported_capability"
+
+        # MLX AR drops inactive thinking_budget_tokens from receipt while keeping merged_config intact
+        mlx.is_diffusion = False
+        mlx.config["enable_thinking"] = True
+        req_mlx = ChatRequest.model_validate({
+            "model": "diff-1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "enable_thinking": False,
+            "thinking_budget_tokens": 128,
+        })
+        merged_mlx, mlx_report = mlx._apply_model_defaults_with_sampling(req_mlx)
+        assert merged_mlx["thinking_budget_tokens"] == 128
+        assert "thinking_budget_tokens" not in mlx_report.values
+        assert any(
+            d["key"] == "thinking_budget_tokens" and d["reason"] == "thinking_disabled"
+            for d in mlx_report.dropped
+        )

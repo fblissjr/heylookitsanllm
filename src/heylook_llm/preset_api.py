@@ -166,7 +166,7 @@ class Preset(BaseModel):
     )
     kind: PresetKind = Field(
         default="base",
-        description="Server-derived preset display label: base, lens, media, sampler, bundle, or recipe.",
+        description="Server-derived preset display label: base, addon, media, sampler, bundle, or recipe.",
     )
     channels: list[str] = Field(
         default_factory=list,
@@ -1301,7 +1301,7 @@ async def resolve_presets(request: Request, body: PresetResolveRequest):
     summary="List Presets",
     description=(
         "List saved presets ordered by name, with optional server-derived `kind` "
-        "(`base`, `lens`/`addon`, `media`, `sampler`, `bundle`, `recipe`), `namespace` "
+        "(`base`, `addon`, `media`, `sampler`, `bundle`, `recipe`), `namespace` "
         "(pass `namespace=` empty string for personal presets), and `tag` filters."
     ),
     response_model=PresetList,
@@ -1428,43 +1428,70 @@ async def get_preset(id_or_key: str, request: Request):
     return preset
 
 
-@preset_router.put(
-    "/{preset_id}",
-    summary="Update Preset",
-    description="Update preset fields (name, system prompt, params, external_key, prompt_mode). "
-                "Only set fields are patched; a sent `params` REPLACES the stored object, it is not merged.",
-    response_model=Preset,
-    responses={**_ERR_400, **_ERR_404, **_ERR_409},
+@preset_router.post(
+    "/{preset_id:path}/snapshot/load",
+    summary="Load Preset Prefix Snapshot Into Loaded Model",
+    description=(
+        "Load an existing managed prefix snapshot for `(preset_id, model_id)` into "
+        "the currently loaded MLX model's prefix cache. Returns 404 if none exists "
+        "and 409 if the model is not loaded or the preset prompt changed."
+    ),
+    response_model=PresetSnapshotLoadResponse,
 )
-async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
+async def load_preset_snapshot(
+    preset_id: str, request: Request, body: PresetSnapshotRequest
+):
     conn = _get_db(request)
-    # PresetUpdate's fields ARE the updatable set -- db.update_preset
-    # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
-    kwargs = {k: getattr(body, k) for k in body.model_fields_set}
-    existing = await db.get_preset(conn, preset_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Preset not found")
-    canonical_id = existing["id"]
-    prev_params = (existing.get("params") or {}) if "params" in kwargs else None
-    try:
-        preset = await db.update_preset(conn, canonical_id, **kwargs)
-    except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except ValueError as e:  # no/invalid fields
-        raise HTTPException(status_code=400, detail=str(e))
+    preset = await db.get_preset(conn, preset_id)
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset not found")
-    new_params = preset.get("params") or {}
-    thinking_changed = prev_params is not None and any(
-        prev_params.get(k) != new_params.get(k) for k in _SNAPSHOT_THINKING_KEYS
+    sys_prompt = preset.get("system_prompt") or ""
+    if not sys_prompt.strip():
+        raise HTTPException(status_code=404, detail="Preset has no cached prefix snapshot")
+
+    canonical_id = preset["id"]
+    snap_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
+    info = await asyncio.to_thread(preset_snapshots.inspect_preset_snapshot, snap_path)
+    if info is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No cached prefix snapshot for preset '{canonical_id}' on '{body.model_id}'",
+        )
+    if info.get("prompt_sha256") and info["prompt_sha256"] != preset_snapshots.prompt_sha256(sys_prompt):
+        raise HTTPException(
+            status_code=409,
+            detail="Cached prefix snapshot is stale (preset system prompt changed); re-cache it.",
+        )
+
+    router = request.app.state.router_instance
+    provider = router.get_loaded_models().get(body.model_id)
+    if provider is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Model '{body.model_id}' is not loaded",
+        )
+    from heylook_llm.streaming_utils import run_on_pinned_worker
+
+    try:
+        imp = await run_on_pinned_worker(lambda: provider.import_prefix_snapshot(snap_path))
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Snapshot file not found")
+
+    return PresetSnapshotLoadResponse(
+        status="loaded",
+        preset_id=canonical_id,
+        model_id=body.model_id,
+        filename=imp["filename"],
+        tokens=int(imp["tokens"]),
+        backend=str(imp.get("backend", "cow_prefix")),
+        stored=bool(imp.get("stored", False)),
     )
-    if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs or thinking_changed:
-        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset["id"])
-    return preset
 
 
 @preset_router.post(
-    "/{preset_id}/snapshot",
+    "/{preset_id:path}/snapshot",
     summary="Warm and Save Preset Prefix Snapshot",
     description=(
         "Prefill only this preset's system prompt on the currently loaded MLX model "
@@ -1538,70 +1565,8 @@ async def create_preset_snapshot(
     )
 
 
-@preset_router.post(
-    "/{preset_id}/snapshot/load",
-    summary="Load Preset Prefix Snapshot Into Loaded Model",
-    description=(
-        "Load an existing managed prefix snapshot for `(preset_id, model_id)` into "
-        "the currently loaded MLX model's prefix cache. Returns 404 if none exists "
-        "and 409 if the model is not loaded or the preset prompt changed."
-    ),
-    response_model=PresetSnapshotLoadResponse,
-)
-async def load_preset_snapshot(
-    preset_id: str, request: Request, body: PresetSnapshotRequest
-):
-    conn = _get_db(request)
-    preset = await db.get_preset(conn, preset_id)
-    if preset is None:
-        raise HTTPException(status_code=404, detail="Preset not found")
-    sys_prompt = preset.get("system_prompt") or ""
-    if not sys_prompt.strip():
-        raise HTTPException(status_code=404, detail="Preset has no cached prefix snapshot")
-
-    canonical_id = preset["id"]
-    snap_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
-    info = await asyncio.to_thread(preset_snapshots.inspect_preset_snapshot, snap_path)
-    if info is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No cached prefix snapshot for preset '{canonical_id}' on '{body.model_id}'",
-        )
-    if info.get("prompt_sha256") and info["prompt_sha256"] != preset_snapshots.prompt_sha256(sys_prompt):
-        raise HTTPException(
-            status_code=409,
-            detail="Cached prefix snapshot is stale (preset system prompt changed); re-cache it.",
-        )
-
-    router = request.app.state.router_instance
-    provider = router.get_loaded_models().get(body.model_id)
-    if provider is None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Model '{body.model_id}' is not loaded",
-        )
-    from heylook_llm.streaming_utils import run_on_pinned_worker
-
-    try:
-        imp = await run_on_pinned_worker(lambda: provider.import_prefix_snapshot(snap_path))
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Snapshot file not found")
-
-    return PresetSnapshotLoadResponse(
-        status="loaded",
-        preset_id=canonical_id,
-        model_id=body.model_id,
-        filename=imp["filename"],
-        tokens=int(imp["tokens"]),
-        backend=str(imp.get("backend", "cow_prefix")),
-        stored=bool(imp.get("stored", False)),
-    )
-
-
 @preset_router.delete(
-    "/{preset_id}/snapshot",
+    "/{preset_id:path}/snapshot",
     summary="Delete Preset Prefix Snapshot(s)",
     description="Delete managed disk prefix snapshot(s) belonging to this preset.",
     response_model=PresetSnapshotDeleted,
@@ -1618,8 +1583,43 @@ async def delete_preset_snapshot(
     return {"status": "deleted", "preset_id": canonical_id, "removed": removed}
 
 
+@preset_router.put(
+    "/{preset_id:path}",
+    summary="Update Preset",
+    description="Update preset fields (name, system prompt, params, external_key, prompt_mode). "
+                "Only set fields are patched; a sent `params` REPLACES the stored object, it is not merged.",
+    response_model=Preset,
+    responses={**_ERR_400, **_ERR_404, **_ERR_409},
+)
+async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
+    conn = _get_db(request)
+    # PresetUpdate's fields ARE the updatable set -- db.update_preset
+    # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
+    kwargs = {k: getattr(body, k) for k in body.model_fields_set}
+    existing = await db.get_preset(conn, preset_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    canonical_id = existing["id"]
+    prev_params = (existing.get("params") or {}) if "params" in kwargs else None
+    try:
+        preset = await db.update_preset(conn, canonical_id, **kwargs)
+    except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:  # no/invalid fields
+        raise HTTPException(status_code=400, detail=str(e))
+    if preset is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    new_params = preset.get("params") or {}
+    thinking_changed = prev_params is not None and any(
+        prev_params.get(k) != new_params.get(k) for k in _SNAPSHOT_THINKING_KEYS
+    )
+    if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs or thinking_changed:
+        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset["id"])
+    return preset
+
+
 @preset_router.delete(
-    "/{preset_id}",
+    "/{preset_id:path}",
     summary="Delete Preset",
     description="Delete a preset.",
     response_model=PresetDeleted,

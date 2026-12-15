@@ -751,7 +751,6 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
       return;
     }
     const promptText = promptEl.value.trim() || null;
-    const hasPromptOrMedia = Boolean(promptText || draftMedia.length > 0);
     const params = readParams();
     const hasParams = Object.keys(params).length > 0;
     const externalKey = externalKeyInput.value.trim();
@@ -2514,11 +2513,15 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
         const savedRow = await api.updatePreset(item.existing.id, {
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
-          prompt_mode: item.incoming.prompt_mode ?? 'replace',
+          ...(item.incoming.prompt_mode !== undefined
+            ? { prompt_mode: item.incoming.prompt_mode }
+            : {}),
           ...(item.incoming.system_media !== undefined
             ? { system_media: item.incoming.system_media }
             : {}),
-          composition: item.incoming.composition?.length ? item.incoming.composition : null,
+          ...(item.incoming.composition !== undefined
+            ? { composition: item.incoming.composition?.length ? item.incoming.composition : null }
+            : {}),
           ...(item.incoming.tags !== undefined
             ? { tags: item.incoming.tags }
             : {}),

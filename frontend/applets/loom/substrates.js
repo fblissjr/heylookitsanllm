@@ -2,6 +2,7 @@
 // Deterministic prefix ordering maximizes PrefixCacheStore and VisionFeatureCache reuse.
 
 import { getPath, nodeText } from './weave.js';
+import { PARAM_META, depthOffered, rowThinking } from '../../js/settings.js';
 
 export const SUBSTRATES = Object.freeze(['raw', 'voices', 'tuple']);
 
@@ -263,6 +264,7 @@ export function extractSpeakers(text) {
 export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceNoThinking = false } = {}) {
   const caps = new Set(modelRow?.capabilities || []);
   const hasCaps = Boolean(modelRow && Array.isArray(modelRow.capabilities));
+  const thinking = rowThinking(modelRow);
   const warnings = [];
   const out = {};
 
@@ -276,43 +278,33 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     delete src.enable_thinking;
   }
 
-  if (src.temperature !== null && src.temperature !== undefined && src.temperature !== '') {
-    out.temperature = clamp(Number(src.temperature), 0.0, 2.0);
-  }
-  if (src.max_tokens !== null && src.max_tokens !== undefined && src.max_tokens !== '') {
-    const mt = Math.floor(Number(src.max_tokens));
-    if (mt > 0) out.max_tokens = mt;
-  }
-  if (src.top_p !== null && src.top_p !== undefined && src.top_p !== '') {
-    out.top_p = clamp(Number(src.top_p), 0.0, 1.0);
-  }
-  if (src.top_k !== null && src.top_k !== undefined && src.top_k !== '') {
-    const tk = Math.floor(Number(src.top_k));
-    if (Number.isFinite(tk) && tk >= 0) out.top_k = tk;
-  }
-  if (src.min_p !== null && src.min_p !== undefined && src.min_p !== '') {
-    out.min_p = clamp(Number(src.min_p), 0.0, 1.0);
-  }
-  if (src.repetition_penalty !== null && src.repetition_penalty !== undefined && src.repetition_penalty !== '') {
-    out.repetition_penalty = clamp(Number(src.repetition_penalty), 0.1, 2.0);
-  }
-  if (src.repetition_context_size !== null && src.repetition_context_size !== undefined && src.repetition_context_size !== '') {
-    const rcs = Math.floor(Number(src.repetition_context_size));
-    if (rcs >= 1) out.repetition_context_size = rcs;
-  }
-  if (src.presence_penalty !== null && src.presence_penalty !== undefined && src.presence_penalty !== '') {
-    const pp = clamp(Number(src.presence_penalty), 0.0, 2.0);
-    if (Number.isFinite(pp) && pp >= 0) out.presence_penalty = pp;
-  }
-  if (src.seed !== null && src.seed !== undefined && src.seed !== '') {
-    const sd = Math.floor(Number(src.seed));
-    if (Number.isFinite(sd)) out.seed = sd;
+  for (const key of [
+    'temperature', 'max_tokens', 'top_p', 'top_k', 'min_p',
+    'repetition_penalty', 'repetition_context_size', 'presence_penalty', 'seed',
+  ]) {
+    const raw = src[key];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const meta = PARAM_META[key];
+    const parsed = meta?.type === 'int' ? Math.floor(Number(raw)) : Number(raw);
+    if (!Number.isFinite(parsed)) continue;
+    if (key === 'seed') {
+      if (parsed >= (meta?.min ?? 0) && parsed <= (meta?.max ?? 4294967294)) {
+        out.seed = parsed;
+      }
+      continue;
+    }
+    const lo = meta?.min ?? -Infinity;
+    const hi = meta?.max ?? Infinity;
+    if (key === 'max_tokens' && parsed < lo) continue;
+    if (key === 'repetition_context_size' && parsed < lo) continue;
+    out[key] = clamp(parsed, lo, hi);
   }
 
   for (const contrastKey of ['layer_contrast', 'loop_contrast']) {
     const raw = src[contrastKey];
     if (raw === null || raw === undefined || raw === '') continue;
-    const val = clamp(Number(raw), 0.0, 2.0);
+    const meta = PARAM_META[contrastKey];
+    const val = clamp(Number(raw), meta?.min ?? 0.0, meta?.max ?? 2.0);
     if (val <= 0) continue;
     if (hasCaps && !caps.has(contrastKey)) {
       warnings.push(`Dropped ${contrastKey} (not supported by ${modelRow.id}).`);
@@ -343,13 +335,18 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
         /^[A-Za-z0-9_-]{1,32}$/.test(src.reasoning_effort.trim()) &&
         (!hasCaps || caps.has('reasoning_effort'))
       ) {
-        out.reasoning_effort = src.reasoning_effort.trim();
+        const eff = src.reasoning_effort.trim();
+        if (!thinking || depthOffered(eff, thinking)) {
+          out.reasoning_effort = eff;
+        }
       }
+      const budgetEnforced = thinking?.budget?.enforced !== false;
       if (
         src.thinking_budget_tokens !== null &&
         src.thinking_budget_tokens !== undefined &&
         src.thinking_budget_tokens !== '' &&
-        (!hasCaps || caps.has('thinking_budget'))
+        (!hasCaps || (caps.has('thinking') && caps.has('thinking_budget'))) &&
+        budgetEnforced
       ) {
         const budget = Math.floor(Number(src.thinking_budget_tokens));
         if (Number.isFinite(budget) && budget >= 0) {
@@ -360,10 +357,6 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
         }
       }
     }
-  }
-
-  if (out.seed !== undefined && (!Number.isInteger(out.seed) || out.seed < 0 || out.seed > 4294967294)) {
-    delete out.seed;
   }
 
   return { params: out, warnings };

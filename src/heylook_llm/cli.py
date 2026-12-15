@@ -800,7 +800,7 @@ def _cmd_presets_sync(
                     if isinstance(created, dict) and created.get("id"):
                         act.remote_id = str(created["id"])
                         warmed_ids.append((act.remote_id, act.entry.target_name))
-                elif act.action == "update" and args.overwrite:
+                elif act.action == "update":
                     if not act.remote_id:
                         raise StoreError(f"Cannot update {act.entry.target_name!r}: missing remote id")
                     only_prompt = not (

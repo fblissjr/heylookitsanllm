@@ -1,7 +1,7 @@
 # src/heylook_llm/conversation_api.py
 """Conversation storage API endpoints.
 
-CRUD for conversations and their messages, backed by the DuckDB store
+CRUD for conversations and their messages, backed by the SQLite store
 (db.py). Message content persists as content-block lists; see
 docs/frontend_v3_spec.md §4 for the wire contract.
 """

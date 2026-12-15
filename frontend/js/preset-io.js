@@ -215,7 +215,7 @@ export function normalizePreset(raw) {
   }
   if (Object.prototype.hasOwnProperty.call(raw, 'tags') && raw.tags !== undefined && raw.tags !== null) {
     const tags = normalizeTags(raw.tags);
-    if (tags.length) out.tags = tags;
+    if (tags.length || Array.isArray(raw.tags)) out.tags = tags;
   }
   return out;
 }
@@ -731,9 +731,8 @@ export function diffPreset(existing, incoming) {
   const oldComp = JSON.stringify(existing.composition ?? []);
   const newComp = JSON.stringify(incoming.composition ?? []);
   const compositionChanged = oldComp !== newComp;
-  const oldTags = JSON.stringify(existing.tags ?? []);
-  const newTags = JSON.stringify(incoming.tags ?? []);
-  const tagsChanged = oldTags !== newTags;
+  const tagsChanged = incoming.tags !== undefined
+    && JSON.stringify(existing.tags ?? []) !== JSON.stringify(incoming.tags ?? []);
 
   return {
     changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged || compositionChanged || tagsChanged,

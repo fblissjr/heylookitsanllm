@@ -11,7 +11,7 @@
 //     ordered `applied_preset_ids` provenance stack.
 //   - Decoupled edits: applying/toggling a prompt-only `base` or `addon` leaves
 //     existing samplers alone; applying a `sampler` profile leaves the prompt
-//     and active lenses alone.
+//     and active add-ons alone.
 //   - Safe Save: "Save as a new preset" is always first; multi-preset stacks
 //     offer "Save stack as recipe" (`composition`) and never ambiguous Overwrite;
 //     single-preset modified docs offer armed "Overwrite X" below create.
@@ -408,8 +408,10 @@ export function createPresetBar(ctx, {
         bag.apply(res.resolved_params ?? {});
       }
       const leadingId = res.system_segments?.[0]?.preset_id ?? null;
-      const isMlxModel = (activeModel?.provider ?? activeModel?.engine?.provider) === 'mlx';
-      const trimmable = activeModel?.engine?.cache?.trimmable !== false;
+      const fullRow = activeModelId ? (ctx?.server?.modelsById?.get(activeModelId) ?? null) : null;
+      const isMlxModel = fullRow?.engine?.runtime?.value === 'mlx-vlm'
+        || (fullRow?.provider ?? activeModel?.provider) === 'mlx';
+      const trimmable = (fullRow?.engine?.cache?.trimmable ?? activeModel?.engine?.cache?.trimmable) !== false;
       const canPreload = isMlxModel && ((res.system_segments?.length ?? 0) <= 1 || trimmable);
       if (activeModelId && canPreload && applyPrompt && leadingId) {
         api.loadPresetSnapshot(leadingId, { model_id: activeModelId }).catch(() => {});
@@ -971,7 +973,7 @@ export function createPresetBar(ctx, {
   }
 
   function buildSection() {
-    // 3-row Recipe Card (Base / Lenses / Knobs) — renders each active preset
+    // 4-row Recipe Card (Base / Add-ons / Media / Knobs) — renders each active preset
     // as a removable .preset-stack__chip inside its role row and opens the
     // body-mounted top-layer Role Picker <dialog> for that role.
     const stackList = stampedStack();
@@ -1070,7 +1072,15 @@ export function createPresetBar(ctx, {
         title: 'Save this ordered stack as a live reference recipe (editing an add-on updates this recipe automatically)',
       }, ['Save stack as recipe'])
       : null;
-    saveRecipeBtn?.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: true }));
+    saveRecipeBtn?.addEventListener('click', async () => {
+      if (saveRecipeBtn.disabled) return;
+      saveRecipeBtn.disabled = true;
+      try {
+        await saveAsNew(nameInput.value, { asRecipe: true });
+      } finally {
+        if (ctx.alive && saveRecipeBtn.isConnected) saveRecipeBtn.disabled = false;
+      }
+    });
 
     // Single-preset Overwrite X only (never offered for multi-preset stacks)
     const built = stamped();

@@ -55,12 +55,12 @@ def _sanitize_value(v, *, depth: int = 0):
 def _sanitize_fields(ev: dict) -> dict:
     """Drop reserved keys; bound accidental large string/container fields (backstop)."""
     out = {}
-    for idx, (k, v) in enumerate(ev.items()):
+    for k, v in ev.items():
         if k in _RESERVED:
             continue
-        if idx >= _MAX_DICT_KEYS:
+        if len(out) >= _MAX_DICT_KEYS:
             break
-        out[k] = _sanitize_value(v, depth=0)
+        out[str(k)[:128]] = _sanitize_value(v, depth=0)
     return out
 
 
@@ -79,6 +79,12 @@ async def ingest_events(payload: dict = Body(...)):
     for ev in events[:_MAX_BATCH]:
         if not isinstance(ev, dict) or "type" not in ev:
             continue
+        ev_type = ev["type"]
+        if not isinstance(ev_type, str):
+            raise HTTPException(
+                status_code=422,
+                detail="Telemetry event 'type' must be a string",
+            )
         level = ev.get("level", "info")
         if not isinstance(level, str):
             raise HTTPException(
@@ -86,9 +92,9 @@ async def ingest_events(payload: dict = Body(...)):
                 detail="Telemetry event 'level' must be a string",
             )
         fields = _sanitize_fields(ev)
-        fields["level"] = level  # severity carried as a field
+        fields["level"] = level[:128]  # severity carried as a field
         observability.record_event(
-            str(ev["type"]),
+            ev_type[:128],
             tier="events",
             min_level=observability.SEVERITY_MIN_LEVEL.get(level, "standard"),
             source="frontend-v3",

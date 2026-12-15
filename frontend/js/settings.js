@@ -215,7 +215,7 @@ export function documentScopeNote(noun, hasActive) {
     : `The next ${noun} you start is created with these. Not saved until then.`;
 }
 
-function toMessagesParams(bagParams) {
+export function toMessagesParams(bagParams) {
   const { enable_thinking, thinking_budget_tokens, ...out } = bagParams;
   if (thinking_budget_tokens !== undefined) {
     out.thinking = { budget_tokens: thinking_budget_tokens };

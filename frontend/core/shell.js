@@ -457,12 +457,11 @@ export async function mountShell() {
   switcher.setApplets(applets);
   renderQuickNav();
 
-  await navigate();
-  server.refresh({ force: false }).catch(() => {});
-  api.presetSchema()
+  const presetSchemaReady = api.presetSchema()
     .then((schema) => {
       hydratePresetSchema(schema);
       server.clearWarning('preset-schema');
+      drawer.requestRebuild();
     })
     .catch((err) => {
       const detail = err?.message ?? String(err);
@@ -472,4 +471,8 @@ export async function mountShell() {
       );
       console.warn('Could not load /v1/presets/schema:', detail);
     });
+
+  await navigate();
+  server.refresh({ force: false }).catch(() => {});
+  void presetSchemaReady;
 }

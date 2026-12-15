@@ -282,11 +282,20 @@ function executePresetTool(name, input, byName, staged) {
       params = existing ? cleanParams(existing.params) : {};
     }
 
-    staged.set(presetName, {
+    const baseMeta = prevStaged ?? existing ?? null;
+    const entry = {
       name: presetName,
       system_prompt: systemPrompt,
       params,
-    });
+    };
+    if (baseMeta) {
+      if (baseMeta.prompt_mode !== undefined) entry.prompt_mode = baseMeta.prompt_mode;
+      if (baseMeta.composition !== undefined) entry.composition = baseMeta.composition;
+      if (baseMeta.tags !== undefined) entry.tags = baseMeta.tags;
+      if (baseMeta.system_media !== undefined) entry.system_media = baseMeta.system_media;
+      if (baseMeta.external_key !== undefined) entry.external_key = baseMeta.external_key;
+    }
+    staged.set(presetName, entry);
     return {
       text: JSON.stringify({
         staged: true,

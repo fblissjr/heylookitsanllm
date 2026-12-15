@@ -401,6 +401,11 @@
       gap: 0.3rem;
       min-height: 1.5rem;
     }
+    @media (pointer: coarse), (hover: none) {
+      .message-stats-details > summary.message-stats {
+        min-height: var(--ctrl-h-touch);
+      }
+    }
     .message-stats-details > summary.message-stats::-webkit-details-marker { display: none; }
     .message-stats-details > summary.message-stats::after {
       content: '▾';
@@ -425,7 +430,7 @@
       gap: 0.25rem 0.5rem;
     }
     .message-sampling-item { white-space: nowrap; }
-    .message-sampling-dropped { color: var(--warn, var(--ink-muted)); }
+    .message-sampling-dropped { color: var(--ink-muted); }
 
     /* -- image attachments -------------------------------------------------- */
 

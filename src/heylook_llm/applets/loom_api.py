@@ -344,7 +344,7 @@ def _delete_weave_sync(weave_id: str) -> bool:
 
 loom_router = APIRouter(
     prefix="/api/applets/loom",
-    tags=["Loom"],
+    tags=["Applets"],
     include_in_schema=False,
 )
 

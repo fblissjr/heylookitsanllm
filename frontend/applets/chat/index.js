@@ -497,14 +497,14 @@ function buildSkeleton(ctx) {
     if (onDepths.length > 1 && caps.includes('reasoning_effort')) {
       const isOn = effectiveThinking(ctx);
       if (!isOn) {
-        const firstDepth = defaultOnDepthLevel(thinking) || onDepths[0];
         s.settingsBag.setMany({
           ...(caps.includes('thinking') ? { enable_thinking: true } : {}),
-          reasoning_effort: firstDepth,
+          reasoning_effort: onDepths[0],
         });
         return;
       }
-      const curDepth = s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? defaultOnDepthLevel(thinking);
+      const rawCur = s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? defaultOnDepthLevel(thinking);
+      const curDepth = rawCur != null ? (thinking?.depth?.aliases?.[rawCur] ?? rawCur) : rawCur;
       const curIdx = onDepths.indexOf(curDepth);
       const nextIdx = curIdx >= 0 ? curIdx + 1 : 1;
       if (nextIdx < onDepths.length) {
