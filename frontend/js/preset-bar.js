@@ -18,13 +18,14 @@
 
 import { createEl, armedConfirm } from './utils.js';
 import { api } from './api.js';
-import { createSettingsBag, withoutInapplicable, droppedNote, PARAM_META } from './settings.js';
+import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
 import { paramValuesEqual } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
 
 const KIND_LABELS = Object.freeze({
   base: 'Base',
-  lens: 'Lens',
+  lens: 'Add-on',
+  media: 'Media',
   sampler: 'Knobs',
   recipe: 'Recipe',
   bundle: 'Bundle',
@@ -38,16 +39,22 @@ const ROLE_CONFIG = Object.freeze({
     empty: 'No base, recipe, or bundle presets match this filter.',
   }),
   lens: Object.freeze({
-    title: 'Add Lenses',
+    title: 'Add-ons',
     matches: (k) => k === 'lens',
     autoClose: false,
-    empty: 'No lens presets match this filter.',
+    empty: 'No add-on presets match this filter.',
+  }),
+  media: Object.freeze({
+    title: 'Reference Media',
+    matches: (k) => k === 'media',
+    autoClose: false,
+    empty: 'No media presets match this filter.',
   }),
   sampler: Object.freeze({
-    title: 'Choose Knobs',
+    title: 'Stack Knobs',
     matches: (k) => k === 'sampler',
-    autoClose: true,
-    empty: 'No sampler knob presets match this filter.',
+    autoClose: false,
+    empty: 'No knob presets match this filter.',
   }),
 });
 
@@ -65,15 +72,18 @@ function wireSafariLightDismiss(dialog) {
   });
 }
 
-const presetKind = (p) => p?.kind || (p?.composition?.length
-  ? 'recipe'
-  : ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && (p?.system_prompt || p?.system_media?.length))
-    ? 'lens'
-    : (!(p?.system_prompt || p?.system_media?.length) && Object.keys(p?.params ?? {}).length)
-      ? 'sampler'
-      : ((p?.system_prompt || p?.system_media?.length) && Object.keys(p?.params ?? {}).length)
-        ? 'bundle'
-        : 'base');
+const presetKind = (p) => {
+  if (p?.kind) return p.kind;
+  if (p?.composition?.length) return 'recipe';
+  const hasText = Boolean(p?.system_prompt);
+  const hasMedia = Boolean(p?.system_media?.length);
+  const hasParams = Object.keys(p?.params ?? {}).length > 0;
+  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
+  if (!hasText && hasMedia && !hasParams) return 'media';
+  if (!hasText && !hasMedia && hasParams) return 'sampler';
+  if ((hasText || hasMedia) && hasParams) return 'bundle';
+  return 'base';
+};
 
 export function createPresetBar(ctx, {
   getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator,
@@ -138,7 +148,7 @@ export function createPresetBar(ctx, {
   }
 
   const fingerprint = () => JSON.stringify(presets.map((p) => [
-    p.id, p.name, p.updated_at, p.kind, p.namespace, p.composition,
+    p.id, p.name, p.updated_at, p.kind, p.namespace, p.composition, p.tags,
   ]));
 
   const byId = () => new Map(presets.map((p) => [p.id, p]));
@@ -234,10 +244,13 @@ export function createPresetBar(ctx, {
         composed: false,
       };
     }
-    const primary = list.find((p) => presetKind(p) !== 'sampler') ?? list[0];
-    const lenses = list.filter((p) => presetKind(p) === 'lens');
-    const summaryName = lenses.length
-      ? `${primary.name} + ${lenses.length} ${lenses.length === 1 ? 'lens' : 'lenses'}`
+    const primary = list.find((p) => {
+      const k = presetKind(p);
+      return k !== 'sampler' && k !== 'media';
+    }) ?? list[0];
+    const addons = list.filter((p) => presetKind(p) === 'lens');
+    const summaryName = addons.length
+      ? `${primary.name} + ${addons.length} ${addons.length === 1 ? 'add-on' : 'add-ons'}`
       : `${primary.name} + ${list.length - 1}`;
     return {
       id: primary.id,
@@ -255,7 +268,7 @@ export function createPresetBar(ctx, {
 
   function wouldReplacePrompt(preset) {
     const kind = presetKind(preset);
-    if (kind === 'lens' || kind === 'sampler') return false;
+    if (kind === 'lens' || kind === 'media' || kind === 'sampler') return false;
     const incoming = presetPrompt(preset);
     const prompt = getPrompt();
     if (kind === 'recipe') return Boolean(prompt);
@@ -312,11 +325,12 @@ export function createPresetBar(ctx, {
   })));
 
   // Resolve and apply an ordered preset ID stack through POST /v1/presets/resolve
-  // so prompt composition, media merging, and capability filtering are 100%
-  // backend-authoritative.
+  // so prompt composition, media merging, override tracing, and capability
+  // filtering share one server compiler (even when no model is selected yet).
   async function applyStack(nextIds, {
     baseSystem = null,
     applyPrompt = true,
+    applyMedia = undefined,
     applyParams = true,
     forceApplyParams = false,
     replaceMedia = false,
@@ -325,16 +339,18 @@ export function createPresetBar(ctx, {
   } = {}) {
     if (resolving) return;
     const startDocId = docId?.() ?? null;
+    const doApplyMedia = applyMedia ?? applyPrompt;
     const cleanIds = nextIds.filter(Boolean);
     const map = byId();
     const chosen = cleanIds.map((id) => map.get(id)).filter(Boolean);
     if (!chosen.length) {
       writeStackIds([]);
       if (applyParams && forceApplyParams) bag.apply({});
-      if (applyPrompt && replaceMedia && setMedia) setMedia([]);
+      if (doApplyMedia && replaceMedia && setMedia) setMedia([]);
       reportStatus(statusNote || 'Preset stack cleared.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
+      if (pickerDialog?.open) renderRolePickerList();
       return;
     }
 
@@ -348,93 +364,69 @@ export function createPresetBar(ctx, {
       || presetKind(p) === 'recipe'
       || Object.keys(p.params ?? {}).length > 0
     ));
-    const anyCarriesPrompt = resolvePresets.some((p) => (
-      Boolean(presetPrompt(p) || presetMedia(p).length || presetKind(p) === 'recipe')
+    const anyCarriesText = resolvePresets.some((p) => (
+      Boolean(presetPrompt(p) || presetKind(p) === 'recipe')
+    ));
+    const anyCarriesMedia = resolvePresets.some((p) => (
+      Boolean(presetMedia(p).length || presetKind(p) === 'recipe')
     ));
 
-    if (activeModelId) {
-      resolving = true;
-      try {
-        const res = await api.resolvePresets({
-          presets: effectiveResolveIds,
-          model: activeModelId,
-          ...(baseSystem ? { system: baseSystem } : {}),
-          inline_media: false,
-        }, { signal: ctx.signal });
-        if (!ctx.alive || (docId?.() ?? null) !== startDocId || (model()?.id ?? null) !== activeModelId) {
-          return;
-        }
-
-        if (applyPrompt && anyCarriesPrompt && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
-          setPrompt(res.resolved_system_prompt);
-        }
-        if (applyPrompt && setMedia && Array.isArray(res.resolved_system_media)) {
-          if (replaceMedia) {
-            setMedia(res.resolved_system_media);
-          } else if (anyCarriesPrompt && res.resolved_system_media.length) {
-            setMedia(res.resolved_system_media);
-          }
-        }
-        if (applyParams && (forceApplyParams || anyCarriesParams)) {
-          bag.apply(res.resolved_params ?? {});
-        }
-        if (cleanIds.length === 1 && applyPrompt && res.resolved_system_prompt) {
-          api.loadPresetSnapshot(cleanIds[0], { model_id: activeModelId }).catch(() => {});
-        }
-        writeStackIds(cleanIds);
-
-        const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
-        const dropMsg = dropped.length ? ` Dropped for ${activeModelId}: ${dropped.join(', ')}.` : '';
-        const baseMsg = statusNote || (chosen.length === 1
-          ? (anyCarriesPrompt
-            ? `Preset "${chosen[0].name}" applied.`
-            : `Preset "${chosen[0].name}" applied. System prompt unchanged.`)
-          : `Composed ${chosen.map((p) => `"${p.name}"`).join(' + ')}.`);
-        reportStatus(`${baseMsg}${dropMsg}`);
-        drawer.requestRebuild({ force: true });
-        syncIndicator();
-        if (pickerDialog?.open) renderRolePickerList();
-      } catch (err) {
-        if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
-        reportStatus(`Preset resolve failed: ${err.message}`, true);
-      } finally {
-        resolving = false;
+    resolving = true;
+    try {
+      const res = await api.resolvePresets({
+        presets: effectiveResolveIds,
+        ...(activeModelId ? { model: activeModelId } : {}),
+        ...(baseSystem ? { system: baseSystem } : {}),
+        inline_media: false,
+      }, { signal: ctx.signal });
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId || (model()?.id ?? null) !== activeModelId) {
+        return;
       }
-      return;
-    }
 
-    // Fallback when no model is selected yet (cannot call model-scoped /resolve).
-    const first = chosen[0];
-    if (applyParams && (forceApplyParams || anyCarriesParams)) {
-      const merged = {};
-      for (const p of resolvePresets) Object.assign(merged, p.params ?? {});
-      bag.apply(merged);
-    }
-    const removed = droppedNote(bag.reconcile(activeModel));
-    if (applyPrompt && anyCarriesPrompt) {
-      let acc = baseSystem || null;
-      for (const p of resolvePresets) {
-        const txt = presetPrompt(p);
-        if (!txt) continue;
-        const mode = p.prompt_mode || 'replace';
-        if (mode === 'prepend') acc = acc ? `${txt}\n\n${acc}` : txt;
-        else if (mode === 'append') acc = acc ? `${acc}\n\n${txt}` : txt;
-        else acc = txt;
+      if (applyPrompt && anyCarriesText && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
+        setPrompt(res.resolved_system_prompt);
       }
-      if (acc !== null) setPrompt(acc);
+      if (doApplyMedia && setMedia && Array.isArray(res.resolved_system_media)) {
+        if (replaceMedia || (anyCarriesMedia && res.resolved_system_media.length)) {
+          setMedia(res.resolved_system_media);
+        }
+      }
+      if (applyParams && (forceApplyParams || anyCarriesParams)) {
+        bag.apply(res.resolved_params ?? {});
+      }
+      const leadingId = res.system_segments?.[0]?.preset_id ?? null;
+      if (activeModelId && applyPrompt && leadingId) {
+        api.loadPresetSnapshot(leadingId, { model_id: activeModelId }).catch(() => {});
+      }
+      writeStackIds(cleanIds);
+
+      const nameOf = (id) => (id === 'caller' ? 'caller' : (map.get(id)?.name ?? id));
+      const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
+      const dropMsg = dropped.length && activeModelId ? ` Dropped for ${activeModelId}: ${dropped.join(', ')}.` : '';
+      const shadowItems = (res.shadowed ?? []).map((sh) => (
+        sh.channel === 'params' && sh.key
+          ? `${sh.key} overridden by ${nameOf(sh.by_preset_id)}`
+          : `${nameOf(sh.preset_id)} replaced by ${nameOf(sh.by_preset_id)}`
+      ));
+      const shadowMsg = shadowItems.length ? ` Overrides: ${shadowItems.join('; ')}.` : '';
+      const baseMsg = statusNote || (chosen.length === 1
+        ? ((anyCarriesText || anyCarriesMedia)
+          ? `Preset "${chosen[0].name}" applied.`
+          : `Preset "${chosen[0].name}" applied. System prompt unchanged.`)
+        : `Composed ${chosen.map((p) => `"${p.name}"`).join(' + ')}.`);
+      reportStatus(`${baseMsg}${shadowMsg}${dropMsg}`);
+      drawer.requestRebuild({ force: true });
+      syncIndicator();
+      if (pickerDialog?.open) renderRolePickerList();
+    } catch (err) {
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
+      reportStatus(`Preset resolve failed: ${err.message}`, true);
+    } finally {
+      resolving = false;
     }
-    if (applyPrompt && setMedia) {
-      const media = resolvePresets.flatMap((p) => presetMedia(p));
-      if (replaceMedia || media.length) setMedia(media);
-    }
-    writeStackIds(cleanIds);
-    reportStatus((statusNote || `Preset "${first.name}" applied.`) + (removed ? ` ${removed}` : ''));
-    drawer.requestRebuild({ force: true });
-    syncIndicator();
-    if (pickerDialog?.open) renderRolePickerList();
   }
 
-  // Context-aware preset action based on server-derived `kind`.
+  // Channel-driven preset action based on server-derived `kind`.
   function activatePreset(preset) {
     const kind = presetKind(preset);
     const curIds = readStackIds();
@@ -446,14 +438,15 @@ export function createPresetBar(ctx, {
         const nextIds = curIds.filter((id) => id !== preset.id);
         return applyStack(nextIds, {
           applyPrompt: true,
+          applyMedia: presetMedia(preset).length > 0,
           applyParams: Object.keys(preset.params ?? {}).length > 0,
           forceApplyParams: Object.keys(preset.params ?? {}).length > 0,
           replaceMedia: presetMedia(preset).length > 0,
-          statusNote: `Removed lens "${preset.name}".`,
+          statusNote: `Removed add-on "${preset.name}".`,
         });
       }
       // If no replacing base/bundle/recipe is in the stack, resolve just this
-      // lens onto the existing custom prompt so earlier custom text is never lost.
+      // add-on onto the existing custom prompt so earlier custom text is never lost.
       const hasReplacingBase = curPresets.some((p) => (
         presetKind(p) === 'recipe'
         || (Boolean(presetPrompt(p)) && (p.prompt_mode || 'replace') === 'replace')
@@ -463,26 +456,59 @@ export function createPresetBar(ctx, {
         baseSystem,
         resolveIds: !hasReplacingBase ? [preset.id] : null,
         applyPrompt: true,
+        applyMedia: presetMedia(preset).length > 0,
         applyParams: Object.keys(preset.params ?? {}).length > 0,
         replaceMedia: false,
-        statusNote: `Layered lens "${preset.name}".`,
+        statusNote: `Layered add-on "${preset.name}".`,
+      });
+    }
+
+    if (kind === 'media') {
+      if (curIds.includes(preset.id)) {
+        const nextIds = curIds.filter((id) => id !== preset.id);
+        return applyStack(nextIds, {
+          applyPrompt: false,
+          applyMedia: true,
+          applyParams: false,
+          replaceMedia: true,
+          statusNote: `Removed media "${preset.name}".`,
+        });
+      }
+      return applyStack([...curIds, preset.id], {
+        applyPrompt: false,
+        applyMedia: true,
+        applyParams: false,
+        replaceMedia: true,
+        statusNote: `Added media "${preset.name}" (prompt unchanged).`,
       });
     }
 
     if (kind === 'sampler') {
-      const withoutSamplers = curIds.filter((id) => presetKind(map.get(id)) !== 'sampler');
-      return applyStack([...withoutSamplers, preset.id], {
+      if (curIds.includes(preset.id)) {
+        const nextIds = curIds.filter((id) => id !== preset.id);
+        return applyStack(nextIds, {
+          applyPrompt: false,
+          applyMedia: false,
+          applyParams: true,
+          forceApplyParams: true,
+          replaceMedia: false,
+          statusNote: `Removed knobs "${preset.name}".`,
+        });
+      }
+      return applyStack([...curIds, preset.id], {
         applyPrompt: false,
+        applyMedia: false,
         applyParams: true,
         forceApplyParams: true,
         replaceMedia: false,
-        statusNote: `Applied sampler profile "${preset.name}" (prompt unchanged).`,
+        statusNote: `Stacked knobs "${preset.name}" (prompt unchanged).`,
       });
     }
 
     if (kind === 'recipe') {
       return applyStack([preset.id], {
         applyPrompt: true,
+        applyMedia: true,
         applyParams: true,
         forceApplyParams: true,
         replaceMedia: true,
@@ -491,15 +517,16 @@ export function createPresetBar(ctx, {
     }
 
     // `base` or `bundle`: replace existing base/bundle/recipe at the front while
-    // preserving active `lens` and `sampler` layers.
+    // preserving active `lens`, `media`, and (for `base`) `sampler` layers.
     const keptLayers = curIds.filter((id) => {
       const k = presetKind(map.get(id));
-      return k === 'lens' || (k === 'sampler' && kind === 'base');
+      return k === 'lens' || k === 'media' || (k === 'sampler' && kind === 'base');
     });
     const nextIds = [preset.id, ...keptLayers];
     const shouldApplyParams = kind === 'bundle' || keptLayers.some((id) => presetKind(map.get(id)) === 'sampler');
     return applyStack(nextIds, {
       applyPrompt: true,
+      applyMedia: true,
       applyParams: shouldApplyParams,
       forceApplyParams: kind === 'bundle',
       replaceMedia: true,
@@ -510,20 +537,23 @@ export function createPresetBar(ctx, {
     const map = byId();
     const removed = map.get(presetId);
     const removedKind = presetKind(removed);
-    const removedHadMedia = Boolean(presetMedia(removed).length || removedKind === 'recipe');
+    const removedHadMedia = Boolean(presetMedia(removed).length || removedKind === 'media' || removedKind === 'recipe');
     const removedHadParams = removedKind === 'sampler' || removedKind === 'bundle' || removedKind === 'recipe'
       || Object.keys(removed?.params ?? {}).length > 0;
     const nextIds = readStackIds().filter((id) => id !== presetId);
     if (!nextIds.length) {
       writeStackIds([]);
-      if (removedKind === 'sampler') bag.apply({});
+      if (removedHadParams) bag.apply({});
+      if (removedHadMedia && setMedia) setMedia([]);
       reportStatus(removed ? `Removed "${removed.name}" from stack.` : 'Cleared preset stack.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
+      if (pickerDialog?.open) renderRolePickerList();
       return;
     }
     applyStack(nextIds, {
-      applyPrompt: removedKind !== 'sampler',
+      applyPrompt: removedKind !== 'sampler' && removedKind !== 'media',
+      applyMedia: removedHadMedia,
       applyParams: removedHadParams,
       forceApplyParams: removedHadParams,
       replaceMedia: removedHadMedia,
@@ -566,7 +596,7 @@ export function createPresetBar(ctx, {
           reportStatus(
             role === 'base'
               ? 'Cannot save base preset: add a system prompt or system image first.'
-              : 'Cannot save lens preset: add a system prompt or system image first.',
+              : 'Cannot save add-on preset: add a system prompt or system image first.',
             true,
           );
           return false;
@@ -575,6 +605,19 @@ export function createPresetBar(ctx, {
           name,
           prompt_mode: role === 'lens_prepend' ? 'prepend' : (role === 'lens_append' ? 'append' : 'replace'),
           system_prompt: prompt,
+          system_media: media,
+          params: {},
+        };
+      } else if (role === 'media') {
+        const media = getMedia ? (getMedia() ?? []) : [];
+        if (!media.length) {
+          reportStatus('Cannot save media preset: attach at least one system image first.', true);
+          return false;
+        }
+        payload = {
+          name,
+          prompt_mode: 'replace',
+          system_prompt: null,
           system_media: media,
           params: {},
         };
@@ -666,11 +709,10 @@ export function createPresetBar(ctx, {
     const carriesMedia = presetMedia(preset);
     const inStack = activeSet.has(preset.id);
 
-    const actionLabel = kind === 'lens'
+    const isMultiToggle = kind === 'lens' || kind === 'media' || kind === 'sampler';
+    const actionLabel = isMultiToggle
       ? (inStack ? '✓ Added' : '+ Add')
-      : kind === 'sampler'
-        ? (inStack ? 'Active' : 'Use')
-        : (inStack ? 'Active' : 'Choose');
+      : (inStack ? 'Active' : 'Choose');
 
     const runAction = async () => {
       await activatePreset(preset);
@@ -685,12 +727,14 @@ export function createPresetBar(ctx, {
       createEl('button', {
         type: 'button',
         class: `btn btn--sm${inStack ? ' btn--ghost' : ''}`,
-        'aria-pressed': kind === 'lens' ? String(inStack) : undefined,
+        'aria-pressed': isMultiToggle ? String(inStack) : undefined,
         title: kind === 'lens'
-          ? (inStack ? 'Remove this lens from the stack' : `Layer (${preset.prompt_mode}) onto the current prompt`)
-          : kind === 'sampler'
-            ? 'Apply sampler knobs without changing your system prompt'
-            : 'Apply this preset to the document',
+          ? (inStack ? 'Remove this add-on from the stack' : `Layer (${preset.prompt_mode}) onto the current prompt`)
+          : kind === 'media'
+            ? (inStack ? 'Remove this media pack from the stack' : 'Attach reference images without replacing your system prompt')
+            : kind === 'sampler'
+              ? (inStack ? 'Remove these knobs from the stack' : 'Stack sampler knobs without changing your system prompt')
+              : 'Apply this preset to the document',
         'aria-label': `${actionLabel} ${preset.name}`,
       }, [actionLabel]),
       runAction,
@@ -701,7 +745,7 @@ export function createPresetBar(ctx, {
 
     const marks = [];
     // Only show the kind badge when it distinguishes sub-roles inside Choose Base
-    // (Recipe / Bundle); the dialog title already names Base / Lenses / Knobs.
+    // (Recipe / Bundle); the dialog title already names Base / Add-ons / Media / Knobs.
     if (kind === 'recipe' || kind === 'bundle') {
       marks.push(createEl('span', { class: `preset-option__mark preset-kind--${kind}` }, [KIND_LABELS[kind] ?? kind]));
     }
@@ -724,6 +768,10 @@ export function createPresetBar(ctx, {
       ]);
     } else if (carries) {
       previewNode = createEl('div', { class: 'preset-option__prompt' }, [carries]);
+    } else if (kind === 'media') {
+      previewNode = createEl('div', { class: 'preset-option__prompt preset-option__prompt--none' }, [
+        'Reference image(s) only — attaches without replacing the system prompt.',
+      ]);
     } else {
       previewNode = createEl('div', { class: 'preset-option__prompt preset-option__prompt--none' }, [
         'Sampler settings only — leaves system prompt untouched.',
@@ -766,7 +814,7 @@ export function createPresetBar(ctx, {
       if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
           && p.namespace !== pickerState.namespace) return false;
       if (q) {
-        const hay = `${p.name} ${p.external_key ?? ''} ${p.system_prompt ?? ''}`.toLowerCase();
+        const hay = `${p.name} ${p.external_key ?? ''} ${(p.tags ?? []).join(' ')} ${p.system_prompt ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -855,10 +903,12 @@ export function createPresetBar(ctx, {
     pickerTitleEl.textContent = cfg.title;
     if (pickerNewBtn) {
       pickerNewBtn.textContent = role === 'lens'
-        ? '+ New lens'
-        : role === 'sampler'
-          ? '+ New knobs'
-          : '+ New base';
+        ? '+ New add-on'
+        : role === 'media'
+          ? '+ New media'
+          : role === 'sampler'
+            ? '+ New knobs'
+            : '+ New base';
     }
     pickerSearchEl.value = '';
     syncPickerNamespaces();
@@ -903,6 +953,7 @@ export function createPresetBar(ctx, {
       return k === 'base' || k === 'bundle' || k === 'recipe';
     });
     const lensItems = stackList.filter((p) => presetKind(p) === 'lens');
+    const mediaItems = stackList.filter((p) => presetKind(p) === 'media');
     const knobItems = stackList.filter((p) => presetKind(p) === 'sampler');
 
     const makeSlotRow = (label, items, emptyText, actionText, targetRole) => {
@@ -930,8 +981,9 @@ export function createPresetBar(ctx, {
       'aria-label': 'Active preset slots',
     }, [
       makeSlotRow('Base', baseItems, getPrompt() ? 'Custom prompt' : 'None', baseItems.length ? 'Swap' : 'Choose', 'base'),
-      makeSlotRow('Lenses', lensItems, 'None', '+ Lens', 'lens'),
-      makeSlotRow('Knobs', knobItems, Object.keys(bag.snapshot()).length ? 'Custom' : 'Model defaults', knobItems.length ? 'Change' : 'Choose', 'sampler'),
+      makeSlotRow('Add-ons', lensItems, 'None', '+ Add-on', 'lens'),
+      makeSlotRow('Media', mediaItems, (getMedia?.() ?? []).length ? 'Custom media' : 'None', '+ Media', 'media'),
+      makeSlotRow('Knobs', knobItems, Object.keys(bag.snapshot()).length ? 'Custom' : 'Model defaults', '+ Knobs', 'sampler'),
     ]);
 
     // ---- Save sheet -------------------------------------------------------
@@ -945,8 +997,9 @@ export function createPresetBar(ctx, {
     }, [
       createEl('option', { value: 'full' }, ['Prompt + knobs (default)']),
       createEl('option', { value: 'base' }, ['Base (prompt only)']),
-      createEl('option', { value: 'lens_append' }, ['Lens — Append']),
-      createEl('option', { value: 'lens_prepend' }, ['Lens — Prepend']),
+      createEl('option', { value: 'lens_append' }, ['Add-on — Append']),
+      createEl('option', { value: 'lens_prepend' }, ['Add-on — Prepend']),
+      createEl('option', { value: 'media' }, ['Media only']),
       createEl('option', { value: 'sampler' }, ['Knobs only']),
     ]);
     const createBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save as a new preset']);

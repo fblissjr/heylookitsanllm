@@ -1784,7 +1784,7 @@ function renderActionBar(ctx) {
       popovertarget: popEl.id,
       disabled: running,
       dataset: { armPill: String(armNum) },
-      title: `Configure Arm ${armNum} lens, model, preset, or sampler overrides`,
+      title: `Configure Arm ${armNum} profile, model, preset, or sampler overrides`,
     }, [`Arm ${armNum}: ${resolved.recipe} ▾`]);
     attachPopoverPositioner(popEl, pillBtn, 'above');
     armPills.push(pillBtn);

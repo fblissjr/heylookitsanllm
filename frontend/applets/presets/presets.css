@@ -317,6 +317,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .preset-card__tag--user {
+      background: var(--surface-2);
+      border-color: var(--line);
+      color: var(--ink-muted);
+      font-size: var(--text-xs);
+    }
     .preset-card__actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
     .preset-card__rename-row { display: flex; gap: 0.4rem; flex-wrap: wrap; flex: 1; }
     .preset-card__rename { flex: 1 1 10rem; min-width: 0; }

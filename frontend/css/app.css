@@ -140,6 +140,7 @@ dialog::backdrop {
 .preset-option__mark--applied { background: var(--brand-tint); color: var(--ink); }
 .preset-kind--base { background: var(--brand-tint); color: var(--accent); border-color: transparent; }
 .preset-kind--lens { background: var(--accent-tint); color: var(--accent); border-color: transparent; }
+.preset-kind--media { background: var(--surface-2); color: var(--viz-4); border-color: transparent; }
 .preset-kind--sampler { background: var(--surface-2); color: var(--ink-muted); }
 .preset-kind--recipe { background: var(--warn-tint); color: var(--warn); border-color: transparent; }
 .preset-kind--bundle { background: var(--surface-2); color: var(--ink-muted); border-style: dashed; }

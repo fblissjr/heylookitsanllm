@@ -51,7 +51,7 @@ On narrow viewports, a full-width **`Write` | `Explore (N)`** segmented bar swit
 
 - **Sequential `Fork ×1 / ×2 / ×3`**: forks run strictly sequentially against `POST /v1/messages` so Fork 1 warms `PrefixCacheStore` and `VisionFeatureCache` for Forks 2–3 and aligns with heylook's B=1 FIFO generation gate.
 - **Arm Recipe pills (`Arm 2`, `Arm 3`)**: when Fork count is `×2` or `×3`, clickable recipe pills appear in the action strip and open native anchored popovers containing:
-  - **1-click Lenses** (capability-gated to the arm's target model):
+  - **1-click Arm profiles** (capability-gated to the arm's target model):
     - **Base**: inherits Fork 1's model and Settings drawer params.
     - **Wild**: `temperature: 1.35`, `min_p: 0.08`, `presence_penalty: 0.4` (default for Arm 2).
     - **DoLa**: `layer_contrast: 0.75` (default for Arm 3 when the model advertises `layer_contrast`; falls back to **Sharp** otherwise).

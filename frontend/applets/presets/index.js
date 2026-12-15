@@ -54,7 +54,8 @@ import { runPresetAssist, streamAnthropicMessage, toolCapableModels } from '../.
 
 const KIND_LABELS = Object.freeze({
   base: 'Base',
-  lens: 'Lens',
+  lens: 'Add-on',
+  media: 'Media',
   sampler: 'Knobs',
   recipe: 'Recipe',
   bundle: 'Bundle',
@@ -63,20 +64,35 @@ const KIND_LABELS = Object.freeze({
 const KIND_FILTERS = Object.freeze([
   ['all', 'All'],
   ['base', 'Bases'],
-  ['lens', 'Lenses'],
+  ['lens', 'Add-ons'],
+  ['media', 'Media'],
   ['sampler', 'Knobs'],
   ['recipe', 'Recipes'],
   ['bundle', 'Bundles'],
 ]);
 
+function parseTagsInput(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw ?? '').split(',')) {
+    const t = part.trim().toLowerCase();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
 function presetKind(p) {
   if (p?.kind) return p.kind;
   if (p?.composition?.length) return 'recipe';
-  const hasPrompt = Boolean(p?.system_prompt || p?.system_media?.length);
+  const hasText = Boolean(p?.system_prompt);
+  const hasMedia = Boolean(p?.system_media?.length);
   const hasParams = Object.keys(p?.params ?? {}).length > 0;
-  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasPrompt) return 'lens';
-  if (!hasPrompt && hasParams) return 'sampler';
-  if (hasPrompt && hasParams) return 'bundle';
+  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
+  if (!hasText && hasMedia && !hasParams) return 'media';
+  if (!hasText && !hasMedia && hasParams) return 'sampler';
+  if ((hasText || hasMedia) && hasParams) return 'bundle';
   return 'base';
 }
 
@@ -125,14 +141,14 @@ export default createApplet({
     s.newPresetBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm',
-      title: 'Create a new base prompt, composable lens, sampler knob profile, or bundle',
+      title: 'Create a new base prompt, composable add-on, media pack, or sampler knob profile',
     }, ['New preset']);
     s.newPresetBtn.addEventListener('click', () => toggleNewPresetForm(ctx));
 
     s.newRecipeBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm',
-      title: 'Create a reference-based recipe combining bases, lenses, and sampler knobs',
+      title: 'Create a reference-based recipe combining bases, add-ons, media, and sampler knobs',
     }, ['New recipe']);
     s.newRecipeBtn.addEventListener('click', () => toggleNewRecipeForm(ctx));
 
@@ -189,7 +205,7 @@ export default createApplet({
     ctx.el.append(createEl('div', { class: 'presets' }, [
       createEl('h1', {}, ['Presets']),
       createEl('p', { class: 'presets__lede muted' }, [
-        'Manage bases, composable lenses, sampler profiles, and recipes here. A conversation '
+        'Manage bases, composable add-ons, media packs, sampler profiles, and recipes here. A conversation '
         + 'keeps a copy on apply, while recipes reference their constituent presets live via /v1/presets/resolve.',
       ]),
       s.toolbarEl,
@@ -267,9 +283,10 @@ export default createApplet({
 });
 
 function applyIntent(ctx, intent) {
-  const kind = intent?.createKind;
-  if (!kind) return;
-  if (kind === 'base' || kind === 'lens' || kind === 'sampler' || kind === 'bundle') {
+  const raw = intent?.createKind;
+  if (!raw) return;
+  const kind = raw === 'addon' ? 'lens' : raw;
+  if (kind === 'base' || kind === 'lens' || kind === 'media' || kind === 'sampler') {
     toggleNewPresetForm(ctx, kind, { forceOpen: true });
   } else if (kind === 'recipe') {
     if (ctx.state.newRecipeHost.hidden) toggleNewRecipeForm(ctx);
@@ -344,7 +361,7 @@ function renderFilterBar(ctx) {
   const searchInput = createEl('input', {
     type: 'search',
     class: 'input presets__search',
-    placeholder: 'Filter by name, key, or prompt…',
+    placeholder: 'Filter by name, key, tag, or prompt…',
     'aria-label': 'Filter presets',
     value: s.filter.query,
   });
@@ -418,7 +435,7 @@ function matchesFilter(preset, filter) {
       && preset.namespace !== filter.namespace) return false;
   const q = filter.query.trim().toLowerCase();
   if (q) {
-    const hay = `${preset.name} ${preset.external_key ?? ''} ${preset.system_prompt ?? ''} ${(preset.composition ?? []).join(' ')}`.toLowerCase();
+    const hay = `${preset.name} ${preset.external_key ?? ''} ${(preset.tags ?? []).join(' ')} ${preset.system_prompt ?? ''} ${(preset.composition ?? []).join(' ')}`.toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -445,7 +462,7 @@ function buildCompositionEditor(presets, initialRefs, { excludeId = null, onChan
     class: 'input preset-comp__select',
     'aria-label': 'Choose preset to add to composition',
   }, [
-    createEl('option', { value: '' }, ['Choose a base, lens, or knob preset…']),
+    createEl('option', { value: '' }, ['Choose a base, add-on, media, or knob preset…']),
     ...eligible.map((p) => {
       const refVal = p.external_key || p.id;
       const kind = KIND_LABELS[presetKind(p)] ?? presetKind(p);
@@ -462,7 +479,7 @@ function buildCompositionEditor(presets, initialRefs, { excludeId = null, onChan
   const renderSteps = () => {
     if (!refs.length) {
       listEl.replaceChildren(createEl('div', { class: 'muted small' }, [
-        'No composition steps. Add presets in left-to-right resolution order (e.g. Base → Lens → Knobs).',
+        'No composition steps. Add presets in left-to-right resolution order (e.g. Base → Add-on → Media → Knobs).',
       ]));
       return;
     }
@@ -524,9 +541,9 @@ function buildCompositionEditor(presets, initialRefs, { excludeId = null, onChan
 
 const NEW_PRESET_ROLES = Object.freeze([
   ['base', 'Base', 'System prompt only (replaces the document prompt)'],
-  ['lens', 'Lens', 'Composable prompt layer (appends or prepends)'],
+  ['lens', 'Add-on', 'Composable prompt layer (appends or prepends)'],
+  ['media', 'Media', 'Reference image(s) only (attaches without replacing the prompt)'],
   ['sampler', 'Knobs', 'Sampler settings only (leaves prompt unchanged)'],
-  ['bundle', 'Bundle', 'System prompt and sampler settings together'],
 ]);
 
 function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = {}) {
@@ -563,8 +580,16 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
     id: extKeyId,
     type: 'text',
     class: 'input',
-    placeholder: 'Optional key/namespace, e.g. myns:cinematic-lens',
+    placeholder: 'Optional key/namespace, e.g. myns:concise-addon',
     'aria-label': 'Optional external key or namespace',
+  });
+  const tagsId = 'new-preset-tags';
+  const tagsInput = createEl('input', {
+    id: tagsId,
+    type: 'text',
+    class: 'input',
+    placeholder: 'Optional tags (comma-separated), e.g. json, contract',
+    'aria-label': 'Optional comma-separated tags',
   });
 
   const promptId = 'new-preset-prompt';
@@ -580,7 +605,7 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
   const lensModeSelect = createEl('select', {
     id: lensModeId,
     class: 'input preset-edit__mode-select',
-    'aria-label': 'Lens prompt composition mode',
+    'aria-label': 'Add-on prompt composition mode',
   }, [
     createEl('option', { value: 'append' }, ['Append']),
     createEl('option', { value: 'prepend' }, ['Prepend']),
@@ -589,7 +614,7 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
   const lensModeRow = createEl('div', { class: 'preset-edit__mode-row' }, [
     createEl('label', { for: lensModeId }, ['Composition mode']),
     lensModeSelect,
-    createEl('span', { class: 'muted small' }, ['Where this lens attaches relative to the base prompt.']),
+    createEl('span', { class: 'muted small' }, ['Where this add-on attaches relative to the base prompt.']),
   ]);
 
   const mediaInput = createEl('input', {
@@ -662,10 +687,12 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
   });
   addMediaBtn.addEventListener('click', () => mediaInput.click());
 
-  const promptBlock = createEl('div', { class: 'presets__new-preset-section' }, [
+  const promptTextWrap = createEl('div', { class: 'presets__new-preset-section' }, [
     createEl('label', { for: promptId }, ['System prompt']),
     promptEl,
     lensModeRow,
+  ]);
+  const mediaWrap = createEl('div', { class: 'presets__new-preset-section' }, [
     createEl('div', { class: 'sysprompt__media' }, [
       mediaThumbs,
       createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn, pasteMediaBtn].filter(Boolean)),
@@ -699,11 +726,12 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
     for (const [k, btn] of roleBtns) {
       btn.setAttribute('aria-pressed', k === role ? 'true' : 'false');
     }
-    promptBlock.hidden = role === 'sampler';
+    promptTextWrap.hidden = role === 'sampler' || role === 'media';
     lensModeRow.hidden = role !== 'lens';
-    knobsBlock.hidden = role === 'base' || role === 'lens';
+    mediaWrap.hidden = role === 'sampler';
+    knobsBlock.hidden = role !== 'sampler';
     const label = role === 'lens'
-      ? `Lens (${lensModeSelect.value || 'append'})`
+      ? `Add-on (${lensModeSelect.value || 'append'})`
       : (KIND_LABELS[role] ?? role);
     previewTag.textContent = `Will save as: ${label}`;
     previewTag.className = `preset-card__tag presets__new-preset-preview preset-kind--${role}`;
@@ -745,33 +773,36 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
     const params = readParams();
     const hasParams = Object.keys(params).length > 0;
     const externalKey = externalKeyInput.value.trim();
+    const tags = parseTagsInput(tagsInput.value);
 
     if ((role === 'base' || role === 'lens') && !hasPromptOrMedia) {
       status(ctx, 'Add a system prompt or at least one system image.', true);
       promptEl.focus();
       return;
     }
-    if (role === 'sampler' && !hasParams) {
-      status(ctx, 'Set at least one sampler knob.', true);
+    if (role === 'media' && !draftMedia.length) {
+      status(ctx, 'Attach at least one reference image.', true);
       return;
     }
-    if (role === 'bundle' && !hasPromptOrMedia && !hasParams) {
-      status(ctx, 'Add a system prompt, system image, or at least one sampler knob.', true);
-      promptEl.focus();
+    if (role === 'sampler' && !hasParams) {
+      status(ctx, 'Set at least one sampler knob.', true);
       return;
     }
 
     const payload = {
       name,
       prompt_mode: role === 'lens' ? (lensModeSelect.value || 'append') : 'replace',
-      system_prompt: role === 'sampler' ? null : promptText,
-      params: (role === 'sampler' || role === 'bundle') ? params : {},
+      system_prompt: (role === 'sampler' || role === 'media') ? null : promptText,
+      params: role === 'sampler' ? params : {},
     };
     if (role !== 'sampler' && draftMedia.length) {
       payload.system_media = draftMedia;
     }
     if (externalKey) {
       payload.external_key = externalKey;
+    }
+    if (tags.length) {
+      payload.tags = tags;
     }
 
     createBtn.disabled = true;
@@ -799,8 +830,9 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
       previewTag,
     ]),
     roleGroup,
-    createEl('div', { class: 'presets__new-preset-fields' }, [nameInput, externalKeyInput]),
-    promptBlock,
+    createEl('div', { class: 'presets__new-preset-fields' }, [nameInput, externalKeyInput, tagsInput]),
+    promptTextWrap,
+    mediaWrap,
     knobsBlock,
     createEl('div', { class: 'preset-edit__buttons' }, [createBtn, cancelBtn]),
   ]);
@@ -960,6 +992,10 @@ function buildCard(ctx, preset) {
       title: `External sync key: ${preset.external_key}`,
     }, [preset.external_key])
     : null;
+  const userTags = (preset.tags ?? []).map((t) => createEl('span', {
+    class: 'preset-card__tag preset-card__tag--user',
+    title: `Tag: ${t}`,
+  }, [`#${t}`]));
 
   const editBtn = createEl('button', {
     type: 'button', class: 'btn btn--sm', title: 'Edit this preset\'s prompt and settings',
@@ -996,7 +1032,7 @@ function buildCard(ctx, preset) {
   ]);
 
   const head = createEl('header', { class: 'preset-card__head' }, [
-    createEl('div', { class: 'preset-card__title' }, [nameEl, kindTag, tag, modeTag, keyTag].filter(Boolean)),
+    createEl('div', { class: 'preset-card__title' }, [nameEl, kindTag, tag, modeTag, keyTag, ...userTags].filter(Boolean)),
     actions,
   ]);
   const body = createEl('div', { class: 'preset-card__body' }, buildReadout(ctx, preset));
@@ -1043,13 +1079,11 @@ function buildReadout(ctx, preset) {
     const resolveBtn = createEl('button', {
       type: 'button',
       class: 'btn btn--sm btn--ghost',
-      disabled: !s.chatModelId,
       title: s.chatModelId
         ? `Resolve this recipe via /v1/presets/resolve against ${s.chatModelId}`
-        : 'No chat model available to test resolution',
+        : 'Resolve this recipe via /v1/presets/resolve (model-agnostic)',
     }, ['Test resolve']);
     resolveBtn.addEventListener('click', async () => {
-      if (!s.chatModelId) return;
       if (!previewHost.hidden) {
         previewHost.hidden = true;
         previewHost.replaceChildren();
@@ -1061,21 +1095,40 @@ function buildReadout(ctx, preset) {
       try {
         const res = await api.resolvePresets({
           presets: [preset.id],
-          model: s.chatModelId,
+          ...(s.chatModelId ? { model: s.chatModelId } : {}),
           inline_media: false,
         }, { signal: ctx.signal });
         if (!ctx.alive) return;
+        const idToName = new Map((res.resolved_presets ?? []).map((rp) => [rp.id, rp.name]));
+        const nameOf = (id) => (id === 'caller' ? 'caller' : (idToName.get(id) ?? id));
         const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
+        const shadowed = (res.shadowed ?? []).map((sh) => (
+          sh.channel === 'params' && sh.key
+            ? `${sh.key} (${nameOf(sh.preset_id)} → ${nameOf(sh.by_preset_id)})`
+            : `${nameOf(sh.preset_id)} replaced by ${nameOf(sh.by_preset_id)}`
+        ));
+        const paramSources = Object.entries(res.param_sources ?? {}).map(([k, srcId]) => `${k}←${nameOf(srcId)}`);
+        const resolvedTags = res.resolved_tags ?? [];
         const srcCount = (res.resolved_presets ?? []).length;
         const mediaCount = (res.resolved_system_media ?? []).length;
         const placementNote = res.system_media_placement === 'first_user' ? ' (first user turn)' : '';
         const mediaPart = mediaCount
           ? ` · ${mediaCount} system image${mediaCount === 1 ? '' : 's'}${placementNote}`
           : '';
+        const targetLabel = res.model ? `Resolved against ${res.model}` : 'Resolved (model-agnostic)';
         const lines = [
           createEl('div', { class: 'muted small' }, [
-            `Resolved against ${res.model} (${srcCount} source${srcCount === 1 ? '' : 's'}${mediaPart}) · ${knobSummary(res.resolved_params)}`,
+            `${targetLabel} (${srcCount} source${srcCount === 1 ? '' : 's'}${mediaPart}) · ${knobSummary(res.resolved_params)}`,
           ]),
+          resolvedTags.length
+            ? createEl('div', { class: 'muted small' }, [`Tags: ${resolvedTags.map((t) => `#${t}`).join(' ')}`])
+            : null,
+          paramSources.length
+            ? createEl('div', { class: 'muted small' }, [`Param sources: ${paramSources.join(', ')}`])
+            : null,
+          shadowed.length
+            ? createEl('div', { class: 'preset-resolve-preview__warn small' }, [`Overrides: ${shadowed.join('; ')}`])
+            : null,
           dropped.length
             ? createEl('div', { class: 'preset-resolve-preview__warn small' }, [`Dropped: ${dropped.join(', ')}`])
             : null,
@@ -1245,6 +1298,7 @@ function buildEditor(ctx, preset) {
   const storedMode = preset.prompt_mode || 'replace';
   const storedMedia = [...(preset.system_media ?? [])];
   const storedComp = [...(preset.composition ?? [])];
+  const storedTags = [...(preset.tags ?? [])];
   let draftMedia = [...storedMedia];
   let mediaDirty = false;
   let compDirty = false;
@@ -1277,6 +1331,17 @@ function buildEditor(ctx, preset) {
     createEl('option', { value: 'append' }, ['Append']),
   ]);
   modeSelect.value = storedMode;
+  const tagsId = `preset-tags-${preset.id}`;
+  const tagsInput = createEl('input', {
+    id: tagsId,
+    type: 'text',
+    class: 'input',
+    value: storedTags.join(', '),
+    placeholder: 'Optional tags (comma-separated), e.g. json, contract',
+    'aria-label': 'Preset tags',
+  });
+  const tagsValue = () => parseTagsInput(tagsInput.value);
+
   const modeRow = createEl('div', { class: 'preset-edit__meta' }, [
     createEl('div', { class: 'preset-edit__mode-row' }, [
       createEl('label', { for: modeId }, ['Prompt mode']),
@@ -1284,6 +1349,10 @@ function buildEditor(ctx, preset) {
       createEl('span', { id: modeHelpId, class: 'muted small' }, [
         'How this prompt combines when chained via /v1/presets/resolve.',
       ]),
+    ]),
+    createEl('div', { class: 'preset-edit__mode-row' }, [
+      createEl('label', { for: tagsId }, ['Tags']),
+      tagsInput,
     ]),
     preset.external_key
       ? createEl('div', { class: 'preset-edit__key-row muted small' }, [
@@ -1403,6 +1472,7 @@ function buildEditor(ctx, preset) {
       openedAt,
       system_prompt: promptValue(),
       prompt_mode: modeSelect.value || 'replace',
+      tags: tagsValue(),
       ...(mediaDirty ? { system_media: draftMedia } : {}),
       ...(compDirty ? { composition: compEditor.getRefs() } : {}),
       params: paramsValue(),
@@ -1417,6 +1487,7 @@ function buildEditor(ctx, preset) {
   const isDirty = () => (
     promptValue() !== stored
     || (modeSelect.value || 'replace') !== storedMode
+    || JSON.stringify(tagsValue()) !== JSON.stringify(storedTags)
     || mediaDirty
     || compDirty
     || touched.size > 0
@@ -1471,7 +1542,7 @@ function buildEditor(ctx, preset) {
   return editorEl;
 }
 
-async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_media, composition, params }) {
+async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, tags, system_media, composition, params }) {
   try {
     // Re-read FIRST: the write keeps no history, so it must not land on a row
     // that changed after this editor opened on it.
@@ -1494,6 +1565,7 @@ async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, system_
     // No `name`: PUT patches only the fields it is given, and re-sending a
     // cached name would revert a rename made on another device.
     const body = { system_prompt, params, prompt_mode };
+    if (tags !== undefined) body.tags = tags;
     if (system_media !== undefined) body.system_media = system_media;
     if (composition !== undefined) body.composition = composition.length ? composition : null;
     const saved = await api.updatePreset(preset.id, body);
@@ -1567,6 +1639,7 @@ async function duplicate(ctx, preset) {
       prompt_mode: source.prompt_mode ?? 'replace',
       ...(source.system_media?.length ? { system_media: source.system_media } : {}),
       ...(source.composition?.length ? { composition: [...source.composition] } : {}),
+      ...(source.tags?.length ? { tags: [...source.tags] } : {}),
       params: { ...(source.params ?? {}) },
     });
     if (!ctx.alive) return;

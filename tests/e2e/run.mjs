@@ -579,6 +579,8 @@ async function main() {
         });
         await page.waitFor(() => document.querySelectorAll('.preset-stack__chip').length === 3,
           'three active chips in preset stack');
+        await page.js(() => document.querySelector('.preset-picker-dialog__done')?.click());
+        await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'), 'Knobs picker closed via Done');
 
         const promptAfterKnobs = await page.js(() => document.querySelector('.sysprompt-card__preview')?.textContent ?? '');
         assert(promptAfterKnobs.includes('[HAND_EDITED]'),
@@ -2784,7 +2786,7 @@ async function main() {
       }
     });
 
-    await suite.check('presets: New preset role starter (Lens & Knobs), drawer granular Save, and Role Picker + New lens jump', async () => {
+    await suite.check('presets: New preset role starter (Add-on & Knobs + tags), drawer granular Save, and Role Picker + New add-on jump', async () => {
       const createdIds = [];
       const conv = await api('POST', '/v1/conversations', {
         title: 'E2E Granular Preset Save',
@@ -2793,29 +2795,42 @@ async function main() {
         params: { temperature: 0.4 },
       });
       try {
-        // 1. #/presets -> New preset -> Lens (Append)
+        // 1. #/presets -> New preset -> Add-on (Append) + tags
         await route(page, 'presets');
         await clickText(page, '.presets__toolbar button', 'New preset');
         await page.waitFor(() => !document.querySelector('.presets__new-preset')?.hidden, 'New preset form');
         await page.js(() => {
           const form = document.querySelector('.presets__new-preset');
-          const lensBtn = [...form.querySelectorAll('.presets__new-preset-role')].find((b) => b.textContent.trim() === 'Lens');
-          lensBtn?.click();
-          const nameInput = form.querySelector('.presets__new-preset-fields input');
-          nameInput.value = 'E2E Granular Lens';
+          const addonBtn = [...form.querySelectorAll('.presets__new-preset-role')].find((b) => b.textContent.trim() === 'Add-on');
+          addonBtn?.click();
+          const nameInput = form.querySelector('#new-preset-name');
+          nameInput.value = 'E2E Granular Add-on';
           nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+          const tagsInput = form.querySelector('#new-preset-tags');
+          tagsInput.value = 'Summary, Contract';
+          tagsInput.dispatchEvent(new Event('input', { bubbles: true }));
           const promptBox = form.querySelector('textarea');
           promptBox.value = 'Always end with a one-line summary.';
           promptBox.dispatchEvent(new Event('input', { bubbles: true }));
           const createBtn = [...form.querySelectorAll('.preset-edit__buttons button')].find((b) => b.textContent.trim() === 'Create preset');
           createBtn?.click();
         });
-        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Granular Lens"]')), 'created Lens card');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Granular Add-on"]')), 'created Add-on card');
         let all = (await api('GET', '/v1/presets')).presets ?? [];
-        const lensRow = all.find((p) => p.name === 'E2E Granular Lens');
-        assert(lensRow && lensRow.kind === 'lens' && lensRow.prompt_mode === 'append' && Object.keys(lensRow.params ?? {}).length === 0,
-          `expected pure append lens, got ${JSON.stringify(lensRow)}`);
-        createdIds.push(lensRow.id);
+        const addonRow = all.find((p) => p.name === 'E2E Granular Add-on');
+        assert(addonRow && addonRow.kind === 'lens' && addonRow.prompt_mode === 'append'
+          && Object.keys(addonRow.params ?? {}).length === 0
+          && JSON.stringify(addonRow.tags) === JSON.stringify(['summary', 'contract']),
+          `expected pure append add-on with tags, got ${JSON.stringify(addonRow)}`);
+        createdIds.push(addonRow.id);
+
+        // Verify user tag badge renders on card and matches search filter
+        const tagBadgeOk = await page.js(() => {
+          const card = document.querySelector('.preset-card[data-name="E2E Granular Add-on"]');
+          const tags = [...(card?.querySelectorAll('.preset-card__tag--user') ?? [])].map((el) => el.textContent.trim());
+          return tags.includes('#summary') && tags.includes('#contract');
+        });
+        assert(tagBadgeOk, 'expected #summary and #contract user tag badges on preset card');
 
         // 2. #/presets -> New preset -> Knobs (sampler only)
         await clickText(page, '.presets__toolbar button', 'New preset');
@@ -2824,7 +2839,7 @@ async function main() {
           const form = document.querySelector('.presets__new-preset');
           const knobsBtn = [...form.querySelectorAll('.presets__new-preset-role')].find((b) => b.textContent.trim() === 'Knobs');
           knobsBtn?.click();
-          const nameInput = form.querySelector('.presets__new-preset-fields input');
+          const nameInput = form.querySelector('#new-preset-name');
           nameInput.value = 'E2E Granular Knobs';
           nameInput.dispatchEvent(new Event('input', { bubbles: true }));
           const tempInput = form.querySelector('#new-preset-knob-temperature');
@@ -2840,7 +2855,7 @@ async function main() {
           `expected pure sampler preset, got ${JSON.stringify(knobsRow)}`);
         createdIds.push(knobsRow.id);
 
-        // 3. Chat drawer Save… -> Lens — Append + Role Picker "+ New lens" jump to #/presets
+        // 3. Chat drawer Save… -> Add-on — Append + Role Picker "+ New add-on" jump to #/presets
         await route(page, 'chat');
         await selectConv(page, conv);
         await page.js(() => document.querySelector('#shell-gear-btn')?.click());
@@ -2852,25 +2867,113 @@ async function main() {
           sel.value = 'lens_append';
           sel.dispatchEvent(new Event('change', { bubbles: true }));
           const inp = document.querySelector('#preset-save input');
-          inp.value = 'E2E Drawer Lens';
+          inp.value = 'E2E Drawer Add-on';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
           const btn = [...document.querySelectorAll('#preset-save button')].find((b) => b.textContent.trim() === 'Save as a new preset');
           btn?.click();
         });
         await sleep(300);
         all = (await api('GET', '/v1/presets')).presets ?? [];
-        const drawerLens = all.find((p) => p.name === 'E2E Drawer Lens');
-        assert(drawerLens && drawerLens.kind === 'lens' && drawerLens.prompt_mode === 'append' && Object.keys(drawerLens.params ?? {}).length === 0,
-          `expected drawer-saved append lens with empty params, got ${JSON.stringify(drawerLens)}`);
-        createdIds.push(drawerLens.id);
+        const drawerAddon = all.find((p) => p.name === 'E2E Drawer Add-on');
+        assert(drawerAddon && drawerAddon.kind === 'lens' && drawerAddon.prompt_mode === 'append' && Object.keys(drawerAddon.params ?? {}).length === 0,
+          `expected drawer-saved append add-on with empty params, got ${JSON.stringify(drawerAddon)}`);
+        createdIds.push(drawerAddon.id);
 
         await page.js(() => document.querySelector('.preset-slot[data-slot="lens"] .preset-slot__btn')?.click());
         await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open] .preset-picker-dialog__new')),
-          'Role Picker + New lens button');
+          'Role Picker + New add-on button');
         await page.js(() => document.querySelector('.preset-picker-dialog__new')?.click());
         await page.waitFor(() => !document.querySelector('.presets__new-preset')?.hidden
-          && (document.querySelector('.presets__new-preset-preview')?.textContent ?? '').includes('Lens'),
-          'jump from Role Picker to #/presets with New Lens form open');
+          && (document.querySelector('.presets__new-preset-preview')?.textContent ?? '').includes('Add-on'),
+          'jump from Role Picker to #/presets with New Add-on form open');
+      } finally {
+        await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
+        for (const id of createdIds) await api('DELETE', `/v1/presets/${id}`).catch(() => {});
+      }
+    });
+
+    await suite.check('presets: additive Media lane preserves Base, stackable Knobs report overrides, and model-less /resolve trace', async () => {
+      const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const createdIds = [];
+      const conv = await api('POST', '/v1/conversations', {
+        title: 'E2E Channels Stack',
+        model_id: MODEL,
+      });
+      try {
+        const baseP = await api('POST', '/v1/presets', {
+          name: 'E2E Channel Base',
+          system_prompt: 'Keep this base prompt intact.',
+          tags: ['base-tag'],
+        });
+        createdIds.push(baseP.id);
+        const mediaP = await api('POST', '/v1/presets', {
+          name: 'E2E Channel Media',
+          system_prompt: null,
+          system_media: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: tinyPng } }],
+          tags: ['ref-sheet'],
+        });
+        createdIds.push(mediaP.id);
+        assert(mediaP.kind === 'media', `expected kind=media, got ${mediaP.kind}`);
+        const k1 = await api('POST', '/v1/presets', {
+          name: 'E2E Knobs One',
+          params: { temperature: 0.5, min_p: 0.05 },
+        });
+        createdIds.push(k1.id);
+        const k2 = await api('POST', '/v1/presets', {
+          name: 'E2E Knobs Two',
+          params: { temperature: 1.1 },
+        });
+        createdIds.push(k2.id);
+
+        // 1. Model-less POST /v1/presets/resolve returns pure composition + trace
+        const nomodel = await api('POST', '/v1/presets/resolve', {
+          presets: [baseP.id, mediaP.id, k1.id, k2.id],
+          inline_media: false,
+        });
+        assert(nomodel.model === null && nomodel.messages_payload === null, 'expected model-less resolve');
+        assert(nomodel.resolved_system_prompt === 'Keep this base prompt intact.', 'base prompt preserved');
+        assert(nomodel.resolved_system_media.length === 1, 'media preserved');
+        assert(nomodel.resolved_params.temperature === 1.1 && nomodel.resolved_params.min_p === 0.05, 'knobs merged');
+        assert(nomodel.param_sources.temperature === k2.id && nomodel.param_sources.min_p === k1.id, 'param_sources tracked');
+        assert(nomodel.shadowed.some((s) => s.channel === 'params' && s.key === 'temperature' && s.by_preset_id === k2.id), 'shadowed override reported');
+        assert(nomodel.resolved_tags.includes('base-tag') && nomodel.resolved_tags.includes('ref-sheet'), 'tags unioned');
+
+        // 2. Chat drawer: choose Base, then toggle Media (must NOT replace Base!), then stack K1 + K2
+        await route(page, 'chat');
+        await selectConv(page, conv);
+        await page.js(() => document.querySelector('#shell-gear-btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-slot[data-slot="media"] .preset-slot__btn')), 'Media slot in Recipe Card');
+
+        // Choose Base
+        await page.js(() => document.querySelector('.preset-slot[data-slot="base"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="base"]')), 'Base picker');
+        await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Channel Base"] button')?.click());
+        await page.waitFor(() => (document.querySelector('.sysprompt-card__preview')?.textContent ?? '') === 'Keep this base prompt intact.',
+          'Base prompt applied');
+
+        // Add Media -> Base prompt MUST remain untouched and Media chip appears in Media slot
+        await page.js(() => document.querySelector('.preset-slot[data-slot="media"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="media"]')), 'Media picker');
+        await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Channel Media"] button')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-slot[data-slot="media"] .preset-stack__chip')), 'Media chip in Media slot');
+        await page.js(() => document.querySelector('.preset-picker-dialog__done')?.click());
+        await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'), 'Media picker closed');
+        const promptAfterMedia = await page.js(() => document.querySelector('.sysprompt-card__preview')?.textContent ?? '');
+        assert(promptAfterMedia === 'Keep this base prompt intact.',
+          `media-only preset clobbered Base prompt: ${JSON.stringify(promptAfterMedia)}`);
+
+        // Stack K1 then K2 in Knobs slot -> both chips present and override surfaced in .preset-status
+        await page.js(() => document.querySelector('.preset-slot[data-slot="sampler"] .preset-slot__btn')?.click());
+        await page.waitFor(() => Boolean(document.querySelector('.preset-picker-dialog[open][data-role="sampler"]')), 'Knobs picker');
+        await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs One"] button')?.click());
+        await page.waitFor(() => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 1, 'K1 chip');
+        await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs Two"] button')?.click());
+        await page.waitFor(() => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 2, 'K1+K2 stacked chips');
+        await page.js(() => document.querySelector('.preset-picker-dialog__done')?.click());
+        await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'), 'Knobs picker closed');
+        const statusText = await page.js(() => document.querySelector('.preset-status')?.textContent ?? '');
+        assert(statusText.includes('Overrides:') && statusText.includes('temperature overridden by E2E Knobs Two'),
+          `expected shadowed override note in .preset-status, got ${JSON.stringify(statusText)}`);
       } finally {
         await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
         for (const id of createdIds) await api('DELETE', `/v1/presets/${id}`).catch(() => {});
