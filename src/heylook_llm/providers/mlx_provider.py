@@ -1838,10 +1838,8 @@ class MLXProvider(BaseProvider):
             from mlx_vlm.speculative.drafters import (
                 load_drafter, validate_drafter_compatibility)
             from .common import dflash_runtime
-            mlx_vlm_patches.install_qwen4_moe_mtp_splitters()
             dflash_runtime.install_dflash2_compat()
             drafter, kind = load_drafter(str(Path(str(path)).expanduser()))
-            mlx_vlm_patches.bind_qwen4_moe_mtp_target(drafter)
             validate_drafter_compatibility(self.model, drafter, kind)
             bind_gemma4_drafter(drafter)
             if kind == "mtp":

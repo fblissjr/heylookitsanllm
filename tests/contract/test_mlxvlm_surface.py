@@ -575,73 +575,31 @@ class TestSpeculativeSurface:
             "mlx-vlm's speculative batch no longer takes thinking_budget_criteria: "
             "restore the thinking-budget rule in vlm_engine.drafting_blocker")
 
-class TestCarriedPatches:
-    """providers/common/mlx_vlm_patches.py applies heylook-owned load-time
-    drafter shims over mlx-vlm. Each contract test verifies safe binding,
-    upstream call-site/signature compatibility, and clean stand-down rather
-    than blocking package bumps for upstream PR retirement."""
-
-    def test_qwen4_moe_mtp_carry_accepts_only_what_upstream_would(self, monkeypatch):
-        """PATCH_QWEN4_MOE_MTP (mlx-vlm#2899/#2911), both halves, against the
-        real upstream registry and the real upstream target check.
-
-        The registry half only adds an entry upstream lacks. The target half
-        retries a refusal for a Qwen4-MoE target and for nothing else, and
-        every other condition upstream checks still decides."""
-        import copy
+    def test_upstream_qwen4_moe_mtp_registered_and_accepted(self):
+        """Upstream mlx-vlm >= 0.8.5 natively registers Qwen4-MoE MTP splitters
+        and accepts Qwen4-MoE targets on Qwen4ExpMTPDraftModel (PATCH_QWEN4_MOE_MTP
+        retired in v2.0.468)."""
         from types import SimpleNamespace
 
         from mlx_vlm.speculative.drafters import mtp_split
         from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
             Qwen4ExpMTPDraftModel)
-        from heylook_llm.providers.common import mlx_vlm_patches as patches
 
-        upstream = dict(mtp_split.MTP_SPLITTERS)
-        for moe_type, exp_type in patches.QWEN4_MOE_MTP_ALIASES.items():
-            assert exp_type in upstream, (
-                f"mlx-vlm no longer registers {exp_type}: the carry has nothing to alias")
-            upstream.pop(moe_type, None)
-        registry = dict(upstream, qwen4_moe_text="upstream:Landed")
-        monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", registry)
-        assert patches.install_qwen4_moe_mtp_splitters() is True
-        assert registry["qwen4_moe"] == upstream["qwen4_exp"]
-        assert registry["qwen4_moe_text"] == "upstream:Landed"
-        assert patches.install_qwen4_moe_mtp_splitters() is False
-        assert {k: v for k, v in registry.items() if not k.startswith("qwen4_moe")} == upstream
+        for model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+            assert model_type in mtp_split.MTP_SPLITTERS, model_type
 
         def target(model_type, hc_count=4):
             return SimpleNamespace(language_model=SimpleNamespace(
                 args=SimpleNamespace(model_type=model_type, hc_count=hc_count)))
 
-        def refused(drafter, tgt):
-            try:
-                drafter.validate_target_compatibility(tgt)
-            except ValueError:
-                return True
-            return False
-
-        # The check reads only ``self.args.hc_count``, so the head is not built.
         drafter = Qwen4ExpMTPDraftModel.__new__(Qwen4ExpMTPDraftModel)
         drafter.args = SimpleNamespace(hc_count=4)
-        assert not refused(drafter, target("qwen4_exp_text"))
-        needed = refused(drafter, target("qwen4_moe_text"))
-
-        assert patches.bind_qwen4_moe_mtp_target(drafter) is True
-        assert patches.bind_qwen4_moe_mtp_target(drafter) is True
-        assert type(drafter).__module__ == Qwen4ExpMTPDraftModel.__module__
-        assert isinstance(drafter, Qwen4ExpMTPDraftModel)
-        for candidate in (drafter, copy.copy(drafter)):
-            for accepted in ("qwen4_exp", "qwen4_exp_text", *patches.QWEN4_MOE_MTP_ALIASES):
-                assert not refused(candidate, target(accepted)), accepted
-            assert refused(candidate, target("qwen4_moe_text", hc_count=2))
-            assert refused(candidate, target("qwen3_5_moe_text"))
-        if not needed:
-            pytest.skip("upstream accepts a Qwen4-MoE target unaided: retire "
-                        "PATCH_QWEN4_MOE_MTP and this test")
-
-        # Not a Qwen4 drafter: left alone.
-        assert patches.bind_qwen4_moe_mtp_target(SimpleNamespace()) is False
-        assert patches.bind_qwen4_moe_mtp_target(None) is False
+        for accepted in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+            drafter.validate_target_compatibility(target(accepted))
+        with pytest.raises(ValueError):
+            drafter.validate_target_compatibility(target("qwen4_moe_text", hc_count=2))
+        with pytest.raises(ValueError):
+            drafter.validate_target_compatibility(target("qwen3_5_moe_text"))
 
 
 class TestOwnedVisionPositionGather:

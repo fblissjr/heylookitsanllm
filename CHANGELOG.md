@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.468] - 2026-12-15
+
+Retire `PATCH_QWEN4_MOE_MTP` (now native in `mlx-vlm 0.8.5`) and bump the `mlx-vlm` floor to `>=0.8.5` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/providers/{mlx_provider,common/{mlx_vlm_patches,loader_routing}}.py`, `tests/contract/test_mlxvlm_surface.py`, `.claude/rules/{mlx,dependencies}.md`, `docs/{architecture/sharp_edges,wiki/performance_optimizations,project/{TODO,CURRENT}}.md`).
+- **Retired `PATCH_QWEN4_MOE_MTP` (−127 LOC in `mlx_vlm_patches.py`):** upstream `mlx-vlm 0.8.5` natively registers `qwen4_moe` / `qwen4_moe_text` in `mtp_split.MTP_SPLITTERS`, accepts `qwen4_moe*` in `Qwen4ExpMTPDraftModel.validate_target_compatibility`, and ships `mlx_vlm.models.qwen4_moe` on PyPI. Removed `install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`, `_AliasedTarget*`, and their call sites in `mlx_provider.py` and `loader_routing.py`, leaving only `bind_mtp_drafter` in `mlx_vlm_patches.py`.
+- **Floor bump & direct upstream contract pin:** raised `pyproject.toml` floor `mlx-vlm>=0.8.0` → `mlx-vlm>=0.8.5` (re-locked `uv.lock` offline), replaced `TestCarriedPatches` with `TestSpeculativeSurface.test_upstream_qwen4_moe_mtp_registered_and_accepted`, and updated `.claude/rules/{mlx,dependencies}.md`, `sharp_edges.md`, `performance_optimizations.md`, and `docs/project/TODO.md` (closing both completed Qwen4 `mlx-vlm` pin bullets).
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2423 passed, 0 skipped, 0 failed, 2 subtests passed`); `scripts/syntax_check.py` (`131/131`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene (`15/15`) clean.
+
 ## [2.0.467] - 2026-12-15
 
 Pre-commit syntax/lint enforcement, package & vendored JS refresh, typing/doc polish, and E2E stream-wait flake fix (`scripts/{syntax_check,build_ane_embeddings}.py`, `frontend/js/vendor/{marked.esm.js,vendor.json}`, `uv.lock`, `apps/batch-labeler/uv.lock`, `tests/{e2e/run.mjs,unit/{test_prefix_cache_and_b1_runner,test_prefix_scoped_media_cache}.py}`, `docs/{api_contract,api_integration,wiki/{README,frontend_core},project/CURRENT}.md`).

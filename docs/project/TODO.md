@@ -18,8 +18,6 @@ Older P2/P3 items live in [BACKLOG.md](./BACKLOG.md); active multi-day workstrea
 - **Qwen4's chunking sensitivity: localized 2026-12-05, nothing to fix here.** Rounding noise flipping near-tied MoE expert picks, not a wrong computation (`sharp_edges.md`, Prompt cache). Not checked: the Qwen 3.5 MoE models.
 - **`scripts/vlm_parity_probe.py` cannot certify Qwen4 either (explained 2026-12-05).** Same chunking sensitivity; the bound vision tower's output equals upstream's on the same pixels (`verify_trackb.log`).
 - **An instrument for restores on a chunk-sensitive model.** `chain_probe.py` cannot certify Qwen4. The fixed-chunking comparison lives only in local `internal/claude/qwen4/restore_exact_q4.py`; whether it becomes a mode of `chain_probe.py` is an owner call.
-- **Retire `PATCH_QWEN4_MOE_MTP`** when `mlx-vlm#2899` or `#2911` ships in the overlay: the contract test skips with a message saying so.
-- **The PyPI pin does not load `qwen4_moe`.** The model serves only with the overlay until the pin moves.
 - **Cartridges on Qwen4 are refused, not supported (v2.0.301).** `heylook cartridge build` raises on its sparse-attention cache and four-slot n-gram cache.
 
 ## Open Roadmap Items

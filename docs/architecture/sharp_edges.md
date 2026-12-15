@@ -2029,8 +2029,8 @@ found, each silent:
   to a thin unpatched passthrough and removed all `BatchGenerator`-only
   monkeypatches (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`,
   `PATCH_MTP_B1_WALK`, `PATCH_MTP_LEFT_PADDING`) from `mlx_vlm_patches.py`,
-  keeping only load-time drafter shims (`bind_mtp_drafter`,
-  `install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`).
+  leaving only `bind_mtp_drafter` after `PATCH_QWEN4_MOE_MTP` also retired in
+  `v2.0.468` (upstream `mlx-vlm 0.8.5` natively handles Qwen4-MoE MTP).
 - **The detokenizer.** mlx-vlm's BPE streaming detokenizer flushes only on a
   token that starts with a space, so a count, code or CJK text arrived in one
   lump at the end; the engine streams through mlx-lm's (vendored in stage 3
@@ -2620,8 +2620,8 @@ keeping signature, binding, call-site, and behavioral checks for active carries.
 In `v2.0.462`, all `BatchGenerator`-only carries (`PATCH_2356`,
 `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_MTP_B1_WALK`,
 `PATCH_MTP_LEFT_PADDING`) were deleted when `BatchGenerator` became an unpatched
-fallback; only load-time drafter shims (`bind_mtp_drafter`,
-`install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`) remain in
+fallback; `PATCH_QWEN4_MOE_MTP` also retired in `v2.0.468` (native in
+`mlx-vlm 0.8.5`), leaving only `bind_mtp_drafter` in
 `mlx_vlm_patches.py`. This is not the "no mlx-vlm fork" decision in
 `.claude/rules/mlx.md`, which is about carrying assistant-turn image support.
 
