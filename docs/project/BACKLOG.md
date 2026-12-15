@@ -87,102 +87,6 @@ part of AGENTS.md.
   `internal/claude/improve/harness/` into `scripts/` once it has tracked real
   use over several runs; `scripts/perf_ab.py` is the provider-level half.
 
-## e2e: audit for clicks or seeds before an async list lands (2026-09-23)
-
-Races of this shape surfaced at v2.0.73 (the panel seed before capabilities
-landed; the danger-zone click during the model-list layout shift). Audit
-only the checks the next workstream touching the chat or models page
-touches, not the whole suite.
-
-## Frontend coverage gaps found mapping chat.js (2026-09-06)
-
-Surfaced by a full structural map of `frontend/js/pages/chat.js` (3078 lines).
-None is a known bug; each is a path no automated check reaches, which is what
-a future refactor would fly blind through. Listed most-worth-doing first.
-
-- [ ] **Audio attachments have no end-to-end check at all** (P2). `addFiles`
-  and `ATTACH_KINDS` are ONE shared funnel for images and audio, and every
-  image path through it is covered (cap at 8, paste, drop, refusal, resize,
-  round-trip) while no audio path is -- so the factory is half-tested and
-  reads as fully tested. The staging half is client-side and stubbable in
-  `render.mjs` (cap, chips in `renderAttachStrip`, `buildContentBlocks`);
-  the send/render half needs a gguf model, which `tests/e2e/suites/chat.mjs`
-  already has an arm for. Asymmetric coverage of a shared factory is exactly
-  the shape that let paste ship image-only while looking done.
-- [ ] **Partly covered since v2.0.136**: `e2e:render`'s load-panel check clicks
-  `chat__load-btn` on a cold gguf model and asserts the reload body. Still
-  unchecked: the resident Reload branch, `warm_error` and the
-  `context_running` status line. **The Load / Reload button path is untested** (P3). `refreshLoadBtn`,
-  `loadModelNow`, the gguf reload-with-`ctx_size` branch, and the
-  `warm_error` / `context_running` status lines: no check references
-  `chat__load-btn`. This is the one place the chat page can spend a model
-  load, and the ctx_size branch writes config through the server.
-- [ ] **Sidebar rename is untested** (P3), including the guard in
-  `refreshAfterResume` that leaves the list alone while a rename input is
-  open. That guard exists because a WebKit rename commits against the
-  conversation object it started on and the list swapping underneath orphans
-  it -- a real bug, with nothing pinning the fix.
-- [ ] **Per-message model attribution is untested** (P3): the
-  `message-model-note` element and the `mixedModels` branch of `msgSignature`.
-Two structural notes from the same pass, both already acted on: the two
-misleading section dividers were renamed (v2.0.5), and the superseded-stream
-guard in `finishGenerate` was fixed with a check that was shown red first.
-The map's conclusion on splitting the file: don't. The streaming seam alone
-needs 11 state fields and ~15 functions crossing the boundary, and would
-separate the scroll-follow rule from `paintStream`, which enforces it.
-
-## Frontend/backend state boundary (2026-09-08) -- DONE except the device pass
-
-From an audit of what the frontend keeps client-side versus what the server
-stores. Two rules sorted every finding, and the audit found both broken in
-opposite directions:
-
-1. **A client-local value may decide what you SEE. It may never decide what the
-   server STORES.** The twin of the rule `params` already has.
-2. **Per-browser state belongs per-browser; per-document state belongs on the
-   document.** Place-keeping was stored nowhere at all.
-
-Net effect: `settings.js` now touches no browser storage, and the app is down to
-two browser-local keys (the parked system-prompt draft and which conversation
-this browser is looking at), both behind one `heylook.` namespace and one
-wrapper in `utils.js`. Backend suite green; `bun run e2e:render` green.
-
-- [ ] **Verify the batch on the iPhone 17 Pro** (P2). THE ONE THING NOT DONE --
-  it needs the physical device. `bun run e2e:render` is green and real WebKit at
-  phone size is available in the simulator, but neither can raise the software
-  keyboard (see the entry below). Three of the changes above have device-only
-  risk. The composer Map is the sharp one: swapping textarea content plus
-  `autoGrow` while the keyboard is up is exactly where iOS keeps the LAYOUT
-  viewport and shrinks only the VISUAL one, and restoring text into a focused
-  field can move the caret and scroll. The active-conversation restore needs its
-  evicted-storage path walked rather than assumed. And the models page's
-  unsaved-template warning rides `createUnloadGuard`, which binds `beforeunload`
-  ALONE while the codebase binds both spellings everywhere else (`ctx.onHide`)
-  precisely because one is not enough here -- so whether that dialog fires on the
-  phone at all is unknown and worth one check while the device is attached.
-  Do it in one sitting with the iOS entry below.
-
-## iOS keyboard check: RUN, keyboard still uncovered (2026-09-05, updated 2026-09-06)
-
-- [ ] **Run the keyboard half on a real device** (P2). The harness itself is
-  no longer unrun: `tests/e2e/ios-sim.mjs` first ran 2026-09-06 and its own
-  header carries the result and the method. What it established is a NEGATIVE
-  worth keeping -- the Simulator will not raise the software keyboard under
-  `safaridriver` (WebDriver click leaves activeElement on BODY;
-  ConnectHardwareKeyboard=false changes nothing; Element Send Keys DOES focus
-  the field and the visual viewport still never shrinks). Focus works, the
-  keyboard does not exist there. The four keyboard checks are therefore gated
-  on the ENVIRONMENT, not on the outcome, so they skip loudly rather than
-  passing vacuously, and `IOS_REAL_DEVICE=1` runs them for real. What still
-  runs in the simulator is real WebKit at phone size, which the Chrome 390px
-  checks only emulate. LEFT TO DO: attach the iPhone 17 Pro over Web Inspector
-  and run with `IOS_REAL_DEVICE=1`; the "report" check prints whether the
-  bottom nav is still on screen with the keyboard up, which decides whether
-  hiding the nav on composer focus (log_2026-09-05) is worth building. The
-  simulator lists 15 Pro devices, so safe areas differ by a few points from
-  the real target anyway. This is the same device pass the state-boundary
-  section above depends on -- do them in one sitting.
-
 ## MLX vision prefill: what v2.0.55 left open (2026-09-21)
 
 The vision path now prefills the way mlx-vlm's own loop does and lets mlx-lm
@@ -341,14 +245,6 @@ ordering and the sole-user/minimal-custom-code posture.
   Also queue: run the eval bank as the optional gate for changes touching
   templates/parsers/stop-tokens/vision (the 4 bug classes it was built on).
 
-## Presets/system-prompt follow-ups (from the v1.34.22-.24 review passes)
-
-- [ ] **Unknown `params` keys stripped on apply-then-save** (P3, edge): a
-  preset authored via the API with keys outside `PARAM_META` loses them if
-  the UI applies then re-saves it (panel state is the source of truth).
-  Fine for UI-authored presets; document or merge-through if API authoring
-  becomes real.
-
 ## Chat-template resolution follow-ups (from the v1.34.38 review, 2026-07-10)
 
 v1.34.38 made template resolution a registry concern (server import detects jinja,
@@ -389,13 +285,6 @@ derive from it. Design + decision recorded in `plan_2026-07.md` Phase 6
   (`model_service._raw_to_scanned` was migrated 2026-08-07 -- it read
   `config["vision"]`, which no entry builder writes any more, and so reported
   `vision:false` for every scanned model of both providers.)
-- [ ] **Audit the other five v3 pages for the status-area shape** (P2, found
-  2026-08-07): the models page wrote an error and then awaited an internal
-  refetch that cleared it on success, so it had never once shown a load failure
-  since the page was built (fixed v1.50.2 via a `keepStatus` flag). For chat,
-  notebook, explore, perf and jspace: find any handler that writes an error and
-  then awaits a refresh whose success path clears it. Unknown whether any share
-  the shape -- this item is the check, not a claim that they do.
 - [ ] **`test-audit` over the payload/cascade tests** (P2, found 2026-08-07):
   two green-but-blind escapes in one session, both assertions written from the
   perspective of the case the author had in mind. One actively PINNED the bug
@@ -444,13 +333,6 @@ audit; design context `internal/research/expert_offload_design_frontend.md`
   and widening `n_gpu_layers` to accept `auto`/`all` (b10362 idiom);
   `num_draft_tokens`/`prefill_step_size` effect-class re-read now that
   per_request means "refreshed live into loaded providers".
-- [ ] Small editor nits (P3): armed reload label could name the recorded
-  cost (retain last warm_ms per model); F8 field-level 422 mapping onto the
-  offending input; F6b warn when an `extra_args` token collides with a
-  managed field's declared `arg`; per-group collapse on phone widths.
-
-**Frontend TODO (v3):**
-**Docs / rot:**
 
 ## P2 - Medium Priority (scheduled)
 

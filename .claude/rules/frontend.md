@@ -7,7 +7,7 @@ paths:
 
 # Frontend (`frontend/`)
 
-Map and backend coupling: [docs/wiki/frontend_core.md](../../docs/wiki/frontend_core.md) and [docs/wiki/frontend/README.md](../../docs/wiki/frontend/README.md). User-facing behaviour: [docs/frontend_v3_user_guide.md](../../docs/frontend_v3_user_guide.md); read it before changing chat UX, and update its rough-edges section when you close one.
+Map and backend coupling: [docs/wiki/frontend_core.md](../../docs/wiki/frontend_core.md) and [docs/wiki/frontend/README.md](../../docs/wiki/frontend/README.md). Open frontend work, phone checks, and E2E gaps live under Active Mini-Projects in [docs/project/CURRENT.md](../../docs/project/CURRENT.md) ([docs/project/active/](../../docs/project/active/README.md)). User-facing behaviour: [docs/frontend_v3_user_guide.md](../../docs/frontend_v3_user_guide.md); read it before changing chat UX, and update its rough-edges section when you close one.
 
 ## Structure
 

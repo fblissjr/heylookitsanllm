@@ -32,16 +32,5 @@ Older P2/P3 items live in [BACKLOG.md](./BACKLOG.md); active multi-day workstrea
 - [ ] **Parked / Left on the table -- Tree / adaptive-`k` draft speculation (`#3b`).** High maintenance coupling when `draft_block_size` and `draft_max_context` already cover practical tuning.
 - [ ] **Each loaded MLX model gets its own `APC_MEMORY_SHARE` of the working set (`v2.0.252`).** Moot at `max_loaded_models = 1` (default). Above 1, one model's idle store keeps its memory until unload or `monitoring_api.clear_caches`. Options: divide share by `max_loaded_models`, or clear idle stores before a load.
 
-### Mobile, Dark-Mode & Embeddings Workbench
-- [ ] **Phase 4 Steps 6–7 (Token sweeps & Safari 27 scroller check):** scroller ownership check on Safari 27 + off-grid spacing/radius sweep for Step 7 (Graphite palette evaluation).
-- [ ] **Live browser verification & expanded evaluation sets (`#/embeddings`):** run Compare and Embedding Lab across audio/video and larger multimodal corpora on MLX and GGUF embedding models.
-
-## From the 2026-11-24 frontend review (v2.0.279)
-
-Open defects are tracked in [frontend_open_bugs.md](./frontend_open_bugs.md).
-
-- [ ] **Runaway scroll on editor focus (iPhone): a trial is in, not a confirmed fix** (P1). Owner report: in a very long conversation, focusing an in-place message editor scrolls the view up without stopping until Send is tapped (`sharp_edges.md`, "Scroll anchoring"). `v2.0.279` opts `html`, `#main`, and every `textarea` out of scroll anchoring. To close: reproduce before and after on the phone.
-- [ ] **Port what the removed E2E suites held, as changes reach each area** (P2). `tests/e2e/README.md` ("What was removed, and where it is") has the list and commit. First, in order: message list reconciled rather than rebuilt, tail-follow across a mid-stream viewport change, and the paint-cost instrument the battery phase needs.
-- [ ] **Left on purpose (do when touched):** the Models applet rebuilds every row and the open config editor on any action (nothing breaks, rarely used on the phone).
-- [ ] **Confirm on the phone** (`v2.0.282` was checked in Chrome only): Return gives a newline; tap boxes feel right on message actions; the Load strip for a cold model does not crowd the bar at the owner's text size; the scrim; removing `html.tab-hidden` changed nothing visible.
-- [ ] **Remaining battery cuts (wait for phone baseline):** the thinking trace as one growing text node, and the per-paint sanitize/re-parse of the streaming tail (the other two cuts — redundant warm-turn `refreshLoadedIds()` and whole-thread `mixedModels` signature churn — shipped in `v2.0.439`).
+### Frontend
+- Open frontend work (iPhone 17 Pro Safari device pass, `FB-01`, streaming battery cuts, remaining E2E coverage gaps, and `#/embeddings` live checks) is consolidated in [active/frontend-polish.md](./active/frontend-polish.md).

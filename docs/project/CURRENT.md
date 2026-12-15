@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.465, `main`.
+Last updated: 2026-12-15, v2.0.466, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -10,7 +10,7 @@ Pre-`v2.0.433` verification rows and earlier handoff history are archived in git
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| *(none)* | — | — | All active mini-projects (`preset-schema-and-receipts`, `repo-cleanup`) completed and graduated (`v2.0.460`, `v2.0.463`) |
+| Frontend polish, iPhone Safari pass & E2E coverage | [active/frontend-polish.md](./active/frontend-polish.md) | `frontend/**`, `tests/e2e/**`, `docs/wiki/frontend/**`, `docs/frontend_v3_user_guide.md` | Active — consolidated single home (`v2.0.466`); Wave 1 (iPhone 17 Pro Safari pass incl. `FB-01`), Wave 2 (battery/paint-cost), Wave 3 (E2E coverage gaps) |
 
 Parallel sessions (e.g., frontend refactoring) add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above so workstreams stay isolated and discoverable. Remove both the file (`git rm`) and its row when done.
 
@@ -26,6 +26,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.466 Consolidate open frontend work into `docs/project/active/frontend-polish.md`, retire `docs/project/frontend_open_bugs.md`, prune stale v3 frontend rot from `TODO.md` & `BACKLOG.md` (-118 lines), & tighten `AGENTS.md` / `.claude/rules/frontend.md` single-home rules (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/test_{docs_hygiene,rule_paths,status_doc_size}.py -q` **15/15 passed**; `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: full pytest, `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (docs/rules-only). | v2.0.466 |
 | v2.0.465 Post-cleanup hardening & wiki reduction — `F401`/`F821`/`F841` lint in `scripts/syntax_check.py` + 21 unused imports removed, Gemma 4 `eff_greedy` & `DFlashSession` caller tests, `docs/wiki/frontend/` trimmed to v4 invariants (5,338 → 331 lines), `AGENTS.md` git/lint notes, & live Qwen4 MTP check (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2423/2423 passed** (2 subtests); live drafted MLX check on `Qwen4-35B-A3B-MLX-8bit-e4bit` (`seed=12345`, `temperature=0.8`, `presence_penalty=0.5`, cold + warm `R1 == R2 == R3` byte-identical + `speculative.accepted=16/31`); docs hygiene (`15/15`), `scripts/syntax_check.py` (`131/131` syntax + `F401/F821/F841`), `scripts/vendor_frontend.py --verify`, `check_version_sync.py`, `guard_stable_channel.sh` clean. | v2.0.465 |
 | v2.0.464 Post-audit polish & live drafted-MLX check — `gemma4_runtime.py` `eff_greedy` + dead locals, `speculative_verify.py` `gen_history=None` guard, `speculative_session`/`dflash_runtime` dead imports, remaining `spec §4` links & Chat wiki v4 banners, `fb-gemini-plugins` `d9d65ae` wire polish (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2421/2421 passed** (2 subtests); live drafted MLX check on `gemma-4-26B-A4B-it-qat-4bit-g32` (`seed=12345`, `temperature=0.8`, `presence_penalty=0.5`, warm-vs-warm byte-identical + `speculative.accepted > 0` + `performance.sampling`); `heylook-provider` plugin pytest **69/69**; docs hygiene (`15/15`), `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh` clean. | v2.0.464 |
 | v2.0.463 Pass 4 `repo-cleanup` closeout & live 4-arm certification — standalone `docs/api_contract.md` (split from `frontend_v3_spec.md` §4 + missing routes), `sharp_edges.md` & `docs/wiki/frontend/` scrub, `docs/api_integration.md` + `fb-gemini-plugins` `heylook-provider` `v0.30.12` (`489796f`) lockstep sync, & retired `repo-cleanup.md` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2421/2421 passed** (2 subtests); live isolated `:8992` 4-arm `tests/smoke/run.py` (`mlx-text` `Qwen3-0.6B-8bit-mlx`, `mlx-vision` `Qwen3.5-0.8B-MLX-8bit`, `gguf` `JonathanColetti_Qwen3.8-27B-Uncensored-GGUF`, `audio` `cohere-transcribe-2.0-nano_q8_ane` + `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16`) **108/108 passed** (5 skipped); live `tests/eval/run.py` (`Qwen3.5-0.8B-MLX-8bit`) **12/12 passed**; `heylook-provider` plugin pytest **69/69**; `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. | v2.0.463 |

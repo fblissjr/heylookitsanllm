@@ -20,4 +20,4 @@ Other v4 applets — **Loom** (`#/loom`, see [docs/loom.md](../../loom.md)), **A
 
 - Keep these pages focused on **ownership, routes, and invariants** — not line-by-line JS walkthroughs that rot on every edit.
 - Update the matching page in the same commit when a subsystem's ownership, routes, or invariants change (`AGENTS.md`).
-- When a page and the code disagree, the code is right and the page needs the fix. Open browser/phone defects live in [frontend_open_bugs.md](../../project/frontend_open_bugs.md).
+- When a page and the code disagree, the code is right and the page needs the fix. Open frontend work and browser/phone defects are tracked under Active Mini-Projects in [CURRENT.md](../../project/CURRENT.md) ([active/](../../project/active/README.md)).
