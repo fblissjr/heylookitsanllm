@@ -73,7 +73,7 @@ globalThis.document = {
   createTextNode: (t) => String(t),
 };
 
-const { createSettingsBag } = await import('../../frontend/js/settings.js');
+const { createSettingsBag, hydratePresetSchema, keyOffered, rowModel, PARAM_META } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 
@@ -184,4 +184,54 @@ test('createServerStore deduplicates in-flight fetches, tracks residency and cap
   store.setAppletBusy('loom', false);
   assert.equal(store.hasAnyBusy(), false);
   assert.ok(events.includes('models') && events.includes('admin') && events.includes('busy'));
+});
+
+test('hydratePresetSchema enforces provider gating and dependsOn without dead hard-bound writes', () => {
+  const prevContrast = { ...PARAM_META.layer_contrast };
+  const prevBudget = { ...PARAM_META.thinking_budget_tokens };
+  try {
+    const ok = hydratePresetSchema({
+      sampler_fields: {
+        layer_contrast: {
+          capability: 'layer_contrast',
+          providers: ['mlx'],
+          depends_on: null,
+          min: 0,
+          max: 2,
+        },
+        thinking_budget_tokens: {
+          capability: 'thinking_budget',
+          providers: null,
+          depends_on: { enable_thinking: true },
+          min: 0,
+        },
+      },
+    });
+    assert.equal(ok, true);
+    assert.deepEqual(PARAM_META.layer_contrast.providers, ['mlx']);
+    assert.deepEqual(PARAM_META.thinking_budget_tokens.dependsOn, { enable_thinking: true });
+    assert.equal('hardMin' in PARAM_META.layer_contrast, false);
+    assert.equal('hardMax' in PARAM_META.layer_contrast, false);
+
+    const ggufModel = rowModel({ id: 'm-gguf', provider: 'gguf', capabilities: ['layer_contrast'] });
+    const mlxModel = rowModel({ id: 'm-mlx', provider: 'mlx', capabilities: ['layer_contrast'] });
+    assert.equal(keyOffered('layer_contrast', ggufModel), false);
+    assert.equal(keyOffered('layer_contrast', mlxModel), true);
+
+    const bag = createSettingsBag({ enable_thinking: false });
+    const panel = createSettingsPanel({
+      bag,
+      idPrefix: 'prov-test',
+      caps: ['thinking', 'thinking_budget', 'layer_contrast'],
+      provider: 'gguf',
+    });
+    assert.equal(panel.querySelector('#prov-test-layer_contrast'), null);
+    const budgetInput = panel.querySelector('#prov-test-thinking_budget_tokens');
+    assert.ok(budgetInput);
+  } finally {
+    Object.keys(PARAM_META.layer_contrast).forEach((k) => delete PARAM_META.layer_contrast[k]);
+    Object.assign(PARAM_META.layer_contrast, prevContrast);
+    Object.keys(PARAM_META.thinking_budget_tokens).forEach((k) => delete PARAM_META.thinking_budget_tokens[k]);
+    Object.assign(PARAM_META.thinking_budget_tokens, prevBudget);
+  }
 });

@@ -62,10 +62,6 @@ export function hydratePresetSchema(schema) {
     }
     if ('providers' in spec) meta.providers = Array.isArray(spec.providers) ? [...spec.providers] : null;
     if ('depends_on' in spec) meta.dependsOn = spec.depends_on ? { ...spec.depends_on } : null;
-    if (typeof spec.min === 'number') meta.hardMin = spec.min;
-    if (typeof spec.max === 'number') meta.hardMax = spec.max;
-    if (typeof spec.exclusive_min === 'number') meta.hardExclusiveMin = spec.exclusive_min;
-    if (typeof spec.exclusive_max === 'number') meta.hardExclusiveMax = spec.exclusive_max;
     updated = true;
   }
   return updated;
@@ -124,13 +120,19 @@ export function rowThinking(row) {
 
 export function rowModel(row) {
   return row
-    ? { id: row.id ?? null, caps: row.capabilities ?? [], thinking: rowThinking(row) }
+    ? {
+      id: row.id ?? null,
+      provider: row.provider ?? row.engine?.provider ?? null,
+      caps: row.capabilities ?? [],
+      thinking: rowThinking(row),
+    }
     : null;
 }
 
 export function keyOffered(key, model) {
   const meta = PARAM_META[key];
   if (meta.requiresCap && !model.caps.includes(meta.requiresCap)) return false;
+  if (Array.isArray(meta.providers) && model.provider && !meta.providers.includes(model.provider)) return false;
   if (key === 'thinking_budget_tokens' && model.thinking?.budget?.enforced === false) return false;
   return true;
 }

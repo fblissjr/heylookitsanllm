@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.454] - 2026-12-15
+
+Enforce hydrated `/v1/presets/schema` metadata (`providers`, `dependsOn`) in frontend settings widgets, drop unused `hardMin`/`hardMax` writes, and lock `PARAM_META`/derived-sampler parity (`frontend/js/settings.js`, `frontend/core/ui/settings-panel.js`, `frontend/core/shell.js`, `tests/unit/test_request_schema_parity.py`, `tests/e2e/settings-bag.test.mjs`, `docs/project/CURRENT.md`).
+- **Hydrated schema enforcement (`settings.js`, `settings-panel.js`, `shell.js`):** removed 4 unused `hardMin`/`hardMax`/`hardExclusiveMin`/`hardExclusiveMax` writes from `hydratePresetSchema`; included `provider` in `rowModel()` and enforced `meta.providers` in `keyOffered()`; accepted `provider` in `createSettingsPanel()` and honored `meta.dependsOn?.enable_thinking === true` in `sync()`; logged `console.warn` instead of silently swallowing `/v1/presets/schema` fetch failures in `shell.js`.
+- **Parity & unit tests (`test_request_schema_parity.py`, `settings-bag.test.mjs`):** pinned derived `EFFECTIVE_SAMPLER_KEYS`, `REQUEST_SAMPLER_FIELDS`, and `frontend/js/settings.js` `PARAM_META` key set + fallback `requiresCap` against `build_sampler_schema()`; added unit coverage for `hydratePresetSchema`, `keyOffered` provider gating, and `createSettingsPanel` provider/dependsOn handling.
+- **Verification:** `node --test tests/e2e/*.test.mjs` (`66/66`); `.venv/bin/pytest tests/unit/test_request_schema_parity.py tests/unit/test_preset_api.py tests/unit/test_samplers.py -q` on Metal (`39/39`); `scripts/syntax_check.py` (`129/129`), `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean. NOT run: full pytest suite, `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (targeted schema/settings polish).
+
 ## [2.0.453] - 2026-12-15
 
 Wave 2 Part 1 of `repo-cleanup` + owner-approved `apps/optloop-lib` & `apps/archive/` retirement (`src/heylook_llm/{utils,service_manager,server,model_service,model_importer,router,app_launcher,memory,mlx_overlay,audio_runtime,ram_fit,streaming_utils,preset_io}.py`, `src/heylook_llm/providers/{mlx_provider,video_windows,common/{mlx_vlm_patches,mlx_pipeline,cartridge,prefix_cache,vlm_engine}}.py`, `scripts/mlx_pipeline_worker.py`, `tests/{conftest,e2e/run.mjs,e2e/lib/server.mjs,unit/*}`, `.gitignore`, `.claude/rules/scripts-and-apps.md`, `README.md`, `docs/{README,project/BACKLOG,project/CURRENT,project/active/repo-cleanup}.md`).

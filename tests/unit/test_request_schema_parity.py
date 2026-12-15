@@ -164,3 +164,47 @@ class TestRequestSchemaParity:
                 f"thinking_budget_tokens vs ThinkingConfig.budget_tokens: {_bounds(tb_a)!r} vs {_bounds(tb_b)!r}"
             )
         assert not mismatches, "shared fields disagree:\n" + "\n".join(mismatches)
+
+    def test_derived_sampler_keys_and_frontend_param_meta_parity(self):
+        """Pin derived EFFECTIVE_SAMPLER_KEYS / REQUEST_SAMPLER_FIELDS against ChatRequest
+        and verify frontend PARAM_META keys + fallback requiresCap stay synced with
+        build_sampler_schema()."""
+        from pathlib import Path
+        import re
+
+        from heylook_llm.samplers import (
+            EFFECTIVE_SAMPLER_KEYS,
+            REQUEST_SAMPLER_FIELDS,
+            build_sampler_schema,
+        )
+
+        expected_effective = {
+            "temperature", "top_p", "top_k", "min_p", "max_tokens",
+            "repetition_penalty", "repetition_context_size", "presence_penalty",
+            "enable_thinking", "reasoning_effort", "thinking_budget_tokens",
+            "loop_contrast", "layer_contrast",
+        }
+        assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective
+        assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed"}
+
+        schema = build_sampler_schema()
+        settings_js = (Path(__file__).resolve().parents[2] / "frontend/js/settings.js").read_text(encoding="utf-8")
+        block = re.search(r"export const PARAM_META = \{(.*?)\n\};", settings_js, re.S)
+        assert block, "could not locate PARAM_META block in frontend/js/settings.js"
+        param_meta_caps: dict[str, str | None] = {}
+        for m in re.finditer(r"^\s{2}([a-z_]+):\s*\{([^}]*)\}", block.group(1), re.M | re.S):
+            key, body = m.group(1), m.group(2)
+            cap_m = re.search(r"requiresCap:\s*'([^']+)'", body)
+            param_meta_caps[key] = cap_m.group(1) if cap_m else None
+
+        assert set(param_meta_caps.keys()) == set(schema.keys()), (
+            f"PARAM_META keys drifted from /v1/presets/schema: "
+            f"only_js={sorted(set(param_meta_caps) - set(schema))}, "
+            f"only_py={sorted(set(schema) - set(param_meta_caps))}"
+        )
+        cap_mismatches = [
+            f"{k}: PARAM_META.requiresCap={param_meta_caps[k]!r} vs schema.capability={schema[k]['capability']!r}"
+            for k in sorted(schema)
+            if param_meta_caps[k] != schema[k]["capability"]
+        ]
+        assert not cap_mismatches, "PARAM_META capability drift:\n" + "\n".join(cap_mismatches)

@@ -459,5 +459,7 @@ export async function mountShell() {
 
   await navigate();
   server.refresh({ force: false }).catch(() => {});
-  api.presetSchema().then(hydratePresetSchema).catch(() => {});
+  api.presetSchema().then(hydratePresetSchema).catch((err) => {
+    console.warn('Could not load /v1/presets/schema:', err?.message ?? err);
+  });
 }

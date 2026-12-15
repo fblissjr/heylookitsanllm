@@ -180,6 +180,7 @@ function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix)
 export function createSettingsPanel({
   bag = createSettingsBag(),
   caps = [],
+  provider = null,
   scope = null,
   modelDefaults = {},
   samplerDefaults = null,
@@ -191,7 +192,7 @@ export function createSettingsPanel({
 } = {}) {
   const rows = { thinking: [], core: [], advanced: [] };
   const controls = [];
-  const model = { caps, thinking };
+  const model = { caps, thinking, provider };
 
   const lookup = (key) => {
     if (key === 'enable_thinking') return caps.includes('thinking') ? (modelDefaults[key] ?? null) : null;
@@ -234,7 +235,7 @@ export function createSettingsPanel({
       noteEl.hidden = !text;
       if (noteEl.textContent !== (text ?? '')) noteEl.textContent = text ?? '';
       if (key === 'thinking_budget_tokens') noteEl.title = budgetReason(thinking) ?? '';
-      if (meta.sub) row.hidden = thinkingOff();
+      if (meta.sub || meta.dependsOn?.enable_thinking === true) row.hidden = thinkingOff();
       return overridden;
     };
     control.addEventListener('change', () => { syncAll(); if (key === 'enable_thinking') syncDefaults(); });
