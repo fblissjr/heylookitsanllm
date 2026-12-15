@@ -131,3 +131,21 @@ def test_verify_speculative_round_greedy_leviathan_penalties_and_block_verify():
     )
     assert acc_p == 0
     assert toks_p[0] != 1
+
+    # 4. penalty_processors with gen_history=None skips penalties cleanly instead of crashing.
+    acc_none, toks_none = verify_speculative_round(
+        logits,
+        proposals,
+        None,
+        sampler=s_greedy,
+        proxy_sampler=s_greedy,
+        greedy=True,
+        penalty_processors=[_suppress_tok1],
+        gen_history=None,
+        positioned=False,
+        use_block_verify=False,
+        budget=5,
+        base_position=0,
+    )
+    assert acc_none == 2
+    assert toks_none == [1, 2, 3]

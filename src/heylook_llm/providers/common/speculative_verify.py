@@ -110,7 +110,7 @@ def verify_speculative_round(
     proxy_sampler: Any,
     greedy: bool,
     penalty_processors: list[Any],
-    gen_history: list[int],
+    gen_history: Optional[list[int]],
     positioned: bool,
     use_block_verify: bool,
     budget: int,
@@ -141,7 +141,7 @@ def verify_speculative_round(
     rng = getattr(proxy_sampler, "_heylook_rng", None)
 
     def _penalize(raw_logits: mx.array) -> mx.array:
-        if not penalty_processors:
+        if not penalty_processors or gen_history is None:
             return raw_logits
         return apply_mtp_penalties(
             mx, raw_logits, draft_list, (penalty_processors, gen_history)

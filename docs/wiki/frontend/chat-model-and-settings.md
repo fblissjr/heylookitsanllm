@@ -2,6 +2,8 @@
 
 last updated: 2026-12-15
 
+> **v4 status note (v2.0.464):** The per-function maps below predate v4 `createApplet` / `SettingsBag` (`frontend/js/settings.js`) and the retirement of `notebook` / `streamMessages`. For current architecture and rules, see [frontend_core.md](../frontend_core.md) and [.claude/rules/frontend.md](../../../.claude/rules/frontend.md).
+
 This page maps, on the chat page, which model a conversation uses, how that model gets loaded, and which sampler settings and system prompt ride on a request. It starts at the model select, the load controls, the engine chip and readout, the thinking button, the settings drawer's preset, prompt and sampler sections, and the composer's prompt preview. It stops at the generate request itself ([chat-generation.md](chat-generation.md)), conversation select, create and delete ([chat-documents.md](chat-documents.md)), message rows and their drop notes ([chat-messages.md](chat-messages.md)), staged media and its pricing ([chat-attachments.md](chat-attachments.md)), and the model config editor and the inside of `engine.js` rendering ([models-and-config.md](models-and-config.md)). The overview this page sits below is [frontend_core.md](../frontend_core.md); the mechanisms and settled owner decisions are in `.claude/rules/frontend.md` and `.claude/rules/engine-contract.md`.
 
 ## Files and what each owns

@@ -2,6 +2,8 @@
 
 last updated: 2026-11-24
 
+> **v4 status note (v2.0.464):** The per-function maps below predate v4 `createApplet` / `SettingsBag` (`frontend/js/settings.js`) and the retirement of `notebook` / `streamMessages`. For current architecture and rules, see [frontend_core.md](../frontend_core.md) and [.claude/rules/frontend.md](../../../.claude/rules/frontend.md).
+
 This page maps the document side of the chat applet (`frontend/applets/chat/index.js`): what runs from the first line of `setup` until the applet shows a conversation, the conversation list and its row controls, opening, creating, cloning, renaming and deleting a conversation, the resume re-adoption, per-conversation composer drafts, the two browser-stored keys, and the no-conversation state up to the point where the first Send hands off to generation. It sits below [frontend_core.md](../frontend_core.md), which explains the store-mirror model in general; it does not repeat that. Generation, the message list, the model bar and settings, and attachments are mapped on their sibling pages and named here only where a flow calls into them.
 
 ## Files and what each owns

@@ -19,16 +19,12 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .speculative_verify import (
-    apply_mtp_penalties,
     sample_draft_from_logits,
     verify_speculative_round,
 )
 from .samplers import (
     SparseDraftProbs,
-    block_verify_dense,
-    block_verify_sparse,
     fast_top_k_indices,
-    leviathan_verify_sparse,
 )
 from .speculative_session import (
     MTPBlockSizer,

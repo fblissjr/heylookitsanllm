@@ -1995,20 +1995,6 @@ def bind_gemma4_drafter(
                 masks = None
                 sliding_window = self.config.text_config.sliding_window
                 kv_valid_len = self._kv_valid_len
-                spec_probs = (
-                    None
-                    if eff_greedy
-                    else getattr(sampler, "_heylook_spec_probs", None)
-                )
-                if not callable(spec_probs):
-                    spec_probs = None
-                sparse_spec_probs = (
-                    None
-                    if eff_greedy
-                    else getattr(sampler, "_heylook_sparse_spec_probs", None)
-                )
-                if not callable(sparse_spec_probs):
-                    sparse_spec_probs = None
 
                 for _ in range(block_size - 1):
                     tok_embed = self._input_embed(tok) * self._input_embed_scale
@@ -2044,16 +2030,19 @@ def bind_gemma4_drafter(
                             if self._lm_head_fn is not None
                             else self.model.embed_tokens.as_linear(h)
                         )
-                        from .speculative_verify import sample_draft_from_logits
-
-                        tok, q_entry = sample_draft_from_logits(
-                            logits, sampler=sampler, token_dtype=token_dtype
-                        )
-                        if tok is not None:
-                            if q_entry is not None:
-                                q_rows.append(q_entry)
+                        if eff_greedy:
+                            tok = mx.argmax(logits, axis=-1).astype(token_dtype)
                         else:
-                            tok = sampler(logits)
+                            from .speculative_verify import sample_draft_from_logits
+
+                            tok, q_entry = sample_draft_from_logits(
+                                logits, sampler=sampler, token_dtype=token_dtype
+                            )
+                            if tok is not None:
+                                if q_entry is not None:
+                                    q_rows.append(q_entry)
+                            else:
+                                tok = sampler(logits)
                     tokens.append(tok)
 
                 out_toks = mx.concatenate(tokens, axis=1)

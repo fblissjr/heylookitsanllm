@@ -53,7 +53,7 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 
 - `tests/unit/` and `tests/contract/` are fully green (Metal-gated skips are fine). Any failure is a regression to investigate; there is no pre-existing-failure allowlist.
 - The checks the Tests section names for what you touched have run, and you say which did not.
-- Docs moved in the same commit: the matching wiki page when a subsystem's behaviour changed, spec §4 when an API contract changed, and `sharp_edges.md` when a new rule has a story behind it.
+- Docs moved in the same commit: the matching wiki page when a subsystem's behaviour changed, `docs/api_contract.md` when an API contract changed, and `sharp_edges.md` when a new rule has a story behind it.
 - For a change landing on main, `CHANGELOG.md` has the entry and `src/heylook_llm/__init__.py` `__version__` matches it (a pre-commit guard checks this). On a branch someone else will merge, such as a loop run's, leave both alone and propose the entry in your report: sessions on main bump the version constantly, so a branch that bumps it conflicts at merge.
 - Public `pyproject.toml` and `uv.lock` stay on clean PyPI releases (local bleeding-edge builds live outside the repo under `~/.heylook/` via `scripts/build_llama.py` and `scripts/build_mlx.py`). `scripts/guard_stable_channel.sh` blocks external `git =` pins, local paths, and channel overrides unless `HEYLOOK_ALLOW_CHANNEL_COMMIT=1` is set. A pure dependency-lock sync on its own needs no CHANGELOG entry or version bump; name what moved and what ran in the commit message.
 - `internal/log/log_YYYY-MM-DD.md` is updated before the session ends.

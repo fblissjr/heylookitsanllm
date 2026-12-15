@@ -23,16 +23,10 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from .speculative_verify import (
-    apply_mtp_penalties,
     sample_draft_from_logits,
     verify_speculative_round,
 )
-from .samplers import (
-    SparseDraftProbs,
-    block_verify_dense,
-    block_verify_sparse,
-    leviathan_verify_sparse,
-)
+from .samplers import SparseDraftProbs
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -489,13 +483,6 @@ class SpeculativeSession:
             position=_mtp_draft_position(self.position),
             kv_valid_len=self.position,
             left_padding=None,
-        )
-
-    def _apply_penalties(self, logits_2d: mx.array, draft_list: list[int]) -> mx.array:
-        if not self.penalty_processors or self.gen_history is None:
-            return logits_2d
-        return apply_mtp_penalties(
-            mx, logits_2d, draft_list, (self.penalty_processors, self.gen_history)
         )
 
     def _walk(

@@ -984,7 +984,7 @@ sets no token); everything else is open.
 | `GET /v1/capabilities` | Server version, optimizations, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
 | `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
-| `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size, resident models only (§3, spec §4 "Image plan") |
+| `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size, resident models only (§3, `api_contract.md` "Image plan") |
 | `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/cache/warm`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
 | `POST /v1/requests/{request_id}/reasoning-end` | Close the open thinking block early, by `X-Request-ID` (§6) |
 | `POST /v1/embeddings` | One pooled vector per input item, embedding models only (§10) |
@@ -993,7 +993,7 @@ sets no token); everything else is open.
 | `GET /v1/audio/voices`, `POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}` | List, register, or delete model-agnostic server-side named TTS voices with live multi-model cache invalidation (§11) |
 | `GET /v1/admin/storage`, `POST /v1/admin/storage/prune` (admin) | Inspect managed disk usage and dry-run/prune stale prefix snapshots and unreferenced voice files |
 
-**Server-side conversation store** (spec §4, conversations; SQLite WAL-backed,
+**Server-side conversation store** (`api_contract.md`, conversations; SQLite WAL-backed,
 what this repo's chat page uses). An alternative to keeping history
 client-side: the server stores the messages and media and builds each
 request itself.
@@ -1027,7 +1027,7 @@ use the same names, so expanding one onto `/v1/messages` means either renaming
 `GET /v1/presets/{id_or_key}/resolve?model=<id>`) to receive a directly
 sendable `/v1/messages` payload fragment with incompatible keys filtered out.
 
-**Presets and prefix snapshots** (spec §4):
+**Presets and prefix snapshots** (`api_contract.md`):
 
 `/v1/messages` remains strictly stateless and DB-free (`preset`, `preset_id`,
 and `sampler` all return `422`). Stored presets live under one `/v1/presets`
@@ -1059,7 +1059,7 @@ retired in v2.0.364.)
 | `GET /v1/presets/{id_or_key}/resolve[?model=<id>]` | Convenience single-preset resolver (`id` first, fallback `external_key`; optional `model`, `system`, `system_override`, and `inline_media` query params), including recursive recipe expansion, returning the same response shape without loading the model |
 | `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, `POST /v1/presets/{id}/snapshot/load` | List, save, delete, and preload managed disk prefix snapshots for a preset's system prompt on the currently loaded MLX model (`409` if the target model is not loaded) |
 
-**Model administration** (admin; spec §4 "Admin models"):
+**Model administration** (admin; `api_contract.md` "Admin models"):
 
 | Route | Purpose |
 |---|---|

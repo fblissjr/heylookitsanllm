@@ -2,6 +2,8 @@
 
 last updated: 2026-11-24
 
+> **v4 status note (v2.0.464):** The per-function maps below predate v4 `createApplet` / `SettingsBag` (`frontend/js/settings.js`) and the retirement of `notebook` / `streamMessages`. For current architecture and rules, see [frontend_core.md](../frontend_core.md) and [.claude/rules/frontend.md](../../../.claude/rules/frontend.md).
+
 This page maps one chat message from the moment Send is pressed to the moment the server's saved reply is on screen, and every way a run can end on the way. It starts at `chat.js` `send` (and the other callers of `startStream`), follows the generate request through `streaming.js` and the server route, and stops when the run's saved rows are adopted into `s.messages` and `renderMessages` has run, or when a run the page lost hold of has been resynced. It sits below the overview in [frontend_core.md](../frontend_core.md) (its `MarkdownStream` section says why incremental rendering exists) and the rules in [.claude/rules/frontend.md](../../../.claude/rules/frontend.md). The history is in [sharp_edges.md, Frontend](../../architecture/sharp_edges.md#frontend).
 
 ## Files and what each owns
