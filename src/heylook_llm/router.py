@@ -780,7 +780,6 @@ class ModelRouter:
         from heylook_llm.config import (
             EFFECT_APPLIES_LIVE, EFFECT_PER_REQUEST, PROVIDER_CONFIG_CLASSES, fields_by_effect,
         )
-        live_calls: list[tuple[Any, Any]] = []
         with self.cache_lock:
             for model_id, provider in self.providers.items():
                 # NOT get_model_config: that filters on `enabled`, and a
@@ -806,8 +805,6 @@ class ModelRouter:
                     cfg_dict[key] = fresh[key]
                 for key in by_effect.get(EFFECT_APPLIES_LIVE, ()):
                     cfg_dict[key] = fresh[key]
-        for setter, val in live_calls:
-            setter(val)
 
     def _any_model_config(self, model_id: str):
         """The config entry for ``model_id`` regardless of ``enabled``."""

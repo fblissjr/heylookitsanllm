@@ -67,11 +67,7 @@ apps/*/data/*
 # bench data (legacy paths)
 results.tsv
 data/bench/
-# optloop-lib bench data + fork clones
-apps/optloop-lib/results.tsv
-apps/optloop-lib/data/
-apps/optloop-lib/repos/
-apps/optloop-lib/uv.lock
+# (optloop-lib retired in v2.0.452)
 # steering-lab captured span banks & vector packs (large local .npz artifacts)
 apps/steering-lab/data/*
 !apps/steering-lab/data/.gitkeep

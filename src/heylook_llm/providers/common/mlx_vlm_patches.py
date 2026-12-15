@@ -54,7 +54,6 @@ MTP_WALK_PARAMS = (
     "base_positions",
 )
 MTP_LEFT_PADDING_PARAMS = ("prompt_cache",)
-MTP_QMV_MAX_T = 8
 _MTP_DRAFTER_CLASSES: dict[type, type] = {}
 
 # mlx-vlm#2899 / #2911: a Qwen4-MoE target (``qwen4_moe``, text

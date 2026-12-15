@@ -151,7 +151,6 @@ const disarmHold = (page) => page.js(() => {
 });
 
 const LONG_PROMPT = 'Count from 1 to 80, one number per line. Do not stop early.';
-const isStreaming = (page) => page.js(() => Boolean(document.querySelector('.message--streaming')));
 const sendButtonLabel = (page) => page.js(() => document.querySelector('.chat__composer .btn--primary').getAttribute('aria-label'));
 
 // Move the model select the way a person does: set it and fire `change`. A

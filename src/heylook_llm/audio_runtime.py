@@ -2332,7 +2332,7 @@ def bind_qwen3_tts_runtime(
         pad_embeds = mx.broadcast_to(tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1]))
         combined_prefix = mx.concatenate([pad_embeds, tts_bos_embed], axis=1) + codec_prefix[:, :-1, :]
         input_embeds = mx.concatenate([role_embed, combined_prefix, icl_input_embed], axis=1)
-        return input_embeds, tts_pad_embed, tts_pad_embed, prepared["ref_codes"]
+        return input_embeds, tts_pad_embed, prepared["ref_codes"]
 
     def _generate_icl_cached(
         *,
@@ -2381,7 +2381,7 @@ def bind_qwen3_tts_runtime(
         )
 
         def _gen() -> Iterator[Any]:
-            input_embeds, trailing_text_hidden, tts_pad_embed, ref_codes = _build_icl_embeds_from_prepared(
+            input_embeds, tts_pad_embed, ref_codes = _build_icl_embeds_from_prepared(
                 prepared, text, language
             )
             target_token_count = len(model.tokenizer.encode(text))
@@ -2396,7 +2396,6 @@ def bind_qwen3_tts_runtime(
             code_rng = RequestRNG(seed, domain="tts-code") if seed is not None else None
             cfg = model.config.talker_config
             eos_id = cfg.codec_eos_token_id
-            trailing_idx = 0
 
             if stream:
                 steady_chunk = max(1, int(streaming_interval * 12.5))
@@ -2431,13 +2430,7 @@ def bind_qwen3_tts_runtime(
                     top_p=sub_top_p,
                     rng_key=(code_rng.next_key() if code_rng is not None else None),
                 )
-                if trailing_idx < trailing_text_hidden.shape[1]:
-                    text_embed = trailing_text_hidden[:, trailing_idx : trailing_idx + 1, :]
-                    trailing_idx += 1
-                else:
-                    text_embed = tts_pad_embed
-
-                input_embeds = text_embed + codec_embed
+                input_embeds = tts_pad_embed + codec_embed
                 mx.eval(input_embeds, is_eos, all_codes)
 
                 if is_eos.item():

@@ -29,7 +29,6 @@ from heylook_llm.preset_io import (
     serialize_preset_json,
     serialize_preset_markdown,
     slugify_preset_name,
-    unique_markdown_filenames,
     unique_preset_filenames,
 )
 
@@ -141,11 +140,14 @@ class TestPresetSerialization:
             parse_preset_json(bad)
 
     def test_unique_preset_filenames_and_safe_slugs(self):
-        names_md = unique_markdown_filenames([
-            PresetRecord(name="Foo/Bar"),
-            PresetRecord(name="Foo:Bar"),
-            PresetRecord(name="Foo Bar"),
-        ])
+        names_md = unique_preset_filenames(
+            [
+                PresetRecord(name="Foo/Bar"),
+                PresetRecord(name="Foo:Bar"),
+                PresetRecord(name="Foo Bar"),
+            ],
+            ext="md",
+        )
         assert names_md == ["Foo-Bar.md", "Foo-Bar-2.md", "Foo-Bar-3.md"]
 
         names_json = unique_preset_filenames(

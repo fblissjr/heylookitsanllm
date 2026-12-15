@@ -504,10 +504,6 @@ class _TrainableArraysCache:
     def update_window(self, idx: int, data: Any, window_size: int, lengths=None):
         del idx, data, window_size, lengths
 
-    def update_recurrent(self, idx: int, steps: int, fn):
-        del idx, steps
-        return fn(self._ssm, None)
-
     def advance(self, steps: int) -> None:
         self.offset += int(steps)
 

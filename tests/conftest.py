@@ -120,46 +120,6 @@ def mock_vlm_provider(mock_mlx):
 # Request / message fixtures
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def sample_chat_request() -> ChatRequest:
-    """Basic text-only ChatRequest."""
-    return ChatRequest(
-        model="test-model",
-        messages=[
-            ChatMessage(role="user", content="Hello, how are you?"),
-        ],
-        max_tokens=128,
-    )
-
-
-@pytest.fixture
-def sample_chat_request_with_thinking() -> ChatRequest:
-    """ChatRequest with a thinking field on an assistant message."""
-    return ChatRequest(
-        model="test-model",
-        messages=[
-            ChatMessage(role="user", content="What is 2+2?"),
-            ChatMessage(
-                role="assistant",
-                content="The answer is 4.",
-                thinking="I need to add 2 and 2 together.",
-            ),
-            ChatMessage(role="user", content="Are you sure?"),
-        ],
-        max_tokens=128,
-    )
-
-
-@pytest.fixture
-def sample_messages():
-    """List of ChatMessage objects covering common scenarios."""
-    return [
-        ChatMessage(role="system", content="You are a helpful assistant."),
-        ChatMessage(role="user", content="Hi"),
-        ChatMessage(role="assistant", content="Hello!"),
-        ChatMessage(role="user", content="What is 1+1?"),
-    ]
-
 
 @pytest.fixture
 def sample_multimodal_request() -> ChatRequest:
@@ -180,19 +140,3 @@ def sample_multimodal_request() -> ChatRequest:
         ],
         max_tokens=256,
     )
-
-
-@pytest.fixture
-def temp_models_toml(tmp_path):
-    """Write a minimal models.toml and return its path."""
-    toml_content = """
-[[models]]
-id = "test-mlx"
-provider = "mlx"
-enabled = true
-[models.config]
-model_path = "/fake/mlx-model"
-"""
-    p = tmp_path / "models.toml"
-    p.write_text(toml_content)
-    return p

@@ -77,18 +77,6 @@ def window_ranges(duration: float, seconds: float, stride: float | None = None) 
     return ranges
 
 
-def plan(times, duration, seconds, sampling, fps, max_frames, frames=None, stride=None):
-    """[(start, end, positions)] for planned windows; empty windows are skipped."""
-    out = []
-    for lo, hi in window_ranges(float(duration), float(seconds), float(stride) if stride is not None else None):
-        sel = (pick_content(frames, times, lo, hi, max_frames, fps=fps) if sampling == "content"
-               else pick_fps(times, lo, hi, fps, max_frames))
-        sel = [s for s in sel if lo <= times[s] < hi] or sel
-        if sel:
-            out.append((float(lo), float(hi), sel))
-    return out
-
-
 def embed_windows(provider, prompt, part, check_cancel, too_long, forward):
     """Window vectors for one video part. Returns (windows, tokens)."""
     proc = provider.processor

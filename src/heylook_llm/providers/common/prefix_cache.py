@@ -706,43 +706,6 @@ def _snapshot_layer(
     )
 
 
-def snapshot_rotating_fallbacks(
-    prompt_cache: Sequence[Any],
-    *,
-    target_len: int,
-    max_tokens: int,
-    slack_cap: int = _ROTATING_SLACK_TOKENS,
-) -> dict[int, _LayerSnapshot]:
-    """Capture pre-generation snapshots only for rotating layers likely to evict prompt tail."""
-    _, RotatingKVCache, BufferedRotatingKVCache, _, CacheList = _cache_classes()
-
-    def _needs_fallback(entry: Any) -> bool:
-        t = type(entry)
-        if t is BufferedRotatingKVCache:
-            return (
-                int(entry.offset) + max_tokens > int(entry.max_size)
-                and int(entry._idx) + max_tokens + 4
-                > int(entry.max_size) + int(entry.buffer_size)
-            )
-        if t is RotatingKVCache:
-            return int(entry.offset) + max_tokens > int(entry.max_size)
-        if t is CacheList:
-            return any(_needs_fallback(ch) for ch in entry.caches)
-        return False
-
-    fallbacks: dict[int, _LayerSnapshot] = {}
-    for idx, c in enumerate(prompt_cache):
-        if _needs_fallback(c):
-            snap = _snapshot_layer(
-                c, trim_tail=0, target_len=target_len, slack_cap=slack_cap
-            )
-            if snap is not None:
-                fallbacks[idx] = snap
-    if fallbacks:
-        detach_for_cache(fallbacks)
-    return fallbacks
-
-
 def capture_rotating_fallbacks_before_evict(
     prompt_cache: Sequence[Any],
     *,

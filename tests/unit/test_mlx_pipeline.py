@@ -261,53 +261,6 @@ def test_apply_asymmetric_pipeline_2rank_forward_and_cache_sync(
     assert [c.offset for c in c1] == [5] * 10
 
 
-@pytest.mark.skipif(
-    not mp.mx.metal.is_available(),
-    reason="Metal GPU required for Gated DeltaNet kernel bitwise parity test",
-)
-def test_gated_delta_packed_kernel_bitwise_parity_with_xtree() -> None:
-    import importlib.util
-
-    gated_delta_file = (
-        Path(__file__).resolve().parents[2]
-        / "forks"
-        / "mlx-vlm"
-        / "mlx_vlm"
-        / "models"
-        / "gated_delta.py"
-    )
-    if not gated_delta_file.exists():
-        pytest.skip("forks/mlx-vlm not present")
-    spec = importlib.util.spec_from_file_location("_fork_gated_delta", gated_delta_file)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    mx = mp.mx
-    mx.random.seed(42)
-    B, T, Hk, Hv, Dk, Dv = 1, 16, 4, 8, 128, 128
-    q = mx.random.normal((B, T, Hk, Dk)).astype(mx.bfloat16)
-    k = mx.random.normal((B, T, Hk, Dk)).astype(mx.bfloat16)
-    v = mx.random.normal((B, T, Hv, Dv)).astype(mx.bfloat16)
-    g = mx.sigmoid(mx.random.normal((B, T, Hv))).astype(mx.float32)
-    beta = mx.sigmoid(mx.random.normal((B, T, Hv))).astype(mx.bfloat16)
-    state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
-
-    y_packed, s_packed = mod.gated_delta_kernel(q, k, v, g, beta, state)
-    y_xtree, s_xtree = mod.gated_delta_kernel_xtree(q, k, v, g, beta, state)
-    y_unpacked, s_unpacked = mod.gated_delta_kernel_unpacked(q, k, v, g, beta, state)
-    mx.eval(y_packed, s_packed, y_xtree, s_xtree, y_unpacked, s_unpacked)
-
-    assert mx.array_equal(y_packed, y_xtree).item()
-    assert mx.array_equal(s_packed, s_xtree).item()
-    assert mx.allclose(
-        y_packed.astype(mx.float32),
-        y_unpacked.astype(mx.float32),
-        atol=1e-3,
-        rtol=1e-3,
-    ).item()
-
-
 def test_offset_stub_cache_batch_and_apc_checkpoint_contract() -> None:
     from mlx_vlm.apc_adapters import build_prefix_cache_plan_from_caches
     from mlx_vlm.models.cache import KVCache

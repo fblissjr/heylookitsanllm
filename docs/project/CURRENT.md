@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.452, `main`.
+Last updated: 2026-12-15, v2.0.453, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -10,14 +10,14 @@ Pre-`v2.0.433` verification rows and earlier handoff history are archived in git
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Wave 1 backend/provider/security complete (`v2.0.446`–`v2.0.450`); Wave 2 next |
+| Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Wave 1 complete (`v2.0.446`–`v2.0.451`); Wave 2 Part 1 + optloop/archive retired (`v2.0.452`–`v2.0.453`); Wave 2 Part 2 stale docs next |
 
 Parallel sessions (e.g., frontend refactoring) add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above so workstreams stay isolated and discoverable. Remove both the file (`git rm`) and its row when done.
 
 ## Start here
 
 - **v4 applet shell, composable presets & Loom Track 2 are live (`v2.0.406`–`v2.0.444`):** all 8 applets run natively on `createApplet`, server-first `/v1/presets/{sync,resolve}` and composable `applied_preset_ids` are live, and Loom has opt-in SQLite persistence (`data/loom.db`) + pinch-to-zoom canvas.
-- **Active cleanup & bug-fix backlog:** see [active/repo-cleanup.md](./active/repo-cleanup.md) (5 waves from the 2026-12-15 repo-wide sweep; Wave 4 awaits owner calls on `steering-lab` Anatomy, `scripts/benchmark.py`, and `apps/optloop-lib`).
+- **Active cleanup & bug-fix backlog:** see [active/repo-cleanup.md](./active/repo-cleanup.md) (5 waves from the 2026-12-15 repo-wide sweep; Wave 4 awaits owner calls on `steering-lab` Anatomy and `scripts/benchmark.py`).
 - **Smoke coverage gap (`mlx-text` thinking depth):** all four smoke arms (`mlx-text`, `mlx-vision`, `gguf`, `audio`) passed at `v2.0.444` (`108/108`, 5 skipped). Still uncovered: thinking depth on `mlx-text` (no text-only MLX model offering `reasoning_effort` is registered locally).
 - **Deferred host check:** `tailscale serve` `X-Forwarded-For` live verification is deferred until Tailscale is running.
 
@@ -27,6 +27,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.453 Wave 2 Part 1 + `apps/optloop-lib` & `apps/archive/` retirement — backend dead code (`utils.py` logging/metrics, Linux systemd in `service_manager.py`, `_alternative_vlm_load`, zero-caller symbols, 6 superseded test-only helpers; `lm_detokenizer.py` evaluated & kept), optloop/archive/orphan-asset removal & doc/rule cleanup (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2416/2416 passed** (2 subtests); `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (backend/dead-code/docs cleanup). | v2.0.453 |
 | v2.0.452 Backend sampler schema SSOT (`ChatRequest` `json_schema_extra` -> derived `SAMPLER_FIELD_SPECS`/`EFFECTIVE_SAMPLER_KEYS`/`MLX_ONLY_SAMPLER_KEYS`, `_annotation_type_name` `Annotated` fix, `sampler_params.make_params_bag`), metadata-driven `depends_on` in `fit_composed_to_model`, recipe own-`tags` + SHA-256 media dedupe, & `test_request_schema_parity.py` bounds check (`CHANGELOG.md`) | Targeted Metal pytest (`test_{preset_api,request_schema_parity,config_effects,samplers,preset_sync,status_doc_size,rule_paths}.py`) **74/74 passed**; `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: full suite (parallel session mid-Wave 2A), `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`. | v2.0.452 |
 | v2.0.451 Frontend Wave 1A/1D/2B cleanup, `/v1/presets/schema` boot hydration (`settings.js`), shared `wireDialogLightDismiss` / `derivePresetKind`, & `v2.0.449` preset-bar/presets verifier remediation (`CHANGELOG.md`) | `node --test tests/e2e/*.test.mjs` **65/65**; Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); frontend/CSS/storage/docs/mounts pytest **112/112**; `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/smoke/`, `tests/eval/` (frontend-only). | v2.0.451 |
 | v2.0.450 Wave 1 Part 3 + Verifier remediation — Parts 1–2 verifier fixes (`router._evict_foreign_providers` re-loop, `RequestRegistry` `RLock`, `capabilities` derived `_SYMBOLIC_TEMPLATE_SOURCES`, `gguf_describe` `_parse_extra_int`, `cartridge` `lm.train()` guard, `MLXProvider.import_prefix_snapshot`/`clear_cache`, `preset_api` canonical `PUT`/`DELETE`, `AudioBlock` advisory `media_type`), Audio/CoreAI router & API hardening, CLI/`preset_sync` metadata + orphan fixes, and all secondary backend hardening (`config` bounds, `ToolResultBlock`, `CacheWarmRequest`, `chat_template_files`, `model_ops_api`, `embedding_models`, `anatomy_api`, `ram_fit`/`model_importer`, `telemetry_api`, `monitoring_api`, `conversation_api`, `db.py` `video` `frames[]`, `streaming_utils`; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2416/2416 passed** (2 subtests); `scripts/syntax_check.py` (`129/129`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/` (backend/CLI-only). | v2.0.450 |

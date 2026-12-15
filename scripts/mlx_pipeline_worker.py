@@ -444,7 +444,6 @@ def main(argv: list[str] | None = None) -> int:
         logging.warning("[MLX] %s", _MLX_OVERLAY_DECISION.warning)
     log_mlx_runtime(
         mx.__version__,
-        getattr(mx, "__file__", None),
         _MLX_OVERLAY_DECISION,
     )
 

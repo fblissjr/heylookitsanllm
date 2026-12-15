@@ -40,7 +40,7 @@ covering more than it does -- which is the failure this whole file is about.
 
   A whole-package call-graph version of this was written and DISCARDED.
   Simple-name fixpoint matching over-approximated badly -- it marked most of
-  the package reachable, including ``service_manager.uninstall_service_linux``
+  the package reachable, including ``service_manager.uninstall_service_macos``
   and ``memory.tick``, and flagged a long list of handlers that were nearly
   all fine. That check would have needed an exemption list -- which is the
   census again, wearing the clothes of a test.

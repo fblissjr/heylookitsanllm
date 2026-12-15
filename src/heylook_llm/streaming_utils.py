@@ -79,11 +79,6 @@ class _WorkerStallMonitor:
 _stall_monitor = _WorkerStallMonitor()
 
 
-def seconds_since_worker_step() -> float:
-    """Seconds elapsed since the oldest active worker step last made progress (0.0 while idle)."""
-    return _stall_monitor.seconds_since_step()
-
-
 def is_worker_stalled(threshold_seconds: float | None = None) -> bool:
     """Whether an active worker step has been silent past the stall threshold."""
     if threshold_seconds is None:

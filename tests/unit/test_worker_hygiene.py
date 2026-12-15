@@ -15,7 +15,6 @@ from heylook_llm.streaming_utils import (
     async_generator_with_abort,
     is_worker_stalled,
     run_on_pinned_worker,
-    seconds_since_worker_step,
     strip_traceback,
 )
 
@@ -98,13 +97,13 @@ class TestUnstartedAsyncGeneratorCleanup:
 class TestWorkerStallMonitor:
     def test_idle_is_never_stalled_and_active_past_threshold_is_stalled(self, monkeypatch):
         _stall_monitor.reset()
-        assert seconds_since_worker_step() == 0.0
+        assert _stall_monitor.seconds_since_step() == 0.0
         assert is_worker_stalled(0.01) is False
 
         tok = _stall_monitor.begin()
         try:
             time.sleep(0.03)
-            assert seconds_since_worker_step() >= 0.02
+            assert _stall_monitor.seconds_since_step() >= 0.02
             assert is_worker_stalled(0.02) is True
             assert is_worker_stalled(10.0) is False
             monkeypatch.setenv("HEYLOOK_WORKER_STALL_SECONDS", "0")
@@ -112,7 +111,7 @@ class TestWorkerStallMonitor:
         finally:
             _stall_monitor.end(tok)
 
-        assert seconds_since_worker_step() == 0.0
+        assert _stall_monitor.seconds_since_step() == 0.0
         assert is_worker_stalled(0.01) is False
 
     def test_health_endpoint_returns_503_stalled_only_when_worker_stalled(self, monkeypatch):

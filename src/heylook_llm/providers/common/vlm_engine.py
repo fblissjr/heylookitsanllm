@@ -1056,27 +1056,6 @@ def drafting_blocker(
     return info[1] if info is not None else None
 
 
-def drafting_blocker_code(
-    processors: list,
-    *,
-    draft_kind: Optional[str] = None,
-    prompt_tokens: int = 0,
-    draft_max_context: Optional[int] = None,
-    loop_contrast: Optional[float] = None,
-    layer_contrast: Optional[float] = None,
-) -> Optional[str]:
-    """Machine-readable code for why this request cannot draft, or None."""
-    info = drafting_blocker_info(
-        processors,
-        draft_kind=draft_kind,
-        prompt_tokens=prompt_tokens,
-        draft_max_context=draft_max_context,
-        loop_contrast=loop_contrast,
-        layer_contrast=layer_contrast,
-    )
-    return info[0] if info is not None else None
-
-
 def build_decoding_report(
     *,
     model: Any = None,

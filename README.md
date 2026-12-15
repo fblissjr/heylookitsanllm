@@ -108,7 +108,6 @@ Images use Anthropic content blocks (`{"type": "image", "source": {"type": "base
 - **Related apps**:
   - [`apps/batch-labeler/`](./apps/batch-labeler/) — CLI for labeling image directories over `/v1/messages`.
   - [`apps/steering-lab/`](./apps/steering-lab/) — standalone MLX mechanistic & steering lab (`docs/steering_lab_guide.md`).
-  - [`apps/optloop-lib/`](./apps/optloop-lib/) — library-level MLX benchmark harness (`docs/optloop_guide.md`).
 
 ---
 

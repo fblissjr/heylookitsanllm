@@ -1959,40 +1959,8 @@ class MLXProvider(BaseProvider):
             logging.debug("Attempting VLM load with strict=False")
             return vlm_load(model_path, strict=False)
         except Exception as e:
-            logging.debug(f"Weight fix strategy failed: {e}")
-
-            # Strategy 3c: Try loading model components separately
-            try:
-                logging.debug("Attempting alternative model loading approach")
-                return self._alternative_vlm_load(model_path)
-            except Exception as e2:
-                logging.error(f"All VLM loading strategies failed. Last error: {e2}")
-                raise e2
-
-    def _alternative_vlm_load(self, model_path):
-        """Alternative loading approach for problematic models."""
-        from pathlib import Path
-        import json
-
-        try:
-            # Check if this is a model conversion issue
-            config_path = Path(model_path) / "config.json"
-            if config_path.exists():
-                with open(config_path) as f:
-                    config = json.load(f)
-
-                model_type = config.get('model_type', 'unknown')
-                logging.debug(f"Detected model type: {model_type}")
-
-            # If we can't determine the model type, give a generic error
-            raise Exception(
-                f"Failed to load VLM model at '{model_path}'. "
-                f"All loading strategies failed with weight mismatch errors."
-            )
-
-        except Exception as e:
-            logging.error(f"Alternative VLM loading failed: {e}")
-            raise e
+            logging.error(f"All VLM loading strategies failed. Last error: {e}")
+            raise
 
     def _compile_strategies(self):
         """Pre-compile generation strategies to avoid runtime branching."""

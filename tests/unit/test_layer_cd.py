@@ -224,7 +224,7 @@ class TestLayerContrastCapabilitiesAndGuards:
         from heylook_llm.providers.common.vlm_engine import (
             build_decoding_report,
             drafting_blocker,
-            drafting_blocker_code,
+            drafting_blocker_info,
         )
         from heylook_llm.providers.common.layer_cd import resolve_ref_layer
 
@@ -232,11 +232,11 @@ class TestLayerContrastCapabilitiesAndGuards:
         assert drafting_blocker([], draft_kind="mtp", layer_contrast=0.0) is None
         reason = drafting_blocker([], draft_kind="mtp", layer_contrast=0.75)
         assert reason is not None and "layer_contrast" in reason
-        assert drafting_blocker_code([], draft_kind="mtp", layer_contrast=0.75) == "layer_contrast"
-        assert drafting_blocker_code([], draft_kind="mtp", loop_contrast=0.5) == "loop_contrast"
-        assert drafting_blocker_code([object()], draft_kind="mtp") == "logits_processor"
-        assert drafting_blocker_code([], draft_kind="mtp", prompt_tokens=200, draft_max_context=100) == "max_context"
-        assert drafting_blocker_code([], draft_kind="mtp") is None
+        assert drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.75)[0] == "layer_contrast"
+        assert drafting_blocker_info([], draft_kind="mtp", loop_contrast=0.5)[0] == "loop_contrast"
+        assert drafting_blocker_info([object()], draft_kind="mtp")[0] == "logits_processor"
+        assert drafting_blocker_info([], draft_kind="mtp", prompt_tokens=200, draft_max_context=100)[0] == "max_context"
+        assert drafting_blocker_info([], draft_kind="mtp") is None
 
         fake_model = SimpleNamespace(language_model=_FakeLM(num_layers=40))
         assert resolve_ref_layer(fake_model) == 29

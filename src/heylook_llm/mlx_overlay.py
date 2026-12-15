@@ -723,7 +723,6 @@ def active_overlay_decisions() -> dict[str, OverlayDecision]:
 
 def log_mlx_runtime(
     mx_version: str,
-    mx_file: Optional[str],
     decision: Optional[OverlayDecision],
 ) -> None:
     """Log the active ``mlx`` version and source in the server startup banner."""

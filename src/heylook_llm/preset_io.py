@@ -333,11 +333,6 @@ def unique_preset_filenames(
     return names
 
 
-def unique_markdown_filenames(presets: list[PresetRecord] | list[dict[str, Any]]) -> list[str]:
-    """Assign collision-free `<slug>.md` filenames for bulk Markdown export."""
-    return unique_preset_filenames(presets, ext="md")
-
-
 # ---------------------------------------------------------------------------
 # JSON serialization / parsing (one JSON object per preset)
 # ---------------------------------------------------------------------------

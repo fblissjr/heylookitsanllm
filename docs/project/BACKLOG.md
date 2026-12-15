@@ -871,12 +871,6 @@ ordering and the sole-user/minimal-custom-code posture.
   (mlx-vlm HEAD declares `>=5.14` -- decoupled on purpose, contract tests are
   the gate, not the floor). Verified: full suite 1085 green + a live eval-bank
   A/B (old vs new pin) on gemma-4-31b + Qwen3.5-27B, no regressions.
-- [ ] **optloop experiments** (P3, both gated on prerequisites): (a) re-test
-  classic draft spec-decode with a ~4B gemma draft (the closed negative result
-  used a 1B draft; vllm-metal's 1.36-1.48x with a favorable pairing says the
-  ratio matters -- needs a gemma-3-4b download first); (b) n-gram
-  prompt-lookup prototype (mlx-lm has no equivalent; zero draft cost, wins on
-  repetitive/structured output, greedy-only).
 - [x] **Gemma-4 QAT q4_0 swap -- CONVERTED + A/B DONE 2026-07-20, swap is
   the owner's call**: own conversions from the owner-downloaded unquantized
   QAT checkpoints (own-convert beat adopting OptiQ), 4-bit affine group-32

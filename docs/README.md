@@ -81,8 +81,6 @@ on, and both of these found checks that could not.
   deliberate differences from Anthropic's Messages spec). A scoped view of
   `frontend_v3_spec.md` §4, which stays authoritative for the contract
 - [mlx_conversion_guide.md](./mlx_conversion_guide.md) -- quantization recipes and QAT guidance for converting models with `mlx-vlm`
-- [optimization_log.md](./optimization_log.md) -- cross-session optloop-lib benchmark findings
 - [steering_lab_guide.md](./steering_lab_guide.md) -- standalone MLX Steering & Mechanistic Lab (`apps/steering-lab/`)
 - [loom.md](./loom.md) -- `/loom` spatial multimodal continuation & branching workbench
-- [optloop_guide.md](./optloop_guide.md) -- optloop-lib benchmark harness
 

@@ -103,10 +103,6 @@ class PipelineAssignment:
     end_layer: int
     total_layers: int
 
-    @property
-    def num_local_layers(self) -> int:
-        return self.end_layer - self.start_layer
-
     def owns_layer(self, layer_idx: int) -> bool:
         return self.start_layer <= layer_idx < self.end_layer
 

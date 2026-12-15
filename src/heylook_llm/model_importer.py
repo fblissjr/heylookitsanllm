@@ -20,7 +20,6 @@ from typing import Any, Optional
 from heylook_llm import gguf_metadata
 from heylook_llm.modality_detect import (
     detect_modalities,
-    has_vision_weight_files,
     read_model_config_json,
 )
 from heylook_llm.providers.common.loader_routing import (
@@ -47,7 +46,6 @@ class ModelImporter:
     """Scan directories into heylook.toml-shaped entries."""
 
     def __init__(self):
-        self.models: list[dict] = []
         # Ids already produced by this instance, so one scan never yields the
         # same id twice. Discovery uses a fresh instance per call.
         self.existing_ids: set[str] = set()
@@ -700,10 +698,6 @@ class ModelImporter:
 
         return self._apply_sidecar(
             {"id": model_id, "provider": "gguf", "config": config}, path)
-
-    def _has_vision_files(self, path: Path) -> bool:
-        """Delegates to the shared detector (modality_detect.py, 6a)."""
-        return has_vision_weight_files(path)
 
     def detect_modalities(self, path: Path, config_data: Optional[dict] = None) -> list[str]:
         """Delegates to the shared detector (modality_detect.py) -- ONE

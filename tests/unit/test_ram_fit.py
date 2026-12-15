@@ -270,8 +270,8 @@ class TestSizing:
             report = fit_for_config({"model_path": str(paths[layout])}, **kwargs)
             assert report.hard_working_set is expected, (layout, explicit)
 
-    def test_can_fallback_to_single_node_and_recommend_split_ratios(self, tmp_path, monkeypatch):
-        from heylook_llm.ram_fit import can_fallback_to_single_node, recommend_split_ratios
+    def test_can_fallback_to_single_node(self, tmp_path, monkeypatch):
+        from heylook_llm.ram_fit import can_fallback_to_single_node
 
         mlx_dir = tmp_path / "mlx_model"
         mlx_dir.mkdir()
@@ -303,11 +303,6 @@ class TestSizing:
         assert can_solo_ok is True
         assert solo_report_ok.fits is True
         monkeypatch.setattr(ram_fit, "size_config_gb", orig_size)
-
-        # recommend_split_ratios computes local/worker split from ceilings
-        r_local, r_worker = recommend_split_ratios(180.0, local_working_set_gb=180.0, worker_working_set_gb=48.0)
-        assert 0.7 <= r_local <= 0.9
-        assert pytest.approx(r_local + r_worker, abs=0.02) == 1.0
 
     def test_provider_single_node_fallback_vs_fail_fast_when_peer_offline(self, tmp_path, monkeypatch):
         import socket

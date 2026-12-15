@@ -47,11 +47,6 @@ def _latest_subdir(root: Path, marker: str) -> Optional[Path]:
     return matches[0][1]
 
 
-_STEERING_SUBCOMMANDS = frozenset(
-    {"demo-bank", "capture", "build", "inspect-bank", "xray", "chain-lens", "serve"}
-)
-
-
 def _run_steering_lab(argv: list[str]) -> int:
     root = _repo_root()
     src_dir = root / "apps" / "steering-lab" / "src"

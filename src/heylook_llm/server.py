@@ -148,11 +148,6 @@ def main():
         default=None,
         help="Directory for log files (default: ./logs)",
     )
-    service_parser.add_argument(
-        "--system-wide",
-        action="store_true",
-        help="Linux only: Install as system-wide service (requires sudo)",
-    )
 
     # Add server arguments to main parser for backwards compatibility
     parser.add_argument("--host", default="127.0.0.1", help="Host to run the server on")
@@ -310,7 +305,7 @@ def main():
         mx = None
 
     if mx is not None:
-        log_mlx_runtime(mx.__version__, getattr(mx, "__file__", None), mlx_decision)
+        log_mlx_runtime(mx.__version__, mlx_decision)
         if mx.metal.is_available():
             wired_limit = int(mx.device_info()["max_recommended_working_set_size"])
             mx.set_wired_limit(wired_limit)

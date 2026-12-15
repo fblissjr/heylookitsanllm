@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 backend/provider/security complete in `v2.0.446`–`v2.0.450`; Wave 2 next)
+- **Status:** Active (Wave 1 complete in `v2.0.446`–`v2.0.451`; Wave 2 Part 1 + optloop/archive retired in `v2.0.452`–`v2.0.453`; Wave 2 Part 2 stale docs next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -24,7 +24,6 @@ Done means:
 
 1. **`apps/steering-lab` Anatomy half:** Retire its duplicate `/anatomy` UI/API (`apps/steering-lab/src/steering_lab/anatomy.py` + `ui/anatomy.*`, keeping the unique Mixer/SpanBank/ChainLens half), point `scripts/probe_qwen4_moe_anatomy.py` at `heylook_llm.applets.anatomy_{api,capture}`, and move default capture storage from `apps/steering-lab/data/anatomy/` to `data/anatomy/`?
 2. **`scripts/benchmark.py`:** Retire in favor of `scripts/perf_ab.py` + `scripts/perf_dashboard.py` (which also lets us drop `rich` from dev deps), or repair its Messages arm + `--json` `NameError`?
-3. **`apps/optloop-lib`:** Repair its 3 breaks (`heylook.toml` instead of `models.toml`, recursive `rglob("run_*.json")`, modern `mlx_vlm` + `torch`), or archive it?
 
 ---
 
@@ -103,20 +102,20 @@ Done means:
 ## Wave 2 — Pure Dead-Code, Orphan-Asset & Stale-Doc Deletion
 
 ### 2A. Backend Dead Code (~550+ LOC)
-- [ ] Delete dead logging/metrics in `src/heylook_llm/utils.py:31-37, 328-655` (~330 LOC: `RealTimeLogger`, `RequestMetrics`, `rt_logger`, `sanitize_request_for_debug`, `log_request_*`, `log_response_summary`).
-- [ ] Delete unreachable Linux systemd code in `src/heylook_llm/service_manager.py` (~170 LOC), `--system-wide` in `server.py:152`, and unused locals `plist_path`/`status_lines`.
-- [ ] Delete dead `_alternative_vlm_load` stub in `src/heylook_llm/providers/mlx_provider.py:1963-1993` (re-raise real Strategy 3b exception).
-- [ ] Delete verified zero-caller symbols: `ModelService.get_field_reload_info` (`model_service.py:541-560`), `ModelImporter._has_vision_files` + `self.models` (`model_importer.py:23, 50, 698`), `live_calls` & `_any_model_config` (`router.py:766, 792`), `_STEERING_SUBCOMMANDS` (`app_launcher.py:50`), duplicate `StopReason` (`memory.py:54`), `MTP_QMV_MAX_T` (`mlx_vlm_patches.py:57`), `PipelineAssignment.num_local_layers` (`mlx_pipeline.py:107`), `_TrainableArraysCache.update_recurrent` (`cartridge.py:507`), dead `trailing_text_hidden` branch (`audio_runtime.py:2335`), unused `mx_file` param (`mlx_overlay.py:726`), and ~20 unused imports across `src/` & `scripts/`.
-- [ ] Prune superseded test-only production helpers (and update their single unit test): `snapshot_rotating_fallbacks` (`prefix_cache.py:704`), `drafting_blocker_code` (`vlm_engine.py:1064`), `video_windows.plan` (`video_windows.py:80`), `recommend_split_ratios` (`ram_fit.py:697`), `seconds_since_worker_step` (`streaming_utils.py:82`), `unique_markdown_filenames` / `parse_presets_zip` (`preset_io.py:312, 853`).
-- [ ] Evaluate retiring `src/heylook_llm/providers/common/lm_detokenizer.py` (358 LOC) against `mlx-vlm 0.8.4` (`BPEStreamingDetokenizer` + `_ServerTokenStreamer`, adapting `_seeding_subclass` in `generation_core.py`).
+- [x] Delete dead logging/metrics in `src/heylook_llm/utils.py` (`v2.0.453` — removed `RealTimeLogger`, `RequestMetrics`, `rt_logger`, `sanitize_request_for_debug`, `log_request_*`, `log_response_summary`, `psutil`; kept `_format_bytes` used by `load_image`).
+- [x] Delete unreachable Linux systemd code in `src/heylook_llm/service_manager.py`, `heylookllm.service.template`, `--system-wide` in `server.py`, and unused locals `plist_path`/`status_lines` (`v2.0.452`–`v2.0.453`).
+- [x] Delete dead `_alternative_vlm_load` stub in `src/heylook_llm/providers/mlx_provider.py` (`v2.0.453` — re-raises real Strategy 3b `strict=False` exception).
+- [x] Delete verified zero-caller symbols (`v2.0.453` — `ModelService.get_field_reload_info`, `ModelImporter._has_vision_files` + `self.models`, `router.py` always-empty `live_calls` [kept `_any_model_config`, active at `:790`/`:837`], `_STEERING_SUBCOMMANDS`, duplicate `StopReason`, `MTP_QMV_MAX_T`, `PipelineAssignment.num_local_layers`, `_TrainableArraysCache.update_recurrent`, dead `trailing_text_hidden` branch in `audio_runtime.py`, unused `mx_file` param in `mlx_overlay.py`, and unused imports).
+- [x] Prune superseded test-only production helpers (`v2.0.453` — removed `snapshot_rotating_fallbacks`, `drafting_blocker_code`, `video_windows.plan`, `recommend_split_ratios`, `seconds_since_worker_step`, `unique_markdown_filenames` and updated their unit tests; kept `parse_presets_zip` which has 10 zip-bomb unit tests in `test_preset_io_cli.py`).
+- [x] Evaluate retiring `src/heylook_llm/providers/common/lm_detokenizer.py` (`v2.0.453` — **kept**: `mlx-vlm 0.8.4`'s `tokenizer_utils.py` eagerly imports `mlx.core` and `transformers.AutoTokenizer`, which would break headless/non-Metal unit tests such as `test_continuation.py`).
 
 ### 2B. Frontend Dead Code & CSS `[coord: frontend-refactor]`
 - [x] Delete unused tokens `--data-chip-{ink,low,mid,hi}` (`v2.0.451` — `frontend/css/tokens.css`, `tests/unit/test_css_token_contrast.py`), orphaned `.preset-stack` (`app.css`), invalid `flex-wrap: balance;` (`loom.css`), duplicate heading `text-wrap: balance` (`chat.css`).
 - [x] Remove unused `{ api }` import (`v2.0.451` — `embeddings/index.js`), dead `clearReticles` (`loom/weave.js`), dead `control.resetControl` hook (`settings-panel.js`), unused `adminRow` param (`engine.js`), unused `api.createMessage` (`api.js`). (Untracked `frontend/package-lock.json` remains local clutter.)
 
 ### 2C. Scripts, Tests & Local Clutter
-- [ ] Retire root `setup.sh` (superseded by `scripts/setup.py`), `tests/img/oldman_in_diner_1920s.png` (526 KB), `tests/fixtures/__init__.py`, `tests/e2e/bun.lock`, dead `PATCH_GDN_PACKED` fork test (`tests/unit/test_mlx_pipeline.py:264-309`), 4 unused fixtures in `tests/conftest.py:123-198`, and dead `isStreaming` / `clearData` in `tests/e2e/`.
-- [ ] Remove untracked local clutter (not git-staged): `dataconversations.db`, `models.toml.bak`, `start.sh`, `data/conversations_debug.db`, `tests/eval/results.jsonl`, `scripts/.claude/.cc-writes/`, `tests/**/.claude/.cc-writes/` (confirm with owner before touching `apps/archive/` 121 MB).
+- [x] Retire root `setup.sh`, `tests/img/oldman_in_diner_1920s.png`, `tests/fixtures/__init__.py`, `tests/e2e/bun.lock`, dead `PATCH_GDN_PACKED` fork test (`tests/unit/test_mlx_pipeline.py`), 4 unused fixtures in `tests/conftest.py` (kept active `sample_multimodal_request`), and dead `isStreaming` / `clearData` in `tests/e2e/` (`v2.0.452`–`v2.0.453`).
+- [x] Remove untracked local clutter (`v2.0.453` — deleted `apps/archive/` [121 MB, owner-approved], `dataconversations.db`, `models.toml.bak`, `start.sh`, `data/conversations_debug.db`, `tests/eval/results.jsonl`, `tests/fixtures/`, and all 5 `.cc-writes/` dirs under `scripts/` and `tests/`).
 
 ### 2D. Stale, Contradicted & Superseded Docs / Rules
 - [ ] Delete obsolete docs: `docs/prompts/optimizer_and_improvement_loops/` (2 files), `docs/frontend_v3.md`, and 5 superseded July–Sept `docs/architecture/{config,conversation_store,mlx_provider,ecosystem_strategy,mlx_runtime_design}.md` (updating `docs/architecture/README.md` & `docs/README.md`).
@@ -155,11 +154,11 @@ Done means:
 
 ---
 
-## Wave 4 — App & Script Decisions (Blocked on Open Decisions 1–3)
+## Wave 4 — App & Script Decisions (Blocked on Open Decisions 1–2)
 
 - [ ] **Execute Decision 1 (`apps/steering-lab` Anatomy half):** retire or share duplicate Anatomy UI/API, switch `scripts/probe_qwen4_moe_anatomy.py` to `heylook_llm.applets.anatomy_{api,capture}`, and relocate default capture dir if approved.
 - [ ] **Execute Decision 2 (`scripts/benchmark.py`):** retire (and remove `rich` from dev deps) or repair Messages arm + `--json` `NameError` + model-kind filter.
-- [ ] **Execute Decision 3 (`apps/optloop-lib`):** repair `heylook.toml` resolution, recursive `rglob("run_*.json")`, and modern `mlx_vlm` + `torch`, or archive.
+- [x] **Execute Decision 3 (`apps/optloop-lib`):** retired `apps/optloop-lib/`, `docs/optloop_guide.md`, `docs/optimization_log.md`, and all references in `.gitignore`, `.claude/rules/scripts-and-apps.md`, `README.md`, `docs/README.md`, and `docs/project/BACKLOG.md` (`v2.0.452`–`v2.0.453`, owner-approved).
 - [ ] **Fix `apps/batch-labeler` bugs:** escape filenames/paths/models in Rich markup (`cli.py:192-478`) and remove `.heic`/`.heif` from `scanner.py:18-19` or add `pillow-heif`.
 - [ ] **Fix minor script bugs:** `scripts/worker_node.py:91-95, 162-171` (`--rpc-cache-dir`), `scripts/build_tts_prosody_pack.py:536-543` (`overwrite=True` + duplicate branch), `scripts/ram_report.py:290` (`os.chdir` before arg parse), and update `scripts/README.md`.
 

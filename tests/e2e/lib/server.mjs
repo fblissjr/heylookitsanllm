@@ -191,9 +191,6 @@ export async function startServer({ port, dbPath, modelId, repoRoot, logPath }) 
   return {
     proc,
     base,
-    async clearData() {
-      await fetchJson(`${base}/v1/data/clear`, { method: 'POST' }, 10000);
-    },
     stop,
   };
 }

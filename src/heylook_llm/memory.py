@@ -51,8 +51,6 @@ BASELINE_FILE = "memory_baseline.jsonl"
 MODEL_FILE = "model_events.jsonl"
 STARTUP_FILE = "baseline.jsonl"
 
-StopReason = Literal["stop", "length", "error", "abort"]
-
 
 def safe_mm_call(mm: Any, method_name: str, *args: Any, **kwargs: Any) -> None:
     """Call ``mm.method_name(*args, **kwargs)`` if ``mm`` is not None, swallow errors.

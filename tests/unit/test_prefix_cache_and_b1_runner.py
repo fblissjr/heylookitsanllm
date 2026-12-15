@@ -10,7 +10,6 @@ from heylook_llm.providers.common.prefix_cache import (
     cache_has_recurrent,
     cache_layout_supported,
     capture_rotating_fallbacks_before_evict,
-    snapshot_rotating_fallbacks,
 )
 
 
@@ -518,7 +517,9 @@ def test_deferred_postgen_storage_and_rotating_fallbacks():
     mx.eval(kv.keys, buf.keys)
 
     # Short decode fits comfortably inside buffer_size=32 -> zero pre-gen fallbacks!
-    assert snapshot_rotating_fallbacks([kv, buf], target_len=20, max_tokens=8) == {}
+    short_fb: dict = {}
+    capture_rotating_fallbacks_before_evict([kv, buf], target_len=20, incoming=8, captured=short_fb)
+    assert short_fb == {}
 
     # Simulate 8 generated tokens without compacting buf; store N=20 and N+8=28 from one buffer.
     gen_seq = mx.arange(21, 29, dtype=mx.float32).reshape(1, 1, 8, 1)
@@ -544,7 +545,8 @@ def test_deferred_postgen_storage_and_rotating_fallbacks():
     buf2.update_and_fetch(prompt_seq, prompt_seq)
     mx.eval(kv2.keys, buf2.keys)
 
-    fallbacks = snapshot_rotating_fallbacks([kv2, buf2], target_len=20, max_tokens=28)
+    fallbacks: dict = {}
+    capture_rotating_fallbacks_before_evict([kv2, buf2], target_len=20, incoming=28, captured=fallbacks)
     assert set(fallbacks) == {1}
 
     # Drive 28 tokens so buf2 compacts past target_len=20's window.

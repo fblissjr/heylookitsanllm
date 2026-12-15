@@ -540,26 +540,3 @@ class ModelService:
             )
 
         return PathValidation(valid=True, resolved_path=str(p))
-
-    # --- Helpers ---
-
-    def get_field_reload_info(self, provider: Optional[str] = None) -> dict[str, str]:
-        """Return field -> reload requirement mapping.
-
-        Pass ``provider`` to get that provider's answer; without it the union
-        is used, which over-reports rather than under-reports.
-        """
-        info = {}
-        # Hand-written list FIRST so the derived set overwrites it, never the
-        # other way round. RUNTIME_CHANGEABLE_FIELDS is still maintained by
-        # hand; if it ever names a field that config.py declares
-        # requires_reload, the two disagree and the derived declaration is the
-        # one to trust -- reporting a spawn-time flag as a live knob is how the
-        # UI ends up telling someone a change took effect when the process
-        # kept the old value. (The sets are disjoint today, and a test keeps
-        # them that way; this ordering makes the collision harmless meanwhile.)
-        for f in RUNTIME_CHANGEABLE_FIELDS:
-            info[f] = "runtime"
-        for f in reload_required_for(provider):
-            info[f] = "reload_required"
-        return info
