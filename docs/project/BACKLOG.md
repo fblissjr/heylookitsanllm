@@ -463,6 +463,10 @@ audit; design context `internal/research/expert_offload_design_frontend.md`
 
 ## P3 - Nice to Have (opportunistic)
 
+### Preset curation & long-base prefill (deferred from `preset-schema-and-receipts`, 2026-12-15)
+- [ ] **Local `data/conversations.db` preset curation** (owner-driven): after backing up `data/conversations.db`, review the 11 app-owned presets missing `external_key` and 19 legacy `bundle` presets to decide which to migrate or prune.
+- [ ] **Long-base `Base + Add-on` prefill measurement**: measure TTFT with `scripts/perf_ab.py` on long `Base + Add-on` stacks (e.g., h3 / Loom arms) before considering open-system-turn boundary snapshots.
+
 ### CI/CD Pipeline
 - [ ] Add GitHub Actions workflow (`.github/workflows/test.yml`, `.github/workflows/lint.yml`)
 - [ ] Automated testing on commit/push

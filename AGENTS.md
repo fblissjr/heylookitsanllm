@@ -75,6 +75,16 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 ## Repo rules
 
 - Derive, never hand-copy. A hand-copied constant list is a defect with a delay. When you add a field to a cascade, grep for any tuple, set or frozenset that enumerates its siblings and derive from it (`X = SHARED_TUPLE + ("extra",)`).
+- **Never materialize fallback constants before the single terminal resolver.** Intermediate layers (forms, `SettingsBag`, presets, config loaders) store `None`/`null` or omit unset keys so a hardcoded fallback can never silently override vendor or model defaults.
+- **Canonical Homes** (import or derive from here — never write a second copy):
+  - Sampler fields, bounds, capability gates, `depends_on` → `src/heylook_llm/config.py` (`ChatRequest` `json_schema_extra`)
+  - Sampling cascade, sources & per-turn receipts → `src/heylook_llm/samplers.py` (`resolve_effective_sampling_trace`)
+  - Preset compilation & model fitting → `src/heylook_llm/preset_api.py` (`compose_preset_layers` → `fit_composed_to_model` → `to_messages_payload`)
+  - Preset JSON/Markdown/ZIP codec & diff → `src/heylook_llm/preset_io.py` (never duplicate in JS)
+  - Preset sync/import conflict & upsert rules → `src/heylook_llm/preset_sync.py` + `preset_api.py` (`_run_preset_sync`)
+  - Generation telemetry & `performance` wire shape → `src/heylook_llm/perf_collector.py` (`build_performance`) + `schema/responses.py` (`PerformanceInfo`)
+  - Frontend SSE streaming → `frontend/js/streaming.js` (`streamTypedSSE`)
+  - Frontend dialogs & system media strip → `frontend/js/utils.js` (`wireDialogLightDismiss`) & `frontend/js/prompt-section.js` (`createSystemMediaStrip`)
 - Repo rules are enforced, not reminded: a deterministic rule belongs in a pre-commit guard (`scripts/check_version_sync.py`), a unit test (`test_field_keyword_defaults.py`) or a Claude Code hook whose logic lives in `scripts/hooks/` and whose wiring is `.claude/settings.json`.
 - Never write migration code (solo deploy, no data to preserve). Dropping, recreating or truncating the SQLite store or config on a schema change is fine and preferred.
 - Parallel sessions are normal: assume another session has uncommitted work. Stage files by name (never `git add -A`/`-u`/`.` or `git commit -a`; `scripts/hooks/git_add_guard.py` refuses them), run `git status` before committing, and leave files you did not touch unstaged. After any scripted string-replace, check the edit landed.

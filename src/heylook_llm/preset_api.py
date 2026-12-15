@@ -14,12 +14,13 @@ import base64
 from dataclasses import dataclass, field as dc_field
 import hashlib
 import logging
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
-from heylook_llm import db, preset_snapshots, preset_sync
+from heylook_llm import db, preset_io, preset_snapshots, preset_sync
 from heylook_llm.capabilities import derived_model_facts
 from heylook_llm.conversation_api import serve_media_blob_response
 from heylook_llm.db import get_db as _get_db
@@ -1083,81 +1084,26 @@ async def list_preset_snapshots():
     return {"snapshots": items}
 
 
-@preset_router.post(
-    "/sync",
-    summary="Batch Sync Presets",
-    description=(
-        "Idempotent server-side preset sync with dry_run/apply modes, external_key "
-        "rename-safe matching, and 3-way auto_update via seeded_sha256."
-    ),
-    response_model=PresetSyncResponse,
-    responses={**_ERR_400, **_ERR_409},
-)
-async def sync_presets(request: Request, body: PresetSyncRequest):
-    conn = _get_db(request)
-    entries: list[preset_sync.SyncPresetEntry] = []
-    for item in body.presets:
-        clean_name = item.name.strip()
-        if not clean_name:
-            raise HTTPException(status_code=400, detail="Preset 'name' must be a non-empty string")
-        norm_media: tuple[dict[str, Any], ...] | None = None
-        if item.system_media is not None:
-            try:
-                norm_media = tuple(db.normalize_system_media(item.system_media))
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-        has_explicit_params = "params" in item.model_fields_set and item.params is not None
-        ext_key = (
-            item.external_key.strip()
-            if isinstance(item.external_key, str) and item.external_key.strip()
-            else None
-        )
-        p_mode = (
-            item.prompt_mode
-            if "prompt_mode" in item.model_fields_set and item.prompt_mode is not None
-            else None
-        )
-        has_explicit_comp = "composition" in item.model_fields_set
-        norm_comp: tuple[str, ...] | None = None
-        if has_explicit_comp:
-            try:
-                comp_list = db.normalize_preset_composition(item.composition)
-                norm_comp = tuple(comp_list) if comp_list is not None else ()
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-        has_explicit_tags = "tags" in item.model_fields_set
-        norm_tags: tuple[str, ...] | None = None
-        if has_explicit_tags:
-            try:
-                norm_tags = tuple(db.normalize_preset_tags(item.tags))
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-        entries.append(
-            preset_sync.SyncPresetEntry(
-                name=clean_name,
-                target_name=clean_name,
-                system_prompt=item.system_prompt,
-                params=dict(item.params) if item.params is not None else {},
-                source_label=ext_key or clean_name,
-                has_explicit_params=has_explicit_params,
-                external_key=ext_key,
-                prompt_mode=p_mode,
-                system_media=norm_media,
-                composition=norm_comp,
-                tags=norm_tags,
-            )
-        )
-
+async def _run_preset_sync(
+    conn: db.Store,
+    entries: list[preset_sync.SyncPresetEntry],
+    *,
+    mode: Literal["dry_run", "apply"],
+    overwrite: bool,
+    auto_update: bool,
+    sync_params: bool,
+    reset_params: bool,
+) -> PresetSyncResponse:
     remote_presets = await db.list_presets(conn)
     remote_by_id = {str(p["id"]): p for p in remote_presets}
     try:
         planned = preset_sync.plan_preset_sync(
             entries,
             remote_presets,
-            overwrite=body.overwrite,
-            auto_update=body.auto_update,
-            sync_params=body.sync_params,
-            reset_params=body.reset_params,
+            overwrite=overwrite,
+            auto_update=auto_update,
+            sync_params=sync_params,
+            reset_params=reset_params,
         )
     except preset_sync.SyncConflictError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -1178,7 +1124,7 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
         out_sha = act.new_prompt_sha256 if act.action in ("create", "update") else act.remote_prompt_sha256
         out_seeded = act.remote_seeded_sha256
 
-        if body.mode == "apply":
+        if mode == "apply":
             try:
                 if act.action == "create":
                     created = await db.create_preset(
@@ -1263,9 +1209,257 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
         )
 
     return PresetSyncResponse(
-        mode=body.mode,
+        mode=mode,
         actions=out_actions,
         counts=PresetSyncCounts(**counts, total=len(out_actions)),
+    )
+
+
+async def _hydrate_preset_for_json_export(conn: db.Store, preset: dict[str, Any]) -> dict[str, Any]:
+    media = preset.get("system_media") or []
+    if not media:
+        return preset
+    hydrated = await _hydrate_media_entries(
+        conn, [(str(preset["id"]), b) for b in media], inline_media=True
+    )
+    return {**preset, "system_media": hydrated}
+
+
+class PresetImportResponse(BaseModel):
+    mode: Literal["dry_run", "apply"]
+    presets: list[dict[str, Any]]
+    actions: list[PresetSyncActionItem]
+    counts: PresetSyncCounts
+
+
+@preset_router.get(
+    "/export",
+    summary="Export Presets (JSON, Markdown, or ZIP)",
+    description=(
+        "Export one preset (via `?id=`) or all presets as JSON, Markdown, or a safe ZIP archive, "
+        "inlining stored `system_media` blobs as portable base64 for JSON exports."
+    ),
+    responses={**_ERR_404},
+)
+async def export_presets(
+    request: Request,
+    format: Literal["json", "md"] = Query(default="json", description="Export format: 'json' or 'md'."),
+    id: str | None = Query(default=None, description="Optional single preset id or external_key to export."),
+):
+    conn = _get_db(request)
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+    if id is not None:
+        preset = await db.get_preset_by_ref(conn, id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail="Preset not found")
+        slug = preset_io.slugify_preset_name(preset["name"])
+        if format == "md":
+            content = preset_io.serialize_preset_markdown(preset).encode("utf-8")
+            headers["Content-Disposition"] = f'attachment; filename="{slug}.md"'
+            return Response(content=content, media_type="text/markdown; charset=utf-8", headers=headers)
+        portable = await _hydrate_preset_for_json_export(conn, preset)
+        content = preset_io.serialize_preset_json(portable).encode("utf-8")
+        headers["Content-Disposition"] = f'attachment; filename="{slug}.json"'
+        return Response(content=content, media_type="application/json; charset=utf-8", headers=headers)
+
+    presets = await db.list_presets(conn)
+    if not presets:
+        raise HTTPException(status_code=404, detail="No presets to export")
+    if len(presets) == 1:
+        p = presets[0]
+        slug = preset_io.slugify_preset_name(p["name"])
+        if format == "md":
+            content = preset_io.serialize_preset_markdown(p).encode("utf-8")
+            headers["Content-Disposition"] = f'attachment; filename="{slug}.md"'
+            return Response(content=content, media_type="text/markdown; charset=utf-8", headers=headers)
+        portable = await _hydrate_preset_for_json_export(conn, p)
+        content = preset_io.serialize_preset_json(portable).encode("utf-8")
+        headers["Content-Disposition"] = f'attachment; filename="{slug}.json"'
+        return Response(content=content, media_type="application/json; charset=utf-8", headers=headers)
+
+    export_rows = (
+        [await _hydrate_preset_for_json_export(conn, p) for p in presets]
+        if format == "json"
+        else presets
+    )
+    zip_bytes = preset_io.build_presets_zip(export_rows, fmt=format)
+    zip_name = "heylook-presets-json.zip" if format == "json" else "heylook-presets-markdown.zip"
+    headers["Content-Disposition"] = f'attachment; filename="{zip_name}"'
+    return Response(content=zip_bytes, media_type="application/zip", headers=headers)
+
+
+@preset_router.post(
+    "/import",
+    summary="Import Presets from JSON, Markdown, or ZIP Files",
+    description=(
+        "Parse one or more uploaded `.json`, `.md`/`.markdown`, or `.zip` preset files via "
+        "`preset_io.py`. Defaults to `dry_run=true` (returns normalized presets + planned sync actions "
+        "without writing); `dry_run=false` applies through the shared preset sync engine."
+    ),
+    response_model=PresetImportResponse,
+    responses={**_ERR_400, **_ERR_409},
+)
+async def import_presets(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    dry_run: bool = Query(default=True, description="When true (default), validate and plan without writing."),
+    overwrite: bool = Query(default=False, description="When dry_run=false, overwrite changed existing presets."),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload at least one .json, .md, or .zip preset file")
+
+    conn = _get_db(request)
+    records: list[preset_io.PresetRecord] = []
+    seen_names: set[str] = set()
+    total_bytes = 0
+
+    for upload in files:
+        filename = (upload.filename or "").strip()
+        raw = await upload.read()
+        total_bytes += len(raw)
+        if total_bytes > preset_io.MAX_ZIP_ARCHIVE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded preset payload exceeds maximum size ({preset_io.MAX_ZIP_ARCHIVE_BYTES} bytes)",
+            )
+        lower = filename.lower()
+        try:
+            if lower.endswith(".zip"):
+                parsed = preset_io.parse_presets_zip(raw, archive_name=filename or "upload.zip")
+            elif lower.endswith(".json"):
+                parsed = [preset_io.parse_preset_json(raw.decode("utf-8"))]
+            elif lower.endswith(".md") or lower.endswith(".markdown"):
+                parsed = [preset_io.parse_preset_markdown(raw.decode("utf-8"), fallback_name=Path(filename).stem)]
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported preset file '{filename or '(unnamed)'}' (expected .json, .md, or .zip)",
+                )
+        except HTTPException:
+            raise
+        except (preset_io.PresetFormatError, UnicodeDecodeError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=f"{filename or 'upload'}: {e}")
+
+        for rec in parsed:
+            if rec.name in seen_names:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Duplicate preset name '{rec.name}' in uploaded files",
+                )
+            seen_names.add(rec.name)
+            records.append(rec)
+
+    if not records:
+        raise HTTPException(status_code=400, detail="No presets found in uploaded files")
+
+    incoming_dicts = [rec.to_export_dict() for rec in records]
+    entries = [
+        preset_sync.SyncPresetEntry(
+            name=rec.name,
+            target_name=rec.name,
+            system_prompt=rec.system_prompt,
+            params=dict(rec.params),
+            source_label=rec.external_key or rec.name,
+            has_explicit_params=True,
+            external_key=rec.external_key,
+            prompt_mode=rec.prompt_mode,
+            system_media=rec.system_media,
+            composition=rec.composition,
+            tags=rec.tags,
+        )
+        for rec in records
+    ]
+    sync_res = await _run_preset_sync(
+        conn,
+        entries,
+        mode="dry_run" if dry_run else "apply",
+        overwrite=overwrite,
+        auto_update=False,
+        sync_params=True,
+        reset_params=False,
+    )
+    return PresetImportResponse(
+        mode=sync_res.mode,
+        presets=incoming_dicts,
+        actions=sync_res.actions,
+        counts=sync_res.counts,
+    )
+
+
+@preset_router.post(
+    "/sync",
+    summary="Batch Sync Presets",
+    description=(
+        "Idempotent server-side preset sync with dry_run/apply modes, external_key "
+        "rename-safe matching, and 3-way auto_update via seeded_sha256."
+    ),
+    response_model=PresetSyncResponse,
+    responses={**_ERR_400, **_ERR_409},
+)
+async def sync_presets(request: Request, body: PresetSyncRequest):
+    conn = _get_db(request)
+    entries: list[preset_sync.SyncPresetEntry] = []
+    for item in body.presets:
+        clean_name = item.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Preset 'name' must be a non-empty string")
+        norm_media: tuple[dict[str, Any], ...] | None = None
+        if item.system_media is not None:
+            try:
+                norm_media = tuple(db.normalize_system_media(item.system_media))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        has_explicit_params = "params" in item.model_fields_set and item.params is not None
+        ext_key = (
+            item.external_key.strip()
+            if isinstance(item.external_key, str) and item.external_key.strip()
+            else None
+        )
+        p_mode = (
+            item.prompt_mode
+            if "prompt_mode" in item.model_fields_set and item.prompt_mode is not None
+            else None
+        )
+        has_explicit_comp = "composition" in item.model_fields_set
+        norm_comp: tuple[str, ...] | None = None
+        if has_explicit_comp:
+            try:
+                comp_list = db.normalize_preset_composition(item.composition)
+                norm_comp = tuple(comp_list) if comp_list is not None else ()
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        has_explicit_tags = "tags" in item.model_fields_set
+        norm_tags: tuple[str, ...] | None = None
+        if has_explicit_tags:
+            try:
+                norm_tags = tuple(db.normalize_preset_tags(item.tags))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        entries.append(
+            preset_sync.SyncPresetEntry(
+                name=clean_name,
+                target_name=clean_name,
+                system_prompt=item.system_prompt,
+                params=dict(item.params) if item.params is not None else {},
+                source_label=ext_key or clean_name,
+                has_explicit_params=has_explicit_params,
+                external_key=ext_key,
+                prompt_mode=p_mode,
+                system_media=norm_media,
+                composition=norm_comp,
+                tags=norm_tags,
+            )
+        )
+
+    return await _run_preset_sync(
+        conn,
+        entries,
+        mode=body.mode,
+        overwrite=body.overwrite,
+        auto_update=body.auto_update,
+        sync_params=body.sync_params,
+        reset_params=body.reset_params,
     )
 
 

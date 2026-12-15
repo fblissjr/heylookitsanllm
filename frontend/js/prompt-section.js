@@ -53,6 +53,113 @@ export function systemMediaPreviewSrc(block) {
   return '';
 }
 
+// Shared system-image strip (thumbnails + remove + file picker + clipboard
+// paste button) reused by prompt-section.js and both preset editors so there
+// is one canonical implementation of thumbnail/cap/paste behavior.
+export function createSystemMediaStrip({
+  getMedia,
+  setMedia,
+  onChange = null,
+  onStatus = null,
+  getVision = null,
+  isAlive = () => true,
+  fileAriaLabel = 'Attach system image',
+  addTitle = 'Attach reference image(s)',
+  pasteTitle = 'Paste copied image from clipboard',
+  altPrefix = 'System image',
+} = {}) {
+  const fileInput = createEl('input', {
+    type: 'file',
+    accept: 'image/*',
+    multiple: true,
+    hidden: true,
+    'aria-label': fileAriaLabel,
+  });
+  const thumbsEl = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
+  const addBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm btn--ghost sysprompt__add-media',
+    title: addTitle,
+  }, ['+ System image']);
+  let pasteBtn = null;
+
+  const render = () => {
+    const blocks = getMedia() ?? [];
+    const atCap = blocks.length >= MAX_SYSTEM_IMAGES;
+    addBtn.disabled = atCap;
+    if (pasteBtn) pasteBtn.disabled = atCap;
+    thumbsEl.hidden = blocks.length === 0;
+    thumbsEl.replaceChildren(...blocks.map((block, idx) => {
+      const rmBtn = createEl('button', {
+        type: 'button',
+        class: 'sysprompt__thumb-rm',
+        'aria-label': `Remove system image ${idx + 1}`,
+        title: 'Remove image',
+      }, ['×']);
+      rmBtn.addEventListener('click', () => {
+        if (!isAlive()) return;
+        const next = (getMedia() ?? []).filter((_, i) => i !== idx);
+        setMedia(next);
+        render();
+        onChange?.(next);
+      });
+      return createEl('div', { class: 'sysprompt__thumb' }, [
+        createEl('img', {
+          src: systemMediaPreviewSrc(block),
+          alt: `${altPrefix} ${idx + 1}`,
+          decoding: 'async',
+        }),
+        rmBtn,
+      ]);
+    }));
+  };
+
+  const addFiles = async (files) => {
+    if (!files?.length) return;
+    const existing = getMedia() ?? [];
+    const added = await filesToSystemMediaBlocks(files, {
+      existingCount: existing.length,
+      onStatus,
+      vision: getVision ? getVision() : null,
+    });
+    if (!isAlive() || !added.length) return;
+    const next = [...existing, ...added];
+    setMedia(next);
+    render();
+    onChange?.(next);
+  };
+
+  if (canReadClipboardMedia()) {
+    pasteBtn = createEl('button', {
+      type: 'button',
+      class: 'btn btn--sm btn--ghost sysprompt__paste-media',
+      title: pasteTitle,
+    }, ['Paste image']);
+    pasteBtn.addEventListener('click', async () => {
+      const { files, empty, error } = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
+      if (!isAlive()) return;
+      if (error) { onStatus?.(error, true); return; }
+      if (empty) { onStatus?.('No image found on the clipboard.', true); return; }
+      await addFiles(files);
+    });
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const files = [...(fileInput.files ?? [])];
+    fileInput.value = '';
+    await addFiles(files);
+  });
+  addBtn.addEventListener('click', () => fileInput.click());
+
+  const el = createEl('div', { class: 'sysprompt__media' }, [
+    thumbsEl,
+    createEl('div', { class: 'sysprompt__actions' }, [addBtn, pasteBtn].filter(Boolean)),
+    fileInput,
+  ]);
+  render();
+  return { el, thumbsEl, addBtn, pasteBtn, fileInput, render, addFiles };
+}
+
 export async function filesToSystemMediaBlocks(
   files,
   { existingCount = 0, onStatus, budgetTokens = null, vision = null } = {},

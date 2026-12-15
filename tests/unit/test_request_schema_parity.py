@@ -167,10 +167,12 @@ class TestRequestSchemaParity:
 
     def test_derived_sampler_keys_and_frontend_param_meta_parity(self):
         """Pin derived EFFECTIVE_SAMPLER_KEYS / REQUEST_SAMPLER_FIELDS against ChatRequest
-        and verify frontend PARAM_META keys + fallback requiresCap stay synced with
+        and verify frontend PARAM_META keys, requiresCap, and widget bounds stay synced with
         build_sampler_schema()."""
+        import json
         from pathlib import Path
-        import re
+        import shutil
+        import subprocess
 
         from heylook_llm.samplers import (
             EFFECTIVE_SAMPLER_KEYS,
@@ -187,38 +189,43 @@ class TestRequestSchemaParity:
         assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective
         assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed"}
 
-        schema = build_sampler_schema()
-        settings_js = (Path(__file__).resolve().parents[2] / "frontend/js/settings.js").read_text(encoding="utf-8")
-        block = re.search(r"export const PARAM_META = \{(.*?)\n\};", settings_js, re.S)
-        assert block, "could not locate PARAM_META block in frontend/js/settings.js"
-        param_meta_caps: dict[str, str | None] = {}
-        param_meta_bounds: dict[str, tuple[float | None, float | None]] = {}
-        for m in re.finditer(r"^\s{2}([a-z_]+):\s*\{([^}]*)\}", block.group(1), re.M | re.S):
-            key, body = m.group(1), m.group(2)
-            cap_m = re.search(r"requiresCap:\s*'([^']+)'", body)
-            param_meta_caps[key] = cap_m.group(1) if cap_m else None
-            min_m = re.search(r"\bmin:\s*(-?\d+(?:\.\d+)?)", body)
-            max_m = re.search(r"\bmax:\s*(-?\d+(?:\.\d+)?)", body)
-            param_meta_bounds[key] = (
-                float(min_m.group(1)) if min_m else None,
-                float(max_m.group(1)) if max_m else None,
-            )
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not installed")
 
-        assert set(param_meta_caps.keys()) == set(schema.keys()), (
+        repo_root = Path(__file__).resolve().parents[2]
+        proc = subprocess.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                "import { PARAM_META } from './frontend/js/settings.js'; console.log(JSON.stringify(PARAM_META));",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"failed to import PARAM_META from frontend/js/settings.js: {proc.stderr}"
+        param_meta = json.loads(proc.stdout)
+
+        schema = build_sampler_schema()
+        assert set(param_meta.keys()) == set(schema.keys()), (
             f"PARAM_META keys drifted from /v1/presets/schema: "
-            f"only_js={sorted(set(param_meta_caps) - set(schema))}, "
-            f"only_py={sorted(set(schema) - set(param_meta_caps))}"
+            f"only_js={sorted(set(param_meta) - set(schema))}, "
+            f"only_py={sorted(set(schema) - set(param_meta))}"
         )
         cap_mismatches = [
-            f"{k}: PARAM_META.requiresCap={param_meta_caps[k]!r} vs schema.capability={schema[k]['capability']!r}"
+            f"{k}: PARAM_META.requiresCap={param_meta[k].get('requiresCap')!r} vs schema.capability={schema[k]['capability']!r}"
             for k in sorted(schema)
-            if param_meta_caps[k] != schema[k]["capability"]
+            if param_meta[k].get("requiresCap") != schema[k]["capability"]
         ]
         assert not cap_mismatches, "PARAM_META capability drift:\n" + "\n".join(cap_mismatches)
 
         bound_mismatches: list[str] = []
-        for k, (w_min, w_max) in sorted(param_meta_bounds.items()):
+        for k, meta in sorted(param_meta.items()):
             spec = schema[k]
+            w_min = meta.get("min")
+            w_max = meta.get("max")
             if w_min is not None:
                 if "min" in spec and w_min < spec["min"]:
                     bound_mismatches.append(f"{k}: widget min {w_min} < server min {spec['min']}")

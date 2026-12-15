@@ -940,3 +940,153 @@ class TestPresetResolveEndpoints:
         assert payload["thinking"] == {"budget_tokens": 0}
         assert payload["reasoning_effort"] == "high"
         assert isinstance(payload["system"], list) and len(payload["system"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_preset_export_and_import_endpoints(self, resolve_client):
+        """Server-first GET /v1/presets/export and POST /v1/presets/import contract:
+        single JSON (with base64-inlined system_media), single MD, multi JSON/MD ZIP,
+        dry_run preview, apply with overwrite=false/true, and 400/404 validation."""
+        import io
+        import json
+        import zipfile
+
+        client, _ = resolve_client
+
+        # Empty store -> 404 on export
+        assert (await client.get("/v1/presets/export?format=json")).status_code == 404
+        assert (await client.get("/v1/presets/export?format=json&id=missing")).status_code == 404
+
+        tiny_png = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        )
+        p1 = (await client.post("/v1/presets", json={
+            "name": "Visual Alpha",
+            "system_prompt": "Be visual.",
+            "params": {"temperature": 0.4},
+            "system_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png}}],
+            "tags": ["vision"],
+        })).json()
+        p2 = (await client.post("/v1/presets", json={
+            "name": "Concise Addon",
+            "system_prompt": "Keep it short.",
+            "prompt_mode": "append",
+            "params": {"top_p": 0.9},
+            "external_key": "test:concise",
+            "tags": ["style"],
+        })).json()
+
+        # Single JSON export inlines system_media as base64 + sets no-store / nosniff headers
+        r_single_json = await client.get(f"/v1/presets/export?format=json&id={p1['id']}")
+        assert r_single_json.status_code == 200
+        assert r_single_json.headers.get("cache-control") == "no-store"
+        assert r_single_json.headers.get("x-content-type-options") == "nosniff"
+        assert 'filename="Visual-Alpha.json"' in r_single_json.headers.get("content-disposition", "")
+        single_payload = json.loads(r_single_json.text)
+        assert single_payload["name"] == "Visual Alpha"
+        assert single_payload["system_media"][0]["source"]["type"] == "base64"
+        assert single_payload["system_media"][0]["source"]["data"] == tiny_png
+        assert single_payload["tags"] == ["vision"]
+
+        # Single Markdown export includes frontmatter + body
+        r_single_md = await client.get(f"/v1/presets/export?format=md&id={p2['id']}")
+        assert r_single_md.status_code == 200
+        assert 'filename="Concise-Addon.md"' in r_single_md.headers.get("content-disposition", "")
+        assert "prompt_mode: append" in r_single_md.text
+        assert "external_key: test:concise" in r_single_md.text
+        assert "Keep it short." in r_single_md.text
+
+        # Multi-preset JSON + MD ZIP exports
+        r_zip_json = await client.get("/v1/presets/export?format=json")
+        assert r_zip_json.status_code == 200
+        assert r_zip_json.headers.get("content-type") == "application/zip"
+        assert 'filename="heylook-presets-json.zip"' in r_zip_json.headers.get("content-disposition", "")
+        with zipfile.ZipFile(io.BytesIO(r_zip_json.content), "r") as zf:
+            assert zf.testzip() is None
+            assert sorted(zf.namelist()) == ["Concise-Addon.json", "Visual-Alpha.json"]
+
+        r_zip_md = await client.get("/v1/presets/export?format=md")
+        assert r_zip_md.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_zip_md.content), "r") as zf:
+            assert zf.testzip() is None
+            assert sorted(zf.namelist()) == ["Concise-Addon.md", "Visual-Alpha.md"]
+
+        # Delete both presets, then preview via POST /v1/presets/import?dry_run=true (must not mutate DB)
+        assert (await client.delete(f"/v1/presets/{p1['id']}")).status_code == 200
+        assert (await client.delete(f"/v1/presets/{p2['id']}")).status_code == 200
+        assert (await client.get("/v1/presets")).json()["presets"] == []
+
+        r_preview = await client.post(
+            "/v1/presets/import?dry_run=true",
+            files=[("files", ("heylook-presets-json.zip", r_zip_json.content, "application/zip"))],
+        )
+        assert r_preview.status_code == 200
+        preview = r_preview.json()
+        assert preview["mode"] == "dry_run"
+        assert preview["counts"]["create"] == 2
+        assert {p["name"] for p in preview["presets"]} == {"Visual Alpha", "Concise Addon"}
+        # DB still empty after dry_run
+        assert (await client.get("/v1/presets")).json()["presets"] == []
+
+        # Apply via POST /v1/presets/import?dry_run=false restores both including media
+        r_apply = await client.post(
+            "/v1/presets/import?dry_run=false",
+            files=[("files", ("heylook-presets-json.zip", r_zip_json.content, "application/zip"))],
+        )
+        assert r_apply.status_code == 200
+        applied = r_apply.json()
+        assert applied["mode"] == "apply"
+        assert applied["counts"]["create"] == 2
+        restored = {p["name"]: p for p in (await client.get("/v1/presets")).json()["presets"]}
+        assert set(restored.keys()) == {"Visual Alpha", "Concise Addon"}
+        assert len(restored["Visual Alpha"]["system_media"]) == 1
+
+        # Re-importing modified MD with overwrite=false skips, overwrite=true updates
+        edited_md = "---\nname: Concise Addon\nprompt_mode: append\nexternal_key: test:concise\n---\n\nEven shorter.\n"
+        r_skip = await client.post(
+            "/v1/presets/import?dry_run=false&overwrite=false",
+            files=[("files", ("Concise-Addon.md", edited_md.encode("utf-8"), "text/markdown"))],
+        )
+        assert r_skip.status_code == 200
+        assert r_skip.json()["counts"]["skip_existing"] == 1
+
+        r_over = await client.post(
+            "/v1/presets/import?dry_run=false&overwrite=true",
+            files=[("files", ("Concise-Addon.md", edited_md.encode("utf-8"), "text/markdown"))],
+        )
+        assert r_over.status_code == 200
+        assert r_over.json()["counts"]["update"] == 1
+        assert (await client.get("/v1/presets/test:concise")).json()["system_prompt"] == "Even shorter."
+
+        # Plain frontmatter-less .md derives name from filename stem
+        r_plain_md = await client.post(
+            "/v1/presets/import?dry_run=true",
+            files=[("files", ("plain-note.md", b"Just plain text.\n", "text/markdown"))],
+        )
+        assert r_plain_md.status_code == 200
+        assert r_plain_md.json()["presets"][0]["name"] == "plain-note"
+        assert r_plain_md.json()["presets"][0]["system_prompt"] == "Just plain text."
+
+        # Error handling: unsupported extension, corrupt ZIP, duplicate preset name -> 400
+        r_bad_ext = await client.post(
+            "/v1/presets/import",
+            files=[("files", ("notes.txt", b"hello", "text/plain"))],
+        )
+        assert r_bad_ext.status_code == 400
+
+        r_bad_zip = await client.post(
+            "/v1/presets/import",
+            files=[("files", ("broken.zip", b"not-a-zip", "application/zip"))],
+        )
+        assert r_bad_zip.status_code == 400
+
+        dup_a = json.dumps({"name": "Dup", "system_prompt": "One", "params": {}}).encode("utf-8")
+        dup_b = json.dumps({"name": "Dup", "system_prompt": "Two", "params": {}}).encode("utf-8")
+        r_dup = await client.post(
+            "/v1/presets/import",
+            files=[
+                ("files", ("a.json", dup_a, "application/json")),
+                ("files", ("b.json", dup_b, "application/json")),
+            ],
+        )
+        assert r_dup.status_code == 400
+        assert "duplicate" in r_dup.json()["detail"].lower()

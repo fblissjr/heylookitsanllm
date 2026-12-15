@@ -7,7 +7,7 @@
 // Supports both non-streaming (`createMessage`) and SSE streaming (`streamMessage`)
 // so the UI shows live thinking/tool-drafting progress.
 
-import { httpError, requestId } from './api.js';
+import { streamTypedSSE } from './streaming.js';
 
 export const PRESET_ASSIST_SYSTEM =
   'You help the user edit saved heylook presets cleanly and accurately. '
@@ -149,47 +149,16 @@ export function createSseMessageAssembler(onDelta) {
 
 // Stream one POST /v1/messages turn via SSE and return the assembled response.
 export async function streamAnthropicMessage(body, { signal, onDelta } = {}) {
-  const res = await fetch('/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Request-ID': requestId(),
-    },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal,
-  });
-  if (!res.ok) throw await httpError(res);
-
   const assembler = createSseMessageAssembler(onDelta);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  let eventName = null;
-
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split(/\r?\n/);
-      buf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line) {
-          eventName = null;
-          continue;
-        }
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          const raw = line.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-          assembler.feed(eventName, JSON.parse(raw));
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
+  const { aborted } = await streamTypedSSE(
+    '/v1/messages',
+    { ...body, stream: true },
+    {
+      signal,
+      onEvent: (eventName, data) => assembler.feed(eventName, data),
+    },
+  );
+  if (aborted) throw new DOMException('Aborted', 'AbortError');
   return assembler.finish();
 }
 

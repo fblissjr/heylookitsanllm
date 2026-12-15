@@ -34,23 +34,15 @@ import { api } from '../../js/api.js';
 import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
 import { PARAM_META } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
-import { filesToSystemMediaBlocks, systemMediaPreviewSrc, MAX_SYSTEM_IMAGES } from '../../js/prompt-section.js';
-import { blobToBase64 } from '../../js/image-prep.js';
+import { createSystemMediaStrip, systemMediaPreviewSrc } from '../../js/prompt-section.js';
 import {
   extractDataTransferMediaFiles,
-  canReadClipboardMedia,
-  readClipboardMediaFiles,
   wireElementDropFiles,
 } from '../../js/clipboard-media.js';
 import {
   PRESET_KIND_LABELS,
   derivePresetKind,
-  buildPresetsZip,
-  parsePresetInputs,
   planImport,
-  serializePresetJson,
-  serializePresetMarkdown,
-  slugifyPresetName,
 } from '../../js/preset-io.js';
 import { runPresetAssist, streamAnthropicMessage, toolCapableModels } from '../../js/preset-assist.js';
 
@@ -599,75 +591,15 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     createEl('span', { class: 'muted small' }, ['Where this add-on attaches relative to the base prompt.']),
   ]);
 
-  const mediaInput = createEl('input', {
-    type: 'file',
-    accept: 'image/*',
-    multiple: true,
-    hidden: true,
-    'aria-label': 'Attach system image to new preset',
+  const mediaStrip = createSystemMediaStrip({
+    getMedia: () => draftMedia,
+    setMedia: (next) => { draftMedia = next; },
+    onStatus: (text, isError) => status(ctx, text, isError),
+    isAlive: () => ctx.alive,
+    fileAriaLabel: 'Attach system image to new preset',
+    addTitle: 'Attach reference image(s) to this preset',
+    pasteTitle: 'Paste copied image from clipboard into this preset',
   });
-  const mediaThumbs = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
-  const addMediaBtn = createEl('button', {
-    type: 'button',
-    class: 'btn btn--sm btn--ghost sysprompt__add-media',
-    title: 'Attach reference image(s) to this preset',
-  }, ['+ System image']);
-  let pasteMediaBtn = null;
-
-  const paintMedia = () => {
-    const atCap = draftMedia.length >= MAX_SYSTEM_IMAGES;
-    addMediaBtn.disabled = atCap;
-    if (pasteMediaBtn) pasteMediaBtn.disabled = atCap;
-    mediaThumbs.hidden = draftMedia.length === 0;
-    mediaThumbs.replaceChildren(...draftMedia.map((block, idx) => {
-      const rmBtn = createEl('button', {
-        type: 'button',
-        class: 'sysprompt__thumb-rm',
-        'aria-label': `Remove system image ${idx + 1}`,
-        title: 'Remove image',
-      }, ['×']);
-      rmBtn.addEventListener('click', () => {
-        draftMedia = draftMedia.filter((_, i) => i !== idx);
-        paintMedia();
-      });
-      return createEl('div', { class: 'sysprompt__thumb' }, [
-        createEl('img', { src: systemMediaPreviewSrc(block), alt: `System image ${idx + 1}`, decoding: 'async' }),
-        rmBtn,
-      ]);
-    }));
-  };
-
-  const addImageFiles = async (files) => {
-    if (!files?.length) return;
-    const added = await filesToSystemMediaBlocks(files, {
-      existingCount: draftMedia.length,
-      onStatus: (text, isError) => status(ctx, text, isError),
-    });
-    if (!ctx.alive || !added.length) return;
-    draftMedia = [...draftMedia, ...added];
-    paintMedia();
-  };
-
-  if (canReadClipboardMedia()) {
-    pasteMediaBtn = createEl('button', {
-      type: 'button',
-      class: 'btn btn--sm btn--ghost sysprompt__paste-media',
-      title: 'Paste copied image from clipboard into this preset',
-    }, ['Paste image']);
-    pasteMediaBtn.addEventListener('click', async () => {
-      const { files, empty, error } = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
-      if (!ctx.alive) return;
-      if (error) { status(ctx, error, true); return; }
-      if (empty) { status(ctx, 'No image found on the clipboard.', true); return; }
-      await addImageFiles(files);
-    });
-  }
-  mediaInput.addEventListener('change', async () => {
-    const files = [...(mediaInput.files ?? [])];
-    mediaInput.value = '';
-    await addImageFiles(files);
-  });
-  addMediaBtn.addEventListener('click', () => mediaInput.click());
 
   const promptTextWrap = createEl('div', { class: 'presets__new-preset-section' }, [
     createEl('label', { for: promptId }, ['System prompt']),
@@ -675,11 +607,7 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     lensModeRow,
   ]);
   const mediaWrap = createEl('div', { class: 'presets__new-preset-section' }, [
-    createEl('div', { class: 'sysprompt__media' }, [
-      mediaThumbs,
-      createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn, pasteMediaBtn].filter(Boolean)),
-      mediaInput,
-    ]),
+    mediaStrip.el,
   ]);
 
   const readers = {};
@@ -829,15 +757,14 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     if (!files.length) return;
     e.preventDefault();
     e.stopPropagation();
-    addImageFiles(files);
+    mediaStrip.addFiles(files);
   });
   wireElementDropFiles(formEl, {
     dragOverClass: 'preset-edit--dragover',
-    onFiles: (files) => { if (role !== 'sampler') addImageFiles(files); },
+    onFiles: (files) => { if (role !== 'sampler') mediaStrip.addFiles(files); },
   });
 
   syncRoleView();
-  paintMedia();
   s.newPresetHost.replaceChildren(formEl);
   s.newPresetHost.hidden = false;
   nameInput.focus();
@@ -1350,79 +1277,18 @@ function buildEditor(ctx, preset) {
       : null,
   ].filter(Boolean));
 
-  const mediaInput = createEl('input', {
-    type: 'file', accept: 'image/*', multiple: true, hidden: true,
-    'aria-label': `Attach system image to ${preset.name}`,
+  const mediaStrip = createSystemMediaStrip({
+    getMedia: () => draftMedia,
+    setMedia: (next) => {
+      draftMedia = next;
+      mediaDirty = true;
+    },
+    onStatus: (text, isError) => status(ctx, text, isError),
+    isAlive: () => ctx.alive,
+    fileAriaLabel: `Attach system image to ${preset.name}`,
+    addTitle: 'Attach reference image(s) to this preset',
+    pasteTitle: 'Paste copied image from clipboard into this preset',
   });
-  const mediaThumbs = createEl('div', { class: 'sysprompt__thumbs', hidden: true });
-  const addMediaBtn = createEl('button', {
-    type: 'button', class: 'btn btn--sm btn--ghost sysprompt__add-media',
-    title: 'Attach reference image(s) to this preset',
-  }, ['+ System image']);
-  let pasteMediaBtn = null;
-
-  const addPresetImageFiles = async (files) => {
-    if (!files?.length) return;
-    const added = await filesToSystemMediaBlocks(files, {
-      existingCount: draftMedia.length,
-      onStatus: (text, isError) => status(ctx, text, isError),
-    });
-    if (!ctx.alive || !added.length) return;
-    draftMedia = [...draftMedia, ...added];
-    mediaDirty = true;
-    paintEditorMedia();
-  };
-
-  if (canReadClipboardMedia()) {
-    pasteMediaBtn = createEl('button', {
-      type: 'button', class: 'btn btn--sm btn--ghost sysprompt__paste-media',
-      title: 'Paste copied image from clipboard into this preset',
-    }, ['Paste image']);
-    pasteMediaBtn.addEventListener('click', async () => {
-      const { files, empty, error } = await readClipboardMediaFiles({ acceptMimes: ['image/'] });
-      if (!ctx.alive) return;
-      if (error) {
-        status(ctx, error, true);
-        return;
-      }
-      if (empty) {
-        status(ctx, 'No image found on the clipboard.', true);
-        return;
-      }
-      await addPresetImageFiles(files);
-    });
-  }
-
-  const paintEditorMedia = () => {
-    const atCap = draftMedia.length >= MAX_SYSTEM_IMAGES;
-    addMediaBtn.disabled = atCap;
-    if (pasteMediaBtn) pasteMediaBtn.disabled = atCap;
-    mediaThumbs.hidden = draftMedia.length === 0;
-    mediaThumbs.replaceChildren(...draftMedia.map((block, idx) => {
-      const rmBtn = createEl('button', {
-        type: 'button',
-        class: 'sysprompt__thumb-rm',
-        'aria-label': `Remove system image ${idx + 1}`,
-        title: 'Remove image',
-      }, ['×']);
-      rmBtn.addEventListener('click', () => {
-        draftMedia = draftMedia.filter((_, i) => i !== idx);
-        mediaDirty = true;
-        paintEditorMedia();
-      });
-      return createEl('div', { class: 'sysprompt__thumb' }, [
-        createEl('img', { src: systemMediaPreviewSrc(block), alt: `System image ${idx + 1}`, decoding: 'async' }),
-        rmBtn,
-      ]);
-    }));
-  };
-  paintEditorMedia();
-  mediaInput.addEventListener('change', async () => {
-    const files = [...(mediaInput.files ?? [])];
-    mediaInput.value = '';
-    await addPresetImageFiles(files);
-  });
-  addMediaBtn.addEventListener('click', () => mediaInput.click());
 
   const readers = {};
   const touched = new Set();
@@ -1501,11 +1367,7 @@ function buildEditor(ctx, preset) {
     createEl('label', { for: promptId }, ['System prompt']),
     prompt,
     modeRow,
-    createEl('div', { class: 'sysprompt__media' }, [
-      mediaThumbs,
-      createEl('div', { class: 'sysprompt__actions' }, [addMediaBtn, pasteMediaBtn].filter(Boolean)),
-      mediaInput,
-    ]),
+    mediaStrip.el,
     createEl('div', { class: 'muted small' }, [
       'Empty means this preset carries no prompt: applying it leaves a prompt as it is.',
     ]),
@@ -1529,11 +1391,11 @@ function buildEditor(ctx, preset) {
     if (!files.length) return;
     e.preventDefault();
     e.stopPropagation();
-    addPresetImageFiles(files);
+    mediaStrip.addFiles(files);
   });
   wireElementDropFiles(editorEl, {
     dragOverClass: 'preset-edit--dragover',
-    onFiles: (files) => addPresetImageFiles(files),
+    onFiles: (files) => mediaStrip.addFiles(files),
   });
   return editorEl;
 }
@@ -1694,94 +1556,45 @@ function triggerDownload(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function hasUnresolvedSystemMedia(preset) {
-  return (preset.system_media ?? []).some((b) => b?.source?.type === 'url' && b.source.url);
-}
-
-async function resolvePresetForJsonExport(preset) {
-  const media = preset.system_media ?? [];
-  if (!media.length) return preset;
-  const resolved = [];
-  for (const block of media) {
-    const src = block?.source;
-    if (src?.type === 'base64' && src.data) {
-      resolved.push(block);
-    } else if (src?.type === 'url' && src.url) {
-      const resp = await fetch(src.url);
-      if (!resp.ok) throw new Error(`could not fetch system image (${resp.status})`);
-      const blob = await resp.blob();
-      const data = await blobToBase64(blob);
-      resolved.push({
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: src.media_type || blob.type || 'image/jpeg',
-          data,
-        },
-      });
+async function downloadPresetExport(ctx, { format, preset = null }) {
+  try {
+    const { blob, filename } = await api.exportPresets({
+      format,
+      id: preset?.id ?? null,
+    }, { signal: ctx.signal });
+    if (!ctx.alive) return;
+    triggerDownload(filename, blob);
+    if (preset) {
+      const note = format === 'md' && preset.system_media?.length
+        ? ' (system images require JSON export).'
+        : '.';
+      status(ctx, `Exported "${preset.name}" as ${filename}${note}`);
+    } else {
+      const count = ctx.state.presets.length;
+      const fmtLabel = format === 'md' ? 'Markdown' : 'JSON';
+      status(ctx, count === 1
+        ? `Exported "${ctx.state.presets[0].name}" as ${filename}.`
+        : `Exported ${count} ${fmtLabel} files in ${filename}.`);
+    }
+  } catch (err) {
+    if (ctx.alive && err?.name !== 'AbortError') {
+      status(ctx, `Export failed: ${err.message}`, true);
     }
   }
-  return { ...preset, system_media: resolved };
 }
 
 function exportSingle(ctx, preset, format) {
-  const slug = slugifyPresetName(preset.name);
-  if (format === 'md') {
-    const note = preset.system_media?.length
-      ? ' (system images require JSON export).'
-      : '.';
-    triggerDownload(`${slug}.md`, serializePresetMarkdown(preset), 'text/markdown;charset=utf-8');
-    status(ctx, `Exported "${preset.name}" as ${slug}.md${note}`);
-    return;
-  }
-  const emit = (portable) => {
-    triggerDownload(`${slug}.json`, serializePresetJson(portable), 'application/json;charset=utf-8');
-    status(ctx, `Exported "${preset.name}" as ${slug}.json.`);
-  };
-  if (!hasUnresolvedSystemMedia(preset)) {
-    try { emit(preset); } catch (err) { status(ctx, `Export failed: ${err.message}`, true); }
-    return;
-  }
-  resolvePresetForJsonExport(preset)
-    .then(emit)
-    .catch((err) => status(ctx, `Export failed: ${err.message}`, true));
+  downloadPresetExport(ctx, { format, preset });
 }
 
 function exportAllJson(ctx) {
-  const presets = ctx.state.presets;
-  if (!presets.length) return;
-  if (presets.length === 1) {
-    exportSingle(ctx, presets[0], 'json');
-    return;
-  }
-  const emit = (portable) => {
-    const zipBytes = buildPresetsZip(portable, 'json');
-    triggerDownload('heylook-presets-json.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
-    status(ctx, `Exported ${presets.length} JSON files in heylook-presets-json.zip.`);
-  };
-  if (!presets.some(hasUnresolvedSystemMedia)) {
-    try { emit(presets); } catch (err) { status(ctx, `Export failed: ${err.message}`, true); }
-    return;
-  }
-  Promise.all(presets.map(resolvePresetForJsonExport))
-    .then(emit)
-    .catch((err) => status(ctx, `Export failed: ${err.message}`, true));
+  if (!ctx.state.presets.length) return;
+  downloadPresetExport(ctx, { format: 'json' });
 }
 
 function exportAllMarkdown(ctx) {
-  const presets = ctx.state.presets;
-  if (!presets.length) return;
-  if (presets.length === 1) {
-    exportSingle(ctx, presets[0], 'md');
-    return;
-  }
-  try {
-    const zipBytes = buildPresetsZip(presets, 'md');
-    triggerDownload('heylook-presets-markdown.zip', new Blob([zipBytes], { type: 'application/zip' }), 'application/zip');
-    status(ctx, `Exported ${presets.length} Markdown files in heylook-presets-markdown.zip.`);
-  } catch (err) {
-    status(ctx, `Export failed: ${err.message}`, true);
-  }
+  if (!ctx.state.presets.length) return;
+  downloadPresetExport(ctx, { format: 'md' });
 }
 
 // ---------------------------------------------------------------------------
@@ -2145,14 +1958,15 @@ function buildDiffBlock(item) {
 }
 
 async function handleImportFiles(ctx, files) {
-  let incoming;
+  let parsed;
   try {
-    incoming = await parsePresetInputs(files);
+    parsed = await api.importPresets(files, { dryRun: true }, { signal: ctx.signal });
   } catch (err) {
-    if (ctx.alive) status(ctx, `Import failed: ${err.message}`, true);
+    if (ctx.alive && err?.name !== 'AbortError') status(ctx, `Import failed: ${err.message}`, true);
     return;
   }
   if (!ctx.alive) return;
+  const incoming = parsed?.presets ?? [];
 
   let fresh;
   try {

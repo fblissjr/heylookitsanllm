@@ -39,7 +39,7 @@ function sleep(ms, signal) {
 // for every consumer. Anything onEvent throws propagates to the caller's
 // catch (that is how streamMessages turns an in-band error event into
 // onError while streamGenerate deliberately keeps reading past one).
-async function streamTypedSSE(url, body, { signal, requestId: reqId, onRetryWait, onEvent }) {
+export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRetryWait, onEvent }) {
   let reader = null;
   try {
     let res;

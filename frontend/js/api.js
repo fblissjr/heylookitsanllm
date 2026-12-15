@@ -261,7 +261,42 @@ function makeCall(name, method, buildPath, hasBody) {
   };
 }
 
-export const api = Object.fromEntries(
-  Object.entries(ROUTES).map(([name, [method, buildPath, hasBody]]) =>
-    [name, makeCall(name, method, buildPath, hasBody)]),
-);
+function parseContentDispositionFilename(header, fallback) {
+  const m = /filename="?([^";\r\n]+)"?/i.exec(header || '');
+  return m?.[1]?.trim() || fallback;
+}
+
+export const api = {
+  ...Object.fromEntries(
+    Object.entries(ROUTES).map(([name, [method, buildPath, hasBody]]) =>
+      [name, makeCall(name, method, buildPath, hasBody)]),
+  ),
+  async exportPresets({ format = 'json', id = null } = {}, { signal } = {}) {
+    const qs = new URLSearchParams({ format });
+    if (id != null && id !== '') qs.set('id', String(id));
+    const res = await fetch(`/v1/presets/export?${qs.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+    });
+    if (!res.ok) throw await httpError(res);
+    const fallback = `heylook-presets-${format === 'md' ? 'markdown' : 'json'}.zip`;
+    const filename = parseContentDispositionFilename(res.headers.get('content-disposition'), fallback);
+    return { blob: await res.blob(), filename };
+  },
+  async importPresets(files, { dryRun = true, overwrite = false } = {}, { signal } = {}) {
+    const fd = new FormData();
+    for (const f of files ?? []) fd.append('files', f, f.name);
+    const qs = new URLSearchParams({
+      dry_run: dryRun ? 'true' : 'false',
+      overwrite: overwrite ? 'true' : 'false',
+    });
+    const res = await fetch(`/v1/presets/import?${qs.toString()}`, {
+      method: 'POST',
+      body: fd,
+      signal,
+    });
+    if (!res.ok) throw await httpError(res);
+    return res.json();
+  },
+};
