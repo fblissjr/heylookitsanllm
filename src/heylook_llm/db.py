@@ -692,10 +692,8 @@ def _message_row_to_dict(names: list[str], row) -> dict:
 # ---------------------------------------------------------------------------
 
 def _default_db_path() -> Path:
-    env = os.environ.get("HEYLOOK_DB_PATH")
-    if env:
-        return Path(env)
-    return Path("data") / "conversations.db"
+    from heylook_llm import paths
+    return paths.db_path()
 
 
 class Store:

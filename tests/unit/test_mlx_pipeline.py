@@ -96,8 +96,10 @@ class _FakeVLM:
 
 
 def test_enable_fast_metal_synch_sets_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
-    monkeypatch.delenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", raising=False)
+    # Seed then delete so pytest monkeypatch records original absence and cleans up on teardown.
+    for key in ("MLX_METAL_FAST_SYNCH", "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key, raising=False)
 
     env = enable_fast_metal_synch(residency_refresh_ms=750)
     assert env == {

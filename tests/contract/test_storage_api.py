@@ -63,6 +63,7 @@ def _write_fake_snapshot(
 
 @pytest.fixture
 def storage_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEYLOOK_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("HEYLOOK_VOICES_DIR", str(tmp_path / "voices"))
     monkeypatch.setenv("HEYLOOK_PRESET_SNAPSHOT_DIR", str(tmp_path / "prefix_snapshots"))
     monkeypatch.setenv("HEYLOOK_LOGS_DIR", str(tmp_path / "logs"))

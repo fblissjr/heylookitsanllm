@@ -352,13 +352,14 @@ async def get_storage_inventory(request: Request):
     referenced_shas = {str(v["sha256"]) for v in voice_rows if v.get("sha256")}
 
     def _scan_fs():
+        from . import paths
         from .applets.anatomy_api import get_anatomy_dir
         from .applets.loom_api import get_loom_storage_summary
 
         fname, main_b, wal_b, shm_b = _database_file_sizes(db.path)
         voice_disk = scan_voice_disk_files()
         snaps = _classify_prefix_snapshots(presets_by_id, model_ids)
-        eval_files, eval_bytes = _dir_file_stats(Path("data/steering_evals"))
+        eval_files, eval_bytes = _dir_file_stats(paths.steering_evals_dir())
         anat_files, anat_bytes = _dir_file_stats(get_anatomy_dir())
         log_files, log_bytes = _dir_file_stats(observability_log_dir(), recursive=False)
         loom_info = get_loom_storage_summary()

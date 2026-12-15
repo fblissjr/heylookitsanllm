@@ -1532,7 +1532,8 @@ class LlamaServerProvider(BaseProvider):
                        "this model spawned; ensure observability_level>off "
                        "and reload to capture llama-server logs)")
         else:
-            log_dir = Path(os.environ.get("HEYLOOK_LOGS_DIR", "logs"))
+            from ..paths import logs_dir
+            log_dir = logs_dir()
             log_dir.mkdir(parents=True, exist_ok=True)
             safe_id = "".join(c if c.isalnum() or c in "-_." else "_" for c in self.model_id)
             log_path = log_dir / f"llama_server_{safe_id}.log"

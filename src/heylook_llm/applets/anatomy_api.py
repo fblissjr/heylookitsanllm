@@ -45,10 +45,8 @@ _META_CACHE: dict[Path, tuple[int, int, dict[str, Any] | None]] = {}
 
 def get_anatomy_dir() -> Path:
     """Resolve the active anatomy capture directory (env override for tests)."""
-    override = os.environ.get("HEYLOOK_ANATOMY_DIR", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return DEFAULT_ANATOMY_DIR
+    from heylook_llm import paths
+    return paths.anatomy_dir()
 
 
 def resolve_anatomy_path(run_id: str, anatomy_dir: Path | None = None) -> Path:

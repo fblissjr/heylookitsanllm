@@ -277,12 +277,14 @@ def main() -> int:
     # a full-width green, which is the exact shape the engine-coverage plan
     # exists to end. Not applicable is a fine outcome; unsaid is not.
     ran_tasks: set[str] = set()
+    missing_models: list[str] = []
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w") as out_f:
         for model in requested_models:
             if model not in cov.capabilities:
-                print(f"{RED}WARNING{RESET}: model {model!r} not found in {args.server}/v1/models -- skipping", file=sys.stderr)
+                missing_models.append(model)
+                print(f"{RED}ERROR{RESET}: model {model!r} not found in {args.server}/v1/models", file=sys.stderr)
                 continue
             model_caps = cov.capabilities[model]
             print(f"\n{model}")
@@ -303,6 +305,9 @@ def main() -> int:
     print_summary(results)
     print_coverage(cov, requested_models, tasks, ran_tasks)
     print(f"\nResults written to {out_path}")
+    if missing_models:
+        print(f"{RED}FAIL{RESET}: requested model(s) not found: {', '.join(missing_models)}", file=sys.stderr)
+        return 1
     return 1 if any(not r["passed"] for r in results) else 0
 
 

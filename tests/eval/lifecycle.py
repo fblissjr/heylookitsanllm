@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -79,7 +80,8 @@ def check_model(base: str, model_id: str) -> list[str]:
     def bad(msg):
         failures.append(f"[{model_id}] {msg}")
 
-    status, _ = call(base, "POST", f"/v1/models/{model_id}/load?warm=true", timeout=900)
+    quoted_id = urllib.parse.quote(model_id, safe="")
+    status, _ = call(base, "POST", f"/v1/models/{quoted_id}/load?warm=true", timeout=900)
     if status != 200:
         bad(f"could not load: {status}")
         return failures
@@ -87,78 +89,87 @@ def check_model(base: str, model_id: str) -> list[str]:
     _, conv = call(base, "POST", "/v1/conversations",
                    {"title": "lifecycle probe", "model_id": model_id})
     cid = conv["id"]
-    call(base, "POST", f"/v1/conversations/{cid}/messages",
-         {"role": "user",
-          "content": "Count slowly from 1 to 400, one number per line, no other words."})
+    try:
+        call(base, "POST", f"/v1/conversations/{cid}/messages",
+             {"role": "user",
+              "content": "Count slowly from 1 to 400, one number per line, no other words."})
 
-    delivered: list[str] = []
-    state: dict = {}
+        delivered: list[str] = []
+        state: dict = {"thinking_deltas": 0}
 
-    def stream():
-        req = urllib.request.Request(
-            f"{base}/v1/conversations/{cid}/generate",
-            data=json.dumps({"mode": "append", "overrides": {"max_tokens": 4096}}).encode(),
-            method="POST", headers={"Content-Type": "application/json", **auth_headers()})
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                for raw in resp:
-                    line = raw.decode(errors="replace")
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        ev = json.loads(line[6:])
-                    except Exception:
-                        continue
-                    d = ev.get("delta") or {}
-                    if d.get("type") == "text_delta" and d.get("text"):
-                        delivered.append(d["text"])
-        except Exception as e:
-            state["err"] = repr(e)
+        def stream():
+            req = urllib.request.Request(
+                f"{base}/v1/conversations/{cid}/generate",
+                data=json.dumps({"mode": "append", "overrides": {"max_tokens": 4096}}).encode(),
+                method="POST", headers={"Content-Type": "application/json", **auth_headers()})
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    for raw in resp:
+                        line = raw.decode(errors="replace")
+                        if not line.startswith("data: "):
+                            continue
+                        try:
+                            ev = json.loads(line[6:])
+                        except Exception:
+                            continue
+                        d = ev.get("delta") or {}
+                        if d.get("type") == "text_delta" and d.get("text"):
+                            delivered.append(d["text"])
+                        elif d.get("type") == "thinking_delta" and (d.get("thinking") or d.get("text")):
+                            state["thinking_deltas"] += 1
+            except Exception as e:
+                state["err"] = repr(e)
 
-    t = threading.Thread(target=stream, daemon=True)
-    t.start()
-    for _ in range(400):
-        time.sleep(0.05)
-        if len(delivered) > 20:
-            break
-    if len(delivered) <= 20:
-        bad(f"never started generating (err={state.get('err')})")
-        return failures
+        t = threading.Thread(target=stream, daemon=True)
+        t.start()
+        # Allow up to 60s when a thinking-first model is actively emitting thinking_deltas.
+        deadline = time.monotonic() + 20.0
+        extended_for_thinking = False
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            if len(delivered) > 20:
+                break
+            if not extended_for_thinking and state["thinking_deltas"] > 0:
+                deadline = max(deadline, time.monotonic() + 60.0)
+                extended_for_thinking = True
+        if len(delivered) <= 20:
+            bad(f"never started generating (err={state.get('err')}, thinking_deltas={state['thinking_deltas']})")
+            return failures
 
-    # 1. teardown must be refused while generating
-    status, body = call(base, "POST", f"/v1/admin/models/{model_id}/unload", timeout=60)
-    if status != 409:
-        bad(f"unload during generation returned {status}, expected 409 "
-            f"-- the model can be torn down mid-decode ({str(body)[:120]})")
-    elif model_id not in str(body):
-        bad(f"the 409 does not name the model: {str(body)[:120]}")
+        # 1. teardown must be refused while generating
+        status, body = call(base, "POST", f"/v1/admin/models/{quoted_id}/unload", timeout=60)
+        if status != 409:
+            bad(f"unload during generation returned {status}, expected 409 "
+                f"-- the model can be torn down mid-decode ({str(body)[:120]})")
+        elif model_id not in str(body):
+            bad(f"the 409 does not name the model: {str(body)[:120]}")
 
-    # 2. stop
-    status, _ = call(base, "DELETE", f"/v1/conversations/{cid}/generate")
-    if status != 200:
-        bad(f"stop returned {status}, expected 200")
-    t.join(timeout=120)
-    wire = "".join(delivered)
+        # 2. stop
+        status, _ = call(base, "DELETE", f"/v1/conversations/{cid}/generate")
+        if status != 200:
+            bad(f"stop returned {status}, expected 200")
+        t.join(timeout=120)
+        wire = "".join(delivered)
 
-    # 3. persisted == delivered, exactly
-    time.sleep(1.5)
-    _, stored = call(base, "GET", f"/v1/conversations/{cid}")
-    rows = [m for m in stored.get("messages", []) if m["role"] == "assistant"]
-    saved = rows[-1]["content"] if rows else ""
-    if saved != wire:
-        if wire.startswith(saved):
-            bad(f"stored is SHORT by {len(wire) - len(saved)} chars -- a stopped "
-                f"reply is missing its tail: {wire[len(saved):][:80]!r}")
-        elif saved.startswith(wire):
-            bad(f"stored has {len(saved) - len(wire)} chars MORE than the wire "
-                f"delivered: {saved[len(wire):][:80]!r}")
-        else:
-            bad(f"stored and delivered DIVERGE\n   wire tail: {wire[-80:]!r}\n"
-                f" stored tail: {saved[-80:]!r}")
-    if stored.get("generating"):
-        bad("the conversation still reports generating after a stop")
-
-    call(base, "DELETE", f"/v1/conversations/{cid}")
+        # 3. persisted == delivered, exactly
+        time.sleep(1.5)
+        _, stored = call(base, "GET", f"/v1/conversations/{cid}")
+        rows = [m for m in stored.get("messages", []) if m["role"] == "assistant"]
+        saved = rows[-1]["content"] if rows else ""
+        if saved != wire:
+            if wire.startswith(saved):
+                bad(f"stored is SHORT by {len(wire) - len(saved)} chars -- a stopped "
+                    f"reply is missing its tail: {wire[len(saved):][:80]!r}")
+            elif saved.startswith(wire):
+                bad(f"stored has {len(saved) - len(wire)} chars MORE than the wire "
+                    f"delivered: {saved[len(wire):][:80]!r}")
+            else:
+                bad(f"stored and delivered DIVERGE\n   wire tail: {wire[-80:]!r}\n"
+                    f" stored tail: {saved[-80:]!r}")
+        if stored.get("generating"):
+            bad("the conversation still reports generating after a stop")
+    finally:
+        call(base, "DELETE", f"/v1/conversations/{cid}")
     return failures
 
 

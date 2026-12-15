@@ -32,7 +32,9 @@ from starlette.testclient import TestClient
 # Contract tests must never touch real conversations regardless -- the lock is
 # what made the omission visible, not what makes it wrong.
 _DB_DIR = tempfile.mkdtemp(prefix="heylook-contract-db-")
+os.environ["HEYLOOK_DATA_DIR"] = _DB_DIR
 os.environ["HEYLOOK_DB_PATH"] = str(Path(_DB_DIR) / "contract.db")
+os.environ["HEYLOOK_LOGS_DIR"] = str(Path(_DB_DIR) / "logs")
 
 from helpers.mlx_mock import FakeChunk, create_mlx_module_mocks, real_mlx_available
 from heylook_llm.config import AppConfig
@@ -288,13 +290,28 @@ def mlx_mocks():
         yield modules
 
 
+_SESSION_ROUTER: MockRouter | None = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_mock_router_providers():
+    """Keep MockRouter.providers isolated between tests without eagerly booting `app`."""
+    if _SESSION_ROUTER is not None:
+        _SESSION_ROUTER.providers.clear()
+    yield
+    if _SESSION_ROUTER is not None:
+        _SESSION_ROUTER.providers.clear()
+
+
 @pytest.fixture(scope="session")
 def app(mlx_mocks):
     """Create and configure the FastAPI app with mock router and service."""
+    global _SESSION_ROUTER
     from heylook_llm.api import app as fastapi_app
 
     mock_router = MockRouter()
     mock_service = MockModelService()
+    _SESSION_ROUTER = mock_router
 
     fastapi_app.state.router_instance = mock_router
     fastapi_app.state.model_service = mock_service

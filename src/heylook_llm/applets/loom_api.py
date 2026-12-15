@@ -41,10 +41,8 @@ CREATE TABLE IF NOT EXISTS weaves (
 
 def get_loom_db_path() -> Path:
     """Resolve the Loom SQLite database path (env override for tests)."""
-    override = os.environ.get("HEYLOOK_LOOM_DB_PATH", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return Path("data/loom.db")
+    from heylook_llm import paths
+    return paths.loom_db_path()
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:

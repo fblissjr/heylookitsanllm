@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; reshaped into **Passes 1–4** after 4-agent verification & architecture review; **Pass 1 complete (`v2.0.459`)**; Passes 2–4 next)
+- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; reshaped into **Passes 1–4**; **Pass 1 (`v2.0.459`)**, **Pass 3B (`v2.0.460`)**, & **Pass 2 (`v2.0.461`)** complete; Pass 3A & Pass 4 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -152,14 +152,14 @@ Done means:
   - `js/settings.js` & `loom/substrates.js`: export `toMessagesParams`; align `sanitizeParamsForModel` with `PARAM_META` bounds, `depthOffered`, and `budget.enforced`.
   - `anatomy/index.js` (`data/anatomy/`), `perf/index.js` (`ctx.server` + optional `data.loom_weaves`).
 
-### Pass 2 — Unified Data Paths & Test Harness Hardening
-- [ ] **Unified `src/heylook_llm/paths.py`**: introduce `HEYLOOK_DATA_DIR` root while honoring existing per-store env overrides (`HEYLOOK_DB_PATH`, `HEYLOOK_LOOM_DB_PATH`, `HEYLOOK_ANATOMY_DIR`, `HEYLOOK_VOICES_DIR`, `HEYLOOK_CARTRIDGES_DIR`, etc.).
-- [ ] **Test isolation & silent-pass fixes**:
-  - Isolate `HEYLOOK_ANATOMY_DIR` & `HEYLOOK_LOOM_DB_PATH` in `tests/e2e/lib/server.mjs`, `tests/contract/conftest.py`, and `test_storage_api.py`; add autouse `mock_router.providers.clear()`.
-  - Fix `tests/e2e/package.json`, `tests/e2e/run.mjs` (exclude audio from `chatModels`, real viewport shrink + debounce/streaming checks), `tests/e2e/settings-bag.test.mjs`, and `tests/e2e/ios-sim.mjs` (`skip()` instead of silent pass).
-  - Fix `tests/smoke/{run,embeddings}.py` and `tests/eval/{run,lifecycle}.py`.
-  - Fix `tests/unit/test_mlx_pipeline.py` env leak & `tests/unit/test_cache_clear.py` top-level `import mlx.core`.
-  - Move `TestOwnedGemma4Runtime` out of `tests/contract/test_mlxvlm_surface.py` into `tests/unit/test_gemma4_runtime.py`.
+### Pass 2 — Unified Data Paths & Test Harness Hardening (`v2.0.461` — Complete)
+- [x] **Unified `src/heylook_llm/paths.py`**: introduced `HEYLOOK_DATA_DIR` root while honoring existing per-store env overrides (`HEYLOOK_DB_PATH`, `HEYLOOK_LOOM_DB_PATH`, `HEYLOOK_ANATOMY_DIR`, `HEYLOOK_VOICES_DIR`, `HEYLOOK_PRESET_SNAPSHOT_DIR`, `HEYLOOK_STEERING_EVALS_DIR`, `HEYLOOK_LOGS_DIR`) and wired all 9 callers + `tests/unit/test_paths.py`.
+- [x] **Test isolation & silent-pass fixes**:
+  - Isolated `HEYLOOK_DATA_DIR`/`HEYLOOK_ANATOMY_DIR`/`HEYLOOK_LOGS_DIR` in `tests/e2e/lib/server.mjs`, `tests/contract/conftest.py`, and `tests/contract/test_storage_api.py`; added autouse `MockRouter.providers.clear()`.
+  - Fixed `tests/e2e/package.json` (`*.test.mjs`), `tests/e2e/run.mjs` (hermetic `e2e_seed_anatomy.json`, excluded audio from `chatModels`, real in-stream `1280x520` viewport-shrink check, async ZIP export spy), and `tests/e2e/ios-sim.mjs` (`skip(NO_KEYBOARD)`).
+  - Fixed `tests/smoke/{run,embeddings}.py` and `tests/eval/{run,lifecycle}.py`.
+  - Fixed `tests/unit/test_mlx_pipeline.py` env leak & `tests/unit/test_cache_clear.py` top-level `import mlx.core`.
+  - Moved `TestOwnedGemma4Runtime` (1,187 lines) out of `tests/contract/test_mlxvlm_surface.py` into `tests/unit/test_gemma4_runtime.py` with `mlx_vlm.speculative.mtp` teardown restoration.
 
 ### Pass 3 — Structural Simplifications (3A MLX/Research Boundary + 3B Server-First Presets/SSE)
 - [ ] **3A. MLX & Research Boundary:**
@@ -169,10 +169,10 @@ Done means:
   - Move offline `cartridge.py` & `mlx_pipeline.py` out of `providers/common/` into clean subsystem modules.
   - Extract `config.py` HTTP DTOs -> `schema/` & `llama_server_provider.py` spawn builder -> `gguf_spawn.py`.
   - Fix "Derive, don't copy" seams (`router._identity` -> `model_registry.path_identity`, `monitoring_api.valid_ranges`, `ram_fit._SHARD_RE` -> `SPLIT_RE`, `host_check` headers -> `auth`, `model_importer` `"embedding_gemma2"`, `schema/audio` bounds, `template_info` -> `LlamaServerProvider` layering inversion).
-- [ ] **3B. Server-First Presets & SSE:**
-  - Add `GET /v1/presets/export` + `POST /v1/presets/import?dry_run=...` backed by `preset_io.py`, and delete the ~1,200-LOC JS codec/ZIP/diff twin in `frontend/js/preset-io.js`.
-  - Export `streamTypedSSE` from `frontend/js/streaming.js` and route `preset-assist.js` through it.
-  - Extract shared `createSystemMediaStrip` helper across preset/chat editors.
+- [x] **3B. Server-First Presets & SSE (`v2.0.460`, `bd1d7e07` — Complete):**
+  - Added `GET /v1/presets/export` + `POST /v1/presets/import?dry_run=...` backed by `preset_io.py`, and deleted ~1,176 LOC of duplicate JS codec/ZIP/YAML/Markdown twin in `frontend/js/preset-io.js`.
+  - Exported `streamTypedSSE` from `frontend/js/streaming.js` and routed `preset-assist.js` through it.
+  - Extracted shared `createSystemMediaStrip` helper in `frontend/js/prompt-section.js` across preset editors, added Canonical Homes to `AGENTS.md`, and graduated `preset-schema-and-receipts.md`.
 
 ### Pass 4 — API Contract Split, Docs Scrub & Provider Skill Lockstep
 - [ ] Split `docs/frontend_v3_spec.md` §4 into standalone `docs/api_contract.md` (adding missing `/v1/admin/reload`, `/v1/telemetry/events`, `/v1/ui/applets`, `/api/applets/{anatomy,loom}/*`, `loom_weaves`, `GET /v1/presets/export`, `POST /v1/presets/import`, removing false "503 analytics extra").

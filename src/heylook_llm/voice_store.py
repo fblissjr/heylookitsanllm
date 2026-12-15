@@ -32,8 +32,8 @@ DEFAULT_ORPHAN_MIN_AGE_S = 60
 
 def voices_dir() -> Path:
     """Return the managed root directory for content-addressed voice WAVs."""
-    raw = os.environ.get("HEYLOOK_VOICES_DIR")
-    return Path(raw).expanduser() if raw else Path("data/voices")
+    from heylook_llm import paths
+    return paths.voices_dir()
 
 
 def max_managed_voices() -> int:

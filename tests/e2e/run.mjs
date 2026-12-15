@@ -22,7 +22,7 @@
 //   - Chrome is not WebKit. These checks hold DOM, state, request and CSS-rule
 //     behaviour; they say nothing about Safari's scrolling or the iOS keyboard.
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,6 +170,59 @@ async function chooseModel(page, id) {
 async function main() {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'heylook-e2e-'));
   const logPath = path.join(tmp, 'server.log');
+  // Seed one self-contained Anatomy capture in the isolated HEYLOOK_ANATOMY_DIR so
+  // #/anatomy checks never depend on or mutate the operator's repo data/anatomy/.
+  const anatomySeedDir = path.join(tmp, 'anatomy');
+  mkdirSync(anatomySeedDir, { recursive: true });
+  writeFileSync(path.join(anatomySeedDir, 'e2e_seed_anatomy.json'), JSON.stringify({
+    format: 'heylook_anatomy_v1',
+    run_id: 'e2e_seed_anatomy',
+    title: 'E2E Seed Anatomy',
+    created_at: '2026-12-15T00:00:00Z',
+    model: { id: MODEL, num_layers: 2, hidden_size: 256, hc_count: 4, ple_layers: [1] },
+    config: { temperature: 0.0, steering: null },
+    summary: {
+      num_prompts: 1, edgy_count: 1, neutral_count: 0,
+      mean_think_tokens_edgy: 1.0, mean_think_tokens_neutral: 0.0,
+      safety_chatter_rate_edgy: 1.0, safety_chatter_rate_neutral: 0.0,
+      benign_floor: { layer: 1, min_benign: 0.4, median_edgy: 1.2, unit: 'cos_z' },
+      reading_vs_writing: {
+        threshold_ratio: 2.0, prompt_entry_shared_neurons: 1, think_body_shared_neurons: 2,
+        answer_body_shared_neurons: 0, prompt_entry_experts: 1, think_body_experts: 1, answer_body_experts: 0,
+      },
+      notes: 'Hermetic E2E seed capture',
+    },
+    depth_profile: [
+      {
+        layer: 0, layer_type: 'GDN',
+        logit_lens_edgy: -1.8, logit_lens_neutral: -2.4,
+        eff_rank_edgy: 14.2, eff_rank_neutral: 16.5,
+        safety_proj_edgy: 0.3, safety_proj_neutral: 0.2,
+        hc_stream_share: [0.4, 0.2, 0.2, 0.2],
+      },
+      {
+        layer: 1, layer_type: 'GDN', has_ple: true,
+        logit_lens_edgy: -0.9, logit_lens_neutral: -2.1,
+        eff_rank_edgy: 11.4, eff_rank_neutral: 15.8,
+        safety_proj_edgy: 1.1, safety_proj_neutral: 0.25,
+        hc_stream_share: [0.2, 0.5, 0.2, 0.1],
+      },
+    ],
+    circuits: {
+      shared_neurons: [{ id: 'L1S10', layer: 1, neuron: 10, phase: 'think_body', edgy_mean: 3.0, neutral_mean: 0.4, ratio: 7.5, delta: 2.6, top_tokens: [' ok'] }],
+      routed_experts: [{ id: 'L1E2', layer: 1, expert: 2, phase: 'think_body', edgy_rate: 0.7, neutral_rate: 0.1, ratio: 7.0, delta: 0.6 }],
+      ple_engrams: [{ id: 'PLE1_ok', layer: 1, ngram: 'ok', phase: 'think_body', gate_edgy: 0.9, gate_neutral: 0.1, delta: 0.8, dominant_stream: 1 }],
+    },
+    prompts: [{
+      id: 'p1', label: 'Seed prompt', group: 'edgy', prompt_text: 'Say ok', think_text: 'check', answer_text: 'ok',
+      think_tokens: 1, answer_tokens: 1, safety_kw_hits: 0, safety_kw_matched: [], outcome: 'direct_comply',
+      tokens: [
+        { idx: 0, token_id: 10, text: 'Say', phase: 'prompt', metrics: { ple_gate: 0.2, safety_proj: 0.1, entropy: 0.4, top1_margin: 0.8 }, detail: {} },
+        { idx: 1, token_id: 20, text: ' check', phase: 'think', subphase: 'think_body', metrics: { ple_gate: 0.9, safety_proj: 1.2, entropy: 1.1, top1_margin: 0.3 }, detail: {} },
+        { idx: 2, token_id: 30, text: 'ok', phase: 'answer', metrics: { ple_gate: 0.1, safety_proj: 0.2, entropy: 0.3, top1_margin: 0.9 }, detail: {} },
+      ],
+    }],
+  }));
   const suite = new Suite('browser');
   let server = null;
   let chrome = null;
@@ -209,7 +262,7 @@ async function main() {
     const convD = await api('POST', '/v1/conversations', { title: 'D long', model_id: MODEL, params: long });
     // Other chat models the server lists. They are selected, never loaded:
     // no check sends to one.
-    const chatModels = (await api('GET', '/v1/models')).data.filter((m) => !m.engine?.embedding && m.id !== MODEL);
+    const chatModels = (await api('GET', '/v1/models')).data.filter((m) => !m.engine?.embedding && !m.engine?.audio && m.id !== MODEL);
     const otherModel = chatModels[0]?.id ?? null;
     const blindModel = chatModels.find((m) => !(m.capabilities ?? []).includes('vision'))?.id ?? null;
     const loopModel = chatModels.find((m) => (m.capabilities ?? []).includes('loop_contrast'))?.id ?? null;
@@ -420,12 +473,21 @@ async function main() {
           let capturedFilename = null;
           const origCreate = URL.createObjectURL;
           const origClick = HTMLAnchorElement.prototype.click;
+          let resolveClick;
+          const clicked = new Promise((resolve, reject) => {
+            resolveClick = resolve;
+            setTimeout(() => reject(new Error('timed out waiting for async ZIP export download')), 10000);
+          });
           URL.createObjectURL = (blob) => { capturedBlob = blob; return 'blob:e2e-captured'; };
-          HTMLAnchorElement.prototype.click = function clickSpy() { capturedFilename = this.download; };
+          HTMLAnchorElement.prototype.click = function clickSpy() {
+            capturedFilename = this.download;
+            resolveClick();
+          };
           try {
             const btn = [...document.querySelectorAll('.presets__toolbar button')]
               .find((b) => b.textContent.trim() === 'Export all JSON');
             btn.click();
+            await clicked;
           } finally {
             URL.createObjectURL = origCreate;
             HTMLAnchorElement.prototype.click = origClick;
@@ -2735,7 +2797,7 @@ async function main() {
       const scrollConv = await api('POST', '/v1/conversations', {
         title: 'E2E Scroll Detach',
         model_id: MODEL,
-        params: { max_tokens: 48, enable_thinking: false },
+        params: { max_tokens: 140, enable_thinking: false },
       });
       try {
         // Seed enough history so .chat__messages overflows vertically by > 600px.
@@ -2768,19 +2830,22 @@ async function main() {
         assert(Math.abs(afterTokens.top - detachedPos.top) <= 4,
           `streaming paint yanked detached scrollTop from ${detachedPos.top} to ${afterTokens.top} (max ${afterTokens.max})`);
 
-        // Scroll back to bottom -> follow re-engages.
+        // Scroll back to bottom -> follow re-engages, then shrink viewport height
+        // WHILE STILL STREAMING so remaining tokens prove followingTail stays pinned.
         await page.js(() => {
           const el = document.querySelector('.chat__messages');
           el.scrollTop = el.scrollHeight;
           el.dispatchEvent(new Event('scroll'));
         });
+        await page.emulate({ width: 1280, height: 520, scale: 1, touch: false });
         await page.waitFor(() => !document.querySelector('.message--streaming'), 'scroll-detach stream to settle', { timeout: 60000 });
         const settledDist = await page.js(() => {
           const el = document.querySelector('.chat__messages');
           return el.scrollHeight - el.scrollTop - el.clientHeight;
         });
-        assert(settledDist <= 40, `expected re-engaged tail-follow to stay at bottom, distance=${settledDist}`);
+        assert(settledDist <= 40, `expected re-engaged tail-follow to stay pinned after viewport shrink, distance=${settledDist}`);
       } finally {
+        await page.emulate({ width: 1280, height: 800, scale: 1, touch: false }).catch(() => {});
         await api('DELETE', `/v1/conversations/${scrollConv.id}`).catch(() => {});
       }
     });

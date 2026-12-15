@@ -327,7 +327,7 @@ async function main() {
     });
 
     await suite.check('report: what the keyboard did to the nav and the top bar (never fails)', () => {
-      if (!after) return;
+      if (!after) skip(NO_KEYBOARD);
       const navIn = inVisual(after.nav, after);
       const barIn = inVisual(after.bar, after);
       console.log(`[ios] bottom nav ${navIn ? 'still visible' : 'off the visual viewport'}; top bar ${barIn ? 'still visible' : 'scrolled away'}; page scrolled ${after.scrollY - before.scrollY}px`);

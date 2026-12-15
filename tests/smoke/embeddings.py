@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import wave
 
@@ -76,28 +77,34 @@ def main():
     parser.add_argument('--output')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='embedding-smoke-') as folder:
+        models_req = urllib.request.Request(args.server.rstrip('/') + '/v1/models', headers=auth_headers())
+        with urllib.request.urlopen(models_req) as response:
+            row = next(m for m in json.load(response)['data'] if m['id'] == args.model)
+        emb_meta = (row.get('engine') or {}).get('embedding') or {}
+        declared_dims = sorted(int(d) for d in (emb_meta.get('dimensions') or []) if int(d) > 0)
+
         items = fixtures(folder)
         result = post(args.server, args.model, items)
         vectors = [row['embedding'] for row in result['data']]
         assert len(vectors) == len(items)
         assert [row['index'] for row in result['data']] == list(range(len(items)))
+        full_dim = max(declared_dims) if declared_dims else len(vectors[0])
+        assert full_dim > 0, 'expected positive embedding dimension'
         for vector in vectors:
-            assert len(vector) == 768 and all(map(math.isfinite, vector))
+            assert len(vector) == full_dim and all(map(math.isfinite, vector))
             assert abs(cosine(vector, vector)-1) < 1e-6
         assert cosine(vectors[0], vectors[1]) > cosine(vectors[0], vectors[2])
         for left,right in ((3,4),(5,6),(7,8),(9,10)):
             assert cosine(vectors[left],vectors[right]) < .99999, f'media ignored: {left}/{right}'
         single = post(args.server,args.model,[items[3]])['data'][0]['embedding']
         assert cosine(single,vectors[3]) > .9999, 'batch/singleton mismatch'
-        for dimension in (128,256,512):
+        sub_dims = [d for d in declared_dims if d < full_dim] or [d for d in (128, 256, 512) if d < full_dim]
+        for dimension in sub_dims:
             short = post(args.server,args.model,[items[0]],dimension)['data'][0]['embedding']
             expected = vectors[0][:dimension]
             norm = math.sqrt(cosine(expected,expected))
             assert cosine(short,[x/norm for x in expected]) > .9999
-        models_req = urllib.request.Request(args.server.rstrip('/') + '/v1/models', headers=auth_headers())
-        with urllib.request.urlopen(models_req) as response:
-            row = next(m for m in json.load(response)['data'] if m['id'] == args.model)
-        for name, prefix in row['engine']['embedding']['prompts'].items():
+        for name, prefix in (emb_meta.get('prompts') or {}).items():
             text = 'A dog playing on a beach.'
             prompted = post(args.server, args.model, [
                 {'prompt_name': name, 'content': [{'type': 'text', 'text': text}]}, prefix + text,

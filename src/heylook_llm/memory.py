@@ -42,11 +42,11 @@ except ImportError:
     mx_utils = None  # type: ignore[assignment]
     HAS_MLX = False
 
-from heylook_llm import json_codec
+from heylook_llm import json_codec, paths
 
 # Runtime telemetry lives under logs/ (gitignored), NOT internal/log/ (human
 # session diaries). Overridable via HEYLOOK_LOGS_DIR (shared with the spine).
-DEFAULT_LOG_DIR = Path(os.environ.get("HEYLOOK_LOGS_DIR", "logs"))
+DEFAULT_LOG_DIR = paths.logs_dir()
 BASELINE_FILE = "memory_baseline.jsonl"
 MODEL_FILE = "model_events.jsonl"
 STARTUP_FILE = "baseline.jsonl"

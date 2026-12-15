@@ -42,7 +42,8 @@ config_router = APIRouter(
 
 def observability_log_dir() -> Path:
     """Where the JSONL telemetry streams live (bootstrap config -- env or default)."""
-    return Path(os.environ.get("HEYLOOK_LOGS_DIR", "logs"))
+    from heylook_llm import paths
+    return paths.logs_dir()
 
 
 # Captured on the first cap so clearing the override can restore MLX's own

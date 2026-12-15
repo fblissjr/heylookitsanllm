@@ -493,6 +493,9 @@ def conformance_checks(server, r, arm, model_id, caps):
                 stop == "end_turn",
                 f"got {stop!r} with a 512-token budget for a one-word reply: "
                 f"the model's stop tokens are not being honoured")
+    else:
+        r.fail(f"{arm}: a short answer ends on end_turn, not the budget",
+               f"got HTTP {st}: {str(body)[:200]}")
 
     # 2. Anthropic's NESTED source object is accepted on a media block.
     if "vision" not in caps:
@@ -542,7 +545,10 @@ def conformance_checks(server, r, arm, model_id, caps):
     st, body = _messages_probe(
         server, model_id, "Think briefly, then answer: what is 17 + 25?",
         extra={"thinking": True, "max_tokens": 256})
-    blocks = (body or {}).get("content") or [] if st == 200 else []
+    if st != 200:
+        r.fail(f"{arm}: thinking block carries `thinking`", f"got HTTP {st}: {str(body)[:200]}")
+        return
+    blocks = (body or {}).get("content") or []
     thinking_blocks = [b for b in blocks if b.get("type") == "thinking"]
     if not thinking_blocks:
         r.skip(f"{arm}: thinking block carries `thinking`",
@@ -735,7 +741,7 @@ def unload_sweep_checks(server, r, arm, model_id):
         r.skip(f"{arm}: an unload gives the memory back",
                "needs a server on this machine and the model's size -- UNCOVERED")
         return
-    st, body = call(server, "POST", f"/v1/admin/models/{urllib.parse.quote(model_id)}/unload",
+    st, body = call(server, "POST", f"/v1/admin/models/{urllib.parse.quote(model_id, safe='')}/unload",
                     timeout=120)
     if not r.check(f"{arm}: explicit unload", st == 200 and (body or {}).get("status") == "unloaded",
                    f"got {st}: {body}"):
@@ -864,7 +870,7 @@ def cache_reuse_checks(server, r, arm, model_id, caps):
 def arm_checks(server, r, arm, model_id, load_timeout):
     print(f"\n{DIM}-- {arm}: {model_id} ---------------------------------------{RESET}")
 
-    st, loaded = call(server, "POST", f"/v1/models/{urllib.parse.quote(model_id)}/load?warm=true",
+    st, loaded = call(server, "POST", f"/v1/models/{urllib.parse.quote(model_id, safe='')}/load?warm=true",
                       timeout=load_timeout)
     # `warmed` matters: the endpoint returns 200 with warmed=false + warm_error
     # when the first forward pass RAISED -- the single most informative signal
@@ -1049,13 +1055,14 @@ def arm_checks(server, r, arm, model_id, load_timeout):
         started.wait(30.0)
         st, _ = call(server, "DELETE", f"/v1/conversations/{conv_id}/generate", timeout=30)
         th.join(timeout=120)
-        finished_first = bool(holder.get("res") and holder["res"].ended_complete)
+        res_stop = holder.get("res")
+        finished_first = bool(res_stop and (res_stop.ended_complete or res_stop.completed))
         # 200 ONLY -- a 404 means "no active generation", i.e. nothing was
         # stopped, and accepting it passed the Stop path without exercising it.
         # But a 404 because the run FINISHED inside our sleep window is an
         # unexercised check, not a failed one: a fast small model answers well
         # inside 3s. Say so rather than either passing or failing falsely.
-        if st == 404 and finished_first:
+        if (st == 404 or not started.is_set()) and finished_first:
             r.skip(f"{arm}: stop", "the run completed before Stop could be pressed "
                                    "(fast model) -- the Stop path was not exercised")
             return
@@ -1296,7 +1303,7 @@ def audio_arm_checks(server: str, r: Report, pinned_ids: list[str], load_timeout
     tts_aud = (tts_row.get("engine") or {}).get("audio") or {}
     print(f"  {DIM}tts model: {tts_id}{RESET}")
 
-    load_path = f"/v1/models/{urllib.parse.quote(tts_id, safe='/')}/load?warm=true"
+    load_path = f"/v1/models/{urllib.parse.quote(tts_id, safe='')}/load?warm=true"
     st_ld, ld_body = call(server, "POST", load_path, timeout=load_timeout)
     if not r.check(
         f"audio: TTS load?warm=true ({tts_id}) -> 200",
@@ -1532,7 +1539,7 @@ def main():
                 audio_overrides.append(mid)
             else:
                 overrides[arm] = mid
-        wanted = args.arm or list(ARMS)
+        wanted = list(args.arm) if args.arm else (list(ARMS) + (["audio"] if audio_overrides else []))
         chat_wanted = [a for a in wanted if a in ARMS]
         if chat_wanted:
             cov = classify(server)

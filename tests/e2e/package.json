@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Frontend E2E and JS unit test harness.",
   "scripts": {
-    "test:unit": "node --test embed-kit.test.mjs",
+    "test:unit": "node --test *.test.mjs",
     "e2e": "node run.mjs",
     "e2e:ios": "node ios-sim.mjs"
   }

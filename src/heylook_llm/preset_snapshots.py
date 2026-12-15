@@ -28,8 +28,8 @@ _MAX_HEADER_BYTES = 16 * 1024 * 1024  # 16 MiB defensive cap
 
 def preset_snapshot_dir() -> Path:
     """Return the managed directory where preset prefix snapshots live."""
-    raw = os.environ.get("HEYLOOK_PRESET_SNAPSHOT_DIR")
-    return Path(raw).expanduser() if raw else Path("data/prefix_snapshots")
+    from heylook_llm import paths
+    return paths.preset_snapshot_dir()
 
 
 def prompt_sha256(system_prompt: str) -> str:
