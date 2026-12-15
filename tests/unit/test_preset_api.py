@@ -744,6 +744,11 @@ class TestPresetResolveEndpoints:
         assert [c["name"] for c in schema["channels"]] == ["text", "media", "params", "tags"]
         assert "media" in schema["kinds"]
         assert set(schema["sampler_fields"].keys()) == set(REQUEST_SAMPLER_FIELDS)
+        for field_name, field_spec in schema["sampler_fields"].items():
+            assert field_spec["type"] in {"number", "integer", "boolean", "string"}, (
+                f"unexpected schema type for {field_name}: {field_spec['type']!r}"
+            )
+        assert schema["sampler_fields"]["reasoning_effort"]["type"] == "string"
         assert schema["sampler_fields"]["temperature"]["min"] == 0.0
         assert schema["sampler_fields"]["layer_contrast"]["providers"] == ["mlx"]
 
@@ -817,4 +822,120 @@ class TestPresetResolveEndpoints:
         assert nm["resolved_tags"] == ["character", "vision", "json", "contract"]
         assert any(s["channel"] == "params" and s["key"] == "temperature" and s["preset_id"] == p_k1["id"] for s in nm["shadowed"])
         assert nm["dropped"] == []
+
+        # 5. Recipe carrying its own tags preserves them in resolved_tags
+        r_rec = await client.post("/v1/presets", json={
+            "name": "Tagged Recipe",
+            "composition": [p_addon["id"]],
+            "tags": ["recipe-own"],
+        })
+        assert r_rec.status_code == 201
+        rec_res = (await client.post("/v1/presets/resolve", json={"presets": [r_rec.json()["id"]]})).json()
+        assert "recipe-own" in rec_res["resolved_tags"]
+        assert "json" in rec_res["resolved_tags"]
+
+        # 6. PUT tags update/clear, POST /sync with tags, and >32 tags rejection
+        r_put_tags = await client.put(f"/v1/presets/{p_addon['id']}", json={"tags": ["Updated", "v2"]})
+        assert r_put_tags.status_code == 200
+        assert r_put_tags.json()["tags"] == ["updated", "v2"]
+        r_clear_tags = await client.put(f"/v1/presets/{p_addon['id']}", json={"tags": []})
+        assert r_clear_tags.status_code == 200
+        assert r_clear_tags.json()["tags"] == []
+        r_too_many = await client.post("/v1/presets", json={
+            "name": "Too Many Tags",
+            "system_prompt": "Hi",
+            "tags": [f"t{i}" for i in range(33)],
+        })
+        assert r_too_many.status_code in (400, 422)
+        r_sync_tags = await client.post("/v1/presets/sync", json={
+            "mode": "apply",
+            "presets": [{
+                "external_key": "test:tagged-sync",
+                "name": "Synced Tagged",
+                "system_prompt": "Sync prompt.",
+                "tags": ["Synced", "Alpha"],
+            }],
+        })
+        assert r_sync_tags.status_code == 200
+        synced_row = (await client.get("/v1/presets/test:tagged-sync")).json()
+        assert synced_row["tags"] == ["synced", "alpha"]
         assert load_calls == []
+
+    def test_fit_composed_to_model_and_to_messages_payload_pure(self):
+        """Direct pure unit tests for fit_composed_to_model (depends_on, budget=0 uncap,
+        off_rejects_depth, system_media_placement, unknown key drop) and to_messages_payload."""
+        from heylook_llm.preset_api import compose_preset_layers, fit_composed_to_model, to_messages_payload
+
+        composed = compose_preset_layers([
+            {
+                "id": "p1",
+                "name": "Base",
+                "system_prompt": "Sys.",
+                "system_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}],
+                "params": {
+                    "enable_thinking": False,
+                    "thinking_budget_tokens": 0,
+                    "reasoning_effort": "high",
+                    "layer_contrast": 0.6,
+                    "temperature": 0.7,
+                    "legacy_unknown": 123,
+                },
+                "tags": ["t1"],
+            }
+        ])
+        controls = {
+            "switch": "enable_thinking",
+            "depth": {
+                "variable": "reasoning_effort",
+                "values": ["low", "high"],
+                "aliases": {},
+                "off": [],
+                "unknown": "refuse",
+                "off_rejects_depth": True,
+            },
+        }
+        fitted_off = fit_composed_to_model(
+            composed,
+            model_id="test-gguf",
+            provider="gguf",
+            caps={"thinking", "thinking_budget", "reasoning_effort", "vision"},
+            thinking_default=True,
+            controls=controls,
+        )
+        dropped_keys = {d.key: d.reason for d in fitted_off.dropped}
+        assert dropped_keys["thinking_budget_tokens"] == "thinking is disabled"
+        assert "reasoning_effort" in dropped_keys
+        assert "layer_contrast" in dropped_keys
+        assert "legacy_unknown" in dropped_keys
+        assert fitted_off.system_media_placement == "first_user"
+        assert fitted_off.resolved_params == {"enable_thinking": False, "temperature": 0.7}
+
+        # With thinking enabled + thinking_budget_tokens=0 uncap sentinel + native system_media
+        composed_on = compose_preset_layers([
+            {
+                "id": "p2",
+                "name": "Uncap",
+                "system_prompt": "Sys.",
+                "system_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}],
+                "params": {"thinking_budget_tokens": 0, "reasoning_effort": "high"},
+            }
+        ])
+        fitted_on = fit_composed_to_model(
+            composed_on,
+            model_id="test-mlx",
+            provider="mlx",
+            caps={"thinking", "thinking_budget", "reasoning_effort", "vision", "system_media"},
+            thinking_default=True,
+            controls=controls,
+        )
+        assert fitted_on.dropped == []
+        assert fitted_on.system_media_placement == "native"
+        assert fitted_on.resolved_params == {"thinking_budget_tokens": 0, "reasoning_effort": "high"}
+        payload = to_messages_payload(
+            fitted_on,
+            model_id="test-mlx",
+            resolved_media_blocks=[{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}],
+        )
+        assert payload["thinking"] == {"budget_tokens": 0}
+        assert payload["reasoning_effort"] == "high"
+        assert isinstance(payload["system"], list) and len(payload["system"]) == 2

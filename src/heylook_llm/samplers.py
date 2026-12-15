@@ -70,15 +70,6 @@ VENDOR_SAMPLING_KEYS = ('temperature', 'top_p', 'top_k')
 # class lacks a key simply never contribute it; unknown keys in the result
 # are ignored by the consumer (gguf's payload map picks only what
 # llama-server understands).
-EFFECTIVE_SAMPLER_KEYS = (
-    'temperature', 'top_p', 'top_k', 'min_p', 'max_tokens',
-    'repetition_penalty', 'repetition_context_size', 'presence_penalty',
-    'enable_thinking', 'reasoning_effort', 'thinking_budget_tokens',
-    'loop_contrast', 'layer_contrast',
-)
-# Request-only: no model or vendor layer supplies these.
-REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed',)
-
 # Canonical orthogonal preset channels and their merge rules. Every preset
 # payload writes to one or more channels; `kind` is a display label derived
 # from which channels are populated.
@@ -101,44 +92,65 @@ PRESET_CHANNELS: tuple[dict[str, str], ...] = (
     },
 )
 
-# Single declarative registry of per-key sampler rules (capability gate,
-# provider restriction, wire target on /v1/messages, and dependencies).
-# Value types and numeric bounds are derived dynamically from ChatRequest.
-SAMPLER_FIELD_SPECS: dict[str, dict[str, Any]] = {
-    'temperature': {'capability': None, 'providers': None, 'wire_target': 'temperature', 'depends_on': None},
-    'top_p': {'capability': None, 'providers': None, 'wire_target': 'top_p', 'depends_on': None},
-    'top_k': {'capability': None, 'providers': None, 'wire_target': 'top_k', 'depends_on': None},
-    'min_p': {'capability': None, 'providers': None, 'wire_target': 'min_p', 'depends_on': None},
-    'max_tokens': {'capability': None, 'providers': None, 'wire_target': 'max_tokens', 'depends_on': None},
-    'repetition_penalty': {'capability': None, 'providers': None, 'wire_target': 'repetition_penalty', 'depends_on': None},
-    'repetition_context_size': {'capability': None, 'providers': None, 'wire_target': 'repetition_context_size', 'depends_on': None},
-    'presence_penalty': {'capability': None, 'providers': None, 'wire_target': 'presence_penalty', 'depends_on': None},
-    'enable_thinking': {'capability': 'thinking', 'providers': None, 'wire_target': 'thinking.type', 'depends_on': None},
-    'reasoning_effort': {'capability': 'reasoning_effort', 'providers': None, 'wire_target': 'reasoning_effort', 'depends_on': None},
-    'thinking_budget_tokens': {
-        'capability': 'thinking_budget',
-        'providers': None,
-        'wire_target': 'thinking.budget_tokens',
-        'depends_on': {'enable_thinking': True},
-    },
-    'loop_contrast': {'capability': 'loop_contrast', 'providers': ('mlx',), 'wire_target': 'loop_contrast', 'depends_on': None},
-    'layer_contrast': {'capability': 'layer_contrast', 'providers': ('mlx',), 'wire_target': 'layer_contrast', 'depends_on': None},
-    'seed': {'capability': None, 'providers': None, 'wire_target': 'seed', 'depends_on': None},
-}
 
-# MLX-only sampler keys (derived from SAMPLER_FIELD_SPECS; gguf refuses non-zero values).
-MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset(
-    k for k, spec in SAMPLER_FIELD_SPECS.items()
-    if spec.get('providers') == ('mlx',)
+def _derive_sampler_registry() -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    dict[str, dict[str, Any]],
+    frozenset[str],
+]:
+    """Derive all sampler key lists and declarative rules directly from
+    ``ChatRequest.model_fields`` ``json_schema_extra["sampler"]`` (single source
+    of truth — zero hand-copied key tables)."""
+    from heylook_llm.config import ChatRequest
+
+    effective: list[str] = []
+    request_only: list[str] = []
+    specs: dict[str, dict[str, Any]] = {}
+    mlx_only: list[str] = []
+
+    for name, field_info in ChatRequest.model_fields.items():
+        extra = field_info.json_schema_extra
+        if not isinstance(extra, dict) or 'sampler' not in extra:
+            continue
+        raw = extra['sampler']
+        providers_raw = raw.get('providers')
+        providers = tuple(providers_raw) if providers_raw else None
+        spec = {
+            'capability': raw.get('capability'),
+            'providers': providers,
+            'wire_target': raw.get('wire_target', name),
+            'depends_on': dict(raw['depends_on']) if raw.get('depends_on') else None,
+        }
+        specs[name] = spec
+        if raw.get('request_only'):
+            request_only.append(name)
+        else:
+            effective.append(name)
+        if providers == ('mlx',):
+            mlx_only.append(name)
+
+    eff_tuple = tuple(effective)
+    req_tuple = eff_tuple + tuple(request_only)
+    return eff_tuple, req_tuple, specs, frozenset(mlx_only)
+
+
+EFFECTIVE_SAMPLER_KEYS, REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS, MLX_ONLY_SAMPLER_KEYS = (
+    _derive_sampler_registry()
 )
 
 
 def _annotation_type_name(annotation: Any) -> str:
     """Return a concise JSON-friendly type name for a ChatRequest field annotation."""
+    import types
     import typing
 
     origin = typing.get_origin(annotation)
-    if origin is typing.Union or str(origin) == 'types.UnionType':
+    if origin is typing.Annotated:
+        args = typing.get_args(annotation)
+        if args:
+            return _annotation_type_name(args[0])
+    if origin in (typing.Union, types.UnionType):
         args = [a for a in typing.get_args(annotation) if a is not type(None)]
         if len(args) == 1:
             return _annotation_type_name(args[0])

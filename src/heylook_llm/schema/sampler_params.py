@@ -23,32 +23,40 @@ from pydantic import AfterValidator, ConfigDict, ValidationError, WithJsonSchema
 from heylook_llm.config import ChatRequest
 from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS
 
-_FIELDS: dict[str, Any] = {
-    k: (ChatRequest.model_fields[k].annotation, ChatRequest.model_fields[k])
-    for k in REQUEST_SAMPLER_FIELDS
-}
-_Bag = create_model("SamplerParams", __config__=ConfigDict(extra="forbid"), **_FIELDS)
+def make_params_bag(model_cls: Any, fields: tuple[str, ...] | list[str], name: str) -> tuple[Any, Any]:
+    """Build a strict extra='forbid' Pydantic bag model and Annotated validator
+    from ``model_cls.model_fields`` for ``fields``. Reusable across ChatRequest
+    (``SamplerParams``) and future SpeechRequest (``VoiceParams``)."""
+    bag_fields: dict[str, Any] = {
+        k: (model_cls.model_fields[k].annotation, model_cls.model_fields[k])
+        for k in fields
+    }
+    bag_model = create_model(name, __config__=ConfigDict(extra="forbid"), **bag_fields)
+
+    def _validate_bag(value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            bag = bag_model.model_validate(value)
+        except ValidationError as e:
+            # One line per problem, naming the key: the message reaches a person
+            # (the page's status line) as well as a program.
+            problems = []
+            for err in e.errors():
+                key = ".".join(str(p) for p in err["loc"])
+                problems.append(
+                    f"unknown key {key!r}" if err["type"] == "extra_forbidden"
+                    else f"{key}: {err['msg']}"
+                )
+            raise ValueError("; ".join(problems)) from None
+        # A null is the same as absent (the model's own default), so it is not
+        # stored; the coerced values are (an int temperature comes back a float).
+        return bag.model_dump(exclude_none=True)
+
+    annotated = Annotated[
+        dict[str, Any],
+        AfterValidator(_validate_bag),
+        WithJsonSchema(bag_model.model_json_schema()),
+    ]
+    return bag_model, annotated
 
 
-def _validate(value: dict[str, Any]) -> dict[str, Any]:
-    try:
-        bag = _Bag.model_validate(value)
-    except ValidationError as e:
-        # One line per problem, naming the key: the message reaches a person
-        # (the page's status line) as well as a program.
-        problems = []
-        for err in e.errors():
-            key = ".".join(str(p) for p in err["loc"])
-            problems.append(f"unknown key {key!r}" if err["type"] == "extra_forbidden"
-                            else f"{key}: {err['msg']}")
-        raise ValueError("; ".join(problems)) from None
-    # A null is the same as absent (the model's own default), so it is not
-    # stored; the coerced values are (an int temperature comes back a float).
-    return bag.model_dump(exclude_none=True)
-
-
-SamplerParams = Annotated[
-    dict[str, Any],
-    AfterValidator(_validate),
-    WithJsonSchema(_Bag.model_json_schema()),
-]
+_Bag, SamplerParams = make_params_bag(ChatRequest, REQUEST_SAMPLER_FIELDS, "SamplerParams")

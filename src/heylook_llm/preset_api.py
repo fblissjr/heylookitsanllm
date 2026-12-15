@@ -12,6 +12,7 @@ Wire contract: docs/frontend_v3_spec.md §4.
 import asyncio
 import base64
 from dataclasses import dataclass, field as dc_field
+import hashlib
 import logging
 from typing import Any, Literal
 
@@ -536,6 +537,7 @@ async def _expand_preset_refs(
                     db.normalize_preset_prompt(preset.get("system_prompt")) is not None
                     or preset.get("system_media")
                     or any(v is not None for v in (preset.get("params") or {}).values())
+                    or preset.get("tags")
                 )
                 if has_own:
                     _append_expanded(preset)
@@ -598,7 +600,7 @@ def compose_preset_layers(
         mode: Literal["replace", "prepend", "append"] = preset.get("prompt_mode") or "replace"
         if mode == "replace":
             for prev in segments:
-                if prev.preset_id is not None:
+                if prev.preset_id is not None and prev.preset_id != pid:
                     shadowed.append(
                         ShadowedItem(
                             preset_id=prev.preset_id,
@@ -648,7 +650,7 @@ def compose_preset_layers(
                 if src.get("media_id")
                 else f"url:{src.get('url', '')}"
                 if src.get("type") == "url"
-                else f"b64:{src.get('data', '')[:64]}"
+                else f"b64:{hashlib.sha256(str(src.get('data', '')).encode('utf-8')).hexdigest()}"
             )
             if dedup_key in seen_media_keys:
                 continue
@@ -772,56 +774,12 @@ def fit_composed_to_model(
     else:
         effective_enable = bool(thinking_default)
 
-    # Thinking budget
+    # Remaining known sampler keys driven directly by ChatRequest sampler metadata
+    # (providers, capability, depends_on) with bespoke check_depth & wire capture.
     wire_budget: int | None = None
-    req_budget = merged.pop("thinking_budget_tokens", None)
-    if req_budget is not None:
-        cap_needed = SAMPLER_FIELD_SPECS["thinking_budget_tokens"]["capability"]
-        if cap_needed and cap_needed not in caps:
-            dropped.append(
-                DroppedResolutionItem(
-                    key="thinking_budget_tokens",
-                    reason=f"model '{model_id}' lacks {cap_needed} capability",
-                )
-            )
-        elif not effective_enable:
-            dropped.append(
-                DroppedResolutionItem(
-                    key="thinking_budget_tokens",
-                    reason="thinking is disabled",
-                )
-            )
-        else:
-            wire_budget = int(req_budget)
-            resolved_params["thinking_budget_tokens"] = wire_budget
-            if "thinking_budget_tokens" in composed.param_sources:
-                filtered_sources["thinking_budget_tokens"] = composed.param_sources["thinking_budget_tokens"]
-
-    # Thinking depth (honors template-detected values & aliases via check_depth)
     wire_depth: str | None = None
-    req_depth = merged.pop("reasoning_effort", None)
-    if req_depth is not None:
-        cap_needed = SAMPLER_FIELD_SPECS["reasoning_effort"]["capability"]
-        if cap_needed and cap_needed not in caps:
-            dropped.append(
-                DroppedResolutionItem(
-                    key="reasoning_effort",
-                    reason=f"model '{model_id}' lacks {cap_needed} capability",
-                )
-            )
-        else:
-            why = check_depth(req_depth, controls, enable_thinking=effective_enable)
-            if why:
-                dropped.append(DroppedResolutionItem(key="reasoning_effort", reason=why))
-            else:
-                wire_depth = str(req_depth)
-                resolved_params["reasoning_effort"] = wire_depth
-                if "reasoning_effort" in composed.param_sources:
-                    filtered_sources["reasoning_effort"] = composed.param_sources["reasoning_effort"]
-
-    # Remaining known sampler keys driven directly by SAMPLER_FIELD_SPECS
     for key in REQUEST_SAMPLER_FIELDS:
-        if key not in merged:
+        if key == "enable_thinking" or key not in merged:
             continue
         val = merged.pop(key)
         spec = SAMPLER_FIELD_SPECS[key]
@@ -844,6 +802,31 @@ def fit_composed_to_model(
                 )
             )
             continue
+        depends_on = spec.get("depends_on")
+        if depends_on:
+            dep_state = {"enable_thinking": effective_enable, **resolved_params}
+            dep_failed: str | None = None
+            for dep_k, dep_v in depends_on.items():
+                if dep_state.get(dep_k) != dep_v:
+                    dep_failed = (
+                        "thinking is disabled"
+                        if dep_k == "enable_thinking" and dep_v is True
+                        else f"requires {dep_k}={dep_v}"
+                    )
+                    break
+            if dep_failed is not None:
+                dropped.append(DroppedResolutionItem(key=key, reason=dep_failed))
+                continue
+        if key == "reasoning_effort":
+            why = check_depth(val, controls, enable_thinking=effective_enable)
+            if why:
+                dropped.append(DroppedResolutionItem(key=key, reason=why))
+                continue
+            val = str(val)
+            wire_depth = val
+        elif key == "thinking_budget_tokens":
+            val = int(val)
+            wire_budget = val
         resolved_params[key] = val
         if key in composed.param_sources:
             filtered_sources[key] = composed.param_sources[key]

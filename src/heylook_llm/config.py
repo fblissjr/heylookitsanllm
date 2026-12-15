@@ -93,22 +93,50 @@ ThinkingDepth = Annotated[str, StringConstraints(min_length=1, max_length=32,
 class ChatRequest(BaseModel):
     model: Optional[str] = None
     messages: List[ChatMessage]
-    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    top_k: Optional[int] = Field(default=None, ge=0)
-    min_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    repetition_penalty: Optional[float] = Field(default=None, ge=0.1, le=2.0)
-    repetition_context_size: Optional[int] = Field(default=None, ge=1)
-    max_tokens: Optional[int] = Field(default=None, gt=0)
+    temperature: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "temperature", "depends_on": None}},
+    )
+    top_p: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "top_p", "depends_on": None}},
+    )
+    top_k: Optional[int] = Field(
+        default=None, ge=0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "top_k", "depends_on": None}},
+    )
+    min_p: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "min_p", "depends_on": None}},
+    )
+    repetition_penalty: Optional[float] = Field(
+        default=None, ge=0.1, le=2.0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "repetition_penalty", "depends_on": None}},
+    )
+    repetition_context_size: Optional[int] = Field(
+        default=None, ge=1,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "repetition_context_size", "depends_on": None}},
+    )
+    max_tokens: Optional[int] = Field(
+        default=None, gt=0,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "max_tokens", "depends_on": None}},
+    )
     stream: bool = False
-    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX)
+    seed: Optional[int] = Field(
+        default=None, ge=0, le=SEED_MAX,
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "seed", "depends_on": None, "request_only": True}},
+    )
     # The batch-processing knobs (processing_mode & co.) and the server-side
     # image-resize knobs (resize_max & co.) left with the OpenAI chat route
     # (v1.79.66): nothing that remains read them, and /v1/messages has no
     # resize by design -- clients downscale before sending.
 
     # Thinking mode control (Qwen3 models)
-    enable_thinking: Optional[bool] = Field(default=None, description="Enable thinking mode for Qwen3 models")
+    enable_thinking: Optional[bool] = Field(
+        default=None,
+        description="Enable thinking mode for Qwen3 models",
+        json_schema_extra={"sampler": {"capability": "thinking", "providers": None, "wire_target": "thinking.type", "depends_on": None}},
+    )
     # Depth of thinking: a chat-template variable like enable_thinking, not a
     # sampler knob. The value is the model's own spelling
     # (thinking_controls.detect, plan W2) and is sent under the template's
@@ -118,6 +146,7 @@ class ChatRequest(BaseModel):
         description="Thinking depth, in the model's own template spelling "
                     "(engine.thinking.depth.values). Absent = the template's "
                     "own default.",
+        json_schema_extra={"sampler": {"capability": "reasoning_effort", "providers": None, "wire_target": "reasoning_effort", "depends_on": None}},
     )
 
     # A hard cap on thinking tokens (plan W7). Enforced by the ENGINE, not by
@@ -134,10 +163,16 @@ class ChatRequest(BaseModel):
                     "block can hold this many plus one before the close. "
                     "A cap, not a quality-neutral setting. Absent = model "
                     "default (or no cap); 0 = explicit uncap overriding any "
-                    "model-level default.")
+                    "model-level default.",
+        json_schema_extra={"sampler": {"capability": "thinking_budget", "providers": None, "wire_target": "thinking.budget_tokens", "depends_on": {"enable_thinking": True}}},
+    )
 
     # Additional sampler parameters
-    presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0, description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).")
+    presence_penalty: Optional[float] = Field(
+        default=None, ge=0.0, le=2.0,
+        description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).",
+        json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "presence_penalty", "depends_on": None}},
+    )
     loop_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Loop Contrastive Decoding strength (0 = off) for looped-transformer MLX "
@@ -145,6 +180,7 @@ class ChatRequest(BaseModel):
                     "pass against the prior pass to sharpen voice and reasoning; disables "
                     "speculative drafting while active. Refused with 400 on models that do not "
                     "support it.",
+        json_schema_extra={"sampler": {"capability": "loop_contrast", "providers": ["mlx"], "wire_target": "loop_contrast", "depends_on": None}},
     )
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
@@ -155,6 +191,7 @@ class ChatRequest(BaseModel):
                     "layer on visible output tokens using adaptive plausibility-floored "
                     "weighting; disables speculative drafting while active. Refused with 400 "
                     "on models that do not support it.",
+        json_schema_extra={"sampler": {"capability": "layer_contrast", "providers": ["mlx"], "wire_target": "layer_contrast", "depends_on": None}},
     )
 
     # Structured output: the JSON schema the REPLY must match (the Messages

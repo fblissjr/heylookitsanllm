@@ -132,6 +132,17 @@ class TestRequestSchemaParity:
         defect one step later: a value the wire accepts and the converter
         cannot carry.
         (The reasoning_effort Literal is shared for exactly this reason.)"""
+        from heylook_llm.schema.messages import ThinkingConfig
+
+        def _bounds(field_info):
+            out = {}
+            for meta in getattr(field_info, "metadata", ()) or ():
+                for attr in ("ge", "gt", "le", "lt"):
+                    val = getattr(meta, attr, None)
+                    if val is not None:
+                        out[attr] = val
+            return out
+
         mismatches = []
         for field in sorted(set(ChatRequest.model_fields) & set(MessageCreateRequest.model_fields)):
             if field in STRUCTURAL_FIELDS:
@@ -142,4 +153,14 @@ class TestRequestSchemaParity:
                 mismatches.append(f"{field}: {a.annotation} vs {b.annotation}")
             elif a.default != b.default:
                 mismatches.append(f"{field}: default {a.default!r} vs {b.default!r}")
+            elif _bounds(a) != _bounds(b):
+                mismatches.append(f"{field}: bounds {_bounds(a)!r} vs {_bounds(b)!r}")
+
+        # Wire alias: ChatRequest.thinking_budget_tokens <-> ThinkingConfig.budget_tokens
+        tb_a = ChatRequest.model_fields["thinking_budget_tokens"]
+        tb_b = ThinkingConfig.model_fields["budget_tokens"]
+        if _bounds(tb_a) != _bounds(tb_b):
+            mismatches.append(
+                f"thinking_budget_tokens vs ThinkingConfig.budget_tokens: {_bounds(tb_a)!r} vs {_bounds(tb_b)!r}"
+            )
         assert not mismatches, "shared fields disagree:\n" + "\n".join(mismatches)
