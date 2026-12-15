@@ -76,10 +76,113 @@ EFFECTIVE_SAMPLER_KEYS = (
     'enable_thinking', 'reasoning_effort', 'thinking_budget_tokens',
     'loop_contrast', 'layer_contrast',
 )
-# MLX-only sampler keys (no gguf config counterpart; gguf refuses non-zero values).
-MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset({'loop_contrast', 'layer_contrast'})
 # Request-only: no model or vendor layer supplies these.
 REQUEST_SAMPLER_FIELDS = EFFECTIVE_SAMPLER_KEYS + ('seed',)
+
+# Canonical orthogonal preset channels and their merge rules. Every preset
+# payload writes to one or more channels; `kind` is a display label derived
+# from which channels are populated.
+PRESET_CHANNELS: tuple[dict[str, str], ...] = (
+    {
+        'name': 'text',
+        'merge': 'ordered fold by prompt_mode (replace / prepend / append)',
+    },
+    {
+        'name': 'media',
+        'merge': 'ordered union, deduplicated by content/blob identity',
+    },
+    {
+        'name': 'params',
+        'merge': 'sparse per-key merge, last wins',
+    },
+    {
+        'name': 'tags',
+        'merge': 'ordered union, normalized lowercase',
+    },
+)
+
+# Single declarative registry of per-key sampler rules (capability gate,
+# provider restriction, wire target on /v1/messages, and dependencies).
+# Value types and numeric bounds are derived dynamically from ChatRequest.
+SAMPLER_FIELD_SPECS: dict[str, dict[str, Any]] = {
+    'temperature': {'capability': None, 'providers': None, 'wire_target': 'temperature', 'depends_on': None},
+    'top_p': {'capability': None, 'providers': None, 'wire_target': 'top_p', 'depends_on': None},
+    'top_k': {'capability': None, 'providers': None, 'wire_target': 'top_k', 'depends_on': None},
+    'min_p': {'capability': None, 'providers': None, 'wire_target': 'min_p', 'depends_on': None},
+    'max_tokens': {'capability': None, 'providers': None, 'wire_target': 'max_tokens', 'depends_on': None},
+    'repetition_penalty': {'capability': None, 'providers': None, 'wire_target': 'repetition_penalty', 'depends_on': None},
+    'repetition_context_size': {'capability': None, 'providers': None, 'wire_target': 'repetition_context_size', 'depends_on': None},
+    'presence_penalty': {'capability': None, 'providers': None, 'wire_target': 'presence_penalty', 'depends_on': None},
+    'enable_thinking': {'capability': 'thinking', 'providers': None, 'wire_target': 'thinking.type', 'depends_on': None},
+    'reasoning_effort': {'capability': 'reasoning_effort', 'providers': None, 'wire_target': 'reasoning_effort', 'depends_on': None},
+    'thinking_budget_tokens': {
+        'capability': 'thinking_budget',
+        'providers': None,
+        'wire_target': 'thinking.budget_tokens',
+        'depends_on': {'enable_thinking': True},
+    },
+    'loop_contrast': {'capability': 'loop_contrast', 'providers': ('mlx',), 'wire_target': 'loop_contrast', 'depends_on': None},
+    'layer_contrast': {'capability': 'layer_contrast', 'providers': ('mlx',), 'wire_target': 'layer_contrast', 'depends_on': None},
+    'seed': {'capability': None, 'providers': None, 'wire_target': 'seed', 'depends_on': None},
+}
+
+# MLX-only sampler keys (derived from SAMPLER_FIELD_SPECS; gguf refuses non-zero values).
+MLX_ONLY_SAMPLER_KEYS: frozenset[str] = frozenset(
+    k for k, spec in SAMPLER_FIELD_SPECS.items()
+    if spec.get('providers') == ('mlx',)
+)
+
+
+def _annotation_type_name(annotation: Any) -> str:
+    """Return a concise JSON-friendly type name for a ChatRequest field annotation."""
+    import typing
+
+    origin = typing.get_origin(annotation)
+    if origin is typing.Union or str(origin) == 'types.UnionType':
+        args = [a for a in typing.get_args(annotation) if a is not type(None)]
+        if len(args) == 1:
+            return _annotation_type_name(args[0])
+    if annotation is bool:
+        return 'boolean'
+    if annotation is int:
+        return 'integer'
+    if annotation is float:
+        return 'number'
+    if annotation is str:
+        return 'string'
+    return str(getattr(annotation, '__name__', annotation))
+
+
+def build_sampler_schema() -> dict[str, dict[str, Any]]:
+    """Build client-consumable sampler field metadata derived from ChatRequest + SAMPLER_FIELD_SPECS."""
+    from heylook_llm.config import ChatRequest
+
+    out: dict[str, dict[str, Any]] = {}
+    for key in REQUEST_SAMPLER_FIELDS:
+        spec = SAMPLER_FIELD_SPECS[key]
+        field = ChatRequest.model_fields[key]
+        bounds: dict[str, Any] = {}
+        for meta in getattr(field, 'metadata', ()) or ():
+            for attr, out_name in (
+                ('ge', 'min'),
+                ('gt', 'exclusive_min'),
+                ('le', 'max'),
+                ('lt', 'exclusive_max'),
+            ):
+                val = getattr(meta, attr, None)
+                if val is not None:
+                    bounds[out_name] = val
+        entry: dict[str, Any] = {
+            'type': _annotation_type_name(field.annotation),
+            'capability': spec['capability'],
+            'providers': list(spec['providers']) if spec['providers'] else None,
+            'wire_target': spec['wire_target'],
+            'depends_on': dict(spec['depends_on']) if spec['depends_on'] else None,
+            'description': field.description or '',
+        }
+        entry.update(bounds)
+        out[key] = entry
+    return out
 
 
 def resolve_effective_sampling(request: Any, model_config: dict,

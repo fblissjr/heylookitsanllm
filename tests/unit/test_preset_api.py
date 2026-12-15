@@ -724,3 +724,97 @@ class TestPresetResolveEndpoints:
 
         # Unloaded models were NEVER loaded.
         assert load_calls == []
+
+    @pytest.mark.asyncio
+    async def test_schema_endpoint_pure_compose_trace_modelless_resolve_tags_and_media_kind(self, resolve_client):
+        """Pass 1 holistic checks: SAMPLER_FIELD_SPECS parity, GET /v1/presets/schema,
+        pure compose_preset_layers rendered segment order + trace (param_sources/shadowed),
+        model-less /resolve, media kind + channels, ?kind=addon alias, and tags CRUD/filter/sync."""
+        from heylook_llm.preset_api import compose_preset_layers
+        from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS
+
+        assert set(SAMPLER_FIELD_SPECS.keys()) == set(REQUEST_SAMPLER_FIELDS)
+
+        client, load_calls = resolve_client
+
+        # 1. GET /v1/presets/schema (must resolve before /{id_or_key})
+        r_schema = await client.get("/v1/presets/schema")
+        assert r_schema.status_code == 200
+        schema = r_schema.json()
+        assert [c["name"] for c in schema["channels"]] == ["text", "media", "params", "tags"]
+        assert "media" in schema["kinds"]
+        assert set(schema["sampler_fields"].keys()) == set(REQUEST_SAMPLER_FIELDS)
+        assert schema["sampler_fields"]["temperature"]["min"] == 0.0
+        assert schema["sampler_fields"]["layer_contrast"]["providers"] == ["mlx"]
+
+        # 2. Pure compose_preset_layers: prepend + base + append rendered order, param_sources, shadowed, tags
+        composed = compose_preset_layers(
+            [
+                {"id": "p1", "name": "Old Base", "system_prompt": "Old.", "prompt_mode": "replace", "params": {"temperature": 0.5, "min_p": 0.05}, "tags": ["Alpha"]},
+                {"id": "p2", "name": "New Base", "system_prompt": "Base.", "prompt_mode": "replace", "params": {"temperature": 1.1}, "tags": ["Beta"]},
+                {"id": "p3", "name": "Pre", "system_prompt": "Top.", "prompt_mode": "prepend", "params": {}, "tags": ["alpha"]},
+                {"id": "p4", "name": "App", "system_prompt": "Tail.", "prompt_mode": "append", "params": {"top_p": 0.9}, "tags": ["Gamma"]},
+            ]
+        )
+        assert [s.mode for s in composed.system_segments] == ["prepend", "replace", "append"]
+        assert "\n\n".join(s.text for s in composed.system_segments) == composed.system_prompt
+        assert composed.system_prompt == "Top.\n\nBase.\n\nTail."
+        assert composed.param_sources == {"temperature": "p2", "min_p": "p1", "top_p": "p4"}
+        assert composed.tags == ["alpha", "beta", "gamma"]
+        shadow_pairs = {(s.channel, s.preset_id, s.key, s.by_preset_id) for s in composed.shadowed}
+        assert ("text", "p1", None, "p2") in shadow_pairs
+        assert ("params", "p1", "temperature", "p2") in shadow_pairs
+
+        # 3. Media-only preset gets kind == "media" & channels == ["media", "tags"]; tags filter & ?kind=addon alias
+        tiny_png = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        )
+        r_media = await client.post("/v1/presets", json={
+            "name": "Ref Sheet",
+            "system_prompt": None,
+            "system_media": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png}}],
+            "params": {},
+            "tags": ["Character", "Vision"],
+        })
+        assert r_media.status_code == 201
+        p_media = r_media.json()
+        assert p_media["kind"] == "media"
+        assert p_media["channels"] == ["media", "tags"]
+        assert p_media["tags"] == ["character", "vision"]
+
+        r_addon = await client.post("/v1/presets", json={
+            "name": "Strict JSON",
+            "system_prompt": "Return JSON only.",
+            "prompt_mode": "append",
+            "params": {},
+            "tags": ["json", "contract"],
+        })
+        assert r_addon.status_code == 201
+        p_addon = r_addon.json()
+        assert p_addon["kind"] == "lens"
+
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=media")).json()["presets"]] == ["Ref Sheet"]
+        assert [p["name"] for p in (await client.get("/v1/presets?kind=addon")).json()["presets"]] == ["Strict JSON"]
+        assert [p["name"] for p in (await client.get("/v1/presets?tag=JSON")).json()["presets"]] == ["Strict JSON"]
+
+        # 4. Model-less POST /v1/presets/resolve returns pure composition + trace without requiring a model
+        r_k1 = await client.post("/v1/presets", json={"name": "K1", "params": {"temperature": 0.7, "min_p": 0.05}})
+        r_k2 = await client.post("/v1/presets", json={"name": "K2", "params": {"temperature": 1.2}})
+        p_k1, p_k2 = r_k1.json(), r_k2.json()
+
+        r_nomodel = await client.post("/v1/presets/resolve", json={
+            "presets": [p_media["id"], p_addon["id"], p_k1["id"], p_k2["id"]],
+            "inline_media": False,
+        })
+        assert r_nomodel.status_code == 200
+        nm = r_nomodel.json()
+        assert nm["model"] is None
+        assert nm["messages_payload"] is None
+        assert nm["resolved_system_prompt"] == "Return JSON only."
+        assert len(nm["resolved_system_media"]) == 1
+        assert nm["resolved_params"] == {"temperature": 1.2, "min_p": 0.05}
+        assert nm["param_sources"] == {"temperature": p_k2["id"], "min_p": p_k1["id"]}
+        assert nm["resolved_tags"] == ["character", "vision", "json", "contract"]
+        assert any(s["channel"] == "params" and s["key"] == "temperature" and s["preset_id"] == p_k1["id"] for s in nm["shadowed"])
+        assert nm["dropped"] == []
+        assert load_calls == []

@@ -632,3 +632,28 @@ test('preset JSON, Markdown, and diff preserve composition stacks', () => {
   assert.equal(diffComp.changed, true);
   assert.equal(diffComp.compositionChanged, true);
 });
+
+test('preset JSON, Markdown, and diff preserve normalized tags', () => {
+  const rec = {
+    name: 'Tagged Base',
+    system_prompt: 'Hello.',
+    params: {},
+    tags: ['video-contract', 'aspect-ratio'],
+  };
+  assert.deepEqual(parsePresetJson(serializePresetJson(rec)), rec);
+
+  const mdText = serializePresetMarkdown(rec);
+  assert.ok(mdText.includes('tags:'));
+  assert.deepEqual(parsePresetMarkdown(mdText), rec);
+
+  const inlineMd = '---\nname: Inline Tags\ntags: ["JSON", "json", "Format"]\n---\nBody.\n';
+  assert.deepEqual(parsePresetMarkdown(inlineMd).tags, ['json', 'format']);
+
+  const diffSame = diffPreset(rec, rec);
+  assert.equal(diffSame.changed, false);
+  assert.equal(diffSame.tagsChanged, false);
+
+  const diffTags = diffPreset(rec, { ...rec, tags: ['video-contract'] });
+  assert.equal(diffTags.changed, true);
+  assert.equal(diffTags.tagsChanged, true);
+});

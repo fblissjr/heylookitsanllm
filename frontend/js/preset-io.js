@@ -144,6 +144,25 @@ export function normalizeComposition(value) {
   return out.length ? out : null;
 }
 
+export function normalizeTags(value) {
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error("Preset 'tags' must be a list of strings or null");
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw new Error("Each entry in preset 'tags' must be a string");
+    }
+    const cleaned = item.trim().toLowerCase();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
 export function normalizePreset(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Preset entry must be an object');
@@ -171,6 +190,10 @@ export function normalizePreset(raw) {
   if (Object.prototype.hasOwnProperty.call(raw, 'composition') && raw.composition !== undefined && raw.composition !== null) {
     const comp = normalizeComposition(raw.composition);
     if (comp) out.composition = comp;
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'tags') && raw.tags !== undefined && raw.tags !== null) {
+    const tags = normalizeTags(raw.tags);
+    if (tags.length) out.tags = tags;
   }
   return out;
 }
@@ -334,6 +357,12 @@ export function serializePresetMarkdown(preset) {
       lines.push(`  - ${formatYamlScalar(ref)}`);
     }
   }
+  if (rec.tags?.length) {
+    lines.push('tags:');
+    for (const tag of rec.tags) {
+      lines.push(`  - ${formatYamlScalar(tag)}`);
+    }
+  }
   const paramKeys = Object.keys(rec.params).sort();
   if (paramKeys.length) {
     lines.push('params:');
@@ -361,6 +390,7 @@ export function parsePresetMarkdown(text, fallbackName = null) {
   let externalKey = null;
   let promptMode = null;
   let composition = null;
+  let tags = null;
   const params = Object.create(null);
   let bodyText = cleaned;
 
@@ -378,6 +408,7 @@ export function parsePresetMarkdown(text, fallbackName = null) {
 
     let inParams = false;
     let inComposition = false;
+    let inTags = false;
     for (let i = 1; i < endIdx; i += 1) {
       const line = lines[i];
       if (!line.trim() || line.trimStart().startsWith('#')) continue;
@@ -385,6 +416,7 @@ export function parsePresetMarkdown(text, fallbackName = null) {
       if (indent === 0) {
         inParams = false;
         inComposition = false;
+        inTags = false;
         const colon = line.indexOf(':');
         if (colon < 0) throw new Error(`Malformed frontmatter line: ${line}`);
         const key = line.slice(0, colon).trim();
@@ -409,6 +441,21 @@ export function parsePresetMarkdown(text, fallbackName = null) {
             composition = parsedC;
           } else {
             throw new Error(`Unexpected value for 'composition': ${rest}`);
+          }
+        } else if (key === 'tags') {
+          if (!rest) {
+            inTags = true;
+            tags = [];
+          } else if (rest.startsWith('[')) {
+            let parsedT;
+            try { parsedT = JSON.parse(rest); }
+            catch (err) { throw new Error(`Invalid inline tags JSON: ${err.message}`); }
+            if (!Array.isArray(parsedT)) {
+              throw new Error("Frontmatter 'tags' must be a list");
+            }
+            tags = parsedT;
+          } else {
+            throw new Error(`Unexpected value for 'tags': ${rest}`);
           }
         } else if (key === 'params') {
           if (!rest) {
@@ -446,6 +493,13 @@ export function parsePresetMarkdown(text, fallbackName = null) {
         }
         if (!composition) composition = [];
         composition.push(parseYamlScalar(stripped.slice(2).trim(), { asString: true }));
+      } else if (inTags) {
+        const stripped = line.trim();
+        if (!stripped.startsWith('- ')) {
+          throw new Error(`Malformed tag item: ${line}`);
+        }
+        if (!tags) tags = [];
+        tags.push(parseYamlScalar(stripped.slice(2).trim(), { asString: true }));
       } else {
         throw new Error(`Unexpected indented frontmatter line: ${line}`);
       }
@@ -471,6 +525,7 @@ export function parsePresetMarkdown(text, fallbackName = null) {
   if (externalKey !== null) raw.external_key = externalKey;
   if (promptMode !== null) raw.prompt_mode = promptMode;
   if (composition !== null) raw.composition = composition;
+  if (tags !== null) raw.tags = tags;
   return normalizePreset(raw);
 }
 
@@ -654,15 +709,19 @@ export function diffPreset(existing, incoming) {
   const oldComp = JSON.stringify(existing.composition ?? []);
   const newComp = JSON.stringify(incoming.composition ?? []);
   const compositionChanged = oldComp !== newComp;
+  const oldTags = JSON.stringify(existing.tags ?? []);
+  const newTags = JSON.stringify(incoming.tags ?? []);
+  const tagsChanged = oldTags !== newTags;
 
   return {
-    changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged || compositionChanged,
+    changed: paramDiffs.length > 0 || promptChanged || mediaChanged || promptModeChanged || compositionChanged || tagsChanged,
     paramDiffs,
     promptChanged,
     promptDiff,
     mediaChanged,
     promptModeChanged,
     compositionChanged,
+    tagsChanged,
   };
 }
 
@@ -681,6 +740,7 @@ export function planImport(incomingList, existingPresets) {
         mediaChanged: false,
         promptModeChanged: false,
         compositionChanged: false,
+        tagsChanged: false,
       };
     }
     const diff = diffPreset(existing, incoming);

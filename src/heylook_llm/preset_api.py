@@ -11,6 +11,7 @@ Wire contract: docs/frontend_v3_spec.md §4.
 
 import asyncio
 import base64
+from dataclasses import dataclass, field as dc_field
 import logging
 from typing import Any, Literal
 
@@ -22,7 +23,12 @@ from heylook_llm.capabilities import derived_model_facts
 from heylook_llm.conversation_api import serve_media_blob_response
 from heylook_llm.db import get_db as _get_db
 from heylook_llm.providers.contract import thinking_controls
-from heylook_llm.samplers import MLX_ONLY_SAMPLER_KEYS, REQUEST_SAMPLER_FIELDS
+from heylook_llm.samplers import (
+    PRESET_CHANNELS,
+    REQUEST_SAMPLER_FIELDS,
+    SAMPLER_FIELD_SPECS,
+    build_sampler_schema,
+)
 from heylook_llm.schema.sampler_params import SamplerParams
 from heylook_llm.thinking_controls import check_depth
 
@@ -34,7 +40,7 @@ preset_router = APIRouter(
 )
 
 PromptMode = Literal["replace", "prepend", "append"]
-PresetKind = Literal["base", "lens", "sampler", "bundle", "recipe"]
+PresetKind = Literal["base", "lens", "media", "sampler", "bundle", "recipe"]
 assert frozenset(PresetKind.__args__) == db.VALID_PRESET_KINDS
 MAX_COMPOSITION_DEPTH = 4
 MAX_EXPANDED_PRESETS = 64
@@ -87,6 +93,10 @@ class PresetCreate(BaseModel):
             "expanded recursively left-to-right by POST /v1/presets/resolve."
         ),
     )
+    tags: list[str] | None = Field(
+        default=None,
+        description="Optional list of lowercase tags (e.g. output-contract markers or user grouping).",
+    )
 
 
 class PresetUpdate(BaseModel):
@@ -112,6 +122,10 @@ class PresetUpdate(BaseModel):
     composition: list[str] | None = Field(
         default=None,
         description="Set or clear (`[]` / `null`) the preset's reference composition list.",
+    )
+    tags: list[str] | None = Field(
+        default=None,
+        description="Set or clear (`[]` / `null`) the preset's tag list.",
     )
 
 
@@ -145,13 +159,21 @@ class Preset(BaseModel):
         default=None,
         description="Optional ordered list of preset references expanded by /v1/presets/resolve.",
     )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Normalized lowercase tags attached to this preset.",
+    )
     kind: PresetKind = Field(
         default="base",
-        description="Server-derived preset role: base, lens, sampler, bundle, or recipe.",
+        description="Server-derived preset display label: base, lens, media, sampler, bundle, or recipe.",
+    )
+    channels: list[str] = Field(
+        default_factory=list,
+        description="Server-derived orthogonal channels populated on this preset (composition, text, media, params, tags).",
     )
     namespace: str | None = Field(
         default=None,
-        description="Server-derived app namespace from external_key prefix before ':', or null for personal presets.",
+        description="Server-derived app namespace from external_key prefix before ':' or '/', or null for personal presets.",
     )
     prompt_sha256: str | None = Field(
         default=None,
@@ -196,6 +218,10 @@ class PresetSyncItem(BaseModel):
     composition: list[str] | None = Field(
         default=None,
         description="Optional ordered preset reference list for recipes (preserved on update when omitted; [] clears).",
+    )
+    tags: list[str] | None = Field(
+        default=None,
+        description="Optional tag list (preserved on update when omitted; [] clears).",
     )
 
 
@@ -266,9 +292,13 @@ class PresetResolveRequest(BaseModel):
         default_factory=list,
         description="Ordered list of preset references (id, external_key, or exact name) chained left-to-right.",
     )
-    model: str = Field(
+    model: str | None = Field(
+        default=None,
         min_length=1,
-        description="Target model ID to statically resolve capabilities against (never loads an unloaded model).",
+        description=(
+            "Optional target model ID to statically fit capabilities against (never loads an unloaded model). "
+            "When omitted, returns the pure unfitted composition with messages_payload=null."
+        ),
     )
     system: str | None = Field(
         default=None,
@@ -297,7 +327,25 @@ class ResolvedPresetRef(BaseModel):
     external_key: str | None = Field(default=None)
     prompt_mode: PromptMode
     kind: PresetKind = Field(default="base")
+    channels: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     namespace: str | None = Field(default=None)
+
+
+class SystemSegment(BaseModel):
+    preset_id: str | None = Field(default=None, description="Contributing preset ID, or null for caller/override text.")
+    preset_name: str | None = Field(default=None, description="Contributing preset name, or null for caller/override text.")
+    mode: Literal["caller", "replace", "prepend", "append", "override"]
+    text: str
+
+
+class ShadowedItem(BaseModel):
+    preset_id: str = Field(description="Preset ID whose value was superseded or overwritten.")
+    preset_name: str | None = Field(default=None)
+    channel: Literal["text", "params"]
+    key: str | None = Field(default=None, description="Overwritten parameter key (for channel='params').")
+    by_preset_id: str | None = Field(default=None, description="Winning preset ID, or null when overwritten by caller.")
+    by_preset_name: str | None = Field(default=None)
 
 
 class DroppedResolutionItem(BaseModel):
@@ -305,12 +353,26 @@ class DroppedResolutionItem(BaseModel):
     reason: str
 
 
+class PresetSchemaResponse(BaseModel):
+    channels: list[dict[str, str]]
+    prompt_modes: list[str]
+    kinds: list[str]
+    sampler_fields: dict[str, dict[str, Any]]
+
+
 class PresetResolveResponse(BaseModel):
-    model: str
-    messages_payload: dict[str, Any]
+    model: str | None = Field(default=None)
+    messages_payload: dict[str, Any] | None = Field(
+        default=None,
+        description="Directly sendable /v1/messages payload fragment (null when resolved without a model).",
+    )
     resolved_system_prompt: str | None = Field(
         default=None,
         description="Final composed system prompt text after applying all presets and overrides.",
+    )
+    system_segments: list[SystemSegment] = Field(
+        default_factory=list,
+        description="Contributing system prompt segments in final rendered order (joined with '\\n\\n' == resolved_system_prompt).",
     )
     resolved_system_media: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -324,12 +386,24 @@ class PresetResolveResponse(BaseModel):
             "(vision model without native system_media — messages_payload['system'] "
             "stays plain text and callers/conversation generate hoist resolved_system_media "
             "to the start of the first user turn), 'dropped' (model lacks vision), or null "
-            "when no system media is present."
+            "when no system media is present or no model was specified."
         ),
     )
     resolved_params: dict[str, Any] = Field(
         default_factory=dict,
-        description="Model-filtered sampler parameters in internal SamplerParams spellings (1:1 with messages_payload).",
+        description="Sampler parameters in internal SamplerParams spellings (model-filtered when model is set).",
+    )
+    resolved_tags: list[str] = Field(
+        default_factory=list,
+        description="Ordered union of normalized tags across all expanded presets.",
+    )
+    param_sources: dict[str, str] = Field(
+        default_factory=dict,
+        description="Provenance map: sampler key -> winning preset ID (or 'caller' for caller overrides).",
+    )
+    shadowed: list[ShadowedItem] = Field(
+        default_factory=list,
+        description="Trace of preset text segments displaced by a later replace/override or param keys overwritten by a later layer.",
     )
     resolved_presets: list[ResolvedPresetRef]
     dropped: list[DroppedResolutionItem]
@@ -472,57 +546,95 @@ async def _expand_preset_refs(
     return expanded
 
 
-async def _resolve_presets_for_model(
-    *,
-    conn: db.Store,
-    request: Request,
+@dataclass
+class ComposedPresets:
+    """Pure, model-agnostic composition output across all orthogonal channels."""
+    system_prompt: str | None
+    system_segments: list[SystemSegment]
+    media_entries: list[tuple[str, dict[str, Any]]]
+    params: dict[str, Any]
+    tags: list[str]
+    param_sources: dict[str, str]
+    shadowed: list[ShadowedItem]
+
+
+@dataclass
+class FittedPresets:
+    """Model-fitted composition ready for wire formatting."""
+    system_prompt: str | None
+    system_segments: list[SystemSegment]
+    system_media_placement: Literal["native", "first_user", "dropped"] | None
+    resolved_params: dict[str, Any]
+    wire_thinking_type: str | None
+    wire_budget: int | None
+    wire_depth: str | None
+    tags: list[str]
+    param_sources: dict[str, str]
+    shadowed: list[ShadowedItem]
+    dropped: list[DroppedResolutionItem] = dc_field(default_factory=list)
+
+
+def compose_preset_layers(
     presets: list[dict[str, Any]],
-    model_id: str,
-    base_system: str | None,
-    system_override: str | None,
-    caller_params: dict[str, Any],
-    inline_media: bool = True,
-) -> PresetResolveResponse:
-    router = getattr(request.app.state, "router_instance", None)
-    if router is None:
-        raise HTTPException(status_code=503, detail="Model router not initialized")
-    model_cfg = next(
-        (m for m in router.app_config.models if m.id == model_id),
-        None,
-    )
-    if model_cfg is None:
-        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+    *,
+    base_system: str | None = None,
+    system_override: str | None = None,
+    caller_params: dict[str, Any] | None = None,
+) -> ComposedPresets:
+    """Stage 1 (pure, zero model, zero I/O): compose orthogonal preset channels left-to-right."""
+    segments: list[SystemSegment] = []
+    shadowed: list[ShadowedItem] = []
 
-    # Static derivation only -- never calls router.get_provider() / never loads weights.
-    def _static_facts():
-        return derived_model_facts(model_cfg, router=router), thinking_controls(model_cfg)
+    if base_system is not None and base_system.strip():
+        segments.append(SystemSegment(preset_id=None, preset_name=None, mode="caller", text=base_system))
 
-    facts, controls = await asyncio.to_thread(_static_facts)
-    caps = set(facts.capabilities)
-
-    # 1. Compose system_prompt left-to-right according to each preset's prompt_mode.
-    composed_prompt: str | None = (
-        base_system if (base_system is not None and base_system.strip()) else None
-    )
+    # 1. Text channel: ordered fold by prompt_mode, keeping segments in final rendered order.
     for preset in presets:
         p_text = preset.get("system_prompt")
-        if p_text is None or not p_text.strip():
+        if p_text is None or not str(p_text).strip():
             continue
-        mode = preset.get("prompt_mode") or "replace"
+        pid = str(preset["id"])
+        pname = str(preset.get("name") or pid)
+        mode: Literal["replace", "prepend", "append"] = preset.get("prompt_mode") or "replace"
         if mode == "replace":
-            composed_prompt = p_text
+            for prev in segments:
+                if prev.preset_id is not None:
+                    shadowed.append(
+                        ShadowedItem(
+                            preset_id=prev.preset_id,
+                            preset_name=prev.preset_name,
+                            channel="text",
+                            by_preset_id=pid,
+                            by_preset_name=pname,
+                        )
+                    )
+            segments = [SystemSegment(preset_id=pid, preset_name=pname, mode="replace", text=p_text)]
         elif mode == "prepend":
-            composed_prompt = f"{p_text}\n\n{composed_prompt}" if composed_prompt else p_text
-        elif mode == "append":
-            composed_prompt = f"{composed_prompt}\n\n{p_text}" if composed_prompt else p_text
+            segments.insert(0, SystemSegment(preset_id=pid, preset_name=pname, mode="prepend", text=p_text))
+        else:
+            segments.append(SystemSegment(preset_id=pid, preset_name=pname, mode="append", text=p_text))
 
     if system_override is not None:
-        composed_prompt = system_override if system_override.strip() else None
+        for prev in segments:
+            if prev.preset_id is not None:
+                shadowed.append(
+                    ShadowedItem(
+                        preset_id=prev.preset_id,
+                        preset_name=prev.preset_name,
+                        channel="text",
+                        by_preset_id=None,
+                        by_preset_name="caller",
+                    )
+                )
+        segments = (
+            [SystemSegment(preset_id=None, preset_name=None, mode="override", text=system_override)]
+            if system_override.strip()
+            else []
+        )
 
-    dropped: list[DroppedResolutionItem] = []
+    composed_prompt: str | None = "\n\n".join(s.text for s in segments) if segments else None
 
-    # 2. Merge system_media left-to-right and inline blob-backed blocks so the
-    #    returned payload can be POSTed directly to stateless /v1/messages.
+    # 2. Media channel: ordered union, deduplicated by content/blob identity.
     raw_media_entries: list[tuple[str, dict[str, Any]]] = []
     seen_media_keys: set[str] = set()
     for preset in presets:
@@ -543,9 +655,84 @@ async def _resolve_presets_for_model(
             seen_media_keys.add(dedup_key)
             raw_media_entries.append((pid, block))
 
-    resolved_media_blocks: list[dict[str, Any]] = []
+    # 3. Params channel: sparse per-key merge, last wins, recording provenance and overrides.
+    merged: dict[str, Any] = {}
+    param_sources: dict[str, str] = {}
+    source_names: dict[str, str | None] = {}
+    for preset in presets:
+        pid = str(preset["id"])
+        pname = str(preset.get("name") or pid)
+        for k, v in (preset.get("params") or {}).items():
+            if v is None:
+                continue
+            if k in param_sources and param_sources[k] != pid:
+                shadowed.append(
+                    ShadowedItem(
+                        preset_id=param_sources[k],
+                        preset_name=source_names.get(k),
+                        channel="params",
+                        key=k,
+                        by_preset_id=pid,
+                        by_preset_name=pname,
+                    )
+                )
+            merged[k] = v
+            param_sources[k] = pid
+            source_names[k] = pname
+    for k, v in (caller_params or {}).items():
+        if v is None:
+            continue
+        if k in param_sources and param_sources[k] != "caller":
+            shadowed.append(
+                ShadowedItem(
+                    preset_id=param_sources[k],
+                    preset_name=source_names.get(k),
+                    channel="params",
+                    key=k,
+                    by_preset_id=None,
+                    by_preset_name="caller",
+                )
+            )
+        merged[k] = v
+        param_sources[k] = "caller"
+        source_names[k] = "caller"
+
+    # 4. Tags channel: ordered union of normalized lowercase tags.
+    resolved_tags: list[str] = []
+    seen_tags: set[str] = set()
+    for preset in presets:
+        for tag in preset.get("tags") or []:
+            t = str(tag).strip().lower()
+            if t and t not in seen_tags:
+                seen_tags.add(t)
+                resolved_tags.append(t)
+
+    return ComposedPresets(
+        system_prompt=composed_prompt,
+        system_segments=segments,
+        media_entries=raw_media_entries,
+        params=merged,
+        tags=resolved_tags,
+        param_sources=param_sources,
+        shadowed=shadowed,
+    )
+
+
+def fit_composed_to_model(
+    composed: ComposedPresets,
+    *,
+    model_id: str,
+    provider: str,
+    caps: set[str],
+    thinking_default: bool,
+    controls: dict | None,
+) -> FittedPresets:
+    """Stage 2 (pure): gate composed channels against static model capabilities using SAMPLER_FIELD_SPECS."""
+    dropped: list[DroppedResolutionItem] = []
+
+    # Media placement
     system_media_placement: Literal["native", "first_user", "dropped"] | None = None
-    if raw_media_entries:
+    if composed.media_entries:
         if "system_media" in caps:
             system_media_placement = "native"
         elif "vision" in caps:
@@ -558,93 +745,21 @@ async def _resolve_presets_for_model(
                     reason=f"model '{model_id}' lacks vision capability",
                 )
             )
-        if system_media_placement in ("native", "first_user"):
-            blobs_by_preset: dict[str, dict[str, tuple[str, bytes]]] = {}
-            needed_by_preset: dict[str, list[str]] = {}
-            for pid, block in raw_media_entries:
-                src = block.get("source") or {}
-                if src.get("type") == "url" and src.get("media_id"):
-                    needed_by_preset.setdefault(pid, []).append(str(src["media_id"]))
-            for pid, media_ids in needed_by_preset.items():
-                blobs_by_preset[pid] = await db.get_system_media_blobs(
-                    conn, "preset", pid, list(dict.fromkeys(media_ids))
-                )
-            for pid, block in raw_media_entries:
-                src = block.get("source") or {}
-                if src.get("type") == "url" and src.get("media_id"):
-                    entry = blobs_by_preset.get(pid, {}).get(str(src["media_id"]))
-                    if entry is None:
-                        raise HTTPException(
-                            status_code=500,
-                            detail=f"Preset system_media blob '{src['media_id']}' is missing",
-                        )
-                    media_type, raw_bytes = entry
-                    if inline_media:
-                        resolved_media_blocks.append({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": base64.b64encode(raw_bytes).decode("ascii"),
-                            },
-                        })
-                    else:
-                        resolved_media_blocks.append({
-                            "type": "image",
-                            "source": {
-                                "type": "url",
-                                "url": src["url"],
-                                "media_type": media_type,
-                                "media_id": str(src["media_id"]),
-                            },
-                        })
-                elif src.get("type") == "url" and src.get("url"):
-                    clean_src: dict[str, Any] = {"type": "url", "url": src["url"]}
-                    if src.get("media_type"):
-                        clean_src["media_type"] = src["media_type"]
-                    resolved_media_blocks.append({"type": "image", "source": clean_src})
-                elif src.get("type") == "base64" and src.get("data"):
-                    resolved_media_blocks.append({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": src.get("media_type") or "image/png",
-                            "data": src["data"],
-                        },
-                    })
 
-    # 3. Merge sparse params left-to-right; caller overrides win last.
-    merged: dict[str, Any] = {}
-    for preset in presets:
-        for k, v in (preset.get("params") or {}).items():
-            if v is not None:
-                merged[k] = v
-    for k, v in (caller_params or {}).items():
-        if v is not None:
-            merged[k] = v
-
-    # 4. Build /v1/messages payload and 1:1 internal SamplerParams dict, filtering
-    #    incompatible knobs with explicit reasons.
-    payload: dict[str, Any] = {"model": model_id}
+    merged = dict(composed.params)
     resolved_params: dict[str, Any] = {}
-    if resolved_media_blocks and system_media_placement == "native":
-        sys_blocks: list[dict[str, Any]] = []
-        if composed_prompt is not None:
-            sys_blocks.append({"type": "text", "text": composed_prompt})
-        sys_blocks.extend(resolved_media_blocks)
-        payload["system"] = sys_blocks
-    elif composed_prompt is not None:
-        payload["system"] = composed_prompt
+    filtered_sources: dict[str, str] = {}
 
-    # Thinking switch + budget -> Anthropic `thinking` object.
-    req_enable = merged.pop("enable_thinking", None)
+    # Thinking switch (drives dependency checks for thinking_budget_tokens & reasoning_effort).
     wire_thinking_type: str | None = None
+    req_enable = merged.pop("enable_thinking", None)
     if req_enable is not None:
-        if "thinking" not in caps:
+        cap_needed = SAMPLER_FIELD_SPECS["enable_thinking"]["capability"]
+        if cap_needed and cap_needed not in caps:
             dropped.append(
                 DroppedResolutionItem(
                     key="enable_thinking",
-                    reason=f"model '{model_id}' lacks thinking capability",
+                    reason=f"model '{model_id}' lacks {cap_needed} capability",
                 )
             )
             effective_enable = False
@@ -652,17 +767,21 @@ async def _resolve_presets_for_model(
             effective_enable = bool(req_enable)
             wire_thinking_type = "enabled" if effective_enable else "disabled"
             resolved_params["enable_thinking"] = effective_enable
+            if "enable_thinking" in composed.param_sources:
+                filtered_sources["enable_thinking"] = composed.param_sources["enable_thinking"]
     else:
-        effective_enable = bool(facts.thinking_default)
+        effective_enable = bool(thinking_default)
 
-    req_budget = merged.pop("thinking_budget_tokens", None)
+    # Thinking budget
     wire_budget: int | None = None
+    req_budget = merged.pop("thinking_budget_tokens", None)
     if req_budget is not None:
-        if "thinking_budget" not in caps:
+        cap_needed = SAMPLER_FIELD_SPECS["thinking_budget_tokens"]["capability"]
+        if cap_needed and cap_needed not in caps:
             dropped.append(
                 DroppedResolutionItem(
                     key="thinking_budget_tokens",
-                    reason=f"model '{model_id}' lacks thinking_budget capability",
+                    reason=f"model '{model_id}' lacks {cap_needed} capability",
                 )
             )
         elif not effective_enable:
@@ -675,23 +794,19 @@ async def _resolve_presets_for_model(
         else:
             wire_budget = int(req_budget)
             resolved_params["thinking_budget_tokens"] = wire_budget
+            if "thinking_budget_tokens" in composed.param_sources:
+                filtered_sources["thinking_budget_tokens"] = composed.param_sources["thinking_budget_tokens"]
 
-    if wire_thinking_type is not None or wire_budget is not None:
-        thinking_obj: dict[str, Any] = {}
-        if wire_thinking_type is not None:
-            thinking_obj["type"] = wire_thinking_type
-        if wire_budget is not None:
-            thinking_obj["budget_tokens"] = wire_budget
-        payload["thinking"] = thinking_obj
-
-    # Thinking depth (respects offered values and off_rejects_depth).
+    # Thinking depth (honors template-detected values & aliases via check_depth)
+    wire_depth: str | None = None
     req_depth = merged.pop("reasoning_effort", None)
     if req_depth is not None:
-        if "reasoning_effort" not in caps:
+        cap_needed = SAMPLER_FIELD_SPECS["reasoning_effort"]["capability"]
+        if cap_needed and cap_needed not in caps:
             dropped.append(
                 DroppedResolutionItem(
                     key="reasoning_effort",
-                    reason=f"model '{model_id}' lacks reasoning_effort capability",
+                    reason=f"model '{model_id}' lacks {cap_needed} capability",
                 )
             )
         else:
@@ -699,34 +814,183 @@ async def _resolve_presets_for_model(
             if why:
                 dropped.append(DroppedResolutionItem(key="reasoning_effort", reason=why))
             else:
-                payload["reasoning_effort"] = req_depth
-                resolved_params["reasoning_effort"] = req_depth
+                wire_depth = str(req_depth)
+                resolved_params["reasoning_effort"] = wire_depth
+                if "reasoning_effort" in composed.param_sources:
+                    filtered_sources["reasoning_effort"] = composed.param_sources["reasoning_effort"]
 
-    # Remaining sampler keys (derived from REQUEST_SAMPLER_FIELDS).
+    # Remaining known sampler keys driven directly by SAMPLER_FIELD_SPECS
     for key in REQUEST_SAMPLER_FIELDS:
         if key not in merged:
             continue
-        val = merged[key]
-        if key in MLX_ONLY_SAMPLER_KEYS:
-            if model_cfg.provider != "mlx":
-                dropped.append(
-                    DroppedResolutionItem(
-                        key=key,
-                        reason=f"'{key}' is MLX-only (model '{model_id}' uses provider '{model_cfg.provider}')",
-                    )
+        val = merged.pop(key)
+        spec = SAMPLER_FIELD_SPECS[key]
+        allowed_providers = spec.get("providers")
+        if allowed_providers and provider not in allowed_providers:
+            prov_label = "/".join(p.upper() for p in allowed_providers)
+            dropped.append(
+                DroppedResolutionItem(
+                    key=key,
+                    reason=f"'{key}' is {prov_label}-only (model '{model_id}' uses provider '{provider}')",
                 )
-                continue
-            if key not in caps:
-                dropped.append(
-                    DroppedResolutionItem(
-                        key=key,
-                        reason=f"model '{model_id}' lacks {key} capability",
-                    )
+            )
+            continue
+        cap_needed = spec.get("capability")
+        if cap_needed and cap_needed not in caps:
+            dropped.append(
+                DroppedResolutionItem(
+                    key=key,
+                    reason=f"model '{model_id}' lacks {cap_needed} capability",
                 )
-                continue
-        payload[key] = val
+            )
+            continue
         resolved_params[key] = val
+        if key in composed.param_sources:
+            filtered_sources[key] = composed.param_sources[key]
 
+    # Loudly report any legacy/unknown key that survived in an older DB row.
+    for unknown_key in sorted(merged.keys()):
+        dropped.append(
+            DroppedResolutionItem(
+                key=unknown_key,
+                reason=f"unknown sampler key '{unknown_key}'",
+            )
+        )
+
+    return FittedPresets(
+        system_prompt=composed.system_prompt,
+        system_segments=composed.system_segments,
+        system_media_placement=system_media_placement,
+        resolved_params=resolved_params,
+        wire_thinking_type=wire_thinking_type,
+        wire_budget=wire_budget,
+        wire_depth=wire_depth,
+        tags=composed.tags,
+        param_sources=filtered_sources,
+        shadowed=composed.shadowed,
+        dropped=dropped,
+    )
+
+
+def to_messages_payload(
+    fitted: FittedPresets,
+    *,
+    model_id: str,
+    resolved_media_blocks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Stage 3 (pure): format a fitted preset resolution into /v1/messages wire fields."""
+    payload: dict[str, Any] = {"model": model_id}
+    if resolved_media_blocks and fitted.system_media_placement == "native":
+        sys_blocks: list[dict[str, Any]] = []
+        if fitted.system_prompt is not None:
+            sys_blocks.append({"type": "text", "text": fitted.system_prompt})
+        sys_blocks.extend(resolved_media_blocks)
+        payload["system"] = sys_blocks
+    elif fitted.system_prompt is not None:
+        payload["system"] = fitted.system_prompt
+
+    if fitted.wire_thinking_type is not None or fitted.wire_budget is not None:
+        thinking_obj: dict[str, Any] = {}
+        if fitted.wire_thinking_type is not None:
+            thinking_obj["type"] = fitted.wire_thinking_type
+        if fitted.wire_budget is not None:
+            thinking_obj["budget_tokens"] = fitted.wire_budget
+        payload["thinking"] = thinking_obj
+
+    if fitted.wire_depth is not None:
+        payload["reasoning_effort"] = fitted.wire_depth
+
+    for key, val in fitted.resolved_params.items():
+        if key in ("enable_thinking", "thinking_budget_tokens", "reasoning_effort"):
+            continue
+        payload[key] = val
+
+    return payload
+
+
+async def _hydrate_media_entries(
+    conn: db.Store,
+    media_entries: list[tuple[str, dict[str, Any]]],
+    *,
+    inline_media: bool,
+) -> list[dict[str, Any]]:
+    """Fetch stored system_media blobs as base64 (inline_media=True) or compact URL refs."""
+    if not media_entries:
+        return []
+    blobs_by_preset: dict[str, dict[str, tuple[str, bytes]]] = {}
+    needed_by_preset: dict[str, list[str]] = {}
+    for pid, block in media_entries:
+        src = block.get("source") or {}
+        if src.get("type") == "url" and src.get("media_id"):
+            needed_by_preset.setdefault(pid, []).append(str(src["media_id"]))
+    for pid, media_ids in needed_by_preset.items():
+        blobs_by_preset[pid] = await db.get_system_media_blobs(
+            conn, "preset", pid, list(dict.fromkeys(media_ids))
+        )
+    resolved_media_blocks: list[dict[str, Any]] = []
+    for pid, block in media_entries:
+        src = block.get("source") or {}
+        if src.get("type") == "url" and src.get("media_id"):
+            entry = blobs_by_preset.get(pid, {}).get(str(src["media_id"]))
+            if entry is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Preset system_media blob '{src['media_id']}' is missing",
+                )
+            media_type, raw_bytes = entry
+            if inline_media:
+                resolved_media_blocks.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": base64.b64encode(raw_bytes).decode("ascii"),
+                    },
+                })
+            else:
+                resolved_media_blocks.append({
+                    "type": "image",
+                    "source": {
+                        "type": "url",
+                        "url": src["url"],
+                        "media_type": media_type,
+                        "media_id": str(src["media_id"]),
+                    },
+                })
+        elif src.get("type") == "url" and src.get("url"):
+            clean_src: dict[str, Any] = {"type": "url", "url": src["url"]}
+            if src.get("media_type"):
+                clean_src["media_type"] = src["media_type"]
+            resolved_media_blocks.append({"type": "image", "source": clean_src})
+        elif src.get("type") == "base64" and src.get("data"):
+            resolved_media_blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": src.get("media_type") or "image/png",
+                    "data": src["data"],
+                },
+            })
+    return resolved_media_blocks
+
+
+async def _resolve_presets_for_model(
+    *,
+    conn: db.Store,
+    request: Request,
+    presets: list[dict[str, Any]],
+    model_id: str | None,
+    base_system: str | None,
+    system_override: str | None,
+    caller_params: dict[str, Any],
+    inline_media: bool = True,
+) -> PresetResolveResponse:
+    composed = compose_preset_layers(
+        presets,
+        base_system=base_system,
+        system_override=system_override,
+        caller_params=caller_params,
+    )
     resolved_refs = [
         ResolvedPresetRef(
             id=str(p["id"]),
@@ -734,19 +998,94 @@ async def _resolve_presets_for_model(
             external_key=p.get("external_key"),
             prompt_mode=p.get("prompt_mode") or "replace",
             kind=p.get("kind") or db.derive_preset_kind(p),
+            channels=p.get("channels") or db.derive_preset_channels(p),
+            tags=list(p.get("tags") or []),
             namespace=p.get("namespace"),
         )
         for p in presets
     ]
+
+    if model_id is None:
+        resolved_media_blocks = await _hydrate_media_entries(
+            conn, composed.media_entries, inline_media=inline_media
+        )
+        return PresetResolveResponse(
+            model=None,
+            messages_payload=None,
+            resolved_system_prompt=composed.system_prompt,
+            system_segments=composed.system_segments,
+            resolved_system_media=resolved_media_blocks,
+            system_media_placement=None,
+            resolved_params=composed.params,
+            resolved_tags=composed.tags,
+            param_sources=composed.param_sources,
+            shadowed=composed.shadowed,
+            resolved_presets=resolved_refs,
+            dropped=[],
+        )
+
+    router = getattr(request.app.state, "router_instance", None)
+    if router is None:
+        raise HTTPException(status_code=503, detail="Model router not initialized")
+    model_cfg = next(
+        (m for m in router.app_config.models if m.id == model_id),
+        None,
+    )
+    if model_cfg is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+
+    # Static derivation only -- never calls router.get_provider() / never loads weights.
+    def _static_facts():
+        return derived_model_facts(model_cfg, router=router), thinking_controls(model_cfg)
+
+    facts, controls = await asyncio.to_thread(_static_facts)
+    fitted = fit_composed_to_model(
+        composed,
+        model_id=model_id,
+        provider=str(model_cfg.provider),
+        caps=set(facts.capabilities),
+        thinking_default=bool(facts.thinking_default),
+        controls=controls,
+    )
+    resolved_media_blocks = (
+        await _hydrate_media_entries(conn, composed.media_entries, inline_media=inline_media)
+        if fitted.system_media_placement in ("native", "first_user")
+        else []
+    )
+    payload = to_messages_payload(
+        fitted, model_id=model_id, resolved_media_blocks=resolved_media_blocks
+    )
     return PresetResolveResponse(
         model=model_id,
         messages_payload=payload,
-        resolved_system_prompt=composed_prompt,
+        resolved_system_prompt=fitted.system_prompt,
+        system_segments=fitted.system_segments,
         resolved_system_media=resolved_media_blocks,
-        system_media_placement=system_media_placement,
-        resolved_params=resolved_params,
+        system_media_placement=fitted.system_media_placement,
+        resolved_params=fitted.resolved_params,
+        resolved_tags=fitted.tags,
+        param_sources=fitted.param_sources,
+        shadowed=fitted.shadowed,
         resolved_presets=resolved_refs,
-        dropped=dropped,
+        dropped=fitted.dropped,
+    )
+
+
+@preset_router.get(
+    "/schema",
+    summary="Inspect Preset Channels and Sampler Schema",
+    description=(
+        "Return the canonical orthogonal preset channels, valid prompt modes, derived "
+        "display kinds, and data-driven sampler field specifications derived from ChatRequest."
+    ),
+    response_model=PresetSchemaResponse,
+)
+async def get_preset_schema():
+    return PresetSchemaResponse(
+        channels=[dict(c) for c in PRESET_CHANNELS],
+        prompt_modes=sorted(db.VALID_PROMPT_MODES),
+        kinds=list(PresetKind.__args__),
+        sampler_fields=build_sampler_schema(),
     )
 
 
@@ -803,6 +1142,13 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                 norm_comp = tuple(comp_list) if comp_list is not None else ()
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
+        has_explicit_tags = "tags" in item.model_fields_set
+        norm_tags: tuple[str, ...] | None = None
+        if has_explicit_tags:
+            try:
+                norm_tags = tuple(db.normalize_preset_tags(item.tags))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
         entries.append(
             preset_sync.SyncPresetEntry(
                 name=clean_name,
@@ -815,6 +1161,7 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                 prompt_mode=p_mode,
                 system_media=norm_media,
                 composition=norm_comp,
+                tags=norm_tags,
             )
         )
 
@@ -861,6 +1208,7 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                         seeded_sha256=act.new_prompt_sha256,
                         prompt_mode=act.new_prompt_mode,
                         composition=list(act.new_composition) if act.new_composition else None,
+                        tags=list(act.new_tags) if act.new_tags else None,
                     )
                     preset_id = created["id"]
                     out_name = created["name"]
@@ -881,6 +1229,8 @@ async def sync_presets(request: Request, body: PresetSyncRequest):
                         update_kwargs["prompt_mode"] = act.new_prompt_mode
                     if act.update_composition:
                         update_kwargs["composition"] = list(act.new_composition) if act.new_composition else None
+                    if act.update_tags:
+                        update_kwargs["tags"] = list(act.new_tags) if act.new_tags else []
                     if act.update_media and act.entry.system_media is not None:
                         update_kwargs["system_media"] = list(act.entry.system_media)
                     updated = await db.update_preset(conn, act.remote_id, **update_kwargs)
@@ -968,31 +1318,40 @@ async def resolve_presets(request: Request, body: PresetResolveRequest):
     summary="List Presets",
     description=(
         "List saved presets ordered by name, with optional server-derived `kind` "
-        "(`base`, `lens`, `sampler`, `bundle`, `recipe`) and `namespace` filters "
-        "(pass `namespace=` empty string for personal presets with no external_key prefix)."
+        "(`base`, `lens`/`addon`, `media`, `sampler`, `bundle`, `recipe`), `namespace` "
+        "(pass `namespace=` empty string for personal presets), and `tag` filters."
     ),
     response_model=PresetList,
 )
 async def list_presets(
     request: Request,
-    kind: PresetKind | None = Query(
+    kind: Literal["base", "lens", "addon", "media", "sampler", "bundle", "recipe"] | None = Query(
         default=None,
-        description="Optional filter by server-derived preset kind.",
+        description="Optional filter by server-derived preset kind ('addon' aliases 'lens').",
     ),
     namespace: str | None = Query(
         default=None,
         description="Optional filter by external_key namespace prefix (empty string matches personal presets).",
     ),
+    tag: str | None = Query(
+        default=None,
+        description="Optional filter by normalized lowercase preset tag.",
+    ),
 ):
     conn = _get_db(request)
     presets = await db.list_presets(conn)
     if kind is not None:
-        presets = [p for p in presets if p.get("kind") == kind]
+        target_kind = "lens" if kind == "addon" else kind
+        presets = [p for p in presets if p.get("kind") == target_kind]
     if namespace is not None:
         if namespace == "":
             presets = [p for p in presets if p.get("namespace") is None]
         else:
             presets = [p for p in presets if p.get("namespace") == namespace]
+    if tag is not None:
+        norm_tag = tag.strip().lower()
+        if norm_tag:
+            presets = [p for p in presets if norm_tag in (p.get("tags") or [])]
     return {"presets": presets, "total": len(presets)}
 
 
@@ -1017,6 +1376,7 @@ async def create_preset(request: Request, body: PresetCreate):
             seeded_sha256=body.seeded_sha256,
             prompt_mode=body.prompt_mode,
             composition=body.composition,
+            tags=body.tags,
         )
     except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -1049,7 +1409,7 @@ async def get_preset_system_media(preset_id: str, media_id: str, request: Reques
 async def resolve_single_preset(
     id_or_key: str,
     request: Request,
-    model: str = Query(min_length=1, description="Target model ID to resolve against."),
+    model: str | None = Query(default=None, min_length=1, description="Optional target model ID to fit against."),
     system: str | None = Query(default=None, description="Optional caller base system prompt."),
     system_override: str | None = Query(default=None, description="Optional final system prompt override."),
     inline_media: bool = Query(default=True, description="Inline stored system_media blobs as base64."),

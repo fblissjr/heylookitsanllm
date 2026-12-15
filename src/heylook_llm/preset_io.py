@@ -87,6 +87,7 @@ class PresetRecord:
     external_key: str | None = None
     prompt_mode: str = "replace"
     composition: tuple[str, ...] | None = None
+    tags: tuple[str, ...] = ()
 
     def to_export_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -102,6 +103,8 @@ class PresetRecord:
             out["prompt_mode"] = self.prompt_mode
         if self.composition:
             out["composition"] = list(self.composition)
+        if self.tags:
+            out["tags"] = list(self.tags)
         return out
 
 
@@ -124,6 +127,7 @@ class ImportItem:
     media_changed: bool = False
     prompt_mode_changed: bool = False
     composition_changed: bool = False
+    tags_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,6 +248,24 @@ def normalize_composition(value: Any) -> tuple[str, ...] | None:
     return tuple(out) if out else None
 
 
+def normalize_tags(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise PresetFormatError("Preset 'tags' must be a list of strings or null")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise PresetFormatError("Each entry in preset 'tags' must be a string")
+        cleaned = item.strip().lower()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return tuple(out)
+
+
 def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> PresetRecord:
     if not isinstance(raw, dict):
         raise PresetFormatError("Preset entry must be a JSON object")
@@ -256,6 +278,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
     external_key = normalize_external_key(raw.get("external_key"))
     prompt_mode = normalize_prompt_mode(raw.get("prompt_mode"))
     composition = normalize_composition(raw.get("composition")) if "composition" in raw else None
+    tags = normalize_tags(raw.get("tags")) if "tags" in raw else ()
     return PresetRecord(
         name=name.strip(),
         system_prompt=prompt,
@@ -264,6 +287,7 @@ def normalize_preset(raw: dict[str, Any], *, validate_params: bool = True) -> Pr
         external_key=external_key,
         prompt_mode=prompt_mode,
         composition=composition,
+        tags=tags,
     )
 
 
@@ -421,6 +445,10 @@ def serialize_preset_markdown(preset: PresetRecord | dict[str, Any]) -> str:
         lines.append("composition:")
         for ref in rec.composition:
             lines.append(f"  - {_format_yaml_scalar(ref)}")
+    if rec.tags:
+        lines.append("tags:")
+        for tag in rec.tags:
+            lines.append(f"  - {_format_yaml_scalar(tag)}")
     if rec.params:
         lines.append("params:")
         for key in sorted(rec.params.keys()):
@@ -450,6 +478,7 @@ def parse_preset_markdown(
     external_key: str | None = None
     prompt_mode: str | None = None
     composition: list[str] | None = None
+    tags: list[str] | None = None
     params: dict[str, Any] = {}
     body_text = cleaned
 
@@ -465,6 +494,7 @@ def parse_preset_markdown(
         fm_lines = lines[1:end_idx]
         in_params = False
         in_composition = False
+        in_tags = False
         for line in fm_lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -472,6 +502,7 @@ def parse_preset_markdown(
             if indent == 0:
                 in_params = False
                 in_composition = False
+                in_tags = False
                 if ":" not in line:
                     raise PresetFormatError(f"Malformed frontmatter line: {line!r}")
                 key, rest = line.split(":", 1)
@@ -497,6 +528,20 @@ def parse_preset_markdown(
                         composition = parsed_c
                     else:
                         raise PresetFormatError(f"Unexpected value for 'composition': {rest_s!r}")
+                elif key == "tags":
+                    if not rest_s:
+                        in_tags = True
+                        tags = []
+                    elif rest_s.startswith("["):
+                        try:
+                            parsed_t = json.loads(rest_s)
+                        except json.JSONDecodeError as exc:
+                            raise PresetFormatError(f"Invalid inline tags JSON: {exc}") from None
+                        if not isinstance(parsed_t, list):
+                            raise PresetFormatError("Frontmatter 'tags' must be a list")
+                        tags = parsed_t
+                    else:
+                        raise PresetFormatError(f"Unexpected value for 'tags': {rest_s!r}")
                 elif key == "params":
                     if not rest_s:
                         in_params = True
@@ -527,6 +572,14 @@ def parse_preset_markdown(
                 if composition is None:
                     composition = []
                 composition.append(item_val)
+            elif in_tags:
+                stripped = line.strip()
+                if not stripped.startswith("- "):
+                    raise PresetFormatError(f"Malformed tag item: {line!r}")
+                item_val = _parse_yaml_scalar(stripped[2:].strip(), as_string=True)
+                if tags is None:
+                    tags = []
+                tags.append(item_val)
             else:
                 raise PresetFormatError(f"Unexpected indented frontmatter line: {line!r}")
 
@@ -556,6 +609,8 @@ def parse_preset_markdown(
         raw_rec["prompt_mode"] = prompt_mode
     if composition is not None:
         raw_rec["composition"] = composition
+    if tags is not None:
+        raw_rec["tags"] = tags
     return normalize_preset(raw_rec, validate_params=validate_params)
 
 
@@ -1071,7 +1126,10 @@ def diff_preset(existing: dict[str, Any], incoming: PresetRecord) -> tuple[bool,
     existing_comp = tuple(existing.get("composition") or ())
     incoming_comp = tuple(incoming.composition or ())
     comp_changed = existing_comp != incoming_comp
-    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed or comp_changed)
+    existing_tags = tuple(existing.get("tags") or ())
+    incoming_tags = tuple(incoming.tags or ())
+    tags_changed = existing_tags != incoming_tags
+    changed = bool(param_diffs or prompt_changed or media_changed or mode_changed or comp_changed or tags_changed)
     return changed, tuple(param_diffs), prompt_changed, tuple(prompt_diff)
 
 
@@ -1090,6 +1148,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
             )
             mode_changed = (cur.get("prompt_mode") or "replace") != (rec.prompt_mode or "replace")
             comp_changed = tuple(cur.get("composition") or ()) != tuple(rec.composition or ())
+            tags_changed = tuple(cur.get("tags") or ()) != tuple(rec.tags or ())
             items.append(
                 ImportItem(
                     incoming=rec,
@@ -1101,6 +1160,7 @@ def plan_import(incoming: list[PresetRecord], existing_presets: list[dict[str, A
                     media_changed=media_changed,
                     prompt_mode_changed=mode_changed,
                     composition_changed=comp_changed,
+                    tags_changed=tags_changed,
                 )
             )
     return ImportPlan(items=tuple(items))
@@ -1121,6 +1181,11 @@ def format_item_diff(item: ImportItem) -> str:
         old_comp = list((item.existing or {}).get("composition") or [])
         new_comp = list(item.incoming.composition or [])
         lines.append(f"Composition: {old_comp} -> {new_comp}")
+
+    if item.tags_changed:
+        old_tags = list((item.existing or {}).get("tags") or [])
+        new_tags = list(item.incoming.tags or [])
+        lines.append(f"Tags: {old_tags} -> {new_tags}")
 
     if item.param_diffs:
         lines.append("Params:")

@@ -90,6 +90,7 @@ class SyncPresetEntry:
     prompt_mode: str | None = None
     system_media: tuple[dict[str, Any], ...] | None = None
     composition: tuple[str, ...] | None = None
+    tags: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -115,6 +116,9 @@ class SyncAction:
     old_composition: tuple[str, ...] | None = None
     new_composition: tuple[str, ...] | None = None
     update_composition: bool = False
+    old_tags: tuple[str, ...] = ()
+    new_tags: tuple[str, ...] = ()
+    update_tags: bool = False
     update_media: bool = False
     media_changed: bool = False
     remote_prompt_sha256: str | None = None
@@ -495,6 +499,7 @@ def _load_direct_file_entries(
                         prompt_mode=rec.prompt_mode,
                         system_media=rec.system_media,
                         composition=rec.composition,
+                        tags=rec.tags or None,
                     )
                 )
             continue
@@ -530,6 +535,7 @@ def _load_direct_file_entries(
                 prompt_mode=rec.prompt_mode,
                 system_media=rec.system_media,
                 composition=rec.composition,
+                tags=rec.tags or None,
             )
         )
     return entries
@@ -716,6 +722,7 @@ def plan_preset_sync(
         old_mode = str((remote or {}).get("prompt_mode") or "replace")
         raw_old_comp = (remote or {}).get("composition")
         old_comp: tuple[str, ...] | None = tuple(raw_old_comp) if raw_old_comp else None
+        old_tags: tuple[str, ...] = tuple((remote or {}).get("tags") or ())
 
         new_sys = normalize_prompt(entry.system_prompt)
         new_sha = compute_prompt_sha256(new_sys)
@@ -726,6 +733,7 @@ def plan_preset_sync(
             new_params = dict(entry.params)
             new_mode = entry.prompt_mode or "replace"
             new_comp: tuple[str, ...] | None = entry.composition if entry.composition else None
+            new_tags: tuple[str, ...] = tuple(entry.tags) if entry.tags else ()
         else:
             new_params = dict(entry.params) if entry_updates_params else dict(old_params)
             new_mode = entry.prompt_mode if entry.prompt_mode is not None else old_mode
@@ -733,6 +741,10 @@ def plan_preset_sync(
                 new_comp = old_comp
             else:
                 new_comp = entry.composition if entry.composition else None
+            if entry.tags is None:
+                new_tags = old_tags
+            else:
+                new_tags = tuple(entry.tags)
 
         if remote is None:
             prompt_diff = tuple(
@@ -770,6 +782,9 @@ def plan_preset_sync(
                     old_composition=None,
                     new_composition=new_comp,
                     update_composition=new_comp is not None,
+                    old_tags=(),
+                    new_tags=new_tags,
+                    update_tags=bool(new_tags),
                     update_media=entry.system_media is not None,
                     media_changed=bool(entry.system_media),
                     remote_prompt_sha256=None,
@@ -794,6 +809,7 @@ def plan_preset_sync(
             system_media=entry.system_media,
             prompt_mode=new_mode,
             composition=new_comp,
+            tags=new_tags,
         )
         changed, p_diffs, prompt_changed, prompt_diff = diff_preset(remote, probe_rec)
         media_changed = (
@@ -802,6 +818,7 @@ def plan_preset_sync(
         )
         mode_changed = old_mode != new_mode
         comp_changed = old_comp != new_comp
+        tags_changed = old_tags != new_tags
 
         if not changed:
             if stamp_external_key is not None:
@@ -837,6 +854,9 @@ def plan_preset_sync(
                 old_composition=old_comp,
                 new_composition=new_comp,
                 update_composition=comp_changed,
+                old_tags=old_tags,
+                new_tags=new_tags,
+                update_tags=tags_changed,
                 update_media=media_changed,
                 media_changed=media_changed,
                 remote_prompt_sha256=old_sha,
@@ -986,6 +1006,7 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 external_key=act.entry.external_key,
                 prompt_mode=act.entry.prompt_mode or "replace",
                 composition=act.entry.composition,
+                tags=act.entry.tags or (),
             )
             fp.write_text(serialize_preset_json(rec), encoding="utf-8")
         elif act.entry.source_kind == "frontmatter_md":
@@ -997,6 +1018,7 @@ def apply_preset_pull(actions: Sequence[PullAction]) -> int:
                 external_key=act.entry.external_key,
                 prompt_mode=act.entry.prompt_mode or "replace",
                 composition=act.entry.composition,
+                tags=act.entry.tags or (),
             )
             fp.write_text(serialize_preset_markdown(rec), encoding="utf-8")
         else:

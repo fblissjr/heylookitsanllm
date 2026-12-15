@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS presets (
     seeded_sha256 TEXT,
     prompt_mode   TEXT NOT NULL DEFAULT 'replace',
     composition   TEXT,
+    tags          TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -740,6 +741,8 @@ class Store:
             )
         if "composition" not in cols:
             self._conn.execute("ALTER TABLE presets ADD COLUMN composition TEXT")
+        if "tags" not in cols:
+            self._conn.execute("ALTER TABLE presets ADD COLUMN tags TEXT")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_presets_external_key "
             "ON presets(external_key) WHERE external_key IS NOT NULL"
@@ -1563,7 +1566,7 @@ class PresetExternalKeyTaken(ValueError):
 
 
 VALID_PROMPT_MODES: frozenset[str] = frozenset({"replace", "prepend", "append"})
-VALID_PRESET_KINDS: frozenset[str] = frozenset({"base", "lens", "sampler", "bundle", "recipe"})
+VALID_PRESET_KINDS: frozenset[str] = frozenset({"base", "lens", "media", "sampler", "bundle", "recipe"})
 MAX_COMPOSITION_REFS = 32
 
 
@@ -1602,6 +1605,30 @@ def normalize_preset_composition(value: Any) -> list[str] | None:
     return out or None
 
 
+MAX_PRESET_TAGS = 32
+
+
+def normalize_preset_tags(value: Any) -> list[str]:
+    """Validate and normalize preset tags (trimmed, lowercased, deduplicated, preserving order)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Preset 'tags' must be a list of strings or null")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("Each entry in preset 'tags' must be a string")
+        cleaned = item.strip().lower()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    if len(out) > MAX_PRESET_TAGS:
+        raise ValueError(f"Preset 'tags' exceeds maximum length ({MAX_PRESET_TAGS})")
+    return out
+
+
 _NAMESPACE_DELIM_RE = re.compile(r"[:/]")
 
 
@@ -1617,10 +1644,11 @@ def derive_preset_namespace(external_key: str | None) -> str | None:
 
 
 def derive_preset_kind(preset: dict[str, Any]) -> str:
-    """Derive a preset's semantic role strictly from its stored fields.
+    """Derive a preset's semantic display label strictly from its stored fields.
 
     - ``recipe``: carries a non-empty ``composition`` stack of preset references.
-    - ``lens``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt/media.
+    - ``lens``: ``prompt_mode`` is ``prepend`` or ``append`` and carries prompt text.
+    - ``media``: carries ``system_media`` without prompt text or sampler ``params``.
     - ``sampler``: no prompt/media, carries sampler ``params``.
     - ``bundle``: ``replace`` prompt/media AND non-empty ``params``.
     - ``base``: ``replace`` prompt/media without ``params`` (or empty shell).
@@ -1633,8 +1661,10 @@ def derive_preset_kind(preset: dict[str, Any]) -> str:
     params = preset.get("params") or {}
     has_params = any(v is not None for v in params.values()) if isinstance(params, dict) else False
     mode = (preset.get("prompt_mode") or "replace").lower()
-    if has_content and mode in ("prepend", "append"):
+    if has_prompt and mode in ("prepend", "append"):
         return "lens"
+    if has_media and not has_prompt and not has_params:
+        return "media"
     if not has_content and has_params:
         return "sampler"
     if has_content and has_params:
@@ -1642,22 +1672,40 @@ def derive_preset_kind(preset: dict[str, Any]) -> str:
     return "base"
 
 
+def derive_preset_channels(preset: dict[str, Any]) -> list[str]:
+    """Return the ordered list of orthogonal channels populated on this preset."""
+    channels: list[str] = []
+    if preset.get("composition"):
+        channels.append("composition")
+    if normalize_preset_prompt(preset.get("system_prompt")) is not None:
+        channels.append("text")
+    if preset.get("system_media"):
+        channels.append("media")
+    params = preset.get("params") or {}
+    if isinstance(params, dict) and any(v is not None for v in params.values()):
+        channels.append("params")
+    if preset.get("tags"):
+        channels.append("tags")
+    return channels
+
+
 def _attach_preset_derived(preset: dict[str, Any]) -> dict[str, Any]:
-    """Attach server-derived ``kind`` and ``namespace`` once ``system_media`` is populated."""
+    """Attach server-derived ``kind``, ``channels``, and ``namespace`` once ``system_media`` is populated."""
     preset["kind"] = derive_preset_kind(preset)
+    preset["channels"] = derive_preset_channels(preset)
     preset["namespace"] = derive_preset_namespace(preset.get("external_key"))
     return preset
 
 
 _PRESET_NAMES = [
     "id", "name", "system_prompt", "params",
-    "external_key", "seeded_sha256", "prompt_mode", "composition",
+    "external_key", "seeded_sha256", "prompt_mode", "composition", "tags",
     "created_at", "updated_at",
 ]
 _PRESET_COLS = ", ".join(_PRESET_NAMES)
 _UPDATABLE_PRESET_FIELDS: frozenset[str] = frozenset({
     "name", "system_prompt", "system_media", "params",
-    "external_key", "seeded_sha256", "prompt_mode", "composition",
+    "external_key", "seeded_sha256", "prompt_mode", "composition", "tags",
 })
 
 
@@ -1702,6 +1750,8 @@ def _validate_preset_fields(fields: dict) -> dict:
             out["prompt_mode"] = pm.strip().lower()
     if "composition" in out:
         out["composition"] = normalize_preset_composition(out["composition"])
+    if "tags" in out:
+        out["tags"] = normalize_preset_tags(out["tags"])
     return out
 
 
@@ -1720,6 +1770,17 @@ def _preset_row_to_dict(row) -> dict:
         d["composition"] = raw_comp
     else:
         d["composition"] = None
+    raw_tags = d.get("tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        try:
+            loaded_tags = json.loads(raw_tags)
+            d["tags"] = normalize_preset_tags(loaded_tags) if isinstance(loaded_tags, list) else []
+        except (json.JSONDecodeError, TypeError, ValueError):
+            d["tags"] = []
+    elif isinstance(raw_tags, list):
+        d["tags"] = normalize_preset_tags(raw_tags)
+    else:
+        d["tags"] = []
     d["prompt_sha256"] = compute_prompt_sha256(d.get("system_prompt"))
     return d
 
@@ -1797,6 +1858,7 @@ async def create_preset(
     seeded_sha256: str | None = None,
     prompt_mode: str = "replace",
     composition: list[str] | None = None,
+    tags: list[str] | None = None,
 ) -> dict:
     """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
     fields = _validate_preset_fields({
@@ -1806,11 +1868,13 @@ async def create_preset(
         "seeded_sha256": seeded_sha256,
         "prompt_mode": prompt_mode,
         "composition": composition,
+        "tags": tags,
     })
     norm_media = normalize_system_media(system_media)
     preset_id = new_id()
     now = _now_iso()
     comp_json = json_codec.dumps(fields["composition"]) if fields["composition"] else None
+    tags_json = json_codec.dumps(fields["tags"]) if fields["tags"] else None
 
     def op(conn):
         if _preset_name_taken(conn, fields["name"]):
@@ -1819,8 +1883,8 @@ async def create_preset(
             raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
         conn.execute(
             "INSERT INTO presets "
-            "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 preset_id,
                 fields["name"],
@@ -1830,6 +1894,7 @@ async def create_preset(
                 fields["seeded_sha256"],
                 fields["prompt_mode"],
                 comp_json,
+                tags_json,
                 now,
                 now,
             ),
@@ -1846,6 +1911,7 @@ async def create_preset(
         "seeded_sha256": fields["seeded_sha256"],
         "prompt_mode": fields["prompt_mode"],
         "composition": fields["composition"],
+        "tags": fields["tags"],
         "prompt_sha256": compute_prompt_sha256(system_prompt),
         "created_at": now,
         "updated_at": now,
@@ -1868,6 +1934,9 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
     if "composition" in updates:
         comp_val = updates["composition"]
         updates["composition"] = json_codec.dumps(comp_val) if comp_val else None
+    if "tags" in updates:
+        tags_val = updates["tags"]
+        updates["tags"] = json_codec.dumps(tags_val) if tags_val else None
 
     now = _now_iso()
     def op(conn):
