@@ -527,7 +527,7 @@ speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 `4294967295` for a random seed; on MLX since v2.0.422, seeded requests are
 isolated via stateless per-request `mx.random.key` with no global MLX RNG
 mutation),
-`thinking`, `reasoning_effort`, `stop_sequences`, `response_format`,
+`thinking`, `reasoning_effort`, `stop_sequences`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
 still sends `include_usage` gets what it asked for and the field is ignored.)
@@ -545,7 +545,7 @@ configs; `sampler_sources` on `/v1/models` says which layer won per field).
 sending a field heylook does not implement still works. The exceptions are
 named: a removed or stateless-boundary field (`logprobs`, `top_logprobs`,
 `sampler`, `preset`, `preset_id`, `show_special_tokens: true`,
-`vision_tokens`, `steering`) and a misspelling of a real one
+`vision_tokens`, `steering`, `response_format`) and a misspelling of a real one
 (`enable_thinking`, `max_new_tokens`, `system_prompt`,
 `chat_template_kwargs`) each answer **422** naming the right field, the
 removal, or `POST /v1/presets/resolve` (for `preset` / `preset_id`). Any other
@@ -569,14 +569,11 @@ before the stream opens (v2.0.316).
 reply is cut before the first match (the thinking channel is never matched),
 generation ends between tokens, and `stop_reason` is `stop_sequence`.
 
-`response_format` (v2.0.155), OpenAI's shape: `{type:"json_schema",
-json_schema:{schema:{...}}}` makes the reply a JSON document matching the
-schema, `{type:"json_object"}` any JSON object, `{type:"text"}` free text.
-Thinking is not constrained. It is a 400 (or an in-band
-`invalid_request_error` once streaming) on harmony (gpt-oss) and
-masked-diffusion models and on a continuation. `json_schema` with named
-properties is the reliable form; a bare `json_object` on MLX can come back
-with odd keys.
+`response_format` (grammar-constrained decoding) was REMOVED from `/v1/messages`
+in v2.0.469 and now answers **422** (we do not use GBNF/llguidance constrained
+decoding; specify output structure in `system` or a composable text `addon`
+preset, or use Anthropic `tools`). Audio encoding `response_format` (`"pcm"` |
+`"wav"`) on `POST /v1/audio/speech` is unaffected.
 
 **A trailing assistant message is continued, not answered**: the model picks
 up where that text ends (prefill), and a trailing assistant message holding
@@ -701,7 +698,7 @@ and null as one condition.
 | Condition | Shape |
 |---|---|
 | Unknown `model`, or no `model` at all (there is no default, v2.0.150) | **400** with the reason and the available ids in `detail` |
-| Input the model cannot take: an image or audio it does not serve, a prompt longer than its context, a `reasoning_effort` it does not offer, `thinking.budget_tokens` on a harmony MLX model, a `response_format` it cannot honour (on gguf, in llama-server's words), an unreadable image, a local file path as an MLX image source, generation sent to an embedding model | **400**, or in-band `invalid_request_error` once streaming |
+| Input the model cannot take: an image or audio it does not serve, a prompt longer than its context, a `reasoning_effort` it does not offer, `thinking.budget_tokens` on a harmony MLX model, an unreadable image, a local file path as an MLX image source, generation sent to an embedding model | **400**, or in-band `invalid_request_error` once streaming |
 | Model load failed (corrupt weights, unsupported architecture) | **500** (also on `/load` since v2.0.178, which answered some of these 400) |
 | Cannot make room — another model is resident and generating | **503**, same envelope as a full queue (v1.79.53+; a **500** carrying `MODEL_BUSY` before that) |
 | Generation queue full | **503**, body `{error:{code:"model_overloaded"}}`, plus `Retry-After` and `X-RateLimit-*` headers |
@@ -1433,7 +1430,7 @@ rather than a guarantee, for reasons the closing note gives:
   the sampling and decoding knobs (`min_p`, `repetition_penalty`,
   `repetition_context_size`, `presence_penalty`, `loop_contrast`,
   `layer_contrast`, `seed`), plus
-  `reasoning_effort` and `response_format` (OpenAI's shape). All are listed
+  `reasoning_effort`. All are listed
   under [Knobs](#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT
   and was wrong twice (v1.79.41, then v1.79.49 dropping

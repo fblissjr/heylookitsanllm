@@ -8,8 +8,8 @@ than smoothing it over.
 
 **Scope.** Chat, presets and settings in depth — that is where the state model
 lives and where nearly all the confusing behaviour is. The other pages get an
-orienting paragraph each. For the build contract see
-[frontend_v3_spec.md](./frontend_v3_spec.md); for the developer map see
+orienting paragraph each. For the backend wire contract see
+[api_contract.md](./api_contract.md); for the developer map see
 [wiki/frontend_core.md](./wiki/frontend_core.md) and
 [wiki/frontend/README.md](./wiki/frontend/README.md).
 

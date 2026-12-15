@@ -195,20 +195,12 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   removal rather than a silent drop, one sending `chat_template_kwargs` (llama-server's
   spelling) gets a 422 naming `thinking` and `reasoning_effort` (v2.0.86), and one sending `show_special_tokens`
   gets the same treatment for the v2.0.38 removal (below), as do `vision_tokens` (removed v2.0.64,
-  refused since v2.0.178; image cost is capped by the pixels sent) and `steering` (LLM activation steering removed in v2.0.403; TTS `prosody` on `/v1/audio/speech` is unaffected). `tools` and `tool_choice`
+  refused since v2.0.178; image cost is capped by the pixels sent), `steering` (LLM activation steering removed in v2.0.403; TTS `prosody` on `/v1/audio/speech` is unaffected), and `response_format` (grammar-constrained decoding removed from `/v1/messages` in v2.0.469; specify structure in `system` / composable text `addon` presets or use `tools`; `/v1/audio/speech` `response_format` is unaffected). `tools` and `tool_choice`
   (Anthropic shape: `{name, description?, input_schema}` and `{type:"auto"|"any"|"none"|"tool", name?}`)
   are supported across MLX (`mlx_vlm.tools`) and GGUF (`llama-server --jinja`) on models carrying
   the derived `tools` capability (v2.0.283); tool calls emit Anthropic `tool_use` content blocks
   (streaming via `input_json_delta`) with `stop_reason: "tool_use"`, and follow-up user turns accept
-  `tool_result` blocks alongside replayed assistant `tool_use` blocks. `response_format` (v2.0.155) is OpenAI's shape, which
-  llama-server also takes: `{type:"json_schema", json_schema:{schema}}` makes the reply a
-  JSON document matching the schema, `{type:"json_object"}` any JSON object, `{type:"text"}`
-  free text. Thinking is not constrained: llama-server's chat parser admits the reasoning
-  block first; MLX holds mlx-vlm's llguidance constraint back until the thinking closer.
-  It is a 400 (or an in-band `invalid_request_error` once streaming) where the engine
-  cannot find the start of the reply: harmony (gpt-oss), masked-diffusion models, a
-  continuation. `json_schema` with named properties is the reliable form; a bare
-  `json_object` on MLX can come back with odd keys. `stop_sequences` (v2.0.151,
+  `tool_result` blocks alongside replayed assistant `tool_use` blocks. `stop_sequences` (v2.0.151,
   up to 16 strings of 1-256 chars) cuts the REPLY before the first match, never the
   thinking, the same on every engine (applied at the Messages boundary,
   `stop_sequences.py`, not handed to llama-server, whose `stop` also matches reasoning):

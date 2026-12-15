@@ -546,7 +546,7 @@ or clips on `"video"` MLX models, `audio` on the gguf arm -- MLX answers 400
 for audio -- plus `tool_use` / `tool_result` and replayed `thinking` blocks)
 and returns structured output blocks (`thinking`, `text`, `tool_use`). Top-level
 `system` accepts a plain string or ordered text/image blocks on `"system_media"`
-models. Supports `tools`/`tool_choice`, `response_format`,
+models. Supports `tools`/`tool_choice`,
 `thinking`/`reasoning_effort`, and `stop_sequences`.
 
 Supports streaming via `stream: true`, which returns Server-Sent Events

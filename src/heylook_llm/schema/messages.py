@@ -46,36 +46,6 @@ class ThinkingConfig(BaseModel):
     budget_tokens: Optional[int] = Field(default=None, ge=0)
 
 
-class JsonSchemaSpec(BaseModel):
-    """OpenAI's `json_schema` wrapper; only `schema` is used."""
-    schema_: Dict[str, Any] = Field(alias="schema")
-    name: Optional[str] = None
-    strict: Optional[bool] = None
-    model_config = {"populate_by_name": True}
-
-
-class ResponseFormat(BaseModel):
-    type: Literal["text", "json_object", "json_schema"]
-    json_schema: Optional[JsonSchemaSpec] = None
-    schema_: Optional[Dict[str, Any]] = Field(default=None, alias="schema")
-    model_config = {"populate_by_name": True}
-
-    @model_validator(mode="after")
-    def _schema_where_named(self):
-        if self.type == "json_schema" and self.json_schema is None:
-            raise ValueError('response_format type "json_schema" needs json_schema.schema')
-        return self
-
-    def schema_dict(self) -> Optional[Dict[str, Any]]:
-        """The schema the reply must match: None for free text, {} for any
-        JSON object (llama-server's own reading of an empty schema)."""
-        if self.type == "text":
-            return None
-        if self.type == "json_schema":
-            return self.json_schema.schema_
-        return self.schema_ or {}
-
-
 class ToolDefinition(BaseModel):
     """Anthropic-style function tool declaration."""
     name: str = Field(..., min_length=1, max_length=128)
@@ -123,15 +93,6 @@ class MessageCreateRequest(BaseModel):
             "`system_media` in `capabilities` / `engine.vision.supports_system_media`."
         ),
     )
-    response_format: Optional[ResponseFormat] = Field(
-        default=None,
-        description=(
-            "Structured output, OpenAI's shape (which llama-server also takes): "
-            "{type: \"json_schema\", json_schema: {schema: {...}}} makes the reply "
-            "a JSON document matching the schema; {type: \"json_object\"} any "
-            "JSON object; {type: \"text\"} free text. Thinking is not "
-            "constrained. Refused (400) where the engine cannot tell where the "
-            "reply starts: harmony models, masked-diffusion models."))
     stop_sequences: Optional[List[Annotated[str, StringConstraints(
         min_length=1, max_length=MAX_STOP_SEQUENCE_CHARS)]]] = Field(
         default=None, max_length=MAX_STOP_SEQUENCES,
@@ -253,10 +214,6 @@ class MessageCreateRequest(BaseModel):
         """
         return _reject_retired_fields_payload(data)
 
-    def response_schema(self) -> Optional[Dict[str, Any]]:
-        """The normalized schema ChatRequest carries (None = free text)."""
-        return self.response_format.schema_dict() if self.response_format else None
-
     @field_validator("messages")
     @classmethod
     def validate_messages_not_empty(cls, v: List[Message]) -> List[Message]:
@@ -327,6 +284,13 @@ def _reject_retired_fields_payload(data: Any) -> Any:
             "(temperature, min_p, presence_penalty), `layer_contrast`, or "
             "`thinking.budget_tokens` instead. TTS `prosody` steering on "
             "/v1/audio/speech is unaffected."
+        )
+    if "response_format" in data:
+        raise ValueError(
+            "grammar-constrained `response_format` was removed from /v1/messages "
+            "in v2.0.469: specify output structure in `system` (or a composable "
+            "text `addon` preset) or use Anthropic `tools` instead. "
+            "Audio encoding `response_format` on /v1/audio/speech is unaffected."
         )
     return data
 

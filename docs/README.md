@@ -68,7 +68,6 @@ on, and both of these found checks that could not.
   (the state model behind presets vs ad-hoc settings, the generation lifecycle, editing; ends with the
   known rough edges it exposed)
 - [api_contract.md](./api_contract.md) -- authoritative backend API wire contract
-- [frontend_v3_spec.md](./frontend_v3_spec.md) -- historical v3 build spec (§4 moved to `api_contract.md`)
 
 ## Guides
 - [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and TTS `prosody` knob explained, and known per-model behavior & gotchas

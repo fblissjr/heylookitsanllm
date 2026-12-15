@@ -208,8 +208,7 @@ def reply_follows_channel_hop(info) -> bool:
     channel: harmony's ``<|end|><|start|>assistant<|channel|>final<|message|>``
     the recipient family's ``<|eom|><|start|>assistant to=user<|message|>``,
     and Inkling's message frames ``<|end_message|><|message_model|><|content_text|>``.
-    The engine can neither force that hop shut (no thinking budget) nor find
-    the reply's first token to constrain it (no response_format), and such a
+    The engine cannot force that hop shut (no thinking budget), and such a
     stream never starts inside a prefilled block."""
     return bool(getattr(info, "has_harmony_structure", False)
                 or getattr(info, "has_recipient_channel_structure", False)

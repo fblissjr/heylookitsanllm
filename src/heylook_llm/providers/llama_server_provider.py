@@ -1991,18 +1991,6 @@ class LlamaServerProvider(BaseProvider):
             payload["tools"] = request.tools
             if request.tool_choice is not None:
                 payload["tool_choice"] = request.tool_choice
-        if request.response_schema is not None:
-            # OpenAI's `response_format`, NOT llama-server's top-level
-            # `json_schema`. Both feed the chat template's reasoning-aware
-            # grammar (the reply is constrained after the thinking block, and
-            # only the JSON comes back as content), but a top-level
-            # `json_schema` ALSO compiles into a plain grammar
-            # (server-schema.cpp) that clashes with it: on a PEG-parsed
-            # template (Muse-Glimmer) every request failed with "Failed to
-            # initialize samplers" while response_format worked. An empty
-            # schema is any object.
-            payload["response_format"] = {
-                "type": "json_schema", "json_schema": {"schema": request.response_schema}}
         sent_keys = {"max_tokens", "enable_thinking", "reasoning_effort"} | {
             src for src, _ in _PAYLOAD_KEY_MAP
         }

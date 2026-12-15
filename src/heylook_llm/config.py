@@ -194,13 +194,6 @@ class ChatRequest(BaseModel):
         json_schema_extra={"sampler": {"capability": "layer_contrast", "providers": ["mlx"], "wire_target": "layer_contrast", "depends_on": None}},
     )
 
-    # Structured output: the JSON schema the REPLY must match (the Messages
-    # wire's `response_format`, normalized). None = free text; {} = any JSON
-    # object. Thinking stays unconstrained on both engines: llama-server's
-    # chat parser admits the reasoning block before the schema, MLX delays
-    # the constraint until the thinking closer (mlx_provider).
-    response_schema: Optional[Dict[str, Any]] = None
-
     # OpenAI-format function tools and tool_choice policy (converted from
     # Anthropic Messages `tools` / `tool_choice` in schema/converters.py).
     tools: Optional[List[Dict[str, Any]]] = Field(
