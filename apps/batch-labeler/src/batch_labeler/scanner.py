@@ -15,8 +15,6 @@ MIME_TYPES = {
     '.bmp': 'image/bmp',
     '.tiff': 'image/tiff',
     '.tif': 'image/tiff',
-    '.heic': 'image/heic',
-    '.heif': 'image/heif',
 }
 IMAGE_EXTENSIONS = set(MIME_TYPES.keys())
 

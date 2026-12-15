@@ -1,7 +1,7 @@
 """Steering Anatomy applet backend mounted at ``/api/applets/anatomy/*``.
 
 Serves validated ``heylook_anatomy_v1`` JSON captures from
-``apps/steering-lab/data/anatomy/*.json`` (or ``HEYLOOK_ANATOMY_DIR``) with zero
+``data/anatomy/*.json`` (or ``HEYLOOK_ANATOMY_DIR``) with zero
 GPU/Metal loading on reads, stat-keyed metadata caching, ETag/304 + gzip
 compression for mobile clients, and opt-in live resident-model capture
 (``GET /status`` and ``POST /capture``) that never cold-loads weights or
@@ -30,7 +30,7 @@ from heylook_llm.streaming_utils import run_on_pinned_worker
 
 ANATOMY_FORMAT = "heylook_anatomy_v1"
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_ANATOMY_DIR = REPO_ROOT / "apps" / "steering-lab" / "data" / "anatomy"
+DEFAULT_ANATOMY_DIR = REPO_ROOT / "data" / "anatomy"
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _NON_JSON_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")

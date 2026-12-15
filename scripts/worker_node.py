@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import logging
+import os
 import re
 import signal
 import subprocess
@@ -91,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rpc-cache-dir",
         default="~/.cache/heylook/ggml-rpc",
-        help="Local SSD cache directory for ggml-rpc-server -c (default: ~/.cache/heylook/ggml-rpc).",
+        help="Sets LLAMA_CACHE for ggml-rpc-server -c, which writes tensor cache under <dir>/rpc (default: ~/.cache/heylook/ggml-rpc).",
     )
     parser.add_argument(
         "--sync-peer",
@@ -169,8 +170,9 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.rpc_port),
                 "-c",
             ]
-            logging.info("Starting GGUF RPC worker: %s", " ".join(rpc_cmd))
-            procs.append(("ggml-rpc-server", subprocess.Popen(rpc_cmd)))
+            rpc_env = {**os.environ, "LLAMA_CACHE": str(cache_dir)}
+            logging.info("Starting GGUF RPC worker: %s (LLAMA_CACHE=%s)", " ".join(rpc_cmd), cache_dir)
+            procs.append(("ggml-rpc-server", subprocess.Popen(rpc_cmd, env=rpc_env)))
         else:
             logging.warning(
                 "ggml-rpc-server binary not found (run `uv run python scripts/build_llama.py` "

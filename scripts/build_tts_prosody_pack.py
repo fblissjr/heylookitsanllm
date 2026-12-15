@@ -534,13 +534,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.axes_json:
             custom_prompts = json.loads(Path(args.axes_json).expanduser().read_text(encoding="utf-8"))
         result["build_prosody_pack"] = build_prosody_axes_pack(
-            model_dir, prompts=custom_prompts, overwrite=True
+            model_dir, prompts=custom_prompts, overwrite=args.overwrite
         )
 
-    if args.status or not did_action:
-        result["status"] = inspect_tts_pack_status(model_dir)
-    else:
-        result["status"] = inspect_tts_pack_status(model_dir)
+    result["status"] = inspect_tts_pack_status(model_dir)
 
     print(json.dumps(result, indent=2))
     return 0

@@ -75,3 +75,10 @@ class TestScanImages:
     def test_empty_dir(self, tmp_path):
         result = scan_images(str(tmp_path))
         assert result == []
+
+    def test_excludes_unsupported_heic_heif(self, tmp_path):
+        (tmp_path / "ok.jpg").write_bytes(b"img")
+        (tmp_path / "phone.heic").write_bytes(b"img")
+        (tmp_path / "phone.heif").write_bytes(b"img")
+        result = scan_images(str(tmp_path))
+        assert [p.name for p in result] == ["ok.jpg"]

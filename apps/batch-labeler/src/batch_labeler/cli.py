@@ -189,7 +189,7 @@ def _resolve_task(args, console: Console) -> Task | None:
     overrides = {}
     if args.system_prompt_file:
         if not args.system_prompt_file.exists():
-            console.print(f"[red]System prompt file not found: {args.system_prompt_file}[/red]")
+            console.print(f"[red]System prompt file not found: {escape(str(args.system_prompt_file))}[/red]")
             return None
         overrides["system_prompt"] = args.system_prompt_file.read_text().strip()
     elif args.system_prompt:
@@ -224,18 +224,18 @@ def _resolve_model(args, http_client: httpx.Client, console: Console) -> str | N
     if args.model:
         match = next((m for m in models if m.get("id") == args.model), None)
         if match is None:
-            console.print(f"[red]Model {args.model!r} not on server.[/red]")
+            console.print(f"[red]Model {escape(repr(args.model))} not on server.[/red]")
             _print_models_table(models, console)
             return None
         if not is_vision_model(match):
             console.print(
-                f"[yellow]Warning: {args.model!r} does not advertise vision capability.[/yellow]"
+                f"[yellow]Warning: {escape(repr(args.model))} does not advertise vision capability.[/yellow]"
             )
         return args.model
 
     picked = pick_vision_model(models)
     if picked:
-        console.print(f"Auto-selected vision model: [bold]{picked}[/bold]")
+        console.print(f"Auto-selected vision model: [bold]{escape(picked)}[/bold]")
         return picked
 
     vlms = vision_models(models)
@@ -345,7 +345,7 @@ def cmd_tasks(args, console: Console) -> int:
 def cmd_try(args, console: Console) -> int:
     image = Path(args.image)
     if not image.is_file():
-        console.print(f"[red]Image not found: {image}[/red]")
+        console.print(f"[red]Image not found: {escape(str(image))}[/red]")
         return 1
     task = _resolve_task(args, console)
     if task is None:
@@ -356,7 +356,7 @@ def cmd_try(args, console: Console) -> int:
         if model_id is None:
             return 1
         options = _resolve_options(args, task)
-        console.print(f"Task [bold]{task.name}[/bold] -> {model_id}")
+        console.print(f"Task [bold]{escape(task.name)}[/bold] -> {escape(model_id)}")
         with console.status("Generating..."):
             try:
                 result = label_image(
@@ -398,13 +398,13 @@ def cmd_try(args, console: Console) -> int:
 
 def cmd_run(args, console: Console) -> int:
     if not Path(args.image_dir).is_dir():
-        console.print(f"[red]Image directory not found: {args.image_dir}[/red]")
+        console.print(f"[red]Image directory not found: {escape(str(args.image_dir))}[/red]")
         return 1
     task = _resolve_task(args, console)
     if task is None:
         return 1
 
-    console.print(f"Scanning {args.image_dir}...")
+    console.print(f"Scanning {escape(str(args.image_dir))}...")
     images = scanner.scan_images(args.image_dir, recursive=args.recursive)
 
     processed_hashes = storage.load_processed(args.output)
@@ -454,7 +454,7 @@ def cmd_run(args, console: Console) -> int:
             bar = progress.add_task("Labeling", total=len(remaining))
             try:
                 for image_path, fhash in remaining:
-                    desc = f"[cyan]{image_path.name}[/cyan]"
+                    desc = f"[cyan]{escape(image_path.name)}[/cyan]"
                     if tps_samples:
                         avg = sum(tps_samples) / len(tps_samples)
                         desc += f" [dim]{avg:.0f} tok/s[/dim]"
@@ -468,14 +468,14 @@ def cmd_run(args, console: Console) -> int:
                         )
                     except httpx.HTTPStatusError as e:
                         console.print(
-                            f"[red]HTTP {e.response.status_code} for {image_path.name}: "
+                            f"[red]HTTP {e.response.status_code} for {escape(image_path.name)}: "
                             f"{escape(e.response.text[:200])}[/red]"
                         )
                         failed += 1
                         progress.advance(bar)
                         continue
                     except Exception as e:
-                        console.print(f"[red]{image_path.name}: {escape(str(e))}[/red]")
+                        console.print(f"[red]{escape(image_path.name)}: {escape(str(e))}[/red]")
                         failed += 1
                         progress.advance(bar)
                         continue

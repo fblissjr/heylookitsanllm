@@ -4,7 +4,7 @@ Provides one truthful view over every persistent store managed by ``heylook``:
 - SQLite database (``conversations.db`` + WAL/SHM + table counts)
 - Content-addressed managed voice WAVs (``data/voices/`` + SQLite ``voices``)
 - Reconstructible preset prefix snapshots (``data/prefix_snapshots/``)
-- Optional local research artifacts (``data/steering_evals/``, ``apps/steering-lab/data/anatomy/``)
+- Optional local research artifacts (``data/steering_evals/``, ``data/anatomy/``)
 - Opt-in observability JSONL logs (``logs/``)
 
 Never leaks absolute filesystem paths in public or admin responses.

@@ -4,6 +4,8 @@
 
 It stays deliberately decoupled from `heylook`'s daily-driver `/v1/messages` server, presets, GGUF subprocesses, and SQLite store, while sharing `heylook`'s canonical MLX overlays, `heylook.toml` model discovery, and `~/.heylook/api_key` access gate.
 
+> **Scope note:** `heylook_anatomy_v1` mechanistic trace inspection and resident live capture live in the main `heylook` server's integrated `#/anatomy` applet (default capture dir: `data/anatomy/`). `apps/steering-lab/` focuses exclusively on the non-1D Mixer, SpanBank capture/build, `lm_head` X-ray, and Chain Lens.
+
 For the full mathematical derivations and Qwen 3.8 runtime invariants, see [apps/steering-lab/PLAN.md](../apps/steering-lab/PLAN.md).
 
 ---

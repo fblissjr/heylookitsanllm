@@ -19,17 +19,13 @@ instead of dumping giant terminal logs.
 
 ## Canonical Paths & Schema
 
-- **Captures directory (gitignored):** `apps/steering-lab/data/anatomy/*.json` (override with `HEYLOOK_ANATOMY_DIR`)
+- **Captures directory (gitignored):** `data/anatomy/*.json` (override with `HEYLOOK_ANATOMY_DIR`)
 - **Format identifier:** `heylook_anatomy_v1` (validated by `src/heylook_llm/applets/anatomy_api.py`)
-- **Demo generator (CPU-only, zero GPU):**
-  ```bash
-  PYTHONPATH=apps/steering-lab/src uv run --no-sync python -m steering_lab.cli demo-anatomy
-  ```
 
 ### Top-Level Schema (`heylook_anatomy_v1`)
 
 Any new mechanistic probe or steering experiment should write a single JSON file
-into `apps/steering-lab/data/anatomy/<run_id>.json` with these fields:
+into `data/anatomy/<run_id>.json` with these fields:
 
 - `format`: `"heylook_anatomy_v1"`
 - `run_id`, `title`, `created_at`

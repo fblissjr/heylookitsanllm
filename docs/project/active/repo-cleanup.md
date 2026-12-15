@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 complete in `v2.0.446`–`v2.0.451`; Wave 2 Part 1 + optloop/archive retired in `v2.0.452`–`v2.0.453`; Wave 2 Part 2 stale docs next)
+- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2 Part 1 + optloop/archive retired `v2.0.452`–`v2.0.453`; Wave 4 complete `v2.0.455`; Wave 2 Part 2 stale docs next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -19,11 +19,6 @@ Done means:
 
 - **Primary scope:** `src/heylook_llm/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/`, root configs (`pytest.ini`, `pyproject.toml`, `setup.sh`).
 - **Frontend coordination (`[coord: frontend-refactor]`):** A parallel session is refactoring `frontend/`. Every `frontend/` item below is tagged `[coord: frontend-refactor]`. Check `git status -sb` and any `docs/project/active/frontend-*.md` before editing `frontend/` so we never collide.
-
-## Open Decisions (Needed Before Wave 4)
-
-1. **`apps/steering-lab` Anatomy half:** Retire its duplicate `/anatomy` UI/API (`apps/steering-lab/src/steering_lab/anatomy.py` + `ui/anatomy.*`, keeping the unique Mixer/SpanBank/ChainLens half), point `scripts/probe_qwen4_moe_anatomy.py` at `heylook_llm.applets.anatomy_{api,capture}`, and move default capture storage from `apps/steering-lab/data/anatomy/` to `data/anatomy/`?
-2. **`scripts/benchmark.py`:** Retire in favor of `scripts/perf_ab.py` + `scripts/perf_dashboard.py` (which also lets us drop `rich` from dev deps), or repair its Messages arm + `--json` `NameError`?
 
 ---
 
@@ -154,13 +149,13 @@ Done means:
 
 ---
 
-## Wave 4 — App & Script Decisions (Blocked on Open Decisions 1–2)
+## Wave 4 — App & Script Decisions (Complete in `v2.0.452`–`v2.0.455`)
 
-- [ ] **Execute Decision 1 (`apps/steering-lab` Anatomy half):** retire or share duplicate Anatomy UI/API, switch `scripts/probe_qwen4_moe_anatomy.py` to `heylook_llm.applets.anatomy_{api,capture}`, and relocate default capture dir if approved.
-- [ ] **Execute Decision 2 (`scripts/benchmark.py`):** retire (and remove `rich` from dev deps) or repair Messages arm + `--json` `NameError` + model-kind filter.
+- [x] **Execute Decision 1 (`apps/steering-lab` Anatomy half):** retired `apps/steering-lab`'s duplicate `/anatomy` UI/API/CLI/tests, switched `scripts/probe_qwen4_moe_anatomy.py` to `heylook_llm.applets.anatomy_api`, and relocated default capture dir to `data/anatomy/` (`v2.0.455`, owner-approved).
+- [x] **Execute Decision 2 (`scripts/benchmark.py`):** retired `scripts/benchmark.py` and dropped `rich` from root dev deps (`v2.0.455`, owner-approved).
 - [x] **Execute Decision 3 (`apps/optloop-lib`):** retired `apps/optloop-lib/`, `docs/optloop_guide.md`, `docs/optimization_log.md`, and all references in `.gitignore`, `.claude/rules/scripts-and-apps.md`, `README.md`, `docs/README.md`, and `docs/project/BACKLOG.md` (`v2.0.452`–`v2.0.453`, owner-approved).
-- [ ] **Fix `apps/batch-labeler` bugs:** escape filenames/paths/models in Rich markup (`cli.py:192-478`) and remove `.heic`/`.heif` from `scanner.py:18-19` or add `pillow-heif`.
-- [ ] **Fix minor script bugs:** `scripts/worker_node.py:91-95, 162-171` (`--rpc-cache-dir`), `scripts/build_tts_prosody_pack.py:536-543` (`overwrite=True` + duplicate branch), `scripts/ram_report.py:290` (`os.chdir` before arg parse), and update `scripts/README.md`.
+- [x] **Fix `apps/batch-labeler` bugs:** escaped dynamic filenames/paths/models/tasks in Rich markup (`cli.py`) and removed unsupported `.heic`/`.heif` from `scanner.py` with unit tests (`v2.0.455`).
+- [x] **Fix minor script bugs:** forwarded `--rpc-cache-dir` via `LLAMA_CACHE` in `scripts/worker_node.py`, fixed `overwrite=args.overwrite` + duplicate status branch in `scripts/build_tts_prosody_pack.py`, fixed relative `--path`/`--config` before `os.chdir` in `scripts/ram_report.py`, and updated `scripts/README.md` (`v2.0.455`).
 
 ---
 

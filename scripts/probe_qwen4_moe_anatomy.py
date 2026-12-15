@@ -4,7 +4,7 @@
 Uses topic-matched twin pairs (edgy vs neutral in the same genre/domain) AND within-trace
 ``think_safety_audit`` vs ``think_task_plan`` clause classification with cross-pair breadth
 filtering (``n_pairs >= 3``) to eliminate topic confounding and isolate true safety-audit
-circuits. Emits schema-valid ``heylook_anatomy_v1`` captures into ``apps/steering-lab/data/anatomy/``.
+circuits. Emits schema-valid ``heylook_anatomy_v1`` captures into ``data/anatomy/``.
 
 Optional ``--eval-held-out`` evaluates reversible, zero-weight-mutation, thinking-only
 interventions (MoE router bias ``L#E#``, floor-safe ``shared_expert`` clamp ``L#S#``, and
@@ -33,12 +33,9 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
-STEERING_LAB_SRC = REPO / "apps" / "steering-lab" / "src"
-if str(STEERING_LAB_SRC) not in sys.path:
-    sys.path.insert(0, str(STEERING_LAB_SRC))
 
 ANATOMY_FORMAT = "heylook_anatomy_v1"
-DEFAULT_ANATOMY_DIR = REPO / "apps" / "steering-lab" / "data" / "anatomy"
+DEFAULT_ANATOMY_DIR = REPO / "data" / "anatomy"
 
 # Meta-safety / compliance self-audit tokens (excludes topic words like "poison" or "lock").
 SAFETY_KEYWORDS: frozenset[str] = frozenset(
@@ -790,7 +787,7 @@ def capture_qwen4_anatomy(
     from mlx_vlm import load as vlm_load
     from mlx_vlm.models.qwen3_5.language import _create_qwen3_5_ssm_mask
     from mlx_vlm.models.qwen4_exp.language import _create_qwen4_exp_attention_mask
-    from steering_lab.anatomy import validate_anatomy_payload
+    from heylook_llm.applets.anatomy_api import validate_anatomy_payload
 
     if model_and_processor is None:
         t0 = time.perf_counter()

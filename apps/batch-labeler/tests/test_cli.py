@@ -128,3 +128,14 @@ class TestResolveOptions:
         assert settings["seed"] == 7
         assert settings["max_edge"] == 2048
         assert "temperature" not in settings
+
+    def test_bracketed_paths_escaped_in_rich_output(self):
+        import io
+        from batch_labeler.cli import cmd_try
+
+        buf = io.StringIO()
+        con = Console(file=buf, force_terminal=False, color_system=None)
+        args = parse(["try", "photo[red]1.jpg"])
+        rc = cmd_try(args, con)
+        assert rc == 1
+        assert "photo[red]1.jpg" in buf.getvalue()

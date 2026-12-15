@@ -987,13 +987,12 @@ the `preset` rename guard had been dead the same way since v1.79.66). A
 model-level test passes whether or not any route binds the model it tests.
 
 `/v1/models` keeps the OpenAI list shape because v3 and external clients read
-`data`; that is a shape, not a wire. Still targeting the removed route and
-pending port (owner: small potatoes, port later): `scripts/benchmark.py`'s
-OpenAI arms and one measurement script in the owner's other project
-(`tests/eval` was ported in v2.0.71, `apps/batch-labeler` in v2.0.154; the
-labeler's own suite had stayed green against the dead route for months, which
-is why `tests/contract/test_batch_labeler_wire.py` now checks its payload and
-parser against the server's own classes).
+`data`; that is a shape, not a wire. (`scripts/benchmark.py` was retired in
+v2.0.455 in favor of `scripts/perf_ab.py`; `tests/eval` was ported in v2.0.71,
+`apps/batch-labeler` in v2.0.154; the labeler's own suite had stayed green
+against the dead route for months, which is why
+`tests/contract/test_batch_labeler_wire.py` now checks its payload and parser
+against the server's own classes).
 
 ### Messages wire conformance
 

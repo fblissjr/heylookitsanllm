@@ -56,7 +56,7 @@ dependencies = [
     "numpy>=2.5.2",
     # Images / IO / system
     "Pillow>=12.3.0",
-    "requests>=2.34.2",        # utils.load_image URL fetch + scripts/benchmark.py
+    "requests>=2.34.2",        # utils.load_image URL fetch
     "psutil>=7.2.2",           # System metrics (RAM, CPU)
     # Performance. Guarded imports, folded into core so `uv sync` gives a fast
     # server. xxhash + PyTurboJPEG were dropped 2026-08-18: both were imported
@@ -73,7 +73,6 @@ dev = [
     "pytest-asyncio>=1.4.0",
     "httpx>=0.28.1",       # TestClient / API contract tests
     "pyyaml>=6.0.3",       # scripts/export_openapi.py --yaml
-    "rich>=15.0.0",        # scripts/benchmark.py console output
     "py-spy>=0.4.2",       # Sampling profiler
 ]
 # No build/twine: `uv build` and `uv publish` cover both, and this repo is

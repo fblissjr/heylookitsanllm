@@ -206,6 +206,16 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=12, help="how many RAM holders to list")
     args = ap.parse_args()
 
+    repo_root = Path(__file__).resolve().parent.parent
+    if args.path is not None:
+        args.path = args.path.expanduser().resolve()
+    cfg_candidate = args.models_toml.expanduser()
+    if cfg_candidate.exists():
+        args.models_toml = cfg_candidate.resolve()
+    elif not cfg_candidate.is_absolute():
+        args.models_toml = (repo_root / cfg_candidate).resolve()
+    os.chdir(repo_root)
+
     config = None
     label = None
     if args.model:
@@ -287,5 +297,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    os.chdir(Path(__file__).resolve().parent.parent)
     sys.exit(main())
