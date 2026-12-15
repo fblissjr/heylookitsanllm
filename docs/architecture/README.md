@@ -1,25 +1,18 @@
 # Backend architecture reference
 
-Last updated: 2026-07-09
+Last updated: 2026-12-15
 
-Git-tracked reference for how the heylookitsanllm backend works. Promoted out of
-the local-only `internal/` tree on 2026-07-09 so it carries version history and
-is readable on GitHub. Roadmap/status live in [../project/](../project/); the
-frontend map is [../frontend_v3.md](../frontend_v3.md).
+Git-tracked incident history and postmortems for the `heylookitsanllm` backend.
+Current subsystem architecture lives in [../wiki/](../wiki/) (`backend_core.md`,
+`providers_architecture.md`, `frontend_core.md`, and
+[../wiki/frontend/README.md](../wiki/frontend/README.md)); roadmap/status live in
+[../project/](../project/). Earlier July–Sept 2026 architecture snapshots
+(`config.md`, `conversation_store.md`, `mlx_provider.md`, `ecosystem_strategy.md`,
+`mlx_runtime_design.md`) were retired in `v2.0.456` and remain in git history.
 
 | Doc | Covers |
 |-----|--------|
-| [config.md](./config.md) | `models.toml` config system + the sampler cascade |
-| [mlx_provider.md](./mlx_provider.md) | MLXProvider deep-dive (text + vision); the pre-filled-cache VLM path |
-| [ecosystem_strategy.md](./ecosystem_strategy.md) | MLX ecosystem posture -- **READ before perf / provider work** |
-| [conversation_store.md](./conversation_store.md) | What each chat operation writes to DuckDB; the media-blob lifecycle |
 | [sharp_edges.md](./sharp_edges.md) | The why and incident history behind the rules in AGENTS.md and `.claude/rules/`, grouped by subsystem (dated history, not status) |
-
-## Designs
-
-| Doc | Covers |
-|-----|--------|
-| [mlx_runtime_design.md](./mlx_runtime_design.md) | heylook's own MLX runtime over mlx-vlm (VISION.md principle 6): a long-lived engine per model, scheduling/drafting/cache/sampling policies, measured per-model profiles, the onboarding pipeline |
 
 ## Postmortems
 

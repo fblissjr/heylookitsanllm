@@ -42,6 +42,6 @@ paths:
 
 ## Upstream
 
-- mlx-vlm is the one MLX engine ([ecosystem_strategy.md](../../docs/architecture/ecosystem_strategy.md)). Check its open-PR backlog before writing any workaround, and verify a library is actually broken before working around it.
+- mlx-vlm is the one MLX engine ([VISION.md](../../VISION.md), [providers_architecture.md](../../docs/wiki/providers_architecture.md)). Check its open-PR backlog before writing any workaround, and verify a library is actually broken before working around it.
 
 Why and history: [sharp_edges.md](../../docs/architecture/sharp_edges.md) "MLX engine".

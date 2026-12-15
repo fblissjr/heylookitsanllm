@@ -23,7 +23,7 @@ Non-negotiables (enforced by the script, but they apply to you too):
   belong to concurrent agents. The script only ever kills its own recorded PID.
 - **RAM pre-flight.** `start` sizes the model through `scripts/ram_report.py`,
   which resolves it with the same `discover()` + `merge_discovered()` the router
-  uses. A DISCOVERED model (no models.toml entry) therefore sizes like an
+  uses. A DISCOVERED model (no heylook.toml entry) therefore sizes like an
   explicit one. It requires size + headroom of reclaimable memory, so models
   resident in other processes are accounted for. On failure, reuse or
   downsize; never free RAM by killing other servers.
@@ -34,7 +34,7 @@ Non-negotiables (enforced by the script, but they apply to you too):
   call the one canonical `POST /v1/models/{id}/load?warm=true` endpoint. Never
   hand-roll poll-the-model-list or warm-generation logic.
 - **Model ids.** Take them from `GET /v1/models` on a running server, or from
-  `merge_discovered(data, discover(data))`, NOT from models.toml alone. Most
+  `merge_discovered(data, discover(data))`, NOT from heylook.toml alone. Most
   models are discovered and have no entry there.
   - Plumbing and contract checks: the small Qwen3.5-0.8B.
   - Quality-dependent checks: the fast MoE gemma-4-26B-A4B.

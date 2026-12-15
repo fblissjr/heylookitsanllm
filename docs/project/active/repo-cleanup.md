@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2 Part 1 + optloop/archive retired `v2.0.452`–`v2.0.453`; Wave 4 complete `v2.0.455`; Wave 2 Part 2 stale docs next)
+- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; `api_contract.md` split & plugin sync deferred behind `preset-schema-and-receipts`; Wave 3 & Wave 5 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -113,16 +113,16 @@ Done means:
 - [x] Remove untracked local clutter (`v2.0.453` — deleted `apps/archive/` [121 MB, owner-approved], `dataconversations.db`, `models.toml.bak`, `start.sh`, `data/conversations_debug.db`, `tests/eval/results.jsonl`, `tests/fixtures/`, and all 5 `.cc-writes/` dirs under `scripts/` and `tests/`).
 
 ### 2D. Stale, Contradicted & Superseded Docs / Rules
-- [ ] Delete obsolete docs: `docs/prompts/optimizer_and_improvement_loops/` (2 files), `docs/frontend_v3.md`, and 5 superseded July–Sept `docs/architecture/{config,conversation_store,mlx_provider,ecosystem_strategy,mlx_runtime_design}.md` (updating `docs/architecture/README.md` & `docs/README.md`).
-- [ ] Split `docs/frontend_v3_spec.md` §4 into standalone `docs/api_contract.md` (adding missing `/v1/admin/reload`, `/v1/telemetry/events`, `/v1/ui/applets`, `/api/applets/{anatomy,loom}/*`, `loom_weaves`, `/` namespace split, removing false "503 analytics extra") and retire the obsolete v3 proposal sections.
-- [ ] Fix factual contradictions:
-  - `README.md`: remove non-existent `POST /v1/messages/count_tokens` (L81), retired Notebook (L27, L106), and unpinned `xcodebuild -downloadComponent MetalToolchain` (L70).
-  - `PRODUCT.md:41`: mark Loom opt-in persistence shipped (`v2.0.444`).
-  - `docs/wiki/performance_optimizations.md:140`: fix spec-decode default **ON** (contradicts `llama_server_build_and_spawn.md` & `gguf.md`).
-  - `docs/api_integration.md:1033, 1279` & `docs/sampling_and_steering_recipes.md:123`: update `<model_dir>/voices/` -> `data/voices/`, `/` namespace split, and applet routes.
-  - `.claude/rules/{api-and-store,engine-contract,frontend,gguf}.md` & `.claude/skills/dev-server/SKILL.md`: remove retired `notebooks`/`settings` table claims, deleted `chat.js`/`reconcileSettings`/`bindDocumentParams`, pre-v4 preset drawer wording, `plan_registry_sidecars.md`, and `models.toml`.
-  - `docs/wiki/architecture_overview.md:197`, `docs/wiki/backend_core.md`, `docs/wiki/frontend_core.md`, `docs/wiki/frontend/*.md`: remove remaining v3 page/facade/Notebook leftovers and add missing Storage/Loom/Audio/Anatomy references.
-- [ ] Prune `docs/project/BACKLOG.md` (93 `[x]` items + 15+ already-shipped items) and `docs/project/TODO.md` (completed Tracks 2/3 & shipped battery cuts); inspect/clean orphaned `## [Unreleased]` block at `CHANGELOG.md:16021`.
+- [x] Delete obsolete docs (`v2.0.457`): `docs/prompts/optimizer_and_improvement_loops/` (2 files), `docs/frontend_v3.md`, and 5 superseded July–Sept `docs/architecture/{config,conversation_store,mlx_provider,ecosystem_strategy,mlx_runtime_design}.md` (updated `docs/architecture/README.md`, `docs/README.md`, `sharp_edges.md`, `radix_thread_affinity.md`, `frontend_v3_user_guide.md`, and `.claude/rules/{frontend,mlx,registry-config}.md`).
+- [ ] **[coord: preset-schema-and-receipts]** Split `docs/frontend_v3_spec.md` §4 into standalone `docs/api_contract.md` (adding missing `/v1/admin/reload`, `/v1/telemetry/events`, `/v1/ui/applets`, `/api/applets/{anatomy,loom}/*`, `loom_weaves`, `/` namespace split, removing false "503 analytics extra") + final sync of `docs/api_integration.md`, `docs/wiki/frontend/*.md`, and `fb-gemini-plugins/skills/heylook-provider` once `active/preset-schema-and-receipts.md` finishes Wave 2 (`performance.sampling`) & Wave 3.
+- [x] Fix non-overlapping factual contradictions (`v2.0.457`):
+  - `README.md`: removed non-existent `POST /v1/messages/count_tokens`, retired Notebook, and pinned `xcodebuild -downloadComponent MetalToolchain -buildVersion <xcode_build>`.
+  - `PRODUCT.md`: marked Loom opt-in persistence (`data/loom.db`) shipped (`v2.0.444`) and updated preset kinds (`Add-on`, `Media`).
+  - `docs/wiki/performance_optimizations.md`: fixed spec-decode default **ON** and updated streaming applet note.
+  - `docs/sampling_and_steering_recipes.md`: updated `<model_dir>/voices/` -> `data/voices/` and `reconcileSettings` -> `settingsBag.reconcile(...)`.
+  - `.claude/rules/{api-and-store,engine-contract,frontend,gguf,mlx,registry-config}.md` & `.claude/skills/dev-server/SKILL.md`: removed retired `notebooks`/`settings` table claims, deleted `chat.js`/`reconcileSettings`/`bindDocumentParams`, pre-v4 preset drawer wording, `plan_registry_sidecars.md`, and `models.toml`.
+  - `docs/wiki/{architecture_overview,backend_core,frontend_core}.md`: updated to v4 shell/applets, `data/anatomy/`, `data/loom.db`, Perf Storage, `settingsBag`, and 4-row Recipe Card.
+- [x] Prune `docs/project/BACKLOG.md` (93 `[x]` + 24 shipped `[ ]` removed -> 470 lines, 37 open), `docs/project/TODO.md` (27 `[x]` removed, 2 partial tightened -> 56 lines, 13 open), and renamed orphaned `## [Unreleased]` at `CHANGELOG.md:16115` to `## [1.20.x (pre-1.21.0)]` (`v2.0.457`).
 
 > **Do NOT Remove (Verified Active Carries):** `torch>=2.13.0` (`transformers 5.27.1` eager import via `mlx_vlm`), `ProcessorMixin` shim (`mlx_provider.py:71-102`), `EmbeddingGemma2Processor` shim (`mlx_embeddings.py:21-60`), active `mlx_vlm_patches.py` carries (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_QWEN4_MOE_MTP`), `apps/batch-labeler`, and `apps/steering-lab`'s Mixer/SpanBank/ChainLens half.
 

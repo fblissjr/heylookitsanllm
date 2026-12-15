@@ -24,7 +24,7 @@ Local multimodal LLM inference server, web UI, and CLI for Apple Silicon. Runs M
 - **Multimodal embeddings**: `/v1/embeddings` for ordered text, image, audio, and windowed video inputs with Matryoshka dimension truncation, plus optional CoreML Apple Neural Engine (ANE) `EmbeddingGemma 2` bundles.
 - **Non-evicting audio (STT & TTS)**: isolated child workers serving `/v1/audio/transcriptions` (`mlx-audio` `Parakeet-TDT`, `Nemotron 3.5 ASR`, `Cohere Transcribe 2.0`, plus optional Apple CoreAI/CoreML ANE workers) and `/v1/audio/speech` (streaming PCM16/WAV `Qwen3-TTS` with voice cloning, `instruct`, continuous `prosody` steering, decoupled `subtalker_*` sampling, and `seed`) concurrently with LLM generation without evicting the active LLM.
 - **Distributed multi-Mac inference**: asymmetric MLX pipeline sharding (`pipeline_ratios`, `mlx.launch`) and GGUF `ggml-rpc` (`tensor_split`) over Thunderbolt Bridge.
-- **Local-first storage & access control**: conversations, notebooks, and presets live in a single SQLite (WAL) database (`data/conversations.db`, relocatable via `HEYLOOK_DB_PATH`). Defaults to `127.0.0.1:8000` with always-on `Host` and CSRF checks; opt-in server-wide auth via `HEYLOOK_API_KEY` or mode-600 `~/.heylook/api_key` (`heylookllm key create`).
+- **Local-first storage & access control**: conversations and presets live in a single SQLite (WAL) database (`data/conversations.db`, relocatable via `HEYLOOK_DB_PATH`), with opt-in Loom weaves in `data/loom.db`. Defaults to `127.0.0.1:8000` with always-on `Host` and CSRF checks; opt-in server-wide auth via `HEYLOOK_API_KEY` or mode-600 `~/.heylook/api_key` (`heylookllm key create`).
 
 ---
 
@@ -67,7 +67,7 @@ uv run heylookllm service install               # status | start | stop | restar
   - GGUF: a drafter file beside the weights, in an immediate subfolder (`MTP/`), built into the GGUF, or in a matching sibling folder (`mmproj` projectors auto-pair the same way).
   - Turn off a discovered drafter per model with `unset = ["draft_model_path"]` in `model.heylook.toml`.
 - **Optional engine builds** (kept out-of-repo under `~/.heylook/` while `pyproject.toml` / `uv.lock` stay on PyPI releases):
-  - **MLX overlays**: `uv run scripts/build_mlx.py --only mlx-vlm` tracks pure-Python `mlx-vlm` `main` (git-only, no compiler). Full `uv run scripts/build_mlx.py` also compiles `ml-explore/mlx` from source (requires `cmake`, full Xcode, and `xcodebuild -downloadComponent MetalToolchain`). Auto-discovered at startup by `mlx_overlay.py`; disable with `HEYLOOK_OVERLAYS=0`.
+  - **MLX overlays**: `uv run scripts/build_mlx.py --only mlx-vlm` tracks pure-Python `mlx-vlm` `main` (git-only, no compiler). Full `uv run scripts/build_mlx.py` also compiles `ml-explore/mlx` from source (requires `cmake`, full Xcode, and `xcodebuild -downloadComponent MetalToolchain -buildVersion <xcode_build>` — `build_mlx.py` prints the exact pinned command when missing). Auto-discovered at startup by `mlx_overlay.py`; disable with `HEYLOOK_OVERLAYS=0`.
   - **GGUF backend**: `uv run scripts/build_llama.py` builds `llama-server`, `llama-bench`, `llama-fit-params`, and `ggml-rpc-server` into `~/.heylook/llama.cpp` (requires `cmake` + Xcode CLT; embeds Metal shaders so full Xcode is not needed).
 
 ---
@@ -78,7 +78,7 @@ Interactive OpenAPI docs at `http://localhost:8000/docs`; live schema at `/opena
 
 | Route Group | Purpose |
 | :--- | :--- |
-| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Stateless inference (text, image, thinking, tools, structured output, streaming) |
+| `POST /v1/messages` | Stateless inference (text, image, thinking, tools, structured output, streaming) |
 | `/v1/conversations/*`, `POST /v1/conversations/{id}/generate` | Server-owned chat persistence, branching/truncation, streaming generation, and live `reasoning-end` |
 | `/v1/presets/*`, `POST /v1/presets/{sync,resolve}`, `POST /v1/cache/warm` | Preset CRUD, rename-safe manifest sync, static capability-filtered resolution, and KV prefix warming |
 | `POST /v1/embeddings` | Ordered multimodal text, image, audio, and windowed video embeddings |
@@ -103,7 +103,7 @@ Images use Anthropic content blocks (`{"type": "image", "source": {"type": "base
 
 ## Web UI, CLI & Related Apps
 
-- **Web UI (`/`)**: vanilla JS, HTML, and CSS with no bundler or build step. Includes **Chat**, **Notebook** (continuation), **Loom** (`/loom` branching canvas/tree workbench), **Presets** (editor, JSON/Markdown import/export, AI-assisted revision, prefix snapshots), **Models** (watch folders, RAM fit, config & template editor), **Performance**, **Embeddings**, **Audio**, and **Anatomy** (`#/anatomy`).
+- **Web UI (`/`)**: vanilla JS, HTML, and CSS with no bundler or build step. Includes **Chat**, **Loom** (`#/loom` branching canvas/tree workbench; `/loom` redirects `307`), **Presets** (editor, JSON/Markdown import/export, AI-assisted revision, prefix snapshots), **Models** (watch folders, RAM fit, config & template editor), **Performance**, **Embeddings**, **Audio**, and **Anatomy** (`#/anatomy`).
 - **CLI (`uv run heylook ...`)**: zero-MLX command-line utility for preset management (`heylook presets list|export|import|sync|assist`) and self-study KV Cartridges (`heylook cartridge build|inspect`).
 - **Related apps**:
   - [`apps/batch-labeler/`](./apps/batch-labeler/) — CLI for labeling image directories over `/v1/messages`.

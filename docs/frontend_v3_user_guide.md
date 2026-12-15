@@ -10,7 +10,8 @@ than smoothing it over.
 lives and where nearly all the confusing behaviour is. The other pages get an
 orienting paragraph each. For the build contract see
 [frontend_v3_spec.md](./frontend_v3_spec.md); for the developer map see
-[frontend_v3.md](./frontend_v3.md).
+[wiki/frontend_core.md](./wiki/frontend_core.md) and
+[wiki/frontend/README.md](./wiki/frontend/README.md).
 
 ---
 

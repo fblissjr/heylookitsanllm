@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.457] - 2026-12-15
+
+Wave 2 Part 2A of `repo-cleanup`: retire 8 obsolete docs, fix incoming links & factual contradictions across root docs, `.claude/rules/*`, and core wiki, prune `BACKLOG.md` & `TODO.md`, and clean orphaned `## [Unreleased]` heading (`README.md`, `PRODUCT.md`, `docs/{README,frontend_v3_user_guide,sampling_and_steering_recipes,architecture/{README,sharp_edges,postmortems/radix_thread_affinity},wiki/{architecture_overview,backend_core,frontend_core,performance_optimizations},project/{BACKLOG,TODO,CURRENT,active/repo-cleanup}}.md`, `.claude/{rules/{api-and-store,engine-contract,frontend,gguf,mlx,registry-config},skills/dev-server/SKILL}.md`).
+- **Obsolete docs deleted:** `docs/prompts/optimizer_and_improvement_loops/{heylook_improvement_loop,heylook_optimizer_loop}.md`, `docs/frontend_v3.md`, and 5 superseded July–Sept `docs/architecture/{config,conversation_store,mlx_provider,ecosystem_strategy,mlx_runtime_design}.md` files, with all incoming markdown links updated to `docs/wiki/` and `VISION.md`.
+- **Contradictions & stale rules/wiki fixed:** removed non-existent `POST /v1/messages/count_tokens` and retired Notebook mentions from `README.md`, pinned `MetalToolchain -buildVersion`, marked Loom opt-in `data/loom.db` persistence shipped in `PRODUCT.md`, fixed spec-decode default **ON** in `docs/wiki/performance_optimizations.md`, updated `<model_dir>/voices/` -> `data/voices/` in `docs/sampling_and_steering_recipes.md`, scrubbed retired `notebooks`/`settings` tables and deleted v3 JS symbols (`reconcileSettings`/`bindDocumentParams`/`chat.js`) across `.claude/rules/*`, `.claude/skills/dev-server/SKILL.md`, and `docs/wiki/{architecture_overview,backend_core,frontend_core}.md`.
+- **Backlog & changelog pruning:** pruned 93 `[x]` + 24 shipped `[ ]` items from `docs/project/BACKLOG.md` (1,334 -> 470 lines, 37 open), pruned 27 `[x]` items and tightened 2 partial items in `docs/project/TODO.md` (37.5 KB -> ~7 KB, 13 open), and renamed the orphaned `## [Unreleased]` heading in `CHANGELOG.md` to `## [1.20.x (pre-1.21.0)]`.
+- **Deferred (coordinated with `active/preset-schema-and-receipts.md`):** `docs/frontend_v3_spec.md` -> `docs/api_contract.md` split, `docs/api_integration.md` final sync, `docs/wiki/frontend/*.md` scrub, and `fb-gemini-plugins/skills/heylook-provider` sync wait until `preset-schema-and-receipts` finishes Wave 2 (`performance.sampling`) so there are zero collisions and both workstreams' API changes stay in lockstep.
+- **Verification:** `.venv/bin/pytest tests/unit/test_docs_hygiene.py tests/unit/test_rule_paths.py tests/unit/test_status_doc_size.py -q` (`15/15 passed` against the post-`git rm` index); `scripts/syntax_check.py`, `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean. NOT run: full Metal pytest (docs/rules-only commit; parallel session mid-Wave 2 on `samplers.py`/`providers/`), `tests/e2e/run.mjs`, `tests/smoke/`, `tests/eval/`.
+
 ## [2.0.456] - 2026-12-15
 
 Wave 1 of `preset-schema-and-receipts`: single UI capability gate, `PARAM_META` widget bounds parity, visible `/v1/presets/schema` boot warnings in `#/perf`, and clean wire `kind: "lens"` -> `"addon"` unification (`src/heylook_llm/{db,preset_api}.py`, `frontend/{core/{server,shell,ui/settings-panel}.js,js/{settings,preset-io,preset-bar}.js,applets/{perf,presets}/index.js,css/app.css}`, `tests/{unit/{test_request_schema_parity,test_preset_api}.py,e2e/{settings-bag.test.mjs,run.mjs}}`, `docs/{api_integration,frontend_v3_spec,wiki/frontend/chat-model-and-settings,project/{CURRENT,active/preset-schema-and-receipts}}.md`).
@@ -16114,7 +16123,7 @@ J-space code-review fixes (xhigh review of the feature branch):
 - **Data file paths**: `profiles/` and `services/` moved from repo root into `src/heylook_llm/data/`; path resolution uses `importlib.resources` instead of `__file__`-relative traversal (fixes broken paths when installed from wheel).
 - **License metadata**: Switched from `license = { file = "LICENSE" }` to SPDX expression `license = "MIT"` per PEP 639.
 
-## [Unreleased]
+## [1.20.x (pre-1.21.0)]
 
 ### Added
 

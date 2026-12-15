@@ -17,7 +17,7 @@ One user: the server's owner, a technical practitioner running a personal Apple 
 A personal, mobile-first applet workbench for a local inference server:
 - **Create:** `Chat` (multimodal/thinking conversations), `Loom` (spatial branching & visual continuation), `Audio` (TTS synthesis, prosody, STT, voice clones).
 - **Inspect:** `Anatomy` (CoT token microscope & MoE/depth traces), `Embeddings` (multimodal similarity & retrieval lab).
-- **System:** `Presets` (composable Base / Lens / Knobs / Recipe / Bundle presets), `Models` (load, warm, scan, configure), `Perf` (throughput, memory, observability).
+- **System:** `Presets` (composable Base / Add-on / Media / Knobs / Recipe / Bundle presets), `Models` (load, warm, scan, configure), `Perf` (throughput, memory, storage, observability).
 
 Success is the owner reaching for it daily on their phone because it is faster, calmer, and more pleasant than any hosted alternative — and because the whole thing stays simple enough to hold in one head (vanilla JS, no framework, no build step).
 
@@ -37,8 +37,8 @@ Success is the owner reaching for it daily on their phone because it is faster, 
 - **Thinking space first:** Chat and Loom are for reading and writing; chrome earns every pixel it takes from them.
 - **One shell, every screen:** One 48px top bar + swipe-native Applet Switcher serves iPhone Safari and desktop Chrome. No separate desktop sidebar world.
 - **Warmth through type and rhythm, not decoration:** Calm comes from typography, generous line height, spacing, and subtle hairlines — not cards, drop shadows, or ornament.
-- **Composable, transparent controls:** Presets derive clear roles (`Base`, `Lens`, `Knobs`, `Recipe`, `Bundle`) from existing fields on the server (`GET /v1/presets`) and compose transparently into the document's live system prompt & knobs via `POST /v1/presets/resolve`. Nothing happens silently.
-- **Ephemeral by default, explicit persistence:** External API calls are strictly stateless. Chat conversations and Presets persist as expected (`data/conversations.db`); Chat TTS playback and STT mic recordings are **never** persisted. Audio voices (`POST /v1/audio/voices`) and Anatomy captures persist only on explicit user action; Loom weaves and Embeddings scratchpads stay ephemeral in memory until explicit save flows are added (planned Track 2).
+- **Composable, transparent controls:** Presets derive clear roles (`Base`, `Add-on`, `Media`, `Knobs`, `Recipe`, `Bundle`) from existing fields on the server (`GET /v1/presets`) and compose transparently into the document's live system prompt & knobs via `POST /v1/presets/resolve`. Nothing happens silently.
+- **Ephemeral by default, explicit persistence:** External API calls are strictly stateless. Chat conversations and Presets persist as expected (`data/conversations.db`); Chat TTS playback and STT mic recordings are **never** persisted. Audio voices (`POST /v1/audio/voices`), Anatomy captures (`data/anatomy/`), and Loom weaves (`data/loom.db`, `/api/applets/loom/weaves/*`, shipped `v2.0.444`) persist only on explicit user action (Loom starts ephemeral in memory with zero autosave); Embeddings scratchpads stay purely in-memory.
 - **Honest states:** Streaming, cold-model load cost, 503 backpressure, capability drops, empty, and error states are designed, not defaulted. Buttons never spin; destructive actions arm before firing.
 - **Simplicity is the feature:** If a design choice needs framework-grade machinery to implement, it is the wrong choice for this codebase.
 

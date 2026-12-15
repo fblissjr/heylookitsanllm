@@ -824,7 +824,7 @@ allowlist did too, until import was retired in v2.0.72), because hand-written
 second copies drifted; a new field must be classified or `config.py` refuses
 to import.
 
-Invariants (v1.55-56, design record [config.md](./config.md)):
+Invariants (v1.55-56; current reference: [backend_core.md §4](../wiki/backend_core.md#4-configuration-engine--toml-comment-preservation)):
 `reload_config()` pushes per_request defaults into loaded providers, which are
 construction-time snapshots otherwise ("applies immediately" was a lie before
 this). Admin responses serialize config with `exclude_unset`, since absent is
@@ -1913,7 +1913,7 @@ divergence goes through mlx-lm's `trim_prompt_cache`, and non-trimmable layers
 are now correct, not "limited". Never store or hand out live cache objects:
 arrays are immutable, objects are not, and a quarantined zombie generator
 keeps mutating its own (that was live-verified process-poisoning). See
-[mlx_provider.md](./mlx_provider.md) §4.2 and the
+[providers_architecture.md](../wiki/providers_architecture.md) and the
 [postmortems](./postmortems/).
 
 The two engines' cache classes do not share a contract. mlx-lm folded

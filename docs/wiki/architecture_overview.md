@@ -16,7 +16,7 @@ In addition, when serving GGUF models, the backend spawns and manages an externa
 ```mermaid
 flowchart TB
     subgraph Browser ["Client Browser (Desktop / Mobile Safari)"]
-        UI["Vanilla JS Frontend (/)<br/>Hash Routing (#/chat, #/audio, #/embeddings, /loom, etc.)"]
+        UI["Vanilla JS Frontend (/)<br/>v4 Hash Routing (#/chat, #/loom, #/audio, #/anatomy, #/embeddings, #/presets, #/models, #/perf)"]
         MStream["MarkdownStream (Incremental Renderer)"]
         StoreMirror["Document & Preset In-Memory Mirror"]
     end
@@ -132,11 +132,11 @@ Because of those pool boundaries, workload placement directly governs end-to-end
 
 ## 4. Storage & Persistence: The SQLite (WAL) Model
 
-Application state (conversations, messages, media blobs, presets) is persisted in a local stdlib SQLite database (`WAL` mode, `foreign_keys=ON`) at `data/conversations.db`, resolved relative to the working directory and overridable with `$HEYLOOK_DB_PATH`:
+Application state (conversations, messages, media blobs, presets, voices) is persisted in a local stdlib SQLite database (`WAL` mode, `foreign_keys=ON`) at `data/conversations.db`, resolved relative to the working directory and overridable with `$HEYLOOK_DB_PATH` (opt-in Loom weaves live separately in lazy WAL `data/loom.db`, overridable with `$HEYLOOK_LOOM_DB_PATH`):
 
 - **One Connection, One Thread**: a single SQLite connection (`isolation_level=None`), with **every** operation -- reads included -- running on a `ThreadPoolExecutor(max_workers=1)`. That gives strict serialization (stronger than a lock: queued operations do not pile up blocking pooled threads) and keeps DB work off asyncio's shared default executor, while WAL mode permits concurrent external readers. Each operation runs in an explicit `BEGIN`/`COMMIT`/`ROLLBACK` transaction.
 - **Dynamic Field Allowlists**: To prevent SQL injection without heavyweight ORMs, database update routines use strict frozensets ([`UPDATABLE_CONVERSATION_FIELDS`](../../src/heylook_llm/db.py), etc.).
-- **No Migration Policy**: schema changes bump `_SCHEMA_VERSION`, which **drops and recreates only the versioned tables** -- the drop list is explicit in [`db.py`](../../src/heylook_llm/db.py). `presets` and `settings` are deliberately outside it: they are versionless config promised to survive destructive operations. Migrations are explicitly avoided.
+- **No Migration Policy**: schema changes bump `_SCHEMA_VERSION`, which **drops and recreates only the versioned tables** -- the drop list is explicit in [`db.py`](../../src/heylook_llm/db.py). `presets` and `voices` are deliberately outside it: they are versionless config/asset registries promised to survive destructive operations. Migrations are explicitly avoided.
 - **Authoritative Server Generation**: In chat generation (`POST /v1/conversations/{id}/generate`), the backend owns database persistence. It writes the user prompt, tracks streaming chunks, commits the assistant reply, and emits an authoritative `heylook_saved` event carrying the exact saved message IDs and timestamps.
 
 ---
@@ -150,7 +150,7 @@ heylookitsanllm/
 │   ├── router.py                # ModelRouter: load/evict/pin, config merge at load
 │   ├── schema/                  # Messages wire models + converters
 │   ├── config.py                # Pydantic schemas, effect metadata, heylook.toml parser
-│   ├── db.py                    # SQLite (WAL) persistence layer (conversations, presets)
+│   ├── db.py                    # SQLite (WAL) persistence layer (conversations, presets, voices)
 │   ├── tool_calling.py          # Engine-neutral Anthropic tool definitions, policy & stream filter
 │   ├── model_registry.py        # Resolved-path model discovery & registry merge
 │   ├── model_importer.py        # Model file inspection & sidecar pairing
@@ -173,6 +173,13 @@ heylookitsanllm/
 │   ├── audio_worker.py          # Child worker running mlx-audio STT (Parakeet, Nemotron, Cohere) & streaming Qwen3-TTS
 │   ├── audio_runtime.py         # Signature-guarded MLX audio runtime overlays (Parakeet, CustomVoice speaker_encoder grafting, prosody_axes steering, PreparedVoiceCache, TalkerPrefixCache & compiled code predictor)
 │   ├── coreai_router.py         # Isolated non-evicting Swift heylook-coreai-worker supervisor for ANE STT & CoreML ANE embeddings
+│   ├── preset_snapshots.py      # Reconstructible MLX KV prefix snapshot disk store
+│   ├── voice_store.py           # Content-addressed managed TTS voice store (data/voices/)
+│   ├── storage_api.py           # Managed storage inventory & dry-run-default pruning (/v1/admin/storage*)
+│   ├── applets/                 # Optional applet backend routers (/api/applets/*)
+│   │   ├── anatomy_api.py       # 0% GPU anatomy run reader & live-capture coordinator
+│   │   ├── anatomy_capture.py   # Resident-only MLX trace capture engine (data/anatomy/)
+│   │   └── loom_api.py          # Opt-in Loom weave persistence (lazy WAL data/loom.db)
 │   ├── providers/               # Engine provider implementations
 │   │   ├── base.py              # BaseProvider, GenerationChunk, error classes
 │   │   ├── mlx_provider.py      # MLX text & vision unified generation
@@ -180,21 +187,11 @@ heylookitsanllm/
 │   │   └── common/              # Shared gate, caches, prompt templates
 │   └── *_api.py                 # Modular Starlette/FastAPI route controllers
 ├── frontend/                    # Vanilla JavaScript frontend (served at /)
-│   ├── index.html               # Shell markup
-│   ├── css/                     # Custom stylesheet system (design tokens)
-│   └── js/
-│       ├── app.js               # Hash router & app lifecycle coordinator
-│       ├── api.js               # Fetch wrapper for /v1 endpoints
-│       ├── streaming.js         # SSE parser & callback-driven stream client
-│       ├── markdown-stream.js   # Linear-time incremental markdown chunker
-│       ├── load-panel.js        # Load settings beside the model select (plan W1)
-│       ├── context-select.js    # GGUF context picker inside the load panel
-│       ├── model-config.js      # Schema-driven per-model admin editor
-│       ├── preset-bar.js        # Shared preset manager & prompt override guard
-│       ├── preset-io.js         # Portable JSON/Markdown/ZIP preset import/export & diffs
-│       ├── audio-client.js      # Shared WAV/PCM16 audio encoding, streaming playback & voice helpers
-│       ├── preset-assist.js     # Streaming /v1/messages tool loop for AI preset edits
-│       └── pages/               # Page controllers: chat, audio, presets, models, perf, embeddings
+│   ├── index.html               # v4 shell markup
+│   ├── css/                     # Design tokens (tokens.css), primitives, shell & app CSS
+│   ├── core/                    # Applet platform: shell, applet, drawer, switcher, server, ui/settings-panel
+│   ├── applets/                 # 8 manifest-driven applets: chat, loom, audio, anatomy, embeddings, presets, models, perf
+│   └── js/                      # Shared modules: api, settings, streaming, markdown-stream, load-panel, context-select, model-config, preset-bar, preset-io, preset-assist, audio-client, embed-kit, engine, hotkeys, storage, utils
 ├── scripts/                     # Developer & operational automation
 │   ├── build_llama.py           # Canonical C++ builder for llama-server
 │   ├── ram_report.py            # Unified RAM & Metal working set pre-flight

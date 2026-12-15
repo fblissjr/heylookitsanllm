@@ -112,7 +112,7 @@ Heylook provides per-request contrastive decoding (`layer_contrast` / `loop_cont
 
 ### `Muse-Glimmer-30B` (`Muse-Glimmer-30B-gguf` on `llama-server` & `Muse-Glimmer-30B-8bit` on MLX)
 - **Recipient channels & direct mode**: Uses `to=self` / `to=user` recipient headers (`RecipientChannelParser`). `Muse-Glimmer-30B-gguf` sets `enable_thinking = false` in its `model.heylook.toml`, while `Muse-Glimmer-30B-8bit` derives `enable_thinking: false` automatically from its template for immediate creative prose.
-- **Engine scope**: On the GGUF checkpoint (`llama-server`), MLX-only hooks (`layer_contrast`, `loop_contrast`) are not offered (`reconcileSettings` strips them automatically when switching from an MLX model); shape GGUF voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail). The MLX `-8bit` checkpoint supports `layer_contrast` (DoLa) directly.
+- **Engine scope**: On the GGUF checkpoint (`llama-server`), MLX-only hooks (`layer_contrast`, `loop_contrast`) are not offered (`settingsBag.reconcile(...)` strips them automatically when switching from an MLX model); shape GGUF voice via `temperature` (`0.95–1.15`), `min_p` (`0.05–0.08`), and gentle `presence_penalty` (`0.2–0.4`, keeping in mind GGUF penalties also inspect the prompt tail). The MLX `-8bit` checkpoint supports `layer_contrast` (DoLa) directly.
 
 ### Looped Transformers (`loop_config.num_passes > 1`, MLX)
 - **Depth-only thinking**: Looped checkpoints with message-frame reasoning (`MessageFrameParser`) expose `reasoning_effort` tiers (`none` through `xhigh`) with no separate boolean `enable_thinking` toggle (`none` folds into `Off` in the UI).
@@ -120,7 +120,7 @@ Heylook provides per-request contrastive decoding (`layer_contrast` / `loop_cont
 
 ### `Qwen3-TTS` (`CustomVoice` & `VoiceDesign` on `mlx-audio`)
 - **Three orthogonal voice controls** (packaged via [`scripts/build_tts_prosody_pack.py`](../scripts/build_tts_prosody_pack.py)):
-  1. **`voice`**: Any built-in speaker (`aiden`, `serena`, etc.) or registered `.wav` clone from `<model_dir>/voices/` (conditioned on the resident `CustomVoice` model via sidecar `speaker_encoder` grafting without reloading `Base`).
+  1. **`voice`**: Any built-in speaker (`aiden`, `serena`, etc.) or registered `.wav` clone from `data/voices/` (managed voice registry via `/v1/audio/voices`, keeping model directories read-only; conditioned on the resident `CustomVoice` model via sidecar `speaker_encoder` grafting without reloading `Base`).
   2. **`instruct`**: Natural-language style direction embedded in the Talker prompt prefix (cached in `TalkerPrefixCache`).
   3. **`prosody` & `prosody_end` (`-2.0..2.0`)**: Post-prefix mid-layer residual steering across 8 orthogonalized axes (`warm`, `whisper`, `energetic`, `urgent`, `amused`, `tender`, `sigh`, `stern`), with optional intra-clause trajectory ramps (`prosody` at clause start -> `prosody_end` at clause tail).
 - **Best latency practice**: When varying emotion clause-by-clause in live dialogue, drive mood changes with `prosody` / `prosody_end` while leaving `instruct` empty (or constant) — every mood switch then hits `TalkerPrefixCache` (`X-Audio-Voice-Cache: prefix_hit`) with zero prefix re-encoding. When `instruct` and `prosody` are stacked together, `audio_runtime.py` automatically damps the per-layer L2 norm cap so delivery stays natural without overdrive.

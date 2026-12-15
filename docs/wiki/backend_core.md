@@ -17,7 +17,7 @@ Route modules in src/heylook_llm/:
 ├── auth_api.py                  # Browser session sign-in & logout: GET/POST /login, POST /logout
 ├── audio_api.py                 # Isolated MLX + CoreAI ANE STT (with stateless WAV acoustics via audio_acoustics.py), streaming PCM16 TTS, and model-agnostic named voices (`voice_store.py`): /v1/audio/{transcriptions,speech,voices}
 ├── embeddings_api.py            # Multimodal embeddings: POST /v1/embeddings
-├── messages_api.py              # THE inference wire: POST /v1/messages
+├── messages_api.py              # THE inference wire: POST /v1/messages, POST /v1/cache/warm
 ├── conversation_generate_api.py # Server-owned generation: POST /v1/conversations/{id}/generate, DELETE .../generate, POST .../generate/reasoning-end
 ├── conversation_api.py          # Conversation & message CRUD: /v1/conversations/*
 ├── preset_api.py                # Preset management, 3-way sync & static model resolution: /v1/presets/* (incl. /sync, /resolve, /{id_or_key})
@@ -36,7 +36,9 @@ Route modules in src/heylook_llm/:
 │                                # /v1/performance/profile/{time_range}, /v1/cache/clear
 ├── requests_api.py              # Execution cancellation & mid-stream thinking end: DELETE /v1/requests/{id}, POST /v1/requests/{id}/reasoning-end
 ├── telemetry_api.py             # Frontend ingestion: /v1/telemetry/events
-├── frontend_static.py           # Static assets: /, /index.html, /icon.svg (+ /favicon.ico), /manifest.json, /apple-touch-icon.png, /js/*, /css/*
+├── frontend_static.py           # Static assets & applet discovery: /, /index.html, /loom (307 -> /#/loom), /v1/ui/applets, /core/*, /applets/*, /js/*, /css/*, /icon.svg (+ /favicon.ico), /manifest.json, /apple-touch-icon.png
+├── applets/anatomy_api.py       # Internal applet API (include_in_schema=False): /api/applets/anatomy/{runs*,status,capture} (backed by anatomy_capture.py, data/anatomy/)
+├── applets/loom_api.py          # Internal applet API (include_in_schema=False): /api/applets/loom/weaves[/{id}] (lazy WAL data/loom.db)
 └── openapi_doc.py               # Custom OpenAPI schema & documentation narrative
 
 Not every route comes from a *_api.py router: `frontend_static.py`
@@ -61,7 +63,7 @@ In v1.79.66, legacy OpenAI-compatible endpoints (`/v1/chat/completions`, batch c
 
 ### 2.1. Dual-Route Architecture
 Inference is served by two distinct routes sharing a single wire grammar:
-- **`POST /v1/messages`** ([`messages_api.py`](../../src/heylook_llm/messages_api.py)): Stateless inference route conforming to Anthropic's Messages specification (including engine-neutral Anthropic `tools`, `tool_choice`, `tool_use` / `tool_result`, SSE `input_json_delta`, and `stop_reason: "tool_use"` across MLX and GGUF via [`tool_calling.py`](../../src/heylook_llm/tool_calling.py)). Used by programmatic external clients, `/loom`, and `#/presets` **Assist with AI**.
+- **`POST /v1/messages`** ([`messages_api.py`](../../src/heylook_llm/messages_api.py)): Stateless inference route conforming to Anthropic's Messages specification (including engine-neutral Anthropic `tools`, `tool_choice`, `tool_use` / `tool_result`, SSE `input_json_delta`, and `stop_reason: "tool_use"` across MLX and GGUF via [`tool_calling.py`](../../src/heylook_llm/tool_calling.py)). Used by programmatic external clients, `#/loom`, and `#/presets` **Assist with AI**.
 - **`POST /v1/conversations/{id}/generate`** ([`conversation_generate_api.py`](../../src/heylook_llm/conversation_generate_api.py)): State-managed generation route used by the Chat frontend. The server reads conversation history directly from SQLite, manages database persistence during generation, and terminates the SSE stream with an authoritative `heylook_saved` event containing persisted message metadata.
 
 ### 2.2. Internal `ChatRequest` Contract
@@ -112,7 +114,7 @@ The conversation set is deliberately **public** while the others are private: th
 To maintain simplicity and prevent migration drift in a local workstation context:
 - Adding a new table uses `CREATE TABLE IF NOT EXISTS`.
 - Modifying existing table structures increments `_SCHEMA_VERSION`, which **drops and recreates** the versioned tables: `message_stats`, `media_blobs`, `messages`, `conversations`, `schema_meta` (startup also drops any retired `notebooks` table and deletes orphaned `owner_kind = 'notebook'` `system_media` rows without wiping conversations or presets).
-- `presets`, `settings`, and `voices` are deliberately **not** in that drop list. They are versionless config/asset registries -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive schema resets and `POST /v1/data/clear`. Additive preset columns (`external_key`, `seeded_sha256`, `prompt_mode`, plus the partial unique index `idx_presets_external_key`) are applied idempotently at startup via `Store._ensure_preset_columns()` inspecting `PRAGMA table_info(presets)` so existing user presets are never dropped.
+- `presets` and `voices` are deliberately **not** in that drop list. They are versionless config/asset registries -- additive `CREATE TABLE`, no foreign key into versioned tables -- and are promised to survive destructive schema resets and `POST /v1/data/clear` (opt-in Loom weaves live separately in lazy WAL `data/loom.db` via `applets/loom_api.py`). Additive preset columns (`external_key`, `seeded_sha256`, `prompt_mode`, `composition`, `tags`, plus the partial unique index `idx_presets_external_key`) are applied idempotently at startup via `Store._ensure_preset_columns()` inspecting `PRAGMA table_info(presets)` so existing user presets are never dropped.
 - **Managed voice & cache disk stores (`voice_store.py`, `storage_api.py`):** named TTS voices live in a model-agnostic, content-addressed store under `data/voices/<sha[:2]>/<sha>.wav` (`HEYLOOK_VOICES_DIR`) indexed by SQLite `voices` (`COLLATE NOCASE`, attributed by `owner_app` with stateless upload `acoustics`, bounded by env-overridable `HEYLOOK_MAX_VOICES` and `HEYLOOK_MAX_VOICES_BYTES`), keeping model weight directories read-only. Voice writes, deletes, and live `POST /v1/admin/storage/prune` runs serialize through a per-app `get_voice_io_lock`, and orphan voice pruning enforces a default `orphan_min_age_seconds` grace window plus symlink/containment checks so active uploads and `.tmp` files are never raced. `GET /v1/admin/storage` exposes byte sizes, table counts, voice attribution, and prefix snapshot staleness with zero absolute filesystem paths.
 
 ---
@@ -169,7 +171,7 @@ Models are deduplicated and merged based on **`path_identity(path)`**, which exe
 - Matching on model IDs is strictly forbidden: IDs derive from directory names, which break when directories are symlinked across vendor aliases in a model folder.
 - **The Explicit Entry Gotcha**: if an entry already names a model's resolved path, `merge_discovered()` **skips** that discovered model, so nothing re-derives for it ever again. **An explicit entry receives NONE of discovery's derived fields.** Adding one field means hand-writing every *other* field that model needs -- `mmproj_path`, `draft_model_path` and the rest. This has bitten in both directions: a thin materialized entry once cost a vision model its `mmproj_path`, so the next spawn had no `--mmproj` with the projector sitting unreferenced beside the weights; and enabling `spec_type` on a text model required writing `draft_model_path` longhand, because the drafter the importer would have auto-paired is not contributed to an entry that already exists.
 
-  Before adding a field to an entry, check what discovery *was* giving that model and carry it forward, or the edit is a silent capability removal. Ask the merge, not the rule: `scripts/served_diff.py --against <candidate.toml>` runs `served_diff` over the current config and a candidate and names every id gained, lost or renamed and every field that changes; `--prune` does it for each entry deleted alone (plan_registry_sidecars Phase 0). A scan that failed on either side is reported as unreliable rather than as a mass loss.
+  Before adding a field to an entry, check what discovery *was* giving that model and carry it forward, or the edit is a silent capability removal. Ask the merge, not the rule: `scripts/served_diff.py --against <candidate.toml>` runs `served_diff` over the current config and a candidate and names every id gained, lost or renamed and every field that changes; `--prune` does it for each entry deleted alone. A scan that failed on either side is reported as unreliable rather than as a mass loss.
 
 ---
 
