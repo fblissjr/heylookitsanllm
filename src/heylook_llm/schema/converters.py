@@ -137,13 +137,42 @@ def _convert_messages_list(messages) -> List[ChatMessage]:
                     })
                 elif isinstance(block, ToolResultBlock):
                     if isinstance(block.content, str):
-                        res_content = block.content
+                        res_content: str | List[Dict] = block.content
+                        if block.is_error:
+                            if not res_content:
+                                res_content = "[Error]"
+                            elif not res_content.startswith("[Error]"):
+                                res_content = f"[Error] {res_content}"
                     else:
-                        res_parts = []
-                        for part in block.content:
-                            if isinstance(part, TextBlock):
-                                res_parts.append(part.text)
-                        res_content = "\n".join(res_parts)
+                        has_image = any(isinstance(part, ImageBlock) for part in block.content)
+                        if has_image:
+                            res_parts: List[Dict] = []
+                            for part in block.content:
+                                if isinstance(part, TextBlock):
+                                    res_parts.append({"type": "text", "text": part.text})
+                                elif isinstance(part, ImageBlock):
+                                    img_part = _image_block_to_part(part)
+                                    if img_part is not None:
+                                        res_parts.append(img_part)
+                            if block.is_error:
+                                first_text = next((p for p in res_parts if p.get("type") == "text"), None)
+                                if first_text is not None:
+                                    txt = first_text.get("text") or ""
+                                    if not txt:
+                                        first_text["text"] = "[Error]"
+                                    elif not txt.startswith("[Error]"):
+                                        first_text["text"] = f"[Error] {txt}"
+                                else:
+                                    res_parts.insert(0, {"type": "text", "text": "[Error]"})
+                            res_content = res_parts
+                        else:
+                            text_parts = [part.text for part in block.content if isinstance(part, TextBlock)]
+                            res_content = "\n".join(text_parts)
+                            if block.is_error:
+                                if not res_content:
+                                    res_content = "[Error]"
+                                elif not res_content.startswith("[Error]"):
+                                    res_content = f"[Error] {res_content}"
                     tool_results.append(ChatMessage(
                         role="tool",
                         tool_call_id=block.tool_use_id,

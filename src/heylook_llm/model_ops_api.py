@@ -268,12 +268,17 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
 
         start = time.time()
         try:
+            _mc = router.app_config.get_model_config(model_id)
+            _is_mlx = (getattr(_mc, "provider", None) == "mlx") or hasattr(provider, "_apc")
             if provider.embedding:
                 from heylook_llm.streaming_utils import _executor_pool
                 executor = _executor_pool.acquire()
                 future = asyncio.get_running_loop().run_in_executor(executor, _consume)
                 future.add_done_callback(lambda done: _executor_pool.release(executor))
                 await asyncio.shield(future)
+            elif _is_mlx:
+                from heylook_llm.streaming_utils import run_on_pinned_worker
+                await run_on_pinned_worker(_consume)
             else:
                 await asyncio.to_thread(_consume)
             result["warmed"] = True
@@ -323,7 +328,13 @@ async def load_and_warm(router, model_id: str, warm: bool, warm_vision: bool = F
 
         v_start = time.time()
         try:
-            await asyncio.to_thread(_consume_vision)
+            _mc_v = router.app_config.get_model_config(model_id)
+            _is_mlx_v = (getattr(_mc_v, "provider", None) == "mlx") or hasattr(provider, "_apc")
+            if _is_mlx_v:
+                from heylook_llm.streaming_utils import run_on_pinned_worker
+                await run_on_pinned_worker(_consume_vision)
+            else:
+                await asyncio.to_thread(_consume_vision)
             result["warmed_vision"] = True
             result["warm_vision_ms"] = int((time.time() - v_start) * 1000)
         except Exception as e:

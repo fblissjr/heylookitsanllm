@@ -572,9 +572,9 @@ async def create_message(request: Request, msg_request: MessageCreateRequest):
     # registered only once the provider resolved, so a DELETE during a cold
     # load answered 404 ("nothing running") and the run then went ahead. Now
     # the flag is set, the generation gate sees it, and the run ends with no
-    # tokens once the load (which is not interruptible) finishes. The body's
-    # own registrations (non-streaming `with`, `tracked_stream`) are the same
-    # event in the same set, so they overlap this one harmlessly.
+    # tokens once the load (which is not interruptible) finishes. The streaming
+    # body's own registration (`tracked_stream`) is refcounted on the same
+    # event, so it overlaps this outer `with` cleanly across the handoff.
     with track_request(request_id, abort_event):
         return await _create_message(request, msg_request, request_id, abort_event)
 

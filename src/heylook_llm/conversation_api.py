@@ -7,6 +7,7 @@ docs/frontend_v3_spec.md §4 for the wire contract.
 """
 
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
@@ -57,7 +58,7 @@ class ConversationCreate(BaseModel):
     model_id: str | None = None
     system_prompt: str | None = None
     system_media: list[dict] | None = Field(default=None)
-    params: SamplerParams = {}  # per-conversation sampler settings (temperature, top_p, ...)
+    params: SamplerParams = Field(default_factory=dict)  # per-conversation sampler settings (temperature, top_p, ...)
     # A new document can START as a preset (v3's new-conversation inheritance)
     # -- that is an explicit apply at birth, so it stamps. Same contract as
     # ConversationUpdate.applied_preset_id otherwise.
@@ -95,7 +96,7 @@ class ConversationClone(BaseModel):
 # Responses always carry both: `content` (flattened text, back-compatible)
 # and `content_blocks` (the full list). Spec: docs/frontend_v3_spec.md §4.
 class MessageCreate(BaseModel):
-    role: str
+    role: Literal["user", "assistant", "system", "tool"]
     content: str | list[dict] = ""
     thinking: str | None = None
 
@@ -269,6 +270,8 @@ async def truncate_messages(conv_id: str, request: Request, after: int):
     _refuse_while_generating(conv_id)
     conn = _get_db(request)
     count = await db.truncate_messages_after(conn, conv_id, after)
+    if count is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     return {"deleted": count, "after_position": after}
 
 

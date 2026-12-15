@@ -84,6 +84,7 @@ from heylook_llm.reasoning_parser import (
 from heylook_llm.router import ModelNotFound
 
 logger = logging.getLogger(__name__)
+_BG_TASKS: set[asyncio.Task] = set()
 
 generate_router = APIRouter(
     prefix="/v1/conversations",
@@ -320,8 +321,14 @@ def _media_ids_for_wire(rows: list[dict], caps: list[str]) -> list[str]:
         for b in row.get("content_blocks") or []:
             cap = _MEDIA_CAPS.get(b.get("type") or "")
             src = b.get("source") or {}
-            if cap in caps and src.get("media_id"):
+            if cap not in caps:
+                continue
+            if src.get("media_id"):
                 ids.append(src["media_id"])
+            if b.get("type") == "video" and src.get("type") == "frames":
+                for frame in src.get("frames") or []:
+                    if isinstance(frame, dict) and frame.get("media_id"):
+                        ids.append(frame["media_id"])
     return list(dict.fromkeys(ids))
 
 
@@ -399,7 +406,10 @@ def _wire_content(blocks: list[dict], caps: list[str], dropped: dict,
                 for frame in src.get("frames") or []:
                     if not isinstance(frame, dict):
                         continue
-                    if frame.get("url"):
+                    if frame.get("media_id"):
+                        media_type, b64 = blob_b64(frame)
+                        frame_urls.append(f"data:{media_type};base64,{b64}")
+                    elif frame.get("url"):
                         frame_urls.append(frame["url"])
                     elif frame.get("data"):
                         mt = frame.get("media_type") or "image/jpeg"
@@ -1179,7 +1189,9 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
             # provider; persistence must still happen -- that is the
             # server-owned half of "the phone locking mid-stream loses
             # nothing". A detached task survives this generator's close.
-            asyncio.ensure_future(_persist_after_disconnect(persist, conv_id))
+            task = asyncio.create_task(_persist_after_disconnect(persist, conv_id))
+            _BG_TASKS.add(task)
+            task.add_done_callback(_BG_TASKS.discard)
 
 
 async def _persist_after_disconnect(persist, conv_id: str):

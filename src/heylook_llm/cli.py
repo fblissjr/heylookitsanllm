@@ -122,6 +122,8 @@ class _HttpPresetStore:
             body["prompt_mode"] = rec.prompt_mode
         if rec.composition is not None:
             body["composition"] = list(rec.composition)
+        if rec.tags:
+            body["tags"] = list(rec.tags)
         return self._request("POST", "/v1/presets", body)
 
     def update_preset(self, preset_id: str, rec: PresetRecord) -> dict[str, Any]:
@@ -130,6 +132,7 @@ class _HttpPresetStore:
             "params": rec.params,
             "prompt_mode": rec.prompt_mode or "replace",
             "composition": list(rec.composition) if rec.composition else None,
+            "tags": list(rec.tags),
         }
         if rec.system_media is not None:
             body["system_media"] = list(rec.system_media)
@@ -197,6 +200,7 @@ class _SQLitePresetStore:
                 external_key=rec.external_key,
                 prompt_mode=rec.prompt_mode or "replace",
                 composition=list(rec.composition) if rec.composition else None,
+                tags=list(rec.tags) if rec.tags else None,
             )
         )
 
@@ -204,6 +208,7 @@ class _SQLitePresetStore:
         extra: dict[str, Any] = {
             "prompt_mode": rec.prompt_mode or "replace",
             "composition": list(rec.composition) if rec.composition else None,
+            "tags": list(rec.tags),
         }
         if rec.system_media is not None:
             extra["system_media"] = list(rec.system_media)
@@ -785,6 +790,11 @@ def _cmd_presets_sync(
                             name=act.entry.target_name,
                             system_prompt=act.new_system_prompt,
                             params=act.new_params,
+                            system_media=act.entry.system_media,
+                            external_key=act.entry.external_key,
+                            prompt_mode=act.new_prompt_mode,
+                            composition=act.new_composition,
+                            tags=act.new_tags,
                         )
                     )
                     if isinstance(created, dict) and created.get("id"):
@@ -793,7 +803,15 @@ def _cmd_presets_sync(
                 elif act.action == "update" and args.overwrite:
                     if not act.remote_id:
                         raise StoreError(f"Cannot update {act.entry.target_name!r}: missing remote id")
-                    if not act.update_params and hasattr(store, "update_preset_prompt"):
+                    only_prompt = not (
+                        act.update_params
+                        or act.update_prompt_mode
+                        or act.update_composition
+                        or act.update_tags
+                        or act.update_media
+                        or act.stamp_external_key
+                    )
+                    if only_prompt and hasattr(store, "update_preset_prompt"):
                         store.update_preset_prompt(act.remote_id, act.new_system_prompt)  # type: ignore[attr-defined]
                     else:
                         store.update_preset(
@@ -802,6 +820,11 @@ def _cmd_presets_sync(
                                 name=act.entry.target_name,
                                 system_prompt=act.new_system_prompt,
                                 params=act.new_params,
+                                system_media=act.entry.system_media if act.update_media else None,
+                                external_key=act.stamp_external_key or act.entry.external_key,
+                                prompt_mode=act.new_prompt_mode,
+                                composition=act.new_composition,
+                                tags=act.new_tags,
                             ),
                         )
                     warmed_ids.append((act.remote_id, act.entry.target_name))
@@ -1362,10 +1385,15 @@ def _cmd_cartridge_build(
             docs = load_corpus_documents(args.corpus)
             trigger_prompt = build_default_trigger_prompt(docs)
         existing = next((p for p in current_presets if p.get("name") == args.preset), None)
+        existing_comp = (existing or {}).get("composition")
         rec = PresetRecord(
             name=args.preset,
             system_prompt=trigger_prompt,
             params=(existing or {}).get("params") or {},
+            external_key=(existing or {}).get("external_key"),
+            prompt_mode=(existing or {}).get("prompt_mode") or "replace",
+            composition=tuple(existing_comp) if existing_comp else None,
+            tags=tuple((existing or {}).get("tags") or ()),
         )
         if existing is not None:
             saved = active_store.update_preset(existing["id"], rec)

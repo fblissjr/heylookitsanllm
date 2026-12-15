@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from .embedding_models import embedding_info, is_coreai_embedding
 from .capabilities import config_dict
 from .providers.abort import AbortEvent
-from .providers.base import InvalidGenerationRequest
+from .providers.base import GenerationFailed, InvalidGenerationRequest
 from .providers.common.embedding import is_oom_error
 from .providers.common.generation_gate import GenerationCancelled, ModelBusyError
 from .request_registry import resolve_request_id, track_request
@@ -194,7 +194,7 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
                              fields={"model": body.model, "items": len(body.input),
                                      "dimensions": result.dimensions, "elapsed_ms": result.elapsed_ms})
                 return result
-            except (TimeoutError, OSError):
+            except (TimeoutError, OSError, GenerationFailed):
                 # gguf_embeddings unloads the dead subprocess on timeout/socket error;
                 # evict the dead provider entry so the next call cleanly reloads.
                 if getattr(provider, "provider_name", "") == "gguf" and getattr(provider, "_base_url", True) is None:

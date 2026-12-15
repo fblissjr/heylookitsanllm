@@ -56,12 +56,15 @@ def config_dict(config, *, exclude_unset: bool = False) -> dict:
 # tokenizer.json + generation_config.json, which the stop-token check reads and
 # which can change WHICH template wins -- so the cache key was already
 # incomplete, not merely rot-prone.
-from heylook_llm.providers.common.template_info import TEMPLATE_INPUT_FILES
+from heylook_llm.providers.common.template_info import (
+    AUTO,
+    SOURCE_FILES,
+    TEMPLATE_INPUT_FILES,
+)
 
 _TEMPLATE_SOURCE_FILES = TEMPLATE_INPUT_FILES
 
-
-_SYMBOLIC_TEMPLATE_SOURCES = frozenset({"auto", "jinja", "tokenizer_config", "chat_template_json"})
+_SYMBOLIC_TEMPLATE_SOURCES = frozenset((AUTO, *SOURCE_FILES))
 
 
 def _template_stamp(model_path: str, source: str | None = None) -> tuple:

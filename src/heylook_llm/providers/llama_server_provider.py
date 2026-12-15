@@ -1801,12 +1801,10 @@ class LlamaServerProvider(BaseProvider):
             # `poll()` in _kill_orphans still speaks for this pid rather than
             # for whatever may have inherited it.
             #
-            # What that backstop gives is ONE MORE SIGTERM at interpreter
-            # exit, and no more: `_kill_orphans` does not escalate to SIGKILL
-            # (only the drain=True path below does). A server that ignores
-            # SIGTERM twice is not recovered by this path, and saying so is
-            # the point -- the first version of this comment claimed the
-            # backstop kept an escalation it has never had.
+            # What that backstop gives is a SIGTERM followed by SIGKILL
+            # escalation at interpreter exit if the subprocess still ignores
+            # SIGTERM. The deliberate teardown path (router eviction, lifespan
+            # shutdown) waits cleanly instead of deferring to atexit.
             logging.warning(
                 f"[GGUF] llama-server for '{self.model_id}' was signalled from a "
                 "destructor and not waited on. A provider collected with a live "

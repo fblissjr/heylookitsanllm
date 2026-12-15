@@ -251,99 +251,7 @@ class MessageCreateRequest(BaseModel):
         prevent. Found by review 2026-09-06, after v1.79.74 put it on the
         wrong model and a test that built ChatRequest directly went green.
         """
-        if not isinstance(data, dict):
-            return data
-        gone = [k for k in ("logprobs", "top_logprobs") if k in data]
-        if gone:
-            raise ValueError(
-                f"{', '.join(gone)} is no longer supported: logprobs were removed "
-                "with the token explorer (the only surface that read them) and the "
-                "heylook_logprobs SSE extension is gone with them"
-            )
-        # Only a TRUTHY value is refused, which is where this differs from the
-        # `logprobs` guard above: any logprobs value asked for a capability that
-        # is gone, but `show_special_tokens: false` asked for exactly what the
-        # server now always does. Refusing it would 422 the one client shape
-        # that needed no change at all, with a message telling it the behaviour
-        # it requested is the behaviour in force. Loud beats silent only when
-        # the client would otherwise be answered as though it had not asked.
-        if data.get("show_special_tokens"):
-            raise ValueError(
-                "show_special_tokens=true is no longer supported: it was a "
-                "per-BROWSER display pref that decided what the conversation "
-                "store PERSISTED, so the same conversation continued from two "
-                "devices accumulated rows of two kinds with nothing recording "
-                "which was which. Declared specials are now always stripped, so "
-                "sending false (or omitting it) is what this server does. See "
-                "docs/project/TODO.md for the design a correct version would take"
-            )
-        # WRONG SPELLINGS of fields this wire really has. Not removals -- the
-        # capability is right here under another name -- which makes the silent
-        # drop worse than the removals above: the client asked for a control
-        # that exists, got a normal 200, and quietly received the cascade
-        # default instead. Found 2026-09-20 by a client author who had to read
-        # the live schema to discover `enable_thinking` is not a wire field;
-        # their note was that this is the one failure a test cannot easily
-        # catch, because the request SUCCEEDS.
-        #
-        # Each of these is a habit with an obvious origin, which is why they
-        # are worth naming rather than left to `extra="forbid"`: `max_new_tokens`
-        # is transformers' spelling and is what Qwen's own reference runners
-        # use, `enable_thinking` is heylook's INTERNAL name (heylook.toml, the
-        # provider configs, chat_template_kwargs), and `system_prompt` is what
-        # the preset store calls it. A blanket forbid would also 422 an
-        # Anthropic SDK sending fields we simply do not implement, which is a
-        # different and less helpful failure.
-        renamed = {
-            "enable_thinking": "thinking",
-            "max_new_tokens": "max_tokens",
-            "system_prompt": "system",
-        }
-        misspelt = [(k, v) for k, v in renamed.items() if k in data]
-        if misspelt:
-            raise ValueError(
-                "; ".join(
-                    f"`{k}` is not a field on this API -- send `{v}` instead "
-                    f"(`{k}` is the internal/config spelling, and pydantic would "
-                    f"otherwise DROP it silently and answer with the default)"
-                    for k, v in misspelt
-                )
-            )
-        # `chat_template_kwargs` is llama-server's (OpenAI-extension) spelling
-        # of the template variables, and heylook's own gguf provider sends it
-        # -- which is how it leaked into client code and probes (2026-09-23:
-        # a heylook harness sent it for weeks, got 200s, and never once turned
-        # thinking off). This wire takes the two variables it supports as
-        # fields of their own.
-        if "chat_template_kwargs" in data:
-            raise ValueError(
-                "`chat_template_kwargs` is not a field on this API -- send "
-                "`thinking` (bool) and/or `reasoning_effort` as top-level fields "
-                "instead (pydantic would otherwise DROP it silently and answer "
-                "with the default)")
-        if "preset" in data or "preset_id" in data or "sampler" in data:
-            raise ValueError(
-                "named sampler bundles were removed in v2.0.30 and /v1/messages "
-                "is stateless -- send the sampler fields themselves (temperature, "
-                "top_p, ...), or resolve stored /v1/presets via POST /v1/presets/resolve"
-            )
-        # Removed in v2.0.64 but never added here, so for 60+ releases a
-        # client sending a per-image token cap got a 200 and no cap at all.
-        if "vision_tokens" in data:
-            raise ValueError(
-                "vision_tokens was removed in v2.0.64 (it was measured to do "
-                "nothing on Qwen-family MLX models): cap image cost by the "
-                "pixels you send, and ask POST /v1/models/{id}/image-plan what "
-                "an image of a given size costs this model"
-            )
-        if "steering" in data:
-            raise ValueError(
-                "LLM activation `steering` was removed in v2.0.403: use samplers "
-                "(temperature, min_p, presence_penalty), `layer_contrast`, or "
-                "`thinking.budget_tokens` instead. TTS `prosody` steering on "
-                "/v1/audio/speech is unaffected."
-            )
-        return data
+        return _reject_retired_fields_payload(data)
 
     def response_schema(self) -> Optional[Dict[str, Any]]:
         """The normalized schema ChatRequest carries (None = free text)."""
@@ -357,8 +265,79 @@ class MessageCreateRequest(BaseModel):
         return v
 
 
+def _reject_retired_fields_payload(data: Any) -> Any:
+    """Refuse removed or misspelled wire fields loudly (422) instead of letting
+    pydantic's default extra='ignore' drop them silently."""
+    if not isinstance(data, dict):
+        return data
+    gone = [k for k in ("logprobs", "top_logprobs") if k in data]
+    if gone:
+        raise ValueError(
+            f"{', '.join(gone)} is no longer supported: logprobs were removed "
+            "with the token explorer (the only surface that read them) and the "
+            "heylook_logprobs SSE extension is gone with them"
+        )
+    if data.get("show_special_tokens"):
+        raise ValueError(
+            "show_special_tokens=true is no longer supported: it was a "
+            "per-BROWSER display pref that decided what the conversation "
+            "store PERSISTED, so the same conversation continued from two "
+            "devices accumulated rows of two kinds with nothing recording "
+            "which was which. Declared specials are now always stripped, so "
+            "sending false (or omitting it) is what this server does. See "
+            "docs/project/TODO.md for the design a correct version would take"
+        )
+    renamed = {
+        "enable_thinking": "thinking",
+        "max_new_tokens": "max_tokens",
+        "system_prompt": "system",
+    }
+    misspelt = [(k, v) for k, v in renamed.items() if k in data]
+    if misspelt:
+        raise ValueError(
+            "; ".join(
+                f"`{k}` is not a field on this API -- send `{v}` instead "
+                f"(`{k}` is the internal/config spelling, and pydantic would "
+                f"otherwise DROP it silently and answer with the default)"
+                for k, v in misspelt
+            )
+        )
+    if "chat_template_kwargs" in data:
+        raise ValueError(
+            "`chat_template_kwargs` is not a field on this API -- send "
+            "`thinking` (bool) and/or `reasoning_effort` as top-level fields "
+            "instead (pydantic would otherwise DROP it silently and answer "
+            "with the default)")
+    if "preset" in data or "preset_id" in data or "sampler" in data:
+        raise ValueError(
+            "named sampler bundles were removed in v2.0.30 and /v1/messages "
+            "is stateless -- send the sampler fields themselves (temperature, "
+            "top_p, ...), or resolve stored /v1/presets via POST /v1/presets/resolve"
+        )
+    if "vision_tokens" in data:
+        raise ValueError(
+            "vision_tokens was removed in v2.0.64 (it was measured to do "
+            "nothing on Qwen-family MLX models): cap image cost by the "
+            "pixels you send, and ask POST /v1/models/{id}/image-plan what "
+            "an image of a given size costs this model"
+        )
+    if "steering" in data:
+        raise ValueError(
+            "LLM activation `steering` was removed in v2.0.403: use samplers "
+            "(temperature, min_p, presence_penalty), `layer_contrast`, or "
+            "`thinking.budget_tokens` instead. TTS `prosody` steering on "
+            "/v1/audio/speech is unaffected."
+        )
+    return data
+
+
 class CacheWarmRequest(BaseModel):
     """Request body for POST /v1/cache/warm (prefill-only prefix cache warm)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_fields(cls, data: Any) -> Any:
+        return _reject_retired_fields_payload(data)
 
     model: Optional[str] = Field(
         default=None,

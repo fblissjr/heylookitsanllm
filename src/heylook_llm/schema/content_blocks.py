@@ -211,15 +211,6 @@ class AudioBlock(BaseModel):
     _flatten = model_validator(mode="before")(_flatten_source)
     _require = model_validator(mode="after")(_require_source_type)
 
-    @model_validator(mode="after")
-    def _require_base64_media_type(self):
-        if self.source_type == "base64" and not (self.media_type or "").strip():
-            raise ValueError(
-                "ImageBlock with source_type='base64' requires a non-empty `media_type` "
-                "(e.g. 'image/jpeg')"
-            )
-        return self
-
 
 class VideoFrame(BaseModel):
     """One still frame inside a zero-MP4 ``type="video"`` frame burst."""

@@ -11,7 +11,7 @@ preempts an active generation.
 from __future__ import annotations
 
 import asyncio
-import copy
+import contextlib
 import gzip
 import hashlib
 import json
@@ -165,9 +165,9 @@ def load_anatomy_run(run_id: str, anatomy_dir: Path | None = None) -> tuple[Path
 
 def strip_run_tokens(run: dict[str, Any]) -> dict[str, Any]:
     """Return a lean copy of ``run`` omitting per-token arrays."""
-    out = copy.deepcopy(run)
+    out = {k: v for k, v in run.items() if k != "prompts"}
     prompts_out: list[dict[str, Any]] = []
-    for prompt in out.get("prompts") or []:
+    for prompt in run.get("prompts") or []:
         if not isinstance(prompt, dict):
             continue
         p_copy = {k: v for k, v in prompt.items() if k != "tokens"}
@@ -297,15 +297,16 @@ def api_get_anatomy_run(
     try:
         st = path.stat()
         etag_seed = f"{st.st_mtime_ns}-{st.st_size}-tok={int(include_tokens)}"
-        wants_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
-        base_tag = hashlib.md5(etag_seed.encode("utf-8"), usedforsecurity=False).hexdigest()
-        candidate_etag = f'"{base_tag}-gzip"' if (st.st_size >= _GZIP_MIN and wants_gzip) else f'"{base_tag}"'
-        inm = [t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")]
-        if candidate_etag in inm:
-            return Response(
-                status_code=304,
-                headers={**_NO_CACHE, "etag": candidate_etag, "vary": "accept-encoding"},
-            )
+        if include_tokens:
+            wants_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
+            base_tag = hashlib.md5(etag_seed.encode("utf-8"), usedforsecurity=False).hexdigest()
+            candidate_etag = f'"{base_tag}-gzip"' if (st.st_size >= _GZIP_MIN and wants_gzip) else f'"{base_tag}"'
+            inm = [t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")]
+            if candidate_etag in inm:
+                return Response(
+                    status_code=304,
+                    headers={**_NO_CACHE, "etag": candidate_etag, "vary": "accept-encoding"},
+                )
 
         raw_bytes = path.read_bytes()
         data = validate_anatomy_payload(json.loads(raw_bytes.decode("utf-8")), fallback_run_id=path.stem)
@@ -585,7 +586,21 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
         import mlx.core as mx
         from mlx_vlm.generate.common import generation_stream
 
-        with provider.generation_active():
+        cache_lock = getattr(router, "cache_lock", None) or contextlib.nullcontext()
+        with contextlib.ExitStack() as stack:
+            with cache_lock:
+                providers_map = getattr(router, "providers", None)
+                resident = (
+                    providers_map.get(target_id)
+                    if isinstance(providers_map, dict)
+                    else router.get_loaded_models().get(target_id)
+                )
+                if resident is not provider or getattr(provider, "model", None) is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Model '{target_id}' was unloaded before the capture started.",
+                    )
+                stack.enter_context(provider.generation_active())
             if gate is not None and not gate.try_acquire():
                 raise ModelBusyError("MODEL_BUSY: GPU is busy with an active generation; retry when idle.")
             try:

@@ -154,34 +154,38 @@ class AudioRouter:
             self._stop_detached(*stale)
             with self._lock:
                 sock_dir = tempfile.mkdtemp(prefix="heylook-audio-")
-                os.chmod(sock_dir, 0o700)
-                sock_path = os.path.join(sock_dir, "worker.sock")
+                try:
+                    os.chmod(sock_dir, 0o700)
+                    sock_path = os.path.join(sock_dir, "worker.sock")
 
-                from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
+                    from heylook_llm.auth import CHILD_ENV_STRIPPED_SECRETS
 
-                env = os.environ.copy()
-                for secret_key in CHILD_ENV_STRIPPED_SECRETS:
-                    env.pop(secret_key, None)
-                env["TOKENIZERS_PARALLELISM"] = "false"
-                if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
-                    console_lvl = self._log_config.get("console_level")
-                    if not console_lvl:
-                        console_lvl = logging.getLevelName(logging.getLogger().getEffectiveLevel())
-                    env["HEYLOOK_AUDIO_LOG_LEVEL"] = str(console_lvl or "INFO").upper()
-                file_lvl = self._log_config.get("file_level")
-                file_path = self._log_config.get("file_path")
-                if file_lvl and file_path:
-                    env["HEYLOOK_AUDIO_FILE_LOG_LEVEL"] = str(file_lvl).upper()
-                    env["HEYLOOK_AUDIO_LOG_FILE"] = str(file_path)
-                else:
-                    env.pop("HEYLOOK_AUDIO_FILE_LOG_LEVEL", None)
-                    env.pop("HEYLOOK_AUDIO_LOG_FILE", None)
-                proc = subprocess.Popen(
-                    [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
-                    env=env,
-                    start_new_session=True,
-                    stdin=subprocess.PIPE,
-                )
+                    env = os.environ.copy()
+                    for secret_key in CHILD_ENV_STRIPPED_SECRETS:
+                        env.pop(secret_key, None)
+                    env["TOKENIZERS_PARALLELISM"] = "false"
+                    if "HEYLOOK_AUDIO_LOG_LEVEL" not in env:
+                        console_lvl = self._log_config.get("console_level")
+                        if not console_lvl:
+                            console_lvl = logging.getLevelName(logging.getLogger().getEffectiveLevel())
+                        env["HEYLOOK_AUDIO_LOG_LEVEL"] = str(console_lvl or "INFO").upper()
+                    file_lvl = self._log_config.get("file_level")
+                    file_path = self._log_config.get("file_path")
+                    if file_lvl and file_path:
+                        env["HEYLOOK_AUDIO_FILE_LOG_LEVEL"] = str(file_lvl).upper()
+                        env["HEYLOOK_AUDIO_LOG_FILE"] = str(file_path)
+                    else:
+                        env.pop("HEYLOOK_AUDIO_FILE_LOG_LEVEL", None)
+                        env.pop("HEYLOOK_AUDIO_LOG_FILE", None)
+                    proc = subprocess.Popen(
+                        [sys.executable, "-m", "heylook_llm.audio_worker", sock_path],
+                        env=env,
+                        start_new_session=True,
+                        stdin=subprocess.PIPE,
+                    )
+                except BaseException:
+                    shutil.rmtree(sock_dir, ignore_errors=True)
+                    raise
                 with _ACTIVE_AUDIO_PROCS_LOCK:
                     _ACTIVE_AUDIO_PROCS.add(proc)
 
@@ -330,7 +334,7 @@ class AudioRouter:
                     cancelled = bool(json.loads(payload.decode("utf-8")).get("cancelled"))
                     logger.debug("[AUDIO] cancel_request_sync(%s) -> %s", request_id, cancelled)
                     return cancelled
-        except OSError:
+        except (OSError, UnicodeDecodeError, ValueError):
             return False
         return False
 
@@ -363,7 +367,7 @@ class AudioRouter:
                 )
                 return removed > 0
             return False
-        except (OSError, asyncio.IncompleteReadError):
+        except (OSError, asyncio.IncompleteReadError, UnicodeDecodeError, ValueError):
             return False
         finally:
             writer.close()
@@ -388,7 +392,7 @@ class AudioRouter:
                 if ftype != FRAME_DONE:
                     return {}
                 data = json.loads(payload.decode("utf-8"))
-        except OSError:
+        except (OSError, UnicodeDecodeError, ValueError):
             return {}
 
         rss_mb = data.get("rss_mb")
@@ -412,6 +416,22 @@ class AudioRouter:
             for mid, info in models.items()
         }
 
+    @staticmethod
+    def _decode_json_frame(payload: bytes, context: str) -> dict[str, Any]:
+        if not payload:
+            return {}
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AudioWorkerError(
+                502, f"Audio worker returned malformed JSON during {context}: {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise AudioWorkerError(
+                502, f"Audio worker returned non-object JSON during {context}"
+            )
+        return data
+
     async def load_model(
         self, *, model_id: str, model_path: str, kind: str, warm: bool = False
     ) -> dict[str, Any]:
@@ -429,7 +449,7 @@ class AudioRouter:
                 "warm": warm,
             })
             ftype, payload = await read_frame_async(reader)
-            data = json.loads(payload.decode("utf-8")) if payload else {}
+            data = self._decode_json_frame(payload, "load")
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Load failed")))
             with self._lock:
@@ -464,7 +484,7 @@ class AudioRouter:
         try:
             await write_json_async(writer, FRAME_JSON, {"op": "unload", "model_id": model_id})
             ftype, payload = await read_frame_async(reader)
-            data = json.loads(payload.decode("utf-8")) if payload else {}
+            data = self._decode_json_frame(payload, "unload")
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Unload failed")))
             unloaded = list(data.get("unloaded") or [])
@@ -505,7 +525,7 @@ class AudioRouter:
             })
             await write_frame_async(writer, FRAME_BYTES, wav_bytes)
             ftype, payload = await read_frame_async(reader)
-            data = json.loads(payload.decode("utf-8")) if payload else {}
+            data = self._decode_json_frame(payload, "transcription")
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Transcription failed")))
             with self._lock:
@@ -589,7 +609,7 @@ class AudioRouter:
                 await write_frame_async(writer, FRAME_BYTES, ref_audio_bytes)
 
             ftype, payload = await read_frame_async(reader)
-            data = json.loads(payload.decode("utf-8")) if payload else {}
+            data = self._decode_json_frame(payload, "speech open")
             if ftype == FRAME_ERROR:
                 writer.close()
                 try:
@@ -639,11 +659,11 @@ class AudioRouter:
                     if ftype == FRAME_BYTES:
                         yield ("chunk", payload)
                     elif ftype == FRAME_DONE:
-                        summary = json.loads(payload.decode("utf-8")) if payload else {}
+                        summary = self._decode_json_frame(payload, "speech done")
                         yield ("done", summary)
                         return
                     elif ftype == FRAME_ERROR:
-                        err = json.loads(payload.decode("utf-8")) if payload else {}
+                        err = self._decode_json_frame(payload, "speech error")
                         raise AudioWorkerError(
                             int(err.get("status", 500)),
                             str(err.get("detail", "Speech stream failed")),

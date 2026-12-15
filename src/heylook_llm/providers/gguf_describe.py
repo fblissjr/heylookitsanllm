@@ -167,7 +167,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     if settings["ctx_checkpoints"].provenance == "configured":
         settings["ctx_checkpoints"] = settings["ctx_checkpoints"].model_copy(
             update={"auto": cp_auto})
-    elif P.extra_arg_value(cfg.get("extra_args"), {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}) is not None:
+    elif P._parse_extra_int(P.extra_arg_value(cfg.get("extra_args"), {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"})) is not None:
         settings["ctx_checkpoints"] = settings["ctx_checkpoints"].model_copy(
             update={"value": cp_val, "configured": cp_val, "auto": cp_auto,
                     "provenance": "configured", "reason": cp_reason})
@@ -181,7 +181,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     if settings["checkpoint_min_step"].provenance == "configured":
         settings["checkpoint_min_step"] = settings["checkpoint_min_step"].model_copy(
             update={"auto": cms_auto})
-    elif P.extra_arg_value(cfg.get("extra_args"), {"-cms", "--checkpoint-min-step"}) is not None:
+    elif P._parse_extra_int(P.extra_arg_value(cfg.get("extra_args"), {"-cms", "--checkpoint-min-step"})) is not None:
         settings["checkpoint_min_step"] = settings["checkpoint_min_step"].model_copy(
             update={"value": cms_val, "configured": cms_val, "auto": cms_auto,
                     "provenance": "configured", "reason": cms_reason})
@@ -197,7 +197,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     if settings["cache_reuse"].provenance == "configured":
         settings["cache_reuse"] = settings["cache_reuse"].model_copy(
             update={"auto": reuse_auto})
-    elif P.extra_arg_value(cfg.get("extra_args"), {"--cache-reuse"}) is not None:
+    elif P._parse_extra_int(P.extra_arg_value(cfg.get("extra_args"), {"--cache-reuse"})) is not None:
         settings["cache_reuse"] = settings["cache_reuse"].model_copy(
             update={"value": reuse_val, "configured": reuse_val, "auto": reuse_auto,
                     "provenance": "configured", "reason": reuse_reason})

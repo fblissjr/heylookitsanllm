@@ -1053,8 +1053,6 @@ def distill_cartridge(
     else:
         params = all_params
 
-    lm.train()
-
     def loss_fn(p: dict[str, Any], ex: dict[str, Any]):
         caches = _build_trainable_caches(p, layer_specs, freeze_recurrent=cfg.freeze_recurrent)
         logits = lm(ex["inp"], cache=caches).logits[0]
@@ -1109,6 +1107,7 @@ def distill_cartridge(
     t_train0 = time.perf_counter()
     opt_step = 0
 
+    lm.train()
     try:
         for epoch in range(1, cfg.epochs + 1):
             rng.shuffle(train_idx)

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -372,16 +373,29 @@ def write_override(model_path: str, body: str, *, provider: str,
     # prevent, and doing the write non-atomically would reintroduce it below
     # the guard. os.replace is atomic within a filesystem, which a sibling
     # temp file guarantees.
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp_path: Optional[Path] = None
     try:
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.replace(tmp_path, path)
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise TemplateWriteRefused(f"could not write {path}: {exc}") from exc
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     logger.info("[template] wrote chat template override %s", path)
     if refused_shapes:
         logger.warning(

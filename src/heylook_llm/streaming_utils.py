@@ -320,7 +320,7 @@ async def _async_generator_with_abort_impl(
     started: list[bool],
 ) -> AsyncGenerator:
     started[0] = True
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def get_next():
         try:

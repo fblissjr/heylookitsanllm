@@ -1459,12 +1459,13 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
     # PresetUpdate's fields ARE the updatable set -- db.update_preset
     # re-filters against _UPDATABLE_PRESET_FIELDS and 400s on empty.
     kwargs = {k: getattr(body, k) for k in body.model_fields_set}
-    prev_params = None
-    if "params" in kwargs:
-        existing = await db.get_preset(conn, preset_id)
-        prev_params = (existing or {}).get("params") or {}
+    existing = await db.get_preset(conn, preset_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    canonical_id = existing["id"]
+    prev_params = (existing.get("params") or {}) if "params" in kwargs else None
     try:
-        preset = await db.update_preset(conn, preset_id, **kwargs)
+        preset = await db.update_preset(conn, canonical_id, **kwargs)
     except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:  # no/invalid fields
@@ -1476,7 +1477,7 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
         prev_params.get(k) != new_params.get(k) for k in _SNAPSHOT_THINKING_KEYS
     )
     if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs or thinking_changed:
-        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset_id)
+        await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset["id"])
     return preset
 
 
@@ -1646,7 +1647,7 @@ async def delete_preset(preset_id: str, request: Request):
     conn = _get_db(request)
     preset = await db.get_preset(conn, preset_id)
     canonical_id = preset["id"] if preset is not None else preset_id
-    deleted = await db.delete_preset(conn, preset_id)
+    deleted = await db.delete_preset(conn, canonical_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Preset not found")
     await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, canonical_id)

@@ -38,8 +38,12 @@ from heylook_llm.preset_io import (
     _media_fingerprint,
     diff_preset,
     load_presets_from_paths,
+    normalize_composition,
+    normalize_external_key,
     normalize_params,
     normalize_prompt,
+    normalize_prompt_mode,
+    normalize_tags,
     parse_preset_markdown,
     serialize_preset_json,
     serialize_preset_markdown,
@@ -401,6 +405,11 @@ def _load_manifest_entries(
         raw_text = fp.read_text(encoding="utf-8")
         file_params: dict[str, Any] = {}
         file_has_params = False
+        file_external_key: str | None = None
+        file_prompt_mode: str | None = None
+        file_system_media: tuple[dict[str, Any], ...] | None = None
+        file_composition: tuple[str, ...] | None = None
+        file_tags: tuple[str, ...] | None = None
         source_kind: Literal["raw_md", "frontmatter_md", "json", "zip"] = "raw_md"
         if fenced_idx is not None:
             prompt_text: str | None = _read_fenced_block(raw_text, fenced_idx, label=str(fp))
@@ -409,12 +418,22 @@ def _load_manifest_entries(
             prompt_text = rec.system_prompt
             file_params = dict(rec.params)
             file_has_params = True
+            file_external_key = rec.external_key
+            file_prompt_mode = rec.prompt_mode
+            file_system_media = rec.system_media
+            file_composition = rec.composition
+            file_tags = rec.tags or None
             source_kind = "json"
         elif _has_yaml_frontmatter(raw_text):
             rec = parse_preset_markdown(raw_text, fallback_name=raw_name, validate_params=True)
             prompt_text = rec.system_prompt
             file_params = dict(rec.params)
             file_has_params = _frontmatter_declares_params(raw_text) or bool(file_params)
+            file_external_key = rec.external_key
+            file_prompt_mode = rec.prompt_mode
+            file_system_media = rec.system_media
+            file_composition = rec.composition
+            file_tags = rec.tags or None
             source_kind = "frontmatter_md"
         else:
             prompt_text = normalize_prompt(raw_text.strip())
@@ -436,6 +455,27 @@ def _load_manifest_entries(
             file_has_params or "params" in item or "default_params" in data or merged_params
         )
 
+        eff_external_key = (
+            normalize_external_key(item.get("external_key"))
+            if "external_key" in item
+            else file_external_key
+        )
+        eff_prompt_mode = (
+            normalize_prompt_mode(item.get("prompt_mode"))
+            if "prompt_mode" in item
+            else file_prompt_mode
+        )
+        eff_composition = (
+            normalize_composition(item.get("composition"))
+            if "composition" in item
+            else file_composition
+        )
+        eff_tags = (
+            normalize_tags(item.get("tags"))
+            if "tags" in item
+            else file_tags
+        )
+
         entries.append(
             SyncPresetEntry(
                 name=raw_name,
@@ -450,6 +490,11 @@ def _load_manifest_entries(
                 fenced_block_index=fenced_idx,
                 has_insert_rules=bool(all_rules),
                 has_explicit_params=has_explicit_params,
+                external_key=eff_external_key,
+                prompt_mode=eff_prompt_mode,
+                system_media=file_system_media,
+                composition=eff_composition,
+                tags=eff_tags,
             )
         )
     return entries
@@ -900,13 +945,20 @@ def find_orphan_presets(
     if not clean_prefix:
         return []
     low_prefix = clean_prefix.lower()
-    planned = {e.target_name.lower() for e in entries}
-    return [
-        p
-        for p in remote_presets
-        if str(p.get("name") or "").lower().startswith(low_prefix)
-        and str(p.get("name") or "").lower() not in planned
-    ]
+    planned_names = {e.target_name.lower() for e in entries}
+    planned_keys = {e.external_key.lower() for e in entries if e.external_key}
+    orphans: list[dict[str, Any]] = []
+    for p in remote_presets:
+        rname = str(p.get("name") or "").lower()
+        if not rname.startswith(low_prefix):
+            continue
+        if rname in planned_names:
+            continue
+        rek = str(p.get("external_key") or "").strip().lower()
+        if rek and rek in planned_keys:
+            continue
+        orphans.append(p)
+    return orphans
 
 
 def plan_preset_pull(

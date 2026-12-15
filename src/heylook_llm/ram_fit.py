@@ -217,9 +217,16 @@ def _shard_set_members(f: Path) -> list[Path]:
     return sorted(f.parent.glob(f"{_glob.escape(prefix)}-*-of-*.gguf"))
 
 
+def _safe_stat_size(f: Path) -> int:
+    try:
+        return f.stat().st_size
+    except OSError:
+        return 0
+
+
 def _shard_set_bytes(f: Path) -> int:
     """Bytes of the whole split set ``f`` belongs to, else ``f``'s own size."""
-    return sum(s.stat().st_size for s in _shard_set_members(f))
+    return sum(_safe_stat_size(s) for s in _shard_set_members(f))
 
 
 def is_mlx_config(config: dict) -> bool:
@@ -364,20 +371,17 @@ def size_config_gb(config: dict) -> tuple[float, list[str]]:
     primary = Path(config.get("model_path") or "")
     if primary.is_dir():
         primary_bytes = sum(
-            f.stat().st_size
+            _safe_stat_size(f)
             for pattern in ("*.safetensors", "*.gguf")
             for f in primary.rglob(pattern)
         )
         if primary_bytes == 0:
             for f in _coreml_weight_files(primary):
-                try:
-                    primary_bytes += f.stat().st_size
-                except OSError:
-                    continue
+                primary_bytes += _safe_stat_size(f)
     elif primary.is_file():
         primary_bytes = _shard_set_bytes(primary)
         if _SHARD_RE.search(primary.name):
-            n = len(list(primary.parent.glob("*-of-*.gguf")))
+            n = len(_shard_set_members(primary))
             notes.append(
                 f"primary is a {n}-shard set ({primary_bytes / GB:.1f} GiB), not the named shard"
             )
@@ -401,7 +405,7 @@ def size_config_gb(config: dict) -> tuple[float, list[str]]:
         if sidecar.is_file():
             size = _shard_set_bytes(sidecar)
         elif config.get(key) and sidecar.is_dir():  # an MLX drafter folder; Path("") is "."
-            size = sum(f.stat().st_size for f in sidecar.rglob("*.safetensors"))
+            size = sum(_safe_stat_size(f) for f in sidecar.rglob("*.safetensors"))
         else:
             continue
         total += size
@@ -417,16 +421,13 @@ def worker_weight_gb(config: dict) -> float:
     primary = Path(config.get("model_path") or "")
     if primary.is_dir():
         primary_bytes = sum(
-            f.stat().st_size
+            _safe_stat_size(f)
             for pattern in ("*.safetensors", "*.gguf")
             for f in primary.rglob(pattern)
         )
         if primary_bytes == 0:
             for f in _coreml_weight_files(primary):
-                try:
-                    primary_bytes += f.stat().st_size
-                except OSError:
-                    continue
+                primary_bytes += _safe_stat_size(f)
     elif primary.is_file():
         primary_bytes = _shard_set_bytes(primary)
     else:

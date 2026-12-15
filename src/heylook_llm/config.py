@@ -455,20 +455,20 @@ class MLXModelConfig(BaseModel):
     # is not "no opinion" -- it hands the question to the model's publisher,
     # which is normally the better answer. See samplers.sampler_defaults().
     temperature: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=2.0,
         description=(
             "Per-model default sampling temperature. Unset = the model's own "
             "generation_config.json value, else the global floor. A request "
             "field still wins over this."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     top_p: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=1.0,
         description=(
             "Per-model default nucleus-sampling cutoff. Unset = the model's "
             "own generation_config.json value, else the global floor."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     top_k: Optional[int] = Field(
-        default=None,
+        default=None, ge=0,
         description=(
             "Per-model default top-k cutoff; 0 disables it. Unset = the "
             "model's own generation_config.json value. Worth setting only to "
@@ -477,7 +477,7 @@ class MLXModelConfig(BaseModel):
             "sampler when this is unset."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     min_p: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=1.0,
         description=(
             "Per-model default min-p cutoff. NOT part of the vendor layer -- "
             "generation_config.json has no such field -- so unset means the "
@@ -485,13 +485,13 @@ class MLXModelConfig(BaseModel):
             "automatically. Set it by hand if you want theirs."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     max_tokens: Optional[int] = Field(
-        default=None,
+        default=None, gt=0,
         description=(
             "Per-model default cap on generated tokens. Unset = the global "
             "floor's stop. A request field still wins over this."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     repetition_penalty: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.1, le=2.0,
         description=(
             "Per-model repetition penalty over the recent token window. Off "
             "by default; reach for it on a model that loops. Not a vendor-"
@@ -506,7 +506,7 @@ class MLXModelConfig(BaseModel):
             "Unset = engine default. A request field still wins over this."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     presence_penalty: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=2.0,
         description=(
             "Per-model presence penalty. Off by default since v2.0.32, when "
             "the automatic thinking overlay that applied 1.5 to every "
@@ -1448,34 +1448,34 @@ class GGUFModelConfig(BaseModel):
     # by name (samplers.EFFECTIVE_SAMPLER_KEYS), so a field here is the
     # whole change.
     temperature: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=2.0,
         description=(
             "Per-model default sampling temperature. Unset = the GGUF "
             "header's general.sampling.temp, else the global floor. A request "
             "field (a preset, the chat panel) still wins over this."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     top_p: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=1.0,
         description=(
             "Per-model default nucleus-sampling cutoff. Unset = the GGUF "
             "header's general.sampling.top_p, else the global floor."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     top_k: Optional[int] = Field(
-        default=None,
+        default=None, ge=0,
         description=(
             "Per-model default top-k cutoff; 0 disables it. Unset = the GGUF "
             "header's general.sampling.top_k, else off. Never llama.cpp's own "
             "40: heylook always sends the resolved value."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     min_p: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.0, le=1.0,
         description=(
             "Per-model default min-p cutoff. Not part of the vendor layer "
             "(heylook reads only temperature, top_p and top_k from the "
             "header), so unset means the global floor's off."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     repetition_penalty: Optional[float] = Field(
-        default=None,
+        default=None, ge=0.1, le=2.0,
         description=(
             "Per-model repetition penalty, sent as llama-server's "
             "repeat_penalty. Off by default; reach for it on a model that "

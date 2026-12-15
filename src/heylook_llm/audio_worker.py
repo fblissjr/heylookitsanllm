@@ -40,6 +40,7 @@ FRAME_BYTES = 2
 FRAME_DONE = 3
 FRAME_ERROR = 4
 MAX_FRAME_BYTES = 64 * 1024 * 1024
+_MAX_EARLY_CANCELS = 256
 
 
 # ---------------------------------------------------------------------------
@@ -307,13 +308,22 @@ class AudioWorkerEngine:
         """Out-of-band cancel: never waits for _infer_lock."""
         if not request_id:
             return False
+        now = time.monotonic()
         with self._state_lock:
             ev = self._cancel_events.get(request_id)
             if ev is not None:
                 ev.set()
                 logging.debug("[AUDIO-WORKER] Cancel %s active=True", request_id)
                 return True
-            self._early_cancels[request_id] = time.monotonic()
+            stale = [k for k, ts in self._early_cancels.items() if now - ts > 60.0]
+            for k in stale:
+                self._early_cancels.pop(k, None)
+            if request_id not in self._early_cancels and len(self._early_cancels) >= _MAX_EARLY_CANCELS:
+                excess = len(self._early_cancels) - _MAX_EARLY_CANCELS + 1
+                oldest = sorted(self._early_cancels.items(), key=lambda kv: kv[1])[:excess]
+                for k, _ in oldest:
+                    self._early_cancels.pop(k, None)
+            self._early_cancels[request_id] = now
             logging.debug("[AUDIO-WORKER] Cancel %s active=False (recorded early)", request_id)
             return False
 
@@ -800,35 +810,40 @@ class AudioWorkerEngine:
                                     "Prosody steering pack failed to load on this model"
                                 )
 
+                        icl_cache_key = (
+                            make_voice_cache_key(
+                                ref_audio_path=ref_audio_path,
+                                ref_audio_sha256=ref_sha256,
+                                ref_text=ref_text,
+                            )
+                            if use_cached_icl
+                            else None
+                        )
+                        use_icl_overlay = bool(use_cached_icl and icl_cache_key is not None)
+
                         def _open_gen():
                             nonlocal voice_cache_state
-                            if use_cached_icl:
-                                cache_key = make_voice_cache_key(
-                                    ref_audio_path=ref_audio_path,
-                                    ref_audio_sha256=ref_sha256,
+                            if use_icl_overlay:
+                                hit, g = icl_fast(
+                                    text=text,
+                                    ref_audio_src=effective_ref_path,
                                     ref_text=ref_text,
+                                    cache_key=icl_cache_key,
+                                    language=language or "auto",
+                                    temperature=temperature,
+                                    top_k=top_k,
+                                    top_p=top_p,
+                                    subtalker_temperature=subtalker_temperature,
+                                    subtalker_top_k=subtalker_top_k,
+                                    subtalker_top_p=subtalker_top_p,
+                                    repetition_penalty=repetition_penalty,
+                                    seed=seed,
+                                    stream=stream,
+                                    streaming_interval=float(streaming_interval),
+                                    first_chunk_frames=1,
                                 )
-                                if cache_key is not None:
-                                    hit, g = icl_fast(
-                                        text=text,
-                                        ref_audio_src=effective_ref_path,
-                                        ref_text=ref_text,
-                                        cache_key=cache_key,
-                                        language=language or "auto",
-                                        temperature=temperature,
-                                        top_k=top_k,
-                                        top_p=top_p,
-                                        subtalker_temperature=subtalker_temperature,
-                                        subtalker_top_k=subtalker_top_k,
-                                        subtalker_top_p=subtalker_top_p,
-                                        repetition_penalty=repetition_penalty,
-                                        seed=seed,
-                                        stream=stream,
-                                        streaming_interval=float(streaming_interval),
-                                        first_chunk_frames=1,
-                                    )
-                                    voice_cache_state = "hit" if hit else "miss"
-                                    return g
+                                voice_cache_state = "hit" if hit else "miss"
+                                return g
                             if use_cached_custom:
                                 custom_kwargs: dict[str, Any] = {
                                     "text": text,
@@ -863,7 +878,7 @@ class AudioWorkerEngine:
                         # Overlay paths use stateless per-request RequestRNG keys without
                         # touching global mx.random.state. Only the stock model.generate
                         # fallback needs a scoped global seed save/restore under _infer_lock.
-                        fallback_seed = seed if not (use_cached_icl or use_cached_custom) else None
+                        fallback_seed = seed if not (use_icl_overlay or use_cached_custom) else None
 
                         t0 = time.perf_counter()
                         ttfa_ms: Optional[float] = None

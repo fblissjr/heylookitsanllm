@@ -298,25 +298,29 @@ class CoreAIRouter:
             self._stop_detached(*stale)
             with self._lock:
                 work_dir = tempfile.mkdtemp(prefix="heylook-coreai-")
-                os.chmod(work_dir, 0o700)
-                worker_models = dict(self._registered_models)
-                toml_path = _write_worker_toml(work_dir, worker_models)
-                stderr_path = os.path.join(work_dir, "worker.stderr.log")
-                port = _pick_free_port()
-                env = self._build_worker_env(work_dir, toml_path)
+                try:
+                    os.chmod(work_dir, 0o700)
+                    worker_models = dict(self._registered_models)
+                    toml_path = _write_worker_toml(work_dir, worker_models)
+                    stderr_path = os.path.join(work_dir, "worker.stderr.log")
+                    port = _pick_free_port()
+                    env = self._build_worker_env(work_dir, toml_path)
 
-                # File-backed stderr (never subprocess.PIPE): an undrained pipe
-                # would deadlock the worker once macOS's 64 KB buffer fills.
-                with open(stderr_path, "wb") as stderr_fh:
-                    proc = subprocess.Popen(
-                        [str(worker_bin), "serve", str(port)],
-                        env=env,
-                        cwd=work_dir,
-                        start_new_session=True,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=stderr_fh,
-                    )
+                    # File-backed stderr (never subprocess.PIPE): an undrained pipe
+                    # would deadlock the worker once macOS's 64 KB buffer fills.
+                    with open(stderr_path, "wb") as stderr_fh:
+                        proc = subprocess.Popen(
+                            [str(worker_bin), "serve", str(port)],
+                            env=env,
+                            cwd=work_dir,
+                            start_new_session=True,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=stderr_fh,
+                        )
+                except BaseException:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    raise
                 with _ACTIVE_COREAI_PROCS_LOCK:
                     _ACTIVE_COREAI_PROCS.add(proc)
 
@@ -538,7 +542,10 @@ class CoreAIRouter:
                 raise AudioWorkerError(status, detail[:500])
             if not raw:
                 return {}
-            data = json.loads(raw.decode("utf-8"))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise AudioWorkerError(502, f"CoreAI worker returned malformed JSON: {exc}") from exc
             return data if isinstance(data, dict) else {}
         except AudioWorkerError:
             raise
@@ -739,33 +746,64 @@ class CoreAIRouter:
                 self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         return resp
 
-    async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
-        base_url: Optional[str] = None
-        should_unload_remote = False
-        stale: tuple[Optional[subprocess.Popen], Optional[str]] = (None, None)
-        unloaded: list[str] = []
-        with self._lock:
-            if not self._loaded_models:
-                return []
-            if model_id is None:
-                unloaded = list(self._loaded_models.keys())
-                stale = self._detach_locked()
-            elif model_id not in self._loaded_models:
-                return []
-            elif len(self._loaded_models) <= 1:
-                unloaded = [model_id]
-                stale = self._detach_locked()
-            else:
-                if self._proc is not None and self._proc.poll() is None and self._port is not None:
-                    base_url = f"http://127.0.0.1:{self._port}"
-                    should_unload_remote = True
-                self._loaded_models.pop(model_id, None)
-        if unloaded:
-            # This runs on the event loop: the process wait goes to a thread.
-            await asyncio.to_thread(self._stop_detached, *stale)
-            return unloaded
+    def _unload_sync(self, model_id: Optional[str]) -> tuple[list[str], Optional[str], bool]:
+        """Serialized, drain-aware unload (runs off the event loop)."""
+        with self._spawn_lock:
+            with self._lock:
+                if not self._loaded_models:
+                    return [], None, False
+                if model_id is not None and model_id not in self._loaded_models:
+                    return [], None, False
+                stop_whole_worker = model_id is None or len(self._loaded_models) <= 1
 
-        if should_unload_remote and base_url is not None:
+            with self._inflight_cv:
+                if stop_whole_worker:
+                    drained = self._inflight_cv.wait_for(
+                        lambda: not any(self._requests_active.values()),
+                        timeout=self._ready_timeout_s,
+                    )
+                else:
+                    drained = self._inflight_cv.wait_for(
+                        lambda: self._requests_active.get(model_id, 0) <= 0,
+                        timeout=self._ready_timeout_s,
+                    )
+            if not drained:
+                raise AudioWorkerError(
+                    503,
+                    f"CoreAI worker is busy; retry unloading '{model_id or 'all'}' "
+                    "once in-flight requests finish.",
+                )
+
+            base_url: Optional[str] = None
+            should_unload_remote = False
+            stale: tuple[Optional[subprocess.Popen], Optional[str]] = (None, None)
+            unloaded: list[str] = []
+            with self._lock:
+                if not self._loaded_models:
+                    return [], None, False
+                if model_id is None:
+                    unloaded = list(self._loaded_models.keys())
+                    stale = self._detach_locked()
+                elif model_id not in self._loaded_models:
+                    return [], None, False
+                elif len(self._loaded_models) <= 1:
+                    unloaded = [model_id]
+                    stale = self._detach_locked()
+                else:
+                    if self._proc is not None and self._proc.poll() is None and self._port is not None:
+                        base_url = f"http://127.0.0.1:{self._port}"
+                        should_unload_remote = True
+                    self._loaded_models.pop(model_id, None)
+            if unloaded:
+                self._stop_detached(*stale)
+                return unloaded, None, False
+            return [model_id], base_url, should_unload_remote
+
+    async def unload_model(self, model_id: Optional[str] = None) -> list[str]:
+        unloaded, base_url, should_unload_remote = await asyncio.to_thread(
+            self._unload_sync, model_id
+        )
+        if should_unload_remote and base_url is not None and model_id is not None:
             encoded_id = urllib.parse.quote(model_id, safe="")
             try:
                 await asyncio.to_thread(
@@ -777,7 +815,7 @@ class CoreAIRouter:
                 )
             except Exception as exc:
                 logger.debug("[COREAI] Per-model unload for '%s' ignored: %s", model_id, exc)
-        return [model_id]
+        return unloaded
 
     async def transcribe(
         self,

@@ -46,7 +46,7 @@ from .db import (
 from .observability import record_event
 from .perf_collector import AudioEvent, get_perf_collector
 from .providers.abort import AbortEvent
-from .request_registry import get_request_registry, resolve_request_id, track_request
+from .request_registry import get_request_registry, resolve_request_id, track_request, tracked_stream
 from .utils import _download_remote_media
 from .voice_store import (
     VoiceRegistry,
@@ -75,6 +75,7 @@ from .schema.audio import (
 )
 
 logger = logging.getLogger(__name__)
+_BG_TASKS: set[asyncio.Task] = set()
 
 audio_api_router = APIRouter(prefix="/v1/audio", tags=["Audio"])
 
@@ -530,7 +531,9 @@ async def create_speech(body: SpeechRequest, request: Request):
                     target_reg.clear_touch_throttle(target_name)
                     logger.debug("[AUDIO] Touch last_used_at failed for %r", target_name, exc_info=True)
 
-            asyncio.create_task(_touch_voice(db, used_name, voice_registry))
+            task = asyncio.create_task(_touch_voice(db, used_name, voice_registry))
+            _BG_TASKS.add(task)
+            task.add_done_callback(_BG_TASKS.discard)
 
     ref_audio_bytes: Optional[bytes] = None
     ref_audio_suffix = ".wav"
@@ -580,245 +583,240 @@ async def create_speech(body: SpeechRequest, request: Request):
 
     # Register BEFORE opening the worker stream so DELETE /v1/requests/{id}
     # can cancel even while loading or awaiting the first codec step.
-    registry = get_request_registry()
-    registry.register(request_id, abort)
-    try:
-        header, events = await audio_router.open_speech_stream(
-            request_id=request_id,
-            model_id=body.model,
-            model_path=str(model_dir),
-            text=body.input,
-            speaker=resolved_voice["speaker"],
-            ref_audio_path=resolved_voice["ref_audio_path"],
-            ref_audio_bytes=ref_audio_bytes,
-            ref_audio_suffix=ref_audio_suffix,
-            ref_text=effective_ref_text,
-            instruct=body.instruct.strip() if body.instruct is not None else None,
-            prosody=effective_prosody,
-            prosody_end=effective_prosody_end,
-            response_format=body.response_format,
-            stream=body.stream,
-            streaming_interval=effective_interval,
-            language=effective_language,
-            temperature=body.temperature,
-            top_k=body.top_k,
-            top_p=body.top_p,
-            subtalker_temperature=body.subtalker_temperature,
-            subtalker_top_k=body.subtalker_top_k,
-            subtalker_top_p=body.subtalker_top_p,
-            repetition_penalty=body.repetition_penalty,
-            seed=body.seed,
-        )
-    except AudioWorkerError as exc:
-        registry.unregister(request_id, abort)
-        err_ms = (time.perf_counter() - started) * 1000.0
-        if abort.is_set() or exc.status_code == 409:
-            logger.debug(
-                "[AUDIO] TTS open cancelled %s model=%s status=%d (%.1fms): %s",
-                request_id, body.model, exc.status_code, err_ms, exc.detail,
-            )
-        else:
-            logger.warning(
-                "[AUDIO] TTS open error %s model=%s status=%d (%.1fms): %s",
-                request_id, body.model, exc.status_code, err_ms, exc.detail,
-            )
-        get_perf_collector().record_audio_event(AudioEvent(
-            timestamp=time.time(),
-            kind="tts",
-            model=body.model,
-            success=False,
-            latency_ms=err_ms,
-            was_streaming=body.stream,
-        ))
-        record_event(
-            "audio_error",
-            tier="events",
-            min_level="minimal",
-            source="audio",
-            fields={
-                "request_id": request_id,
-                "kind": "tts",
-                "model": body.model,
-                "status": exc.status_code,
-                "latency_ms": round(err_ms, 2),
-                "error": str(exc.detail)[:200],
-            },
-        )
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    except BaseException as exc:
-        if isinstance(exc, asyncio.CancelledError):
-            abort.set()
-        registry.unregister(request_id, abort)
-        raise
-
-    sample_rate = int(header.get("sample_rate") or info.get("sample_rate") or 24000)
-    channels = int(header.get("channels") or info.get("channels") or 1)
-    voice_cache_hdr = str(header.get("voice_cache") or "na")
-    base_headers = {
-        "X-Audio-Sample-Rate": str(sample_rate),
-        "X-Audio-Channels": str(channels),
-        "X-Audio-Voice-Cache": voice_cache_hdr,
-        "X-Request-ID": request_id,
-    }
-
-    if body.stream:
-        async def _pcm_stream():
-            first_chunk_ms: Optional[float] = None
-            total_bytes = 0
-            summary: dict = {}
-            ok = False
-            try:
-                async for kind, payload in events:
-                    if abort.is_set() or await request.is_disconnected():
-                        await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
-                        break
-                    if kind == "chunk":
-                        if first_chunk_ms is None:
-                            first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                        total_bytes += len(payload)
-                        yield payload
-                    elif kind == "done":
-                        summary = payload or {}
-                        ok = not summary.get("cancelled", False)
-                        break
-            except asyncio.CancelledError:
-                await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
-                raise
-            except AudioWorkerError as exc:
-                if abort.is_set() or exc.status_code == 409:
-                    logger.debug("[AUDIO] TTS stream cancelled (%s): %s", request_id, exc.detail)
-                else:
-                    logger.warning("[AUDIO] TTS stream error (%s): %s", request_id, exc.detail)
-                if not abort.is_set():
-                    # The 200 and part of the audio are already sent. Raising
-                    # aborts the chunked body (no terminating chunk), so the
-                    # client sees a truncated stream, not finished audio.
-                    raise
-            finally:
-                try:
-                    await events.aclose()
-                except Exception:
-                    pass
-                registry.unregister(request_id, abort)
-
-                total_ms = float(summary.get("total_ms") or (time.perf_counter() - started) * 1000.0)
-                ttfa_ms = float(summary.get("ttfa_ms") or first_chunk_ms or total_ms)
-                audio_s = float(
-                    summary.get("audio_duration_s")
-                    or ((total_bytes / 2.0) / float(sample_rate) if sample_rate > 0 else 0.0)
-                )
-                rtf = float(
-                    summary.get("rtf")
-                    or ((total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0)
-                )
-                memory_mb = float(summary.get("memory_mb") or header.get("memory_mb") or 0.0)
-                voice_cache_val = str(summary.get("voice_cache") or voice_cache_hdr)
-                logger.info(
-                    "[AUDIO] TTS %s model=%s stream=True ttfa=%.1fms total=%.1fms dur=%.2fs "
-                    "rtf=%.3f cancelled=%s voice_cache=%s rss=%.0fMB",
-                    request_id,
-                    body.model,
-                    ttfa_ms,
-                    total_ms,
-                    audio_s,
-                    rtf,
-                    not ok,
-                    voice_cache_val,
-                    memory_mb,
-                )
-                get_perf_collector().record_audio_event(AudioEvent(
-                    timestamp=time.time(),
-                    kind="tts",
-                    model=body.model,
-                    success=ok,
-                    latency_ms=total_ms,
-                    ttfa_ms=ttfa_ms,
-                    audio_duration_s=audio_s,
-                    rtf=rtf,
-                    memory_mb=memory_mb,
-                    was_streaming=True,
-                ))
-                record_event(
-                    "audio_tts",
-                    tier="metrics",
-                    min_level="minimal",
-                    source="audio",
-                    fields={
-                        "request_id": request_id,
-                        "model": body.model,
-                        "stream": True,
-                        "format": "pcm",
-                        "ttfa_ms": round(ttfa_ms, 2),
-                        "total_ms": round(total_ms, 2),
-                        "audio_duration_s": round(audio_s, 4),
-                        "rtf": round(rtf, 4),
-                        "memory_mb": memory_mb,
-                        "cancelled": not ok,
-                    },
-                )
-                record_event(
-                    "audio_trace",
-                    tier="events",
-                    min_level="debug",
-                    source="audio",
-                    fields={
-                        "request_id": request_id,
-                        "kind": "tts",
-                        "model": body.model,
-                        "voice_mode": resolved_voice["mode"],
-                        "stream": True,
-                        "ttfa_ms": round(ttfa_ms, 2),
-                        "total_ms": round(total_ms, 2),
-                        "chunks": int(summary.get("chunks") or 0),
-                        "lock_wait_ms": float(summary.get("lock_wait_ms") or 0.0),
-                        "voice_cache": voice_cache_val,
-                        "cancelled": not ok,
-                    },
-                )
-
-        return StreamingResponse(
-            _pcm_stream(),
-            media_type="audio/pcm",
-            headers={
-                **base_headers,
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    # Non-streaming: collect complete PCM or WAV response.
-    chunks: list[bytes] = []
-    summary: dict = {}
-    try:
-        async for kind, payload in events:
-            if abort.is_set():
-                await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
-                raise HTTPException(status_code=409, detail="Speech request cancelled")
-            if kind == "chunk":
-                chunks.append(payload)
-            elif kind == "done":
-                summary = payload or {}
-                break
-    except asyncio.CancelledError:
-        abort.set()
-        raise
-    except AudioWorkerError as exc:
-        status_code = 409 if abort.is_set() else exc.status_code
-        get_perf_collector().record_audio_event(AudioEvent(
-            timestamp=time.time(),
-            kind="tts",
-            model=body.model,
-            success=False,
-            latency_ms=(time.perf_counter() - started) * 1000.0,
-            was_streaming=False,
-        ))
-        raise HTTPException(status_code=status_code, detail=exc.detail) from exc
-    finally:
+    with track_request(request_id, abort):
         try:
-            await events.aclose()
-        except Exception:
-            pass
-        registry.unregister(request_id, abort)
+            header, events = await audio_router.open_speech_stream(
+                request_id=request_id,
+                model_id=body.model,
+                model_path=str(model_dir),
+                text=body.input,
+                speaker=resolved_voice["speaker"],
+                ref_audio_path=resolved_voice["ref_audio_path"],
+                ref_audio_bytes=ref_audio_bytes,
+                ref_audio_suffix=ref_audio_suffix,
+                ref_text=effective_ref_text,
+                instruct=body.instruct.strip() if body.instruct is not None else None,
+                prosody=effective_prosody,
+                prosody_end=effective_prosody_end,
+                response_format=body.response_format,
+                stream=body.stream,
+                streaming_interval=effective_interval,
+                language=effective_language,
+                temperature=body.temperature,
+                top_k=body.top_k,
+                top_p=body.top_p,
+                subtalker_temperature=body.subtalker_temperature,
+                subtalker_top_k=body.subtalker_top_k,
+                subtalker_top_p=body.subtalker_top_p,
+                repetition_penalty=body.repetition_penalty,
+                seed=body.seed,
+            )
+        except AudioWorkerError as exc:
+            err_ms = (time.perf_counter() - started) * 1000.0
+            if abort.is_set() or exc.status_code == 409:
+                logger.debug(
+                    "[AUDIO] TTS open cancelled %s model=%s status=%d (%.1fms): %s",
+                    request_id, body.model, exc.status_code, err_ms, exc.detail,
+                )
+            else:
+                logger.warning(
+                    "[AUDIO] TTS open error %s model=%s status=%d (%.1fms): %s",
+                    request_id, body.model, exc.status_code, err_ms, exc.detail,
+                )
+            get_perf_collector().record_audio_event(AudioEvent(
+                timestamp=time.time(),
+                kind="tts",
+                model=body.model,
+                success=False,
+                latency_ms=err_ms,
+                was_streaming=body.stream,
+            ))
+            record_event(
+                "audio_error",
+                tier="events",
+                min_level="minimal",
+                source="audio",
+                fields={
+                    "request_id": request_id,
+                    "kind": "tts",
+                    "model": body.model,
+                    "status": exc.status_code,
+                    "latency_ms": round(err_ms, 2),
+                    "error": str(exc.detail)[:200],
+                },
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                abort.set()
+            raise
+
+        sample_rate = int(header.get("sample_rate") or info.get("sample_rate") or 24000)
+        channels = int(header.get("channels") or info.get("channels") or 1)
+        voice_cache_hdr = str(header.get("voice_cache") or "na")
+        base_headers = {
+            "X-Audio-Sample-Rate": str(sample_rate),
+            "X-Audio-Channels": str(channels),
+            "X-Audio-Voice-Cache": voice_cache_hdr,
+            "X-Request-ID": request_id,
+        }
+
+        if body.stream:
+            async def _pcm_stream():
+                first_chunk_ms: Optional[float] = None
+                total_bytes = 0
+                summary: dict = {}
+                ok = False
+                try:
+                    async for kind, payload in events:
+                        if abort.is_set() or await request.is_disconnected():
+                            await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
+                            break
+                        if kind == "chunk":
+                            if first_chunk_ms is None:
+                                first_chunk_ms = (time.perf_counter() - started) * 1000.0
+                            total_bytes += len(payload)
+                            yield payload
+                        elif kind == "done":
+                            summary = payload or {}
+                            ok = not summary.get("cancelled", False)
+                            break
+                except asyncio.CancelledError:
+                    await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
+                    raise
+                except AudioWorkerError as exc:
+                    if abort.is_set() or exc.status_code == 409:
+                        logger.debug("[AUDIO] TTS stream cancelled (%s): %s", request_id, exc.detail)
+                    else:
+                        logger.warning("[AUDIO] TTS stream error (%s): %s", request_id, exc.detail)
+                    if not abort.is_set():
+                        # The 200 and part of the audio are already sent. Raising
+                        # aborts the chunked body (no terminating chunk), so the
+                        # client sees a truncated stream, not finished audio.
+                        raise
+                finally:
+                    try:
+                        await events.aclose()
+                    except Exception:
+                        pass
+
+                    total_ms = float(summary.get("total_ms") or (time.perf_counter() - started) * 1000.0)
+                    ttfa_ms = float(summary.get("ttfa_ms") or first_chunk_ms or total_ms)
+                    audio_s = float(
+                        summary.get("audio_duration_s")
+                        or ((total_bytes / 2.0) / float(sample_rate) if sample_rate > 0 else 0.0)
+                    )
+                    rtf = float(
+                        summary.get("rtf")
+                        or ((total_ms / 1000.0) / audio_s if audio_s > 0 else 0.0)
+                    )
+                    memory_mb = float(summary.get("memory_mb") or header.get("memory_mb") or 0.0)
+                    voice_cache_val = str(summary.get("voice_cache") or voice_cache_hdr)
+                    logger.info(
+                        "[AUDIO] TTS %s model=%s stream=True ttfa=%.1fms total=%.1fms dur=%.2fs "
+                        "rtf=%.3f cancelled=%s voice_cache=%s rss=%.0fMB",
+                        request_id,
+                        body.model,
+                        ttfa_ms,
+                        total_ms,
+                        audio_s,
+                        rtf,
+                        not ok,
+                        voice_cache_val,
+                        memory_mb,
+                    )
+                    get_perf_collector().record_audio_event(AudioEvent(
+                        timestamp=time.time(),
+                        kind="tts",
+                        model=body.model,
+                        success=ok,
+                        latency_ms=total_ms,
+                        ttfa_ms=ttfa_ms,
+                        audio_duration_s=audio_s,
+                        rtf=rtf,
+                        memory_mb=memory_mb,
+                        was_streaming=True,
+                    ))
+                    record_event(
+                        "audio_tts",
+                        tier="metrics",
+                        min_level="minimal",
+                        source="audio",
+                        fields={
+                            "request_id": request_id,
+                            "model": body.model,
+                            "stream": True,
+                            "format": "pcm",
+                            "ttfa_ms": round(ttfa_ms, 2),
+                            "total_ms": round(total_ms, 2),
+                            "audio_duration_s": round(audio_s, 4),
+                            "rtf": round(rtf, 4),
+                            "memory_mb": memory_mb,
+                            "cancelled": not ok,
+                        },
+                    )
+                    record_event(
+                        "audio_trace",
+                        tier="events",
+                        min_level="debug",
+                        source="audio",
+                        fields={
+                            "request_id": request_id,
+                            "kind": "tts",
+                            "model": body.model,
+                            "voice_mode": resolved_voice["mode"],
+                            "stream": True,
+                            "ttfa_ms": round(ttfa_ms, 2),
+                            "total_ms": round(total_ms, 2),
+                            "chunks": int(summary.get("chunks") or 0),
+                            "lock_wait_ms": float(summary.get("lock_wait_ms") or 0.0),
+                            "voice_cache": voice_cache_val,
+                            "cancelled": not ok,
+                        },
+                    )
+
+            return StreamingResponse(
+                tracked_stream(_pcm_stream(), request_id, abort, on_close=events.aclose),
+                media_type="audio/pcm",
+                headers={
+                    **base_headers,
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        # Non-streaming: collect complete PCM or WAV response.
+        chunks: list[bytes] = []
+        summary: dict = {}
+        try:
+            async for kind, payload in events:
+                if abort.is_set():
+                    await asyncio.to_thread(audio_router.cancel_request_sync, request_id)
+                    raise HTTPException(status_code=409, detail="Speech request cancelled")
+                if kind == "chunk":
+                    chunks.append(payload)
+                elif kind == "done":
+                    summary = payload or {}
+                    break
+        except asyncio.CancelledError:
+            abort.set()
+            raise
+        except AudioWorkerError as exc:
+            status_code = 409 if abort.is_set() else exc.status_code
+            get_perf_collector().record_audio_event(AudioEvent(
+                timestamp=time.time(),
+                kind="tts",
+                model=body.model,
+                success=False,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                was_streaming=False,
+            ))
+            raise HTTPException(status_code=status_code, detail=exc.detail) from exc
+        finally:
+            try:
+                await events.aclose()
+            except Exception:
+                pass
 
     out_bytes = b"".join(chunks)
     total_ms = float(summary.get("total_ms") or (time.perf_counter() - started) * 1000.0)
@@ -1036,44 +1034,61 @@ async def register_voice(
                 ),
             )
 
+        sha_existed_before = sha_ref_counts.get(sha256, 0) > 0
         try:
             wav_path = await asyncio.to_thread(write_voice_wav, sha256, raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        db_mutated = False
         try:
-            upserted = await db_upsert_voice(
-                db,
-                name=clean_name,
-                sha256=sha256,
-                byte_size=len(raw),
-                duration_s=duration_s,
-                sample_rate=int(sample_rate),
-                ref_text=clean_ref_text,
-                acoustics=acoustics_dict,
-                owner_app=clean_owner,
-                overwrite=overwrite,
-            )
-        except VoiceNameTaken as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-        existed = bool(upserted["existed"])
-        prev_sha = upserted.get("previous_sha256")
-        prev_refs = int(upserted.get("previous_sha256_refs") or 0)
-        if prev_sha and prev_sha != sha256 and prev_refs == 0:
             try:
-                await asyncio.to_thread(unlink_voice_wav, prev_sha)
-            except Exception:
-                logger.debug("[AUDIO] Failed to unlink superseded voice wav %s", prev_sha, exc_info=True)
+                upserted = await db_upsert_voice(
+                    db,
+                    name=clean_name,
+                    sha256=sha256,
+                    byte_size=len(raw),
+                    duration_s=duration_s,
+                    sample_rate=int(sample_rate),
+                    ref_text=clean_ref_text,
+                    acoustics=acoustics_dict,
+                    owner_app=clean_owner,
+                    overwrite=overwrite,
+                )
+                db_mutated = True
+            except VoiceNameTaken as exc:
+                if not sha_existed_before:
+                    try:
+                        await asyncio.to_thread(unlink_voice_wav, sha256)
+                    except Exception:
+                        pass
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except BaseException:
+                if not sha_existed_before:
+                    try:
+                        await asyncio.to_thread(unlink_voice_wav, sha256)
+                    except Exception:
+                        pass
+                raise
+
+            existed = bool(upserted["existed"])
+            prev_sha = upserted.get("previous_sha256")
+            prev_refs = int(upserted.get("previous_sha256_refs") or 0)
+            if prev_sha and prev_sha != sha256 and prev_refs == 0:
+                try:
+                    await asyncio.to_thread(unlink_voice_wav, prev_sha)
+                except Exception:
+                    logger.debug("[AUDIO] Failed to unlink superseded voice wav %s", prev_sha, exc_info=True)
+        finally:
+            if db_mutated:
+                registry = get_voice_registry(request)
+                await registry.sync_from_db(db)
 
     if prev_owner is not None and prev_owner != clean_owner:
         logger.warning(
             "[AUDIO] Voice %r overwritten across owner_app (%s -> %s)",
             clean_name, prev_owner, clean_owner,
         )
-
-    registry = get_voice_registry(request)
-    await registry.sync_from_db(db)
 
     audio_router = get_audio_router(request)
     if hasattr(audio_router, "invalidate_voice"):
@@ -1151,21 +1166,25 @@ async def _delete_managed_voice(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         resolved_wav_str = str(wav_path_raw.resolve())
-        deleted = await db_delete_voice(db, clean_name)
-        if deleted is None:
-            raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+        db_mutated = False
+        try:
+            deleted = await db_delete_voice(db, clean_name)
+            if deleted is None:
+                raise HTTPException(status_code=404, detail=f"Voice {clean_name!r} not found")
+            db_mutated = True
 
-        voice = deleted["voice"]
-        remaining_refs = int(deleted["remaining_sha256_refs"])
+            voice = deleted["voice"]
+            remaining_refs = int(deleted["remaining_sha256_refs"])
 
-        if remaining_refs == 0:
-            try:
-                await asyncio.to_thread(unlink_voice_wav, sha256)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    registry = get_voice_registry(request)
-    await registry.sync_from_db(db)
+            if remaining_refs == 0:
+                try:
+                    await asyncio.to_thread(unlink_voice_wav, sha256)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if db_mutated:
+                registry = get_voice_registry(request)
+                await registry.sync_from_db(db)
 
     audio_router = get_audio_router(request)
     if hasattr(audio_router, "invalidate_voice"):
@@ -1184,20 +1203,6 @@ async def _delete_managed_voice(
 
 
 @audio_api_router.delete(
-    "/voices/{model}/{name}",
-    response_model=VoiceDeleteResponse,
-    summary="Delete Named Voice (Model-Scoped Compat)",
-    description=(
-        "Delete a managed named voice (backward-compatible path accepting `{model}`). "
-        "Voices are model-agnostic; deletes the voice globally and evicts cached "
-        "tensors across all loaded TTS models."
-    ),
-)
-async def delete_voice_with_model(model: str, name: str, request: Request):
-    return await _delete_managed_voice(request, name=name, model=model)
-
-
-@audio_api_router.delete(
     "/voices/{name}",
     response_model=VoiceDeleteResponse,
     summary="Delete Named Voice",
@@ -1209,3 +1214,17 @@ async def delete_voice_with_model(model: str, name: str, request: Request):
 )
 async def delete_voice_global(name: str, request: Request):
     return await _delete_managed_voice(request, name=name, model=None)
+
+
+@audio_api_router.delete(
+    "/voices/{model:path}/{name}",
+    response_model=VoiceDeleteResponse,
+    summary="Delete Named Voice (Model-Scoped Compat)",
+    description=(
+        "Delete a managed named voice (backward-compatible path accepting `{model}`). "
+        "Voices are model-agnostic; deletes the voice globally and evicts cached "
+        "tensors across all loaded TTS models."
+    ),
+)
+async def delete_voice_with_model(model: str, name: str, request: Request):
+    return await _delete_managed_voice(request, name=name, model=model)

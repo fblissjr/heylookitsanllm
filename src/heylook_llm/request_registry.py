@@ -108,7 +108,7 @@ class RequestRegistry:
     __slots__ = ("_lock", "_live")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._live: dict[str, dict[AbortEvent, int]] = {}
 
     def register(self, request_id: str, abort_event: AbortEvent) -> None:
@@ -211,12 +211,13 @@ class _TrackedAsyncStream:
     the body iterator for the first time.
     """
 
-    __slots__ = ("_agen", "_request_id", "_abort_event", "_released", "_closed")
+    __slots__ = ("_agen", "_request_id", "_abort_event", "_on_close", "_released", "_closed")
 
-    def __init__(self, agen, request_id: str, abort_event: AbortEvent) -> None:
+    def __init__(self, agen, request_id: str, abort_event: AbortEvent, *, on_close=None) -> None:
         self._agen = agen
         self._request_id = request_id
         self._abort_event = abort_event
+        self._on_close = on_close
         self._released = False
         self._closed = False
         _registry.register(request_id, abort_event)
@@ -247,15 +248,20 @@ class _TrackedAsyncStream:
         try:
             await self._agen.aclose()
         finally:
+            if self._on_close is not None:
+                try:
+                    await self._on_close()
+                except Exception:
+                    pass
             self._release()
 
     def __del__(self) -> None:
         self._release()
 
 
-def tracked_stream(agen, request_id: str, abort_event: AbortEvent) -> _TrackedAsyncStream:
+def tracked_stream(agen, request_id: str, abort_event: AbortEvent, *, on_close=None) -> _TrackedAsyncStream:
     """Wrap a streaming body so it is registered from construction through close."""
-    return _TrackedAsyncStream(agen, request_id, abort_event)
+    return _TrackedAsyncStream(agen, request_id, abort_event, on_close=on_close)
 
 
 class RequestIdEchoMiddleware:

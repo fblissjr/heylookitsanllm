@@ -73,6 +73,19 @@ def _has_ane_text_assets(root: Path) -> bool:
     )
 
 
+def _entry_input_schemas(entry: dict) -> list[list]:
+    """Return inputSchema lists from a CoreML metadata entry (Multi-Function or single)."""
+    schemas: list[list] = []
+    fns = entry.get("functions")
+    if isinstance(fns, list) and fns:
+        for fn in fns:
+            if isinstance(fn, dict) and isinstance(fn.get("inputSchema"), list):
+                schemas.append(fn["inputSchema"])
+    if not schemas and isinstance(entry.get("inputSchema"), list):
+        schemas.append(entry["inputSchema"])
+    return schemas
+
+
 def _ane_text_max_tokens(root: Path) -> int:
     """Derive the max sequence length of ``EmbeddingGemma2TextANE`` from its compiled ``metadata.json``.
 
@@ -97,15 +110,7 @@ def _ane_text_max_tokens(root: Path) -> int:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            schemas: list[list] = []
-            fns = entry.get("functions")
-            if isinstance(fns, list) and fns:
-                for fn in fns:
-                    if isinstance(fn, dict) and isinstance(fn.get("inputSchema"), list):
-                        schemas.append(fn["inputSchema"])
-            if not schemas and isinstance(entry.get("inputSchema"), list):
-                schemas.append(entry["inputSchema"])
-            for schema in schemas:
+            for schema in _entry_input_schemas(entry):
                 for inp in schema:
                     if not isinstance(inp, dict) or inp.get("name") != "packed_input":
                         continue
@@ -153,30 +158,31 @@ def _ane_vision_token_buckets(root: Path) -> list[int]:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            for inp in entry.get("inputSchema") or ():
-                if not isinstance(inp, dict) or inp.get("name") != "pixels":
-                    continue
-                found_enum = False
-                enum_str = inp.get("enumeratedShapes")
-                if isinstance(enum_str, str):
-                    try:
-                        parsed = json.loads(enum_str)
-                        if isinstance(parsed, list):
-                            for s in parsed:
-                                if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
-                                    shapes.append((s[2], s[3]))
-                                    found_enum = True
-                    except ValueError:
-                        pass
-                if not found_enum:
-                    shape_str = inp.get("shape")
-                    if isinstance(shape_str, str):
+            for schema in _entry_input_schemas(entry):
+                for inp in schema:
+                    if not isinstance(inp, dict) or inp.get("name") != "pixels":
+                        continue
+                    found_enum = False
+                    enum_str = inp.get("enumeratedShapes")
+                    if isinstance(enum_str, str):
                         try:
-                            s = json.loads(shape_str)
-                            if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
-                                shapes.append((s[2], s[3]))
+                            parsed = json.loads(enum_str)
+                            if isinstance(parsed, list):
+                                for s in parsed:
+                                    if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
+                                        shapes.append((s[2], s[3]))
+                                        found_enum = True
                         except ValueError:
                             pass
+                    if not found_enum:
+                        shape_str = inp.get("shape")
+                        if isinstance(shape_str, str):
+                            try:
+                                s = json.loads(shape_str)
+                                if isinstance(s, list) and len(s) >= 4 and isinstance(s[2], int) and isinstance(s[3], int):
+                                    shapes.append((s[2], s[3]))
+                            except ValueError:
+                                pass
         tiers: set[int] = set()
         for h, w in shapes:
             toks = (h // 48) * (w // 48)

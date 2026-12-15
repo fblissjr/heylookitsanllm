@@ -14,7 +14,7 @@ invariant). Level-gated like everything else: at `off` nothing is recorded.
 
 import logging
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException
 
 from heylook_llm import observability
 
@@ -24,20 +24,43 @@ telemetry_router = APIRouter(prefix="/v1/telemetry", tags=["Telemetry"])
 
 _MAX_BATCH = 100
 _MAX_FIELD_CHARS = 2000
+_MAX_DEPTH = 4
+_MAX_LIST_ITEMS = 32
+_MAX_DICT_KEYS = 32
 # client-event severity -> spine verbosity gate. Shared with diagnostic_logger
 # via the spine so a new severity cannot be added to only one of them.
 _RESERVED = {"type", "level"}
 
 
+def _sanitize_value(v, *, depth: int = 0):
+    """Recursively bound strings and container sizes/depth."""
+    if isinstance(v, str):
+        return v[:_MAX_FIELD_CHARS] if len(v) > _MAX_FIELD_CHARS else v
+    if depth >= _MAX_DEPTH:
+        if isinstance(v, (dict, list, tuple)):
+            return str(v)[:_MAX_FIELD_CHARS]
+        return v
+    if isinstance(v, dict):
+        out = {}
+        for idx, (dk, dv) in enumerate(v.items()):
+            if idx >= _MAX_DICT_KEYS:
+                break
+            out[str(dk)[:128]] = _sanitize_value(dv, depth=depth + 1)
+        return out
+    if isinstance(v, (list, tuple)):
+        return [_sanitize_value(item, depth=depth + 1) for item in v[:_MAX_LIST_ITEMS]]
+    return v
+
+
 def _sanitize_fields(ev: dict) -> dict:
-    """Drop reserved keys; bound accidental large string fields (backstop)."""
+    """Drop reserved keys; bound accidental large string/container fields (backstop)."""
     out = {}
-    for k, v in ev.items():
+    for idx, (k, v) in enumerate(ev.items()):
         if k in _RESERVED:
             continue
-        if isinstance(v, str) and len(v) > _MAX_FIELD_CHARS:
-            v = v[:_MAX_FIELD_CHARS]
-        out[k] = v
+        if idx >= _MAX_DICT_KEYS:
+            break
+        out[k] = _sanitize_value(v, depth=0)
     return out
 
 
@@ -57,6 +80,11 @@ async def ingest_events(payload: dict = Body(...)):
         if not isinstance(ev, dict) or "type" not in ev:
             continue
         level = ev.get("level", "info")
+        if not isinstance(level, str):
+            raise HTTPException(
+                status_code=422,
+                detail="Telemetry event 'level' must be a string",
+            )
         fields = _sanitize_fields(ev)
         fields["level"] = level  # severity carried as a field
         observability.record_event(

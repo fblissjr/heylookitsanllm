@@ -380,12 +380,18 @@ class ModelImporter:
         """
         m = cls._SHARD_RE.search(f.name)
         if m is None:
-            return f.stat().st_size
+            try:
+                return f.stat().st_size
+            except OSError:
+                return 0
         prefix = f.name[: m.start()]
-        return sum(
-            s.stat().st_size
-            for s in f.parent.glob(f"{glob.escape(prefix)}-*-of-*.gguf")
-        )
+        total = 0
+        for s in f.parent.glob(f"{glob.escape(prefix)}-*-of-*.gguf"):
+            try:
+                total += s.stat().st_size
+            except OSError:
+                continue
+        return total
 
     def _pick_primary_gguf(self, path: Path) -> Optional[Path]:
         """The primary servable .gguf weight file, largest wins if several."""

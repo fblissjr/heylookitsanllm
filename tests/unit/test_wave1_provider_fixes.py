@@ -10,6 +10,7 @@ import pytest
 
 @pytest.mark.unit
 def test_probe_worker_ceilings_uses_parse_peer_list_without_name_error(monkeypatch):
+    pytest.importorskip("mlx.core")
     from heylook_llm.providers.common import mlx_pipeline as mp
 
     seen_addr: list[tuple[str, int]] = []
@@ -27,7 +28,7 @@ def test_probe_worker_ceilings_uses_parse_peer_list_without_name_error(monkeypat
 
 @pytest.mark.unit
 def test_install_rank0_step_coordinator_coordinates_second_instance_of_same_class(monkeypatch):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
     from heylook_llm.providers.common import mlx_pipeline as mp
 
     sent: list[list[int]] = []
@@ -174,7 +175,7 @@ def test_base_provider_embed_resolves_items_before_acquiring_gen_gate(monkeypatc
 
 @pytest.mark.unit
 def test_detach_for_cache_collects_arrays_from_cache_state():
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
     from heylook_llm.providers.common.prefix_cache import _collect_detach_arrays
 
     class _CacheObj:

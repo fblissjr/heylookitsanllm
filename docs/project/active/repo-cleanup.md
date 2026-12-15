@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 Parts 1–2 shipped in `v2.0.446`–`v2.0.447`; Wave 1 Part 3 next)
+- **Status:** Active (Wave 1 backend/provider/security complete in `v2.0.446`–`v2.0.450`; Wave 2 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -39,29 +39,29 @@ Done means:
 ### 1B. Backend Core, API, Store & Audio/CoreAI
 - [x] **Streaming `translate_stream` clobbers `stop_reason`** (`v2.0.446` — guarded in `messages_api.py:991`, unit test in `test_messages_api.py`).
 - [x] **`ModelRouter` lock-holding teardown, unsafe `clear_cache`, & `unload_model` leak** (`v2.0.446` — lock-free `_evict_foreign_providers`/`clear_cache`, busy check, `unload_model` via `_teardown_provider` + `_last_used_ts` cleanup, `memory.py` reasons).
-- [x] **Non-refcounted `RequestRegistry` streaming cancel 404 window & early-disconnect leak** (`v2.0.446` — refcounted `RequestRegistry` + eager `_TrackedAsyncStream` in `request_registry.py`, `messages_api.py`, unit tests in `test_request_registry.py`; `audio_api.py:584-702` streaming TTS guard remains for Wave 1 Part 2).
+- [x] **Non-refcounted `RequestRegistry` streaming cancel 404 window & early-disconnect leak** (`v2.0.446`, `v2.0.450` — refcounted `RequestRegistry` with `RLock` + eager `_TrackedAsyncStream(..., on_close=...)` in `request_registry.py`, `messages_api.py`, and `audio_api.py`, unit tests in `test_request_registry.py` & `test_wave1_part3_fixes.py`).
 - [x] **Python 3.12/3.13 import crashes masked by Python 3.14 PEP 649** (`v2.0.446` — `from __future__ import annotations` in `db.py` & `mlx_provider.py`, imported `Any` in `mlx_provider.py`).
 - [x] **`tool_calling` duplicate `system` message with `system_media`** (`v2.0.446` — appends text part to multimodal `system` list in `tool_calling.py`, unit test in `test_wave1_backend_fixes.py`).
 - [x] **`continue` mode wipes message media blocks & triggers blob GC** (`v2.0.446` — preserves non-text `content_blocks` in `conversation_generate_api.py:_persist_result`, unit test in `test_wave1_backend_fixes.py`).
-- [x] **`GGUFModelConfig` missing `unload_after_idle_seconds`** (`v2.0.446` — added to `GGUFModelConfig` in `config.py`, unit test in `test_wave1_backend_fixes.py`; sampler default range bounds remain for Wave 1 Part 2).
-- [x] **`ImageBlock`/`AudioBlock` blank payload & missing base64 `media_type`** (`v2.0.446` — rejected in `schema/content_blocks.py`, unit test in `test_messages_api.py`; `ToolResultBlock` `ImageBlock`/`is_error` remains for Wave 1 Part 2).
+- [x] **`GGUFModelConfig` missing `unload_after_idle_seconds` & sampler default bounds** (`v2.0.446`, `v2.0.450` — added `unload_after_idle_seconds` and `ChatRequest`-matching sampler bounds to `MLXModelConfig`/`GGUFModelConfig` in `config.py`, unit tests in `test_wave1_backend_fixes.py` & `test_wave1_part3_fixes.py`).
+- [x] **`ImageBlock`/`AudioBlock` validation & `ToolResultBlock` `ImageBlock`/`is_error`** (`v2.0.446`, `v2.0.450` — blank payload & base64 `ImageBlock` `media_type` rejected in `schema/content_blocks.py`; `AudioBlock` keeps advisory `media_type`; `ToolResultBlock` preserves `ImageBlock` + `is_error` in `schema/converters.py`, unit tests in `test_messages_api.py` & `test_wave1_part3_fixes.py`).
 - [x] **`capabilities.py` & `mlx_describe.py` ignore `chat_template_source`** (`v2.0.447` — threaded `source` through `_template_stamp` and `template_supports_{thinking,thinking_budget,tools}`, unit test in `test_wave1_provider_fixes.py`).
 - [x] **`DELETE /v1/admin/models/{id}` unloads before checking existence/read-only** (`v2.0.446` — `refuse_if_readonly` + `has_explicit_config` before unload in `admin_api.py`, contract test in `tests/contract/test_admin.py`).
 - [x] **`preset_api.py` snapshot endpoints key by raw `preset_id` instead of canonical `preset["id"]`** (`v2.0.446` — canonical `preset["id"]` across create/load/delete in `preset_api.py`).
 - [x] **`service_manager.py` macOS status checks `stderr` instead of `stdout`** (`v2.0.446` — checks `'"PID"' in result.stdout`, unit test in `test_wave1_backend_fixes.py`).
-- [ ] **`cli.py` & `preset_sync.py` metadata drops / false orphan prune** (`src/heylook_llm/cli.py:799-806, 1365-1375`, `preset_sync.py:403-450, 872-889`): preserve `prompt_mode`/`composition` in CLI updates, propagate all 4 fields in `_load_manifest_entries`, and honor `external_key` in `find_orphan_presets`.
-- [ ] **Audio/CoreAI worker & router hardening** (`src/heylook_llm/audio_worker.py:316, 866`, `audio_router.py:156-189, 432-646`, `coreai_router.py:300-327, 541, 742-780`, `audio_api.py:1040-1187`): preserve `seed` on ICL cache miss, bound `_early_cancels`, clean up `mkdtemp` on `Popen` failure, guard `json.loads` -> `AudioWorkerError(502/503)`, lock/drain in `CoreAIRouter.unload_model`, sync `VoiceRegistry` in `finally` & unlink orphaned WAV on DB error, use `{model:path}` on `/voices/{model}/{name}`.
+- [x] **`cli.py` & `preset_sync.py` metadata drops / false orphan prune** (`v2.0.450` — preserved `prompt_mode`/`composition`/`tags`/`external_key` in CLI `sync`/`cartridge`, propagated all 5 metadata fields in `_load_manifest_entries`, and honored `external_key` in `find_orphan_presets`, unit test in `test_wave1_part3_fixes.py`).
+- [x] **Audio/CoreAI worker & router hardening** (`v2.0.450` — preserved `seed` on ICL cache-key miss, bounded `_early_cancels`, cleaned up `mkdtemp` on `Popen` failure, guarded `json.loads` -> `AudioWorkerError(502)`, locked/drained `CoreAIRouter.unload_model`, synced `VoiceRegistry` in `finally` & unlinked orphaned WAV on DB error, used `{model:path}` on `/voices/{model}/{name}`, unit tests in `test_wave1_part3_fixes.py`).
 - [x] **`loom_api.py` hardening (`v2.0.444`)** (`v2.0.446` — `include_in_schema=False`, `"Frontend"` OpenAPI tag, URI-escaped `_connect_ro` + `busy_timeout`, narrow `"no such table"` handling, 256-char `title` cap, startup summary in `storage_api.py`, unit tests in `test_loom_api.py`).
-- [ ] **Secondary backend hardening:**
-  - `schema/messages.py:360-402`: add retired-field guard to `CacheWarmRequest`.
-  - `chat_template_files.py:375`: use `tempfile.mkstemp` instead of `.tmp.<pid>`.
-  - `model_ops_api.py:278, 326`: route MLX `warm` / `warm_vision` through `run_on_pinned_worker`.
-  - `embedding_models.py:156`: support Multi-Function `functions[*].inputSchema` in `_ane_vision_token_buckets`.
-  - `applets/anatomy_api.py:168, 302, 588`: lock residency check before `generation_active()`, fix `include_tokens=False` ETag shortcut, avoid deep-copying `tokens` before discarding.
-  - `ram_fit.py:222, 367-420` & `model_importer.py:386`: use `_shard_set_members(primary)` and guard `.stat()` with `OSError`.
-  - `telemetry_api.py:32-65`: validate `isinstance(level, str)` (422) and recursively bound nested containers.
-  - `conversation_generate_api.py:909, 1170` & `audio_api.py:533`: map `ValidationError` -> 400 in `preview_prompt`; track fire-and-forget tasks in a strong reference set.
-  - `monitoring_api.py:52, 251`, `conversation_api.py:60, 98, 268`, `db.py:279, 309`, `streaming_utils.py:323`: fix `_metrics_collector` router pinning & sync `clear_cache` mutable default; fix `conversation_api` mutable default, `role` validation, and 404 on `DELETE ?after=`; write sanitized `media_type` in `_externalize_media` & handle `video` `frames[]`; use `asyncio.get_running_loop()`.
+- [x] **Secondary backend hardening (`v2.0.450`):**
+  - `schema/messages.py`: shared retired/misspelled field guard wired onto `CacheWarmRequest`.
+  - `chat_template_files.py`: `tempfile.mkstemp` atomic write.
+  - `model_ops_api.py`: routed MLX `warm` / `warm_vision` through `run_on_pinned_worker`.
+  - `embedding_models.py`: Multi-Function `functions[*].inputSchema` support in `_ane_vision_token_buckets`.
+  - `applets/anatomy_api.py`: locked residency check before `generation_active()`, fixed `include_tokens=false` 304 ETag, removed `deepcopy` in `strip_run_tokens`.
+  - `ram_fit.py` & `model_importer.py`: `_shard_set_members(primary)` + `OSError`-safe `.stat()`.
+  - `telemetry_api.py`: string `level` validation (422) + recursive container/string bounds.
+  - `conversation_generate_api.py` & `audio_api.py`: `ValidationError` -> 400 in `preview_prompt` (`v2.0.446`) + strong `_BG_TASKS` tracking (`v2.0.450`).
+  - `monitoring_api.py`, `conversation_api.py`, `db.py`, `streaming_utils.py`: router-aware `_metrics_collector`, off-loop `clear_caches` without mutable default, `MessageCreate.role` validation & 404 on `DELETE ?after=`, sanitized `media_type` & `video` `frames[]` externalization/clone/wire-build, `asyncio.get_running_loop()`.
 
 ### 1C. Providers, Distributed Pipeline & Cartridges
 - [x] **`mlx_pipeline.py` 3 high-severity bugs** (`v2.0.447` — `parse_peer_list` in `probe_worker_ceilings`, `lookup_exact_cache` binding in `install_rank0_apc_sync`, per-instance `install_rank0_step_coordinator`, full reset in `_sync_worker_cache_offset`, `atexit` temp ring cleanup, unit tests in `test_mlx_pipeline.py` & `test_wave1_provider_fixes.py`).
@@ -79,7 +79,7 @@ Done means:
 - [ ] **Nested `<dialog>` Escape & Switcher `Enter` trap** (`frontend/core/drawer.js:92-97, 155`, `frontend/core/switcher.js:325-330`): don't close Settings Drawer on Escape while a child `<dialog open>` is open; use `document.activeElement?.blur?.()`; don't hijack `Enter` on Switcher footer buttons/links.
 - [ ] **`v2.0.444` regressions:**
   - `frontend/applets/loom/canvas.js:167-261`: fix ghost `activePointers` on uncaptured `.loom-cnode` drag (capture or window `pointerup`/`lostpointercapture`).
-  - `frontend/js/preset-bar.js:562-612, 784, 829`: don't wipe active preset stack with `writeStackIds([saved.id])` on partial-role saves; disable `createBtn` while saving; randomize `preset-picker-title` ID.
+  - `frontend/js/preset-bar.js:649, 832, 877, 1005`: don't wipe active preset stack with `writeStackIds([saved.id])` on partial-role saves; disable `createBtn` while saving; randomize `preset-picker-title` ID.
   - `frontend/applets/loom/index.js:1789, 2114-2240, 2482-2526`: prevent stacking `beforetoggle` listeners on detached buttons; guard `startFork` against double-launch; add revision/sequence guards to `saveCurrentWeave` & `openSavedWeave`.
   - `frontend/applets/chat/thread.js:711-777`: check `e.touches.length === 0` in `onTouchEnd` and reset `scrollTouchActive` on conversation switch/suspend.
 - [ ] **Loom, Audio, Chat & Stream edge cases:**

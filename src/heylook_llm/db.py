@@ -309,11 +309,56 @@ def _externalize_media(conn, conv_id: str, blocks: list[dict], now: str) -> list
             new_src = {
                 "type": "url",
                 "url": f"/v1/conversations/{conv_id}/media/{media_id}",
-                "media_type": src.get("media_type"),
+                "media_type": media_type,
                 "media_id": media_id,
             }
             if b["type"] == "video" and src.get("fps") is not None:
                 new_src["fps"] = src["fps"]
+            b["source"] = new_src
+        elif b.get("type") == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
+            new_frames = []
+            for frame in src["frames"]:
+                if not isinstance(frame, dict):
+                    new_frames.append(frame)
+                    continue
+                if frame.get("data"):
+                    try:
+                        raw = base64.b64decode(frame["data"])
+                    except Exception:
+                        raise ValueError("video frame carries invalid base64 data")
+                    media_id = hashlib.sha256(raw).hexdigest()
+                    raw_type = (frame.get("media_type") or "image/jpeg").split(";", 1)[0].strip().lower()
+                    if not raw_type.startswith("image/") or "svg" in raw_type or "xml" in raw_type:
+                        media_type = "application/octet-stream"
+                    else:
+                        media_type = raw_type
+                    conn.execute(
+                        "INSERT OR IGNORE INTO media_blobs (conversation_id, id, media_type, data, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (conv_id, media_id, media_type, raw, now),
+                    )
+                    new_frames.append({
+                        "type": "url",
+                        "url": f"/v1/conversations/{conv_id}/media/{media_id}",
+                        "media_type": media_type,
+                        "media_id": media_id,
+                    })
+                elif frame.get("media_id"):
+                    exists = conn.execute(
+                        "SELECT 1 FROM media_blobs WHERE conversation_id = ? AND id = ?",
+                        (conv_id, frame["media_id"]),
+                    ).fetchone()
+                    if not exists:
+                        f_copy = dict(frame)
+                        f_copy.pop("media_id", None)
+                        new_frames.append(f_copy)
+                    else:
+                        new_frames.append(frame)
+                else:
+                    new_frames.append(frame)
+            b = dict(b)
+            new_src = dict(src)
+            new_src["frames"] = new_frames
             b["source"] = new_src
         elif src.get("type") == "url" and src.get("media_id"):
             exists = conn.execute(
@@ -1226,6 +1271,21 @@ async def clone_conversation(
                         b_copy["source"] = src_copy
                         rewritten_blocks.append(b_copy)
                         continue
+                    if b.get("type") == "video" and isinstance(src, dict) and src.get("type") == "frames" and isinstance(src.get("frames"), list):
+                        b_copy = dict(b)
+                        src_copy = dict(src)
+                        rw_frames = []
+                        for frame in src["frames"]:
+                            if isinstance(frame, dict) and isinstance(frame.get("url"), str) and old_url_prefix in frame["url"]:
+                                f_copy = dict(frame)
+                                f_copy["url"] = frame["url"].replace(old_url_prefix, new_url_prefix)
+                                rw_frames.append(f_copy)
+                            else:
+                                rw_frames.append(frame)
+                        src_copy["frames"] = rw_frames
+                        b_copy["source"] = src_copy
+                        rewritten_blocks.append(b_copy)
+                        continue
                 rewritten_blocks.append(b)
 
             blocks_json = json_codec.dumps(rewritten_blocks)
@@ -1381,10 +1441,12 @@ async def truncate_messages_after(
     db: Store,
     conv_id: str,
     after_position: int,
-) -> int:
-    """Delete all messages with position > after_position. Returns count deleted."""
+) -> int | None:
+    """Delete all messages with position > after_position. Returns count deleted, or None if conversation missing."""
     now = _now_iso()
     def op(conn):
+        if conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conv_id,)).fetchone() is None:
+            return None
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND position > ?",
             (conv_id, after_position),

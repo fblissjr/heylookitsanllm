@@ -2719,7 +2719,7 @@ class MLXProvider(BaseProvider):
 
     def import_prefix_snapshot(self, snap_path: Path | str) -> Dict[str, Any]:
         """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
-        if self.model is None or self._apc is None:
+        if getattr(self, "model", None) is None or self._apc is None:
             raise KeyError("prefix snapshot import: model or APC store not initialized")
         import hashlib
         from .common import b1_runner, prefix_cache
@@ -2762,6 +2762,16 @@ class MLXProvider(BaseProvider):
         empty vision feature cache. (Until 2026-09-24 the vision features
         survived a clear, so a "cold" image check after one still skipped the
         vision tower.)"""
+        if getattr(self, "active_generations", 0) > 0:
+            logging.warning(f"Skipping clear_cache for {self.model_id}: generation active")
+            return False
+        gate = getattr(self, "_gen_gate", None)
+        acquired = False
+        if gate is not None:
+            if not gate.try_acquire():
+                logging.warning(f"Skipping clear_cache for {self.model_id}: generation gate busy")
+                return False
+            acquired = True
         try:
             if self._apc is not None:
                 self._apc = vlm_engine.make_apc_manager()
@@ -2779,6 +2789,9 @@ class MLXProvider(BaseProvider):
         except Exception as e:
             logging.warning(f"Failed to clear cache for {self.model_id}: {e}")
             return False
+        finally:
+            if acquired and gate is not None:
+                gate.release()
 
     def unload(self, *, drain: bool = True):
         """Cleanup with cache clearing and performance logging.

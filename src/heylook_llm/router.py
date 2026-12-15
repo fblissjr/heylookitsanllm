@@ -580,7 +580,8 @@ class ModelRouter:
                         # max_loaded_models is a count and at 2 would admit an
                         # MLX + gguf pair. See _evict_foreign_providers for why
                         # that pair specifically is unsafe.
-                        self._evict_foreign_providers(model_config.provider)
+                        if self._evict_foreign_providers(model_config.provider):
+                            continue
                         # A foreign load already in flight cannot be evicted --
                         # it owns no provider object yet. Wait for it to publish
                         # (then it is evictable) rather than racing it.

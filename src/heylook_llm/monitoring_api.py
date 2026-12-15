@@ -17,7 +17,7 @@ from heylook_llm.config import (
 )
 from heylook_llm.perf_collector import get_perf_collector
 from heylook_llm.router import ModelRouter
-from heylook_llm.streaming_utils import is_worker_stalled
+from heylook_llm.streaming_utils import is_worker_stalled, run_on_pinned_worker
 from heylook_llm.system_metrics import SystemMetricsCollector
 
 monitoring_router = APIRouter(tags=["Monitoring"])
@@ -52,10 +52,10 @@ _metrics_collector_lock = threading.Lock()
 def get_metrics_collector(router: ModelRouter) -> SystemMetricsCollector:
     """Get or create the system metrics collector (thread-safe)."""
     global _metrics_collector
-    if _metrics_collector is None:
+    if _metrics_collector is None or _metrics_collector.router is not router:
         with _metrics_collector_lock:
             # Double-check after acquiring lock
-            if _metrics_collector is None:
+            if _metrics_collector is None or _metrics_collector.router is not router:
                 _metrics_collector = SystemMetricsCollector(router, cache_ttl_seconds=30.0)
     return _metrics_collector
 
@@ -248,17 +248,24 @@ Clear prompt caches for a specific model or all models.
     response_model=CacheClearResponse,
     response_description="Number of caches cleared",
 )
-async def clear_caches(request: Request, body: CacheClearRequest = Body(default=CacheClearRequest())):
+async def clear_caches(request: Request, body: CacheClearRequest | None = Body(default=None)):
     """Clear the prefix cache of one loaded model, or of every loaded model.
     Each provider owns its cache (MLX: mlx-vlm's prefix cache per model), so
     this asks the providers; a model that is not loaded has no cache."""
     router: ModelRouter = request.app.state.router_instance
     loaded = router.get_loaded_models()
-    targets = [body.model] if body.model else list(loaded)
+    target_model = body.model if body is not None else None
+    targets = [target_model] if target_model else list(loaded)
     count = 0
     for model_id in targets:
         provider = loaded.get(model_id)
         clear = getattr(provider, "clear_cache", None)
-        if clear is not None and clear():
+        if clear is None:
+            continue
+        if hasattr(provider, "_apc"):
+            cleared = await run_on_pinned_worker(clear)
+        else:
+            cleared = await asyncio.to_thread(clear)
+        if cleared:
             count += 1
     return CacheClearResponse(deleted_count=count)
