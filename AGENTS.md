@@ -44,6 +44,7 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 
 - Set up: `uv sync` (dev tooling included). Serve: `heylookllm --log-level INFO` (API and UI on :8000). Isolated server for live checks: the `dev-server` skill (`scripts/dev_server.sh`).
 - Backend suite: `uv run pytest tests/unit/ tests/contract/ -v`.
+- Syntax & static lint: `.venv/bin/python scripts/syntax_check.py` (AST syntax + `ruff` `F401`/`F821`/`F841` across `src/heylook_llm/`).
 - Browser checks (opt-in, unsandboxed, no dependencies): `cd tests/e2e && node run.mjs`. It starts its own isolated server and drives system Chrome over the DevTools protocol.
 - Eval bank, against a running server: `uv run python tests/eval/run.py --server <url> --models <ids>`.
 - Live smoke, against a running server: `tests/smoke/` (see [tests/README.md](./tests/README.md)).
@@ -100,3 +101,4 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 - Sandboxed `curl` cannot reach localhost; probe with `uv run python` and urllib.
 - Never launch the server piped to `head` (SIGPIPE wedges it); redirect to a file.
 - To verify a change is schema-neutral, export `app.openapi()` from a HEAD~1 worktree and byte-compare.
+- Never prefix `git commit` with `GIT_CONFIG_GLOBAL=/dev/null` (use it only on read-only sandboxed `git` commands); suppressing global config falls back to the machine hostname email unless repo-local `user.email` is set.

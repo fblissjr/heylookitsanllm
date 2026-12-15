@@ -9,7 +9,6 @@ pipeline-parallel workers, and ``HEYLOOK_B1_RUNNER=0``.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import logging
 import os
 import time
@@ -17,7 +16,7 @@ from typing import Any, Generator, Iterable, Optional
 
 import mlx.core as mx
 
-from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
+from ..base import GenerationChunk, InvalidGenerationRequest, SpecReport
 from .dflash_runtime import (
     DFlashPrefiller,
     DFlashSession,

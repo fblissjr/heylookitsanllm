@@ -395,6 +395,96 @@ class TestOwnedGemma4Runtime:
         assert calls == 1
         assert mx.array_equal(toks_up, toks_bd).item()
 
+    def test_bind_gemma4_drafter_honors_greedy_and_seeded_rng_when_masked_embedding_absent(self):
+        import copy
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx_vlm.speculative.drafters.gemma4_assistant.config import (
+            Gemma4AssistantConfig,
+        )
+        from mlx_vlm.speculative.drafters.gemma4_assistant.gemma4_assistant import (
+            Gemma4AssistantDraftModel,
+        )
+        from heylook_llm.providers.common import samplers
+        from heylook_llm.providers.common.gemma4_runtime import bind_gemma4_drafter
+
+        mx.random.seed(9)
+        text_cfg = self._tiny_config(
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            num_global_key_value_heads=1,
+            head_dim=8,
+            global_head_dim=8,
+            sliding_window=8,
+            vocab_size=32,
+            num_kv_shared_layers=2,
+            tie_word_embeddings=True,
+        )
+        d_cfg = Gemma4AssistantConfig(
+            backbone_hidden_size=16,
+            text_config=text_cfg,
+            tie_word_embeddings=True,
+            use_ordered_embeddings=False,
+        )
+        target_embed = nn.Embedding(32, 16)
+        target = type(
+            "Target",
+            (),
+            {
+                "language_model": type(
+                    "LM",
+                    (),
+                    {
+                        "config": text_cfg,
+                        "model": type(
+                            "M", (), {"embed_tokens": target_embed, "embed_scale": 1.0}
+                        )(),
+                    },
+                )()
+            },
+        )()
+
+        d_up = Gemma4AssistantDraftModel(d_cfg).bind(target)
+        d_bd = copy.deepcopy(d_up)
+        assert bind_gemma4_drafter(d_bd) is True
+
+        d_copy = copy.copy(d_bd)
+        d_copy.reset(target)
+        assert d_copy.masked_embedding is None
+        shared_kv = {
+            "sliding_attention": (mx.random.normal((1, 1, 6, 8)), mx.random.normal((1, 1, 6, 8))),
+            "full_attention": (mx.random.normal((1, 1, 6, 8)), mx.random.normal((1, 1, 6, 8))),
+        }
+        d_up.set_shared_kv(shared_kv, kv_offset=6, position=5, kv_valid_len=6)
+        d_copy.set_shared_kv(shared_kv, kv_offset=6, position=5, kv_valid_len=6)
+        hidden = mx.random.normal((1, 1, 16))
+
+        # 1. greedy=True must honor argmax even when passed a stochastic sampler with _heylook_spec_probs.
+        s_stoch, _ = samplers.build({"temperature": 0.9, "top_p": 0.9, "top_k": 5})
+        assert callable(getattr(s_stoch, "_heylook_spec_probs", None))
+        toks_up = d_up.draft_block(
+            3, hidden, None, 5, lambda logits: mx.argmax(logits, axis=-1), greedy=True
+        )
+        toks_bd = d_copy.draft_block(3, hidden, None, 5, s_stoch, greedy=True)
+        mx.eval(toks_up, toks_bd)
+        assert mx.array_equal(toks_up, toks_bd).item()
+        assert getattr(s_stoch, "_heylook_pending_draft", None) is None
+
+        # 2. greedy=False with seeded RequestRNG must be repeatable and attach _heylook_pending_draft.
+        s1, _ = samplers.build({"temperature": 0.9, "top_p": 0.9, "top_k": 5, "seed": 42})
+        s2, _ = samplers.build({"temperature": 0.9, "top_p": 0.9, "top_k": 5, "seed": 42})
+        toks1 = d_copy.draft_block(3, hidden, None, 5, s1, greedy=False)
+        toks2 = d_copy.draft_block(3, hidden, None, 5, s2, greedy=False)
+        mx.eval(toks1, toks2)
+        assert mx.array_equal(toks1, toks2).item()
+        pending1 = getattr(s1, "_heylook_pending_draft", None)
+        pending2 = getattr(s2, "_heylook_pending_draft", None)
+        assert pending1 is not None and tuple(pending1[0].shape) == (1, 4)
+        assert pending2 is not None and tuple(pending2[0].shape) == (1, 4)
+
     def test_fast_b1_rotating_transaction_matches_upstream(self):
         import copy
         import mlx.core as mx

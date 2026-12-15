@@ -46,7 +46,7 @@ from .db import (
 from .observability import record_event
 from .perf_collector import AudioEvent, get_perf_collector
 from .providers.abort import AbortEvent
-from .request_registry import get_request_registry, resolve_request_id, track_request, tracked_stream
+from .request_registry import resolve_request_id, track_request, tracked_stream
 from .utils import _download_remote_media
 from .voice_store import (
     VoiceRegistry,

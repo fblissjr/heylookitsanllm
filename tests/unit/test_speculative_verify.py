@@ -149,3 +149,93 @@ def test_verify_speculative_round_greedy_leviathan_penalties_and_block_verify():
     )
     assert acc_none == 2
     assert toks_none == [1, 2, 3]
+
+
+@pytest.mark.unit
+def test_dflash_session_seeded_draft_and_penalty_walk(monkeypatch):
+    """DFlashSession._draft_block and _walk route through speculative_verify
+    with seeded RequestRNG repeatability and gen_history=None penalty safety."""
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.providers.common import dflash_runtime, samplers
+
+    fixed_draft_logits = mx.array(
+        [
+            [
+                [1.8, 1.5, 0.9, 0.2, -0.5, -1.0, -1.5, -2.0],
+                [0.4, 2.0, 1.6, 0.3, -0.4, -0.9, -1.4, -2.0],
+                [0.1, 0.5, 2.1, 1.7, -0.2, -0.8, -1.3, -2.0],
+            ]
+        ],
+        dtype=mx.float32,
+    )
+
+    class _FakeDFlash:
+        config = SimpleNamespace(block_size=4, mask_token_id=0)
+        candidate_selector = None
+
+        def _logits(self, h):
+            return fixed_draft_logits[:, : int(h.shape[1]), :]
+
+    monkeypatch.setattr(
+        dflash_runtime,
+        "_dflash_draft_hidden",
+        lambda draft, inputs, draft_cache, use_conv_kernel=True: mx.zeros(
+            (1, int(inputs.shape[1]), 4), dtype=mx.float32
+        ),
+    )
+
+    def _make_session(sampler, *, greedy=False, penalty_processors=None, gen_history=None):
+        cache = [KVCache()]
+        cache[0].offset = 4
+        draft = _FakeDFlash()
+        prefiller = SimpleNamespace(draft=draft, draft_cache=[], target_layer_ids=[0])
+        return dflash_runtime.DFlashSession(
+            model=SimpleNamespace(),
+            draft=draft,
+            prefiller=prefiller,
+            prompt_cache=cache,
+            first_token=1,
+            sampler=sampler,
+            token_dtype=mx.int32,
+            block_size=4,
+            greedy=greedy,
+            penalty_processors=penalty_processors,
+            gen_history=gen_history,
+        )
+
+    # 1. Seeded RequestRNG draft sampling is byte-identical across two sessions.
+    s1, _ = samplers.build({"temperature": 0.9, "top_p": 0.9, "top_k": 4, "seed": 77})
+    s2, _ = samplers.build({"temperature": 0.9, "top_p": 0.9, "top_k": 4, "seed": 77})
+    sess1 = _make_session(s1, greedy=False)
+    sess2 = _make_session(s2, greedy=False)
+    toks1, q1 = sess1._draft_block(1, 4)
+    toks2, q2 = sess2._draft_block(1, 4)
+    mx.eval(toks1, toks2)
+    assert mx.array_equal(toks1, toks2).item()
+    assert tuple(toks1.shape) == (1, 3)
+    assert q1 is not None and q2 is not None
+
+    # 2. _walk applies stateless penalties with gen_history and skips cleanly on gen_history=None.
+    target_logits = mx.array(
+        [
+            [[-5.0, 5.0, 4.2, -5.0, -5.0, -5.0, -5.0, -5.0]],
+            [[-5.0, -5.0, 5.0, 4.2, -5.0, -5.0, -5.0, -5.0]],
+            [[-5.0, -5.0, -5.0, 5.0, 4.2, -5.0, -5.0, -5.0]],
+            [[-5.0, -5.0, -5.0, -5.0, 5.0, 1.0, -5.0, -5.0]],
+        ],
+        dtype=mx.float32,
+    ).reshape(1, 4, 8)
+    proposals = mx.array([[2, 3, 0]], dtype=mx.int32)
+    s_pen, procs = samplers.build({"temperature": 0.0, "presence_penalty": 2.0})
+    sess_pen = _make_session(s_pen, greedy=True, penalty_processors=procs, gen_history=[1])
+    assert sess_pen._walk(target_logits, None, proposals, None, budget=8, base_position=4) == (
+        2,
+        [2, 3, 4],
+    )
+    sess_none = _make_session(s_pen, greedy=True, penalty_processors=procs, gen_history=None)
+    assert sess_none._walk(target_logits, None, proposals, None, budget=8, base_position=4) == (
+        0,
+        [1],
+    )

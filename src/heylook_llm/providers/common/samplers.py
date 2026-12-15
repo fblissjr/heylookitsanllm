@@ -32,7 +32,6 @@ from .fast_sampling import (
     RequestRNG,
     apply_min_p_logspace,
     apply_top_p_dense,
-    fast_top_k_indices,
     fused_topk_logprobs,
     nucleus_support,
     nucleus_support_eligible,

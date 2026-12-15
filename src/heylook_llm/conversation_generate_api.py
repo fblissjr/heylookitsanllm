@@ -53,14 +53,13 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from starlette.background import BackgroundTask
 
 from heylook_llm import db
-from heylook_llm.capabilities import config_dict, effective_capabilities
+from heylook_llm.capabilities import effective_capabilities
 from heylook_llm.providers.contract import thinking_controls
 from heylook_llm.thinking_controls import check_depth
 from heylook_llm.config import ChatMessage, ChatRequest
 from heylook_llm.db import get_db as _get_db
 from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, translate_stream
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES, truncate as truncate_at_stop
-from heylook_llm.schema.converters import to_stop_reason
 from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS
 from heylook_llm import json_codec
 from heylook_llm.perf_collector import (
@@ -72,7 +71,7 @@ from heylook_llm.perf_collector import (
     message_stats,
 )
 from heylook_llm.providers.abort import AbortEvent
-from heylook_llm.providers.base import GenerationFailed, InvalidGenerationRequest
+from heylook_llm.providers.base import InvalidGenerationRequest
 from heylook_llm.busy_response import model_busy_response
 from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm.reasoning_parser import (

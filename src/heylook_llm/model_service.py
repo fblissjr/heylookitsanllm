@@ -15,7 +15,7 @@ import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 import tomli_w  # type: ignore[import-untyped]
 

@@ -7,7 +7,6 @@ subcommands and ``tests/unit/test_mlx_overlay.py`` stay zero-MLX.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from pathlib import Path
 import shutil
 import subprocess

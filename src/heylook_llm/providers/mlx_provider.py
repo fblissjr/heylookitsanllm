@@ -4,7 +4,6 @@ from __future__ import annotations
 import gc
 import logging
 import json
-import threading
 import time
 from pathlib import Path
 from typing import Any, Generator, Dict, List, Optional, Tuple
@@ -17,11 +16,11 @@ from mlx_vlm.prompt_utils import apply_chat_template as mlx_vlm_apply_chat_templ
 
 from ..config import ChatRequest, ModelMetrics, MLX_RUNTIME_DEFAULT_FIELDS
 from .abort import AbortEvent
-from .base import BaseProvider, CacheReport, DecodingReport, GenerationChunk, GenerationFailed, InvalidGenerationRequest, SamplingReport
+from .base import BaseProvider, GenerationChunk, GenerationFailed, InvalidGenerationRequest, SamplingReport
 # Layer-1 sampler floor -- provider-shared, defined in heylook_llm.samplers
 # (the llama-server provider applies the same floor).
 from ..capabilities import model_context_length
-from ..samplers import GLOBAL_SAMPLER_FLOOR, load_vendor_sampling, resolve_effective_sampling_trace
+from ..samplers import load_vendor_sampling, resolve_effective_sampling_trace
 from ..thinking_controls import detect as detect_thinking
 from .common.samplers import build as build_sampler
 from .common.gemma4_runtime import bind_gemma4_drafter, bind_gemma4_runtime
@@ -34,7 +33,6 @@ from .common import mlx_vlm_patches, vlm_engine
 from .common.batch_vision import BatchVisionProcessor
 from .common.vision_feature_cache import (
     VisionFeatureCache,
-    image_content_key,
     per_image_content_keys,
 )
 from .common.loader_routing import (

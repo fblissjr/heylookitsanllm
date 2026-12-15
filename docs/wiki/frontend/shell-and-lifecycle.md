@@ -134,7 +134,7 @@ This page maps what every applet stands on: the document and how it is served, t
 
 | Target | Mapped in |
 |---|---|
-| Chat applet (`applets/chat/*`), system prompt, preset bar, settings panel | [chat-documents.md](chat-documents.md), [chat-generation.md](chat-generation.md), [chat-messages.md](chat-messages.md), [chat-model-and-settings.md](chat-model-and-settings.md), [chat-attachments.md](chat-attachments.md) |
+| Chat applet (`applets/chat/*`), system prompt, preset bar, settings panel | [chat.md](chat.md) |
 | Models applet & config editor (`applets/models/index.js`, `js/model-config.js`) | [models-and-config.md](models-and-config.md) |
 | Presets & Perf applets (`applets/presets/index.js`, `applets/perf/index.js`) | [presets-and-perf.md](presets-and-perf.md) |
 | Embeddings applet (`applets/embeddings/index.js`, `js/embed-kit.js`) | [embeddings.md](embeddings.md) |

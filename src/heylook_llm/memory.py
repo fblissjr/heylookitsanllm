@@ -22,7 +22,6 @@ All writes are best-effort: a failed append logs a warning but never raises.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import threading

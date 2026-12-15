@@ -9,7 +9,6 @@ and lossless non-greedy block verification (Sun et al., arXiv:2403.10444).
 from __future__ import annotations
 
 from copy import copy
-import inspect
 import logging
 import os
 import time
@@ -22,10 +21,8 @@ from .speculative_verify import (
     sample_draft_from_logits,
     verify_speculative_round,
 )
-from .samplers import (
-    SparseDraftProbs,
-    fast_top_k_indices,
-)
+from .fast_sampling import fast_top_k_indices
+from .samplers import SparseDraftProbs
 from .speculative_session import (
     MTPBlockSizer,
     SpeculativeStepResult,

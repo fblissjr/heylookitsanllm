@@ -16,7 +16,6 @@ presets (``/v1/presets``). Wire contract: docs/api_contract.md.
 from collections import deque
 import json
 import logging
-import os
 from pathlib import Path
 import threading
 from typing import Literal
