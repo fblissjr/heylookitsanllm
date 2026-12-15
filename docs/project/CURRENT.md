@@ -20,7 +20,6 @@ Parallel sessions (e.g., frontend refactoring) add their own `docs/project/activ
 - **v4 applet shell, composable presets & Loom Track 2 are live (`v2.0.406`–`v2.0.444`):** all 8 applets run natively on `createApplet`, server-first `/v1/presets/{sync,resolve}` and composable `applied_preset_ids` are live, and Loom has opt-in SQLite persistence (`data/loom.db`) + pinch-to-zoom canvas.
 - **Active cleanup & bug-fix backlog:** see [active/repo-cleanup.md](./active/repo-cleanup.md) (5 waves from the 2026-12-15 repo-wide sweep; Waves 1, 2A–2D-core, and 4 complete; Wave 3 deduplication & Wave 5 test hardening next, with `api_contract.md` split/plugin sync queued after `preset-schema-and-receipts`).
 - **Smoke coverage gap (`mlx-text` thinking depth):** all four smoke arms (`mlx-text`, `mlx-vision`, `gguf`, `audio`) passed at `v2.0.444` (`108/108`, 5 skipped). Still uncovered: thinking depth on `mlx-text` (no text-only MLX model offering `reasoning_effort` is registered locally).
-- **Deferred host check:** `tailscale serve` `X-Forwarded-For` live verification is deferred until Tailscale is running.
 
 ## Verification state
 

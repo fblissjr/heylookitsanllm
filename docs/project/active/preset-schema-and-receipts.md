@@ -54,7 +54,7 @@ Done means:
 
 ## Wave 4 — Owner-Driven Follow-Ups
 
-- [ ] Real iPhone 17 Pro (iOS 27.3 WebKit Safari) daily usage pass on Chat, Presets, and `#/perf`.
+- [ ] Spot-check today's `v2.0.444`–`v2.0.458` additions (streaming scroll-up detach, 4-slot Recipe Card, 1-tap sampling receipt) on iPhone 17 Pro iOS 27.3 WebKit Safari (initial real-device pass completed 2026-12-14).
 - [ ] Backed-up local `data/conversations.db` preset curation (once Open Decision 1 is confirmed).
 - [ ] Optional: measure long-base `Base + Add-on` prefill via `scripts/perf_ab.py` before considering boundary snapshots; optional `scripts/onboard_model.py`.
 
