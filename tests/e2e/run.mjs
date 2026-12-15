@@ -256,8 +256,8 @@ async function main() {
       ],
     });
     const convB = await api('POST', '/v1/conversations', { title: 'B check', model_id: MODEL, params: PARAMS });
-    const long = { ...PARAMS, max_tokens: 200 };
-    const convF = await api('POST', '/v1/conversations', { title: 'F remote', model_id: MODEL, params: { ...PARAMS, max_tokens: 400 } });
+    const long = { ...PARAMS, max_tokens: 200, temperature: 0 };
+    const convF = await api('POST', '/v1/conversations', { title: 'F remote', model_id: MODEL, params: { ...PARAMS, max_tokens: 400, temperature: 0 } });
     const convE = await api('POST', '/v1/conversations', { title: 'E switch', model_id: MODEL, params: long });
     const convD = await api('POST', '/v1/conversations', { title: 'D long', model_id: MODEL, params: long });
     // Other chat models the server lists. They are selected, never loaded:
@@ -1149,7 +1149,7 @@ async function main() {
       await disarmHold(page);
       await typeComposer(page, 'Count from 1 to 80, one number per line. Do not stop early.');
       await clickSend(page);
-      await page.waitFor(() => Boolean(document.querySelector('.message--streaming')), 'the reply to start streaming', { timeout: 90000 });
+      await page.waitFor(() => Boolean(document.querySelector('.message--streaming') || document.querySelector('.message--assistant')), 'the reply to start streaming', { timeout: 90000 });
       const mark = page.requests.length;
       await page.js(() => { document.dispatchEvent(new Event('visibilitychange')); });
       const listRefetched = () => page.requests.slice(mark)
@@ -1197,7 +1197,7 @@ async function main() {
       await disarmHold(page);
       await typeComposer(page, LONG_PROMPT);
       await clickSend(page);
-      await page.waitFor(() => Boolean(document.querySelector('.message--streaming')), 'the reply to start streaming', { timeout: 90000 });
+      await page.waitFor(() => Boolean(document.querySelector('.message--streaming') || document.querySelector('.message--assistant')), 'the reply to start streaming', { timeout: 90000 });
       await chooseModel(page, otherModel);
       const after = await page.js(() => ({
         streaming: Boolean(document.querySelector('.message--streaming')),

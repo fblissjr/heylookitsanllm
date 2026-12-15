@@ -37,7 +37,10 @@ import json
 import math
 import subprocess
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    import torch
 
 VISION_RESOLUTION_BUCKETS: list[tuple[int, int]] = [
     # Compact (<=140 soft-token tier)

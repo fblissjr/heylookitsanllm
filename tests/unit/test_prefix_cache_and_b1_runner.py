@@ -1,6 +1,7 @@
 """Unit tests for Heylook's CoW prefix cache and thin B=1 MLX runner."""
 
 from types import SimpleNamespace
+from typing import Any
 import mlx.core as mx
 import pytest
 

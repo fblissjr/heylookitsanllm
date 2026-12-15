@@ -3,6 +3,7 @@ per-image VisionFeatureCache, intermediate mRoPE deltas, and Gemma 4
 offset-aware bidirectional vision masks."""
 
 from types import SimpleNamespace
+from typing import Optional
 import mlx.core as mx
 import pytest
 from PIL import Image

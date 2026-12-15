@@ -266,10 +266,10 @@ not the run's KV; `performance.cache` says what a request reused.
   (`resolve_effective_sampling_trace`) on both MLX and gguf. `values` holds
   the exact decode settings in force for this turn; `sources` maps each key
   to the cascade layer that supplied it (`"default"` | `"vendor"` | `"model"`
-  | `"request"`); optional `dropped` lists non-fatal cascade skips (e.g., a
-  stored `heylook.toml` `thinking_budget_tokens` or `reasoning_effort` skipped
-  because thinking was off or unsupported — explicit invalid request controls
-  still fail with HTTP 400).
+  | `"request"`); optional `dropped` (`[{key, source, reason}]`) lists
+  non-fatal cascade skips of stored defaults with short enum `reason`
+  (`"thinking_disabled"` | `"unsupported_depth"` | `"unsupported_capability"`,
+  v2.0.459+; explicit invalid request controls still fail with HTTP 400).
 
 **As of v1.79.58 there is ONE rule, and it replaces the per-field table this
 section used to carry:**
