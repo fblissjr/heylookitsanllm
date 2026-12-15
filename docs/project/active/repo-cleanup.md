@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 Part 1 shipped in `v2.0.446`; Wave 1 Part 2 next)
+- **Status:** Active (Wave 1 Parts 1–2 shipped in `v2.0.446`–`v2.0.447`; Wave 1 Part 3 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -45,7 +45,7 @@ Done means:
 - [x] **`continue` mode wipes message media blocks & triggers blob GC** (`v2.0.446` — preserves non-text `content_blocks` in `conversation_generate_api.py:_persist_result`, unit test in `test_wave1_backend_fixes.py`).
 - [x] **`GGUFModelConfig` missing `unload_after_idle_seconds`** (`v2.0.446` — added to `GGUFModelConfig` in `config.py`, unit test in `test_wave1_backend_fixes.py`; sampler default range bounds remain for Wave 1 Part 2).
 - [x] **`ImageBlock`/`AudioBlock` blank payload & missing base64 `media_type`** (`v2.0.446` — rejected in `schema/content_blocks.py`, unit test in `test_messages_api.py`; `ToolResultBlock` `ImageBlock`/`is_error` remains for Wave 1 Part 2).
-- [ ] **`capabilities.py` & `mlx_describe.py` ignore `chat_template_source`** (`src/heylook_llm/capabilities.py:111-177`, `providers/mlx_describe.py:422-429`): thread `chat_template_source` into `template_supports_{thinking,thinking_budget,tools}` and `_template_stamp`.
+- [x] **`capabilities.py` & `mlx_describe.py` ignore `chat_template_source`** (`v2.0.447` — threaded `source` through `_template_stamp` and `template_supports_{thinking,thinking_budget,tools}`, unit test in `test_wave1_provider_fixes.py`).
 - [x] **`DELETE /v1/admin/models/{id}` unloads before checking existence/read-only** (`v2.0.446` — `refuse_if_readonly` + `has_explicit_config` before unload in `admin_api.py`, contract test in `tests/contract/test_admin.py`).
 - [x] **`preset_api.py` snapshot endpoints key by raw `preset_id` instead of canonical `preset["id"]`** (`v2.0.446` — canonical `preset["id"]` across create/load/delete in `preset_api.py`).
 - [x] **`service_manager.py` macOS status checks `stderr` instead of `stdout`** (`v2.0.446` — checks `'"PID"' in result.stdout`, unit test in `test_wave1_backend_fixes.py`).
@@ -64,24 +64,13 @@ Done means:
   - `monitoring_api.py:52, 251`, `conversation_api.py:60, 98, 268`, `db.py:279, 309`, `streaming_utils.py:323`: fix `_metrics_collector` router pinning & sync `clear_cache` mutable default; fix `conversation_api` mutable default, `role` validation, and 404 on `DELETE ?after=`; write sanitized `media_type` in `_externalize_media` & handle `video` `frames[]`; use `asyncio.get_running_loop()`.
 
 ### 1C. Providers, Distributed Pipeline & Cartridges
-- [ ] **`mlx_pipeline.py` 3 high-severity bugs** (`src/heylook_llm/providers/common/mlx_pipeline.py:991, 2058-2068, 2152-2155`):
-  - Replace undefined `parse_pipeline_peers(peers)` with `parse_peer_list(peers)` (also un-mock `probe_worker_ceilings` in `test_ram_fit.py`).
-  - Bind `lookup_exact_cache` instead of non-existent `get_exact_cache` in `install_rank0_apc_sync` (and update `test_mlx_pipeline.py`).
-  - Dispatch `install_rank0_step_coordinator` per-instance (avoiding permanent `lm_cls.__call__` closure weight leak and second-load deadlock).
-  - Also reset via `lm.make_cache()` in `_sync_worker_cache_offset` (`:1936-1949`) and clean up `/tmp/mlx_ring_rank*.json` (`:213`).
-- [ ] **`build_cartridge` missing `force=` & `distill_cartridge` `lm.eval()`** (`src/heylook_llm/providers/common/cartridge.py:1056-1161, 1249-1252`): pass `force=should_force_install(tinfo, AUTO)` to `install_chat_template` and wrap `distill_cartridge` in `try ... finally: lm.eval()`.
-- [ ] **Mid-stream `llama-server` timeout/disconnect escapes `GenerationFailed`** (`src/heylook_llm/providers/llama_server_provider.py:2265-2295, 2397`): translate `(TimeoutError, OSError, http.client.HTTPException, URLError)` inside the streaming loop into `GenerationFailed`.
-- [ ] **Post-timeout dead GGUF embedding provider stays cached -> `TypeError`** (`src/heylook_llm/providers/gguf_embeddings.py:36-50`): guard `_base_url is None` and evict dead provider from `router.providers` (or detect unloaded GGUF in `router.get_provider`).
-- [ ] **Unsupported DFlash drafter + stateless penalty bypasses `b1_runner` check** (`src/heylook_llm/providers/common/vlm_engine.py:1196-1244`, `b1_runner.py:595-609`): evaluate `drafting_blocker_info(..., b1_dflash_penalties=True)` consistently before `can_use_b1_runner`.
-- [ ] **MLX provider lifecycle & cache fixes** (`src/heylook_llm/providers/mlx_provider.py:2362, 2569-2691, 2732-2747, 2855-2858`, `prefix_cache.py:2179`, `vlm_engine.py:869, 1310`, `base.py:430-433`):
-  - `clear_cache()`: re-install pipeline APC sync + `CMD_RESET_CACHE`, clear `_prefix_snapshot_report`.
-  - `unload()`: set `self.model = None` / `self.processor = None` instead of `del`.
-  - Replace zero-arg `mx.eval()` with `mx.synchronize()`.
-  - Route `warm_and_export_prefix_snapshot` through `vlm_prepare_inputs` + `get_input_embeddings` + `semantic_hash`.
-  - Teach `detach_for_cache` to descend into `getattr(item, "state", None)` on live cache instances.
-  - Include `pixel_values_videos` in `vlm_engine.py:1310` `has_media`; store `_heylook_evictions_seen` on `apc_manager` instead of module dict keyed by `id()`.
-  - Move `with resolved_items(...)` in `BaseProvider.embed` *outside* `self._gen_gate`.
-- [ ] **GGUF spawn & describe hardening** (`src/heylook_llm/providers/llama_server_provider.py:94-112, 730-826, 1523-1627`, `gguf_describe.py:153, 345, 400`): safe `_parse_int` on `extra_args`; close `_log_handle` / clear `_proc` & `_ACTIVE_PROCS` on failed spawn; `SIGKILL` escalation in `_kill_orphans`; `.expanduser()` on `model_path` in `gguf_describe._speculative`.
+- [x] **`mlx_pipeline.py` 3 high-severity bugs** (`v2.0.447` — `parse_peer_list` in `probe_worker_ceilings`, `lookup_exact_cache` binding in `install_rank0_apc_sync`, per-instance `install_rank0_step_coordinator`, full reset in `_sync_worker_cache_offset`, `atexit` temp ring cleanup, unit tests in `test_mlx_pipeline.py` & `test_wave1_provider_fixes.py`).
+- [x] **`build_cartridge` missing `force=` & `distill_cartridge` `lm.eval()`** (`v2.0.447` — `should_force_install` + `try/finally: lm.eval()` in `cartridge.py`).
+- [x] **Mid-stream `llama-server` timeout/disconnect escapes `GenerationFailed`** (`v2.0.447` — translated in `llama_server_provider.py`, unit test in `test_wave1_provider_fixes.py`).
+- [x] **Post-timeout dead GGUF embedding provider stays cached -> `TypeError`** (`v2.0.447` — `_base_url` guard in `gguf_embeddings.py` + dead-provider eviction in `embeddings_api.py`, unit test in `test_wave1_provider_fixes.py`).
+- [x] **Unsupported DFlash drafter + stateless penalty bypasses `b1_runner` check** (`v2.0.447` — `b1_dflash_penalties=True` check before `can_use_b1_runner` in `vlm_engine.py`).
+- [x] **MLX provider lifecycle & cache fixes** (`v2.0.447` — `mx.synchronize()`, `clear_cache()` pipeline reset/rebind + `_prefix_snapshot_report` clear, `warm_and_export_prefix_snapshot` `get_input_embeddings` + `semantic_hash`, `detach_for_cache` descending into `.state`, `pixel_values_videos` `has_media`, `_heylook_evictions_seen` on `apc_manager`, `b1_runner` `in_thinking_fn` + video fallback parity, `BaseProvider.embed` `resolved_items` outside `_gen_gate`).
+- [x] **GGUF spawn & describe hardening** (`v2.0.447` — `_parse_extra_int` in `llama_server_provider.py` & `gguf_describe.py`, `Popen` cleanup & `_ACTIVE_PROCS` discard on early exit, `SIGKILL` escalation in `_kill_orphans`, `.expanduser()` in `gguf_describe._speculative`).
 - [ ] **Seeded speculative sampling `RequestRNG` & sparse nucleus** (`gemma4_runtime.py:2047-2078`, `mlx_vlm_patches.py:986-1040`): resolved cleanly via Wave 3's shared verify/draft helper (or patched directly in Wave 1 if Wave 3 is deferred).
 
 ### 1D. Frontend `[coord: frontend-refactor]`

@@ -575,7 +575,14 @@ def generate_b1(
         decode_lm,
         strength=layer_contrast,
         processor=processor,
-        in_thinking_fn=lambda: bool(phase_session is not None and phase_session.in_thinking),
+        in_thinking_fn=lambda: bool(
+            phase_session is not None
+            and phase_session.in_thinking
+            and (
+                thinking_budget is None
+                or bool(getattr(thinking_budget, "in_thinking", True))
+            )
+        ),
     )
     stop = _collect_stop_tokens(stop_tokens, model, lm)
     if reset_peak:
@@ -715,10 +722,14 @@ def generate_b1(
                 if max_tokens <= 0 and b1_cache.has_exact(
                     prompt_list, extra_hash=salt_plan.full_salt
                 ):
+                    raw_media_count = (
+                        (len(per_image_keys) if per_image_keys else 0)
+                        + (len(per_video_keys) if per_video_keys else 0)
+                    )
                     vis_total = (
                         len(salt_plan.spans)
                         if (has_media and salt_plan.spans)
-                        else (len(per_image_keys) if (has_media and per_image_keys) else None)
+                        else (raw_media_count if (has_media and raw_media_count > 0) else None)
                     )
                     memory = (
                         _ve.apc_memory_pressure(apc_manager)

@@ -426,11 +426,12 @@ class BaseProvider(ABC):
                     if allowed_vt else f"{self.model_id} does not support vision_tokens"
                 )
         self.check_capacity()
-        with self.generation_active():
-            self._gen_gate.acquire(cancel_check=abort_event.is_set if abort_event is not None else None)
-            try:
-                check_cancel(abort_event)
-                with resolved_items(request, self.embedding, abort_event) as items:
+        check_cancel(abort_event)
+        with resolved_items(request, self.embedding, abort_event) as items:
+            with self.generation_active():
+                self._gen_gate.acquire(cancel_check=abort_event.is_set if abort_event is not None else None)
+                try:
+                    check_cancel(abort_event)
                     if self.provider_name == "mlx":
                         from .mlx_embeddings import embed
                         if vision_tokens is not None:
@@ -441,15 +442,15 @@ class BaseProvider(ABC):
                         from .gguf_embeddings import embed
                         vectors, tokens = embed(self, items, abort_event)
                     return finish(request, self.embedding, vectors, tokens)
-            except Exception as exc:
-                # Sweep MLX's Metal allocator on the pinned worker thread BEFORE
-                # releasing _gen_gate so cleanup completes before the next waiter
-                # enters (matches mlx_provider.py's teardown invariant).
-                if self.provider_name == "mlx" and is_oom_error(exc):
-                    clear_mlx_cache_best_effort()
-                raise
-            finally:
-                self._gen_gate.release()
+                except Exception as exc:
+                    # Sweep MLX's Metal allocator on the pinned worker thread BEFORE
+                    # releasing _gen_gate so cleanup completes before the next waiter
+                    # enters (matches mlx_provider.py's teardown invariant).
+                    if self.provider_name == "mlx" and is_oom_error(exc):
+                        clear_mlx_cache_best_effort()
+                    raise
+                finally:
+                    self._gen_gate.release()
 
     @abstractmethod
     def create_chat_completion(self, request: ChatRequest, abort_event=None) -> Generator:

@@ -426,7 +426,10 @@ def _thinking(model_id: str, cfg: dict):
     budget = None
     if controls.get("switch"):
         # The same marker check the thinking_budget capability reads.
-        enforced = template_supports_thinking_budget(str(cfg.get("model_path") or ""))
+        enforced = template_supports_thinking_budget(
+            str(cfg.get("model_path") or ""),
+            source=cfg.get("chat_template_source"),
+        )
         budget = {"enforced": enforced, "reason": (
             "heylook's MLX engine closes the thinking block with one forced token"
             if enforced else

@@ -61,7 +61,10 @@ from heylook_llm.providers.common.template_info import TEMPLATE_INPUT_FILES
 _TEMPLATE_SOURCE_FILES = TEMPLATE_INPUT_FILES
 
 
-def _template_stamp(model_path: str) -> tuple:
+_SYMBOLIC_TEMPLATE_SOURCES = frozenset({"auto", "jinja", "tokenizer_config", "chat_template_json"})
+
+
+def _template_stamp(model_path: str, source: str | None = None) -> tuple:
     """File identity for every chat-template source in a model directory.
 
     The cache key for the two template probes, and NOT a per-path key. Those
@@ -86,11 +89,19 @@ def _template_stamp(model_path: str) -> tuple:
             stamp.append((name, st.st_mtime_ns, st.st_size))
         except OSError:
             stamp.append((name, None, None))
+    if source:
+        stamp.append(("source", source))
+        if source not in _SYMBOLIC_TEMPLATE_SOURCES:
+            try:
+                st = Path(source).expanduser().stat()
+                stamp.append(("source_file", st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamp.append(("source_file", None, None))
     return tuple(stamp)
 
 
 @lru_cache(maxsize=64)
-def _template_supports_thinking(model_path: str, _stamp: tuple) -> bool:
+def _template_supports_thinking(model_path: str, source: str | None, _stamp: tuple) -> bool:
     """Whether the model's own chat template references ``enable_thinking``.
 
     The template kwarg is the cross-model thinking mechanism (Qwen3 renders
@@ -103,12 +114,12 @@ def _template_supports_thinking(model_path: str, _stamp: tuple) -> bool:
     """
     try:
         from heylook_llm.providers.common.template_info import cached_template_info
-        return cached_template_info(Path(model_path)).supports_enable_thinking
+        return cached_template_info(Path(model_path), source).supports_enable_thinking
     except Exception:
         return False
 
 
-def template_supports_thinking(model_path: str) -> bool:
+def template_supports_thinking(model_path: str, source: str | None = None) -> bool:
     """Public probe: cached, but re-read when a template file changes.
 
     Stamping is one `stat` per candidate filename, which is what buys the
@@ -117,27 +128,27 @@ def template_supports_thinking(model_path: str) -> bool:
     `cache_clear` call at every site that can write a template, which is the
     hand-maintained second copy this repo derives away everywhere else.
     """
-    return _template_supports_thinking(model_path, _template_stamp(model_path))
+    return _template_supports_thinking(model_path, source, _template_stamp(model_path, source))
 
 
-def template_supports_thinking_budget(model_path: str) -> bool:
+def template_supports_thinking_budget(model_path: str, source: str | None = None) -> bool:
     """Whether the MLX engine can enforce a thinking budget on this model's
     format (``template_info.thinking_budget_markers``)."""
     try:
         from heylook_llm.providers.common.template_info import (
             cached_template_info, thinking_budget_markers)
-        return thinking_budget_markers(cached_template_info(Path(model_path))) is not None
+        return thinking_budget_markers(cached_template_info(Path(model_path), source)) is not None
     except Exception:
         return False
 
 
 @lru_cache(maxsize=64)
-def _template_supports_tools(model_path: str, _stamp: tuple) -> bool:
+def _template_supports_tools(model_path: str, source: str | None, _stamp: tuple) -> bool:
     try:
         from heylook_llm.providers.common.template_info import cached_template_info
         from heylook_llm.tool_calling import infer_tool_parser_name
 
-        body = cached_template_info(Path(model_path)).chat_template
+        body = cached_template_info(Path(model_path), source).chat_template
         return infer_tool_parser_name(body) is not None
     except Exception:
         return False
@@ -169,11 +180,11 @@ def _is_diffusion_checkpoint(model_path: str) -> bool:
         return False
 
 
-def template_supports_tools(model_path: str) -> bool:
+def template_supports_tools(model_path: str, source: str | None = None) -> bool:
     """Whether the model's chat template supports tool calling (derived)."""
     if _is_diffusion_checkpoint(model_path):
         return False
-    return _template_supports_tools(model_path, _template_stamp(model_path))
+    return _template_supports_tools(model_path, source, _template_stamp(model_path, source))
 
 
 def template_supports_system_media_for_mlx(model_path: str, source: str | None = None) -> bool:
@@ -295,17 +306,18 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         # flag, else the model's own chat template (enable_thinking
         # reference). No manual MLX flag -- supports_thinking is GGUF-only
         # (nothing cheap to probe inside GGUF metadata).
+        tpl_source = getattr(config, "chat_template_source", None)
         if hasattr(config, "enable_thinking") and config.enable_thinking:
             capabilities.append("thinking")
         elif getattr(config, "model_path", None) and template_supports_thinking(
-            str(config.model_path)
+            str(config.model_path), tpl_source
         ):
             capabilities.append("thinking")
 
         # A hard thinking cap (plan W7), where the engine can close the
         # model's thinking format with one forced token.
         if "thinking" in capabilities and template_supports_thinking_budget(
-            str(getattr(config, "model_path", "") or "")
+            str(getattr(config, "model_path", "") or ""), tpl_source
         ):
             capabilities.append("thinking_budget")
 
@@ -316,7 +328,7 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
             capabilities.append("reasoning_effort")
 
         if getattr(config, "model_path", None) and template_supports_tools(
-            str(config.model_path)
+            str(config.model_path), tpl_source
         ):
             capabilities.append("tools")
 

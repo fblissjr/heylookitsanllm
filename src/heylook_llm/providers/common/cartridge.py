@@ -1109,56 +1109,57 @@ def distill_cartridge(
     t_train0 = time.perf_counter()
     opt_step = 0
 
-    for epoch in range(1, cfg.epochs + 1):
-        rng.shuffle(train_idx)
-        ep_losses: list[float] = []
-        accum_grads: dict[str, Any] | None = None
-        accum_count = 0
-        t_ep = time.perf_counter()
+    try:
+        for epoch in range(1, cfg.epochs + 1):
+            rng.shuffle(train_idx)
+            ep_losses: list[float] = []
+            accum_grads: dict[str, Any] | None = None
+            accum_count = 0
+            t_ep = time.perf_counter()
 
-        for bi, ex_idx in enumerate(train_idx):
-            l_val, grads = val_and_grad(params, examples[ex_idx])
-            accum_grads = grads if accum_grads is None else {k: accum_grads[k] + grads[k] for k in grads}
-            accum_count += 1
-            mx.eval(l_val, accum_grads)
-            ep_losses.append(float(l_val.item()))
+            for bi, ex_idx in enumerate(train_idx):
+                l_val, grads = val_and_grad(params, examples[ex_idx])
+                accum_grads = grads if accum_grads is None else {k: accum_grads[k] + grads[k] for k in grads}
+                accum_count += 1
+                mx.eval(l_val, accum_grads)
+                ep_losses.append(float(l_val.item()))
 
-            if accum_count == cfg.grad_accum or bi == len(train_idx) - 1:
-                avg_grads = {k: g / float(accum_count) for k, g in accum_grads.items()}
-                avg_grads, gnorm = _clip_grad_norm(avg_grads, max_norm=1.0)
-                params = apply_step(avg_grads, params, lr_for_step(opt_step))
-                mx.eval(params, optimizer.state, gnorm)
-                accum_grads = None
-                accum_count = 0
-                opt_step += 1
+                if accum_count == cfg.grad_accum or bi == len(train_idx) - 1:
+                    avg_grads = {k: g / float(accum_count) for k, g in accum_grads.items()}
+                    avg_grads, gnorm = _clip_grad_norm(avg_grads, max_norm=1.0)
+                    params = apply_step(avg_grads, params, lr_for_step(opt_step))
+                    mx.eval(params, optimizer.state, gnorm)
+                    accum_grads = None
+                    accum_count = 0
+                    opt_step += 1
 
-        mx.clear_cache()
-        train_kl = float(sum(ep_losses) / max(len(ep_losses), 1))
-        val_kl = eval_split(val_idx)
-        d_rms = math.sqrt(
-            sum(float(mx.mean(v * v).item()) for v in params.values()) / max(len(params), 1)
-        )
-        improved = val_kl < best_val_kl
-        if improved:
-            best_val_kl = val_kl
-            best_params = {k: mx.array(v) for k, v in params.items()}
-            mx.eval(list(best_params.values()))
-        history.append(
-            {
-                "epoch": epoch,
-                "train_kl": round(train_kl, 4),
-                "val_kl": round(val_kl, 4),
-                "delta_rms": round(d_rms, 4),
-                "epoch_s": round(time.perf_counter() - t_ep, 1),
-            }
-        )
-        log(
-            f"[cartridge:stage3] Epoch {epoch:02d}/{cfg.epochs}: train_kl={train_kl:.4f}, "
-            f"val_kl={val_kl:.4f} {'*' if improved else ' '} delta_rms={d_rms:.3f} "
-            f"({history[-1]['epoch_s']:.1f}s)"
-        )
-
-    lm.eval()
+            mx.clear_cache()
+            train_kl = float(sum(ep_losses) / max(len(ep_losses), 1))
+            val_kl = eval_split(val_idx)
+            d_rms = math.sqrt(
+                sum(float(mx.mean(v * v).item()) for v in params.values()) / max(len(params), 1)
+            )
+            improved = val_kl < best_val_kl
+            if improved:
+                best_val_kl = val_kl
+                best_params = {k: mx.array(v) for k, v in params.items()}
+                mx.eval(list(best_params.values()))
+            history.append(
+                {
+                    "epoch": epoch,
+                    "train_kl": round(train_kl, 4),
+                    "val_kl": round(val_kl, 4),
+                    "delta_rms": round(d_rms, 4),
+                    "epoch_s": round(time.perf_counter() - t_ep, 1),
+                }
+            )
+            log(
+                f"[cartridge:stage3] Epoch {epoch:02d}/{cfg.epochs}: train_kl={train_kl:.4f}, "
+                f"val_kl={val_kl:.4f} {'*' if improved else ' '} delta_rms={d_rms:.3f} "
+                f"({history[-1]['epoch_s']:.1f}s)"
+            )
+    finally:
+        lm.eval()
     export_params = best_params if best_val_kl < init_val_kl else params
     final_caches = _materialize_real_caches(
         export_params, layer_specs, len(prefix_ids), freeze_recurrent=cfg.freeze_recurrent
@@ -1244,12 +1245,22 @@ def build_cartridge(
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
     # Match MLXProvider's chat template ladder (`chat_template.heylook.jinja` first).
     try:
-        from .template_info import AUTO, install_chat_template, read_template_info
+        from .template_info import (
+            AUTO,
+            install_chat_template,
+            read_template_info,
+            should_force_install,
+        )
 
         tinfo = read_template_info(str(resolved_model), AUTO)
-        install_chat_template(tokenizer, tinfo)
-    except Exception:
-        pass
+        install_chat_template(
+            tokenizer,
+            tinfo,
+            force=should_force_install(tinfo, AUTO),
+            processor=processor,
+        )
+    except Exception as exc:
+        log(f"[cartridge] warning: chat template install skipped: {exc}")
     log(f"[cartridge] Loaded in {time.perf_counter() - t0:.1f}s")
 
     if qa_jsonl_path is not None:

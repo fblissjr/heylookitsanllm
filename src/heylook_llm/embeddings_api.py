@@ -194,6 +194,15 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
                              fields={"model": body.model, "items": len(body.input),
                                      "dimensions": result.dimensions, "elapsed_ms": result.elapsed_ms})
                 return result
+            except (TimeoutError, OSError):
+                # gguf_embeddings unloads the dead subprocess on timeout/socket error;
+                # evict the dead provider entry so the next call cleanly reloads.
+                if getattr(provider, "provider_name", "") == "gguf" and getattr(provider, "_base_url", True) is None:
+                    with router.cache_lock:
+                        if router.providers.get(body.model) is provider:
+                            router.providers.pop(body.model, None)
+                            router._last_used_ts.pop(body.model, None)
+                raise
             finally:
                 active.__exit__(None, None, None)
 

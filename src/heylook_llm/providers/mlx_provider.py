@@ -2361,7 +2361,7 @@ class MLXProvider(BaseProvider):
                     # Reset MLX state on error to prevent stream context issues
                     try:
                         gc.collect()
-                        mx.eval()  # Synchronize any pending MLX operations
+                        mx.synchronize()  # Synchronize any pending MLX operations
                     except Exception as cleanup_error:
                         logging.debug(f"Cleanup error (non-critical): {cleanup_error}")
 
@@ -2529,7 +2529,7 @@ class MLXProvider(BaseProvider):
         Routes to B=1 CoW `PrefixCacheStore` when `b1_runner` is active, else
         `mlx_vlm`'s `APCManager` exact cache (`BatchGenerator`).
         """
-        if self.model is None or self._apc is None:
+        if getattr(self, "model", None) is None or self._apc is None:
             raise KeyError("prefix snapshot export: model or APC store not initialized")
         import hashlib
         from .common import b1_runner, prefix_cache
@@ -2584,7 +2584,7 @@ class MLXProvider(BaseProvider):
         the captured boundary matches EVERY real chat template (including templates
         that require a user message or fold system text into the first user turn).
         """
-        if self.model is None or self._apc is None:
+        if getattr(self, "model", None) is None or self._apc is None:
             raise KeyError("prefix snapshot warm: model or APC store not initialized")
         if self.is_diffusion:
             raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
@@ -2645,6 +2645,8 @@ class MLXProvider(BaseProvider):
 
         from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
 
+        extra_hash = vlm_engine.semantic_hash({}, self.model, getattr(self, "processor", None))
+
         # Counted, not only gated: unload and router eviction wait on the
         # active count and gate waiters, never on the gate holder.
         with self.generation_active():
@@ -2652,11 +2654,33 @@ class MLXProvider(BaseProvider):
             try:
                 with mx.stream(vlm_generation_stream):
                     caches = lm.make_cache()
+                    get_embeds = getattr(self.model, "get_input_embeddings", None)
+                    rope_deltas = None
+                    if callable(get_embeds):
+                        full_inp = mx.array([prefix_ids], dtype=mx.int32)
+                        embed = get_embeds(full_inp, None)
+                        gen_kwargs = (
+                            {k: v for k, v in embed.to_dict().items() if v is not None}
+                            if hasattr(embed, "to_dict")
+                            else {}
+                        )
+                        full_embeds = gen_kwargs.pop("inputs_embeds", None)
+                        rope_deltas = gen_kwargs.get("rope_deltas")
+                    else:
+                        full_embeds = None
+                        gen_kwargs = {}
                     pos = 0
                     while pos < len(prefix_ids):
                         chunk = prefix_ids[pos : pos + step_size]
                         inp = mx.array([chunk], dtype=mx.int32)
-                        lm(inputs=inp, cache=caches)
+                        if full_embeds is not None:
+                            chunk_embeds = full_embeds[:, pos : pos + len(chunk), :]
+                            step_kw = b1_runner._slice_prompt_kwargs(
+                                gen_kwargs, full_len=len(prefix_ids), start=pos, stop=pos + len(chunk)
+                            ) if hasattr(b1_runner, "_slice_prompt_kwargs") else {}
+                            lm(inputs=inp, inputs_embeds=chunk_embeds, cache=caches, **step_kw)
+                        else:
+                            lm(inputs=inp, cache=caches)
                         mx.eval([c.state for c in caches if hasattr(c, "state")])
                         pos += len(chunk)
 
@@ -2664,11 +2688,12 @@ class MLXProvider(BaseProvider):
                         store = b1_runner.get_or_create_b1_cache(self._apc)
                         if store is None:
                             raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
-                        if not store.store(prefix_ids, caches):
+                        if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
                             raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
                         exported = store.export_snapshot(
                             out_path,
                             token_ids=prefix_ids,
+                            extra_hash=extra_hash,
                             model_id=self.model_id,
                             model_type=model_type,
                             template_sha256=tpl_sha,
@@ -2677,12 +2702,13 @@ class MLXProvider(BaseProvider):
                         exported["backend"] = "cow_prefix"
                         return exported
 
-                    if not self._apc.store_exact_cache(prefix_ids, caches):
+                    if not self._apc.store_exact_cache(prefix_ids, caches, extra_hash=extra_hash):
                         raise ValueError("Prefix snapshot was rejected by APC exact cache")
                     return prefix_cache.export_apc_exact_snapshot(
                         self._apc,
                         out_path,
                         token_ids=prefix_ids,
+                        extra_hash=extra_hash,
                         model_id=self.model_id,
                         model_type=model_type,
                         template_sha256=tpl_sha,
@@ -2739,6 +2765,12 @@ class MLXProvider(BaseProvider):
         try:
             if self._apc is not None:
                 self._apc = vlm_engine.make_apc_manager()
+                if getattr(self, "_pipeline_group", None) is not None:
+                    from .common.mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
+
+                    send_pipeline_reset_cache(group=self._pipeline_group)
+                    install_rank0_apc_sync(self._apc, group=self._pipeline_group)
+            self._prefix_snapshot_report = None
             vision = self._strategies.get("vision")
             if vision is not None:
                 vision._vision_cache.clear()
@@ -2855,6 +2887,12 @@ class MLXProvider(BaseProvider):
 
         # Clean up models
         if hasattr(self, 'model'):
+            lm_ref = getattr(self.model, "language_model", self.model)
+            if lm_ref is not None and hasattr(lm_ref, "_heylook_coordinated_call"):
+                try:
+                    delattr(lm_ref, "_heylook_coordinated_call")
+                except Exception:
+                    pass
             del self.model
         if hasattr(self, 'processor'):
             del self.processor

@@ -779,7 +779,7 @@ def test_worker_loop_handles_apc_snapshot_restore_and_unload(
             self._exact[(tuple(token_ids), int(extra_hash))] = [c.offset for c in prompt_cache]
             return True
 
-        def get_exact_cache(self, token_ids: list[int], extra_hash: int = 0):
+        def lookup_exact_cache(self, token_ids: list[int], extra_hash: int = 0):
             for n in range(len(token_ids), 0, -1):
                 key = (tuple(token_ids[:n]), int(extra_hash))
                 if key in self._exact:
@@ -806,7 +806,7 @@ def test_worker_loop_handles_apc_snapshot_restore_and_unload(
     r0_lm(mp.mx.zeros((1, 1), dtype=mp.mx.int32), cache=c0)
 
     # Turn 2: restore APC snapshot at 5 tokens -> prefill 3 suffix tokens (starting from offset 5!)
-    c0_turn2, prefix_len = apc.get_exact_cache([10, 20, 30, 40, 50, 60, 70, 80])
+    c0_turn2, prefix_len = apc.lookup_exact_cache([10, 20, 30, 40, 50, 60, 70, 80])
     assert prefix_len == 5
     r0_lm(mp.mx.zeros((1, 3), dtype=mp.mx.int32), cache=c0_turn2)
 

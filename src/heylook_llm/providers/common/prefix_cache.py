@@ -137,6 +137,11 @@ def _collect_detach_arrays(item: Any, out: list[mx.array]) -> None:
     if isinstance(item, dict):
         for sub in item.values():
             _collect_detach_arrays(sub, out)
+        return
+    if not isinstance(item, type):
+        state = getattr(item, "state", None)
+        if state is not None and state is not item:
+            _collect_detach_arrays(state, out)
 
 
 def detach_for_cache(*items: Any) -> None:

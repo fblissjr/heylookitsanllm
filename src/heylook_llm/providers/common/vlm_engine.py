@@ -864,11 +864,6 @@ def build_prefix_media_salt(
     )
 
 
-# memory_evictions APC had reported as of each manager's last request, so a
-# request can tell evictions since then from ones already accounted for.
-_MEMORY_EVICTIONS_SEEN: dict = {}
-
-
 def apc_memory_pressure(apc_manager) -> Optional[str]:
     """Why this model's prefix cache is holding back for memory, or None.
 
@@ -887,10 +882,10 @@ def apc_memory_pressure(apc_manager) -> Optional[str]:
         b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
         if b1_cache is not None:
             count += int(b1_cache.stats_snapshot().get("memory_evictions") or 0)
-        seen = _MEMORY_EVICTIONS_SEEN.get(id(apc_manager), 0)
-        if seen > count:  # a new manager reusing a dead one's id
+        seen = int(getattr(apc_manager, "_heylook_evictions_seen", 0) or 0)
+        if seen > count:
             seen = 0
-        _MEMORY_EVICTIONS_SEEN[id(apc_manager)] = count
+        setattr(apc_manager, "_heylook_evictions_seen", count)
         headroom = int(apc_manager._memory_headroom())
         reserve = int(apc_manager.memory_reserve_bytes)
     except Exception:  # noqa: BLE001 - a report detail, never a failure
@@ -1208,10 +1203,23 @@ def generate(
             draft_blocked, blocker = blocker_info
             logging.debug(f"{model_id}: not drafting this request: {blocker}")
 
+    b1_draft_ok = False
+    if draft is not None:
+        b1_blocker_info = drafting_blocker_info(
+            active,
+            draft_kind=draft[1],
+            prompt_tokens=n,
+            draft_max_context=draft_max_context,
+            loop_contrast=loop_contrast,
+            layer_contrast=layer_contrast,
+            b1_dflash_penalties=True,
+        )
+        b1_draft_ok = b1_blocker_info is None
+
     if b1_runner.can_use_b1_runner(
         model=model,
         apc_manager=apc_manager,
-        draft=draft if drafting else None,
+        draft=draft if b1_draft_ok else None,
     ):
         yield from b1_runner.generate_b1(
             model=model,
@@ -1307,7 +1315,10 @@ def generate(
         install_capture_policy(bg, boundaries)
         mlx_vlm_patches.apply_to(bg)
         cold = apc_is_empty(apc_manager)
-        has_media = raw_inputs.get("pixel_values") is not None
+        has_media = (
+            raw_inputs.get("pixel_values") is not None
+            or raw_inputs.get("pixel_values_videos") is not None
+        )
         if bg.apc is not None:
             bg.apc.prepare_prefill(n, prefill_step_size=bg.prefill_step_size)
         clean_embed_extras = dict(embed_extras or {})

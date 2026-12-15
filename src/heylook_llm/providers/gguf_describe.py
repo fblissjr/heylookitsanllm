@@ -147,10 +147,10 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     # Host-RAM prompt cache budget: when not stored, auto-sized at spawn from
     # live working-set headroom up to AUTO_MAX_CACHE_RAM_MIB.
     if settings["cache_ram_mb"].provenance != "configured":
-        cram_extra = P.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"})
+        cram_extra = P._parse_extra_int(P.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"}))
         if cram_extra is not None:
             settings["cache_ram_mb"] = settings["cache_ram_mb"].model_copy(update={
-                "value": int(cram_extra), "configured": int(cram_extra),
+                "value": cram_extra, "configured": cram_extra,
                 "auto": None, "provenance": "configured",
                 "reason": "-cram in extra_args (-1 unlimited, 0 off)"})
         else:
@@ -344,7 +344,7 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
     if drafter:
         path = Path(str(drafter)).expanduser()
         d = Fact(value=path.name, provenance=prov,
-                 source=f"{how}, {_where(Path(str(cfg.get('model_path') or '')), path)}")
+                 source=f"{how}, {_where(Path(str(cfg.get('model_path') or '')).expanduser(), path)}")
         inferred = gguf_metadata.spec_type_from_gguf(gguf_metadata.splits(path))
         t = Fact(value=spec or inferred, provenance=prov if spec else "derived",
                  source="pinned by spec_type" if spec else
@@ -395,9 +395,9 @@ def _cache_profile(cfg: dict, settings: dict) -> dict:
 
     # extra_args follows -cram in the argv, so it is what llama-server keeps.
     ram = cfg.get("cache_ram_mb")
-    ram_extra = P.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"})
+    ram_extra = P._parse_extra_int(P.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"}))
     if ram_extra is not None:
-        out["ram_budget_mib"] = Fact(value=int(ram_extra), provenance="configured",
+        out["ram_budget_mib"] = Fact(value=ram_extra, provenance="configured",
                                      source="-cram in extra_args (-1 unlimited, 0 off)")
     elif ram is not None:
         out["ram_budget_mib"] = Fact(value=ram, provenance=settings["cache_ram_mb"].provenance,

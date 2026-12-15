@@ -186,6 +186,29 @@ def resolve_host_ordered_peers(
     return items
 
 
+_TEMP_RING_FILES: list[str] = []
+_TEMP_RING_ATEXIT_REGISTERED = False
+
+
+def _cleanup_temp_ring_files() -> None:
+    while _TEMP_RING_FILES:
+        p = _TEMP_RING_FILES.pop()
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def _register_temp_ring_file(path: str) -> None:
+    global _TEMP_RING_ATEXIT_REGISTERED
+    _TEMP_RING_FILES.append(path)
+    if not _TEMP_RING_ATEXIT_REGISTERED:
+        import atexit
+
+        atexit.register(_cleanup_temp_ring_files)
+        _TEMP_RING_ATEXIT_REGISTERED = True
+
+
 def configure_manual_ring(
     peers: Sequence[str] | str,
     rank: int = 0,
@@ -213,6 +236,7 @@ def configure_manual_ring(
     fd, path = tempfile.mkstemp(prefix=f"mlx_ring_rank{rank}_", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(ring_hosts, f)
+    _register_temp_ring_file(path)
     os.environ["MLX_HOSTFILE"] = path
     os.environ["MLX_RANK"] = str(rank)
     return path
@@ -1000,7 +1024,7 @@ def probe_worker_ceilings(
     """
     import time
 
-    peer_list = parse_pipeline_peers(peers)
+    peer_list = parse_peer_list(peers)
     if len(peer_list) <= worker_rank:
         return None
     worker_host = peer_list[worker_rank].split(":")[0]
@@ -1956,6 +1980,20 @@ def _sync_worker_cache_offset(cache: list[Any], target_offset: int) -> None:
                 c.offset = 0
                 if hasattr(c, "_idx"):
                     c._idx = 0
+                if hasattr(c, "start_position"):
+                    c.start_position = 0
+                if hasattr(c, "rotated"):
+                    c.rotated = False
+                if hasattr(c, "_offset"):
+                    c._offset = 0
+                if hasattr(c, "left_padding"):
+                    c.left_padding = None
+                if hasattr(c, "index_keys"):
+                    c.index_keys = None
+                if hasattr(c, "index_position_ids"):
+                    c.index_position_ids = None
+                if hasattr(c, "index_block_keys"):
+                    c.index_block_keys = None
             elif hasattr(c, "cache") and isinstance(c.cache, list):
                 c.cache = [None] * len(c.cache)
         return
@@ -1983,10 +2021,12 @@ def install_rank0_step_coordinator(
         return
 
     lm = getattr(model, "language_model", model)
-    if getattr(lm.__call__, "_heylook_coordinator_wrapped", False):
+    if getattr(lm, "_heylook_coordinated_call", None) is not None:
         return
 
-    orig_call = lm.__call__
+    lm_cls = type(lm)
+    raw_cls_call = getattr(lm_cls.__call__, "_heylook_orig_cls_call", lm_cls.__call__)
+    orig_call = lambda *a, **kw: raw_cls_call(lm, *a, **kw)
 
     def _coordinated_call(
         inputs: Optional[mx.array] = None,
@@ -2066,17 +2106,21 @@ def install_rank0_step_coordinator(
         return orig_call(inputs, *args, **kwargs)
 
     setattr(_coordinated_call, "_heylook_coordinator_wrapped", True)
-    # Bind on the class or instance depending on how Python resolves __call__
-    lm_cls = type(lm)
+    setattr(lm, "_heylook_coordinated_call", _coordinated_call)
+    # Bind a single stateless dispatcher on the class so multiple instances of
+    # the same LanguageModel class coordinate independently without retaining
+    # unloaded instances in a closure.
     if not getattr(lm_cls.__call__, "_heylook_coordinator_wrapped", False):
         orig_cls_call = lm_cls.__call__
 
         def _cls_call(self_lm: Any, *a: Any, **kw: Any) -> Any:
-            if self_lm is lm:
-                return _coordinated_call(*a, **kw)
+            fn = getattr(self_lm, "_heylook_coordinated_call", None)
+            if fn is not None:
+                return fn(*a, **kw)
             return orig_cls_call(self_lm, *a, **kw)
 
         setattr(_cls_call, "_heylook_coordinator_wrapped", True)
+        setattr(_cls_call, "_heylook_orig_cls_call", orig_cls_call)
         lm_cls.__call__ = _cls_call  # type: ignore[method-assign]
 
 
@@ -2162,7 +2206,12 @@ def install_rank0_apc_sync(
         return
 
     orig_store = getattr(apc_manager, "store_exact_cache", None)
-    orig_get = getattr(apc_manager, "get_exact_cache", None)
+    lookup_attr = (
+        "lookup_exact_cache"
+        if callable(getattr(apc_manager, "lookup_exact_cache", None))
+        else "get_exact_cache"
+    )
+    orig_get = getattr(apc_manager, lookup_attr, None)
     if not callable(orig_store) or not callable(orig_get):
         return
 
@@ -2229,8 +2278,17 @@ def install_rank0_apc_sync(
         return prompt_cache, int(prefix_len)
 
     apc_manager.store_exact_cache = _synced_store_exact_cache
-    apc_manager.get_exact_cache = _synced_get_exact_cache
+    setattr(apc_manager, lookup_attr, _synced_get_exact_cache)
     setattr(apc_manager, "_heylook_apc_sync_wrapped", True)
+
+
+def send_pipeline_reset_cache(group: Any = None) -> None:
+    """Broadcast `CMD_RESET_CACHE` from Rank 0 so worker ranks drop cached KV."""
+    group = group or mx.distributed.init()
+    if int(group.size()) <= 1 or int(group.rank()) != 0:
+        return
+    header = mx.array([CMD_RESET_CACHE, 0, 0, 0, 0, 0, 0, 0], dtype=mx.int32)
+    mx.eval(mx.distributed.send(header, 1, group=group))
 
 
 def send_pipeline_unload(group: Any = None) -> None:

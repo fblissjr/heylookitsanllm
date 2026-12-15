@@ -43,6 +43,7 @@ import socket
 import subprocess
 import threading
 import time
+import http.client
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -105,8 +106,13 @@ def _kill_orphans() -> None:
         try:
             if proc.poll() is not None:
                 continue  # already exited; its pid may be recycled by now
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            proc.wait(timeout=5)
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(pgid, signal.SIGKILL)
+                proc.wait(timeout=2)
         except Exception:
             pass
 
@@ -716,18 +722,27 @@ class LlamaServerProvider(BaseProvider):
                 found = val if eq else (args[i + 1] if i + 1 < len(args) else None)
         return found
 
+    @staticmethod
+    def _parse_extra_int(val: Optional[str]) -> Optional[int]:
+        if val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
     @classmethod
     def ctx_checkpoints_decision(
             cls, cfg: Dict
     ) -> tuple[int, str, bool]:
         """``(value, reason, emit_flag)`` for ``--ctx-checkpoints``."""
-        given = cls.extra_arg_value(
+        given = cls._parse_extra_int(cls.extra_arg_value(
             cfg.get("extra_args"),
             {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"},
-        )
+        ))
         cfg_val = cfg.get("ctx_checkpoints")
         if given is not None:
-            return (int(given), "extra_args", False)
+            return (given, "extra_args", False)
         if cfg_val is not None:
             return (int(cfg_val), "ctx_checkpoints for this model", True)
         return (cls.LLAMA_DEFAULT_CTX_CHECKPOINTS, "llama-server's default", False)
@@ -742,12 +757,12 @@ class LlamaServerProvider(BaseProvider):
         ``AUTO_CHECKPOINT_MIN_STEP`` (256) when unset so multi-turn edits and
         regenerations do not lose turn checkpoints within 8192 tokens of an
         earlier turn."""
-        given = cls.extra_arg_value(
+        given = cls._parse_extra_int(cls.extra_arg_value(
             cfg.get("extra_args"), {"-cms", "--checkpoint-min-step"}
-        )
+        ))
         cfg_val = cfg.get("checkpoint_min_step")
         if given is not None:
-            return (int(given), "extra_args", False)
+            return (given, "extra_args", False)
         if cfg_val is not None:
             return (int(cfg_val), "checkpoint_min_step for this model", True)
         from .. import gguf_metadata
@@ -771,10 +786,10 @@ class LlamaServerProvider(BaseProvider):
         llama-server forces KV shifting off whenever a projector loads, and
         only full-attention memory supports KV shifting (hybrid_recurrent and
         sliding_window log a warning per request if cache_reuse > 0)."""
-        given = cls.extra_arg_value(cfg.get("extra_args"), {"--cache-reuse"})
+        given = cls._parse_extra_int(cls.extra_arg_value(cfg.get("extra_args"), {"--cache-reuse"}))
         cfg_val = cfg.get("cache_reuse")
         if given is not None:
-            return (int(given), "--cache-reuse in extra_args", False)
+            return (given, "--cache-reuse in extra_args", False)
         if cfg_val is not None:
             return (int(cfg_val), "cache_reuse for this model (0 disables KV shifting)", True)
         if cfg.get("mmproj_path"):
@@ -821,9 +836,9 @@ class LlamaServerProvider(BaseProvider):
             cls, cfg: Dict, auto_cache_ram_mb: Optional[int]
     ) -> int:
         """Effective host-RAM prompt-cache budget (MiB)."""
-        ram_extra = cls.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"})
+        ram_extra = cls._parse_extra_int(cls.extra_arg_value(cfg.get("extra_args"), {"-cram", "--cache-ram"}))
         if ram_extra is not None:
-            return int(ram_extra)
+            return ram_extra
         ram = cfg.get("cache_ram_mb")
         if ram is not None:
             return int(ram)
@@ -1591,14 +1606,18 @@ class LlamaServerProvider(BaseProvider):
             )
 
         logging.info(f"[GGUF] Spawning llama-server for '{self.model_id}': {' '.join(args)}")
-        self._proc = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,  # drained by _pump_output, see there
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            env=child_env,
-            start_new_session=True,  # own process group: unload kills the whole tree
-        )
+        try:
+            self._proc = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,  # drained by _pump_output, see there
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=child_env,
+                start_new_session=True,  # own process group: unload kills the whole tree
+            )
+        except BaseException:
+            self._cleanup_handles()
+            raise
         self._register_proc(self._proc)
         self._cache_witness = CacheWitness()
         self._spawn_log = SpawnLog()
@@ -1619,6 +1638,10 @@ class LlamaServerProvider(BaseProvider):
                 # it printed on the way out, which is the error; the pipe hits
                 # EOF on its own, so this wait is short.
                 pump.join(timeout=2.0)
+                with _ACTIVE_PROCS_LOCK:
+                    _ACTIVE_PROCS.discard(self._proc)
+                self._proc = None
+                self._base_url = None
                 self._cleanup_handles()
                 raise LlamaServerLoadExit(
                     f"llama-server exited with code {rc} while loading "
@@ -2292,6 +2315,10 @@ class LlamaServerProvider(BaseProvider):
                     if chunk.prompt_tokens:
                         self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)
                     yield chunk
+            except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError) as e:
+                raise GenerationFailed(
+                    f"llama-server stream for '{self.model_id}' failed: {e}"
+                ) from e
             finally:
                 inner.close()
                 # Closing the connection frees the llama-server slot on abort.

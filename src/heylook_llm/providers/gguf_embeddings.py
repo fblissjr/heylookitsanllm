@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .base import InvalidGenerationRequest
+from .base import GenerationFailed, InvalidGenerationRequest
 from .common.embedding import check_cancel
 
 
@@ -32,6 +32,8 @@ def embed(provider, items, abort):
                 else:
                     key = "input_" + kind
                     content.append({"type": key, key: {"data": uri}})
+        if not getattr(provider, "_base_url", None):
+            raise GenerationFailed(f"llama-server for '{provider.model_id}' is not running")
         body = {"input": [{"content": content}], "encoding_format": "float"}
         req = urllib.request.Request(provider._base_url + "/v1/embeddings",
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
