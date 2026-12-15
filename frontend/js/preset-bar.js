@@ -16,20 +16,15 @@
 //     offer "Save stack as recipe" (`composition`) and never ambiguous Overwrite;
 //     single-preset modified docs offer armed "Overwrite X" below create.
 
-import { createEl, armedConfirm } from './utils.js';
+import { createEl, armedConfirm, wireDialogLightDismiss } from './utils.js';
 import { api } from './api.js';
 import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
-import { paramValuesEqual } from './preset-io.js';
+import { paramValuesEqual, PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
 
-const KIND_LABELS = Object.freeze({
-  base: 'Base',
-  lens: 'Add-on',
-  media: 'Media',
-  sampler: 'Knobs',
-  recipe: 'Recipe',
-  bundle: 'Bundle',
-});
+const KIND_LABELS = PRESET_KIND_LABELS;
+const presetKind = derivePresetKind;
+let pickerInstanceSeq = 0;
 
 const ROLE_CONFIG = Object.freeze({
   base: Object.freeze({
@@ -58,38 +53,12 @@ const ROLE_CONFIG = Object.freeze({
   }),
 });
 
-function wireSafariLightDismiss(dialog) {
-  if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) return;
-  const outside = (e) => {
-    const r = dialog.getBoundingClientRect();
-    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-  };
-  let pressedOutside = false;
-  dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
-  dialog.addEventListener('pointerup', (e) => {
-    if (pressedOutside && outside(e) && dialog.open) dialog.close();
-    pressedOutside = false;
-  });
-}
-
-const presetKind = (p) => {
-  if (p?.kind) return p.kind;
-  if (p?.composition?.length) return 'recipe';
-  const hasText = Boolean(p?.system_prompt);
-  const hasMedia = Boolean(p?.system_media?.length);
-  const hasParams = Object.keys(p?.params ?? {}).length > 0;
-  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
-  if (!hasText && hasMedia && !hasParams) return 'media';
-  if (!hasText && !hasMedia && hasParams) return 'sampler';
-  if ((hasText || hasMedia) && hasParams) return 'bundle';
-  return 'base';
-};
-
 export function createPresetBar(ctx, {
   getPrompt, setPrompt, getMedia, setMedia, onStatus, docId, onIndicator,
   getStamp, setStamp, getStack, setStack,
   model = () => null, noun = 'document', bag = createSettingsBag(),
 }) {
+  const pickerTitleId = `preset-picker-title-${++pickerInstanceSeq}`;
   let presets = [];
   let modBadgeEl = null;
   let stackEl = null;
@@ -104,6 +73,10 @@ export function createPresetBar(ctx, {
   let pickerNsEl = null;
   let pickerListEl = null;
   let resolving = false;
+  let savingNew = false;
+  let lastResolvedDocId = null;
+  let lastResolvedPrompt = null;
+  let lastPresetMediaKeys = new Set();
 
   ctx.onSuspend?.(() => {
     if (pickerDialog?.open) pickerDialog.close();
@@ -163,9 +136,31 @@ export function createPresetBar(ctx, {
 
   const presetPrompt = (p) => p?.system_prompt || null;
   const presetMedia = (p) => (Array.isArray(p?.system_media) && p.system_media.length ? p.system_media : []);
-  const mediaSig = (blocks) => JSON.stringify((blocks ?? []).map((b) => (
+  const mediaBlockKey = (b) => (
     b?.source?.media_id || b?.source?.url || (b?.source?.data ? `b64:${b.source.data.slice(0, 32)}:${b.source.data.length}` : '')
-  )));
+  );
+  const mediaSig = (blocks) => JSON.stringify((blocks ?? []).map(mediaBlockKey));
+  const promptHasManualEdits = () => (
+    lastResolvedDocId === (docId?.() ?? null)
+    && lastResolvedPrompt !== null
+    && (getPrompt() ?? null) !== lastResolvedPrompt
+  );
+  const mergePreservingCustomMedia = (resolvedBlocks) => {
+    const curMedia = getMedia ? (getMedia() ?? []) : [];
+    const customBlocks = curMedia.filter((b) => {
+      const k = mediaBlockKey(b);
+      return k && !lastPresetMediaKeys.has(k);
+    });
+    const seen = new Set();
+    const merged = [];
+    for (const b of [...customBlocks, ...(resolvedBlocks ?? [])]) {
+      const k = mediaBlockKey(b);
+      if (k && seen.has(k)) continue;
+      if (k) seen.add(k);
+      merged.push(b);
+    }
+    return merged;
+  };
 
   const presetForNewDoc = () => (docId?.() ? (stamped() ?? null) : null);
 
@@ -334,6 +329,8 @@ export function createPresetBar(ctx, {
     applyParams = true,
     forceApplyParams = false,
     replaceMedia = false,
+    preserveCustomMedia = false,
+    preserveManualPrompt = false,
     resolveIds = null,
     statusNote = '',
   } = {}) {
@@ -346,7 +343,12 @@ export function createPresetBar(ctx, {
     if (!chosen.length) {
       writeStackIds([]);
       if (applyParams && forceApplyParams) bag.apply({});
-      if (doApplyMedia && replaceMedia && setMedia) setMedia([]);
+      if (doApplyMedia && replaceMedia && setMedia) {
+        setMedia(preserveCustomMedia ? mergePreservingCustomMedia([]) : []);
+        lastPresetMediaKeys = new Set();
+      }
+      lastResolvedDocId = startDocId;
+      lastResolvedPrompt = null;
       reportStatus(statusNote || 'Preset stack cleared.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
@@ -383,19 +385,33 @@ export function createPresetBar(ctx, {
         return;
       }
 
+      let keptManualNote = '';
       if (applyPrompt && anyCarriesText && res.resolved_system_prompt !== null && res.resolved_system_prompt !== undefined) {
-        setPrompt(res.resolved_system_prompt);
+        if (preserveManualPrompt && promptHasManualEdits()) {
+          keptManualNote = ' System prompt has manual edits (kept).';
+        } else {
+          setPrompt(res.resolved_system_prompt);
+          lastResolvedDocId = startDocId;
+          lastResolvedPrompt = res.resolved_system_prompt;
+        }
       }
       if (doApplyMedia && setMedia && Array.isArray(res.resolved_system_media)) {
         if (replaceMedia || (anyCarriesMedia && res.resolved_system_media.length)) {
-          setMedia(res.resolved_system_media);
+          const nextMedia = preserveCustomMedia
+            ? mergePreservingCustomMedia(res.resolved_system_media)
+            : res.resolved_system_media;
+          setMedia(nextMedia);
+          lastPresetMediaKeys = new Set(res.resolved_system_media.map(mediaBlockKey).filter(Boolean));
         }
       }
       if (applyParams && (forceApplyParams || anyCarriesParams)) {
         bag.apply(res.resolved_params ?? {});
       }
       const leadingId = res.system_segments?.[0]?.preset_id ?? null;
-      if (activeModelId && applyPrompt && leadingId) {
+      const isMlxModel = (activeModel?.provider ?? activeModel?.engine?.provider) === 'mlx';
+      const trimmable = activeModel?.engine?.cache?.trimmable !== false;
+      const canPreload = isMlxModel && ((res.system_segments?.length ?? 0) <= 1 || trimmable);
+      if (activeModelId && canPreload && applyPrompt && leadingId) {
         api.loadPresetSnapshot(leadingId, { model_id: activeModelId }).catch(() => {});
       }
       writeStackIds(cleanIds);
@@ -403,18 +419,19 @@ export function createPresetBar(ctx, {
       const nameOf = (id) => (id === 'caller' ? 'caller' : (map.get(id)?.name ?? id));
       const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
       const dropMsg = dropped.length && activeModelId ? ` Dropped for ${activeModelId}: ${dropped.join(', ')}.` : '';
-      const shadowItems = (res.shadowed ?? []).map((sh) => (
-        sh.channel === 'params' && sh.key
-          ? `${sh.key} overridden by ${nameOf(sh.by_preset_id)}`
-          : `${nameOf(sh.preset_id)} replaced by ${nameOf(sh.by_preset_id)}`
-      ));
+      const shadowItems = (res.shadowed ?? []).map((sh) => {
+        const winner = sh.by_preset_name ?? nameOf(sh.by_preset_id);
+        return sh.channel === 'params' && sh.key
+          ? `${sh.key} overridden by ${winner}`
+          : `${nameOf(sh.preset_id)} replaced by ${winner}`;
+      });
       const shadowMsg = shadowItems.length ? ` Overrides: ${shadowItems.join('; ')}.` : '';
       const baseMsg = statusNote || (chosen.length === 1
         ? ((anyCarriesText || anyCarriesMedia)
           ? `Preset "${chosen[0].name}" applied.`
           : `Preset "${chosen[0].name}" applied. System prompt unchanged.`)
         : `Composed ${chosen.map((p) => `"${p.name}"`).join(' + ')}.`);
-      reportStatus(`${baseMsg}${shadowMsg}${dropMsg}`);
+      reportStatus(`${baseMsg}${keptManualNote}${shadowMsg}${dropMsg}`);
       drawer.requestRebuild({ force: true });
       syncIndicator();
       if (pickerDialog?.open) renderRolePickerList();
@@ -442,23 +459,34 @@ export function createPresetBar(ctx, {
           applyParams: Object.keys(preset.params ?? {}).length > 0,
           forceApplyParams: Object.keys(preset.params ?? {}).length > 0,
           replaceMedia: presetMedia(preset).length > 0,
+          preserveCustomMedia: true,
+          preserveManualPrompt: true,
           statusNote: `Removed add-on "${preset.name}".`,
         });
       }
       // If no replacing base/bundle/recipe is in the stack, resolve just this
-      // add-on onto the existing custom prompt so earlier custom text is never lost.
+      // add-on onto the existing custom prompt so earlier custom text is never lost,
+      // while keeping active media/sampler chips in the resolve list if this add-on
+      // touches params or media.
       const hasReplacingBase = curPresets.some((p) => (
         presetKind(p) === 'recipe'
         || (Boolean(presetPrompt(p)) && (p.prompt_mode || 'replace') === 'replace')
       ));
       const baseSystem = !hasReplacingBase ? (getPrompt() || null) : null;
+      const nonTextIds = !hasReplacingBase
+        ? curIds.filter((id) => {
+          const k = presetKind(map.get(id));
+          return k === 'media' || k === 'sampler';
+        })
+        : [];
       return applyStack([...curIds, preset.id], {
         baseSystem,
-        resolveIds: !hasReplacingBase ? [preset.id] : null,
+        resolveIds: !hasReplacingBase ? [...nonTextIds, preset.id] : null,
         applyPrompt: true,
         applyMedia: presetMedia(preset).length > 0,
         applyParams: Object.keys(preset.params ?? {}).length > 0,
         replaceMedia: false,
+        preserveCustomMedia: true,
         statusNote: `Layered add-on "${preset.name}".`,
       });
     }
@@ -471,6 +499,7 @@ export function createPresetBar(ctx, {
           applyMedia: true,
           applyParams: false,
           replaceMedia: true,
+          preserveCustomMedia: true,
           statusNote: `Removed media "${preset.name}".`,
         });
       }
@@ -479,6 +508,7 @@ export function createPresetBar(ctx, {
         applyMedia: true,
         applyParams: false,
         replaceMedia: true,
+        preserveCustomMedia: true,
         statusNote: `Added media "${preset.name}" (prompt unchanged).`,
       });
     }
@@ -530,6 +560,7 @@ export function createPresetBar(ctx, {
       applyParams: shouldApplyParams,
       forceApplyParams: kind === 'bundle',
       replaceMedia: true,
+      preserveCustomMedia: true,
     });
   }
 
@@ -544,7 +575,10 @@ export function createPresetBar(ctx, {
     if (!nextIds.length) {
       writeStackIds([]);
       if (removedHadParams) bag.apply({});
-      if (removedHadMedia && setMedia) setMedia([]);
+      if (removedHadMedia && setMedia) {
+        setMedia(mergePreservingCustomMedia([]));
+        lastPresetMediaKeys = new Set();
+      }
       reportStatus(removed ? `Removed "${removed.name}" from stack.` : 'Cleared preset stack.');
       drawer.requestRebuild({ force: true });
       syncIndicator();
@@ -557,6 +591,8 @@ export function createPresetBar(ctx, {
       applyParams: removedHadParams,
       forceApplyParams: removedHadParams,
       replaceMedia: removedHadMedia,
+      preserveCustomMedia: true,
+      preserveManualPrompt: true,
       statusNote: removed ? `Removed "${removed.name}" from stack.` : undefined,
     });
   }
@@ -565,9 +601,11 @@ export function createPresetBar(ctx, {
     `A preset named "${name}" already exists. Pick another name, or edit that one on the Presets page.`;
 
   async function saveAsNew(name, { asRecipe = false, role = 'full' } = {}) {
+    if (savingNew) return false;
     name = name.trim();
     if (!name) return false;
     const startDocId = docId?.() ?? null;
+    savingNew = true;
     try {
       await refresh();
       if (!ctx.alive || (docId?.() ?? null) !== startDocId) return false;
@@ -592,11 +630,13 @@ export function createPresetBar(ctx, {
       } else if (role === 'base' || role === 'lens_append' || role === 'lens_prepend') {
         const prompt = getPrompt();
         const media = getMedia ? (getMedia() ?? []) : [];
-        if (!prompt && !media.length) {
+        if (!prompt) {
           reportStatus(
-            role === 'base'
-              ? 'Cannot save base preset: add a system prompt or system image first.'
-              : 'Cannot save add-on preset: add a system prompt or system image first.',
+            media.length
+              ? 'Add a system prompt first (or choose "Media only" to save reference images).'
+              : (role === 'base'
+                ? 'Cannot save base preset: add a system prompt first.'
+                : 'Cannot save add-on preset: add a system prompt first.'),
             true,
           );
           return false;
@@ -646,7 +686,11 @@ export function createPresetBar(ctx, {
       if (!ctx.alive) return false;
       presets.unshift(saved);
       if ((docId?.() ?? null) === startDocId) {
-        writeStackIds([saved.id]);
+        // Only replace the document's active stack on full/recipe saves; partial-role
+        // saves (Base/Add-on/Media/Knobs) leave the user's current stack intact.
+        if (asRecipe || role === 'full') {
+          writeStackIds([saved.id]);
+        }
         reportStatus(asRecipe
           ? `Recipe "${saved.name}" saved (links ${saved.composition?.length ?? 0} presets).`
           : `Preset "${saved.name}" saved.`);
@@ -658,6 +702,8 @@ export function createPresetBar(ctx, {
       if (!ctx.alive || (docId?.() ?? null) !== startDocId) return false;
       reportStatus(err.status === 409 ? nameTakenNote(name) : `Preset save failed: ${err.message}`, true);
       return false;
+    } finally {
+      savingNew = false;
     }
   }
 
@@ -829,7 +875,7 @@ export function createPresetBar(ctx, {
   function ensureRolePickerDialog() {
     if (pickerDialog) return pickerDialog;
     pickerTitleEl = createEl('h2', {
-      id: 'preset-picker-title',
+      id: pickerTitleId,
       class: 'preset-picker-dialog__title',
     }, ['Choose Base']);
     pickerNewBtn = createEl('button', {
@@ -874,7 +920,7 @@ export function createPresetBar(ctx, {
     pickerDialog = createEl('dialog', {
       class: 'preset-picker-dialog',
       closedby: 'any',
-      'aria-labelledby': 'preset-picker-title',
+      'aria-labelledby': pickerTitleId,
     }, [
       createEl('header', { class: 'preset-picker-dialog__head' }, [
         createEl('div', { class: 'preset-picker-dialog__top' }, [
@@ -886,7 +932,7 @@ export function createPresetBar(ctx, {
       pickerListEl,
     ]);
 
-    wireSafariLightDismiss(pickerDialog);
+    wireDialogLightDismiss(pickerDialog);
     pickerDialog.addEventListener('close', () => {
       if (pickerDialog) pickerDialog.returnValue = '';
     });
@@ -1003,9 +1049,18 @@ export function createPresetBar(ctx, {
       createEl('option', { value: 'sampler' }, ['Knobs only']),
     ]);
     const createBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save as a new preset']);
-    createBtn.addEventListener('click', () => saveAsNew(nameInput.value, { asRecipe: false, role: roleSelect.value }));
+    const runCreate = async () => {
+      if (createBtn.disabled) return;
+      createBtn.disabled = true;
+      try {
+        await saveAsNew(nameInput.value, { asRecipe: false, role: roleSelect.value });
+      } finally {
+        if (ctx.alive && createBtn.isConnected) createBtn.disabled = false;
+      }
+    };
+    createBtn.addEventListener('click', runCreate);
     nameInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') saveAsNew(nameInput.value, { asRecipe: false, role: roleSelect.value });
+      if (e.key === 'Enter') runCreate();
     });
 
     const saveRecipeBtn = stackList.length > 1

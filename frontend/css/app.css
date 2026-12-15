@@ -181,11 +181,6 @@ dialog::backdrop {
   white-space: nowrap;
 }
 
-.preset-stack {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
 .preset-stack__chip {
   display: inline-flex;
   align-items: center;

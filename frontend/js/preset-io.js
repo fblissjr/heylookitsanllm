@@ -26,6 +26,28 @@ const YAML_BOOL_OR_NULL = new Set(['true', 'false', 'null', 'yes', 'no', 'on', '
 const INT_RE = /^-?\d+$/;
 const FLOAT_RE = /^-?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)$/;
 
+export const PRESET_KIND_LABELS = Object.freeze({
+  base: 'Base',
+  lens: 'Add-on',
+  media: 'Media',
+  sampler: 'Knobs',
+  recipe: 'Recipe',
+  bundle: 'Bundle',
+});
+
+export function derivePresetKind(p) {
+  if (p?.kind) return p.kind;
+  if (p?.composition?.length) return 'recipe';
+  const hasText = Boolean(p?.system_prompt);
+  const hasMedia = Boolean(p?.system_media?.length);
+  const hasParams = Object.keys(p?.params ?? {}).length > 0;
+  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
+  if (!hasText && hasMedia && !hasParams) return 'media';
+  if (!hasText && !hasMedia && hasParams) return 'sampler';
+  if ((hasText || hasMedia) && hasParams) return 'bundle';
+  return 'base';
+}
+
 export function normalizePrompt(value) {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') {

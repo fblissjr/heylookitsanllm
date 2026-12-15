@@ -263,16 +263,6 @@ export function removeReticle(weave, nodeId, blobRef, pinNumber) {
   return true;
 }
 
-function clearReticles(weave, nodeId, blobRef) {
-  const node = weave.nodes[nodeId];
-  if (!node) return false;
-  const block = node.blocks.find((b) => b.type === 'image' && b.blobRef === blobRef);
-  if (!block) return false;
-  block.reticles = [];
-  weave.updatedAt = Date.now();
-  return true;
-}
-
 export function appendNode(weave, parentId, spec = {}) {
   if (!weave.nodes[parentId]) {
     throw new Error(`Parent node "${parentId}" does not exist.`);

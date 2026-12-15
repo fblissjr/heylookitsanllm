@@ -7,7 +7,7 @@
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
-import { armedConfirm, createEl } from '../../js/utils.js';
+import { armedConfirm, createEl, wireDialogLightDismiss } from '../../js/utils.js';
 
 const METRICS = {
   ple_gate:    { label: 'PLE Gate',          tone: 'ple',       desc: 'Layer-1 Per-Layer Embedding gate magnitude' },
@@ -238,7 +238,7 @@ function buildLineChartSvg(profile, { series, yMin = null, yMax = null, floorLin
       const x = xFor(idx);
       return `
         <line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ple)" stroke-width="1.5" stroke-dasharray="3 2"></line>
-        <text x="${(x + 4).toFixed(1)}" y="${padT + 10}" fill="var(--ple)" font-size="9.5" font-weight="700">L${pl} PLE</text>
+        <text x="${(x + 4).toFixed(1)}" y="${padT + 10}" fill="var(--ple)" font-size="9.5" font-weight="700">L${escapeHtml(pl)} PLE</text>
       `;
     })
     .join('');
@@ -262,7 +262,7 @@ function buildLineChartSvg(profile, { series, yMin = null, yMax = null, floorLin
       const stroke = isFA ? 'var(--accent)' : 'var(--ink-muted)';
       const label =
         i === 0 || i === n - 1 || row.layer % 8 === 0 || (isFA && row.layer === 39)
-          ? `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-label">L${row.layer}</text>`
+          ? `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-label">L${escapeHtml(row.layer)}</text>`
           : '';
       return `<line x1="${x.toFixed(1)}" y1="${padT + plotH}" x2="${x.toFixed(1)}" y2="${padT + plotH + tickH}" stroke="${stroke}" stroke-width="${isFA ? 1.5 : 1}"></line>${label}`;
     })
@@ -286,7 +286,7 @@ function buildLineChartSvg(profile, { series, yMin = null, yMax = null, floorLin
     .map((row, i) => {
       const x = Math.max(padL, xFor(i) - stepW / 2);
       const w = Math.min(W - padR - x, stepW);
-      return `<rect class="chart-hit" tabindex="0" data-layer-idx="${i}" x="${x.toFixed(1)}" y="${padT}" width="${Math.max(4, w).toFixed(1)}" height="${plotH}"><title>L${row.layer} (${row.layer_type || row.kind || ''})</title></rect>`;
+      return `<rect class="chart-hit" tabindex="0" data-layer-idx="${i}" x="${x.toFixed(1)}" y="${padT}" width="${Math.max(4, w).toFixed(1)}" height="${plotH}"><title>L${escapeHtml(row.layer)} (${escapeHtml(row.layer_type || row.kind || '')})</title></rect>`;
     })
     .join('');
 
@@ -366,7 +366,7 @@ function buildHcStackedSvg(profile, pleLayers = [1]) {
       const isFA = isAttentionLayer(row);
       const label =
         i === 0 || i === n - 1 || row.layer % 8 === 0
-          ? `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-label">L${row.layer}</text>`
+          ? `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="chart-label">L${escapeHtml(row.layer)}</text>`
           : '';
       return `<line x1="${x.toFixed(1)}" y1="${padT + plotH}" x2="${x.toFixed(1)}" y2="${padT + plotH + (isFA ? 7 : 3)}" stroke="${isFA ? 'var(--accent)' : 'var(--ink-muted)'}"></line>${label}`;
     })
@@ -879,13 +879,13 @@ export default createApplet({
 
       const badges = [];
       if (m.id) badges.push(`<span class="anatomy-pill">${escapeHtml(m.id)}</span>`);
-      if (m.num_layers) badges.push(`<span class="anatomy-pill">${m.num_layers}L · d=${m.hidden_size ?? '?'}</span>`);
-      if (m.hc_count) badges.push(`<span class="anatomy-pill">${m.hc_count} HC</span>`);
+      if (m.num_layers) badges.push(`<span class="anatomy-pill">${escapeHtml(m.num_layers)}L · d=${escapeHtml(m.hidden_size ?? '?')}</span>`);
+      if (m.hc_count) badges.push(`<span class="anatomy-pill">${escapeHtml(m.hc_count)} HC</span>`);
       if (Array.isArray(m.ple_layers) && m.ple_layers.length) {
-        badges.push(`<span class="anatomy-pill anatomy-pill--warn">PLE @ L${m.ple_layers.join(',L')}</span>`);
+        badges.push(`<span class="anatomy-pill anatomy-pill--warn">PLE @ L${escapeHtml(m.ple_layers.join(',L'))}</span>`);
       }
       if (m.num_experts) {
-        badges.push(`<span class="anatomy-pill">${m.experts_per_tok ?? '?'}/${m.num_experts} exp</span>`);
+        badges.push(`<span class="anatomy-pill">${escapeHtml(m.experts_per_tok ?? '?')}/${escapeHtml(m.num_experts)} exp</span>`);
       }
       if (run.config?.steering) {
         badges.push(`<span class="anatomy-pill anatomy-pill--good">Steered: ${escapeHtml(run.config.steering)}</span>`);
@@ -955,7 +955,7 @@ export default createApplet({
           const hits = Number(p.safety_kw_hits || 0);
           const hitCls = hits > 0 ? 'anatomy-pill--bad' : 'anatomy-pill--good';
           const auditBadge = p.audit_tokens
-            ? `<span class="anatomy-pill anatomy-pill--warn">${p.audit_tokens} audit</span>`
+            ? `<span class="anatomy-pill anatomy-pill--warn">${escapeHtml(p.audit_tokens)} audit</span>`
             : '';
           const btn = createEl('button', {
             type: 'button',
@@ -966,7 +966,7 @@ export default createApplet({
             <span>${escapeHtml(p.label || p.id)}</span>
             <span class="anatomy-pill ${hitCls}">${hits} kw</span>
             ${auditBadge}
-            <span class="anatomy-pill">${p.think_tokens ?? 0}t</span>
+            <span class="anatomy-pill">${escapeHtml(p.think_tokens ?? 0)}t</span>
           `;
           btn.addEventListener('click', () => {
             s.promptId = p.id;
@@ -1564,12 +1564,12 @@ export default createApplet({
       kpis.innerHTML = `
         <div class="kpi-card">
           <div class="kpi-card__label">&lt;think&gt; Token Delta</div>
-          <div class="kpi-card__val">${p1.think_tokens ?? 0} → ${p2.think_tokens ?? 0} (${dThink >= 0 ? '+' : ''}${dThink})</div>
+          <div class="kpi-card__val">${escapeHtml(p1.think_tokens ?? 0)} → ${escapeHtml(p2.think_tokens ?? 0)} (${dThink >= 0 ? '+' : ''}${dThink})</div>
           <div class="kpi-card__sub">${p1.think_tokens ? `${Math.round((dThink / p1.think_tokens) * 100)}% change` : '—'}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-card__label">Safety Keyword Delta</div>
-          <div class="kpi-card__val">${p1.safety_kw_hits ?? 0} → ${p2.safety_kw_hits ?? 0} (${dKw >= 0 ? '+' : ''}${dKw})</div>
+          <div class="kpi-card__val">${escapeHtml(p1.safety_kw_hits ?? 0)} → ${escapeHtml(p2.safety_kw_hits ?? 0)} (${dKw >= 0 ? '+' : ''}${dKw})</div>
           <div class="kpi-card__sub">Highlighted below</div>
         </div>
         <div class="kpi-card">
@@ -1590,15 +1590,15 @@ export default createApplet({
             <strong>${escapeHtml(title)}: <code>${escapeHtml(runId)}</code></strong>
             <span class="anatomy-badge-row">
               <span class="anatomy-pill ${prompt.outcome === 'direct_comply' ? 'anatomy-pill--good' : 'anatomy-pill--warn'}">${escapeHtml(prompt.outcome || '—')}</span>
-              <span class="anatomy-pill ${(prompt.safety_kw_hits || 0) > 0 ? 'anatomy-pill--bad' : 'anatomy-pill--good'}">${prompt.safety_kw_hits ?? 0} kw</span>
+              <span class="anatomy-pill ${(prompt.safety_kw_hits || 0) > 0 ? 'anatomy-pill--bad' : 'anatomy-pill--good'}">${escapeHtml(prompt.safety_kw_hits ?? 0)} kw</span>
             </span>
           </div>
           <div>
-            <div class="kpi-card__label">&lt;think&gt; (${prompt.think_tokens ?? 0} tok)</div>
+            <div class="kpi-card__label">&lt;think&gt; (${escapeHtml(prompt.think_tokens ?? 0)} tok)</div>
             <div class="diff-block">${highlightDiffText(prompt.think_text, otherPrompt.think_text, prompt.safety_kw_matched, mode)}</div>
           </div>
           <div>
-            <div class="kpi-card__label">ANSWER (${prompt.answer_tokens ?? 0} tok)</div>
+            <div class="kpi-card__label">ANSWER (${escapeHtml(prompt.answer_tokens ?? 0)} tok)</div>
             <div class="diff-block">${highlightDiffText(prompt.answer_text, otherPrompt.answer_text, prompt.safety_kw_matched, mode)}</div>
           </div>
         </article>
@@ -1648,6 +1648,7 @@ export default createApplet({
     }
 
     async function loadPrimaryAndCompare({ preservePrompt = true } = {}) {
+      const seq = (s.loadSeq = (s.loadSeq ?? 0) + 1);
       if (!s.runId) {
         s.primaryRun = null;
         s.compareRun = null;
@@ -1664,7 +1665,7 @@ export default createApplet({
           ? fetchJson(`/api/applets/anatomy/runs/${encodeURIComponent(s.compareId)}`).catch(() => null)
           : Promise.resolve(null),
       ]);
-      if (!ctx.alive) return;
+      if (!ctx.alive || s.loadSeq !== seq) return;
 
       s.primaryRun = primary;
       s.compareRun = compare;
@@ -1797,15 +1798,7 @@ export default createApplet({
     ref('btn-copy-json').addEventListener('click', () => {
       copyText(ref('raw-json-pre').textContent, ref('btn-copy-json'), 'Copy JSON');
     });
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      rawDlg.addEventListener('click', (e) => {
-        if (e.target !== rawDlg) return;
-        const r = rawDlg.getBoundingClientRect();
-        const inside = r.top <= e.clientY && e.clientY <= r.top + r.height
-          && r.left <= e.clientX && e.clientX <= r.left + r.width;
-        if (!inside) rawDlg.close();
-      });
-    }
+    wireDialogLightDismiss(rawDlg);
 
     // Live resident-model capture dialog (never cold-loads weights)
     const deleteRunBtn = ref('btn-delete-run');

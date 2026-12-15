@@ -33,7 +33,7 @@ Done means:
 ### 1A. Security & Boundary Bypasses
 - [x] **`POST /v1/admin/models` bypasses `FILE_ONLY_FIELDS`** (`v2.0.446` — `ModelCreateRequest` in `config.py`, `admin_api.py`, contract test in `tests/contract/test_admin.py`).
 - [x] **Pipeline worker path-traversal bypass** (`v2.0.446` — `scripts/mlx_pipeline_worker.py` `is_relative_to`, `mlx_pipeline.py` 64 MiB recv cap + resolved symlink guard, unit test in `test_wave1_backend_fixes.py`).
-- [ ] **Anatomy `innerHTML` XSS sinks** `[coord: frontend-refactor]` (`frontend/applets/anatomy/index.js:241-289, 882-969, 1567-1601`): escape all capture JSON fields via `escapeHtml()` before `innerHTML`/`<title>` interpolation.
+- [x] **Anatomy `innerHTML` XSS sinks** `[coord: frontend-refactor]` (`v2.0.451` — escaped capture JSON fields via `escapeHtml()` before `innerHTML`/`<title>` interpolation in `frontend/applets/anatomy/index.js`).
 - [x] **`HostCheckMiddleware._reported` unbounded set & log injection** (`v2.0.446` — capped at 256 + `_sanitize_log_host` in `host_check.py`, unit test in `test_wave1_backend_fixes.py`).
 
 ### 1B. Backend Core, API, Store & Audio/CoreAI
@@ -74,21 +74,21 @@ Done means:
 - [ ] **Seeded speculative sampling `RequestRNG` & sparse nucleus** (`gemma4_runtime.py:2047-2078`, `mlx_vlm_patches.py:986-1040`): resolved cleanly via Wave 3's shared verify/draft helper (or patched directly in Wave 1 if Wave 3 is deferred).
 
 ### 1D. Frontend `[coord: frontend-refactor]`
-- [ ] **Chat Think depth cycling broken** (`frontend/applets/chat/index.js:492, 1096`): read `thinking?.depth?.values` instead of non-existent `thinking?.depths`.
-- [ ] **Invisible loaded-model dot in Switcher** (`frontend/css/shell.css:431`): replace undefined `var(--ok)` with a defined token from `tokens.css`.
-- [ ] **Nested `<dialog>` Escape & Switcher `Enter` trap** (`frontend/core/drawer.js:92-97, 155`, `frontend/core/switcher.js:325-330`): don't close Settings Drawer on Escape while a child `<dialog open>` is open; use `document.activeElement?.blur?.()`; don't hijack `Enter` on Switcher footer buttons/links.
-- [ ] **`v2.0.444` regressions:**
-  - `frontend/applets/loom/canvas.js:167-261`: fix ghost `activePointers` on uncaptured `.loom-cnode` drag (capture or window `pointerup`/`lostpointercapture`).
-  - `frontend/js/preset-bar.js:649, 832, 877, 1005`: don't wipe active preset stack with `writeStackIds([saved.id])` on partial-role saves; disable `createBtn` while saving; randomize `preset-picker-title` ID.
-  - `frontend/applets/loom/index.js:1789, 2114-2240, 2482-2526`: prevent stacking `beforetoggle` listeners on detached buttons; guard `startFork` against double-launch; add revision/sequence guards to `saveCurrentWeave` & `openSavedWeave`.
-  - `frontend/applets/chat/thread.js:711-777`: check `e.touches.length === 0` in `onTouchEnd` and reset `scrollTouchActive` on conversation switch/suspend.
-- [ ] **Loom, Audio, Chat & Stream edge cases:**
-  - `frontend/applets/loom/substrates.js:350-356`: honor `thinking_budget_tokens === 0` uncap sentinel (and validate `seed >= 0` / `reasoning_effort`).
-  - `frontend/applets/audio/index.js:463-464, 627-870`: keep `sttRecBtn.disabled` true when `!micSupported()`, refcount TTS/STT `setBusy`, clear stale `maxLength`, guard `rec.stop()` with `try/catch` + `ctx.active`.
-  - `frontend/applets/chat/index.js:1783-1795`: clear `s.systemMedia = []` in `refreshAfterResume` when open conversation was deleted.
-  - `frontend/applets/chat/attachments.js:217-230, 376-400`: skip `/image-plan` when `sized.length === 0`; guard `applyImageBudget` against overlapping runs.
-  - `frontend/js/audio-client.js:681-745` & `embed-kit.js:74-83`: `reader.cancel()` in `finally`; honor `AbortSignal` in retry `sleep()`.
-  - `frontend/applets/presets/index.js:1474-1533, 2276-2320` & `anatomy/index.js:1650-1689`: prevent `armedConfirm` clobbering dynamic bulk label, disable save/rename during await, add sequence guard to `loadPrimaryAndCompare`.
+- [x] **Chat Think depth cycling broken** (`v2.0.451` — `frontend/applets/chat/index.js`: reads `thinking?.depth?.values`).
+- [x] **Invisible loaded-model dot in Switcher** (`v2.0.451` — `frontend/css/shell.css`: uses `var(--viz-4)`).
+- [x] **Nested `<dialog>` Escape & Switcher `Enter` trap** (`v2.0.451` — `frontend/core/drawer.js` yields on child `<dialog open>` + optional `blur()`, `frontend/core/switcher.js` skips footer buttons/links).
+- [x] **`v2.0.444` regressions (`v2.0.451`):**
+  - `frontend/applets/loom/canvas.js`: window `pointerup`/`pointercancel` + `lostpointercapture` cleanup.
+  - `frontend/js/preset-bar.js`: partial-role saves preserve active stack; `createBtn` disabled while saving; unique `preset-picker-title-<n>` ID.
+  - `frontend/applets/loom/index.js`: deduplicated `beforetoggle` listener; `startingFork` double-launch guard; `weaveRev` & `openWeaveSeq` guards on `saveCurrentWeave`/`openSavedWeave`.
+  - `frontend/applets/chat/thread.js`: `e.touches.length === 0` in `onTouchEnd` + `scrollTouchActive` reset on suspend/forced scroll.
+- [x] **Loom, Audio, Chat & Stream edge cases (`v2.0.451`):**
+  - `frontend/applets/loom/substrates.js`: honors `thinking_budget_tokens === 0` uncap sentinel + validates `seed`/`reasoning_effort`.
+  - `frontend/applets/audio/index.js`: keeps `sttRecBtn.disabled = !micSupported()`, refcounts `busyCount` across TTS/STT `setBusy`, clears stale `maxlength`, wraps `rec.stop()` with `try/catch` + `ctx.active`.
+  - `frontend/applets/chat/index.js`: clears `s.systemMedia = []` in `refreshAfterResume` on deleted conversation.
+  - `frontend/applets/chat/attachments.js`: skips `/image-plan` when `sized.length === 0`; adds `imageBudgetSeq` guard to `applyImageBudget`.
+  - `frontend/js/audio-client.js` & `embed-kit.js`: `reader.cancel()` in `finally`; abort-aware retry delay.
+  - `frontend/applets/presets/index.js`, `utils.js`, & `anatomy/index.js`: `armedConfirm` captures current label on `arm()`, disables Save/Rename during await, and adds `loadSeq` guard to `loadPrimaryAndCompare`.
 
 ### 1E. Scripts & Hooks
 - [x] **`scripts/hooks/config_toml_posttool.py:42`** (`v2.0.446` — validates override-only `heylook.toml` + `[settings]` via `SettingsSchema`, unit test in `test_wave1_backend_fixes.py`).
@@ -111,8 +111,8 @@ Done means:
 - [ ] Evaluate retiring `src/heylook_llm/providers/common/lm_detokenizer.py` (358 LOC) against `mlx-vlm 0.8.4` (`BPEStreamingDetokenizer` + `_ServerTokenStreamer`, adapting `_seeding_subclass` in `generation_core.py`).
 
 ### 2B. Frontend Dead Code & CSS `[coord: frontend-refactor]`
-- [ ] Delete unused tokens `--data-chip-{ink,low,mid,hi}` (`frontend/css/tokens.css:34-37`), orphaned `.preset-stack` (`app.css:183-187`), invalid `flex-wrap: balance;` (`loom.css:348`), duplicate heading `text-wrap: balance` (`chat.css:216`).
-- [ ] Remove unused `{ api }` import (`embeddings/index.js:4`), dead `clearReticles` (`loom/weave.js:266-274`), dead `control.resetControl` hook (`settings-panel.js:246, 299`), unused `adminRow` param (`engine.js:356`), unused `api.createMessage` (`api.js:134`), and untracked `frontend/package-lock.json`.
+- [x] Delete unused tokens `--data-chip-{ink,low,mid,hi}` (`v2.0.451` — `frontend/css/tokens.css`, `tests/unit/test_css_token_contrast.py`), orphaned `.preset-stack` (`app.css`), invalid `flex-wrap: balance;` (`loom.css`), duplicate heading `text-wrap: balance` (`chat.css`).
+- [x] Remove unused `{ api }` import (`v2.0.451` — `embeddings/index.js`), dead `clearReticles` (`loom/weave.js`), dead `control.resetControl` hook (`settings-panel.js`), unused `adminRow` param (`engine.js`), unused `api.createMessage` (`api.js`). (Untracked `frontend/package-lock.json` remains local clutter.)
 
 ### 2C. Scripts, Tests & Local Clutter
 - [ ] Retire root `setup.sh` (superseded by `scripts/setup.py`), `tests/img/oldman_in_diner_1920s.png` (526 KB), `tests/fixtures/__init__.py`, `tests/e2e/bun.lock`, dead `PATCH_GDN_PACKED` fork test (`tests/unit/test_mlx_pipeline.py:264-309`), 4 unused fixtures in `tests/conftest.py:123-198`, and dead `isStreaming` / `clearData` in `tests/e2e/`.
@@ -147,9 +147,9 @@ Done means:
   - Unify `audio_runtime.py` streaming decode loop & LRU cache; unify `RequestEvent` logging across `messages_api` & `conversation_generate_api`; return typed `PresetDiff` from `preset_io.diff_preset`.
   - Fix "Derive, don't copy" violations: `router._identity` -> `model_registry.path_identity`, `monitoring_api.valid_ranges`, `ram_fit._SHARD_RE` -> `SPLIT_RE`, `host_check` headers -> `auth`, `model_importer` `"embedding_gemma2"`, `schema/audio` bounds, `template_info` -> `LlamaServerProvider` layering inversion.
 - [ ] **Deduplicate frontend primitives** `[coord: frontend-refactor]`:
-  - Extract `wireDialogLightDismiss(dialog)` into `frontend/js/utils.js` (replacing 7 copies).
-  - Route `frontend/js/preset-assist.js` through `parseSseStream` (`js/streaming.js`).
-  - Share `KIND_LABELS`/`presetKind` + preset form/knob/system-media builder across `preset-bar.js`, `prompt-section.js`, and `presets/index.js` (~220 LOC saved); align Loom `sanitizeLoomParams` with `js/settings.js`.
+  - [x] Extract `wireDialogLightDismiss(dialog)` into `frontend/js/utils.js` (`v2.0.451` — replaced copies in `hotkeys.js`, `preset-bar.js`, `presets/index.js`, `anatomy/index.js`, `embeddings/index.js`).
+  - [ ] Route `frontend/js/preset-assist.js` through `parseSseStream` (`js/streaming.js`).
+  - [ ] Share `PRESET_KIND_LABELS`/`derivePresetKind` (`v2.0.451` — done in `preset-io.js`) + remaining form/knob/system-media builder across `preset-bar.js`, `prompt-section.js`, and `presets/index.js`; align Loom `sanitizeLoomParams` with `js/settings.js`.
 
 **Wave 3 Verification Gate:** Full `pytest tests/unit/ tests/contract/`, `scripts/chain_probe.py` on Gemma 4 & Qwen3.5/Qwen4 for speculative/cache refactors, `cd tests/e2e && node run.mjs` for frontend deduplication.
 

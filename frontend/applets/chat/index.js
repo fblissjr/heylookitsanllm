@@ -489,7 +489,7 @@ function buildSkeleton(ctx) {
     const thinking = currentThinking(ctx);
     const caps = currentCaps(ctx);
     const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
-    const depths = thinking?.depths ?? [];
+    const depths = thinking?.depth?.values ?? [];
     const onDepths = depths.filter((d) => !isOffDepth(thinking, d));
     const canDisable = caps.includes(PARAM_META.enable_thinking.requiresCap)
       || depths.some((d) => isOffDepth(thinking, d));
@@ -1093,7 +1093,7 @@ function refreshThinkBtn(ctx) {
   const caps = currentCaps(ctx);
   const thinking = currentThinking(ctx);
   const hasSwitch = caps.includes(PARAM_META.enable_thinking.requiresCap);
-  const hasDepth = caps.includes('reasoning_effort') && (thinking?.depths?.length ?? 0) > 0;
+  const hasDepth = caps.includes('reasoning_effort') && (thinking?.depth?.values?.length ?? 0) > 0;
   s.thinkBtn.hidden = !(hasSwitch || hasDepth);
   const explicit = s.settingsBag.get('enable_thinking');
   const on = effectiveThinking(ctx);
@@ -1785,6 +1785,7 @@ async function refreshAfterResume(ctx) {
         s.activeId = null;
         s.messages = [];
         s.systemPrompt = null;
+        s.systemMedia = [];
         setLocalPresetStack(ctx, []);
         setRemoteGenerating(ctx, false);
         s.settingsBag.hydrate(null);

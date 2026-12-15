@@ -131,7 +131,6 @@ export async function request(method, path, body, { signal, keepalive = false } 
 const ROUTES = {
   // models + system
   listModels:        ['GET', () => '/v1/models'],
-  createMessage:     ['POST', () => '/v1/messages', true],
   systemMetrics:     ['GET', (force) => `/v1/system/metrics${force ? '?force_refresh=true' : ''}`],
   perfProfile:       ['GET', (range) => `/v1/performance/profile/${range}`],
   clearAllData:      ['POST', () => '/v1/data/clear'],
@@ -154,6 +153,7 @@ const ROUTES = {
   deleteMessage:     ['DELETE', (id, msgId) => `/v1/conversations/${id}/messages/${msgId}`],
 
   // presets (saved system prompt + sampler bundles)
+  presetSchema:      ['GET', () => '/v1/presets/schema'],
   listPresets:       ['GET', () => '/v1/presets'],
   createPreset:      ['POST', () => '/v1/presets', true],
   updatePreset:      ['PUT', (id) => `/v1/presets/${id}`, true],

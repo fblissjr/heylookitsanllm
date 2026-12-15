@@ -213,7 +213,6 @@
        pretty wrapping takes over. */
     .message-content :is(p, li) { text-wrap: pretty; }
     .message--streaming .message-content :is(p, li) { text-wrap: wrap; }
-    h1, h2, h3 { text-wrap: balance; }
     .message-content > :first-child { margin-top: 0; }
     .message-content > :last-child { margin-bottom: 0; }
     .message-content pre {

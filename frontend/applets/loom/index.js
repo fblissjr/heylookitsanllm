@@ -279,6 +279,7 @@ function hasUnsavedWeaveChanges(s) {
 
 function markWeaveDirty(ctx) {
   ctx.state.weaveDirty = true;
+  ctx.state.weaveRev = (ctx.state.weaveRev ?? 0) + 1;
   renderSaveState(ctx);
 }
 
@@ -321,17 +322,24 @@ function attachPopoverPositioner(popoverEl, triggerEl, placement = 'below') {
     popoverEl.style.positionAnchor = anchorName;
     return;
   }
+  popoverEl._posTrigger = triggerEl;
+  popoverEl._posPlacement = placement;
+  if (popoverEl._posBound) return;
+  popoverEl._posBound = true;
   popoverEl.addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'open') return;
     requestAnimationFrame(() => {
-      const tr = triggerEl.getBoundingClientRect();
+      const trig = popoverEl._posTrigger;
+      if (!trig || !trig.isConnected) return;
+      const tr = trig.getBoundingClientRect();
       const pr = popoverEl.getBoundingClientRect();
       const pad = 8;
       let left = tr.left;
       if (left + pr.width > window.innerWidth - pad) {
         left = Math.max(pad, window.innerWidth - pr.width - pad);
       }
-      let top = placement === 'above' ? tr.top - pr.height - 6 : tr.bottom + 4;
+      const pl = popoverEl._posPlacement || 'below';
+      let top = pl === 'above' ? tr.top - pr.height - 6 : tr.bottom + 4;
       if (top < pad) top = tr.bottom + 4;
       if (top + pr.height > window.innerHeight - pad) {
         top = Math.max(pad, tr.top - pr.height - 6);
@@ -2111,11 +2119,12 @@ async function startFork(ctx, {
   voiceCastFromImage = false,
 } = {}) {
   const s = ctx.state;
-  if (s.running) return;
+  if (s.running || s.startingFork) return;
   if (!s.modelId) {
     showStatus(ctx, 'No chat/vision models available.', true);
     return;
   }
+  s.startingFork = true;
 
   // Commit any open ancestor editor before forking so edits are never lost.
   if (s.editingAncId) {
@@ -2237,6 +2246,7 @@ async function startFork(ctx, {
   }
 
   const controller = ctx.linkedController();
+  s.startingFork = false;
   s.running = { controller };
   ctx.shell.setBusy(true, 'forking');
   s.streamingNodeIds.clear();
@@ -2482,17 +2492,21 @@ function renderSavedWeavesList(ctx) {
 async function saveCurrentWeave(ctx) {
   const s = ctx.state;
   if (s.saveWeaveBtn) s.saveWeaveBtn.disabled = true;
+  const startId = s.weave.id;
+  const startRev = s.weaveRev ?? 0;
   try {
     const payload = serializeWeave(s.weave, { includeMedia: true });
     await api.saveLoomWeave(
-      s.weave.id,
+      startId,
       { title: s.weave.title, weave: payload },
       { signal: ctx.signal },
     );
     if (!ctx.alive) return;
-    s.savedWeaveId = s.weave.id;
-    s.weaveDirty = false;
-    renderSaveState(ctx);
+    if (s.weave.id === startId) {
+      s.savedWeaveId = startId;
+      if ((s.weaveRev ?? 0) === startRev) s.weaveDirty = false;
+      renderSaveState(ctx);
+    }
     await refreshSavedWeaves(ctx);
     showStatus(ctx, `Saved "${s.weave.title}" to data/loom.db.`);
   } catch (err) {
@@ -2504,13 +2518,15 @@ async function saveCurrentWeave(ctx) {
 
 async function openSavedWeave(ctx, id) {
   const s = ctx.state;
+  const seq = (s.openWeaveSeq = (s.openWeaveSeq ?? 0) + 1);
   try {
     const res = await api.getLoomWeave(id, { signal: ctx.signal });
-    if (!ctx.alive) return;
+    if (!ctx.alive || s.openWeaveSeq !== seq) return;
     if (s.running) stopRun(ctx);
     s.weave = deserializeWeave(res.weave);
     s.savedWeaveId = res.id || s.weave.id;
     s.weaveDirty = false;
+    s.weaveRev = (s.weaveRev ?? 0) + 1;
     s.splitTarget = null;
     s.editingAncId = null;
     s.hoverSiblingId = null;

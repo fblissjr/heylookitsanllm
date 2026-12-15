@@ -345,7 +345,6 @@
     .loom-lens-grid {
       display: flex;
       flex-wrap: wrap;
-      flex-wrap: balance;
       gap: var(--space-1);
     }
 

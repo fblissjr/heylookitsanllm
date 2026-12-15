@@ -247,7 +247,7 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
   // innerHTML, not textContent: an ICON button (static SVG markup we author,
   // e.g. the sidebar's Del) must come back as the icon after a disarm, not
   // as an empty button. The armed label itself is still plain text.
-  const original = btn.innerHTML;
+  let original = btn.innerHTML;
   let armed = false;
   let timer = null;
   let armedFor = null; // what the pending arm is a promise ABOUT
@@ -263,6 +263,7 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
   });
 
   function arm() {
+    if (!armed) original = btn.innerHTML;
     armed = true;
     armedFor = target?.() ?? null;
     btn.classList.add('btn--armed');
@@ -295,6 +296,23 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
   return btn;
 }
 
+
+// Fallback light-dismiss for <dialog closedby="any"> on browsers without
+// native closedBy support (e.g. older Safari). Requires pointerdown AND
+// pointerup outside the dialog box so dragging text inside does not dismiss.
+export function wireDialogLightDismiss(dialog) {
+  if (!dialog || typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) return;
+  const outside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  dialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && outside(e) && dialog.open) dialog.close();
+    pressedOutside = false;
+  });
+}
 
 // Browser-local storage lives in `./storage.js` (re-exported here for callers).
 export { lsRead, lsWrite, sweepRetiredStorage } from './storage.js';

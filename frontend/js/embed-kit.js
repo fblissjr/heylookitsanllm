@@ -77,7 +77,14 @@ export async function embedWithRetry(args, tries = 4) {
       return await embedBatch(args);
     } catch (error) {
       if (![429, 503].includes(error.status) || attempt >= tries || args.signal?.aborted) throw error;
-      await sleep(1500 * (attempt + 1));
+      const sig = args.signal;
+      await new Promise((resolve) => {
+        if (sig?.aborted) { resolve(); return; }
+        const onAbort = () => { clearTimeout(t); resolve(); };
+        const t = setTimeout(() => { sig?.removeEventListener?.('abort', onAbort); resolve(); }, 1500 * (attempt + 1));
+        sig?.addEventListener?.('abort', onAbort, { once: true });
+      });
+      if (sig?.aborted) throw error;
     }
   }
 }

@@ -428,7 +428,7 @@
     background: var(--line-strong);
     flex-shrink: 0;
   }
-  .switcher__server-dot--loaded { background: var(--ok); }
+  .switcher__server-dot--loaded { background: var(--viz-4); }
   .switcher__server-dot--busy   { background: var(--accent); }
   .switcher__server-text {
     overflow: hidden;

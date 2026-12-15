@@ -1,7 +1,7 @@
 // Embeddings studio applet (#/embeddings): Compare workbench and Embedding Lab (retrieval benchmark).
 import { createApplet } from "../../core/applet.js";
-import { createEl as el } from "../../js/utils.js";
-import { api, requestId, httpError } from "../../js/api.js";
+import { createEl as el, wireDialogLightDismiss } from "../../js/utils.js";
+import { requestId, httpError } from "../../js/api.js";
 import {
   buildPlan, buildSampleDataset, embedWithRetry,
   evaluateCase, fileToBase64, kindOf, maxBytesFor, maxTextCharsFor, mediaBlock, mimeOf,
@@ -81,20 +81,7 @@ export default createApplet({
       previewVideo,
       previewFrames,
     ]);
-    // Fallback for browsers without native <dialog closedby="any"> support (FB-25).
-    if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
-      previewDialog.addEventListener("click", (event) => {
-        if (event.target !== previewDialog) return;
-        const rect = previewDialog.getBoundingClientRect();
-        const inside = (
-          rect.top <= event.clientY
-          && event.clientY <= rect.top + rect.height
-          && rect.left <= event.clientX
-          && event.clientX <= rect.left + rect.width
-        );
-        if (!inside) previewDialog.close();
-      });
-    }
+    wireDialogLightDismiss(previewDialog);
     function cleanupPreview() {
       previewVideo.pause?.();
       previewVideo.removeAttribute("src");

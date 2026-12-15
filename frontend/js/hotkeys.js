@@ -4,7 +4,7 @@
 // - `Escape`: dismisses page-level overlays or stops an active generation when
 //   no modal dialog or settings drawer is open.
 
-import { createEl } from './utils.js';
+import { createEl, wireDialogLightDismiss } from './utils.js';
 
 let dialogEl = null;
 
@@ -57,21 +57,7 @@ export function mountHotkeysModal() {
     'aria-labelledby': 'hotkeys-dialog-title',
   }, [form]);
 
-  // Fallback for browsers without native <dialog closedby="any"> support (e.g. Safari).
-  if (!('closedBy' in HTMLDialogElement.prototype)) {
-    dialogEl.addEventListener('click', (event) => {
-      if (event.target !== dialogEl) return;
-      const rect = dialogEl.getBoundingClientRect();
-      const isDialogContent = (
-        rect.top <= event.clientY
-        && event.clientY <= rect.top + rect.height
-        && rect.left <= event.clientX
-        && event.clientX <= rect.left + rect.width
-      );
-      if (isDialogContent) return;
-      dialogEl.close();
-    });
-  }
+  wireDialogLightDismiss(dialogEl);
 
   document.body.append(dialogEl);
 

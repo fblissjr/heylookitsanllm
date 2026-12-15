@@ -218,6 +218,10 @@ export async function priceStagedImages(ctx) {
   for (const img of imgs) {
     if (!sized.includes(img)) img.plan = { note: 'size unknown' };
   }
+  if (!sized.length) {
+    paintStagedPlans(ctx);
+    return;
+  }
   if (!s.loadedIds.has(id)) {
     for (const img of sized) img.plan = { note: `load ${id} to see what this image costs` };
     paintStagedPlans(ctx);
@@ -377,6 +381,7 @@ async function applyImageBudget(ctx, budgetId) {
   const s = ctx.state;
   if (s.imageBudget === budgetId) return;
   s.imageBudget = budgetId;
+  const seq = (s.imageBudgetSeq = (s.imageBudgetSeq ?? 0) + 1);
   const imgs = s.pendingImages ?? [];
   if (!imgs.length) return;
   const budgetTokens = currentBudgetTokens(ctx);
@@ -384,7 +389,7 @@ async function applyImageBudget(ctx, budgetId) {
   for (const img of imgs) {
     if (!img.original) continue;
     const out = await prepareImage(img.original, { budgetTokens, vision });
-    if (!ctx.alive || !s.pendingImages.includes(img)) return;
+    if (!ctx.alive || s.imageBudgetSeq !== seq || !s.pendingImages.includes(img)) return;
     if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
     Object.assign(img, {
       blob: out.blob,
@@ -395,6 +400,7 @@ async function applyImageBudget(ctx, budgetId) {
       resized: out.resized,
     });
   }
+  if (!ctx.alive || s.imageBudgetSeq !== seq) return;
   renderAttachStrip(ctx);
   await priceStagedImages(ctx);
 }

@@ -461,7 +461,9 @@ export default createApplet({
 
       // Limits
       if (limits.max_input_chars) ttsText.maxLength = Number(limits.max_input_chars);
+      else ttsText.removeAttribute('maxlength');
       if (limits.max_instruct_chars) ttsInstructInput.maxLength = Number(limits.max_instruct_chars);
+      else ttsInstructInput.removeAttribute('maxlength');
 
       // Instruct gate
       const hasInstruct = caps.has('tts_instruct') || Boolean(audio.supports_instruct);
@@ -604,7 +606,8 @@ export default createApplet({
       ttsSpeakBtn.disabled = true;
       ttsWavBtn.disabled = true;
       ttsStopBtn.hidden = false;
-      ctx.shell.setBusy(true, 'audio');
+      s.busyCount = Math.max(0, (s.busyCount ?? 0) + 1);
+      ctx.shell.setBusy(s.busyCount > 0, 'audio');
       setStatus(ttsTelemetry, 'Streaming speech…');
       try {
         const res = await s.player.speak({
@@ -624,7 +627,8 @@ export default createApplet({
           setStatus(ttsTelemetry, `Speech failed: ${err.message}`, true);
         }
       } finally {
-        ctx.shell.setBusy(false);
+        s.busyCount = Math.max(0, (s.busyCount ?? 0) - 1);
+        ctx.shell.setBusy(s.busyCount > 0, 'audio');
         if (ctx.alive) {
           ttsSpeakBtn.disabled = false;
           ttsWavBtn.disabled = false;
@@ -656,7 +660,8 @@ export default createApplet({
       const reqId = requestId();
       s.wavAbort = ac;
       s.wavReqId = reqId;
-      ctx.shell.setBusy(true, 'audio');
+      s.busyCount = Math.max(0, (s.busyCount ?? 0) + 1);
+      ctx.shell.setBusy(s.busyCount > 0, 'audio');
       setStatus(ttsTelemetry, 'Rendering WAV…');
       try {
         const res = await synthesizeWav({ payload, signal: ac.signal, reqId });
@@ -675,7 +680,8 @@ export default createApplet({
           setStatus(ttsTelemetry, `WAV failed: ${err.message}`, true);
         }
       } finally {
-        ctx.shell.setBusy(false);
+        s.busyCount = Math.max(0, (s.busyCount ?? 0) - 1);
+        ctx.shell.setBusy(s.busyCount > 0, 'audio');
         ac.abort();
         if (s.wavAbort === ac) { s.wavAbort = null; s.wavReqId = null; }
         if (ctx.alive) {
@@ -821,7 +827,8 @@ export default createApplet({
       sttRecBtn.disabled = true;
       sttUploadBtn.disabled = true;
       sttCancelBtn.hidden = false;
-      ctx.shell.setBusy(true, 'audio');
+      s.busyCount = Math.max(0, (s.busyCount ?? 0) + 1);
+      ctx.shell.setBusy(s.busyCount > 0, 'audio');
       setStatus(sttTelemetry, `Transcribing with ${row.id}…`);
       try {
         const res = await transcribeWav({
@@ -846,11 +853,12 @@ export default createApplet({
           setStatus(sttTelemetry, `Transcription failed: ${err.message}`, true);
         }
       } finally {
-        ctx.shell.setBusy(false);
+        s.busyCount = Math.max(0, (s.busyCount ?? 0) - 1);
+        ctx.shell.setBusy(s.busyCount > 0, 'audio');
         ac.abort();
         if (s.sttAbort === ac) { s.sttAbort = null; s.sttReqId = null; }
         if (ctx.alive) {
-          sttRecBtn.disabled = false;
+          sttRecBtn.disabled = !micSupported();
           sttUploadBtn.disabled = false;
           sttCancelBtn.hidden = true;
         }
@@ -867,8 +875,14 @@ export default createApplet({
         sttRecBtn.setAttribute('aria-pressed', 'false');
         sttRecBtn.classList.remove('btn--recording');
         sttRecBtn.textContent = 'Record mic';
-        const out = await rec.stop();
-        if (!ctx.alive) return;
+        let out;
+        try {
+          out = await rec.stop();
+        } catch (err) {
+          if (ctx.alive) setStatus(sttTelemetry, `Recording failed: ${err.message}`, true);
+          return;
+        }
+        if (!ctx.alive || ctx.active === false) return;
         await runTranscription(out.blob, 'mic-recording.wav');
         return;
       }

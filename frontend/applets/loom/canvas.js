@@ -259,6 +259,9 @@ export function createCanvasController({
   };
   wrap.addEventListener('pointerup', endPointer);
   wrap.addEventListener('pointercancel', endPointer);
+  wrap.addEventListener('lostpointercapture', endPointer);
+  window.addEventListener('pointerup', endPointer);
+  window.addEventListener('pointercancel', endPointer);
 
   wrap.addEventListener('wheel', (e) => {
     e.preventDefault();

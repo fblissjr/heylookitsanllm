@@ -5,6 +5,8 @@
 // CSS + View Transitions, and bridges cross-applet intents and busy badges.
 
 import { createEl } from '../js/utils.js';
+import { api } from '../js/api.js';
+import { hydratePresetSchema } from '../js/settings.js';
 import { sweepRetiredStorage } from '../js/storage.js';
 import { mountHotkeysModal } from '../js/hotkeys.js';
 import * as drawer from './drawer.js';
@@ -457,4 +459,5 @@ export async function mountShell() {
 
   await navigate();
   server.refresh({ force: false }).catch(() => {});
+  api.presetSchema().then(hydratePresetSchema).catch(() => {});
 }

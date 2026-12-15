@@ -338,8 +338,12 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
       (out.thinking && typeof out.thinking === 'object' && out.thinking.type === 'disabled');
 
     if (!thinkingExplicitlyOff) {
-      if (src.reasoning_effort && (!hasCaps || caps.has('reasoning_effort'))) {
-        out.reasoning_effort = src.reasoning_effort;
+      if (
+        typeof src.reasoning_effort === 'string' &&
+        /^[A-Za-z0-9_-]{1,32}$/.test(src.reasoning_effort.trim()) &&
+        (!hasCaps || caps.has('reasoning_effort'))
+      ) {
+        out.reasoning_effort = src.reasoning_effort.trim();
       }
       if (
         src.thinking_budget_tokens !== null &&
@@ -348,7 +352,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
         (!hasCaps || caps.has('thinking_budget'))
       ) {
         const budget = Math.floor(Number(src.thinking_budget_tokens));
-        if (budget >= 1) {
+        if (Number.isFinite(budget) && budget >= 0) {
           out.thinking = {
             type: 'enabled',
             budget_tokens: budget,
@@ -356,6 +360,10 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
         }
       }
     }
+  }
+
+  if (out.seed !== undefined && (!Number.isInteger(out.seed) || out.seed < 0 || out.seed > 4294967294)) {
+    delete out.seed;
   }
 
   return { params: out, warnings };

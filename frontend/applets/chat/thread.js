@@ -708,7 +708,8 @@ export function bindScrollIntent(ctx) {
       }
     }
   };
-  const onTouchEnd = () => {
+  const onTouchEnd = (e) => {
+    if (e.touches && e.touches.length > 0) return;
     s.scrollTouchActive = false;
     s.scrollTouchStartY = null;
     if (s.scrollUserDetached && (el.scrollHeight - el.scrollTop - el.clientHeight) <= REENGAGE_SLACK_PX) {
@@ -741,6 +742,13 @@ export function bindScrollIntent(ctx) {
   el.addEventListener('wheel', onWheel, passive);
   el.addEventListener('scroll', onScroll, passive);
 
+  if (ctx.onSuspend) {
+    ctx.onSuspend(() => {
+      s.scrollTouchActive = false;
+      s.scrollTouchStartY = null;
+    });
+  }
+
   return () => {
     el.removeEventListener('touchstart', onTouchStart);
     el.removeEventListener('touchmove', onTouchMove);
@@ -754,8 +762,11 @@ export function bindScrollIntent(ctx) {
 export function scrollMessages(ctx, force = false) {
   const s = ctx.state;
   const el = s.messagesEl;
-  if (force) s.scrollUserDetached = false;
-  else if (!followingTail(ctx)) return;
+  if (force) {
+    s.scrollUserDetached = false;
+    s.scrollTouchActive = false;
+    s.scrollTouchStartY = null;
+  } else if (!followingTail(ctx)) return;
   el.scrollTop = el.scrollHeight;
   s.pinnedTop = el.scrollTop;
 }

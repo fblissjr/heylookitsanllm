@@ -2831,6 +2831,17 @@ async function main() {
           return tags.includes('#summary') && tags.includes('#contract');
         });
         assert(tagBadgeOk, 'expected #summary and #contract user tag badges on preset card');
+        const tagSearchOk = await page.js(() => {
+          const search = document.querySelector('.presets__search');
+          if (!search) return false;
+          search.value = 'contract';
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+          const visible = [...document.querySelectorAll('.preset-card')].filter((c) => !c.hidden).map((c) => c.dataset.name);
+          search.value = '';
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+          return visible.includes('E2E Granular Add-on');
+        });
+        assert(tagSearchOk, 'expected tag search to filter to E2E Granular Add-on');
 
         // 2. #/presets -> New preset -> Knobs (sampler only)
         await clickText(page, '.presets__toolbar button', 'New preset');
@@ -2938,6 +2949,17 @@ async function main() {
         assert(nomodel.shadowed.some((s) => s.channel === 'params' && s.key === 'temperature' && s.by_preset_id === k2.id), 'shadowed override reported');
         assert(nomodel.resolved_tags.includes('base-tag') && nomodel.resolved_tags.includes('ref-sheet'), 'tags unioned');
 
+        // 1b. Verify media-only card on #/presets renders NO "Cache prefix" button
+        // Navigate via chat first in case the previous check already ended on #/presets.
+        await route(page, 'chat');
+        await route(page, 'presets');
+        await page.waitFor(() => Boolean(document.querySelector('.preset-card[data-name="E2E Channel Media"]')), 'Media card on #/presets');
+        const mediaHasCacheBtn = await page.js(() => {
+          const card = document.querySelector('.preset-card[data-name="E2E Channel Media"]');
+          return [...(card?.querySelectorAll('button') ?? [])].some((b) => /Cache prefix/i.test(b.textContent));
+        });
+        assert(!mediaHasCacheBtn, 'media-only preset card must not render Cache prefix button');
+
         // 2. Chat drawer: choose Base, then toggle Media (must NOT replace Base!), then stack K1 + K2
         await route(page, 'chat');
         await selectConv(page, conv);
@@ -2974,6 +2996,23 @@ async function main() {
         const statusText = await page.js(() => document.querySelector('.preset-status')?.textContent ?? '');
         assert(statusText.includes('Overrides:') && statusText.includes('temperature overridden by E2E Knobs Two'),
           `expected shadowed override note in .preset-status, got ${JSON.stringify(statusText)}`);
+
+        // Verify persisted conversation holds both media and merged stacked knobs, and removing K2 restores K1
+        await sleep(350);
+        const storedAfterStack = await api('GET', `/v1/conversations/${conv.id}`);
+        assert(storedAfterStack.params?.temperature === 1.1 && storedAfterStack.params?.min_p === 0.05,
+          `expected merged stacked knobs {temperature:1.1, min_p:0.05}, got ${JSON.stringify(storedAfterStack.params)}`);
+        await page.js(() => {
+          const chips = [...document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip')];
+          const k2Chip = chips.find((c) => c.textContent.includes('E2E Knobs Two'));
+          k2Chip?.querySelector('.preset-stack__rm')?.click();
+        });
+        await page.waitFor(() => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 1,
+          'K2 chip removed');
+        await sleep(350);
+        const storedAfterUnstack = await api('GET', `/v1/conversations/${conv.id}`);
+        assert(storedAfterUnstack.params?.temperature === 0.5 && storedAfterUnstack.params?.min_p === 0.05,
+          `expected removing K2 to restore K1 {temperature:0.5, min_p:0.05}, got ${JSON.stringify(storedAfterUnstack.params)}`);
       } finally {
         await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
         for (const id of createdIds) await api('DELETE', `/v1/presets/${id}`).catch(() => {});

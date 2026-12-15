@@ -353,7 +353,6 @@ export function formatDecodingStats(decoding) {
 export function activeDecodingSummary({
   caps = [],
   params = {},
-  adminRow = null,
   thinkingActive = true,
 } = {}) {
   const labels = [];

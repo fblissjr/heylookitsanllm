@@ -678,41 +678,45 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
           });
         }
       } else {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || run.stopped) break;
-          if (!value || !value.length) continue;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || run.stopped) break;
+            if (!value || !value.length) continue;
 
-          const decoded = decodePcm16Chunk(value, leftover);
-          leftover = decoded.leftover;
-          if (!decoded.samples.length) continue;
+            const decoded = decodePcm16Chunk(value, leftover);
+            leftover = decoded.leftover;
+            if (!decoded.samples.length) continue;
 
-          if (firstChunkMs === null) {
-            firstChunkMs = performance.now() - startedAt;
-            onFirstChunk?.({ firstChunkMs, sampleRate, voiceCache });
+            if (firstChunkMs === null) {
+              firstChunkMs = performance.now() - startedAt;
+              onFirstChunk?.({ firstChunkMs, sampleRate, voiceCache });
+            }
+            totalSamples += decoded.samples.length;
+
+            if (audioCtx && !run.stopped) {
+              const buf = audioCtx.createBuffer(1, decoded.samples.length, sampleRate);
+              buf.copyToChannel(decoded.samples, 0);
+              const src = audioCtx.createBufferSource();
+              src.buffer = buf;
+              src.connect(audioCtx.destination);
+              const now = audioCtx.currentTime;
+              if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
+              const startAt = nextPlayTime;
+              nextPlayTime += buf.duration;
+              run.sources.add(src);
+              src.onended = () => run.sources.delete(src);
+              src.start(startAt);
+            }
+            onProgress?.({
+              firstChunkMs,
+              durationS: totalSamples / sampleRate,
+              sampleRate,
+              voiceCache,
+            });
           }
-          totalSamples += decoded.samples.length;
-
-          if (audioCtx && !run.stopped) {
-            const buf = audioCtx.createBuffer(1, decoded.samples.length, sampleRate);
-            buf.copyToChannel(decoded.samples, 0);
-            const src = audioCtx.createBufferSource();
-            src.buffer = buf;
-            src.connect(audioCtx.destination);
-            const now = audioCtx.currentTime;
-            if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
-            const startAt = nextPlayTime;
-            nextPlayTime += buf.duration;
-            run.sources.add(src);
-            src.onended = () => run.sources.delete(src);
-            src.start(startAt);
-          }
-          onProgress?.({
-            firstChunkMs,
-            durationS: totalSamples / sampleRate,
-            sampleRate,
-            voiceCache,
-          });
+        } finally {
+          reader.cancel().catch(() => {});
         }
 
         // Wait cleanly for already-scheduled tail buffers to finish playing unless stopped.

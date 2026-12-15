@@ -243,8 +243,7 @@ export function createSettingsPanel({
     }
     reset.addEventListener('click', () => {
       bag.setMany(Object.fromEntries(keys.map((k) => [k, null])));
-      if (typeof control.resetControl === 'function') control.resetControl();
-      else if (meta.type === 'checkbox') control.checked = false;
+      if (meta.type === 'checkbox') control.checked = false;
       else control.value = '';
       syncAll();
       if (key === 'enable_thinking') syncDefaults();
@@ -296,8 +295,7 @@ export function createSettingsPanel({
   resetBtn.addEventListener('click', () => {
     bag.reset();
     for (const { meta, control } of controls) {
-      if (typeof control.resetControl === 'function') control.resetControl();
-      else if (meta.type === 'checkbox') control.checked = false;
+      if (meta.type === 'checkbox') control.checked = false;
       else control.value = '';
     }
     syncAll();

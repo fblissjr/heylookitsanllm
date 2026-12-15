@@ -31,7 +31,7 @@
 
 import { createApplet } from '../../core/applet.js';
 import { api } from '../../js/api.js';
-import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../../js/utils.js';
+import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
 import { PARAM_META } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
 import { filesToSystemMediaBlocks, systemMediaPreviewSrc, MAX_SYSTEM_IMAGES } from '../../js/prompt-section.js';
@@ -43,6 +43,8 @@ import {
   wireElementDropFiles,
 } from '../../js/clipboard-media.js';
 import {
+  PRESET_KIND_LABELS,
+  derivePresetKind,
   buildPresetsZip,
   parsePresetInputs,
   planImport,
@@ -52,14 +54,8 @@ import {
 } from '../../js/preset-io.js';
 import { runPresetAssist, streamAnthropicMessage, toolCapableModels } from '../../js/preset-assist.js';
 
-const KIND_LABELS = Object.freeze({
-  base: 'Base',
-  lens: 'Add-on',
-  media: 'Media',
-  sampler: 'Knobs',
-  recipe: 'Recipe',
-  bundle: 'Bundle',
-});
+const KIND_LABELS = PRESET_KIND_LABELS;
+const presetKind = derivePresetKind;
 
 const KIND_FILTERS = Object.freeze([
   ['all', 'All'],
@@ -81,19 +77,6 @@ function parseTagsInput(raw) {
     out.push(t);
   }
   return out;
-}
-
-function presetKind(p) {
-  if (p?.kind) return p.kind;
-  if (p?.composition?.length) return 'recipe';
-  const hasText = Boolean(p?.system_prompt);
-  const hasMedia = Boolean(p?.system_media?.length);
-  const hasParams = Object.keys(p?.params ?? {}).length > 0;
-  if ((p?.prompt_mode === 'prepend' || p?.prompt_mode === 'append') && hasText) return 'lens';
-  if (!hasText && hasMedia && !hasParams) return 'media';
-  if (!hasText && !hasMedia && hasParams) return 'sampler';
-  if ((hasText || hasMedia) && hasParams) return 'bundle';
-  return 'base';
 }
 
 function resolveRefLabel(presets, ref) {
@@ -775,8 +758,14 @@ function toggleNewPresetForm(ctx, initialRole = 'lens', { forceOpen = false } = 
     const externalKey = externalKeyInput.value.trim();
     const tags = parseTagsInput(tagsInput.value);
 
-    if ((role === 'base' || role === 'lens') && !hasPromptOrMedia) {
-      status(ctx, 'Add a system prompt or at least one system image.', true);
+    if ((role === 'base' || role === 'lens') && !promptText) {
+      status(
+        ctx,
+        draftMedia.length
+          ? 'Add a system prompt (or switch role to Media for reference images only).'
+          : 'Add a system prompt.',
+        true,
+      );
       promptEl.focus();
       return;
     }
@@ -1102,11 +1091,12 @@ function buildReadout(ctx, preset) {
         const idToName = new Map((res.resolved_presets ?? []).map((rp) => [rp.id, rp.name]));
         const nameOf = (id) => (id === 'caller' ? 'caller' : (idToName.get(id) ?? id));
         const dropped = (res.dropped ?? []).map((d) => `${d.key} (${d.reason})`);
-        const shadowed = (res.shadowed ?? []).map((sh) => (
-          sh.channel === 'params' && sh.key
-            ? `${sh.key} (${nameOf(sh.preset_id)} → ${nameOf(sh.by_preset_id)})`
-            : `${nameOf(sh.preset_id)} replaced by ${nameOf(sh.by_preset_id)}`
-        ));
+        const shadowed = (res.shadowed ?? []).map((sh) => {
+          const winner = sh.by_preset_name ?? nameOf(sh.by_preset_id);
+          return sh.channel === 'params' && sh.key
+            ? `${sh.key} (${nameOf(sh.preset_id)} → ${winner})`
+            : `${nameOf(sh.preset_id)} replaced by ${winner}`;
+        });
         const paramSources = Object.entries(res.param_sources ?? {}).map(([k, srcId]) => `${k}←${nameOf(srcId)}`);
         const resolvedTags = res.resolved_tags ?? [];
         const srcCount = (res.resolved_presets ?? []).length;
@@ -1182,7 +1172,7 @@ function buildReadout(ctx, preset) {
         : null,
     ].filter(Boolean),
   );
-  if (carriesPrompt(preset)) {
+  if (Boolean(preset.system_prompt?.trim())) {
     const s = ctx.state;
     const snaps = s.snapshotsByPreset?.get(preset.id) ?? [];
     const targetModel = s.loadedMlxModels?.[0] ?? null;
@@ -1468,15 +1458,23 @@ function buildEditor(ctx, preset) {
 
   const saveBtn = armedConfirm(
     createEl('button', { type: 'button', class: 'btn btn--sm btn--primary' }, ['Save']),
-    () => save(ctx, preset, {
-      openedAt,
-      system_prompt: promptValue(),
-      prompt_mode: modeSelect.value || 'replace',
-      tags: tagsValue(),
-      ...(mediaDirty ? { system_media: draftMedia } : {}),
-      ...(compDirty ? { composition: compEditor.getRefs() } : {}),
-      params: paramsValue(),
-    }),
+    async () => {
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true;
+      try {
+        await save(ctx, preset, {
+          openedAt,
+          system_prompt: promptValue(),
+          prompt_mode: modeSelect.value || 'replace',
+          tags: tagsValue(),
+          ...(mediaDirty ? { system_media: draftMedia } : {}),
+          ...(compDirty ? { composition: compEditor.getRefs() } : {}),
+          params: paramsValue(),
+        });
+      } finally {
+        if (ctx.alive && saveBtn.isConnected) saveBtn.disabled = false;
+      }
+    },
     'Remove prompt?',
     // The one write here that can cost typed work with nothing on screen to
     // show for it: emptying a prompt the preset stores.
@@ -1586,9 +1584,15 @@ function buildRename(ctx, preset) {
     class: 'input preset-card__rename', type: 'text', value: preset.name,
     'aria-label': `New name for ${preset.name}`,
   });
+  let saving = false;
+  const saveBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save name']);
+  const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
   const commit = async () => {
+    if (saving) return;
     const name = input.value.trim();
     if (!name || name === preset.name) { replaceCard(ctx, preset); return; }
+    saving = true;
+    saveBtn.disabled = true;
     try {
       const saved = await api.updatePreset(preset.id, { name });
       if (!ctx.alive) return;
@@ -1601,10 +1605,11 @@ function buildRename(ctx, preset) {
       status(ctx, err.status === 409
         ? `A preset named "${name}" already exists. Pick another name.`
         : `Rename failed: ${err.message}`, true);
+    } finally {
+      saving = false;
+      if (ctx.alive && saveBtn.isConnected) saveBtn.disabled = false;
     }
   };
-  const saveBtn = createEl('button', { type: 'button', class: 'btn btn--sm' }, ['Save name']);
-  const cancelBtn = createEl('button', { type: 'button', class: 'btn btn--sm btn--ghost' }, ['Cancel']);
   saveBtn.addEventListener('click', commit);
   cancelBtn.addEventListener('click', () => replaceCard(ctx, preset));
   input.addEventListener('keydown', (e) => {
@@ -1791,20 +1796,7 @@ function buildModalDialog(className, labelledBy) {
     closedby: 'any',
     'aria-labelledby': labelledBy,
   });
-  // Fallback for browsers without native <dialog closedby="any"> support (e.g. Safari).
-  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-    dialog.addEventListener('click', (event) => {
-      if (event.target !== dialog) return;
-      const rect = dialog.getBoundingClientRect();
-      const inside = (
-        rect.top <= event.clientY
-        && event.clientY <= rect.top + rect.height
-        && rect.left <= event.clientX
-        && event.clientX <= rect.left + rect.width
-      );
-      if (!inside) dialog.close();
-    });
-  }
+  wireDialogLightDismiss(dialog);
   return dialog;
 }
 
@@ -2135,6 +2127,18 @@ function buildDiffBlock(item) {
       createEl('div', { class: 'preset-diff__code' }, [
         createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldComp}`]),
         createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newComp}`]),
+      ]),
+    );
+  }
+
+  if (item.tagsChanged) {
+    const oldTags = (item.existing?.tags ?? []).map((t) => `#${t}`).join(' ') || '(none)';
+    const newTags = (item.incoming.tags ?? []).map((t) => `#${t}`).join(' ') || '(none)';
+    children.push(
+      createEl('div', { class: 'preset-diff__label small muted' }, ['Tags']),
+      createEl('div', { class: 'preset-diff__code' }, [
+        createEl('div', { class: 'preset-diff__line preset-diff__line--del' }, [`- ${oldTags}`]),
+        createEl('div', { class: 'preset-diff__line preset-diff__line--add' }, [`+ ${newTags}`]),
       ]),
     );
   }
@@ -2486,6 +2490,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
           ...(item.incoming.composition !== undefined
             ? { composition: item.incoming.composition }
             : {}),
+          ...(item.incoming.tags?.length
+            ? { tags: item.incoming.tags }
+            : {}),
         });
         createdPresets.push(createdRow);
         created += 1;
@@ -2513,6 +2520,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
             ? { system_media: item.incoming.system_media }
             : {}),
           composition: item.incoming.composition?.length ? item.incoming.composition : null,
+          ...(item.incoming.tags !== undefined
+            ? { tags: item.incoming.tags }
+            : {}),
         });
         updatedPresets.push(savedRow);
         updated += 1;
