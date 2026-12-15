@@ -29,7 +29,7 @@ import pytest
 
 from heylook_llm.messages_api import StreamingEventTranslator
 from heylook_llm.perf_collector import ChunkTelemetry, build_performance
-from heylook_llm.providers.base import CacheReport, DecodingReport, SpecReport
+from heylook_llm.providers.base import CacheReport, DecodingReport, SamplingReport, SpecReport
 from heylook_llm.schema.responses import PerformanceInfo
 
 
@@ -46,6 +46,10 @@ def _fully_measured() -> ChunkTelemetry:
         layer_contrast=1.0,
         layer_contrast_ref_layer=27,
         draft_blocked="layer_contrast",
+    )
+    t.sampling = SamplingReport(
+        values={"temperature": 0.7, "max_tokens": 1024, "enable_thinking": False},
+        sources={"temperature": "vendor", "max_tokens": "default", "enable_thinking": "default"},
     )
     return t
 

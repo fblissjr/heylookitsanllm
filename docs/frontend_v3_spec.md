@@ -383,7 +383,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   probable_budget_skipped | probable_evicted` (gguf, from heylook's cache witness;
   `probable_*` is inferred, not engine-reported); `reason` says it as a sentence; `performance.speculative` = `{drafted, accepted,
   emitted, acceptance_rate, draft_share}` (replaces `draft_acceptance`, which
-  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `layer_contrast` passes through `<think>...</think>` at `0.0` when thinking is active and contrasts visible output tokens).
+  meant accepted/drafted on gguf and accepted/emitted on MLX); `performance.decoding` (v2.0.340) = `{layer_contrast?, layer_contrast_ref_layer?, loop_contrast?, draft_blocked?}` (omitted when no decoding modifier or draft-skip applied; `layer_contrast` passes through `<think>...</think>` at `0.0` when thinking is active and contrasts visible output tokens); `performance.sampling` (v2.0.458) = `{values, sources, dropped?}` (effective sampler values, winning cascade layer per key `"default"|"vendor"|"model"|"request"`, and non-fatal stored-default drops — derived directly from `resolve_effective_sampling_trace` on both MLX and gguf; persisted into `db.message_stats` and shown 1-tap deep in Chat's message stats `<details>`).
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,

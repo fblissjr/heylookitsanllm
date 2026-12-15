@@ -123,6 +123,28 @@ class DecodingReport:
         return out
 
 
+@dataclass(slots=True, frozen=True)
+class SamplingReport:
+    """Effective sampler values, winning cascade layer per key, and non-fatal drops.
+
+    Content-free (numbers, booleans, and short enum/layer strings) so it is safe
+    to emit on ``performance.sampling`` and persist in ``db.message_stats``.
+    """
+
+    values: dict[str, Any]
+    sources: dict[str, str]
+    dropped: tuple[dict[str, str], ...] = ()
+
+    def to_wire(self) -> dict:
+        out: dict[str, Any] = {
+            "values": dict(self.values),
+            "sources": dict(self.sources),
+        }
+        if self.dropped:
+            out["dropped"] = [dict(d) for d in self.dropped]
+        return out
+
+
 @dataclass(slots=True)
 class GenerationChunk:
     """The one chunk type providers yield -- heylook-owned, engine-neutral.
@@ -161,6 +183,7 @@ class GenerationChunk:
     cache: Optional[CacheReport] = None
     spec: Optional[SpecReport] = None
     decoding: Optional[DecodingReport] = None
+    sampling: Optional[SamplingReport] = None
 
     @classmethod
     def from_engine(cls, r: Any) -> "GenerationChunk":

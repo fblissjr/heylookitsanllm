@@ -17,11 +17,11 @@ from mlx_vlm.prompt_utils import apply_chat_template as mlx_vlm_apply_chat_templ
 
 from ..config import ChatRequest, ModelMetrics, MLX_RUNTIME_DEFAULT_FIELDS
 from .abort import AbortEvent
-from .base import BaseProvider, CacheReport, DecodingReport, GenerationChunk, GenerationFailed, InvalidGenerationRequest
+from .base import BaseProvider, CacheReport, DecodingReport, GenerationChunk, GenerationFailed, InvalidGenerationRequest, SamplingReport
 # Layer-1 sampler floor -- provider-shared, defined in heylook_llm.samplers
 # (the llama-server provider applies the same floor).
 from ..capabilities import model_context_length
-from ..samplers import GLOBAL_SAMPLER_FLOOR, load_vendor_sampling, resolve_effective_sampling
+from ..samplers import GLOBAL_SAMPLER_FLOOR, load_vendor_sampling, resolve_effective_sampling_trace
 from ..thinking_controls import detect as detect_thinking
 from .common.samplers import build as build_sampler
 from .common.gemma4_runtime import bind_gemma4_drafter, bind_gemma4_runtime
@@ -2046,37 +2046,38 @@ class MLXProvider(BaseProvider):
             raise GenerationFailed(f"Model '{self.model_id}' has no text strategy")
         return strategy.render_prompt(request, effective_request, self.model, self.processor)
 
-    def _apply_model_defaults(self, request: ChatRequest) -> dict:
-        """Effective request config: the shared cascade + MLX runtime fields.
-
-        Layer semantics live in ``samplers.resolve_effective_sampling`` (one
-        implementation for every provider -- do not re-inline a cascade
-        here). This wrapper adds the two MLX-only pieces: the cached vendor
-        layer read and the runtime-default (cache/spec-decode) fields.
-        """
-        # Vendor layer source: the model's own generation_config.json, read
-        # once and cached on the provider.
+    def _apply_model_defaults_with_sampling(self, request: ChatRequest) -> tuple[dict, SamplingReport]:
+        """Effective request config + sampling receipt: shared cascade + MLX runtime fields."""
         if self._vendor_sampling is None:
             self._vendor_sampling = load_vendor_sampling(self.config.get('model_path', ''))
 
-        merged_config = resolve_effective_sampling(
+        trace = resolve_effective_sampling_trace(
             request, self.config, vendor=self._vendor_sampling,
             thinking_capable=self.thinking_capable,
             thinking=detect_thinking(getattr(getattr(self, "_template_info", None),
                                              "chat_template", None)))
+        merged_config = dict(trace.values)
+        sampling_values = dict(trace.values)
+        sampling_sources = dict(trace.sources)
 
-        # Cache + speculative-decoding fields tagged with
-        # json_schema_extra={"is_runtime_default": True} on MLXModelConfig.
-        # Adding a new tagged field auto-propagates here. Disjoint from the
-        # sampler keys, so ordering vs the cascade is immaterial.
         for key in MLX_RUNTIME_DEFAULT_FIELDS:
             if key not in merged_config and key in self.config:
                 merged_config[key] = self.config[key]
 
         if request.warm_only:
             merged_config["max_tokens"] = 0
+            sampling_values["max_tokens"] = 0
+            sampling_sources["max_tokens"] = "request"
 
-        return merged_config
+        return merged_config, SamplingReport(
+            values=sampling_values,
+            sources=sampling_sources,
+            dropped=trace.dropped,
+        )
+
+    def _apply_model_defaults(self, request: ChatRequest) -> dict:
+        """Effective request config: the shared cascade + MLX runtime fields."""
+        return self._apply_model_defaults_with_sampling(request)[0]
 
     def check_capacity(self) -> None:
         """Reject (ModelBusyError -> 503) when the FIFO queue is already full.
@@ -2162,7 +2163,7 @@ class MLXProvider(BaseProvider):
                 self._active_generations += 1
 
             try:
-                effective_request = self._apply_model_defaults(request)
+                effective_request, sampling_report = self._apply_model_defaults_with_sampling(request)
 
                 if self.verbose:
                     logging.debug(f"MLX effective request params: {json.dumps(effective_request, indent=2)}")
@@ -2270,6 +2271,19 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("loop_contrast", None)
+                            s_vals = dict(sampling_report.values)
+                            s_srcs = dict(sampling_report.sources)
+                            prev_src = s_srcs.pop("loop_contrast", "model")
+                            s_vals.pop("loop_contrast", None)
+                            sampling_report = SamplingReport(
+                                values=s_vals,
+                                sources=s_srcs,
+                                dropped=sampling_report.dropped + ({
+                                    "key": "loop_contrast",
+                                    "source": prev_src,
+                                    "reason": "unsupported_capability",
+                                },),
+                            )
 
                     layer_contrast = effective_request.get("layer_contrast")
                     if layer_contrast is not None and float(layer_contrast) > 0.0:
@@ -2287,6 +2301,19 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("layer_contrast", None)
+                            s_vals = dict(sampling_report.values)
+                            s_srcs = dict(sampling_report.sources)
+                            prev_src = s_srcs.pop("layer_contrast", "model")
+                            s_vals.pop("layer_contrast", None)
+                            sampling_report = SamplingReport(
+                                values=s_vals,
+                                sources=s_srcs,
+                                dropped=sampling_report.dropped + ({
+                                    "key": "layer_contrast",
+                                    "source": prev_src,
+                                    "reason": "unsupported_capability",
+                                },),
+                            )
 
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.
@@ -2314,6 +2341,7 @@ class MLXProvider(BaseProvider):
                         for chunk in inner:
                             if not tagged:
                                 chunk.queue_wait_ms = queue_wait_ms
+                                chunk.sampling = sampling_report
                                 tagged = True
                             if getattr(chunk, "prompt_tokens", 0):
                                 self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)

@@ -211,6 +211,50 @@ function formatStats(stats) {
   return parts.join(' · ');
 }
 
+function buildSamplingReceiptEl(sampling) {
+  const values = sampling?.values;
+  const sources = sampling?.sources ?? {};
+  const dropped = Array.isArray(sampling?.dropped) ? sampling.dropped : [];
+  const preferredOrder = [
+    'enable_thinking',
+    'reasoning_effort',
+    'thinking_budget_tokens',
+    'temperature',
+    'top_p',
+    'top_k',
+    'min_p',
+    'max_tokens',
+    'repetition_penalty',
+    'repetition_context_size',
+    'presence_penalty',
+    'loop_contrast',
+    'layer_contrast',
+    'seed',
+  ];
+  const keys = Object.keys(values ?? {});
+  const ordered = [
+    ...preferredOrder.filter((k) => keys.includes(k)),
+    ...keys.filter((k) => !preferredOrder.includes(k)).sort(),
+  ];
+  const pills = ordered.map((k) => {
+    const raw = values[k];
+    const valStr = typeof raw === 'boolean' ? (raw ? 'on' : 'off') : String(raw);
+    const src = sources[k];
+    const label = src ? `${k}=${valStr} (${src})` : `${k}=${valStr}`;
+    return createEl('span', { class: 'message-sampling-item' }, [label]);
+  });
+  const body = [createEl('div', { class: 'message-sampling-list' }, pills)];
+  if (dropped.length) {
+    const dropText = dropped
+      .map((d) => `${d.key}${d.source ? ` (${d.source})` : ''}: ${d.reason}`)
+      .join(' · ');
+    body.push(createEl('div', { class: 'message-sampling-dropped muted small' }, [
+      `Skipped: ${dropText}`,
+    ]));
+  }
+  return createEl('div', { class: 'message-sampling-receipt muted small' }, body);
+}
+
 function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {}) {
   const content = createEl('div', { class: 'message-content' });
   if (msg.role === 'assistant') content.innerHTML = renderMarkdown(msg.content);
@@ -286,7 +330,15 @@ function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {
   }
   const statsLine = msg.role === 'assistant' && msg.stats ? formatStats(msg.stats) : '';
   if (statsLine) {
-    children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));
+    const sampling = msg.stats?.sampling;
+    if (sampling?.values && Object.keys(sampling.values).length > 0) {
+      children.push(createEl('details', { class: 'message-stats-details' }, [
+        createEl('summary', { class: 'message-stats muted small' }, [statsLine]),
+        buildSamplingReceiptEl(sampling),
+      ]));
+    } else {
+      children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));
+    }
   }
   children.push(buildActions(ctx, msg, { compact: compactActions }));
 

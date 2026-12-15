@@ -51,7 +51,7 @@ from typing import Dict, Generator, Optional
 
 from .. import observability, ram_fit
 from ..config import ChatRequest, GGUFModelConfig
-from ..samplers import GLOBAL_SAMPLER_FLOOR, resolve_effective_sampling
+from ..samplers import GLOBAL_SAMPLER_FLOOR, resolve_effective_sampling_trace
 from ..thinking_controls import depth_variable, detect as detect_thinking
 from .common.generation_gate import GenerationCancelled, get_process_gate
 # ONE filename for both engines, imported rather than re-spelled -- a second
@@ -66,6 +66,7 @@ from .base import (
     GenerationChunk,
     GenerationFailed,
     InvalidGenerationRequest,
+    SamplingReport,
     SpecReport,
 )
 
@@ -1892,18 +1893,19 @@ class LlamaServerProvider(BaseProvider):
             return controls.get("switch") is not None
         return bool(self.config.get("supports_thinking"))
 
-    def _build_payload(self, request: ChatRequest) -> dict:
-        # The shared cascade (samplers.resolve_effective_sampling) -- ONE
+    def _build_payload_with_sampling(self, request: ChatRequest) -> tuple[dict, SamplingReport]:
+        # The shared cascade (samplers.resolve_effective_sampling_trace) -- ONE
         # implementation with MLX, not a mirror. The vendor layer comes from
         # the GGUF HEADER (v2.0.23): a gguf dir ships no generation_config.json,
         # which used to be read as "no vendor layer here" and was the wrong
         # conclusion -- the converter writes those very values into
         # `general.sampling.*`. Keys llama-server doesn't take are dropped
         # below by _PAYLOAD_KEY_MAP.
-        merged = resolve_effective_sampling(
+        trace = resolve_effective_sampling_trace(
             request, self.config, vendor=self._vendor_defaults(),
             thinking_capable=self.thinking_capable,
             thinking=self.thinking_controls)
+        merged = trace.values
 
         loop_contrast = merged.get("loop_contrast")
         if loop_contrast is not None and float(loop_contrast) > 0.0:
@@ -2026,7 +2028,18 @@ class LlamaServerProvider(BaseProvider):
             # schema is any object.
             payload["response_format"] = {
                 "type": "json_schema", "json_schema": {"schema": request.response_schema}}
-        return payload
+        sent_keys = {"max_tokens", "enable_thinking", "reasoning_effort"} | {
+            src for src, _ in _PAYLOAD_KEY_MAP
+        }
+        s_vals = {k: v for k, v in trace.values.items() if k in sent_keys}
+        s_srcs = {k: trace.sources[k] for k in s_vals if k in trace.sources}
+        if request.warm_only:
+            s_vals["max_tokens"] = 0
+            s_srcs["max_tokens"] = "request"
+        return payload, SamplingReport(values=s_vals, sources=s_srcs, dropped=trace.dropped)
+
+    def _build_payload(self, request: ChatRequest) -> dict:
+        return self._build_payload_with_sampling(request)[0]
 
     def _is_sleeping(self) -> bool:
         """Whether llama-server has idled its model out (``--sleep-idle-seconds``).
@@ -2241,7 +2254,7 @@ class LlamaServerProvider(BaseProvider):
             raise InvalidGenerationRequest("Embedding models accept /v1/embeddings, not generation")
         if self._base_url is None:
             raise GenerationFailed(f"Model '{self.model_id}' is not loaded")
-        payload = self._build_payload(request)
+        payload, sampling_report = self._build_payload_with_sampling(request)
         echo_chars, echo_thinking_chars = self._continuation_echo_chars(request, payload)
 
         http_request = urllib.request.Request(
@@ -2309,6 +2322,7 @@ class LlamaServerProvider(BaseProvider):
                 for chunk in inner:
                     if not tagged:
                         chunk.queue_wait_ms = queue_wait_ms
+                        chunk.sampling = sampling_report
                         tagged = True
                     if chunk.prompt_tokens:
                         self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)

@@ -261,6 +261,15 @@ not the run's KV; `performance.cache` says what a request reused.
   `presence_penalty` / `repetition_penalty`, and `thinking.budget_tokens`
   (`Qwen4-35B-A3B` keeps fused-MoE MTP as default while supporting `DFlash2`
   opt-in).
+- `sampling` (v2.0.458): `{values, sources, dropped?}` — the effective
+  sampling receipt produced directly by the shared sampler cascade
+  (`resolve_effective_sampling_trace`) on both MLX and gguf. `values` holds
+  the exact decode settings in force for this turn; `sources` maps each key
+  to the cascade layer that supplied it (`"default"` | `"vendor"` | `"model"`
+  | `"request"`); optional `dropped` lists non-fatal cascade skips (e.g., a
+  stored `heylook.toml` `thinking_budget_tokens` or `reasoning_effort` skipped
+  because thinking was off or unsupported — explicit invalid request controls
+  still fail with HTTP 400).
 
 **As of v1.79.58 there is ONE rule, and it replaces the per-field table this
 section used to carry:**

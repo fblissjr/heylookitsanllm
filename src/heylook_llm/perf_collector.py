@@ -93,6 +93,7 @@ class ChunkTelemetry:
     cache: Any = None  # providers.base.CacheReport, latest not-None (plan W5)
     spec: Any = None  # providers.base.SpecReport, latest not-None (running totals)
     decoding: Any = None  # providers.base.DecodingReport, latest not-None
+    sampling: Any = None  # providers.base.SamplingReport, latest not-None
 
     def absorb(self, chunk) -> None:
         # GenerationChunk carries EVERY field on EVERY chunk (slotted, with
@@ -118,6 +119,9 @@ class ChunkTelemetry:
         decoding = getattr(chunk, "decoding", None)
         if decoding is not None:
             self.decoding = decoding
+        sampling = getattr(chunk, "sampling", None)
+        if sampling is not None:
+            self.sampling = sampling
         # arrives on the FINAL chunk only -- a later chunk without one must
         # not erase it, so this latches rather than overwrites
         self.finish_reason = getattr(chunk, "finish_reason", None) or self.finish_reason
@@ -257,6 +261,8 @@ def build_performance(
         perf["speculative"] = telemetry.spec.to_wire()
     if telemetry.decoding is not None and telemetry.decoding.has_any:
         perf["decoding"] = telemetry.decoding.to_wire()
+    if telemetry.sampling is not None:
+        perf["sampling"] = telemetry.sampling.to_wire()
 
     declared = set(PerformanceInfo.model_fields)
     undeclared = set(perf) - declared

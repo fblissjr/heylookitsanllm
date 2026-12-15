@@ -25,7 +25,7 @@ from pathlib import Path
 
 from heylook_llm.providers.common.loader_routing import serves_vision_for_config
 from heylook_llm.providers.contract import EngineDescription, describe
-from heylook_llm.samplers import sampler_defaults, thinking_default
+from heylook_llm.samplers import sampler_defaults, sampler_defaults_and_sources, thinking_default
 
 
 def config_dict(config, *, exclude_unset: bool = False) -> dict:
@@ -537,13 +537,10 @@ def derived_model_facts(model_config, router=None) -> ModelFacts:
         vendor = dict(_vendor_sampling_pairs(
             model_config.provider, str(resolved["model_path"]))) or None
     thinking_budget_capable = "thinking_budget" in capabilities
-    defaults = sampler_defaults(
+    defaults, all_sources = sampler_defaults_and_sources(
         resolved, thinking_capable="thinking" in capabilities, vendor=vendor,
         thinking_budget_capable=thinking_budget_capable)
-    sources = {
-        key: ("model" if resolved.get(key) is not None
-              else "vendor" if vendor and key in vendor else "default")
-        for key in defaults if key != "enable_thinking"}
+    sources = {k: v for k, v in all_sources.items() if k != "enable_thinking"}
     return ModelFacts(
         resolved=resolved,
         capabilities=capabilities,

@@ -280,3 +280,109 @@ class TestSparseTopKSamplerAndLeviathan:
             mx.eval(acc3, bonus3)
             assert int(acc3.item()) == 0
             assert int(bonus3.item()) == c, f"draw {draw}: residual sampled {int(bonus3.item())}, only c has mass"
+
+
+@pytest.mark.unit
+class TestResolveEffectiveSamplingTrace:
+    def test_tracks_all_four_cascade_layers_and_matches_sampler_defaults(self):
+        from types import SimpleNamespace
+        from heylook_llm.samplers import (
+            resolve_effective_sampling_trace,
+            sampler_defaults_and_sources,
+        )
+
+        model_cfg = {"top_p": 0.88, "repetition_penalty": 1.05}
+        vendor = {"temperature": 0.65, "top_p": 0.92}
+        req = SimpleNamespace(temperature=0.42, seed=1234, enable_thinking=None)
+
+        trace = resolve_effective_sampling_trace(
+            req,
+            model_cfg,
+            vendor=vendor,
+            thinking_capable=True,
+        )
+        assert trace.values["temperature"] == 0.42
+        assert trace.sources["temperature"] == "request"
+        assert trace.values["top_p"] == 0.88
+        assert trace.sources["top_p"] == "model"
+        assert trace.values["max_tokens"] == 16384
+        assert trace.sources["max_tokens"] == "default"
+        assert trace.values["seed"] == 1234
+        assert trace.sources["seed"] == "request"
+        assert trace.values["enable_thinking"] is True
+        assert trace.sources["enable_thinking"] == "default"
+        assert trace.dropped == ()
+
+        defaults, sources = sampler_defaults_and_sources(
+            model_cfg,
+            thinking_capable=True,
+            vendor=vendor,
+        )
+        assert defaults["temperature"] == 0.65
+        assert sources["temperature"] == "vendor"
+        assert defaults["top_p"] == 0.88
+        assert sources["top_p"] == "model"
+        assert sources["max_tokens"] == "default"
+
+    def test_records_non_fatal_stored_drops_while_explicit_request_still_raises_400(self):
+        from types import SimpleNamespace
+        from heylook_llm.providers.base import InvalidGenerationRequest
+        from heylook_llm.samplers import resolve_effective_sampling_trace
+
+        thinking_spec = {
+            "switch": {"variable": "enable_thinking", "default": True},
+            "depth": {
+                "variable": "reasoning_effort",
+                "values": ["low", "high"],
+                "off": [],
+                "aliases": {},
+                "unknown": "reject",
+            },
+        }
+        # Stored thinking_budget_tokens dropped when thinking is explicitly off;
+        # stored unsupported reasoning_effort dropped non-fatally.
+        trace = resolve_effective_sampling_trace(
+            SimpleNamespace(enable_thinking=False),
+            {"thinking_budget_tokens": 512, "reasoning_effort": "bogus"},
+            thinking_capable=True,
+            thinking=thinking_spec,
+        )
+        assert "thinking_budget_tokens" not in trace.values
+        assert "thinking_budget_tokens" not in trace.sources
+        assert "reasoning_effort" not in trace.values
+        assert "reasoning_effort" not in trace.sources
+        dropped_by_key = {d["key"]: d for d in trace.dropped}
+        assert dropped_by_key["thinking_budget_tokens"] == {
+            "key": "thinking_budget_tokens",
+            "source": "model",
+            "reason": "thinking_disabled",
+        }
+        assert dropped_by_key["reasoning_effort"]["source"] == "model"
+
+        # Explicit invalid reasoning_effort still raises InvalidGenerationRequest (HTTP 400).
+        with pytest.raises(InvalidGenerationRequest):
+            resolve_effective_sampling_trace(
+                SimpleNamespace(enable_thinking=True, reasoning_effort="bogus"),
+                {},
+                thinking_capable=True,
+                thinking=thinking_spec,
+            )
+
+    def test_gguf_build_payload_with_sampling_omits_unsent_mlx_only_zeroes(self):
+        from heylook_llm.config import ChatRequest
+        from heylook_llm.providers.llama_server_provider import LlamaServerProvider
+
+        p = LlamaServerProvider("test-gguf", {"model_path": "/nonexistent.gguf"}, verbose=False)
+        req = ChatRequest.model_validate({
+            "model": "test-gguf",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.42,
+            "max_tokens": 32,
+            "loop_contrast": 0.0,
+        })
+        payload, report = p._build_payload_with_sampling(req)
+        assert payload["temperature"] == 0.42
+        assert report.values["temperature"] == 0.42
+        assert report.sources["temperature"] == "request"
+        assert "loop_contrast" not in report.values
+        assert "loop_contrast" not in report.sources

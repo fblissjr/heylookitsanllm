@@ -393,6 +393,39 @@
     .message--user .message-drop-note { text-align: right; }
     .message-model-note { padding: 0.1rem var(--space-1); }
     .message-stats { padding: 0.1rem var(--space-1); font-variant-numeric: tabular-nums; }
+    .message-stats-details > summary.message-stats {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      min-height: 1.5rem;
+    }
+    .message-stats-details > summary.message-stats::-webkit-details-marker { display: none; }
+    .message-stats-details > summary.message-stats::after {
+      content: '▾';
+      opacity: 0.6;
+      font-size: 0.72em;
+    }
+    .message-stats-details[open] > summary.message-stats::after { content: '▴'; }
+    .message-sampling-receipt {
+      margin: 0.2rem var(--space-1) 0.15rem;
+      padding: var(--space-2);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      background: var(--surface);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+    .message-sampling-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem 0.5rem;
+    }
+    .message-sampling-item { white-space: nowrap; }
+    .message-sampling-dropped { color: var(--warn, var(--ink-muted)); }
 
     /* -- image attachments -------------------------------------------------- */
 

@@ -3,7 +3,7 @@
 # Response models for the new Messages API.
 # The response uses typed content blocks instead of a flat choices array.
 
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -117,6 +117,25 @@ class DecodingInfo(BaseModel):
     )
 
 
+class SamplingDropInfo(BaseModel):
+    """One non-fatal cascade drop (a stored default skipped for this request)."""
+    key: str = Field(description="Sampler field name that was not applied")
+    source: str = Field(description="Cascade layer that supplied the dropped value")
+    reason: str = Field(description="Why the stored value was skipped")
+
+
+class SamplingInfo(BaseModel):
+    """providers.base.SamplingReport on the wire: effective sampling receipt."""
+    values: Dict[str, Any] = Field(description="Effective sampler values used for this request")
+    sources: Dict[str, str] = Field(
+        description="Winning cascade layer per key ('default' | 'vendor' | 'model' | 'request')"
+    )
+    dropped: Optional[List[SamplingDropInfo]] = Field(
+        default=None,
+        description="Non-fatal cascade drops (stored defaults skipped for this turn)",
+    )
+
+
 class PerformanceInfo(BaseModel):
     """Generation performance metrics.
 
@@ -209,6 +228,8 @@ class PerformanceInfo(BaseModel):
         default=None, description="Speculative decoding for this request, when a drafter ran")
     decoding: Optional[DecodingInfo] = Field(
         default=None, description="Active decoding modifiers and draft-skip status for this request")
+    sampling: Optional[SamplingInfo] = Field(
+        default=None, description="Effective sampler values, cascade layer sources, and non-fatal drops")
 
 
 class MessageResponse(BaseModel):
