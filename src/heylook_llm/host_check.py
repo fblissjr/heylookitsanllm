@@ -74,12 +74,15 @@ def is_allowed(host_header: str, own: frozenset[str], extra: frozenset[str]) -> 
     return host in own or host in extra
 
 
-def _configured(scope) -> frozenset[str]:
+def configured_hosts(scope) -> frozenset[str]:
     """heylook.toml's allowed_hosts, read through the router's config (so a
     config reload takes effect); empty until the router exists."""
     router = getattr(getattr(scope.get("app"), "state", None), "router_instance", None)
     hosts = getattr(getattr(router, "app_config", None), "allowed_hosts", None) or ()
     return frozenset(host_only(h) if h != "*" else h for h in hosts)
+
+
+_configured = configured_hosts
 
 
 _MAX_REPORTED_HOSTS = 256

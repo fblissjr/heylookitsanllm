@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -892,7 +893,7 @@ def validate(body: str, *, provider: str, config: dict) -> list[str]:
     if provider == "gguf":
         from .providers.llama_server_provider import LlamaServerProvider
         if LlamaServerProvider._is_media_served(config) \
-                and not LlamaServerProvider._template_handles_media(body):
+                and not template_handles_media(body):
             raise TemplateWriteRefused(
                 "this model is served with a projector (mmproj/vision) but the "
                 "template has no media markers, so saving it would load the "
@@ -901,6 +902,45 @@ def validate(body: str, *, provider: str, config: dict) -> list[str]:
             )
 
     return refusals
+
+
+# A template that handles media has to BRANCH on a content part's type,
+# and that structure is the same across families even though the tokens
+# emitted are not. This is the primary test precisely because a token list
+# is vocabulary-bound and this is not: measured 2026-08-30 across the three
+# sidecars served here, Qwen3.8 emits `<|vision_start|><|image_pad|>` and
+# Muse-Glimmer emits `<|patch|>`, sharing NO tokens -- while both spell the
+# branch `part['type'] == 'image'`. A token allowlist scores the second one
+# as media-blind, which is the exact false refusal this shape avoids.
+_MEDIA_BRANCH = re.compile(
+    r"""==\s*['"](image|image_url|video|audio|input_audio)['"]""", re.I
+)
+
+# Secondary: templates that emit a media token unconditionally rather than
+# behind a type test (gemma's `<start_of_image>` sits inline). Kept as an
+# OR so a family using neither spelling is the only miss.
+_MEDIA_MARKERS = (
+    "vision_start", "image_pad", "video_pad", "audio_pad", "__media__",
+    "start_of_image", "start_of_audio", "image_soft_token",
+    "<image>", "<img", "<audio>", "<|image", "<|audio", "<|video",
+    "<|patch",
+)
+
+
+def template_handles_media(text: str) -> bool:
+    """Whether a jinja template does anything with non-text content parts.
+
+    Failure direction is deliberate and asymmetric: an unrecognised
+    template reads as media-blind, which costs the sidecar its promotion
+    and leaves the pre-1.79.43 behaviour (the embedded template) in force.
+    A false refusal is a cosmetic loss; a false acceptance loads a vision
+    tower and then renders prompts that can never reference an image,
+    which nothing downstream flags and which surfaces only as a model
+    confidently answering about a picture it never received.
+    """
+    return bool(_MEDIA_BRANCH.search(text)) or any(
+        marker in text.lower() for marker in _MEDIA_MARKERS
+    )
 
 
 def _read(path: Path) -> Optional[str]:

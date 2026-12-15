@@ -358,6 +358,8 @@ _TIME_RANGE_SECONDS = {
     "7d": 7 * 24 * 3600,
 }
 
+VALID_TIME_RANGES = frozenset(_TIME_RANGE_SECONDS)
+
 
 def _parse_time_range(time_range: str) -> int:
     """Return seconds for a time_range string, default 3600."""

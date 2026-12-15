@@ -68,7 +68,11 @@ import urllib.parse
 from fastapi import HTTPException, Request
 
 from heylook_llm import observability
-from heylook_llm.host_check import _configured as _configured_hosts, own_names
+from heylook_llm.host_check import (
+    configured_hosts as _configured_hosts,
+    host_only,
+    own_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -981,7 +985,7 @@ def access_config_view() -> dict[str, Any]:
 
 def is_loopback_host(host: str) -> bool:
     """True iff ``host`` binds strictly to loopback (``localhost``, ``127.0.0.0/8``, ``::1``)."""
-    cleaned = (host or "").strip().lower().strip("[]").rstrip(".")
+    cleaned = host_only(host or "")
     if cleaned == "localhost":
         return True
     try:

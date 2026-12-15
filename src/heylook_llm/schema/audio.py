@@ -35,6 +35,10 @@ def stt_limits() -> dict:
     }
 
 
+STREAMING_INTERVAL_MIN_S = 0.08
+STREAMING_INTERVAL_MAX_S = 2.0
+
+
 def tts_limits() -> dict:
     return {
         "max_input_chars": MAX_TTS_INPUT_CHARS,
@@ -44,8 +48,8 @@ def tts_limits() -> dict:
         "max_prosody_axes": MAX_PROSODY_AXES,
         "prosody_weight_min": PROSODY_WEIGHT_MIN,
         "prosody_weight_max": PROSODY_WEIGHT_MAX,
-        "streaming_interval_min_s": 0.08,
-        "streaming_interval_max_s": 2.0,
+        "streaming_interval_min_s": STREAMING_INTERVAL_MIN_S,
+        "streaming_interval_max_s": STREAMING_INTERVAL_MAX_S,
     }
 
 
@@ -161,7 +165,9 @@ class SpeechRequest(BaseModel):
         ),
     )
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=3.0)
-    streaming_interval: Optional[float] = Field(default=None, ge=0.08, le=2.0)
+    streaming_interval: Optional[float] = Field(
+        default=None, ge=STREAMING_INTERVAL_MIN_S, le=STREAMING_INTERVAL_MAX_S
+    )
     seed: Optional[StrictInt] = Field(
         default=None,
         ge=0,

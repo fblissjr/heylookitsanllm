@@ -570,9 +570,9 @@ def _jinja_outranks_processor(info: ModelTemplateInfo, processor) -> bool:
     held = getattr(processor, "chat_template", None) if processor is not None else None
     if not held or info.template_source != JINJA or held == info.chat_template:
         return False
-    from ..llama_server_provider import LlamaServerProvider
-    if (LlamaServerProvider._template_handles_media(held)
-            and not LlamaServerProvider._template_handles_media(info.chat_template)):
+    from ...chat_template_files import template_handles_media
+    if (template_handles_media(held)
+            and not template_handles_media(info.chat_template)):
         logging.warning(
             "template: chat_template.jinja has no media handling and the "
             "processor's chat_template.json does; keeping the processor's for "

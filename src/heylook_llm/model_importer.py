@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from heylook_llm import gguf_metadata
+from heylook_llm.embedding_models import EMBEDDING_GEMMA2
 from heylook_llm.modality_detect import (
     detect_modalities,
     read_model_config_json,
@@ -121,7 +122,7 @@ class ModelImporter:
             elif self._is_mlx_model(root_path):
                 logging.info(f"Found MLX model in: {rel_path}")
                 is_embedding = (
-                    (config_data or {}).get("model_type") == "embedding_gemma2"
+                    (config_data or {}).get("model_type") == EMBEDDING_GEMMA2["mlx"]
                     or (root_path / "config_sentence_transformers.json").is_file()
                     or (root_path / "1_Pooling" / "config.json").is_file()
                 )

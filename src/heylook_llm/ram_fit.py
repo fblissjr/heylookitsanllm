@@ -40,11 +40,7 @@ from typing import Optional
 
 GB = 1024 ** 3
 
-# llama.cpp shard naming: `<prefix>-00001-of-00005.gguf`. Mirrors
-# model_importer._SHARD_RE (string-level duplicate kept tiny on purpose --
-# importing model_importer here would drag its scan machinery into every
-# fit call).
-_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+from .gguf_metadata import SPLIT_RE as _SHARD_RE
 
 
 # ---------------------------------------------------------------------------

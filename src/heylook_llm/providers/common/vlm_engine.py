@@ -48,7 +48,6 @@ from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 import mlx.core as mx
 
 from ..base import CacheReport, DecodingReport, GenerationChunk, InvalidGenerationRequest, SpecReport
-from . import mlx_vlm_patches
 
 # The spike's settings (2026-09-23, measured): at mlx-vlm's defaults a
 # checkpoint model keeps only its prompt end and one 2048-aligned boundary,
@@ -997,8 +996,12 @@ def drafting_blocker_info(
     output, custom logit bias, non-MTP drafters) run without the drafter
     rather than silently losing constraints. Stateless generated-token
     penalty processors tagged ``_heylook_mtp_safe`` (``presence_penalty``,
-    ``repetition_penalty``) draft when ``draft_kind == "mtp"`` and execute
-    per verification position inside ``PATCH_MTP_B1_WALK``. A thinking
+    ``repetition_penalty``) draft on ``b1_runner`` (``b1_dflash_penalties=True``)
+    for both ``mtp`` and ``dflash``, executing per verification position inside
+    ``speculative_verify.verify_speculative_round``; the unpatched
+    ``BatchGenerator`` fallback (``b1_dflash_penalties=False``) blocks drafting
+    whenever any logits processor is present so penalties are never silently
+    dropped. A thinking
     budget drafts directly (``mlx-vlm#2641``), non-greedy MTP sampling uses
     lossless rejection sampling or sequential per-position draws,
     ``draft_max_context`` skips drafting once the rendered prompt exceeds
@@ -1016,9 +1019,7 @@ def drafting_blocker_info(
             f"layer_contrast decoding is active (layer_contrast={float(layer_contrast):g})",
         )
     if processors:
-        penalty_supported = draft_kind == "mtp" or (
-            b1_dflash_penalties and draft_kind == "dflash"
-        )
+        penalty_supported = b1_dflash_penalties and draft_kind in ("mtp", "dflash")
         if not (
             penalty_supported
             and all(getattr(p, "_heylook_mtp_safe", False) for p in processors)
@@ -1043,6 +1044,7 @@ def drafting_blocker(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
+    b1_dflash_penalties: bool = False,
 ) -> Optional[str]:
     """Why this request cannot draft, as a sentence, or None when it can."""
     info = drafting_blocker_info(
@@ -1052,6 +1054,7 @@ def drafting_blocker(
         draft_max_context=draft_max_context,
         loop_contrast=loop_contrast,
         layer_contrast=layer_contrast,
+        b1_dflash_penalties=b1_dflash_penalties,
     )
     return info[1] if info is not None else None
 
@@ -1247,12 +1250,6 @@ def generate(
     if drafting:
         bg_kwargs.update(draft_model=draft[0], draft_kind=draft[1],
                          draft_block_size=draft_block_size)
-    mtp_gen_tokens: Optional[list[int]] = None
-    if drafting and active:
-        mtp_gen_tokens = []
-        raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
-        sampler._heylook_mtp_penalties = (raw_procs, mtp_gen_tokens)
-        bg_kwargs["greedy_sampling"] = False
     from . import layer_cd as _layer_cd
     from . import loop_cd as _loop_cd
     phase_session: Any = None
@@ -1292,7 +1289,6 @@ def generate(
         boundaries = shared_prefix_len(prompt_list, shared_prefixes)
         install_media_token_ids(bg, model, processor)
         install_capture_policy(bg, boundaries)
-        mlx_vlm_patches.apply_to(bg)
         cold = apc_is_empty(apc_manager)
         has_media = (
             raw_inputs.get("pixel_values") is not None
@@ -1351,9 +1347,8 @@ def generate(
         if apc_manager is not None:
             salt = semantic_hash(raw_inputs, model, processor)
             gen_kwargs["_apc_semantic_hash"] = salt
-        insert_processors = [[]] if mtp_gen_tokens is not None else [active]
         (uid,) = bg.insert([prompt_list], max_tokens=1 if warm_only else max_tokens, prompt_kwargs=[gen_kwargs],
-                           logits_processors=insert_processors,
+                           logits_processors=[active],
                            thinking_budget_criteria=[thinking_budget])
 
         if detokenizer is not None:
@@ -1471,8 +1466,6 @@ def generate(
                 seen_token = True
             if not toks and finish is None:
                 continue
-            if mtp_gen_tokens is not None and toks:
-                mtp_gen_tokens.extend(toks)
             if finish == "stop" and generated + len(toks) < max_tokens:
                 bg.remove(uid)
             # One chunk per token, a drafting round included: a chunk's
@@ -1512,8 +1505,6 @@ def generate(
             if finish is not None:
                 return
     finally:
-        if hasattr(sampler, "_heylook_mtp_penalties"):
-            sampler._heylook_mtp_penalties = None
         if salt is not None and boundaries:
             refresh_snapshots(apc_manager, prompt_list, boundaries, salt)
         release_prefill(bg)

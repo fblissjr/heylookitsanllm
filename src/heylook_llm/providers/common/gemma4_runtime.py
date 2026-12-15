@@ -2044,38 +2044,14 @@ def bind_gemma4_drafter(
                             if self._lm_head_fn is not None
                             else self.model.embed_tokens.as_linear(h)
                         )
-                        if sparse_spec_probs is not None:
-                            flat_logits = logits[:, 0, :]
-                            sparse = sparse_spec_probs(
-                                flat_logits, already_logprobs=False
-                            )
-                            if sparse is not None:
-                                from .samplers import SparseDraftProbs
+                        from .speculative_verify import sample_draft_from_logits
 
-                                q_idx, q_p, q_scaled = sparse
-                                local = mx.random.categorical(q_scaled)
-                                tok = mx.take_along_axis(
-                                    q_idx, local[..., None], axis=-1
-                                ).astype(token_dtype)
-                                q_rows.append(
-                                    SparseDraftProbs(q_idx, q_p, int(flat_logits.shape[-1]))
-                                )
-                            else:
-                                q_p, q_scaled = spec_probs(
-                                    flat_logits, already_logprobs=False
-                                )
-                                tok = mx.random.categorical(q_scaled)[:, None].astype(
-                                    token_dtype
-                                )
-                                q_rows.append(q_p)
-                        elif spec_probs is not None:
-                            q_p, q_scaled = spec_probs(
-                                logits[:, 0, :], already_logprobs=False
-                            )
-                            tok = mx.random.categorical(q_scaled)[:, None].astype(
-                                token_dtype
-                            )
-                            q_rows.append(q_p)
+                        tok, q_entry = sample_draft_from_logits(
+                            logits, sampler=sampler, token_dtype=token_dtype
+                        )
+                        if tok is not None:
+                            if q_entry is not None:
+                                q_rows.append(q_entry)
                         else:
                             tok = sampler(logits)
                     tokens.append(tok)

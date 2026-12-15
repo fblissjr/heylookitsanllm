@@ -18,7 +18,6 @@ from typing import Any, Generator, Iterable, Optional
 import mlx.core as mx
 
 from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
-from . import mlx_vlm_patches
 from .dflash_runtime import (
     DFlashPrefiller,
     DFlashSession,
@@ -588,8 +587,6 @@ def generate_b1(
     if reset_peak:
         mx.reset_peak_memory()
     started = time.perf_counter()
-
-    mlx_vlm_patches.install_mtp_single_row_fast_paths()
 
     data = {
         k: v

@@ -167,10 +167,11 @@ def test_a_drafting_round_ends_at_a_stop_and_counts_its_kept_drafts(monkeypatch)
 
 
 @pytest.mark.unit
-def test_mtp_safe_penalties_draft_on_mtp_and_track_generated_history(monkeypatch):
-    """MTP-safe stateless penalties stay drafted on draft_kind='mtp', force the
-    MTP walk path, record generated tokens onto _heylook_mtp_penalties, and
-    clean up on exit while still blocking dflash or mixed structured output."""
+def test_mtp_safe_penalties_gate_on_b1_support_and_block_fallback_bg(monkeypatch):
+    """MTP-safe stateless penalties stay drafted on b1_runner for both mtp and
+    dflash (b1_dflash_penalties=True), while the unpatched BatchGenerator
+    fallback (b1_dflash_penalties=False) disables drafting whenever processors
+    are present so penalties are never silently dropped."""
     from heylook_llm.providers.common import samplers
     from heylook_llm.providers.common.generation_core import generated_only
     from heylook_llm.providers.common.vlm_engine import drafting_blocker
@@ -181,30 +182,27 @@ def test_mtp_safe_penalties_draft_on_mtp_and_track_generated_history(monkeypatch
         "repetition_penalty": 1.15,
     })
     scoped = generated_only(procs)
-    assert drafting_blocker(scoped, draft_kind="mtp") is None
-    assert drafting_blocker(scoped, draft_kind="dflash") is not None
-    assert drafting_blocker(scoped + [lambda tokens, logits: logits], draft_kind="mtp") is not None
-
-    recorded = []
-
-    class CapturingBG(_FakeBatchGenerator):
-        def next(self):
-            recorded.append(
-                (getattr(sampler, "_heylook_mtp_penalties", None)[1][:]
-                 if getattr(sampler, "_heylook_mtp_penalties", None) else None)
-            )
-            return super().next()
+    assert drafting_blocker(scoped, draft_kind="mtp", b1_dflash_penalties=True) is None
+    assert drafting_blocker(scoped, draft_kind="dflash", b1_dflash_penalties=True) is None
+    assert drafting_blocker(scoped, draft_kind="mtp", b1_dflash_penalties=False) is not None
+    assert drafting_blocker(scoped, draft_kind="dflash", b1_dflash_penalties=False) is not None
+    assert (
+        drafting_blocker(
+            scoped + [lambda tokens, logits: logits],
+            draft_kind="mtp",
+            b1_dflash_penalties=True,
+        )
+        is not None
+    )
 
     ar = importlib.import_module("mlx_vlm.generate.ar")
     made = []
     _FakeBatchGenerator.script = [
         ([], [SimpleNamespace(uid=0, token=5, finish_reason=None)]),
-        ([], [SimpleNamespace(uid=0, token=6, finish_reason=None),
-              SimpleNamespace(uid=0, token=7, finish_reason=None),
-              SimpleNamespace(uid=0, token=99, finish_reason="stop")]),
+        ([], [SimpleNamespace(uid=0, token=99, finish_reason="stop")]),
     ]
     monkeypatch.setattr(ar, "BatchGenerator",
-                        lambda *a, **k: made.append(CapturingBG(**k)) or made[-1])
+                        lambda *a, **k: made.append(_FakeBatchGenerator(**k)) or made[-1])
     model = SimpleNamespace(
         language_model=None,
         get_input_embeddings=lambda *a, **k: SimpleNamespace(to_dict=lambda: {}))
@@ -218,11 +216,9 @@ def test_mtp_safe_penalties_draft_on_mtp_and_track_generated_history(monkeypatch
         stop_tokens=[99], max_tokens=8, greedy=True,
         detokenizer=_FakeDetok(), draft=("drafter", "mtp")))
 
-    assert (made[0].kwargs["draft_model"], made[0].kwargs["draft_kind"]) == ("drafter", "mtp")
-    assert made[0].kwargs["greedy_sampling"] is False
-    assert [c.token for c in chunks] == [5, 6, 7]
-    assert recorded == [[], [5]]
-    assert getattr(sampler, "_heylook_mtp_penalties", None) is None
+    assert "draft_model" not in made[0].kwargs
+    assert [c.token for c in chunks if c.token is not None] == [5]
+    assert chunks[0].decoding is not None and chunks[0].decoding.draft_blocked == "logits_processor"
 
 
 @pytest.mark.unit

@@ -15,7 +15,7 @@ from heylook_llm.config import (
     CacheClearResponse,
     SystemMetricsResponse,
 )
-from heylook_llm.perf_collector import get_perf_collector
+from heylook_llm.perf_collector import VALID_TIME_RANGES, get_perf_collector
 from heylook_llm.router import ModelRouter
 from heylook_llm.streaming_utils import is_worker_stalled, run_on_pinned_worker
 from heylook_llm.system_metrics import SystemMetricsCollector
@@ -102,9 +102,8 @@ async def get_system_metrics(request: Request, force_refresh: bool = False):
 )
 async def get_performance_profile(time_range: str):
     """Return aggregated performance profile from in-memory ring buffer."""
-    valid_ranges = {"1h", "6h", "24h", "7d"}
-    if time_range not in valid_ranges:
-        raise HTTPException(status_code=400, detail=f"Invalid time_range. Must be one of: {', '.join(sorted(valid_ranges))}")
+    if time_range not in VALID_TIME_RANGES:
+        raise HTTPException(status_code=400, detail=f"Invalid time_range. Must be one of: {', '.join(sorted(VALID_TIME_RANGES))}")
     return get_perf_collector().build_profile(time_range)
 
 

@@ -15,18 +15,6 @@ import pytest
 # sys.modules against contract-suite mlx_mocks contamination.
 pytest.importorskip("mlx.core")
 import mlx_vlm.models.gemma4.config  # noqa: F401,E402
-from mlx_vlm.speculative import mtp as _gemma4_mtp  # noqa: E402
-
-_ORIG_MTP_LEFT_PADDING = getattr(
-    _gemma4_mtp._batch_cache_left_padding,
-    "_heylook_upstream",
-    _gemma4_mtp._batch_cache_left_padding,
-)
-_ORIG_MTP_WALK = getattr(
-    _gemma4_mtp._speculative_walk_batch_deferred_greedy,
-    "_heylook_upstream",
-    _gemma4_mtp._speculative_walk_batch_deferred_greedy,
-)
 
 _REAL_MLX_SYS_MODULES = {
     name: mod for name, mod in sys.modules.items()
@@ -44,8 +32,6 @@ def _real_mlx_modules():
     try:
         yield
     finally:
-        _gemma4_mtp._batch_cache_left_padding = _ORIG_MTP_LEFT_PADDING
-        _gemma4_mtp._speculative_walk_batch_deferred_greedy = _ORIG_MTP_WALK
         for name in [n for n in sys.modules if _is_mlx(n)]:
             if name not in saved:
                 sys.modules.pop(name, None)
@@ -409,102 +395,6 @@ class TestOwnedGemma4Runtime:
         assert calls == 1
         assert mx.array_equal(toks_up, toks_bd).item()
 
-    def test_install_mtp_single_row_fast_paths_matches_upstream(self):
-        import mlx.core as mx
-        from mlx_vlm.models.cache import BatchKVCache
-        from mlx_vlm.speculative import mtp
-        from heylook_llm.providers.common import mlx_vlm_patches
-
-        mx.random.seed(5)
-        orig_walk = getattr(
-            mtp._speculative_walk_batch_deferred_greedy,
-            "_heylook_upstream",
-            mtp._speculative_walk_batch_deferred_greedy,
-        )
-        orig_pad = getattr(
-            mtp._batch_cache_left_padding,
-            "_heylook_upstream",
-            mtp._batch_cache_left_padding,
-        )
-        try:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
-            mtp._batch_cache_left_padding = orig_pad
-
-            calls = []
-
-            class FakeLM:
-                _heylook_gemma4_runtime = True
-
-                def speculative_logits_from_hidden(self, h):
-                    calls.append(int(h.shape[1]))
-                    # Encode deterministic preferred token per time step.
-                    B, T, _ = h.shape
-                    vocab = mx.zeros((B, T, 16))
-                    # Position values from h[:, :, 0] pick argmax token index.
-                    idx = h[0, :, 0].astype(mx.int32).tolist()
-                    rows = []
-                    for tok in idx:
-                        row = [0.0] * 16
-                        row[tok % 16] = 10.0
-                        rows.append(row)
-                    return mx.array(rows)[None, :, :]
-
-            lm = FakeLM()
-            draft_tokens = mx.array([[2, 4, 6, 8]])
-            # Expect accept pos 0 (2), pos 1 (4), reject pos 2 (got 7 != 6) -> 2 accepted, [2, 4, 7]
-            hidden = mx.array([[[2.0], [4.0], [7.0], [8.0], [1.0]]])
-            greedy = lambda lp: mx.argmax(lp, axis=-1)
-
-            up_acc, up_toks = orig_walk(lm, hidden, draft_tokens, greedy, [10])
-            assert calls == [1, 1, 1]
-
-            calls.clear()
-            assert mlx_vlm_patches.install_mtp_single_row_fast_paths()
-            assert mlx_vlm_patches.install_mtp_single_row_fast_paths()
-
-            bd_acc, bd_toks = mtp._speculative_walk_batch_deferred_greedy(
-                lm, hidden, draft_tokens, greedy, [10]
-            )
-            assert calls == [5]
-            assert (bd_acc, bd_toks) == (up_acc, up_toks) == ([2], [[2, 4, 7]])
-
-            # Positioned sampler parity (row_ids / positions recorded identically).
-            class PositionedSampler:
-                def __init__(self):
-                    self.seen = []
-
-                def sample_target(self, lp, *, row_ids, positions):
-                    self.seen.append((list(row_ids), list(positions)))
-                    return mx.argmax(lp, axis=-1)
-
-            ps_up = PositionedSampler()
-            up_p = orig_walk(lm, hidden, draft_tokens, ps_up, [2], row_ids=[3], base_positions=[10])
-            ps_bd = PositionedSampler()
-            bd_p = mtp._speculative_walk_batch_deferred_greedy(
-                lm, hidden, draft_tokens, ps_bd, [2], row_ids=[3], base_positions=[10]
-            )
-            assert bd_p == up_p == ([2], [[2, 4]])
-            assert ps_bd.seen == [([3, 3, 3, 3, 3], [10, 11, 12, 13, 14])]
-
-            # Unpadded B=1 BatchKVCache skips left_padding array extraction; B=2 falls back.
-            assert mtp._batch_cache_left_padding([BatchKVCache([0])]) is None
-            pad_b2 = mtp._batch_cache_left_padding([BatchKVCache([2, 0])])
-            assert pad_b2 is not None and pad_b2.tolist() == [2, 0]
-
-            # A hybrid model's ArraysCache carries left_padding as well and has
-            # no ``keys``. Asked again after the array was rebound (what a
-            # speculative rollback does), the fast path must still answer.
-            from mlx_vlm.models.cache import ArraysCache
-
-            arrays = ArraysCache(2, left_padding=[0])
-            hybrid = [arrays, BatchKVCache([0])]
-            assert mtp._batch_cache_left_padding(hybrid) is None
-            arrays.left_padding = mx.array(arrays.left_padding.tolist())
-            assert mtp._batch_cache_left_padding(hybrid) is None
-        finally:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
-            mtp._batch_cache_left_padding = orig_pad
-
     def test_fast_b1_rotating_transaction_matches_upstream(self):
         import copy
         import mlx.core as mx
@@ -582,118 +472,103 @@ class TestOwnedGemma4Runtime:
 
     def test_leviathan_rejection_sampling_and_non_greedy_walk(self):
         import mlx.core as mx
-        from mlx_vlm.speculative import mtp
-        from heylook_llm.providers.common import mlx_vlm_patches, samplers
+        from heylook_llm.providers.common import samplers, speculative_verify
 
         mx.random.seed(123)
-        orig_walk = getattr(
-            mtp._speculative_walk_batch_deferred_greedy,
-            "_heylook_upstream",
-            mtp._speculative_walk_batch_deferred_greedy,
+        greedy_s, _ = samplers.build({"temperature": 0.0, "top_p": 1.0, "top_k": 0})
+        assert getattr(greedy_s, "_heylook_greedy", None) is True
+        assert not hasattr(greedy_s, "_heylook_spec_probs")
+
+        sampler, _ = samplers.build(
+            {"temperature": 1.0, "top_p": 0.9, "top_k": 5, "min_p": 0.0}
         )
-        try:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
-            assert mlx_vlm_patches.install_mtp_single_row_fast_paths()
+        assert getattr(sampler, "_heylook_greedy", None) is False
+        spec_probs = getattr(sampler, "_heylook_spec_probs", None)
+        assert callable(spec_probs)
 
-            greedy_s, _ = samplers.build({"temperature": 0.0, "top_p": 1.0, "top_k": 0})
-            assert getattr(greedy_s, "_heylook_greedy", None) is True
-            assert not hasattr(greedy_s, "_heylook_spec_probs")
+        target_logits = mx.array(
+            [
+                [2.4, 2.0, 1.4, 0.8, 0.2, -0.5, -1.2, -2.0],
+                [1.5, 2.1, 1.2, 0.4, -0.1, -0.8, -1.5, -2.5],
+                [0.9, 1.8, 2.0, 1.1, 0.3, -0.4, -1.0, -2.0],
+                [2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -2.0],
+            ],
+            dtype=mx.float32,
+        )
+        draft_logits = mx.array(
+            [
+                [2.1, 2.2, 1.3, 0.7, 0.1, -0.6, -1.1, -2.1],
+                [1.3, 2.0, 1.4, 0.5, 0.0, -0.7, -1.4, -2.4],
+                [1.0, 1.6, 1.9, 1.2, 0.2, -0.3, -1.1, -2.2],
+            ],
+            dtype=mx.float32,
+        )
+        lp_t = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
+        p_true, _ = spec_probs(lp_t, already_logprobs=True)
+        q_true, q_scaled = spec_probs(draft_logits, already_logprobs=False)
+        mx.eval(p_true, q_true, q_scaled)
+        p0 = p_true[0].tolist()
+        expected_accept0 = sum(min(a, b) for a, b in zip(p0, q_true[0].tolist()))
+        independent_match0 = sum(a * b for a, b in zip(p0, q_true[0].tolist()))
+        assert expected_accept0 > independent_match0 + 0.35
 
-            sampler, _ = samplers.build(
-                {"temperature": 1.0, "top_p": 0.9, "top_k": 5, "min_p": 0.0}
+        n_rounds = 4000
+        counts0 = [0] * 8
+        step0_accepts = 0
+        for _ in range(n_rounds):
+            drafts = mx.random.categorical(q_scaled)[None, :].astype(mx.int32)
+            mx.eval(drafts)
+            acc, toks = speculative_verify.verify_speculative_round(
+                target_logits,
+                drafts,
+                q_true,
+                sampler=sampler,
+                proxy_sampler=sampler,
+                greedy=False,
+                penalty_processors=[],
+                gen_history=[],
+                positioned=False,
+                use_block_verify=False,
+                budget=4,
+                base_position=0,
             )
-            assert getattr(sampler, "_heylook_greedy", None) is False
-            spec_probs = getattr(sampler, "_heylook_spec_probs", None)
-            assert callable(spec_probs)
+            counts0[toks[0]] += 1
+            if acc >= 1:
+                step0_accepts += 1
 
-            target_logits = mx.array(
-                [
-                    [2.4, 2.0, 1.4, 0.8, 0.2, -0.5, -1.2, -2.0],
-                    [1.5, 2.1, 1.2, 0.4, -0.1, -0.8, -1.5, -2.5],
-                    [0.9, 1.8, 2.0, 1.1, 0.3, -0.4, -1.0, -2.0],
-                    [2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -2.0],
-                ],
-                dtype=mx.float32,
-            )
-            draft_logits = mx.array(
-                [
-                    [2.1, 2.2, 1.3, 0.7, 0.1, -0.6, -1.1, -2.1],
-                    [1.3, 2.0, 1.4, 0.5, 0.0, -0.7, -1.4, -2.4],
-                    [1.0, 1.6, 1.9, 1.2, 0.2, -0.3, -1.1, -2.2],
-                ],
-                dtype=mx.float32,
-            )
-            lp_t = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
-            p_true, _ = spec_probs(lp_t, already_logprobs=True)
-            q_true, q_scaled = spec_probs(draft_logits, already_logprobs=False)
-            mx.eval(p_true, q_true, q_scaled)
-            p0 = p_true[0].tolist()
-            expected_accept0 = sum(min(a, b) for a, b in zip(p0, q_true[0].tolist()))
-            independent_match0 = sum(a * b for a, b in zip(p0, q_true[0].tolist()))
-            assert expected_accept0 > independent_match0 + 0.35
+        empirical0 = [c / n_rounds for c in counts0]
+        max_abs_err = max(abs(a - b) for a, b in zip(empirical0, p0))
+        accept_rate0 = step0_accepts / n_rounds
+        assert max_abs_err < 0.03, (empirical0, p0)
+        assert abs(accept_rate0 - expected_accept0) < 0.035, (
+            accept_rate0,
+            expected_accept0,
+        )
 
-            class FixedLM:
-                _heylook_gemma4_runtime = True
+        # Fallback non-greedy sampler without q_probs evaluates sampler sequentially per position until rejection.
+        sample_shapes = []
 
-                def speculative_logits_from_hidden(self, h):
-                    del h
-                    return target_logits[None, :, :]
+        def non_greedy_no_spec(lp):
+            sample_shapes.append(tuple(lp.shape))
+            return mx.array([0] if len(sample_shapes) == 1 else [7])
 
-            lm = FixedLM()
-            n_rounds = 4000
-            counts0 = [0] * 8
-            step0_accepts = 0
-            for _ in range(n_rounds):
-                drafts = mx.random.categorical(q_scaled)[None, :].astype(mx.int32)
-                mx.eval(drafts)
-                sampler._heylook_pending_draft = (drafts, q_true)
-                acc, toks = mtp._speculative_walk_batch_deferred_greedy(
-                    lm, mx.zeros((1, 4, 4)), drafts, sampler, [4]
-                )
-                assert sampler._heylook_pending_draft is None
-                counts0[toks[0][0]] += 1
-                if acc[0] >= 1:
-                    step0_accepts += 1
-
-            empirical0 = [c / n_rounds for c in counts0]
-            max_abs_err = max(abs(a - b) for a, b in zip(empirical0, p0))
-            accept_rate0 = step0_accepts / n_rounds
-            assert max_abs_err < 0.03, (empirical0, p0)
-            assert abs(accept_rate0 - expected_accept0) < 0.035, (
-                accept_rate0,
-                expected_accept0,
-            )
-
-            # Fallback non-greedy sampler without _heylook_pending_draft must project logits once
-            # and evaluate sampler sequentially per position until rejection.
-            proj_calls = []
-
-            class CountingLM:
-                _heylook_gemma4_runtime = True
-
-                def speculative_logits_from_hidden(self, h):
-                    proj_calls.append(int(h.shape[1]))
-                    return target_logits[None, : h.shape[1], :]
-
-            sample_shapes = []
-
-            def non_greedy_no_spec(lp):
-                sample_shapes.append(tuple(lp.shape))
-                return mx.array([0] if len(sample_shapes) == 1 else [7])
-
-            non_greedy_no_spec._heylook_greedy = False
-            acc_fb, toks_fb = mtp._speculative_walk_batch_deferred_greedy(
-                CountingLM(),
-                mx.zeros((1, 4, 4)),
-                mx.array([[0, 1, 2]]),
-                non_greedy_no_spec,
-                [4],
-            )
-            assert proj_calls == [4]
-            assert sample_shapes == [(1, 8), (1, 8)]
-            assert (acc_fb, toks_fb) == ([1], [[0, 7]])
-        finally:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
+        non_greedy_no_spec._heylook_greedy = False
+        acc_fb, toks_fb = speculative_verify.verify_speculative_round(
+            target_logits,
+            mx.array([[0, 1, 2]]),
+            None,
+            sampler=non_greedy_no_spec,
+            proxy_sampler=non_greedy_no_spec,
+            greedy=False,
+            penalty_processors=[],
+            gen_history=[],
+            positioned=False,
+            use_block_verify=False,
+            budget=4,
+            base_position=0,
+        )
+        assert sample_shapes == [(1, 8), (1, 8)]
+        assert (acc_fb, toks_fb) == (1, [0, 7])
 
     def test_bind_mtp_drafter_and_non_gemma_leviathan_walk(self):
         import copy
@@ -701,9 +576,8 @@ class TestOwnedGemma4Runtime:
 
         import mlx.core as mx
         import mlx.nn as nn
-        from mlx_vlm.speculative import mtp
         from mlx_vlm.speculative.drafters.mtp_base import AutoregressiveMTPDraftModel
-        from heylook_llm.providers.common import mlx_vlm_patches, samplers
+        from heylook_llm.providers.common import mlx_vlm_patches, samplers, speculative_verify
 
         mx.random.seed(7)
         target_logits = mx.array(
@@ -777,156 +651,140 @@ class TestOwnedGemma4Runtime:
         copied.reset(target)
         assert getattr(copied, "_heylook_mtp_drafter", False)
 
-        orig_walk = getattr(
-            mtp._speculative_walk_batch_deferred_greedy,
-            "_heylook_upstream",
-            mtp._speculative_walk_batch_deferred_greedy,
+        sampler, _ = samplers.build(
+            {"temperature": 0.9, "top_p": 0.95, "top_k": 5, "min_p": 0.0}
         )
-        try:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
-            assert mlx_vlm_patches.install_mtp_single_row_fast_paths()
+        spec_probs = sampler._heylook_spec_probs
+        lp_t = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
+        p_true, _ = spec_probs(lp_t, already_logprobs=True)
+        mx.eval(p_true)
+        p0 = p_true[0].tolist()
 
-            sampler, _ = samplers.build(
-                {"temperature": 0.9, "top_p": 0.95, "top_k": 5, "min_p": 0.0}
-            )
-            spec_probs = sampler._heylook_spec_probs
-            lp_t = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
-            p_true, _ = spec_probs(lp_t, already_logprobs=True)
-            mx.eval(p_true)
-            p0 = p_true[0].tolist()
+        # Prefill sets _seed_token + _heylook_seed_q (used as slot 0 of round 1)
+        copied.prefill_from_target_hidden(
+            mx.array([[1, 2]], dtype=mx.int32),
+            mx.zeros((1, 2, 4), dtype=mx.float32),
+            0,
+            sampler,
+            mx.int32,
+            greedy=False,
+        )
+        assert copied._heylook_seed_q is not None
+        assert getattr(sampler, "_heylook_captured_q", None) is None
 
-            # Deliberately plain LM without _heylook_gemma4_runtime
-            plain_lm = SimpleNamespace(
-                speculative_logits_from_hidden=lambda h: target_logits[: int(h.shape[1])][
-                    None, :, :
-                ]
-            )
-
-            # Prefill sets _seed_token + _heylook_seed_q (used as slot 0 of round 1)
-            copied.prefill_from_target_hidden(
-                mx.array([[1, 2]], dtype=mx.int32),
-                mx.zeros((1, 2, 4), dtype=mx.float32),
+        n_rounds = 3000
+        counts0 = [0] * 8
+        for _ in range(n_rounds):
+            drafts = copied.draft_block(
                 0,
+                mx.zeros((1, 1, 4), dtype=mx.float32),
+                None,
+                4,
                 sampler,
                 mx.int32,
                 greedy=False,
             )
-            assert copied._heylook_seed_q is not None
             assert getattr(sampler, "_heylook_captured_q", None) is None
-
-            n_rounds = 3000
-            counts0 = [0] * 8
-            for _ in range(n_rounds):
-                drafts = copied.draft_block(
-                    0,
-                    mx.zeros((1, 1, 4), dtype=mx.float32),
-                    None,
-                    4,
-                    sampler,
-                    mx.int32,
-                    greedy=False,
-                )
-                assert getattr(sampler, "_heylook_captured_q", None) is None
-                pending = getattr(sampler, "_heylook_pending_draft", None)
-                assert pending is not None and pending[1].shape == (3, 8)
-                acc, toks = mtp._speculative_walk_batch_deferred_greedy(
-                    plain_lm, mx.zeros((1, 4, 4)), drafts, sampler, [4]
-                )
-                assert sampler._heylook_pending_draft is None
-                counts0[toks[0][0]] += 1
-                copied.accept_verified_tokens(
-                    mx.zeros((1, 4, 4), dtype=mx.float32),
-                    drafts,
-                    acc[0],
-                    toks[0],
-                    sampler,
-                    mx.int32,
-                    greedy=False,
-                )
-
-            empirical0 = [c / n_rounds for c in counts0]
-            assert max(abs(a - b) for a, b in zip(empirical0, p0)) < 0.035, (
-                empirical0,
-                p0,
+            pending = getattr(sampler, "_heylook_pending_draft", None)
+            assert pending is not None and pending[1].shape == (3, 8)
+            sampler._heylook_pending_draft = None
+            acc, toks = speculative_verify.verify_speculative_round(
+                target_logits,
+                drafts,
+                pending[1],
+                sampler=sampler,
+                proxy_sampler=sampler,
+                greedy=False,
+                penalty_processors=[],
+                gen_history=[],
+                positioned=False,
+                use_block_verify=False,
+                budget=4,
+                base_position=0,
             )
-        finally:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
+            counts0[toks[0]] += 1
+            copied.accept_verified_tokens(
+                mx.zeros((1, 4, 4), dtype=mx.float32),
+                drafts,
+                acc,
+                toks,
+                sampler,
+                mx.int32,
+                greedy=False,
+            )
+
+        empirical0 = [c / n_rounds for c in counts0]
+        assert max(abs(a - b) for a, b in zip(empirical0, p0)) < 0.035, (
+            empirical0,
+            p0,
+        )
 
     def test_mtp_walk_applies_penalties_per_position_greedy_and_stochastic(self):
         import mlx.core as mx
-        from mlx_vlm.speculative import mtp
-        from heylook_llm.providers.common import mlx_vlm_patches, samplers
+        from heylook_llm.providers.common import samplers, speculative_verify
 
-        orig_walk = getattr(
-            mtp._speculative_walk_batch_deferred_greedy,
-            "_heylook_upstream",
-            mtp._speculative_walk_batch_deferred_greedy,
+        # Unpenalized argmax at pos 0, 1, 2, 3 would pick [1, 2, 3, 4].
+        # gen_history=[1], draft=[2, 3, 0].
+        # With strong penalties:
+        # - pos 0 sees hist=[1] -> token 1 penalized -> argmax shifts to 2 (matches draft[0]=2)
+        # - pos 1 sees hist=[1, 2] -> token 2 penalized -> argmax shifts to 3 (matches draft[1]=3)
+        # - pos 2 sees hist=[1, 2, 3] -> token 3 penalized -> argmax shifts to 4 (rejects draft[2]=0)
+        target_logits = mx.array(
+            [
+                [-5.0, 5.0, 4.2, -5.0, -5.0, -5.0],
+                [-5.0, -5.0, 5.0, 4.2, -5.0, -5.0],
+                [-5.0, -5.0, -5.0, 5.0, 4.2, -5.0],
+                [-5.0, -5.0, -5.0, -5.0, 5.0, 1.0],
+            ],
+            dtype=mx.float32,
         )
-        try:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
-            assert mlx_vlm_patches.install_mtp_single_row_fast_paths()
 
-            # Unpenalized argmax at pos 0, 1, 2, 3 would pick [1, 2, 3, 4].
-            # gen_history=[1], draft=[2, 3, 0].
-            # With strong penalties:
-            # - pos 0 sees hist=[1] -> token 1 penalized -> argmax shifts to 2 (matches draft[0]=2)
-            # - pos 1 sees hist=[1, 2] -> token 2 penalized -> argmax shifts to 3 (matches draft[1]=3)
-            # - pos 2 sees hist=[1, 2, 3] -> token 3 penalized -> argmax shifts to 4 (rejects draft[2]=0)
-            target_logits = mx.array(
-                [
-                    [-5.0, 5.0, 4.2, -5.0, -5.0, -5.0],
-                    [-5.0, -5.0, 5.0, 4.2, -5.0, -5.0],
-                    [-5.0, -5.0, -5.0, 5.0, 4.2, -5.0],
-                    [-5.0, -5.0, -5.0, -5.0, 5.0, 1.0],
-                ],
-                dtype=mx.float32,
-            )
+        sampler, procs = samplers.build(
+            {"temperature": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.5}
+        )
+        acc, toks = speculative_verify.verify_speculative_round(
+            target_logits,
+            mx.array([[2, 3, 0]], dtype=mx.int32),
+            None,
+            sampler=sampler,
+            proxy_sampler=sampler,
+            greedy=True,
+            penalty_processors=procs,
+            gen_history=[1],
+            positioned=False,
+            use_block_verify=False,
+            budget=8,
+            base_position=0,
+        )
+        assert (acc, toks) == (2, [2, 3, 4])
 
-            class PenLM:
-                def speculative_logits_from_hidden(self, h):
-                    del h
-                    return target_logits[None, :, :]
-
-            sampler, procs = samplers.build(
-                {"temperature": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.5}
-            )
-            sampler._heylook_mtp_penalties = (procs, [1])
-            acc, toks = mtp._speculative_walk_batch_deferred_greedy(
-                PenLM(),
-                mx.zeros((1, 4, 4)),
-                mx.array([[2, 3, 0]], dtype=mx.int32),
-                sampler,
-                [8],
-            )
-            assert (acc, toks) == ([2], [[2, 3, 4]])
-
-            # Stochastic path (Leviathan): same penalties block token 1 at pos 0.
-            st_sampler, st_procs = samplers.build(
-                {"temperature": 0.05, "presence_penalty": 2.0, "repetition_penalty": 1.5}
-            )
-            st_sampler._heylook_mtp_penalties = (st_procs, [1])
-            q_probs = mx.array(
-                [
-                    [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                ],
-                dtype=mx.float32,
-            )
-            st_sampler._heylook_pending_draft = (
-                mx.array([[2, 3, 0]], dtype=mx.int32),
-                q_probs,
-            )
-            acc_s, toks_s = mtp._speculative_walk_batch_deferred_greedy(
-                PenLM(),
-                mx.zeros((1, 4, 4)),
-                mx.array([[2, 3, 0]], dtype=mx.int32),
-                st_sampler,
-                [8],
-            )
-            assert (acc_s, toks_s) == ([2], [[2, 3, 4]])
-        finally:
-            mtp._speculative_walk_batch_deferred_greedy = orig_walk
+        # Stochastic path (Leviathan): same penalties block token 1 at pos 0.
+        st_sampler, st_procs = samplers.build(
+            {"temperature": 0.05, "presence_penalty": 2.0, "repetition_penalty": 1.5}
+        )
+        q_probs = mx.array(
+            [
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=mx.float32,
+        )
+        acc_s, toks_s = speculative_verify.verify_speculative_round(
+            target_logits,
+            mx.array([[2, 3, 0]], dtype=mx.int32),
+            q_probs,
+            sampler=st_sampler,
+            proxy_sampler=st_sampler,
+            greedy=False,
+            penalty_processors=st_procs,
+            gen_history=[1],
+            positioned=False,
+            use_block_verify=False,
+            budget=8,
+            base_position=0,
+        )
+        assert (acc_s, toks_s) == (2, [2, 3, 4])
 
     def test_native_window_size_sdpa_matches_upstream_4d_mask(self, monkeypatch):
         import copy

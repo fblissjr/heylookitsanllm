@@ -1,6 +1,6 @@
 # Repo Cleanup & Complexity Reduction
 
-- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; reshaped into **Passes 1–4**; **Pass 1 (`v2.0.459`)**, **Pass 3B (`v2.0.460`)**, & **Pass 2 (`v2.0.461`)** complete; Pass 3A & Pass 4 next)
+- **Status:** Active (Wave 1 complete `v2.0.446`–`v2.0.451`; Wave 2A–2D-core complete `v2.0.452`–`v2.0.453`, `v2.0.457`; Wave 4 complete `v2.0.455`; reshaped into **Passes 1–4**; **Pass 1 (`v2.0.459`)**, **Pass 3B (`v2.0.460`)**, **Pass 2 (`v2.0.461`)**, & **Pass 3A (`v2.0.462`)** complete; Pass 4 next)
 - **Started:** 2026-12-15
 - **Baseline:** `v2.0.444` (`1f1f69a2`)
 
@@ -65,7 +65,7 @@ Done means:
 - [x] **Unsupported DFlash drafter + stateless penalty bypasses `b1_runner` check** (`v2.0.447` — `b1_dflash_penalties=True` check before `can_use_b1_runner` in `vlm_engine.py`).
 - [x] **MLX provider lifecycle & cache fixes** (`v2.0.447` — `mx.synchronize()`, `clear_cache()` pipeline reset/rebind + `_prefix_snapshot_report` clear, `warm_and_export_prefix_snapshot` `get_input_embeddings` + `semantic_hash`, `detach_for_cache` descending into `.state`, `pixel_values_videos` `has_media`, `_heylook_evictions_seen` on `apc_manager`, `b1_runner` `in_thinking_fn` + video fallback parity, `BaseProvider.embed` `resolved_items` outside `_gen_gate`).
 - [x] **GGUF spawn & describe hardening** (`v2.0.447` — `_parse_extra_int` in `llama_server_provider.py` & `gguf_describe.py`, `Popen` cleanup & `_ACTIVE_PROCS` discard on early exit, `SIGKILL` escalation in `_kill_orphans`, `.expanduser()` in `gguf_describe._speculative`).
-- [ ] **Seeded speculative sampling `RequestRNG` & sparse nucleus** (`gemma4_runtime.py:2047-2078`, `mlx_vlm_patches.py:986-1040`): resolved cleanly via Wave 3's shared verify/draft helper (or patched directly in Wave 1 if Wave 3 is deferred).
+- [x] **Seeded speculative sampling `RequestRNG` & sparse nucleus** (`v2.0.462` — resolved via stateless `speculative_verify.py` wired into `gemma4_runtime.py`, `speculative_session.py`, and `dflash_runtime.py`, plus `tests/unit/test_speculative_verify.py`).
 
 ### 1D. Frontend `[coord: frontend-refactor]`
 - [x] **Chat Think depth cycling broken** (`v2.0.451` — `frontend/applets/chat/index.js`: reads `thinking?.depth?.values`).
@@ -161,14 +161,12 @@ Done means:
   - Fixed `tests/unit/test_mlx_pipeline.py` env leak & `tests/unit/test_cache_clear.py` top-level `import mlx.core`.
   - Moved `TestOwnedGemma4Runtime` (1,187 lines) out of `tests/contract/test_mlxvlm_surface.py` into `tests/unit/test_gemma4_runtime.py` with `mlx_vlm.speculative.mtp` teardown restoration.
 
-### Pass 3 — Structural Simplifications (3A MLX/Research Boundary + 3B Server-First Presets/SSE)
-- [ ] **3A. MLX & Research Boundary:**
-  - Extract pure stateless `speculative_verify.py` (`sample_draft_from_logits` + `verify_speculative_round`), permanently fixing `RequestRNG` & sparse-nucleus drift.
-  - Demote MLX `BatchGenerator` fallback to thin unpatched passthrough (deleting ~1,200+ LOC of `mlx_vlm_patches.py`, keeping load-time shims such as `PATCH_QWEN4_MOE_MTP`).
-  - Extract `mlx_qmv_kernels.py` + `qwen4_runtime.py` behind a 1-file-per-family `ModelBinding` registry with `HEYLOOK_MLX_SPECIALIZATIONS=off` escape hatch.
-  - Move offline `cartridge.py` & `mlx_pipeline.py` out of `providers/common/` into clean subsystem modules.
-  - Extract `config.py` HTTP DTOs -> `schema/` & `llama_server_provider.py` spawn builder -> `gguf_spawn.py`.
-  - Fix "Derive, don't copy" seams (`router._identity` -> `model_registry.path_identity`, `monitoring_api.valid_ranges`, `ram_fit._SHARD_RE` -> `SPLIT_RE`, `host_check` headers -> `auth`, `model_importer` `"embedding_gemma2"`, `schema/audio` bounds, `template_info` -> `LlamaServerProvider` layering inversion).
+### Pass 3 — Structural Simplifications (3A MLX/Reduce + 3B Server-First Presets/SSE — Complete)
+- [x] **3A. MLX Reduce & "Derive, Don't Copy" Seams (`v2.0.462` — Complete):**
+  - Extracted stateless `src/heylook_llm/providers/common/speculative_verify.py` (`apply_mtp_penalties`, `sample_draft_from_logits`, `verify_speculative_round`) and wired `gemma4_runtime.py`, `speculative_session.py`, and `dflash_runtime.py` (~468 LOC removed from callers), permanently fixing `RequestRNG` & sparse-nucleus drift, with `tests/unit/test_speculative_verify.py`.
+  - Demoted MLX `BatchGenerator` fallback to unpatched passthrough: deleted ~743 LOC of dead `BatchGenerator`-only monkeypatches from `mlx_vlm_patches.py` (keeping only active load-time shims `bind_mtp_drafter`, `install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`), cleaned `vlm_engine.py`, `b1_runner.py`, `.claude/rules/mlx.md`, `docs/wiki/performance_optimizations.md`, and migrated tests (`test_mlxvlm_surface.py`, `test_gemma4_runtime.py`, `test_vlm_engine.py`).
+  - Collapsed all 7 "Derive, don't copy" seams (`router.py` -> `model_registry.path_identity`, `perf_collector.VALID_TIME_RANGES` -> `monitoring_api.py`, `ram_fit._SHARD_RE` -> `gguf_metadata.SPLIT_RE`, `host_check.{configured_hosts,host_only}` -> `auth.py`, `embedding_models.EMBEDDING_GEMMA2["mlx"]` -> `model_importer.py`, `STREAMING_INTERVAL_{MIN,MAX}_S` in `schema/audio.py`, and `template_handles_media` -> `chat_template_files.py`).
+  - Consciously skipped speculative `ModelBinding` registry and file-shuffling splits (`cartridge.py`, `mlx_pipeline.py`, `config.py` DTOs, `gguf_spawn.py`) per the Reduce-phase minimal-abstractions guardrail.
 - [x] **3B. Server-First Presets & SSE (`v2.0.460`, `bd1d7e07` — Complete):**
   - Added `GET /v1/presets/export` + `POST /v1/presets/import?dry_run=...` backed by `preset_io.py`, and deleted ~1,176 LOC of duplicate JS codec/ZIP/YAML/Markdown twin in `frontend/js/preset-io.js`.
   - Exported `streamTypedSSE` from `frontend/js/streaming.js` and routed `preset-assist.js` through it.

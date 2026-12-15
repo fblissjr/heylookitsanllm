@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from heylook_llm.config import AppConfig
+from heylook_llm.model_registry import path_identity
 from heylook_llm.providers.base import BaseProvider
 from heylook_llm.diagnostic_logger import diag_event
 from heylook_llm import observability
@@ -262,20 +263,14 @@ class ModelRouter:
         # one directory -- a vendor symlink in a model folder and the real path -- are
         # the case this repo has already hit, and expanduser reports them as
         # unrelated. Falls back to expanduser for a path that cannot resolve.
-        def _identity(value: str) -> str:
-            try:
-                return str(Path(value).expanduser().resolve())
-            except OSError:
-                return str(Path(value).expanduser())
-
         claimed: dict[str, int] = {}
         for entry in entries:
             value = (entry.get("config") or {}).get("model_path")
             if value:
-                # Bound once: _identity() calls resolve(), which walks symlinks
+                # Bound once: path_identity() calls resolve(), which walks symlinks
                 # on the filesystem, and this ran it twice for every entry on
                 # every startup AND every reload_config.
-                key = _identity(value)
+                key = path_identity(value)
                 claimed[key] = claimed.get(key, 0) + 1
 
         dead: list[str] = []
@@ -287,7 +282,7 @@ class ModelRouter:
             if not missing:
                 continue
             model_path = cfg.get("model_path")
-            shared = model_path and claimed.get(_identity(model_path), 0) > 1
+            shared = model_path and claimed.get(path_identity(model_path), 0) > 1
             note = (" -- another entry also claims this model_path, so removing "
                     "this one leaves that one serving it"
                     if shared else
