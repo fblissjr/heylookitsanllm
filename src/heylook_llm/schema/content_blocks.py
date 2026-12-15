@@ -41,7 +41,7 @@ def _flatten_source(values: Any) -> Any:
     # suppressed filling of all the others, so `source_type` alone (a client
     # that sets the discriminator and leaves the payload to `source`) resolved
     # the type and then dropped the image. Only a per-field rule is what the
-    # contract in frontend_v3_spec.md §4 actually promises.
+    # contract in api_contract.md actually promises.
     source = values.get("source")
     if not isinstance(source, dict):
         return values

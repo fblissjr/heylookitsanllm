@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.462, `main`.
+Last updated: 2026-12-15, v2.0.463, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -10,15 +10,15 @@ Pre-`v2.0.433` verification rows and earlier handoff history are archived in git
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| Repo cleanup & complexity reduction | [active/repo-cleanup.md](./active/repo-cleanup.md) | `src/`, `scripts/`, `apps/`, `docs/`, `.claude/`, `tests/` (`frontend/` coordinated) | Active — Wave 1 (`v2.0.446`–`v2.0.451`), Wave 2A–2D-core (`v2.0.452`–`v2.0.453`, `v2.0.457`), Wave 4 (`v2.0.455`), **Pass 1 (`v2.0.459`)**, **Pass 3B (`v2.0.460`)**, **Pass 2 (`v2.0.461`)**, & **Pass 3A (`v2.0.462`)** complete; Pass 4 next |
+| *(none)* | — | — | All active mini-projects (`preset-schema-and-receipts`, `repo-cleanup`) completed and graduated (`v2.0.460`, `v2.0.463`) |
 
 Parallel sessions (e.g., frontend refactoring) add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above so workstreams stay isolated and discoverable. Remove both the file (`git rm`) and its row when done.
 
 ## Start here
 
 - **v4 applet shell, composable presets & Loom Track 2 are live (`v2.0.406`–`v2.0.444`):** all 8 applets run natively on `createApplet`, server-first `/v1/presets/{sync,resolve}` and composable `applied_preset_ids` are live, and Loom has opt-in SQLite persistence (`data/loom.db`) + pinch-to-zoom canvas.
-- **Active cleanup & bug-fix backlog:** see [active/repo-cleanup.md](./active/repo-cleanup.md) (reshaped into 4 passes; Pass 1 `v2.0.459`, Pass 3B `v2.0.460`, Pass 2 `v2.0.461`, and Pass 3A `v2.0.462` complete; Pass 4 `api_contract.md` split + docs scrub + plugin lockstep next).
-- **Smoke coverage gap (`mlx-text` thinking depth):** all four smoke arms (`mlx-text`, `mlx-vision`, `gguf`, `audio`) passed at `v2.0.458` (`108/108`, 5 skipped) along with live eval (`12/12` on `Qwen3.5-0.8B-MLX-8bit`). Still uncovered: thinking depth on `mlx-text` (no text-only MLX model offering `reasoning_effort` is registered locally).
+- **Cleanup & Reduce arc complete (`v2.0.446`–`v2.0.463`):** all 4 passes of `repo-cleanup` landed (Pass 1 bug/regression sweep, Pass 2 canonical `paths.py` + test isolation, Pass 3A/3B ~2,782 net LOC deleted, Pass 4 standalone `docs/api_contract.md` + `sharp_edges.md`/wiki scrub + `heylook-provider v0.30.12` lockstep sync) and `repo-cleanup.md` is retired.
+- **Smoke coverage gap (`mlx-text` thinking depth):** all four smoke arms (`mlx-text`, `mlx-vision`, `gguf`, `audio`) passed at `v2.0.463` (`108/108`, 5 skipped) along with live eval (`12/12` on `Qwen3.5-0.8B-MLX-8bit`). Still uncovered: thinking depth on `mlx-text` (no text-only MLX model offering `reasoning_effort` is registered locally).
 
 ## Verification state
 
@@ -26,6 +26,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.463 Pass 4 `repo-cleanup` closeout & live 4-arm certification — standalone `docs/api_contract.md` (split from `frontend_v3_spec.md` §4 + missing routes), `sharp_edges.md` & `docs/wiki/frontend/` scrub, `docs/api_integration.md` + `fb-gemini-plugins` `heylook-provider` `v0.30.12` (`489796f`) lockstep sync, & retired `repo-cleanup.md` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2421/2421 passed** (2 subtests); live isolated `:8992` 4-arm `tests/smoke/run.py` (`mlx-text` `Qwen3-0.6B-8bit-mlx`, `mlx-vision` `Qwen3.5-0.8B-MLX-8bit`, `gguf` `JonathanColetti_Qwen3.8-27B-Uncensored-GGUF`, `audio` `cohere-transcribe-2.0-nano_q8_ane` + `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16`) **108/108 passed** (5 skipped); live `tests/eval/run.py` (`Qwen3.5-0.8B-MLX-8bit`) **12/12 passed**; `heylook-provider` plugin pytest **69/69**; `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. | v2.0.463 |
 | v2.0.462 Pass 3A Reduce phase — stateless `speculative_verify.py` (fixing `gemma4_runtime` `RequestRNG` + sparse-nucleus drift), ~743-LOC deletion of dead `BatchGenerator` patches in `mlx_vlm_patches.py`, & 7 "Derive, don't copy" seam collapses (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2421/2421 passed** (2 subtests); Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `scripts/syntax_check.py`, `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/smoke/`, `tests/eval/`. | v2.0.462 |
 | v2.0.461 Pass 2 `repo-cleanup` — canonical `paths.py` (`HEYLOOK_DATA_DIR` + 9 callers), contract/storage/E2E isolation (hermetic `e2e_seed_anatomy.json`), silent-pass fixes (`package.json`, `run.mjs` incl. in-stream viewport shrink & async ZIP export spy, `ios-sim.mjs`, `smoke`, `eval`, `test_mlx_pipeline`, `test_cache_clear`), & `TestOwnedGemma4Runtime` -> `tests/unit/test_gemma4_runtime.py` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2424/2424 passed** (2 subtests); `cd tests/e2e && npm run test:unit` **58/58**; Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `scripts/syntax_check.py` (`130/130`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh` clean. NOT run: `tests/smoke/`, `tests/eval/`. | v2.0.461 |
 | v2.0.460 Pass 3B Reduce phase — server-first `GET /v1/presets/export` & `POST /v1/presets/import` (`preset_api.py`), gutted ~1,176-LOC JS codec twin (`preset-io.js`), shared `streamTypedSSE` (`streaming.js`/`preset-assist.js`) & `createSystemMediaStrip` (`prompt-section.js`/`presets/index.js`), `AGENTS.md` Canonical Homes, Node ESM `PARAM_META` parity (`test_request_schema_parity.py`), & graduated `preset-schema-and-receipts.md` (`CHANGELOG.md`) | `node --test tests/e2e/*.test.mjs` **58/58**; `scripts/syntax_check.py` (`130/130`); full Metal `.venv/bin/pytest tests/unit/ tests/contract/ -q` **2423/2424** pre-`CURRENT.md` edit + targeted `test_{preset_api,preset_io_cli,request_schema_parity,docs_hygiene,status_doc_size}.py` **100% green**; Chrome CDP `E2E_PORT=1269 node run.mjs` **50/51** (`0` page errors; sole failure is sync spy at `tests/e2e/run.mjs:457-476`, owned by parallel Pass 2); `check_version_sync.py` & `guard_stable_channel.sh` clean. NOT run: `tests/smoke/`, `tests/eval/`. | v2.0.460 |

@@ -2,7 +2,7 @@
 
 last updated: 2026-12-11
 
-This page maps `#/embeddings` end to end: what `frontend/applets/embeddings/index.js` (with scoped styles in `frontend/applets/embeddings/embeddings.css`) does from `setup` to teardown, every function of `frontend/js/embed-kit.js` it calls, and the two server routes it talks to (`POST /v1/embeddings` and `DELETE /v1/requests/{request_id}`), as far as the applet relies on them. It starts where the shell calls `mount` and stops at the boundary of shared code (the applet lifecycle, the API layer, the settings drawer), which sibling pages map. It sits below [frontend_core.md](../frontend_core.md), which gives the one-paragraph overview of this applet; the wire contract is in [docs/frontend_v3_spec.md](../../frontend_v3_spec.md) section 4, "Embeddings".
+This page maps `#/embeddings` end to end: what `frontend/applets/embeddings/index.js` (with scoped styles in `frontend/applets/embeddings/embeddings.css`) does from `setup` to teardown, every function of `frontend/js/embed-kit.js` it calls, and the two server routes it talks to (`POST /v1/embeddings` and `DELETE /v1/requests/{request_id}`), as far as the applet relies on them. It starts where the shell calls `mount` and stops at the boundary of shared code (the applet lifecycle, the API layer, the settings drawer), which sibling pages map. It sits below [frontend_core.md](../frontend_core.md), which gives the one-paragraph overview of this applet; the wire contract is in [docs/api_contract.md](../../api_contract.md) ("Embeddings").
 
 ## Files and what each owns
 

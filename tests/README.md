@@ -67,4 +67,4 @@ API contract tests using FastAPI TestClient with mocked router/service. No real 
 - `tests/eval/` -- LLM behavior-eval harness (chat-template/thinking-parser/stop-token/
   vision-budget regressions; needs a running server, opt-in, not wired into `/test-suite`).
   See `tests/eval/README.md`.
-- `docs/frontend_v3_spec.md` §4 -- the backend API contract
+- `docs/api_contract.md` -- the backend API contract

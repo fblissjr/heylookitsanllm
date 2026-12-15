@@ -1091,20 +1091,21 @@ first. A streaming body outlives its route function, so it is registered by
 wrapping the generator (`tracked_stream`), never by a `with` around the
 return.
 
-### DuckDB store
+### SQLite WAL store (formerly DuckDB)
 
-`db.py` holds conversations, notebooks, presets and `settings`, with a single
-serialized writer thread and transactional ops; `HEYLOOK_DB_PATH` overrides the
-location. Dynamic field names are gated by allowlists: the
-`_UPDATABLE_*_FIELDS` frozensets plus `UPDATABLE_CONVERSATION_FIELDS`, which is
-public because the update route pre-filters with the same set and carried a
-hand-written second copy of it until v2.0.6. A `_SCHEMA_VERSION` bump drops
-all tables; `settings` and `presets` are additive and drop-safe (key->value /
-config) and are not in the drop list.
+`db.py` holds conversations, messages, media blobs, presets, voices, and stats
+in SQLite WAL (`notebooks` and the `settings` table were retired in v2.0.364),
+with a single serialized writer thread and transactional ops; `HEYLOOK_DB_PATH`
+(or `HEYLOOK_DATA_DIR` via `paths.py`, v2.0.461) overrides the location. Dynamic
+field names are gated by allowlists: the `_UPDATABLE_*_FIELDS` frozensets plus
+`UPDATABLE_CONVERSATION_FIELDS`, which is public because the update route
+pre-filters with the same set and carried a hand-written second copy of it until
+v2.0.6. A `_SCHEMA_VERSION` bump drops conversation/message tables; `presets`
+are drop-safe config and are not in the drop list.
 
 DB/config policy (solo deploy, no data to preserve): never write migration
-code. Dropping, recreating or truncating any DuckDB store or config on a
-schema change is fine and preferred.
+code. Dropping, recreating or truncating any store or config on a schema change
+is fine and preferred.
 
 ### Observability
 
@@ -1620,7 +1621,8 @@ whose text does not parse yet ("1." on the way to "1.3") commits nothing
 rather than clearing the value. The check drives the WebKit sequence by hand:
 real keystrokes, then the button's handler with focus left in the field.
 
-A debounced settings write went to the wrong document. `bindDocumentParams`
+A debounced settings write went to the wrong document. The original
+`bindDocumentParams` helper (now `SettingsBag` in `frontend/js/settings.js`)
 scheduled a write on each change and, when the timer fired, asked which
 document was open and what the panel held. Both can move inside the window:
 New or a conversation switch changes the active document, and the panel is
@@ -1654,7 +1656,7 @@ generation on that document.
 The owner chose one invariant over switch-back restore: stored, shown and sent
 are the same bag. Writes are validated (`schema/sampler_params.py`, from
 `ChatRequest`'s fields); the page removes what the selected model cannot use
-(`settings.reconcileSettings`, one predicate `inapplicable`) at document load,
+(`settingsBag.reconcile`, one predicate `inapplicable`) at document load,
 model switch, preset apply and resume, and names each removal; a preset save
 keeps only what the panel shows. The generate route's send-time drop stays as
 the safety net for other clients. The cost is deliberate: switching back does
@@ -2019,31 +2021,16 @@ found, each silent:
   environment still wins. `test_apc_takes_our_overrides_and_no_disk` fails if
   the override stops reaching mlx-vlm, which would put every model back on
   the 8 GiB cap with nothing else failing.
-- **Chunk-boundary rotating snapshots trimmed before store (`PATCH_STORE_CHECKPOINT`, v2.0.255).**
-  A sliding-layer snapshot taken during chunked prefill keeps `max_size - 1 + S`
-  tokens (`RotatingKVCache._update_concat`), while `BatchRotatingKVCache.merge`
-  only reads back the last window (`max_size`). Upstream
-  `APCCoordinator.store_checkpoint` also ran an intermediate
-  `extract_prompt_cache_from_batch` copy with per-layer syncs before
-  `store_exact_cache` copied every layer again. Generator-scoped
-  `PATCH_STORE_CHECKPOINT` in `providers/common/mlx_vlm_patches.py` wraps
-  `store_checkpoint` on every checkpoint generator (drafted or undrafted),
-  runs one batched `mx.eval` over batch offset/left-padding arrays, reads true
-  sequence offset from `c.offset[0]` (on restored `BatchRotatingKVCache`, `_idx`
-  reflects buffer fill rather than sequence offset), trims rotating keys/values
-  to `max_size` (preserving `keep` sink tokens on `RotatingKVCache`), and hands
-  zero-copy single-row views to `store_exact_cache` (`internal/claude/perf/apc_fixes_2026-11-19/`).
-- **Single-row batch restore avoids double copy and per-layer syncs (`PATCH_RESTORE_BATCH`, v2.0.256).**
-  Because drafted generators keep batch caches (excluded from `#2356`), upstream
-  `APCCoordinator._merge_and_release_cache_rows` re-allocated `mx.zeros`
-  buffers and scatter-copied every layer that `lookup_exact_cache` had already
-  cloned, discarded pre-reserved `KVCache` capacity, and ran one blocking
-  `mx.eval()` per layer. Generator-scoped `PATCH_RESTORE_BATCH` in
-  `mlx_vlm_patches.py` wraps `RESTORE_MERGE` on drafted unquantized checkpoint
-  generators with single-row `Batch*` views (preserving `KVCache` capacity and
-  clearing the caller's temporary `warm_cache` refs for CoW refcount 1) under
-  one batched `mx.eval`, while keeping `prepare_prefill` memory admission intact
-  (`internal/claude/perf/apc_fixes_2026-11-19/`).
+- **Chunk-boundary rotating snapshots & single-row batch restore (historical `PATCH_STORE_CHECKPOINT` / `PATCH_RESTORE_BATCH`, v2.0.255–v2.0.256; retired v2.0.462).**
+  When `BatchGenerator` was the primary MLX runner, `PATCH_STORE_CHECKPOINT` and
+  `PATCH_RESTORE_BATCH` wrapped upstream `APCCoordinator` to avoid double copies,
+  per-layer `mx.eval()` syncs, and over-length rotating snapshots. With
+  `b1_runner` handling production B=1 traffic, `v2.0.462` demoted `BatchGenerator`
+  to a thin unpatched passthrough and removed all `BatchGenerator`-only
+  monkeypatches (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`,
+  `PATCH_MTP_B1_WALK`, `PATCH_MTP_LEFT_PADDING`) from `mlx_vlm_patches.py`,
+  keeping only load-time drafter shims (`bind_mtp_drafter`,
+  `install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`).
 - **The detokenizer.** mlx-vlm's BPE streaming detokenizer flushes only on a
   token that starts with a space, so a count, code or CJK text arrived in one
   lump at the end; the engine streams through mlx-lm's (vendored in stage 3
@@ -2325,8 +2312,9 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
   (temperature -> `top_p` -> `min_p` -> `top_k` -> softmax, shared with
   `sampler` via `_scale_and_truncate`), `_HeylookGemma4DraftModel.draft_block`
   always clears stale `_heylook_pending_draft` on entry before attaching fresh
-  `(draft_tokens, q_probs)`, and `PATCH_MTP_B1_WALK` consumes and clears
-  `_heylook_pending_draft` on entry to run fused Leviathan rejection sampling
+  `(draft_tokens, q_probs)`, and the stateless `speculative_verify.py` core
+  (`verify_speculative_round`, extracted in `v2.0.462` replacing `PATCH_MTP_B1_WALK`)
+  runs fused Leviathan rejection sampling
   (`(u * q_sel) >= p_sel` with residual `max(p - q, 0)`), falling back to
   sequential per-position `sampler(logprobs[pos:pos+1])` whenever `q_probs` are
   absent on non-greedy requests.
@@ -2367,14 +2355,14 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
   `prefill_from_target_hidden`, `accept_verified_tokens`,
   `accept_verified_tokens_batch`, and `draft_block` capture `_seed_token` and
   per-step draft distributions into `_heylook_pending_draft`, enabling universal
-  single-row `PATCH_MTP_B1_WALK` Leviathan rejection sampling across all MTP
-  architectures even without `_heylook_gemma4_runtime`.
+  single-row `speculative_verify.verify_speculative_round` Leviathan rejection
+  sampling across all MTP architectures even without `_heylook_gemma4_runtime`.
 - **Per-position stateless MTP penalties (`_heylook_mtp_safe`) vs. stateful
   blocking.** Because `SpeculativeGenerationBatch` takes no `logits_processors`,
   forwarding `repetition_penalty` and `presence_penalty` (`_heylook_mtp_safe`,
   preserved through `generation_core.generated_only`) requires evaluating each
   penalty sequentially against `gen_history + draft_list[:pos]` at every verify
-  and resampling position `pos` inside `_apply_mtp_penalties` / `PATCH_MTP_B1_WALK`
+  and resampling position `pos` inside `speculative_verify.apply_mtp_penalties`
   (with `bg_kwargs["greedy_sampling"] = False` while `_heylook_greedy` keeps
   greedy semantics intact). Stateful or structured processors (grammars, JSON
   schemas, regexes, logit biases) and non-MTP drafters remain gated off by
@@ -2628,11 +2616,13 @@ PR's own condition. Originally (v2.0.185), retirement was enforced as a
 red-test in `TestCarriedPatches` driving the unpatched upstream path; on
 2026-11-15 (v2.0.247, owner decision), those upstream PR retirement red-tests
 were removed so routine pin bumps do not fail on fixed upstream PRs, while
-keeping signature, binding, call-site, and behavioral checks (plus clean
-stand-down warnings) for carries (`PATCH_2356`; `PATCH_GDN_PACKED` until its
-removal in v2.0.399) and
-generator-scoped MTP single-row fast paths (`PATCH_MTP_B1_WALK`,
-`PATCH_MTP_LEFT_PADDING`). This is not the "no mlx-vlm fork" decision in
+keeping signature, binding, call-site, and behavioral checks for active carries.
+In `v2.0.462`, all `BatchGenerator`-only carries (`PATCH_2356`,
+`PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_MTP_B1_WALK`,
+`PATCH_MTP_LEFT_PADDING`) were deleted when `BatchGenerator` became an unpatched
+fallback; only load-time drafter shims (`bind_mtp_drafter`,
+`install_qwen4_moe_mtp_splitters`, `bind_qwen4_moe_mtp_target`) remain in
+`mlx_vlm_patches.py`. This is not the "no mlx-vlm fork" decision in
 `.claude/rules/mlx.md`, which is about carrying assistant-turn image support.
 
 The carry follows its PR (2026-09-30, v2.0.188). Reviewing #2356 found the
@@ -2695,8 +2685,9 @@ media token IDs across outer `model.config`, inner `language_model.config`,
 and `processor` and wraps `_apc_media_token_ids()` per generator before
 `install_capture_policy`.
 
-The optloop-lib bench exists because the app-level optloop (retired
-2026-07-06) bypassed the server code it claimed to measure.
+The `optloop-lib` bench (itself retired in `v2.0.453`) existed because the
+app-level optloop (retired 2026-07-06) bypassed the server code it claimed to
+measure.
 
 Out-of-repo MLX source builds (2026-11-19, updated v2.0.260). `pyproject.toml` and `uv.lock` keep
 PyPI `mlx` and `mlx-metal` pins intact, while `scripts/build_mlx.py` (mirroring

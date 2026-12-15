@@ -3,7 +3,7 @@
 
 CRUD for conversations and their messages, backed by the SQLite store
 (db.py). Message content persists as content-block lists; see
-docs/frontend_v3_spec.md §4 for the wire contract.
+docs/api_contract.md for the wire contract.
 """
 
 import logging
@@ -94,7 +94,7 @@ class ConversationClone(BaseModel):
 # content accepts a plain string OR a content-block list (Messages-style,
 # e.g. [{"type":"image","source":{...}}, {"type":"text","text":"..."}]).
 # Responses always carry both: `content` (flattened text, back-compatible)
-# and `content_blocks` (the full list). Spec: docs/frontend_v3_spec.md §4.
+# and `content_blocks` (the full list). Spec: docs/api_contract.md.
 class MessageCreate(BaseModel):
     role: Literal["user", "assistant", "system", "tool"]
     content: str | list[dict] = ""

@@ -10,7 +10,7 @@ config write. A server started read-only (HEYLOOK_READONLY_MODEL_CONFIG: a
 dev server, E2E, a loop run) shares that file with the daily server, so its
 writes are held in memory for its own lifetime and never written. Distinct
 from per-model settings (each model's model.heylook.toml) and from user
-presets (``/v1/presets``). Wire contract: docs/frontend_v3_spec.md §4.
+presets (``/v1/presets``). Wire contract: docs/api_contract.md.
 """
 
 from collections import deque

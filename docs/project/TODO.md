@@ -21,7 +21,6 @@ Older P2/P3 items live in [BACKLOG.md](./BACKLOG.md); active multi-day workstrea
 - **Retire `PATCH_QWEN4_MOE_MTP`** when `mlx-vlm#2899` or `#2911` ships in the overlay: the contract test skips with a message saying so.
 - **The PyPI pin does not load `qwen4_moe`.** The model serves only with the overlay until the pin moves.
 - **Cartridges on Qwen4 are refused, not supported (v2.0.301).** `heylook cartridge build` raises on its sparse-attention cache and four-slot n-gram cache.
-- **`tests/unit/test_qsa_prefix_cache.py`**: tracked for folding in Wave 5 of [active/repo-cleanup.md](./active/repo-cleanup.md).
 
 ## Open Roadmap Items
 

@@ -2123,7 +2123,7 @@ class AdminModelResponse(BaseModel):
     # Not typed as EngineDescription here: config.py sits below the providers
     # package, and the route validates it on the way out (the engine block is
     # built by capabilities.derived_model_facts). Its schema is documented in
-    # frontend_v3_spec.md §4 and providers/contract.py.
+    # api_contract.md and providers/contract.py.
     engine: Dict[str, Any] = Field(
         default_factory=dict,
         description="The engine contract (providers/contract.py): runtime "

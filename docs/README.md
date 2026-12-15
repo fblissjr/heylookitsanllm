@@ -69,7 +69,8 @@ on, and both of these found checks that could not.
 - [frontend_v3_user_guide.md](./frontend_v3_user_guide.md) -- how the UI behaves, for the person USING it
   (the state model behind presets vs ad-hoc settings, the generation lifecycle, editing; ends with the
   known rough edges it exposed)
-- [frontend_v3_spec.md](./frontend_v3_spec.md) -- build contract (§4 = the API contract)
+- [api_contract.md](./api_contract.md) -- authoritative backend API wire contract
+- [frontend_v3_spec.md](./frontend_v3_spec.md) -- historical v3 build spec (§4 moved to `api_contract.md`)
 
 ## Guides
 - [sampling_and_steering_recipes.md](./sampling_and_steering_recipes.md) -- practical scenario recipes (mapped to `--bundled` starter presets), every core sampler, penalty, thinking, contrastive-decoding (`layer_contrast`, `loop_contrast`), and TTS `prosody` knob explained, and known per-model behavior & gotchas
@@ -78,7 +79,7 @@ on, and both of these found checks that could not.
 - [api_integration.md](./api_integration.md) -- wiring an EXTERNAL app to this server
   (which wire to pick, capability discovery, media block spellings, SSE, errors, and the
   deliberate differences from Anthropic's Messages spec). A scoped view of
-  `frontend_v3_spec.md` §4, which stays authoritative for the contract
+  `api_contract.md`, which stays authoritative for the contract
 - [mlx_conversion_guide.md](./mlx_conversion_guide.md) -- quantization recipes and QAT guidance for converting models with `mlx-vlm`
 - [steering_lab_guide.md](./steering_lab_guide.md) -- standalone MLX Steering & Mechanistic Lab (`apps/steering-lab/`)
 - [loom.md](./loom.md) -- `/loom` spatial multimodal continuation & branching workbench

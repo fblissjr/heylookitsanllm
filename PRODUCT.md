@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-14 (updated for v4 unified mobile-first applet platform, composable presets, and explicit persistence trust rules)
 
-Design context for the `heylookitsanllm` frontend (v4 applet platform: [frontend/DESIGN.md](./frontend/DESIGN.md), API contract: [docs/frontend_v3_spec.md](./docs/frontend_v3_spec.md) §4).
+Design context for the `heylookitsanllm` frontend (v4 applet platform: [frontend/DESIGN.md](./frontend/DESIGN.md), API contract: [docs/api_contract.md](./docs/api_contract.md)).
 
 ## Register
 

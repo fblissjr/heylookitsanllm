@@ -5,7 +5,7 @@ alongside providers like Gemini, OpenAI or Anthropic. Single-shot in, text
 out, images and audio optional.
 
 If you are working on this repo's own frontend, you want
-[frontend_v3_spec.md](./frontend_v3_spec.md) §4 instead — that is the
+[api_contract.md](./api_contract.md) instead — that is the
 authoritative contract, and this document deliberately does not restate it.
 
 ---
@@ -84,7 +84,7 @@ Four slots a client reads directly:
 `engine.template.caps` (v2.0.216) is llama-server's own report of what the
 template accepts (`/props` `chat_template_caps`): observed on a loaded gguf
 model, `unknown` while unloaded, `not_applicable` on MLX. The full shape is
-`docs/frontend_v3_spec.md` §4.
+`docs/api_contract.md`.
 
 `modalities` is the checkpoint author's description of the weights.
 `capabilities` is what this server will actually **serve** them as, which is
@@ -971,7 +971,7 @@ stated; do not restate it here.
 An inference integration needs only the first group. The rest is here so an
 agent building against heylook knows what exists and where it is specified;
 shapes are in `/openapi.json`, behaviour in
-[frontend_v3_spec.md](./frontend_v3_spec.md) §4. "Admin" means the
+[api_contract.md](./api_contract.md). "Admin" means the
 `X-Heylook-Admin-Token` gate from [§6](#6-auth) (a no-op when the server
 sets no token); everything else is open.
 
@@ -1041,7 +1041,7 @@ expanded recursively by `/v1/presets/resolve`), `tags` (optional normalized
 lowercase `list[str]`, max 32, for declared contract/behavior metadata), plus
 server-derived read-only `kind` (`"base" | "addon" | "media" | "sampler" | "bundle" | "recipe"`),
 `channels` (active orthogonal channels among `text`, `media`, `params`, `tags`),
-and `namespace` (`external_key` prefix before `:`, or `null` for personal
+and `namespace` (`external_key` prefix before the earliest `:` or `/`, or `null` for personal
 presets). Conversations likewise persist an ordered `applied_preset_ids`
 provenance stack mirrored with legacy `applied_preset_id`. (`/v1/notebooks` was
 retired in v2.0.364.)
@@ -1052,6 +1052,8 @@ retired in v2.0.364.)
 | `GET/POST /v1/presets`, `PUT/DELETE /v1/presets/{id}` | List (optional `?kind=`, `?namespace=` empty for personal, and `?tag=` filters), create, patch, and delete named bases, add-ons (`addon`), media packs (`media`), sampler profiles, bundles, and reference-based recipes; bundled creative presets pin `top_k: 0` so `min_p` / vendor sampling is not clipped |
 | `GET /v1/presets/{id_or_key}` | Fetch one preset by internal `id` first, falling back to `external_key` (accepts slash-containing keys such as `writing/editor` raw or percent-encoded) |
 | `GET /v1/presets/{id}/system-media/{media_id}` | Serve one stored `system_media` image blob attached to a preset |
+| `GET /v1/presets/export[?format=json\|md&id=<id_or_key>]` | Export one preset or all presets as `.json` (base64-inlined `system_media`), `.md`, or a safe flat ZIP archive (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`; `404` if empty/missing) |
+| `POST /v1/presets/import[?dry_run=true\|false&overwrite=false\|true]` | Multipart upload of `.json`, `.md`/`.markdown`, or `.zip` preset files parsed server-side via `preset_io.py` and planned/applied through the shared preset sync engine (`dry_run=true` default; `413`/`400` validation) |
 | `POST /v1/presets/sync` | Idempotent batch sync (`mode: "dry_run" \| "apply"`, default `"dry_run"`; flags `overwrite`, `auto_update`, `sync_params`, `reset_params`). Matches `external_key` first (preserving user-renamed `name`), falling back to `name` with key stamping (`409` on collision). Preserves/updates `prompt_mode`, `composition`, and `tags`. With `auto_update: true`, performs a 3-way check (`seeded_sha256 != null && prompt_sha256 == seeded_sha256`) so user-edited or unseeded presets are never clobbered (returning `skip_existing` with `remote_system_prompt`). `apply` stamps `seeded_sha256` and invalidates cached prefix snapshots on prompt/media changes. |
 | `POST /v1/presets/resolve` | Chain one or more presets (`presets: [id \| external_key \| exact name]`) left-to-right, optionally fitted to `model`, with optional caller base `system`, `system_override`, `params` (caller wins last), and `inline_media` (`true` default; `false` preserves compact blob URL refs). Pure 3-stage pipeline (`compose_preset_layers` -> `fit_composed_to_model` -> `to_messages_payload`): recursively expands any recipe `composition` (`404` missing ref, `400` cycle/depth > 4), composes `system_prompt` by `prompt_mode`, unions `system_media` and `tags`, merges `params`, and returns a full resolution trace (`system_segments` in rendered order, `param_sources`, `shadowed`, `resolved_tags`). When `model` is omitted, returns the unfitted composition + trace (`model: null`, `messages_payload: null`); when `model` is given, statically filters unsupported capabilities **without loading an unloaded model** and populates `messages_payload` + `dropped`. |
 | `GET /v1/presets/{id_or_key}/resolve[?model=<id>]` | Convenience single-preset resolver (`id` first, fallback `external_key`; optional `model`, `system`, `system_override`, and `inline_media` query params), including recursive recipe expansion, returning the same response shape without loading the model |
@@ -1197,7 +1199,7 @@ or engines are interchangeable. The API stores neither media nor vectors.
 
 Use `X-Request-ID` and `DELETE /v1/requests/{id}` for cooperative cancellation.
 A running forward can finish before cancellation takes effect. The detailed
-limits, response and error contract are in [spec §4](frontend_v3_spec.md#4-backend-api-contract-integration-surface--verified-against-source).
+limits, response and error contract are in [api_contract.md](./api_contract.md).
 
 ## 11. Audio (STT, Streaming TTS, and Named Voices)
 
@@ -1460,7 +1462,7 @@ them and cannot drift.
 
 - `GET /openapi.json` — every route, field, bound and enum, generated from
   the code.
-- [frontend_v3_spec.md](./frontend_v3_spec.md) §4 — the full contract
+- [api_contract.md](./api_contract.md) — the full contract
   including the traps this document summarises, plus the conversation,
   preset and admin surfaces an integration does not need.
 - [README.md](../README.md) — running the server, importing models.

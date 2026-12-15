@@ -6,7 +6,7 @@ store (db.py). These are UI-authored and expanded client-side into explicit
 request fields. They are now the ONLY named-bundle system: the bundled TOML
 sampler registry that used to sit beside them, server-side and request-scoped
 via ``ChatRequest.preset``, was removed in v2.0.30.
-Wire contract: docs/frontend_v3_spec.md §4.
+Wire contract: docs/api_contract.md.
 """
 
 import asyncio

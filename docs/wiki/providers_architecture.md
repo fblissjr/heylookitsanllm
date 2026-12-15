@@ -61,7 +61,7 @@ Neither path passes embedding inputs through generation, chat samplers or APC.
 
 A new upstream embedding family extends recognition/metadata and any necessary
 processor adapter, with reference fixtures. It does not add a provider, registry,
-scheduler or HTTP route. See [the API contract](../frontend_v3_spec.md#4-backend-api-contract-integration-surface--verified-against-source).
+scheduler or HTTP route. See [the API contract](../api_contract.md).
 
 ### 1.1. BaseProvider Interface Contract
 Only two members are `@abstractmethod`; the rest are concrete base-class behaviour a provider may override.
