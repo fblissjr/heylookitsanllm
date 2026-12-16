@@ -250,8 +250,10 @@ def test_prefix_cache_single_pass_trim_tail_compaction_and_eviction():
 
 
 @pytest.mark.unit
-def test_can_use_b1_runner_gating(monkeypatch):
-    from mlx_vlm.models.cache import BatchKVCache
+def test_can_use_b1_runner_gating():
+    from mlx_vlm.models.cache import AttentionSinkKVCache, BatchKVCache, KVCache
+    from heylook_llm.providers.common.mlx_pipeline import _OffsetStubCache
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
 
     good_model, _ = _make_toy_vlm()
     assert b1_runner.can_use_b1_runner(model=good_model, draft=None) is True
@@ -261,31 +263,41 @@ def test_can_use_b1_runner_gating(monkeypatch):
     assert (
         b1_runner.can_use_b1_runner(model=good_model, draft=("d", "dflash")) is False
     )
-    assert b1_runner.can_use_b1_runner(model=good_model, kv_bits=4) is False
-    assert (
-        b1_runner.can_use_b1_runner(
-            model=good_model,
-            apc_manager=SimpleNamespace(_heylook_apc_sync_wrapped=True),
-        )
-        is False
+
+    # Plain model without make_cache() synthesizes KVCache from lm.layers.
+    layers_only_model = SimpleNamespace(
+        language_model=SimpleNamespace(layers=[object(), object()])
     )
+    assert b1_runner.can_use_b1_runner(model=layers_only_model) is True
+    assert b1_runner.model_prefix_cache_supported(layers_only_model) is True
+    synth = b1_runner._make_model_cache(layers_only_model.language_model)
+    assert len(synth) == 2 and all(isinstance(c, KVCache) for c in synth)
 
-    monkeypatch.setenv("HEYLOOK_B1_RUNNER", "0")
-    assert b1_runner.can_use_b1_runner(model=good_model) is False
-    monkeypatch.delenv("HEYLOOK_B1_RUNNER")
-
+    # Unsupported cache layout still runs on b1_runner (uncached) rather than blocking.
     bad_cache_model = SimpleNamespace(
         language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
     )
-    assert b1_runner.can_use_b1_runner(model=bad_cache_model) is False
+    assert b1_runner.can_use_b1_runner(model=bad_cache_model) is True
+    assert b1_runner.model_prefix_cache_supported(bad_cache_model) is False
+
+    # AttentionSinkKVCache and _OffsetStubCache are natively supported by PrefixCacheStore.
+    assert cache_layout_supported([AttentionSinkKVCache(max_size=8)]) is True
+    stub = _OffsetStubCache(offset=4, spec_notify_group="grp0")
+    assert cache_layout_supported([stub]) is True
+    store = PrefixCacheStore(max_entries=4)
+    assert store.store([1, 2, 3, 4], [stub]) is True
+    hit = store.lookup_full([1, 2, 3, 4, 5])
+    assert hit.matched_tokens == 4
+    assert hit.layers is not None and len(hit.layers) == 1
+    assert isinstance(hit.layers[0], _OffsetStubCache)
+    assert hit.layers[0].offset == 4
+    assert hit.layers[0]._spec_notify_group == "grp0"
 
 
 @pytest.mark.unit
 def test_b1_runner_prefill_reuse_stop_processors_budget_and_abort(monkeypatch):
-    from mlx_vlm import apc as apc_mod
-
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 11)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 11)
 
     model, calls = _make_toy_vlm(vocab_size=32, window_size=8)
     apc = _make_fake_apc()
@@ -651,10 +663,8 @@ def test_lazy_rotating_fallback_skips_pregen_capture_under_large_max_tokens_and_
 
 @pytest.mark.unit
 def test_b1_runner_suffix_only_embeddings_and_mrope_fallback(monkeypatch):
-    from mlx_vlm import apc as apc_mod
-
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 21)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 21)
 
     model, calls = _make_toy_vlm(vocab_size=32, window_size=8)
     embed_lens: list[int] = []
@@ -784,10 +794,8 @@ def test_should_use_buffered_rotating_gating(monkeypatch):
 
 @pytest.mark.unit
 def test_b1_runner_recurrent_uses_capture_lengths_near_end_checkpoints(monkeypatch):
-    from mlx_vlm import apc as apc_mod
-
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 55)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 55)
 
     assert b1_runner._plan_chunk_stops(
         cached=0,
@@ -856,15 +864,14 @@ def test_b1_runner_recurrent_uses_capture_lengths_near_end_checkpoints(monkeypat
 @pytest.mark.unit
 def test_b1_runner_mtp_natural_eos_caches_postgen_on_bonus_and_draft_stop(monkeypatch):
     """MTP replies ending naturally on EOS (bonus or accepted draft) must cache [prompt + gen]."""
-    from mlx_vlm import apc as apc_mod
     from mlx_vlm.speculative import utils as spec_utils
     from heylook_llm.providers.common.speculative_session import (
         SpeculativeStepResult,
         _apply_thinking_budget_single,
     )
 
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 123)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 123)
     monkeypatch.setattr(spec_utils, "speculative_prefill_kwargs", lambda *_a, **_k: {})
     monkeypatch.setattr(spec_utils, "speculative_hidden_state", lambda *_a, **_k: mx.zeros((1, 1, 1)))
 
@@ -1078,10 +1085,8 @@ def test_prefix_cache_compacts_oversized_kv_slices_when_allowed():
 
 @pytest.mark.unit
 def test_b1_runner_config_eos_union_and_zero_max_tokens(monkeypatch):
-    from mlx_vlm import apc as apc_mod
-
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 7)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 7)
 
     model, _ = _make_toy_vlm(vocab_size=32, window_size=8)
     # Prompt len 6 -> first_tok = (6 + 4) = 10, next = 11. Put 11 ONLY in model.config.eos_token_id.
@@ -1142,13 +1147,11 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
     provider.is_diffusion = False
     provider.model = model
     provider._apc = apc
-    provider._apc_mode = "blocks"
     provider._draft = None
     provider.drafter_skipped = None
     provider.loaded_chat_template = None
     provider.config = {"model_path": "/tmp/demo"}
 
-    monkeypatch.delenv("HEYLOOK_B1_RUNNER", raising=False)
     obs = provider.describe_observed()
     assert obs.decoding["runner"].value == "b1_runner"
     assert obs.cache["reuse_mode"].value == "cow_prefix"
@@ -1159,27 +1162,28 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
     assert obs_rec.decoding["runner"].value == "b1_runner"
     assert obs_rec.cache["reuse_mode"].value == "cow_prefix_recurrent"
 
-    monkeypatch.setenv("HEYLOOK_B1_RUNNER", "0")
-    provider.model = model
-    obs_fb = provider.describe_observed()
-    assert obs_fb.decoding["runner"].value == "batch_generator"
-    assert "HEYLOOK_B1_RUNNER=0" in obs_fb.decoding["runner"].source
-    assert obs_fb.cache["reuse_mode"].value == "blocks"
-    assert obs_fb.cache["image_reuse"].value is False
+    from mlx_vlm.models.cache import BatchKVCache
+
+    provider.model = SimpleNamespace(
+        language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
+    )
+    obs_uncached = provider.describe_observed()
+    assert obs_uncached.decoding["runner"].value == "b1_runner"
+    assert obs_uncached.cache["reuse_mode"].value == "uncached"
+    assert obs_uncached.cache["image_reuse"].value is False
 
 
 @pytest.mark.unit
 def test_b1_runner_standby_end_thinking_criteria_not_enforced_until_triggered(monkeypatch):
     """Standby end_thinking_criteria (budget=0) must stay inactive until pop_end_reasoning()."""
-    from mlx_vlm import apc as apc_mod
     from mlx_vlm.speculative import utils as spec_utils
     from heylook_llm.providers.common.speculative_session import (
         SpeculativeStepResult,
         _apply_thinking_budget_single,
     )
 
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 123)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 123)
     monkeypatch.setattr(spec_utils, "speculative_prefill_kwargs", lambda *_a, **_k: {})
     monkeypatch.setattr(spec_utils, "speculative_hidden_state", lambda *_a, **_k: mx.zeros((1, 1, 1)))
 
@@ -1728,11 +1732,10 @@ def test_prefix_cache_drafter_cache_store_restore_and_cross_worker_detach():
 def test_cross_worker_torture_all_cache_classes_rotating_eviction_and_cancel(monkeypatch):
     import queue
     import threading
-    from mlx_vlm import apc as apc_mod
     from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 31)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 31)
 
     new_tls = getattr(mx, "new_thread_local_stream", None)
     tls_a = new_tls(mx.default_device()) if callable(new_tls) else mx.default_stream(mx.default_device())
@@ -2494,13 +2497,12 @@ def test_b1_runner_qwen3_5_warm_text_suffix_embed_skips_full_prefix_and_matches_
     monkeypatch,
 ):
     from mlx.utils import tree_flatten
-    from mlx_vlm import apc as apc_mod
     from mlx_vlm.models.qwen3_5 import Model as Qwen35Model
     from mlx_vlm.models.qwen3_5.config import ModelConfig, TextConfig, VisionConfig
     from heylook_llm.providers.common import qwen3_5_runtime
 
-    monkeypatch.setattr(apc_mod, "hash_image_payload", lambda **_k: 0)
-    monkeypatch.setattr(apc_mod, "semantic_extra_hash", lambda **_k: 37)
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 37)
 
     mx.random.seed(23)
     text_cfg = TextConfig(

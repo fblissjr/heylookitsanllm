@@ -1,37 +1,19 @@
 # src/heylook_llm/providers/common/vlm_engine.py
-"""One MLX request through mlx-vlm's own engine (plan W10, outcome A2).
+"""Single-row MLX generation entry point and prefix-cache policy helpers.
 
-heylook drives every MLX model with mlx-vlm's ``BatchGenerator``, one request
-per generator, with mlx-vlm's automatic prefix cache (APC) held per model.
-That is how mlx-vlm's own server serves requests, and it is what gives
-heylook, with no upstream hooks:
+Every autoregressive MLX request runs through ``b1_runner.generate_b1`` backed
+by Heylook's Copy-on-Write :class:`PrefixCacheStore` (zero ``BatchGenerator`` /
+``APCManager`` dependency). This module owns:
 
-- prefill progress: the prompt batch's processed-column count, read after
-  every ``next()`` (private fields, the ones mlx-vlm's server reads; pinned
-  by ``TestVlmEngineSurface``);
-- mid-prefill cancel: ``remove(uid)`` between prefill chunks;
-- cross-request reuse on every model class, restored at checkpoints taken
-  during prefill (hybrid and sliding-window models) or from hashed blocks
-  (plain KV models).
-
-Everything else heylook owns stays heylook's: the sampler and the
-generated-only processors (``samplers.build`` + ``generated_only``), the stop
-set (checked in this loop; nothing is added to the shared tokenizer's stop
-list), detokenization, timing and the per-request reports.
-
-Rules the W10 spike established (internal/claude/w10/spike_results.md):
-- The APC salt is computed the way mlx-vlm's server computes it, from the
-  request's media only. Left to the generator, the salt folds in the whole
-  prompt's embeddings and no two different prompts can share anything.
-- Checkpoint models need a short checkpoint interval and at least three
-  captures near the prompt end, or a follow-up finds nothing to restore
-  (``APC_CHECKPOINT_INTERVAL_TOKENS`` / ``APC_CHECKPOINT_CAPTURES``, measured
-  in the spike). The store size is a separate constant
-  (``APC_CHECKPOINT_ENTRIES``; see ``install_capture_policy``).
-- The APC disk tier stays off: it would write prompt- and image-derived cache
-  state to disk.
-- A generator is closed on the thread that created it (its stream is
-  thread-local), in this generator's ``finally``.
+- prefix-cache sizing (``make_prefix_cache_store``, ``APC_MEMORY_SHARE``),
+  checkpoint scheduling (``capture_lengths``), and memory-pressure reporting
+  (``apc_memory_pressure``, ``apc_is_empty``, ``cache_report``);
+- content-addressed multimodal salt hashing (``hash_image_payload``,
+  ``semantic_extra_hash``, ``build_prefix_media_salt``, ``PrefixMediaSalt``)
+  and media-span boundary adjustment (``multimodal_token_ids``,
+  ``adjust_prefix_to_text_suffix_boundary``);
+- speculative drafting gates (``drafting_blocker_info``) and ``DecodingReport``
+  assembly.
 """
 
 from __future__ import annotations
@@ -39,15 +21,15 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 import hashlib
-import inspect
-import logging
 import os
-import time
 from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 
 import mlx.core as mx
+import numpy as np
 
-from ..base import CacheReport, DecodingReport, GenerationChunk, InvalidGenerationRequest, SpecReport
+from ..base import CacheReport, DecodingReport, GenerationChunk
+
+_SEED_PARENT_HASH = 0
 
 # The spike's settings (2026-09-23, measured): at mlx-vlm's defaults a
 # checkpoint model keeps only its prompt end and one 2048-aligned boundary,
@@ -109,18 +91,48 @@ def _metal_working_set_bytes() -> Optional[int]:
         return None
 
 
-def make_apc_manager():
-    """A per-model, in-memory-only APC store."""
-    from mlx_vlm import apc as _apc
+APC_MEMORY_RESERVE_ENV = "APC_MEMORY_RESERVE_GB"
+APC_DEFAULT_BLOCK_SIZE = 16
+APC_EXACT_MIN_TOKENS = 16
 
-    overrides: dict[str, Any] = {
-        "checkpoint_interval_tokens": APC_CHECKPOINT_INTERVAL_TOKENS,
-        "checkpoint_entries": APC_CHECKPOINT_ENTRIES,
-    }
-    budget = apc_memory_budget_gb(_metal_working_set_bytes())
-    if budget is not None:
-        overrides["memory_max_gb"] = budget
-    return _apc.APCManager(disk=None, overrides=overrides)
+
+def _parse_env_gb(env_name: str, default_bytes: int) -> int:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return max(0, int(default_bytes))
+    try:
+        return max(0, int(float(raw) * (1 << 30)))
+    except ValueError:
+        return max(0, int(default_bytes))
+
+
+def make_prefix_cache_store():
+    """Create a per-model, in-memory-only CoW :class:`PrefixCacheStore`."""
+    from .prefix_cache import PrefixCacheStore
+
+    working_set = _metal_working_set_bytes()
+    budget_gb = apc_memory_budget_gb(working_set)
+    if budget_gb is not None:
+        max_bytes = max(0, int(budget_gb * (1 << 30)))
+    else:
+        fallback_budget = min(8 << 30, (working_set or (10 << 30)) // 10)
+        max_bytes = _parse_env_gb(APC_MEMORY_ENV, fallback_budget)
+    automatic_reserve = max(1 << 30, (working_set or 0) // 10)
+    reserve_bytes = _parse_env_gb(APC_MEMORY_RESERVE_ENV, automatic_reserve)
+
+    store = PrefixCacheStore(
+        memory_max_bytes=max_bytes,
+        max_entries=APC_CHECKPOINT_ENTRIES,
+        memory_reserve_bytes=reserve_bytes,
+    )
+    store.checkpoint_interval_tokens = APC_CHECKPOINT_INTERVAL_TOKENS
+    store.checkpoint_entries = APC_CHECKPOINT_ENTRIES
+    store.block_size = APC_DEFAULT_BLOCK_SIZE
+    store.exact_cache_min_tokens = APC_EXACT_MIN_TOKENS
+    return store
+
+
+make_apc_manager = make_prefix_cache_store
 
 
 def capture_lengths(final: int, *, interval: int, block_size: int, captures: int,
@@ -191,30 +203,15 @@ def shared_prefix_len(prompt: list[int], prefixes: Iterable[list[int]]) -> list[
 
 def refresh_snapshots(apc_manager, prompt: list[int], boundaries: Iterable[int],
                       extra_hash: int) -> None:
-    """Mark the snapshots at ``boundaries`` of this prompt as just used.
+    """Mark the snapshots at ``boundaries`` of this prompt as most recently used."""
+    from .prefix_cache import PrefixCacheStore
 
-    A request restores from the latest snapshot that matches, so a
-    conversation's later turns restore from the previous turn's end and never
-    touch the snapshot at the end of its system prompt. That one was stored
-    first, so it is the store's oldest entry and ages out after a few turns,
-    and the next new conversation with the same system prompt misses. Moving
-    it to the recent end whenever a prompt still contains it keeps it for as
-    long as the system prompt is in use. The key is mlx-vlm's own
-    (``APCManager.store_exact_cache``: the prefix's tokens and the salt,
-    pinned in TestVlmEngineSurface). A snapshot that is not there is left
-    alone."""
-    store = getattr(apc_manager, "_exact_cache", None)
-    if store is not None:
-        from mlx_vlm.apc import _sequence_hash
-
-        with apc_manager.lock:
-            for n in boundaries:
-                key = _sequence_hash(tuple(prompt[:n]), extra_hash, apc_manager.block_size)
-                if key in store:
-                    store.move_to_end(key)
+    if isinstance(apc_manager, PrefixCacheStore):
+        apc_manager.touch(prompt, list(boundaries), extra_hash=extra_hash)
+        return
     b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
     if b1_cache is not None:
-        b1_cache.touch(prompt, boundaries, extra_hash=extra_hash)
+        b1_cache.touch(prompt, list(boundaries), extra_hash=extra_hash)
 
 
 _MEDIA_TOKEN_ID_ATTRS = (
@@ -389,14 +386,173 @@ def media_span_boundaries(
     return out
 
 
+def _stable_int_hash(*values: int) -> int:
+    h = hashlib.sha256()
+    for value in values:
+        h.update(int(value & ((1 << 64) - 1)).to_bytes(8, "little"))
+    return int.from_bytes(h.digest()[:8], "little", signed=True)
+
+
+def _tenant_scoped_hash(tenant: Optional[str], payload_hash: int = 0) -> int:
+    if not tenant:
+        return int(payload_hash)
+    tenant_bytes = str(tenant).encode("utf-8")
+    h = hashlib.sha256()
+    h.update(len(tenant_bytes).to_bytes(4, "little"))
+    h.update(tenant_bytes)
+    h.update(int(payload_hash & ((1 << 64) - 1)).to_bytes(8, "little"))
+    return int.from_bytes(h.digest()[:8], "little", signed=True)
+
+
+def _tensor_content_hash(t: Any) -> int:
+    """Lossless content hash of a tensor: shape + dtype + exact bytes."""
+    dtype = str(getattr(t, "dtype", ""))
+    shape = tuple(getattr(t, "shape", ()))
+    if isinstance(t, mx.array):
+        mx.eval(t)
+        try:
+            raw = np.asarray(t)
+        except Exception:
+            raw = np.asarray(t.astype(mx.float32))
+    else:
+        raw = np.ascontiguousarray(t)
+    h = hashlib.sha256()
+    h.update(repr(shape).encode("utf-8"))
+    h.update(dtype.encode("utf-8"))
+    h.update(raw.tobytes())
+    return int.from_bytes(h.digest()[:8], "little", signed=True)
+
+
+def _hash_payload(payload: Any) -> Optional[int]:
+    if payload is None:
+        return None
+    if isinstance(payload, (list, tuple)):
+        folded = _SEED_PARENT_HASH
+        seen = False
+        for item in payload:
+            sub = _hash_payload(item)
+            if sub is not None:
+                folded = _stable_int_hash(folded, sub)
+                seen = True
+        return folded if seen else None
+    if isinstance(payload, (mx.array, np.ndarray)):
+        return _tensor_content_hash(payload)
+    return hash_image_payload(image_ref=payload)
+
+
+def hash_image_payload(
+    pixel_values: Any = None,
+    image_ref: Any = None,
+) -> int:
+    """Stable 64-bit content hash of an image tensor, list of tensors, or ref."""
+    if pixel_values is not None:
+        try:
+            if isinstance(pixel_values, (list, tuple)):
+                folded = _hash_payload(pixel_values)
+                if folded is not None:
+                    return folded
+            return _tensor_content_hash(pixel_values)
+        except Exception:
+            pass
+    if image_ref is None:
+        return 0
+    if isinstance(image_ref, (list, tuple)):
+        h = _SEED_PARENT_HASH
+        for it in image_ref:
+            h = _stable_int_hash(h, hash_image_payload(image_ref=it))
+        return h
+    if isinstance(image_ref, str):
+        digest = hashlib.sha256(image_ref.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "little", signed=True)
+    if isinstance(image_ref, bytes):
+        return int.from_bytes(
+            hashlib.sha256(image_ref).digest()[:8], "little", signed=True
+        )
+    digest = hashlib.sha256(repr(image_ref).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little", signed=True)
+
+
+def model_key_dependencies(model: Any = None, processor: Any = None) -> tuple[int, ...]:
+    """Fold any model/processor-declared ``apc_key_dependencies()`` into salts."""
+    deps: list[int] = []
+    for obj in (model, processor):
+        if obj is None:
+            continue
+        hook = getattr(obj, "apc_key_dependencies", None)
+        if not callable(hook):
+            continue
+        try:
+            for dep in hook() or ():
+                sub = _hash_payload(dep)
+                if sub is not None:
+                    deps.append(sub)
+        except Exception:
+            continue
+    return tuple(deps)
+
+
+def semantic_extra_hash(
+    *,
+    tenant: Optional[str] = None,
+    image_hash: int = 0,
+    media: Optional[dict[str, Any]] = None,
+    model: Any = None,
+    processor: Any = None,
+) -> int:
+    """Complete prefix-cache salt from image, non-token media, and model deps."""
+    folded = int(image_hash)
+    if media:
+        for key in sorted(media):
+            sub = _hash_payload(media[key])
+            if sub is not None:
+                folded = _stable_int_hash(folded, _hash_payload(key) or 0, sub)
+    for dep in model_key_dependencies(model, processor):
+        folded = _stable_int_hash(folded, dep)
+    return _tenant_scoped_hash(tenant, folded)
+
+
+def multimodal_token_ids_from_config(config: Any) -> set[int]:
+    """Return token IDs that represent media placeholders on a model config."""
+    ids: set[int] = set()
+    for attr in (
+        "image_token_id",
+        "image_token_index",
+        "video_token_id",
+        "video_token_index",
+    ):
+        token_id = getattr(config, attr, None)
+        if token_id is not None and not isinstance(token_id, bool):
+            ids.add(int(token_id))
+    if (
+        getattr(config, "model_type", None) == "deepseek_v4"
+        and int(getattr(config, "vision_n_layers", 0) or 0) > 0
+    ):
+        vocab_size = int(getattr(config, "vocab_size"))
+        ids.update(range(vocab_size, vocab_size + 5))
+    return ids
+
+
+def adjust_prefix_to_text_suffix_boundary(
+    token_ids: Sequence[int],
+    desired_prefix_len: int,
+    media_token_ids: Iterable[int],
+    *,
+    max_prefix_tokens: Optional[int] = None,
+) -> int:
+    """Move a prefix boundary forward until its suffix contains no media tokens."""
+    max_len = len(token_ids) - 1 if max_prefix_tokens is None else int(max_prefix_tokens)
+    if max_len <= 0 or int(desired_prefix_len) <= 0:
+        return 0
+    spans = find_media_spans(token_ids, media_token_ids)
+    safe_min = max((end for _start, end in spans), default=0)
+    prefix_len = max(int(desired_prefix_len), safe_min)
+    if prefix_len > max_len:
+        return 0
+    return prefix_len
+
+
 def multimodal_token_ids(model: Any, processor: Any = None) -> set[int]:
-    """Collect media placeholder token IDs across outer VLM, inner LM, and processor.
-
-    ``BatchGenerator`` receives ``model.language_model``, whose inner ``TextConfig``
-    can omit outer VLM attributes (e.g. Gemma 4 ``image_token_id``/``audio_token_id``).
-    """
-    from mlx_vlm.apc import multimodal_token_ids_from_config
-
+    """Collect media placeholder token IDs across outer VLM, inner LM, and processor."""
     lm = None if _is_mock_or_none(model) else getattr(model, "language_model", None)
     model_cfg = None if _is_mock_or_none(model) else getattr(model, "config", None)
     lm_cfg = None if _is_mock_or_none(lm) else getattr(lm, "config", None)
@@ -415,128 +571,36 @@ def multimodal_token_ids(model: Any, processor: Any = None) -> set[int]:
     return ids
 
 
-def install_media_token_ids(bg: Any, model: Any, processor: Any = None) -> bool:
-    """Bind outer VLM + processor media token IDs onto ``bg._apc_media_token_ids``."""
-    if _is_mock_or_none(bg):
-        return False
-    upstream = getattr(bg, "_apc_media_token_ids", None)
-    if not callable(upstream):
-        return False
-    try:
-        params = tuple(inspect.signature(upstream).parameters)
-    except (TypeError, ValueError):
-        return False
-    if params != ():
-        logging.warning(
-            "install_media_token_ids stood down: _apc_media_token_ids signature changed"
-        )
-        return False
-    extra_ids = frozenset(multimodal_token_ids(model, processor))
-    if not extra_ids:
-        return False
-    bg._apc_media_token_ids = lambda: set(upstream()) | extra_ids
-    return True
-
-
-def _longest_cached_prefix_leq(apc_manager, token_ids, extra_hash: int, limit: int) -> int:
-    """Length of the longest stored exact-cache prefix <= ``limit`` matching ``token_ids``."""
-    store = getattr(apc_manager, "_exact_cache", None)
-    if not store or limit <= 0:
-        return 0
-    tokens = tuple(int(t) for t in token_ids[:limit])
-    lock = getattr(apc_manager, "lock", None)
-
-    def _scan() -> int:
-        best = 0
-        for entry in store.values():
-            if getattr(entry, "extra_hash", None) != extra_hash:
-                continue
-            stored = getattr(entry, "token_ids", ())
-            m = len(stored)
-            if best < m <= limit and tokens[:m] == stored:
-                best = m
-        return best
-
-    if lock is not None:
-        with lock:
-            return _scan()
-    return _scan()
-
-
-def install_capture_policy(bg, boundaries: Iterable[int]) -> None:
-    """Replace this generator's checkpoint capture rule with heylook's
-    (``capture_lengths``). The coordinator is built per generator
-    (``BatchGenerator.apc``), so this binds one request only. Plain KV models
-    (block mode) have no checkpoints and are left alone."""
-    coord = getattr(bg, "apc", None)
-    if coord is None or not coord.enabled or not coord.is_checkpoint:
-        return
-    from mlx_vlm.apc import adjust_prefix_to_text_suffix_boundary
-
-    bounds = tuple(boundaries)
-
-    def lengths(token_ids, media_token_ids, *, extra_hash: int = 0, stable_prefix_len: int = 0):
-        final = coord.checkpoint_len(token_ids, media_token_ids)
-        if final <= 0:
-            return []
-        mgr = coord.manager
-        adjust_fn = lambda n: adjust_prefix_to_text_suffix_boundary(
-            token_ids, n, media_token_ids, max_prefix_tokens=final)
-        base_bounds = [b for b in (*bounds, stable_prefix_len) if b > 0]
-        base_lengths = capture_lengths(
-            final, interval=mgr.checkpoint_interval_tokens, block_size=mgr.block_size,
-            captures=APC_CHECKPOINT_CAPTURES, min_tokens=mgr.exact_cache_min_tokens,
-            boundaries=base_bounds, adjust=adjust_fn,
-            interior_stride=APC_INTERIOR_STRIDE_TOKENS,
-            interior_max=APC_INTERIOR_MAX_CAPTURES,
-        )
-        stable = mgr.checkpoint_prefix_length(token_ids, extra_hash=extra_hash)
-        if stable >= mgr.exact_cache_min_tokens:
-            adj_stable = adjust_fn(stable)
-            if mgr.exact_cache_min_tokens <= adj_stable < final:
-                eff_interval = (
-                    ((mgr.checkpoint_interval_tokens + mgr.block_size - 1) // mgr.block_size) * mgr.block_size
-                    if mgr.checkpoint_interval_tokens > 0
-                    else 0
-                )
-                prev_planned = max((k for k in base_lengths if k <= adj_stable), default=0)
-                prev_cached = _longest_cached_prefix_leq(mgr, token_ids, extra_hash, adj_stable)
-                prev = max(prev_planned, prev_cached)
-                if eff_interval <= 0 or prev == 0 or (adj_stable - prev) >= eff_interval:
-                    return sorted({*base_lengths, adj_stable})
-        return base_lengths
-
-    coord.checkpoint_lengths = lengths
-
-
 def apc_is_empty(apc_manager) -> bool:
-    """Did the model's prefix cache hold nothing (the ``cold`` miss cause)?
-    No snapshot and no hashed block, asked of the two stores directly:
-    ``stats_snapshot()`` re-counts every retained array's bytes, a cost every
-    request paid for one bool. A store that is missing reads as not empty,
-    so a renamed attribute never mislabels a miss as cold (the names are
-    pinned in TestVlmEngineSurface)."""
+    """True when the model's prefix cache currently holds zero snapshots."""
     if apc_manager is None:
         return False
+    is_empty = getattr(apc_manager, "is_empty", None)
+    if callable(is_empty):
+        return bool(is_empty())
     b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
-    if b1_cache is not None and not b1_cache.is_empty():
-        return False
-    return not (getattr(apc_manager, "_exact_cache", True) or getattr(apc_manager, "hash_table", True))
+    if b1_cache is not None:
+        return bool(b1_cache.is_empty())
+    return False
 
 
 def semantic_hash(raw_inputs: dict, model, processor) -> int:
-    """The APC salt, exactly as mlx-vlm's server computes it: the request's
-    image, audio and video payloads plus the model/processor identity --
-    never the token embeddings."""
-    from mlx_vlm import apc as _apc
-
+    """Content-addressed salt for image, audio, video, and model/processor identity."""
     pixel_values = raw_inputs.get("pixel_values")
-    image_hash = _apc.hash_image_payload(pixel_values=pixel_values) if pixel_values is not None else 0
-    return _apc.semantic_extra_hash(
+    image_hash = (
+        hash_image_payload(pixel_values=pixel_values)
+        if pixel_values is not None
+        else 0
+    )
+    return semantic_extra_hash(
         image_hash=image_hash,
-        media={"audio": raw_inputs.get("input_features"),
-               "video": raw_inputs.get("pixel_values_videos")},
-        model=model.language_model, processor=processor)
+        media={
+            "audio": raw_inputs.get("input_features"),
+            "video": raw_inputs.get("pixel_values_videos"),
+        },
+        model=model.language_model,
+        processor=processor,
+    )
 
 
 def _fold_media_salt(parent_salt: int, item_hash: int) -> int:
@@ -558,7 +622,6 @@ def _extract_per_image_hashes(
     pixel_values = raw_inputs.get("pixel_values")
     if pixel_values is None:
         return None
-    from mlx_vlm import apc as _apc
 
     # Layout 1: Qwen3.5 / Qwen4 / Qwen3VL (patch rows partitioned by image_grid_thw).
     image_grid_thw = raw_inputs.get("image_grid_thw")
@@ -570,7 +633,7 @@ def _extract_per_image_hashes(
                 hashes: list[int] = []
                 off = 0
                 for (t, h, w), p in zip(grid_rows, patch_counts):
-                    pv_hash = _apc.hash_image_payload(pixel_values=pixel_values[off : off + p])
+                    pv_hash = hash_image_payload(pixel_values=pixel_values[off : off + p])
                     grid_digest = int.from_bytes(
                         hashlib.sha256(f"{t}x{h}x{w}".encode("ascii")).digest()[:8],
                         "little",
@@ -590,9 +653,9 @@ def _extract_per_image_hashes(
         )
         hashes = []
         for idx, pv_i in enumerate(pixel_values):
-            h_i = _apc.hash_image_payload(pixel_values=pv_i)
+            h_i = hash_image_payload(pixel_values=pv_i)
             if pos_list is not None and pos_list[idx] is not None:
-                h_i = _fold_media_salt(h_i, _apc.hash_image_payload(pixel_values=pos_list[idx]))
+                h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_list[idx]))
             hashes.append(h_i)
         return tuple(hashes)
 
@@ -616,9 +679,9 @@ def _extract_per_image_hashes(
                 if 0 < valid < int(pos_i.shape[0]):
                     pv_i = pv_i[:valid, :]
                     pos_i = pos_i[:valid, :]
-            h_i = _apc.hash_image_payload(pixel_values=pv_i)
+            h_i = hash_image_payload(pixel_values=pv_i)
             if pos_i is not None:
-                h_i = _fold_media_salt(h_i, _apc.hash_image_payload(pixel_values=pos_i))
+                h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_i))
             hashes.append(h_i)
         return tuple(hashes)
 
@@ -646,7 +709,6 @@ def _extract_per_video_hashes(
     video_grid_thw = raw_inputs.get("video_grid_thw")
     if pv_videos is None:
         return None
-    from mlx_vlm import apc as _apc
 
     if (
         isinstance(video_grid_thw, mx.array)
@@ -661,7 +723,7 @@ def _extract_per_video_hashes(
             hashes: list[int] = []
             off = 0
             for (t, h, w), p in zip(grid_rows, patch_counts):
-                pv_hash = _apc.hash_image_payload(pixel_values=pv_videos[off : off + p])
+                pv_hash = hash_image_payload(pixel_values=pv_videos[off : off + p])
                 grid_digest = int.from_bytes(
                     hashlib.sha256(f"vid:{t}x{h}x{w}".encode("ascii")).digest()[:8],
                     "little",
@@ -866,34 +928,30 @@ def build_prefix_media_salt(
 def apc_memory_pressure(apc_manager) -> Optional[str]:
     """Why this model's prefix cache is holding back for memory, or None.
 
-    APC sizes itself to live headroom -- the smaller of the Metal working set
-    minus active memory, and free RAM plus MLX's allocator cache -- and when
-    that is below its reserve it evicts everything and stores nothing
-    (mlx_vlm/apc.py ``_make_room``; deliberate upstream, it never risks an
-    OOM). So a big model elsewhere on the machine (a resident llama-server,
-    another server) silences it, and the miss that follows looks like any
-    other. Two signals, both read here: memory evictions since this manager's
-    last request (public ``stats_snapshot``), and headroom below the reserve
-    now (private, pinned by TestVlmEngineSurface), which is the case where the
-    cache was already empty and so evicts nothing. Never raises."""
+    Reads ``memory_evictions`` since the last request plus current Metal
+    headroom against ``memory_reserve_bytes``. Never raises.
+    """
     try:
         count = int(apc_manager.stats_snapshot().get("memory_evictions") or 0)
         b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
-        if b1_cache is not None:
+        if b1_cache is not None and b1_cache is not apc_manager:
             count += int(b1_cache.stats_snapshot().get("memory_evictions") or 0)
         seen = int(getattr(apc_manager, "_heylook_evictions_seen", 0) or 0)
         if seen > count:
             seen = 0
         setattr(apc_manager, "_heylook_evictions_seen", count)
-        headroom = int(apc_manager._memory_headroom())
-        reserve = int(apc_manager.memory_reserve_bytes)
+        headroom_fn = getattr(apc_manager, "memory_headroom_bytes", None)
+        if not callable(headroom_fn):
+            headroom_fn = getattr(apc_manager, "_memory_headroom", None)
+        headroom = headroom_fn() if callable(headroom_fn) else None
+        reserve = int(getattr(apc_manager, "memory_reserve_bytes", 0) or 0)
     except Exception:  # noqa: BLE001 - a report detail, never a failure
         return None
     if count > seen:
         return (f"the prefix cache evicted {count - seen} entries for lack of memory "
                 f"headroom since this model's last request")
-    if headroom < reserve:
-        return (f"the prefix cache stores nothing: memory headroom {headroom / 2**30:.1f} GiB "
+    if headroom is not None and reserve > 0 and int(headroom) < reserve:
+        return (f"the prefix cache stores nothing: memory headroom {int(headroom) / 2**30:.1f} GiB "
                 f"is below its {reserve / 2**30:.1f} GiB reserve (something else holds the memory)")
     return None
 
@@ -939,46 +997,6 @@ def cache_report(prompt_tokens: int, cached_tokens: Optional[int], *,
                        reason="no stored prefix matched this prompt", **vis_kw)
 
 
-def prefill_progress(prompt_batch, prompt_tokens: int) -> Optional[tuple[int, int]]:
-    """(done, total) of THIS request's prefill work, cached prefix excluded
-    (the cross-engine meaning). ``done`` is the prompt batch's processed-column
-    count, which counts the uncached tail only; ``total`` is the prompt's own
-    length minus the batch's cached prefix (both private fields; None when
-    absent). The cached count is read off the batch because the engine's
-    prompt response, which also carries it, arrives only once prefill is
-    over: a total without it left a mostly-cached follow-up stuck at a few
-    percent. Never the batch's embeddings for the total -- it trims them as
-    it consumes them, so a total read there shrinks between reports."""
-    if prompt_batch is None:
-        return None
-    processed = getattr(prompt_batch, "_processed_prompt_columns", None)
-    if processed is None:
-        return None
-    cached = max(getattr(prompt_batch, "_cached_tokens_per_row", None) or [0])
-    total = max(0, prompt_tokens - int(cached))
-    return min(int(processed), total), total
-
-
-def release_prefill(bg) -> None:
-    """Give back the prefix-cache blocks a request's prefill still holds.
-
-    A prefix hit acquires the matched APC blocks (a reference count), and
-    mlx-vlm releases them when the prompt batch finishes. ``remove()`` during
-    prefill -- a cancel -- and an exception out of ``next()`` drop the batch
-    without releasing, and a block with references is never evictable: every
-    cancelled follow-up would pin its matched prefix in the model's cache
-    until unload. Idempotent: the batch's metadata is emptied after release.
-    """
-    batch = getattr(bg, "_prompt_batch", None)
-    if batch is None:
-        return
-    try:
-        batch._release_apc_meta_blocks()
-        batch._apc_meta = []
-    except Exception as e:  # noqa: BLE001 - cleanup must never mask the cause
-        logging.debug(f"APC block release skipped: {e}")
-
-
 def drafting_blocker_info(
     processors: list,
     *,
@@ -987,27 +1005,18 @@ def drafting_blocker_info(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
-    b1_dflash_penalties: bool = False,
+    b1_dflash_penalties: bool = True,
 ) -> Optional[tuple[str, str]]:
     """Return ``(code, reason)`` for why this request cannot draft, or ``None`` when it can.
 
-    mlx-vlm's speculative loop (``SpeculativeGenerationBatch``) takes no
-    logits processors, so stateful or non-MTP-safe processors (structured
-    output, custom logit bias, non-MTP drafters) run without the drafter
-    rather than silently losing constraints. Stateless generated-token
-    penalty processors tagged ``_heylook_mtp_safe`` (``presence_penalty``,
-    ``repetition_penalty``) draft on ``b1_runner`` (``b1_dflash_penalties=True``)
-    for both ``mtp`` and ``dflash``, executing per verification position inside
-    ``speculative_verify.verify_speculative_round``; the unpatched
-    ``BatchGenerator`` fallback (``b1_dflash_penalties=False``) blocks drafting
-    whenever any logits processor is present so penalties are never silently
-    dropped. A thinking
-    budget drafts directly (``mlx-vlm#2641``), non-greedy MTP sampling uses
-    lossless rejection sampling or sequential per-position draws,
-    ``draft_max_context`` skips drafting once the rendered prompt exceeds
-    that token count, and ``loop_contrast > 0`` or ``layer_contrast > 0``
-    disables drafting because the contrasted target distribution shifts away
-    from the base drafter."""
+    Stateless generated-token penalty processors tagged ``_heylook_mtp_safe``
+    (``presence_penalty``, ``repetition_penalty``) draft on ``b1_runner`` for
+    both ``mtp`` and ``dflash``, executing per verification position inside
+    ``speculative_verify.verify_speculative_round``. Stateful/untagged
+    processors (structured output, custom logit bias), ``draft_max_context``
+    overruns, and ``loop_contrast > 0`` / ``layer_contrast > 0`` disable
+    drafting for the request.
+    """
     if loop_contrast is not None and float(loop_contrast) > 0.0:
         return (
             "loop_contrast",
@@ -1044,7 +1053,7 @@ def drafting_blocker(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
-    b1_dflash_penalties: bool = False,
+    b1_dflash_penalties: bool = True,
 ) -> Optional[str]:
     """Why this request cannot draft, as a sentence, or None when it can."""
     info = drafting_blocker_info(
@@ -1127,10 +1136,6 @@ def finalize_decoding_report(
     )
 
 
-def _token_int(t) -> int:
-    return int(t.item()) if hasattr(t, "item") else int(t)
-
-
 def generate(
     *,
     model,
@@ -1160,393 +1165,34 @@ def generate(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
 ) -> Generator[GenerationChunk, None, None]:
-    """One request, start to finish, yielding GenerationChunks.
-
-    ``input_ids`` (shape (1, n)) is the rendered prompt's tokens; for a
-    vision request ``raw_inputs`` is ``mlx_vlm.utils.prepare_inputs``'s
-    output (pixel_values and the model's extra tensors), else just the ids.
-    ``detokenizer``: a reset streaming detokenizer to use (the caller's,
-    so the continuation seam and per-token streaming are the caller's
-    choice); None takes mlx-vlm's. mlx-vlm's BPE detokenizer holds ALL text
-    until finalize when no token starts with a space (a count, code, CJK) --
-    the answer then arrives in one lump at the end.
-    ``thinking_budget``: mlx-vlm's ``ThinkingBudgetCriteria`` for this
-    request (plan W7), or None. The engine forces the thinking block shut
-    once it is passed; the forced tokens stream like any other.
-    ``shared_prefixes``: token lists other requests will start with (the
-    system prompt as the template renders it); on a checkpoint model the
-    engine snapshots where each agrees with this prompt, so the next
-    conversation restores it (``install_capture_policy``).
-    ``draft``: the loaded model's ``(drafter, kind)`` or None. It drafts
-    only when ``drafting_blocker`` finds nothing; the final chunk then
-    carries a ``SpecReport`` (accepted and emitted, counted per round here:
-    each ``next()`` returns one whole round, its drafts plus one target token).
-    ``embed_extras`` reach ``get_input_embeddings`` only, never the
-    generator's prompt kwargs (heylook's ``cached_image_features``; mlx-vlm's
-    server strips its own vision-cache kwargs the same way).
-    Runs entirely on the calling thread (the pinned MLX executor).
-    """
-    from mlx_vlm.generate.ar import BatchGenerator
-
+    """Run one autoregressive MLX request via ``b1_runner.generate_b1``."""
     from . import b1_runner
-    from .generation_core import generated_only
 
-    prompt_list = input_ids.squeeze(0).tolist()
-    n = len(prompt_list)
-    if context_length and n > context_length:
-        raise InvalidGenerationRequest(
-            f"Prompt is {n} tokens; {model_id or 'this model'} has a "
-            f"context of {context_length} tokens. Shorten the conversation or the "
-            f"system prompt.")
-
-    stop = set(int(t) for t in stop_tokens)
-    active = generated_only(processors) or []
-    drafting = False
-    draft_blocked: Optional[str] = None
-    if draft is not None:
-        blocker_info = drafting_blocker_info(
-            active,
-            draft_kind=draft[1],
-            prompt_tokens=n,
-            draft_max_context=draft_max_context,
-            loop_contrast=loop_contrast,
-            layer_contrast=layer_contrast,
-        )
-        if blocker_info is None:
-            drafting = True
-        else:
-            draft_blocked, blocker = blocker_info
-            logging.debug(f"{model_id}: not drafting this request: {blocker}")
-
-    b1_draft_ok = False
-    if draft is not None:
-        b1_blocker_info = drafting_blocker_info(
-            active,
-            draft_kind=draft[1],
-            prompt_tokens=n,
-            draft_max_context=draft_max_context,
-            loop_contrast=loop_contrast,
-            layer_contrast=layer_contrast,
-            b1_dflash_penalties=True,
-        )
-        b1_draft_ok = b1_blocker_info is None
-
-    if b1_runner.can_use_b1_runner(
+    yield from b1_runner.generate_b1(
         model=model,
-        apc_manager=apc_manager,
-        draft=draft if b1_draft_ok else None,
-    ):
-        yield from b1_runner.generate_b1(
-            model=model,
-            processor=processor,
-            apc_manager=apc_manager,
-            input_ids=input_ids,
-            raw_inputs=raw_inputs,
-            sampler=sampler,
-            embed_extras=embed_extras,
-            detokenizer=detokenizer,
-            processors=processors,
-            stop_tokens=stop_tokens,
-            max_tokens=max_tokens,
-            greedy=greedy,
-            abort_event=abort_event,
-            continuing=continuing,
-            context_length=context_length,
-            prefill_step_size=prefill_step_size,
-            model_id=model_id,
-            reset_peak=reset_peak,
-            thinking_budget=thinking_budget,
-            end_thinking_criteria=end_thinking_criteria,
-            shared_prefixes=shared_prefixes,
-            draft=draft,
-            draft_block_size=draft_block_size,
-            draft_max_context=draft_max_context,
-            loop_contrast=loop_contrast,
-            layer_contrast=layer_contrast,
-        )
-        return
-
-    if reset_peak:
-        mx.reset_peak_memory()
-    started = time.perf_counter()
-
-    data = {k: v for k, v in raw_inputs.items()
-            if k not in ("input_ids", "pixel_values", "attention_mask")}
-    warm_only = max_tokens <= 0
-    bg_kwargs: dict[str, Any] = {
-        "sampler": sampler, "compute_logprobs": False,
-        "apc_manager": apc_manager, "greedy_sampling": greedy,
-        "max_tokens": 1 if warm_only else max_tokens,
-    }
-    if prefill_step_size:
-        bg_kwargs["prefill_step_size"] = prefill_step_size
-    if drafting:
-        bg_kwargs.update(draft_model=draft[0], draft_kind=draft[1],
-                         draft_block_size=draft_block_size)
-    from . import layer_cd as _layer_cd
-    from . import loop_cd as _loop_cd
-    phase_session: Any = None
-    bg_lm = _loop_cd.wrap_language_model(
-        model.language_model, strength=loop_contrast, processor=processor
-    )
-    bg_lm = _layer_cd.wrap_language_model(
-        bg_lm,
-        strength=layer_contrast,
         processor=processor,
-        in_thinking_fn=lambda: bool(
-            phase_session is not None
-            and phase_session.in_thinking
-            and (
-                thinking_budget is None
-                or bool(getattr(thinking_budget, "in_thinking", True))
-            )
-        ),
-    )
-    bg = BatchGenerator(bg_lm, processor, **bg_kwargs)
-    detok = None
-    salt, boundaries = None, []
-    phase_criteria = thinking_budget or end_thinking_criteria
-    if (
-        phase_criteria is not None
-        and layer_contrast is not None
-        and float(layer_contrast) > 0.0
-    ):
-        phase_session = _layer_cd.make_phase_session(phase_criteria)
-    decoding_rep = build_decoding_report(
-        model=model,
-        layer_contrast=layer_contrast,
+        apc_manager=apc_manager,
+        input_ids=input_ids,
+        raw_inputs=raw_inputs,
+        sampler=sampler,
+        embed_extras=embed_extras,
+        detokenizer=detokenizer,
+        processors=processors,
+        stop_tokens=stop_tokens,
+        max_tokens=max_tokens,
+        greedy=greedy,
+        abort_event=abort_event,
+        continuing=continuing,
+        context_length=context_length,
+        prefill_step_size=prefill_step_size,
+        model_id=model_id,
+        reset_peak=reset_peak,
+        thinking_budget=thinking_budget,
+        end_thinking_criteria=end_thinking_criteria,
+        shared_prefixes=shared_prefixes,
+        draft=draft,
+        draft_block_size=draft_block_size,
+        draft_max_context=draft_max_context,
         loop_contrast=loop_contrast,
-        draft_blocked=draft_blocked,
-        thinking_loop_guard=getattr(thinking_budget, "loop_guard", None),
+        layer_contrast=layer_contrast,
     )
-    try:
-        boundaries = shared_prefix_len(prompt_list, shared_prefixes)
-        install_media_token_ids(bg, model, processor)
-        install_capture_policy(bg, boundaries)
-        cold = apc_is_empty(apc_manager)
-        has_media = (
-            raw_inputs.get("pixel_values") is not None
-            or raw_inputs.get("pixel_values_videos") is not None
-        )
-        if bg.apc is not None:
-            bg.apc.prepare_prefill(n, prefill_step_size=bg.prefill_step_size)
-        clean_embed_extras = dict(embed_extras or {})
-        per_image_keys = clean_embed_extras.pop("_per_image_keys", None)
-        per_video_keys = clean_embed_extras.pop("_per_video_keys", None)
-        vision_cached_images: Optional[int] = None
-        vision_total_images: Optional[int] = None
-        if (
-            has_media
-            and (per_image_keys or per_video_keys)
-            and "cached_image_features" not in clean_embed_extras
-            and clean_embed_extras.get("vision_cache") is not None
-        ):
-            from .vision_feature_cache import prepare_per_image_vision_features
-
-            img_spans = (
-                find_media_spans(
-                    prompt_list,
-                    image_token_ids(model, processor) or multimodal_token_ids(model, processor),
-                )
-                if raw_inputs.get("pixel_values") is not None
-                else ()
-            )
-            vid_spans = (
-                find_logical_video_spans(
-                    prompt_list,
-                    video_token_ids(model, processor),
-                    raw_inputs.get("video_grid_thw"),
-                )
-                or ()
-                if raw_inputs.get("pixel_values_videos") is not None
-                else ()
-            )
-            assembled_vis, vis_hits, vis_total = prepare_per_image_vision_features(
-                model,
-                raw_inputs,
-                vision_cache=clean_embed_extras.get("vision_cache"),
-                per_image_keys=per_image_keys or (),
-                per_video_keys=per_video_keys or (),
-                image_spans=img_spans,
-                video_spans=vid_spans,
-            )
-            if assembled_vis is not None:
-                clean_embed_extras["cached_image_features"] = assembled_vis
-                vision_cached_images = vis_hits
-                vision_total_images = vis_total
-        embed = model.get_input_embeddings(
-            input_ids, raw_inputs.get("pixel_values"),
-            mask=raw_inputs.get("attention_mask"), **data, **clean_embed_extras)
-        gen_kwargs = {**data, **{k: v for k, v in embed.to_dict().items() if v is not None}}
-        if apc_manager is not None:
-            salt = semantic_hash(raw_inputs, model, processor)
-            gen_kwargs["_apc_semantic_hash"] = salt
-        (uid,) = bg.insert([prompt_list], max_tokens=1 if warm_only else max_tokens, prompt_kwargs=[gen_kwargs],
-                           logits_processors=[active],
-                           thinking_budget_criteria=[thinking_budget])
-
-        if detokenizer is not None:
-            detok = detokenizer
-        else:
-            from mlx_vlm.tokenizer_utils import make_streaming_detokenizer
-            detok = make_streaming_detokenizer(processor)
-        report_progress = getattr(abort_event, "set_prefill_progress", None)
-        cached = 0
-        cache_rep = None
-        prefill_done_at = None
-        generated = 0
-        accepted = 0
-        seen_token = False
-        first = True
-        last_progress = None
-        while True:
-            if abort_event is not None and abort_event.is_set():
-                release_prefill(bg)
-                bg.remove(uid)
-                logging.info("Generation aborted")
-                return
-            prompt_responses, responses = bg.next()
-            for pr in prompt_responses:
-                if pr.uid == uid:
-                    cached = int(getattr(pr, "cached_tokens", 0) or 0)
-                    memory = (apc_memory_pressure(apc_manager)
-                              if apc_manager is not None else None)
-                    cache_rep = cache_report(
-                        n, cached, cold=cold, has_media=has_media, memory=memory,
-                        vision_cached_images=vision_cached_images,
-                        vision_total_images=vision_total_images,
-                    )
-                    prefill_done_at = time.perf_counter()
-                    if phase_session is not None:
-                        phase_session.phase = "decode"
-            if warm_only and prefill_done_at is not None:
-                bg.remove(uid)
-                yield GenerationChunk(
-                    text="",
-                    token=None,
-                    finish_reason="length",
-                    prompt_tokens=n,
-                    generation_tokens=0,
-                    prompt_tps=(n - cached) / max(prefill_done_at - started, 1e-9),
-                    generation_tps=0.0,
-                    peak_memory=mx.get_peak_memory() / 1e9,
-                    cache=cache_rep,
-                    decoding=decoding_rep,
-                )
-                return
-            if prefill_done_at is None and report_progress is not None:
-                progress = prefill_progress(getattr(bg, "_prompt_batch", None), n)
-                if progress is not None and progress != last_progress:
-                    last_progress = progress
-                    report_progress(*progress)
-            finish = None
-            toks = []
-            delivered = 0
-            for r in responses:
-                if r.uid != uid:
-                    continue
-                if finish is not None:
-                    # A drafting round delivers several tokens at once; nothing
-                    # after a stop is reply text, including a stop only
-                    # heylook's set holds (mlx-vlm keeps going past it).
-                    break
-                if r.token is not None:
-                    delivered += 1
-                    tok = _token_int(r.token)
-                    # Either stop set ends the reply, and neither's token is
-                    # text. mlx-vlm stops on its own list (config.json eos,
-                    # the tokenizer's, the processor's extras), which can
-                    # hold an id heylook's set lacks; treating that token as
-                    # content streamed its text ("<end_of_utterance>") and
-                    # counted it.
-                    if tok in stop or r.finish_reason == "stop":
-                        finish = "stop"
-                    else:
-                        toks.append(tok)
-                        if phase_session is not None:
-                            phase_session.observe_token(tok)
-                        if end_thinking_criteria is not None and end_thinking_criteria is not thinking_budget:
-                            if (not end_thinking_criteria.in_thinking
-                                    and getattr(end_thinking_criteria, "thinking_start_token_id", None) is not None
-                                    and tok == end_thinking_criteria.thinking_start_token_id):
-                                end_thinking_criteria.in_thinking = True
-                            elif (end_thinking_criteria.in_thinking
-                                    and tok == getattr(end_thinking_criteria, "thinking_end_token_id", None)):
-                                end_thinking_criteria.in_thinking = False
-                if r.finish_reason is not None and finish is None:
-                    finish = "stop" if r.finish_reason == "stop" else "length"
-            pop_end_reasoning = getattr(abort_event, "pop_end_reasoning", None)
-            if pop_end_reasoning is not None and pop_end_reasoning():
-                crit = thinking_budget or end_thinking_criteria
-                if crit is not None and getattr(crit, "in_thinking", False) and not getattr(crit, "budget_exceeded", False):
-                    crit.thinking_budget = 0
-                    crit.budget_exceeded = True
-                    gen_batch = getattr(bg, "_generation_batch", None)
-                    if gen_batch is not None and getattr(gen_batch, "thinking_budget_criteria", None):
-                        gen_batch.thinking_budget_criteria[0] = crit
-                        seq = getattr(crit, "_forced_sequence", None) or []
-                        idx = int(getattr(crit, "_forced_index", 0) or 0)
-                        if idx < len(seq) and getattr(gen_batch, "_next_tokens", None) is not None:
-                            forced_tok = seq[idx]
-                            crit._forced_index = idx + 1
-                            gen_batch._next_tokens = mx.array(
-                                [forced_tok], dtype=gen_batch._next_tokens.dtype
-                            )
-            if drafting and delivered:
-                # Every call after the first token's is one round: its drafts
-                # the target kept, plus the target's own token.
-                if seen_token:
-                    accepted += delivered - 1
-                seen_token = True
-            if not toks and finish is None:
-                continue
-            if finish == "stop" and generated + len(toks) < max_tokens:
-                bg.remove(uid)
-            # One chunk per token, a drafting round included: a chunk's
-            # `token` is one id, and readers count and align on it.
-            steps = toks or [None]
-            for i, tok in enumerate(steps):
-                last = i == len(steps) - 1
-                text = ""
-                if tok is not None:
-                    generated += 1
-                    detok.add_token(tok)
-                    text = detok.last_segment
-                if last and finish is not None:
-                    detok.finalize()
-                    text += detok.last_segment
-                now = time.perf_counter()
-                prefill_end = prefill_done_at or now
-                chunk = GenerationChunk(
-                    text=text, token=tok, finish_reason=finish if last else None,
-                    prompt_tokens=n, generation_tokens=generated,
-                    prompt_tps=(n - cached) / max(prefill_end - started, 1e-9),
-                    generation_tps=generated / max(now - prefill_end, 1e-9) if generated else 0.0,
-                    peak_memory=mx.get_peak_memory() / 1e9,
-                )
-                if drafting and last and finish is not None:
-                    chunk.spec = SpecReport(accepted=accepted, emitted=generated)
-                if first:
-                    # A fresh turn's first token carries the artifact space after
-                    # the role marker; a continuation's first token completes
-                    # prefilled text and its space is real.
-                    if not continuing and chunk.text.startswith(" "):
-                        chunk.text = chunk.text.lstrip()
-                    chunk.cache = cache_rep
-                    chunk.decoding = decoding_rep
-                    first = False
-                if last and finish is not None:
-                    final_dec = finalize_decoding_report(decoding_rep, thinking_budget)
-                    if final_dec is not None and final_dec is not decoding_rep:
-                        chunk.decoding = final_dec
-                yield chunk
-            if finish is not None:
-                return
-    finally:
-        if salt is not None and boundaries:
-            refresh_snapshots(apc_manager, prompt_list, boundaries, salt)
-        release_prefill(bg)
-        try:
-            bg.close()
-        except Exception as e:  # noqa: BLE001 - closed off its thread (GC)
-            logging.debug(f"BatchGenerator close skipped: {e}")

@@ -2180,51 +2180,57 @@ def _snapshot_id_for_tokens(token_ids: Sequence[int], extra_hash: int = 0) -> in
 
 
 def install_rank0_apc_sync(
-    apc_manager: Any,
+    store: Any,
     group: Any = None,
     *,
     max_entries: int = DEFAULT_SNAPSHOT_MAX_ENTRIES,
 ) -> None:
-    """Wrap `apc_manager.store_exact_cache` and `apc_manager.get_exact_cache`
-    on Rank 0 so checkpoint stores and restores broadcast `CMD_SAVE_SNAPSHOT`
-    and `CMD_RESTORE_SNAPSHOT` headers to Rank 1 in lockstep.
+    """Wrap ``PrefixCacheStore.store`` and ``PrefixCacheStore.lookup_full`` on
+    Rank 0 so checkpoint stores and restores broadcast ``CMD_SAVE_SNAPSHOT``
+    and ``CMD_RESTORE_SNAPSHOT`` headers to Rank 1 in lockstep.
 
-    Tracks the exact same bounded LRU key set (`max_entries`) on Rank 0 so that
-    if a snapshot was evicted on Rank 1, `get_exact_cache` safely reports a miss
-    (`(None, 0)`) rather than restoring a prefix Rank 1 no longer holds.
+    Tracks the exact same bounded LRU key set (``max_entries``) on Rank 0 so
+    that if a snapshot was evicted on Rank 1, ``lookup_full`` safely reports a
+    miss rather than restoring a prefix Rank 1 no longer holds.
     """
-    if apc_manager is None:
+    if store is None:
         return
     group = group or mx.distributed.init()
     if int(group.size()) <= 1 or int(group.rank()) != 0:
         return
-    if getattr(apc_manager, "_heylook_apc_sync_wrapped", False):
+    if getattr(store, "_heylook_pipeline_sync_wrapped", False):
         return
 
-    orig_store = getattr(apc_manager, "store_exact_cache", None)
-    lookup_attr = (
-        "lookup_exact_cache"
-        if callable(getattr(apc_manager, "lookup_exact_cache", None))
-        else "get_exact_cache"
-    )
-    orig_get = getattr(apc_manager, lookup_attr, None)
-    if not callable(orig_store) or not callable(orig_get):
+    orig_store = getattr(store, "store", None)
+    orig_lookup = getattr(store, "lookup_full", None)
+    if not callable(orig_store) or not callable(orig_lookup):
         return
+
+    from .prefix_cache import LookupResult
 
     resident: OrderedDict[tuple[tuple[int, ...], int], int] = OrderedDict()
     cap = max(1, int(max_entries))
 
-    def _synced_store_exact_cache(
+    def _synced_store(
         token_ids: Sequence[int],
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        trim_tail: int = 0,
+        **kwargs: Any,
     ) -> bool:
         stored = bool(
-            orig_store(token_ids, prompt_cache, extra_hash=extra_hash)
+            orig_store(
+                token_ids,
+                prompt_cache,
+                extra_hash=extra_hash,
+                trim_tail=trim_tail,
+                **kwargs,
+            )
         )
         if stored:
-            tok_tuple = tuple(int(t) for t in token_ids)
+            raw_len = len(token_ids) - max(0, int(trim_tail))
+            tok_tuple = tuple(int(t) for t in token_ids[:raw_len])
             key = (tok_tuple, int(extra_hash))
             snap_id = _snapshot_id_for_tokens(tok_tuple, int(extra_hash))
             resident[key] = snap_id
@@ -2238,25 +2244,34 @@ def install_rank0_apc_sync(
             mx.eval(mx.distributed.send(header, 1, group=group))
         return stored
 
-    def _synced_get_exact_cache(
+    def _synced_lookup_full(
         token_ids: Sequence[int],
+        *,
         extra_hash: int = 0,
-        *args: Any,
+        extra_hash_fn: Any = None,
         **kwargs: Any,
-    ) -> tuple[Any, int]:
-        prompt_cache, prefix_len = orig_get(
-            token_ids, extra_hash, *args, **kwargs
+    ) -> LookupResult:
+        res = orig_lookup(
+            token_ids,
+            extra_hash=extra_hash,
+            extra_hash_fn=extra_hash_fn,
+            **kwargs,
         )
-        if prompt_cache is None or int(prefix_len) <= 0:
-            return None, 0
-        matched_tuple = tuple(int(t) for t in token_ids[: int(prefix_len)])
-        key = (matched_tuple, int(extra_hash))
+        if res is None or res.layers is None or int(res.matched_tokens) <= 0:
+            return res
+        matched_len = int(res.matched_tokens)
+        matched_tuple = tuple(int(t) for t in token_ids[:matched_len])
+        eff_hash = (
+            int(extra_hash_fn(matched_len))
+            if extra_hash_fn is not None
+            else int(extra_hash)
+        )
+        key = (matched_tuple, eff_hash)
         snap_id = resident.get(key)
         if snap_id is None:
-            # Check if a longer trimmable prefix in resident covers matched_tuple
             for (stored_toks, stored_extra), cand_id in reversed(list(resident.items())):
                 if (
-                    stored_extra == int(extra_hash)
+                    stored_extra == eff_hash
                     and len(stored_toks) >= len(matched_tuple)
                     and stored_toks[: len(matched_tuple)] == matched_tuple
                 ):
@@ -2264,18 +2279,18 @@ def install_rank0_apc_sync(
                     key = (stored_toks, stored_extra)
                     break
         if snap_id is None:
-            return None, 0
+            return LookupResult(layers=None, matched_tokens=0, rope_deltas=None)
         resident.move_to_end(key)
         header = mx.array(
-            [CMD_RESTORE_SNAPSHOT, snap_id, int(prefix_len), 0, 0, 0, 0, 0],
+            [CMD_RESTORE_SNAPSHOT, snap_id, matched_len, 0, 0, 0, 0, 0],
             dtype=mx.int32,
         )
         mx.eval(mx.distributed.send(header, 1, group=group))
-        return prompt_cache, int(prefix_len)
+        return res
 
-    apc_manager.store_exact_cache = _synced_store_exact_cache
-    setattr(apc_manager, lookup_attr, _synced_get_exact_cache)
-    setattr(apc_manager, "_heylook_apc_sync_wrapped", True)
+    store.store = _synced_store
+    store.lookup_full = _synced_lookup_full
+    setattr(store, "_heylook_pipeline_sync_wrapped", True)
 
 
 def send_pipeline_reset_cache(group: Any = None) -> None:

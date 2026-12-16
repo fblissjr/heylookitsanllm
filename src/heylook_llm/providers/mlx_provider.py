@@ -197,11 +197,11 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
 
 def _end_thinking_criteria(request: ChatRequest, effective_request: dict,
                            template_info, tokenizer):
-    """Standby ``ThinkingBudgetCriteria`` for mid-stream ``end_reasoning``
+    """Standby ``GracefulThinkingBudgetCriteria`` for mid-stream ``end_reasoning``
     signals when no upfront ``thinking_budget_tokens`` was set.
 
-    Kept out of ``BatchGenerator`` until ``abort_event.pop_end_reasoning()``
-    fires so speculative decoding is not blocked unless the user ends thinking.
+    Stays inactive until ``abort_event.pop_end_reasoning()`` fires so
+    speculative decoding is not interrupted unless the user ends thinking.
     """
     if (
         effective_request.get("thinking_budget_tokens")
@@ -212,12 +212,12 @@ def _end_thinking_criteria(request: ChatRequest, effective_request: dict,
     thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
     if markers is None or not thinking:
         return None
-    from mlx_vlm.utils import ThinkingBudgetCriteria
+    from .common.thinking_budget import GracefulThinkingBudgetCriteria
     from ..reasoning_parser import starts_inside_thinking
 
     opener, closer = markers
     post_tool = bool(request.messages and request.messages[-1].role == "tool")
-    return ThinkingBudgetCriteria(
+    return GracefulThinkingBudgetCriteria(
         tokenizer, 0, thinking_end_token=closer, thinking_start_token=opener,
         enable_thinking=True,
         prompt_preopens_thinking=starts_inside_thinking(
@@ -1427,7 +1427,6 @@ class MLXProvider(BaseProvider):
         # mlx-vlm's prefix cache for this model (vlm_engine), its mode, the
         # stop set resolved ONCE at load, and the last request's context.
         self._apc = None
-        self._apc_mode = None
         # The speculative drafter as (model, kind), loaded from
         # draft_model_path; None when there is none or it was skipped
         # (drafter_skipped says why).
@@ -1518,43 +1517,26 @@ class MLXProvider(BaseProvider):
 
         from .common import b1_runner
 
-        b1_blocker = (
-            "diffusion model uses denoising loop"
-            if self.is_diffusion
-            else b1_runner.b1_runner_blocker(
-                model=self.model, apc_manager=self._apc, draft=self._draft
-            )
-        )
-        b1_active = (not self.is_diffusion) and (b1_blocker is None)
         if not self.is_diffusion:
             decoding["runner"] = Fact(
-                value="b1_runner" if b1_active else "batch_generator",
+                value="b1_runner",
                 provenance="observed",
-                source=(
-                    "heylook thin B=1 runner with zero-copy CoW prefix cache"
-                    if b1_active
-                    else f"mlx-vlm BatchGenerator fallback: {b1_blocker}"
-                ),
+                source="heylook thin B=1 runner with zero-copy CoW prefix cache",
             )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
-            backend_label = (
-                "APC exact cache"
-                if ps.get("backend") == "apc_exact"
-                else "B=1 CoW PrefixCacheStore"
-            )
             decoding["prefix_snapshot"] = Fact(
                 value=f"{ps['filename']} ({ps['tokens']} tok)",
                 provenance="observed",
                 source=(
-                    f"preloaded {ps['tokens']}-token prefix snapshot into {backend_label} "
+                    f"preloaded {ps['tokens']}-token prefix snapshot into B=1 CoW PrefixCacheStore "
                     f"({ps['layers']} layers, drafter={'yes' if ps.get('has_drafter') else 'no'})"
                 ),
             )
 
         cache = {}
         if self._apc is not None:
-            if b1_active:
+            if b1_runner.model_prefix_cache_supported(self.model):
                 has_rec = b1_runner.model_has_recurrent_cache(self.model)
                 cache["reuse_mode"] = Fact(
                     value="cow_prefix_recurrent" if has_rec else "cow_prefix",
@@ -1571,18 +1553,16 @@ class MLXProvider(BaseProvider):
                     source="heylook CoW prefix cache reuses image turns via semantic hash salt",
                 )
             else:
-                checkpoints = self._apc_mode == "exact"
                 cache["reuse_mode"] = Fact(
-                    value="checkpoints" if checkpoints else (self._apc_mode or "blocks"),
+                    value="uncached",
                     provenance="observed",
-                    source=("from this model's cache layers: hybrid and sliding-window "
-                            "models restore whole-cache checkpoints taken during prefill; "
-                            "plain KV models reuse hashed blocks"))
+                    source="model cache layout is not snapshottable by CoW PrefixCacheStore",
+                )
                 cache["image_reuse"] = Fact(
-                    value=checkpoints, provenance="observed",
-                    source=("checkpoint models restore image turns; block models "
-                            "discard in-memory blocks that contain an image, and the "
-                            "disk tier that would serve them is off"))
+                    value=False,
+                    provenance="observed",
+                    source="prefix cache snapshots are inactive for this cache layout",
+                )
             cache["memory_budget_bytes"] = Fact(
                 value=int(self._apc.memory_max_bytes), provenance="observed",
                 source=vlm_engine.APC_MEMORY_SOURCE)
@@ -1756,10 +1736,7 @@ class MLXProvider(BaseProvider):
                 from .common.ple_guard import verify_qwen4_ple_constants
 
                 verify_qwen4_ple_constants(self.model)
-                from mlx_vlm import apc as _apc
-                self._apc = vlm_engine.make_apc_manager()
-                self._apc_mode = _apc.APCCoordinator(
-                    self._apc, self.model.language_model).legacy_mode
+                self._apc = vlm_engine.make_prefix_cache_store()
                 pipe_grp = getattr(self, "_pipeline_group", None)
                 if pipe_grp is not None and int(pipe_grp.size()) > 1:
                     from .common.mlx_pipeline import install_rank0_apc_sync
@@ -1769,26 +1746,12 @@ class MLXProvider(BaseProvider):
                 self._prefix_snapshot_report = None
                 snap_path = self.config.get("prefix_snapshot_path")
                 if snap_path and self._apc is not None:
-                    from .common import b1_runner, prefix_cache
+                    from .common import b1_runner
+
                     _mt, _id_hashes, _layer_count = self._snapshot_identity()
-                    _b1_blocker = b1_runner.b1_runner_blocker(
-                        model=self.model, apc_manager=self._apc, draft=self._draft
-                    )
-                    if _b1_blocker is None:
-                        store = b1_runner.get_or_create_b1_cache(self._apc)
-                        if store is not None:
-                            self._prefix_snapshot_report = store.import_snapshot(
-                                snap_path,
-                                expected_model_type=_mt,
-                                expected_template_sha256=_id_hashes["template_sha256"],
-                                expected_config_sha256=_id_hashes["config_sha256"],
-                                expected_tokenizer_sha256=_id_hashes["tokenizer_sha256"],
-                                expected_adapter_sha256=_id_hashes["adapter_sha256"],
-                                expected_layer_count=_layer_count,
-                            )
-                    else:
-                        self._prefix_snapshot_report = prefix_cache.import_apc_exact_snapshot(
-                            self._apc,
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is not None:
+                        self._prefix_snapshot_report = store.import_snapshot(
                             snap_path,
                             expected_model_type=_mt,
                             expected_template_sha256=_id_hashes["template_sha256"],
@@ -1802,7 +1765,7 @@ class MLXProvider(BaseProvider):
                             "prefix_snapshot: loaded %s (%d tokens, backend=%s, stored=%s)",
                             self._prefix_snapshot_report["filename"],
                             self._prefix_snapshot_report["tokens"],
-                            self._prefix_snapshot_report.get("backend", "unknown"),
+                            self._prefix_snapshot_report.get("backend", "cow_prefix"),
                             self._prefix_snapshot_report["stored"],
                         )
 
@@ -1878,6 +1841,14 @@ class MLXProvider(BaseProvider):
             elif kind == "dflash":
                 dflash_runtime.maybe_quantize_dflash_drafter(drafter)
                 dflash_runtime.bind_dflash_target(self.model, drafter, kind)
+                if not dflash_runtime.dflash_b1_supported(self.model, drafter):
+                    raise ValueError(
+                        f"dflash drafter {name} is not supported by b1_runner"
+                    )
+            else:
+                raise ValueError(
+                    f"drafter kind {kind!r} is not supported by b1_runner"
+                )
         except Exception as e:  # noqa: BLE001 - any failure means serve without it
             self.drafter_skipped = f"drafter {name} not used: {e}"
             logging.warning(f"{self.model_id}: speculative decoding off: {self.drafter_skipped}")
@@ -2654,36 +2625,16 @@ class MLXProvider(BaseProvider):
         return model_type, identity, layer_count
 
     def export_prefix_snapshot(self, out_path: Path | str) -> Dict[str, Any]:
-        """Export the most recently cached prefix entry to a `.safetensors` file.
-
-        Routes to B=1 CoW `PrefixCacheStore` when `b1_runner` is active, else
-        `mlx_vlm`'s `APCManager` exact cache (`BatchGenerator`).
-        """
+        """Export the most recently cached prefix entry to a `.safetensors` file."""
         if getattr(self, "model", None) is None or self._apc is None:
-            raise KeyError("prefix snapshot export: model or APC store not initialized")
-        from .common import b1_runner, prefix_cache
+            raise KeyError("prefix snapshot export: model or prefix cache not initialized")
+        from .common import b1_runner
 
         model_type, identity, _ = self._snapshot_identity()
-        b1_blocker = b1_runner.b1_runner_blocker(
-            model=self.model, apc_manager=self._apc, draft=self._draft
-        )
-        if b1_blocker is None:
-            store = b1_runner.get_or_create_b1_cache(self._apc)
-            if store is None:
-                raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
-            exported = store.export_snapshot(
-                out_path,
-                model_id=self.model_id,
-                model_type=model_type,
-                template_sha256=identity["template_sha256"],
-                config_sha256=identity["config_sha256"],
-                tokenizer_sha256=identity["tokenizer_sha256"],
-                adapter_sha256=identity["adapter_sha256"],
-            )
-            exported["backend"] = "cow_prefix"
-            return exported
-        return prefix_cache.export_apc_exact_snapshot(
-            self._apc,
+        store = b1_runner.get_or_create_b1_cache(self._apc)
+        if store is None:
+            raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
+        exported = store.export_snapshot(
             out_path,
             model_id=self.model_id,
             model_type=model_type,
@@ -2692,6 +2643,8 @@ class MLXProvider(BaseProvider):
             tokenizer_sha256=identity["tokenizer_sha256"],
             adapter_sha256=identity["adapter_sha256"],
         )
+        exported["backend"] = "cow_prefix"
+        return exported
 
     def warm_and_export_prefix_snapshot(
         self,
@@ -2713,7 +2666,7 @@ class MLXProvider(BaseProvider):
             raise KeyError("prefix snapshot warm: model or APC store not initialized")
         if self.is_diffusion:
             raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
-        from .common import b1_runner, prefix_cache
+        from .common import b1_runner
 
         tok = self.get_tokenizer()
         if tok is None:
@@ -2761,11 +2714,7 @@ class MLXProvider(BaseProvider):
         model_type, identity, _ = self._snapshot_identity()
         step_size = int(self.config.get("prefill_step_size") or 512)
 
-        b1_blocker = b1_runner.b1_runner_blocker(
-            model=self.model, apc_manager=self._apc, draft=self._draft
-        )
-        backend = "cow_prefix" if b1_blocker is None else "apc_exact"
-        extra_meta: Dict[str, Any] = {"snapshot_backend": backend}
+        extra_meta: Dict[str, Any] = {"snapshot_backend": "cow_prefix"}
         if preset_id is not None:
             extra_meta["preset_id"] = preset_id
         if prompt_sha256 is not None:
@@ -2812,31 +2761,12 @@ class MLXProvider(BaseProvider):
                         mx.eval([c.state for c in caches if hasattr(c, "state")])
                         pos += len(chunk)
 
-                    if b1_blocker is None:
-                        store = b1_runner.get_or_create_b1_cache(self._apc)
-                        if store is None:
-                            raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
-                        if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
-                            raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
-                        exported = store.export_snapshot(
-                            out_path,
-                            token_ids=prefix_ids,
-                            extra_hash=extra_hash,
-                            model_id=self.model_id,
-                            model_type=model_type,
-                            template_sha256=identity["template_sha256"],
-                            config_sha256=identity["config_sha256"],
-                            tokenizer_sha256=identity["tokenizer_sha256"],
-                            adapter_sha256=identity["adapter_sha256"],
-                            extra_manifest=extra_meta,
-                        )
-                        exported["backend"] = "cow_prefix"
-                        return exported
-
-                    if not self._apc.store_exact_cache(prefix_ids, caches, extra_hash=extra_hash):
-                        raise ValueError("Prefix snapshot was rejected by APC exact cache")
-                    return prefix_cache.export_apc_exact_snapshot(
-                        self._apc,
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is None:
+                        raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
+                    if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
+                        raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
+                    exported = store.export_snapshot(
                         out_path,
                         token_ids=prefix_ids,
                         extra_hash=extra_hash,
@@ -2848,19 +2778,18 @@ class MLXProvider(BaseProvider):
                         adapter_sha256=identity["adapter_sha256"],
                         extra_manifest=extra_meta,
                     )
+                    exported["backend"] = "cow_prefix"
+                    return exported
             finally:
                 self._gen_gate.release()
 
     def import_prefix_snapshot(self, snap_path: Path | str) -> Dict[str, Any]:
         """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
         if getattr(self, "model", None) is None or self._apc is None:
-            raise KeyError("prefix snapshot import: model or APC store not initialized")
-        from .common import b1_runner, prefix_cache
+            raise KeyError("prefix snapshot import: model or prefix cache not initialized")
+        from .common import b1_runner
 
         model_type, identity, layer_count = self._snapshot_identity()
-        b1_blocker = b1_runner.b1_runner_blocker(
-            model=self.model, apc_manager=self._apc, draft=self._draft
-        )
         from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
 
         # Counted, not only gated: unload and router eviction wait on the
@@ -2869,21 +2798,10 @@ class MLXProvider(BaseProvider):
             self._gen_gate.acquire()
             try:
                 with mx.stream(vlm_generation_stream):
-                    if b1_blocker is None:
-                        store = b1_runner.get_or_create_b1_cache(self._apc)
-                        if store is None:
-                            raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
-                        return store.import_snapshot(
-                            snap_path,
-                            expected_model_type=model_type,
-                            expected_template_sha256=identity["template_sha256"],
-                            expected_config_sha256=identity["config_sha256"],
-                            expected_tokenizer_sha256=identity["tokenizer_sha256"],
-                            expected_adapter_sha256=identity["adapter_sha256"],
-                            expected_layer_count=layer_count,
-                        )
-                    return prefix_cache.import_apc_exact_snapshot(
-                        self._apc,
+                    store = b1_runner.get_or_create_b1_cache(self._apc)
+                    if store is None:
+                        raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+                    return store.import_snapshot(
                         snap_path,
                         expected_model_type=model_type,
                         expected_template_sha256=identity["template_sha256"],
@@ -2896,7 +2814,7 @@ class MLXProvider(BaseProvider):
                 self._gen_gate.release()
 
     def clear_cache(self) -> bool:
-        """Clear this model's prompt reuse: a fresh, empty APC store and an
+        """Clear this model's prompt reuse: a fresh, empty prefix cache store and an
         empty vision feature cache. (Until 2026-09-24 the vision features
         survived a clear, so a "cold" image check after one still skipped the
         vision tower.)"""
@@ -2912,7 +2830,7 @@ class MLXProvider(BaseProvider):
             acquired = True
         try:
             if self._apc is not None:
-                self._apc = vlm_engine.make_apc_manager()
+                self._apc = vlm_engine.make_prefix_cache_store()
                 if getattr(self, "_pipeline_group", None) is not None:
                     from .common.mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
 

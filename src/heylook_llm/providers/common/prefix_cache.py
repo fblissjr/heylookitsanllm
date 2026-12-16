@@ -44,6 +44,24 @@ def _qsa_kv_cache_class() -> Optional[type]:
         return None
 
 
+def _attention_sink_kv_cache_class() -> Optional[type]:
+    try:
+        from mlx_vlm.models.cache import AttentionSinkKVCache
+
+        return AttentionSinkKVCache
+    except Exception:
+        return None
+
+
+def _offset_stub_cache_class() -> Optional[type]:
+    try:
+        from .mlx_pipeline import _OffsetStubCache
+
+        return _OffsetStubCache
+    except Exception:
+        return None
+
+
 def cache_layout_supported(caches: Sequence[Any]) -> bool:
     """True when every entry in ``caches`` uses supported B=1 CoW cache types."""
     if not caches:
@@ -52,12 +70,18 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
         _cache_classes()
     )
     qsa_cls = _qsa_kv_cache_class()
+    attn_sink_cls = _attention_sink_kv_cache_class()
+    stub_cls = _offset_stub_cache_class()
 
     def _ok(c: Any) -> bool:
         t = type(c)
         if t is KVCache:
             return True
         if qsa_cls is not None and t is qsa_cls:
+            return True
+        if attn_sink_cls is not None and t is attn_sink_cls:
+            return True
+        if stub_cls is not None and t is stub_cls:
             return True
         if t is BufferedRotatingKVCache or t is RotatingKVCache:
             return int(getattr(c, "keep", 0) or 0) == 0 and int(
@@ -223,6 +247,7 @@ class _LayerSnapshot:
     index_block_backing_len: int = 0
     arrays: Optional[list[Optional[mx.array]]] = None
     children: Optional[tuple["_LayerSnapshot", ...]] = None
+    spec_notify_group: Any = None
 
     @property
     def trimmable(self) -> bool:
@@ -660,9 +685,35 @@ def _snapshot_attention_sink(
     )
 
 
-def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
-    from mlx_vlm.models import cache as cache_mod
+def _snapshot_offset_stub(
+    c: Any,
+    *,
+    trim_tail: int,
+    target_len: int,
+    slack_cap: int,
+    allow_kv_compact: bool,
+    backing_tracker: Optional[_BackingTracker],
+) -> Optional[_LayerSnapshot]:
+    del target_len, slack_cap, allow_kv_compact, backing_tracker
+    off = int(getattr(c, "offset", 0) or 0)
+    end = off - trim_tail
+    if end < 0:
+        return None
+    return _LayerSnapshot(
+        kind="offset_stub",
+        keys=None,
+        values=None,
+        offset=end,
+        idx=end,
+        min_offset=0,
+        needs_compact=False,
+        backing_token=None,
+        backing_len=0,
+        spec_notify_group=getattr(c, "_spec_notify_group", None),
+    )
 
+
+def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
     KVCache, RotatingKVCache, BufferedRotatingKVCache, ArraysCache, CacheList = (
         _cache_classes()
     )
@@ -673,12 +724,15 @@ def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
         ArraysCache: _snapshot_arrays,
         CacheList: _snapshot_cache_list,
     }
-    attn_sink_cls = getattr(cache_mod, "AttentionSinkKVCache", None)
+    attn_sink_cls = _attention_sink_kv_cache_class()
     if attn_sink_cls is not None:
         handlers[attn_sink_cls] = _snapshot_attention_sink
     qsa_cls = _qsa_kv_cache_class()
     if qsa_cls is not None:
         handlers[qsa_cls] = _snapshot_qsa_kv
+    stub_cls = _offset_stub_cache_class()
+    if stub_cls is not None:
+        handlers[stub_cls] = _snapshot_offset_stub
     return handlers
 
 
@@ -985,11 +1039,28 @@ def _restore_attention_sink(
     return c
 
 
+def _restore_offset_stub(
+    snap: _LayerSnapshot,
+    *,
+    match_len: int,
+    use_buffered_rotating: bool,
+    buffer_size: int = 64,
+) -> Any:
+    del use_buffered_rotating, buffer_size
+    from .mlx_pipeline import _OffsetStubCache
+
+    return _OffsetStubCache(
+        offset=int(match_len),
+        spec_notify_group=snap.spec_notify_group,
+    )
+
+
 _RESTORE_HANDLERS: dict[str, Callable[..., Any]] = {
     "kv": _restore_kv,
     "qsa_kv": _restore_qsa_kv,
     "rotating": _restore_rotating,
     "attention_sink": _restore_attention_sink,
+    "offset_stub": _restore_offset_stub,
     "arrays": _restore_arrays,
     "cache_list": _restore_cache_list,
 }
@@ -1154,6 +1225,10 @@ class PrefixCacheStore:
         with self._lock:
             self._entries.clear()
             self._total_bytes = 0
+
+    def memory_headroom_bytes(self) -> Optional[int]:
+        """Remaining bytes under Metal working set, or None if unavailable."""
+        return self._headroom_fn()
 
     def stats_snapshot(self) -> dict[str, int]:
         with self._lock:
@@ -2058,153 +2133,3 @@ class PrefixCacheStore:
             "stored": True,
             "backend": "cow_prefix",
         }
-
-
-def export_apc_exact_snapshot(
-    apc_manager: Any,
-    path: str | Path,
-    *,
-    token_ids: Optional[Sequence[int]] = None,
-    extra_hash: int = 0,
-    model_id: Optional[str] = None,
-    model_type: Optional[str] = None,
-    template_sha256: Optional[str] = None,
-    config_sha256: Optional[str] = None,
-    tokenizer_sha256: Optional[str] = None,
-    adapter_sha256: Optional[str] = None,
-    extra_manifest: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
-    """Export an ``mlx_vlm`` ``APCManager`` exact-cache checkpoint as ``heylook_prefix_snapshot_v1``.
-
-    Enables persistent ``.safetensors`` prefix snapshots for models that run on
-    ``BatchGenerator`` (e.g. ``AttentionSinkKVCache`` + ``dflash`` drafters).
-    """
-    exact_map = getattr(apc_manager, "_exact_cache", None)
-    lock = getattr(apc_manager, "lock", None)
-    if exact_map is None:
-        raise ValueError("APC manager does not expose an exact-cache store")
-
-    def _select():
-        if not exact_map:
-            raise KeyError("prefix snapshot export: APC exact cache is empty")
-        if token_ids is not None:
-            wanted = tuple(int(t) for t in token_ids)
-            for entry in reversed(exact_map.values()):
-                if entry.extra_hash == int(extra_hash) and entry.token_ids == wanted:
-                    return entry
-            raise KeyError(
-                f"prefix snapshot export: no APC exact entry for extra_hash={extra_hash} "
-                f"and {len(wanted)} tokens"
-            )
-        return next(reversed(exact_map.values()))
-
-    if lock is not None:
-        with lock:
-            apc_entry = _select()
-            entry_tokens = tuple(int(t) for t in apc_entry.token_ids)
-            entry_extra = int(apc_entry.extra_hash)
-            prompt_cache = list(apc_entry.prompt_cache)
-    else:
-        apc_entry = _select()
-        entry_tokens = tuple(int(t) for t in apc_entry.token_ids)
-        entry_extra = int(apc_entry.extra_hash)
-        prompt_cache = list(apc_entry.prompt_cache)
-
-    snaps: list[_LayerSnapshot] = []
-    for idx, layer_cache in enumerate(prompt_cache):
-        snap = _snapshot_layer(layer_cache, trim_tail=0, target_len=len(entry_tokens))
-        if snap is None:
-            raise ValueError(
-                f"prefix snapshot export: unsupported cache layer type "
-                f"{type(layer_cache).__name__!r} at index {idx}"
-            )
-        snaps.append(snap)
-
-    detach_for_cache(snaps)
-    tmp_store = PrefixCacheStore(max_entries=1)
-    key = (entry_extra, entry_tokens)
-    tmp_store._entries[key] = _CacheEntry(
-        extra_hash=entry_extra,
-        token_ids=entry_tokens,
-        layers=snaps,
-        min_match_len=max((s.min_offset for s in snaps), default=0),
-        nbytes=_compute_entries_bytes(
-            [
-                _CacheEntry(
-                    extra_hash=entry_extra,
-                    token_ids=entry_tokens,
-                    layers=snaps,
-                    min_match_len=0,
-                    nbytes=0,
-                )
-            ]
-        ),
-    )
-    result = tmp_store.export_snapshot(
-        path,
-        token_ids=entry_tokens,
-        extra_hash=entry_extra,
-        model_id=model_id,
-        model_type=model_type,
-        template_sha256=template_sha256,
-        config_sha256=config_sha256,
-        tokenizer_sha256=tokenizer_sha256,
-        adapter_sha256=adapter_sha256,
-        extra_manifest=extra_manifest,
-    )
-    result["backend"] = "apc_exact"
-    return result
-
-
-def import_apc_exact_snapshot(
-    apc_manager: Any,
-    path: str | Path,
-    *,
-    expected_model_type: Optional[str] = None,
-    expected_template_sha256: Optional[str] = None,
-    expected_config_sha256: Optional[str] = None,
-    expected_tokenizer_sha256: Optional[str] = None,
-    expected_adapter_sha256: Optional[str] = None,
-    expected_layer_count: Optional[int] = None,
-) -> dict[str, Any]:
-    """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into ``APCManager``."""
-    tmp_store = PrefixCacheStore(max_entries=1)
-    imp = tmp_store.import_snapshot(
-        path,
-        expected_model_type=expected_model_type,
-        expected_template_sha256=expected_template_sha256,
-        expected_config_sha256=expected_config_sha256,
-        expected_tokenizer_sha256=expected_tokenizer_sha256,
-        expected_adapter_sha256=expected_adapter_sha256,
-        expected_layer_count=expected_layer_count,
-    )
-    if not imp.get("stored") or not tmp_store._entries:
-        imp["backend"] = "apc_exact"
-        return imp
-
-    entry = next(iter(tmp_store._entries.values()))
-    restored = [
-        _restore_layer(
-            snap,
-            match_len=len(entry.token_ids),
-            use_buffered_rotating=False,
-        )
-        for snap in entry.layers
-    ]
-    detach_for_cache(restored)
-    stored = bool(
-        apc_manager.store_exact_cache(
-            entry.token_ids,
-            restored,
-            extra_hash=entry.extra_hash,
-        )
-    )
-    return {
-        "filename": imp["filename"],
-        "tokens": len(entry.token_ids),
-        "layers": len(restored),
-        "has_drafter": False,
-        "nbytes": imp["nbytes"],
-        "stored": stored,
-        "backend": "apc_exact",
-    }

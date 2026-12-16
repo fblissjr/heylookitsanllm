@@ -348,9 +348,39 @@ def generate_self_study_examples(
 ) -> list[dict[str, Any]]:
     """Run multi-pass self-study Q&A generation plus deterministic section recall."""
     import mlx.core as mx
-    from mlx_vlm import generate as vlm_generate
+    from . import samplers as _samplers
+    from . import vlm_engine as _vlm_engine
 
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    eos_ids: set[int] = set()
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw_eos, int):
+        eos_ids.add(raw_eos)
+    elif isinstance(raw_eos, (list, tuple, set)):
+        eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+
+    def _run_text(prompt_str: str, *, temperature: float) -> str:
+        ids = tokenizer.encode(prompt_str, add_special_tokens=False)
+        input_ids = mx.array([ids], dtype=mx.int32)
+        sampler, procs = _samplers.build({"temperature": temperature, "top_p": 0.95})
+        parts = [
+            chunk.text
+            for chunk in _vlm_engine.generate(
+                model=model,
+                processor=processor,
+                apc_manager=None,
+                input_ids=input_ids,
+                raw_inputs={"input_ids": input_ids},
+                sampler=sampler,
+                processors=procs,
+                stop_tokens=eos_ids,
+                max_tokens=max_tokens,
+                greedy=(temperature <= 0.0),
+            )
+            if chunk.text
+        ]
+        return "".join(parts)
+
     chunks = build_corpus_chunks(docs)
     rows: list[dict[str, Any]] = []
     active_passes = _STAGE1_PROMPTS[: max(1, min(passes, len(_STAGE1_PROMPTS)))]
@@ -373,27 +403,11 @@ def generate_self_study_examples(
                 add_generation_prompt=True,
                 enable_thinking=False,
             )
-            res = vlm_generate(
-                model,
-                processor,
-                prompt,
-                max_tokens=max_tokens,
-                temperature=0.4,
-                top_p=0.95,
-                verbose=False,
-            )
-            parsed = parse_qa_json(res.text if hasattr(res, "text") else str(res))
+            text = _run_text(prompt, temperature=0.4)
+            parsed = parse_qa_json(text)
             if not parsed:
-                res2 = vlm_generate(
-                    model,
-                    processor,
-                    prompt,
-                    max_tokens=max_tokens,
-                    temperature=0.15,
-                    top_p=0.95,
-                    verbose=False,
-                )
-                parsed = parse_qa_json(res2.text if hasattr(res2, "text") else str(res2))
+                text2 = _run_text(prompt, temperature=0.15)
+                parsed = parse_qa_json(text2)
             for pi, item in enumerate(parsed):
                 rows.append(
                     {
