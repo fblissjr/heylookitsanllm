@@ -53,6 +53,7 @@
       font-size: var(--text-xs);
       color: var(--ink-muted);
       min-width: 0;
+      max-width: 100%;
     }
     .anatomy-field select,
     .anatomy-field input {
@@ -61,6 +62,9 @@
       height: var(--ctrl-h-sm);
       padding: 0.15rem var(--space-2);
       font-size: var(--text-sm);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     /* ================= scrollable stage ================= */
@@ -81,6 +85,7 @@
       max-width: 104rem;
       margin-inline: auto;
       width: 100%;
+      min-width: 0;
     }
 
     .anatomy-panel {
@@ -195,6 +200,7 @@
       gap: var(--space-3);
       align-items: start;
     }
+    .microscope-layout > * { min-width: 0; }
 
     .inspector-aside {
       position: sticky;
@@ -375,6 +381,10 @@
       text-overflow: ellipsis;
       white-space: nowrap;
       min-width: 0;
+    }
+    .anatomy-peek .btn {
+      flex-shrink: 0;
+      white-space: nowrap;
     }
 
     /* ================= Token Raw Inspector ================= */
@@ -558,6 +568,7 @@
       gap: var(--space-3);
       align-items: start;
     }
+    .circuits-layout > * { min-width: 0; }
     .rw-card {
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
@@ -882,7 +893,7 @@
     @container applet (max-width: 62rem) {
       .microscope-layout,
       .circuits-layout {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
       .inspector-aside {
         position: static;
@@ -896,7 +907,7 @@
     @container applet (max-width: 52rem) {
       .charts-grid,
       .diff-columns {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
       .anatomy-main {
         padding: var(--space-2) var(--space-3) var(--space-8);
@@ -905,11 +916,14 @@
         padding: var(--space-3);
       }
       .anatomy-field {
-        flex: 1 1 10rem;
+        flex: 1 1 12rem;
+        max-width: 100%;
       }
       .anatomy-field select,
       .anatomy-field input {
-        flex: 1 1 auto;
+        flex: 1 1 0;
+        width: 0;
+        min-width: 0;
         max-width: 100%;
       }
     }

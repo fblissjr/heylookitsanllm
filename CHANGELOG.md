@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.471] - 2026-12-15
+
+Fix `#/anatomy` mobile (`402×874`) CSS layout glitches discovered during mobile-viewport browser QA (`frontend/applets/anatomy/anatomy.css`, `tests/e2e/run.mjs`, `src/heylook_llm/__init__.py`, `docs/project/CURRENT.md`).
+- **`#/anatomy` mobile toolbar, table scroll, & peek button (`frontend/applets/anatomy/anatomy.css`):**
+  - Added `overflow: hidden; text-overflow: ellipsis; white-space: nowrap;` on `.anatomy-field select` / `input` and `flex: 1 1 12rem; max-width: 100%;` (with `flex: 1 1 0; width: 0;` on controls) inside `@container applet (max-width: 52rem)` so long run titles truncate cleanly instead of bleeding behind toolbar buttons or colliding with `Compare`.
+  - Changed stacked grid rules from `1fr` to `minmax(0, 1fr)` and added `min-width: 0` on `.anatomy-main`, `.microscope-layout > *`, and `.circuits-layout > *` so wide `.circuits-table` content scrolls inside `.table-wrapper` rather than creating a pane-wide horizontal scrollbar on `.anatomy-scroll`.
+  - Added `flex-shrink: 0; white-space: nowrap;` on `.anatomy-peek .btn` so `Inspect ↓` stays on a single line.
+- **Regression guard (`tests/e2e/run.mjs`):** extended the iPhone-width `#/anatomy` touch layout check to assert `.anatomy-scroll` zero horizontal overflow, `<select>` clip/nowrap, and `.anatomy-peek .btn` nowrap.
+- **Verification:** Chrome CDP `cd tests/e2e && node run.mjs` (**51/51 passed**, `0` page errors); `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene (`15/15`) clean.
+
 ## [2.0.470] - 2026-12-15
 
 Trim unused transitive bloat and native/network dependency surface from `pyproject.toml` and `uv.lock` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/__init__.py`, `docs/project/CURRENT.md`).

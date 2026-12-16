@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-15, v2.0.470, `main`.
+Last updated: 2026-12-15, v2.0.471, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -26,6 +26,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.471 Fix `#/anatomy` mobile CSS glitches (`frontend/applets/anatomy/anatomy.css`) — `<select>` ellipsis/clip & narrow-toolbar stacking, `minmax(0, 1fr)` + `min-width: 0` isolating table horizontal scroll to `.table-wrapper`, & `.anatomy-peek .btn` nowrap, plus mobile regression guards in `tests/e2e/run.mjs` (`CHANGELOG.md`) | Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.471 |
 | v2.0.470 Trim unused transitive bloat & native/network surface (`pyproject.toml`, `uv.lock`) — replaced `uvicorn[standard]` with `uvicorn` + `httptools`, dropped `py-spy` from dev, excluded `datasets`/`cryptography`/`hf-xet`/`kernels`/`sounddevice`/`websockets` (**−16 packages**, `105 → 89`; `.venv` `1,321.3 → 1,112.1 MiB`, `−209.2 MiB`; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2425/2425 passed, 0 skipped** (2 subtests); Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `scripts/syntax_check.py` (`131/131`), `scripts/vendor_frontend.py --verify`, `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.470 |
 | v2.0.469 Remove `/v1/messages` grammar-constrained `response_format` (`422`), exclude `llguidance` in `pyproject.toml`/`uv.lock`, & retire `docs/frontend_v3_spec.md` (−479 lines; audio TTS `response_format` untouched; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2425/2425 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh` clean; `llguidance` absent from `.venv`. | v2.0.469 |
 | v2.0.468 Retire `PATCH_QWEN4_MOE_MTP` (native in `mlx-vlm 0.8.5`) & bump `mlx-vlm>=0.8.5` floor — deleted `install_qwen4_moe_mtp_splitters`/`bind_qwen4_moe_mtp_target` (−127 LOC in `mlx_vlm_patches.py`) and callers (`mlx_provider.py`, `loader_routing.py`), replaced `TestCarriedPatches` with direct upstream pin in `TestSpeculativeSurface`, & cleaned `.claude/rules/`, `sharp_edges.md`, `performance_optimizations.md`, and `TODO.md` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2423/2423 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `scripts/vendor_frontend.py --verify`, `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.468 |

@@ -2567,17 +2567,30 @@ async function main() {
       const anatTouch = await page.js(() => {
         const sel = document.querySelector('[data-ref="select-run"]');
         const peek = document.querySelector('[data-ref="peek-bar"]');
+        const peekBtn = peek?.querySelector('.btn');
+        const scroller = document.querySelector('.anatomy-scroll');
+        const selStyle = sel ? getComputedStyle(sel) : null;
         return {
           vw: window.innerWidth,
           scrollWidth: document.documentElement.scrollWidth,
-          selectPx: sel ? parseFloat(getComputedStyle(sel).fontSize) : 0,
+          paneOverflow: scroller ? scroller.scrollWidth - scroller.clientWidth : 0,
+          selectPx: selStyle ? parseFloat(selStyle.fontSize) : 0,
+          selectOverflow: selStyle ? selStyle.overflow : '',
+          selectNowrap: selStyle ? selStyle.whiteSpace : '',
           peekDisplay: peek ? getComputedStyle(peek).display : 'none',
+          peekBtnNowrap: peekBtn ? getComputedStyle(peekBtn).whiteSpace : '',
         };
       });
       assert(anatTouch.scrollWidth <= anatTouch.vw,
         `#/anatomy overflowed horizontally on phone: ${anatTouch.scrollWidth} > ${anatTouch.vw}`);
+      assert(anatTouch.paneOverflow <= 1,
+        `#/anatomy .anatomy-scroll overflowed horizontally by ${anatTouch.paneOverflow}px on phone`);
       assert(anatTouch.selectPx >= 16, `#/anatomy select < 16px zoom floor: ${anatTouch.selectPx}px`);
+      assert(['hidden', 'clip'].includes(anatTouch.selectOverflow) && anatTouch.selectNowrap === 'nowrap',
+        `#/anatomy select must clip/nowrap long titles, got overflow=${anatTouch.selectOverflow} whiteSpace=${anatTouch.selectNowrap}`);
       assert(anatTouch.peekDisplay === 'flex', `expected mobile Anatomy peek bar display=flex, got ${anatTouch.peekDisplay}`);
+      assert(anatTouch.peekBtnNowrap === 'nowrap',
+        `#/anatomy peek Inspect button must not wrap, got whiteSpace=${anatTouch.peekBtnNowrap}`);
 
       // Return to Loom and confirm keepAlive preserved the weave text
       await page.emulate({ width: 1280, height: 840, scale: 1, touch: false });
