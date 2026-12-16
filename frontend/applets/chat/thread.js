@@ -159,6 +159,7 @@ export function renderMessages(ctx) {
   s.msgNodes = next;
   reconcileChildren(s.messagesInner, nodes);
   ctx.chat.paintReadout();
+  syncJumpBottomBtn(ctx);
 }
 
 export function formatThinkingSummary(thinking) {
@@ -733,6 +734,46 @@ function buildEditEl(ctx, msg) {
   return el;
 }
 
+const JUMP_BTN_THRESHOLD_PX = 180;
+const _codeCopyTimers = new WeakMap();
+
+export function syncJumpBottomBtn(ctx) {
+  const s = ctx.state;
+  const btn = s.jumpBottomBtn;
+  const el = s.messagesEl;
+  if (!btn || !el) return;
+  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  btn.hidden = !(distanceFromBottom > JUMP_BTN_THRESHOLD_PX);
+}
+
+export function bindCodeBlockCopy(ctx) {
+  const el = ctx.state.messagesEl;
+  if (!el) return () => {};
+  const onClick = async (e) => {
+    const btn = e.target?.closest?.('.code-block__copy');
+    if (!btn || !el.contains(btn)) return;
+    const codeEl = btn.closest('.code-block')?.querySelector('pre > code');
+    const text = codeEl?.textContent ?? '';
+    if (!navigator.clipboard?.writeText) {
+      ctx.chat.showStatus('Clipboard is unavailable on this page (requires HTTPS or localhost).', true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      if (!ctx.alive || !btn.isConnected) return;
+      btn.textContent = 'Copied';
+      clearTimeout(_codeCopyTimers.get(btn));
+      _codeCopyTimers.set(btn, setTimeout(() => {
+        if (ctx.alive && btn.isConnected) btn.textContent = 'Copy';
+      }, 1500));
+    } catch (err) {
+      if (ctx.alive) ctx.chat.showStatus(`Copy failed: ${err.message}`, true);
+    }
+  };
+  el.addEventListener('click', onClick);
+  return () => el.removeEventListener('click', onClick);
+}
+
 export function bindScrollIntent(ctx) {
   const s = ctx.state;
   const el = s.messagesEl;
@@ -760,6 +801,7 @@ export function bindScrollIntent(ctx) {
       s.scrollUserDetached = false;
       s.pinnedTop = el.scrollTop;
     }
+    syncJumpBottomBtn(ctx);
   };
   const onWheel = (e) => {
     if (e.deltaY < 0) {
@@ -776,6 +818,7 @@ export function bindScrollIntent(ctx) {
       s.scrollUserDetached = false;
       s.pinnedTop = el.scrollTop;
     }
+    syncJumpBottomBtn(ctx);
   };
 
   const passive = { passive: true };
@@ -813,6 +856,7 @@ export function scrollMessages(ctx, force = false) {
   } else if (!followingTail(ctx)) return;
   el.scrollTop = el.scrollHeight;
   s.pinnedTop = el.scrollTop;
+  syncJumpBottomBtn(ctx);
 }
 
 export function followingTail(ctx) {
@@ -825,10 +869,14 @@ export function followingTail(ctx) {
 
 export function pinToTail(ctx) {
   const s = ctx.state;
-  if (s.scrollTouchActive || s.scrollUserDetached) return;
+  if (s.scrollTouchActive || s.scrollUserDetached) {
+    syncJumpBottomBtn(ctx);
+    return;
+  }
   const el = s.messagesEl;
   el.scrollTop = el.scrollHeight;
   s.pinnedTop = el.scrollTop;
+  syncJumpBottomBtn(ctx);
 }
 
 function keepRowInView(ctx, msg) {

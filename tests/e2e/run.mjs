@@ -914,6 +914,64 @@ async function main() {
       }
     });
 
+    await suite.check('fenced code/markdown blocks render copy header, copy exact text, and jump-to-bottom snaps back', async () => {
+      const res = await page.js(async () => {
+        const { renderMarkdown } = await import('/js/markdown.js');
+        const msgsEl = document.querySelector('.chat__messages');
+        const inner = document.querySelector('.chat__messages-inner');
+        const jumpBtn = document.querySelector('.chat__jump-btn');
+        if (!msgsEl || !inner || !jumpBtn) return { missing: true };
+
+        // Intercept clipboard.writeText to verify exact payload from delegated click.
+        let copiedText = null;
+        const origClipboard = navigator.clipboard;
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (t) => { copiedText = t; } },
+        });
+        const savedHtml = inner.innerHTML;
+        try {
+          const sample = '```markdown\n# Heading\n- item 1\n```';
+          const blockWrap = document.createElement('div');
+          blockWrap.className = 'message message--assistant';
+          const content = document.createElement('div');
+          content.className = 'message-content';
+          content.innerHTML = renderMarkdown(sample);
+          blockWrap.append(content);
+          const spacer = document.createElement('div');
+          spacer.style.height = '1800px';
+          inner.replaceChildren(blockWrap, spacer);
+
+          const lang = content.querySelector('.code-block__lang')?.textContent;
+          const copyBtn = content.querySelector('.code-block__copy');
+          if (!copyBtn) return { noCopyBtn: true };
+          copyBtn.click();
+          await new Promise((r) => setTimeout(r, 30));
+          const btnLabelAfter = copyBtn.textContent;
+
+          // Scroll up past JUMP_BTN_THRESHOLD_PX (180px) -> jump button appears; click -> snaps to bottom & hides.
+          msgsEl.scrollTop = 0;
+          msgsEl.dispatchEvent(new Event('scroll'));
+          const shownWhenUp = !jumpBtn.hidden;
+          jumpBtn.click();
+          const hiddenAfterClick = jumpBtn.hidden;
+          const distAfterClick = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight;
+          return { lang, copiedText, btnLabelAfter, shownWhenUp, hiddenAfterClick, distAfterClick };
+        } finally {
+          inner.innerHTML = savedHtml;
+          Object.defineProperty(navigator, 'clipboard', { configurable: true, value: origClipboard });
+        }
+      });
+      assert(!res.missing, 'chat DOM missing .chat__messages or .chat__jump-btn');
+      assert(!res.noCopyBtn, 'fenced block did not render .code-block__copy');
+      assert(res.lang === 'markdown', `expected lang 'markdown', got ${JSON.stringify(res.lang)}`);
+      assert(res.copiedText === '# Heading\n- item 1', `copied wrong code text: ${JSON.stringify(res.copiedText)}`);
+      assert(res.btnLabelAfter === 'Copied', `expected button text 'Copied', got ${JSON.stringify(res.btnLabelAfter)}`);
+      assert(res.shownWhenUp === true, 'expected .chat__jump-btn visible when scrolled up');
+      assert(res.hiddenAfterClick === true, 'expected .chat__jump-btn hidden after clicking jump');
+      assert(res.distAfterClick <= 2, `expected scroll pinned to bottom, distance=${res.distAfterClick}`);
+    });
+
     // The claim is a property: no markdown spelling yields a live href or src
     // to a scheme outside the allowlist. marked emits `javascript:` hrefs
     // unfiltered, so a broken guard produces a page that renders and diffs
@@ -3144,6 +3202,8 @@ async function main() {
         await api('POST', `/v1/conversations/${conv.id}/messages`, { role: 'user', content: 'Say ok.' });
         await route(page, 'chat');
         await selectConv(page, conv);
+        await page.waitFor(() => document.querySelectorAll('.chat__messages .message--user').length >= 1,
+          'seeded user message rendered');
         await typeComposer(page, 'Reply with one word: ok');
         await clickSend(page);
         await page.waitFor(() => !document.querySelector('.message--streaming')

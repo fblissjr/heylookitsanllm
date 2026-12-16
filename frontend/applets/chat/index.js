@@ -30,7 +30,7 @@ import {
   wirePasteAttach, wireDropAttach, addFiles, priceStagedImages,
   clearPendingAttachments, currentVisionGeometry, currentBudgetTokens,
 } from './attachments.js';
-import { renderMessages, scrollMessages, cleanupActiveEditor, bindScrollIntent } from './thread.js';
+import { renderMessages, scrollMessages, cleanupActiveEditor, bindScrollIntent, bindCodeBlockCopy } from './thread.js';
 import {
   ABANDON, GENERATING_PREFIX, isGeneratingNote, isCold, abortStream,
   send, startStream, paintStream, stopStream,
@@ -445,13 +445,24 @@ function buildSkeleton(ctx) {
   s.messagesInner = createEl('div', { class: 'chat__messages-inner' });
   s.messagesEl = createEl('div', { class: 'chat__messages' }, [s.messagesInner]);
   ctx.onTeardown(bindScrollIntent(ctx));
+  ctx.onTeardown(bindCodeBlockCopy(ctx));
+
+  s.jumpBottomBtn = createEl('button', {
+    type: 'button',
+    class: 'btn btn--sm chat__jump-btn',
+    hidden: true,
+    'aria-label': 'Jump to latest message',
+  }, ['↓ Latest']);
+  s.jumpBottomBtn.addEventListener('click', () => scrollMessages(ctx, true));
 
   s.statusEl = createEl('div', { class: 'chat__status', role: 'status' });
   s.switchWarnEl = createEl('div', { class: 'chat__status chat__switch-host', role: 'status', hidden: true });
 
+  const isTouch = matchMedia('(hover: none)').matches;
   s.textarea = createEl('textarea', {
     rows: 1,
-    placeholder: matchMedia('(hover: none)').matches ? 'Message…' : 'Message… (Enter to send)',
+    enterkeyhint: isTouch ? 'enter' : 'send',
+    placeholder: isTouch ? 'Message…' : 'Message… (Enter to send)',
   });
   s.textarea.addEventListener('input', () => autoGrow(s.textarea));
   s.textarea.addEventListener('keydown', (e) => {
@@ -658,6 +669,7 @@ function buildSkeleton(ctx) {
     s.barEl,
     s.enginePanelEl,
     s.messagesEl,
+    createEl('div', { class: 'chat__jump-wrap' }, [s.jumpBottomBtn]),
     s.statusEl,
     s.switchWarnEl,
     s.attachStrip,

@@ -97,6 +97,20 @@ marked.use({
       if (safeUrl(token.href, SAFE_IMAGE_SCHEMES)) return false;
       return escapeHtml(token.text ?? '');
     },
+    code({ text, lang }) {
+      const rawLang = (lang || '').trim().split(/\s+/)[0] || '';
+      const safeLang = rawLang.replace(/[^A-Za-z0-9_+#.-]/g, '');
+      const cls = safeLang ? ` class="language-${escapeHtml(safeLang)}"` : '';
+      const label = `<span class="code-block__lang">${escapeHtml(safeLang)}</span>`;
+      return (
+        '<div class="code-block">'
+        + `<div class="code-block__head">${label}`
+        + '<button type="button" class="btn btn--sm btn--ghost code-block__copy" aria-label="Copy code">Copy</button>'
+        + '</div>'
+        + `<pre><code${cls}>${escapeHtml(text)}</code></pre>`
+        + '</div>'
+      );
+    },
   },
 });
 

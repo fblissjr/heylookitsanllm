@@ -221,6 +221,39 @@
       border-radius: var(--r-ctl);
       padding: 0.6rem var(--space-3);
       overflow-x: auto;
+      overscroll-behavior-x: contain;
+    }
+    .message-content .code-block {
+      margin: var(--space-2) 0;
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+    .message-content .code-block__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding: 0.2rem var(--space-2) 0.2rem var(--space-3);
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    .message-content .code-block__lang {
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .message-content .code-block__copy {
+      margin-left: auto;
+      font-size: var(--text-xs);
+    }
+    .message-content .code-block pre {
+      margin: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
     }
     .message-content blockquote {
       margin: var(--space-2) 0;
@@ -235,6 +268,7 @@
     .message-content table {
       display: block;
       overflow-x: auto;
+      overscroll-behavior-x: contain;
       max-width: 100%;
       border-collapse: collapse;
       margin: var(--space-2) 0;
@@ -285,6 +319,9 @@
       font-size: var(--text-xs);
     }
     @media (pointer: coarse), (hover: none) {
+      .thinking summary {
+        min-height: var(--ctrl-h-touch);
+      }
       .thinking__end {
         min-height: var(--ctrl-h-touch);
         padding: 0.25rem var(--space-2);
@@ -361,6 +398,30 @@
       color: inherit;
       border-radius: 3px;
       padding: 0 0.15em;
+    }
+
+    .chat__jump-wrap {
+      position: relative;
+      height: 0;
+      pointer-events: none;
+    }
+    .chat__jump-btn {
+      position: absolute;
+      left: 50%;
+      bottom: var(--space-3);
+      transform: translateX(-50%);
+      z-index: 2;
+      pointer-events: auto;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 2px 8px color-mix(in oklch, var(--ink) 12%, transparent);
+    }
+    @media (pointer: coarse), (hover: none) {
+      .chat__jump-btn {
+        min-height: var(--ctrl-h-touch);
+        padding-inline: var(--space-4);
+      }
     }
 
     .chat__status {

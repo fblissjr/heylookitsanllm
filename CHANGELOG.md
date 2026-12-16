@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.484] - 2026-12-16
+
+Add per-block Copy buttons + language headers on fenced code/markdown blocks, a floating Jump-to-bottom pill (`↓ Latest`), and mobile iOS 27.3 touch polish (`src/heylook_llm/__init__.py`, `frontend/{js/markdown.js,css/primitives.css,applets/chat/{chat.css,index.js,thread.js}}`, `tests/e2e/run.mjs`, `docs/project/CURRENT.md`).
+- **Fenced code/markdown block Copy (`frontend/js/markdown.js`, `frontend/applets/chat/{thread,index}.js`, `chat.css`, `primitives.css`):**
+  - Added a `code()` renderer in `markdown.js` wrapping fenced blocks in `.code-block` with a safe language header and `.code-block__copy` button (preserving `<pre><code>` markup and byte-identical `MarkdownStream` incremental rendering).
+  - Added delegated `bindCodeBlockCopy(ctx)` on `.chat__messages` using strict `navigator.clipboard.writeText`, 1.5s `Copied` feedback, 44px touch hit target (`@media (hover: none)`), and `overscroll-behavior-x: contain` on `.message-content pre` and `table`.
+- **Floating Jump-to-bottom pill & iOS touch polish (`frontend/applets/chat/{index,thread}.js`, `chat.css`, `primitives.css`):**
+  - Added floating `.chat__jump-btn` (`↓ Latest`) above the composer whenever scrolled > 180px above bottom, snapping back to the tail and re-engaging auto-follow on click.
+  - Added `touch-action: manipulation` on interactive controls in `primitives.css`, 44px touch height on `.thinking summary` (`chat.css`), and `enterkeyhint` (`enter` on touch / `send` on desktop) on the chat composer `<textarea>`.
+- **Verification:** Chrome CDP live E2E `cd tests/e2e && node run.mjs` **53/53 passed** (`0` page errors, including new fenced-block Copy + Jump-to-bottom check and 60-doc `MarkdownStream` incremental parity); JS unit `node --test tests/e2e/*.test.mjs` **71/71 passed**; CSS contrast + storage guard + frontend mounts pytest **97/97 passed**; `check_version_sync.py`, `guard_stable_channel.sh`, and docs/cap hygiene clean.
+
 ## [2.0.483] - 2026-12-16
 
 Reshape `docs/project/active/open-issues.md` around 4 core structural primitives and 7 risk-ordered tracks (rebased on `v2.0.482`), and land Tracks 1–2: SQLite transaction/schema atomicity, read-only model dirs for HTTP prefix snapshots, canonical provider error mapping, streaming stop-sequence/tool boundary fix, fail-closed image salt hashing, single-owner conversation `Run` lifecycle + validate-before-commit, shielded streaming cleanup, and atomic preset sync (`src/heylook_llm/{__init__,db,admin_api,preset_snapshots,busy_response,messages_api,conversation_generate_api,api,request_registry,preset_api,config}.py`, `src/heylook_llm/providers/{mlx_provider,common/prefix_cache,common/vlm_engine}.py`, `docs/api_contract.md`, `docs/project/{CURRENT,active/open-issues}.md`, `tests/unit/test_{db_transactions,provider_error_and_stop_tools,track2_api_and_db_atomicity,prefix_cache_snapshot,prefix_cache_and_b1_runner,vlm_engine}.py`).
