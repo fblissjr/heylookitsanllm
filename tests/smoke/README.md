@@ -2,7 +2,7 @@
 
 last updated: 2026-09-25
 
-The half of the v3 story the browser suite cannot see.
+The server half the browser suite cannot see.
 
 A browser check proves the client behaves; it says little about whether the
 server does, and the server-free render suite that once made this split sharp
@@ -39,7 +39,7 @@ provider "mlx"   ──┬──▶ mlx-vlm, text-only model   (mlx-text)
 provider "gguf"  ─────▶ llama-server subprocess    (gguf)
 ```
 
-Every MLX model runs on mlx-vlm's engine (plan W10; mlx-lm is gone), but a
+Every MLX model runs on the MLX engine (`mlx-lm` is gone), but a
 text model and a vision model still take different paths through heylook: the
 template path, media handling, the vision prefill. So "we covered mlx" is a
 claim about a config value, not about code, and this harness treats text and
@@ -60,7 +60,7 @@ Per engine: load + warm, a generation that streams and persists, **a run that
 survives the reader disconnecting**, and a stop that leaves the conversation
 idle. The vision arm sends an image.
 
-Plus the **same-feature-two-mechanisms** rows (plan Phase 3) — one feature with
+Plus the **same-feature-two-mechanisms** rows — one feature with
 two implementations split by engine, which is where reasoning from the provider
 Literal hides the second one:
 
@@ -134,17 +134,7 @@ Two checks replaced unit tests that could only see a fake (v2.0.168):
 
 ## Prompt reuse
 
-Each arm also checks prompt reuse across requests (plan W5, and W10's
-acceptance test): a repeated system prompt, a text follow-up, a text follow-up
-in an image conversation, and a turn that adds a new image. On MLX the last
-is a named known gap (the prefix cache keys a request's images as one hash;
-owner decision 2026-09-23), reported as skipped rather than passed. One relation everywhere, never a count:
-the follow-up reuses at least half of what the request before it sent. A fresh
-cache per request reuses nothing, and a template that re-renders a finished
-turn differently sends a checkpointed model back before the history; both fail
-it. A request the engine reports as `ineligible` is reported as a known gap, not
-as a pass or a failure; the MLX engine (v2.0.86+) never reports one. The
-new-image turn's known gap keys on the engine's own cause, `new_image_set`.
+Each arm also checks prompt reuse across requests: a repeated system prompt, a text follow-up, a text follow-up in an image conversation, and a turn that adds a new image. On MLX, prefix-scoped media salting (`PrefixMediaSalt`) lets a turn adding a new image reuse the shared prefix up to the new image rather than invalidating the whole cache. One relation everywhere, never a count: the follow-up reuses at least half of what the request before it sent. A fresh cache per request reuses nothing, and a template that re-renders a finished turn differently sends a checkpointed model back before the history; both fail it. A request the engine reports as `ineligible` is reported as a known gap, not as a pass or a failure; the MLX engine never reports one.
 
 ## Fixtures
 
@@ -161,7 +151,7 @@ trading away.
 
 Not a behavior eval. It asserts that each engine *runs and persists*, never
 that an answer is good — vision correctness, thinking splits and stop
-discipline belong to `tests/eval/`. Not part of `/test-suite` either: it needs
+discipline belong to `tests/eval/`. Not part of the unit/contract pytest suite either: it needs
 a running server, real weights and Metal.
 
 ## Embedding operation

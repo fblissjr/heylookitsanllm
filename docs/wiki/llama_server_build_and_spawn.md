@@ -302,7 +302,7 @@ flowchart TD
 
 A template can therefore change with no `heylook.toml` change at all — dropping a file beside the weights is enough — which is why the spawn log names the winning rung, and why any measurement that varies by prompt format must establish which template each arm ran against.
 
-The log names the **rung**, not the file's provenance. A hand-placed `chat_template.jinja` is indistinguishable from a publisher's sidecar, so it wins the sidecar rung silently. The [audit](../testing/gguf_runtime_audit_2026-09-23.md) §10 records exactly that: a hand-written sidecar whose comment lines leaked whitespace made every turn's history render differently from how it was generated, which cost that model its multi-turn prompt cache (§4.6) until the fixed body was moved into the operator override. Hand edits belong in `chat_template.heylook.jinja`, which survives a re-download and shows as an override. Showing every copy's provenance and linting templates for prefix stability is the plan's W3.
+The log names the **rung**, not the file's provenance. A hand-placed `chat_template.jinja` is indistinguishable from a publisher's sidecar, so it wins the sidecar rung silently. Hand edits belong in `chat_template.heylook.jinja`, which survives a re-download and shows as an override with `engine.template.prefix_stable` and provenance reported on `/v1/models`.
 
 - **Publisher Discrepancies**: Qwen3.8-27B illustrates why this ladder matters. `ggml-org` quants embed the official template, which raises a Jinja error (HTTP 500) when multiple system messages are present; `unsloth` quants embed a patched template that merges leading system messages. An override or sidecar gives full control over these behavioural differences.
 
@@ -331,15 +331,7 @@ A drafter never costs a model its load: at spawn, if the model fits in live recl
 
 Nor does a drafter the build cannot load: if llama-server exits while loading with one set, the spawn is retried once without it, and the pair is remembered for the life of the process. Discovery pairs by what a model ships, and a publisher can ship a drafter ahead of llama.cpp's support for it (a split-out MTP head with no embeddings of its own is the case seen).
 
-Whether it pays on a given model is still unmeasured here, and the measurement discipline below is how to find out:
-
-- On the one case examined most carefully -- a dense gemma-4 MTP model at vendor sampling, realistic context, matched warm cache and a long generation -- spec on versus off was **a wash**, indistinguishable from noise. Every larger effect seen alongside it dissolved once one more variable was controlled: an apparent tuning win was a greedy artifact, an apparent cost was a short-generation artifact, an apparent context effect was a prompt-cache ordering mistake, and a "broken drafter" was refuted by the drafter's own output.
-- **The mechanism is not understood.** Draft volumes collapse as context grows, and no explanation for that has been established here. Attributing the wash to memory-bus contention would be a guess.
-- **Tuning Interactions**: `spec_draft_n_max` and `spec_draft_p_min` interact, and the interaction inverts -- a one-dimensional `n_max` sweep finds a different and *wrong* optimum. Tune them together or not at all. There is no defensible global default: `p_min` values that help one model family cost throughput on another at every value tested.
-- **Checking it yourself**: never at temp 0 -- greedy acceptance is exact argmax matching, while temp > 0 is rejection sampling, a different regime rather than a quieter one. Match prompt length, generation length, seed, sampling, **which binary**, and prompt-cache state across arms; an unmatched cache produced a large phantom that survived repeats and looked exactly like a finding. Short prompts and short generations mislead about *ranking*, not just magnitude.
-- **LoRA Warning**: In `llama.cpp`, `common_set_adapter_lora` has one call site in `tools/server` and applies to `ctx_tgt` only, so the drafter proposes the *base* distribution while the target generates the *adapted* one. This is structural -- no adapter escapes it. Magnitude unknown. `--spec-type` is a spawn flag while `lora` is per-request, so one process cannot suit both kinds of traffic.
-
-Conditions, history and the underlying figures live in `internal/research/` and in `GGUFModelConfig`'s own field comments; they are deliberately not reproduced here, because every number that has been quoted for this subsystem later needed a condition attached to stay true.
+Measurement discipline and cross-family speculative observations live in [performance_optimizations.md §3.5](./performance_optimizations.md#35-speculative-decoding-mechanics--observations). Note that in `llama.cpp`, `common_set_adapter_lora` applies to `ctx_tgt` only, so a LoRA erodes speculative acceptance.
 
 #### Drafter Packaging
 Read the GGUF rather than trusting vendor documentation -- publishers currently state the opposite of what their own files contain. gemma-4 12B ships a **sidecar** `mtp-gemma-4-12B-it.gguf` with no `nextn` tensors in the main file; Qwen3.6-27B has `blk.64.nextn.*` **embedded** and no sidecar. The importer finds both kinds itself (see 5.2), because llama.cpp's own `-hf` sibling discovery does not work for local files.
@@ -375,7 +367,7 @@ Memory & Engine Controls:
 3. **Idle Hibernation (`--sleep-idle-seconds`)**:
    - Tells `llama-server` to unload model weights and KV memory from RAM after an idle period while keeping the process running.
    - Waking from hibernation is significantly faster than a full process restart.
-   - Not to be confused with Metal's **residency keep-alive**, a heartbeat inside llama.cpp that keeps the model's buffers resident and stops after a period without GPU work. Neither heylook setting controls it; the [audit](../testing/gguf_runtime_audit_2026-09-23.md) §8 has what lapsing costs, and the plan's W9 exposes it only if that cost proves real.
+   - Distinct from Metal's **residency keep-alive** (`GGML_METAL_RESIDENCY_KEEP_ALIVE_S`), which heylook sets on every spawn to keep weights resident for the process lifetime until heylook's own idle unload ends it (§4.1).
 4. **Prompt Cache Budget (`-cram`, `cache_ram_mb`)**:
    - Caps host RAM for the prompt cache described in §4.6. `-1` is unlimited and `0` disables it; when unset, [the auto prompt-cache sizer](../../src/heylook_llm/providers/llama_server_provider.py) scales it at spawn from live working-set headroom up to the provider's cap when headroom clears [the thin-headroom threshold](../../src/heylook_llm/ram_fit.py), else inherits llama-server's own default.
    - An entry is the slot's whole state, context checkpoints included, and an entry larger than the budget is **skipped, not stored** -- logged only as a warning at a level heylook discards by default. The budget is host RAM, not Metal working set.

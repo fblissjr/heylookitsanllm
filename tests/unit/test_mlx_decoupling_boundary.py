@@ -114,3 +114,27 @@ def test_no_default_false_perf_env_flags_in_providers_common() -> None:
         "(either promote to default=True after perf_ab or delete): "
         + ", ".join(offenders)
     )
+
+
+@pytest.mark.unit
+def test_scripts_do_not_import_mlx_vlm_generate_common() -> None:
+    """In-process probe/benchmark scripts must use heylook's owned mlx_stream, not mlx_vlm.generate.common."""
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    offenders: list[str] = []
+    for name in ("_inproc.py", "perf_ab.py", "vlm_parity_probe.py"):
+        path = scripts_dir / name
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "mlx_vlm.generate.common" or alias.name.startswith("mlx_vlm.generate.common."):
+                        offenders.append(f"scripts/{name}:{node.lineno} (import {alias.name})")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "mlx_vlm.generate.common" or mod.startswith("mlx_vlm.generate.common."):
+                    offenders.append(f"scripts/{name}:{node.lineno} (from {mod} import ...)")
+    assert not offenders, (
+        "Direct imports from mlx_vlm.generate.common found in scripts "
+        "(use heylook_llm.providers.common.mlx_stream instead): "
+        + ", ".join(offenders)
+    )

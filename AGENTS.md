@@ -7,9 +7,7 @@ only while editing one area live in .claude/rules/ (table below) and load when a
 matching file is read. The why and the incident history behind every rule is
 docs/architecture/sharp_edges.md. -->
 
-Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_llm/`) with two providers,
-MLX (mlx-vlm, text and vision) and gguf (one llama-server subprocess per loaded
-model), and a vanilla-JS frontend (`frontend/`, served at `/`).
+Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_llm/`) with MLX (`b1_runner` over `mlx-vlm` model code, text/vision/embeddings), gguf (one `llama-server` subprocess per loaded model), and isolated non-evicting `mlx-audio` (STT/TTS) and `coreai-ane` (`heylook-coreai-worker`) pools, plus a vanilla-JS v4 applet frontend (`frontend/`, served at `/`).
 
 ## Where to look first
 
@@ -71,13 +69,14 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
   - the MLX vision path: `scripts/vlm_parity_probe.py`;
   - frontend: `tests/e2e/run.mjs`, plus a new check there when the change has a behaviour to hold (the suite is small; `tests/e2e/README.md` lists what the removed suites covered and is not yet ported);
   - streaming or latency, live: a fast model, `Qwen3.5-0.8B-MLX-8bit` by default (a slow dense model looks like a delivery bug).
-- Release standard (not a CI gate): a release touching provider, loader, template or lifecycle code runs `tests/smoke/` green on all three arms (mlx-text, mlx-vision, gguf) and names any uncovered arm in the changelog. It also runs `scripts/vendor_frontend.py --check` and names the answer, and names any unmet Phase 3 precondition (thinking depth on both MLX arms needs the depth-capable models `tests/smoke/README.md` names pinned).
+- Release standard (not a CI gate): a release touching provider, loader, template or lifecycle code runs `tests/smoke/` green on all three chat arms (mlx-text, mlx-vision, gguf) plus `audio` when touched, names any uncovered arm in the changelog, runs `scripts/vendor_frontend.py --check`, and notes thinking-depth coverage on MLX arms when depth-capable models are not pinned.
 
 ## Repo rules
 
 - Derive, never hand-copy. A hand-copied constant list is a defect with a delay. When you add a field to a cascade, grep for any tuple, set or frozenset that enumerates its siblings and derive from it (`X = SHARED_TUPLE + ("extra",)`).
 - **Never materialize fallback constants before the single terminal resolver.** Intermediate layers (forms, `SettingsBag`, presets, config loaders) store `None`/`null` or omit unset keys so a hardcoded fallback can never silently override vendor or model defaults.
 - **Canonical Homes** (import or derive from here — never write a second copy):
+  - MLX upstream adapter boundary → `src/heylook_llm/providers/common/mlx_vlm_adapter.py` (AST-enforced by `tests/unit/test_mlx_decoupling_boundary.py`)
   - Sampler fields, bounds, capability gates, `depends_on` → `src/heylook_llm/config.py` (`ChatRequest` `json_schema_extra`)
   - Sampling cascade, sources & per-turn receipts → `src/heylook_llm/samplers.py` (`resolve_effective_sampling_trace`)
   - Preset compilation & model fitting → `src/heylook_llm/preset_api.py` (`compose_preset_layers` → `fit_composed_to_model` → `to_messages_payload`)

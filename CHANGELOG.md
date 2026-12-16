@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.481] - 2026-12-16
+
+Purge stale agent rules, status docs, and retired v3 documentation, fix active contradictions across API/wiki/`sharp_edges.md`, and tighten automated doc-size, markdown-anchor, and MLX decoupling boundary guards (`src/heylook_llm/__init__.py`, `AGENTS.md`, `.claude/rules/*.md`, `docs/**`, `README.md`, `scripts/README.md`, `tests/{README,smoke/README,eval/README}.md`, `tests/unit/test_{status_doc_size,docs_hygiene,rule_paths,mlx_decoupling_boundary}.py`).
+- **Retired v3 guide & status doc purge (`docs/`):**
+  - Deleted retired `docs/frontend_v3_user_guide.md` and updated incoming references in `README.md`, `docs/README.md`, and `docs/sampling_and_steering_recipes.md`.
+  - Purged `docs/project/CURRENT.md` (`21.1 KB` -> `~3.8 KB`), `docs/project/TODO.md` (`6.6 KB` -> `1.0 KB`, 3 active items), and `docs/project/BACKLOG.md` (`22.2 KB` -> `5.5 KB`).
+- **Agent rules & context reduction (`AGENTS.md`, `.claude/rules/*.md`):**
+  - Updated `AGENTS.md` (added `mlx_vlm_adapter.py` to Canonical Homes, noted isolated audio/CoreAI pools, removed orphaned precondition) and de-bloated `.claude/rules/{mlx,frontend,gguf,engine-contract,api-and-store,tests}.md` (`81.2 KB` -> `35.7 KB`; combined session-start + all rules context `109.0 KB` -> `~40.5 KB`, `−63%`), narrowing `engine-contract.md` globs off `frontend/applets/chat/**` and resolving active contradictions in `mlx.md` and `tests.md`.
+- **Contradiction fixes across docs, wiki, and `sharp_edges.md`:**
+  - Fixed active contradictions in `docs/api_contract.md`, `docs/wiki/{providers_architecture,performance_optimizations,llama_server_build_and_spawn,distributed_inference}.md`, `docs/loops.md`, `scripts/README.md`, `tests/{README,smoke/README,eval/README}.md`, and `docs/architecture/sharp_edges.md` (broken ToC anchors, `reuse_mode` `"uncached"`, `PrefixMediaSalt`, dead `HEYLOOK_B1_RUNNER=0` rule, and concise tombstones for retired subsystems while preserving all live incident rationales).
+- **Tightened automated hygiene guards (`tests/unit/`):**
+  - `tests/unit/test_status_doc_size.py`: tightened `CURRENT.md` and `TODO.md` caps to `8,000` bytes each, and added `10,000`-byte per-rule and `50,000`-byte aggregate caps on `.claude/rules/*.md`.
+  - `tests/unit/test_docs_hygiene.py`: added `test_no_broken_markdown_anchors` validating same-file (`#slug`) and cross-file (`file.md#slug`) heading anchors across all tracked markdown files.
+  - `tests/unit/test_mlx_decoupling_boundary.py`: added `test_scripts_do_not_import_mlx_vlm_generate_common` guarding `scripts/{_inproc,perf_ab,vlm_parity_probe}.py`; updated `tests/unit/test_rule_paths.py` comment (`models.toml` -> `heylook.toml`).
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,456/2,456 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`133/133`), `ruff check --select F821 src/ tests/ scripts/` (`0` errors), `check_version_sync.py`, `guard_stable_channel.sh`, and docs/anchor/rule-cap hygiene (`29/29`) clean.
+
 ## [2.0.480] - 2026-12-16
 
 Harden frontend unit and Chrome CDP tests, retire `docs/project/active/frontend-polish.md` (`FB-01` confirmed fixed), migrate remaining script `generation_stream` imports to `mlx_stream`, fix `chain_probe.py` teardown and `vlm_parity_probe.py` prompt capture, and certify live 4-arm smoke, eval, parity, and `prefill_step_size` sweeps (`src/heylook_llm/__init__.py`, `scripts/{_inproc,perf_ab,vlm_parity_probe,chain_probe}.py`, `tests/e2e/**`, `docs/project/{CURRENT,TODO}.md`).

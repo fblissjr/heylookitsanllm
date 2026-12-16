@@ -4,7 +4,7 @@ Last updated: 2026-12-12
 
 Practical reference for choosing sampler settings, thinking controls, contrastive decoding knobs, and activation steering across scenarios and model families in `heylookitsanllm`.
 
-- For how the Web UI manages conversations, drafts, and preset provenance, see [frontend_v3_user_guide.md](./frontend_v3_user_guide.md).
+- For how the Web UI manages conversations, drafts, and preset provenance, see [wiki/frontend/README.md](./wiki/frontend/README.md) and [../PRODUCT.md](../PRODUCT.md).
 - For backend/frontend subsystem internals, see [wiki/providers_architecture.md](./wiki/providers_architecture.md) and [wiki/frontend_core.md](./wiki/frontend_core.md).
 
 ---

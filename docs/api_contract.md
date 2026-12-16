@@ -219,10 +219,8 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   drop. It was a per-BROWSER display pref that decided what the conversation
   store PERSISTED, so the same conversation continued from two devices
   accumulated rows of two kinds with nothing on the row recording which was
-  which. Declared specials are now always stripped. The design a correct
-  version would take — store unstripped, strip at READ so the choice applies
-  to replies that already exist — is in `docs/project/TODO.md` with its three
-  traps; it was deferred, not rejected.
+  which. Declared specials are now always stripped (a future read-time strip
+  design was deferred rather than built).
 - **Anthropic conformance (v1.79.39-40):** media blocks accept Anthropic's
   NESTED `source` object (`{type:"image",source:{type:"base64",media_type,data}}`)
   as well as the original flat `source_type` form -- the flat one was the only
@@ -616,7 +614,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   heylook's auto rule or llama-server's default (v2.0.207: when `cache_ram_mb` is unset,
   `ram_budget_mib` is `unknown` until load and then `observed` from `_auto_cache_ram_mb()`,
   which sizes `-cram` up to 32768 MiB from live working-set headroom; `checkpoint_min_spacing`
-  auto-resolves to 256 on recurrent and sliding-window models). MLX (v2.0.86, mlx-vlm's prefix cache):
+  auto-resolves to 256 on recurrent and sliding-window models). MLX (heylook's `b1_runner` CoW `PrefixCacheStore`):
   `reuse`, `reuse_mode` (`cow_prefix`, `cow_prefix_recurrent`, or `uncached` when a model uses an unsupported cache class),
   `image_reuse` (true when `PrefixCacheStore` is active), `checkpoint_interval`,
   `checkpoint_captures` (near-end, coarse interior, and system-prompt snapshots one request
@@ -634,7 +632,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   (the drafter's config.json `model_type`), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
   `kind == "mtp"` (since v2.0.250) and `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
-  thinking budget drafts (since v2.0.223); structured output, logit bias, and prompts exceeding `draft_max_context` run undrafted and carry no
+  thinking budget drafts (since v2.0.223); `layer_contrast`, `loop_contrast`, and prompts exceeding `draft_max_context` run undrafted and carry no
   `performance.speculative`. Unsupported drafters fail closed at model load (`drafter_skipped`).
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
   masked-diffusion checkpoint), `request_fields` (the request fields that engine path
@@ -644,7 +642,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
   diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and
-  `reasoning_effort` only (`mlx_provider.DIFFUSION_REQUEST_FIELDS`), and v3's sampler panel
+  `reasoning_effort` only (`mlx_provider.DIFFUSION_REQUEST_FIELDS`), and the sampler panel
   hides every other control for it.
 - `thinking.budget` (v2.0.147): `{enforced, reason}` for a model with a thinking switch,
   else null. MLX `enforced` is heylook's own marker check (the same one behind the
@@ -652,7 +650,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   end tags per request with its own chat parser and exposes no static answer, so the
   panel's budget row says the cap may not be enforced.
 - `vision` (v2.0.347): derived vision capability and patch-grid geometry on served vision models (null elsewhere): `{supports_system_media, supports_video, patch_align_px, min_pixels, max_pixels, native_grid_px, temporal_patch_size, max_soft_tokens}`. Derived statically from MLX preprocessor/config files or GGUF `mmproj` `clip.vision.*` keys plus the runtime template probe (`template_supports_system_media`), matching the `"system_media"` entry in `capabilities`.
-- `image` is an explicit null until W4 reports it.
+- `image` is an explicit null (reserved placeholder; image cost is served via `POST /v1/models/{id}/image-plan` and `engine.vision`).
 - No absolute path appears anywhere in `engine` (LAN clients read `/v1/models`); paths
   are basenames. The admin row's `config` still carries full paths.
 - Checked through both routes by `tests/contract/test_engine_contract.py`.

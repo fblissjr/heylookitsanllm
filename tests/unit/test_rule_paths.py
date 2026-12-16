@@ -29,7 +29,7 @@ def _expand(pattern: str) -> list[str]:
 
 
 def _ignored(path: str) -> bool:
-    # A gitignored local file (models.toml) is absent from a fresh clone by design.
+    # A gitignored local file (heylook.toml) is absent from a fresh clone by design.
     return subprocess.run(["git", "check-ignore", "-q", path], cwd=ROOT).returncode == 0
 
 

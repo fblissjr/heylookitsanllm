@@ -15,14 +15,14 @@ Generalizes two ad-hoc debugging scripts
 (`full_matrix.py`, `repro_multiimage.py`) that used to get rewritten from
 scratch every time someone needed to re-check this stuff.
 
-**NOT part of `/test-suite`.** It needs a real, already-running server with a
+**NOT part of the unit/contract pytest suite.** It needs a real, already-running server with a
 real model doing real inference (Metal/GPU-gated, slow). This tool NEVER
 spawns a server itself -- point `--server` at an already-running `heylookllm`
 instance. Models load on-demand via the server's own router; there is no
 separate preload step.
 
 This is the behavior-regression analogue of the browser E2E harness in
-`tests/e2e/` (also opt-in, also not wired into `/test-suite`) -- same idea,
+`tests/e2e/` (also opt-in, also separate from unit/contract pytest) -- same idea,
 different failure mode: E2E watches the UI, this watches what the model
 actually says.
 
@@ -87,7 +87,7 @@ the exception text.
 ## lifecycle.py -- generation lifecycle, not model behavior
 
 Sibling script, same cost profile (opt-in, points at an already-running
-server, never spawns one, not in `/test-suite`), different kind: `run.py`
+server, never spawns one, separate from unit/contract pytest), different kind: `run.py`
 judges what the model *says*, `lifecycle.py` asserts the plumbing around it.
 
 ```bash

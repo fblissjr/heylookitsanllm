@@ -4,7 +4,7 @@ last updated: 2026-09-23
 
 ## Overview
 
-Backend tests for the heylookitsanllm API server. v3 frontend coverage is the browser E2E harness in `tests/e2e/` (opt-in, unsandboxed).
+Backend tests for the heylookitsanllm API server. Frontend coverage is the browser E2E harness in `tests/e2e/` (opt-in, unsandboxed).
 
 ## Organization
 
@@ -63,8 +63,8 @@ API contract tests using FastAPI TestClient with mocked router/service. No real 
 ## Related
 
 - `tests/smoke/` -- live smoke per engine arm; never spawns a server. See `tests/smoke/README.md`.
-- `tests/e2e/` -- v3 browser checks (system Chrome over the DevTools protocol, no dependencies; opt-in, unsandboxed)
+- `tests/e2e/` -- browser checks (system Chrome over the DevTools protocol, no dependencies; opt-in, unsandboxed)
 - `tests/eval/` -- LLM behavior-eval harness (chat-template/thinking-parser/stop-token/
-  vision-budget regressions; needs a running server, opt-in, not wired into `/test-suite`).
+  vision-budget regressions; needs a running server, opt-in, separate from unit/contract pytest).
   See `tests/eval/README.md`.
 - `docs/api_contract.md` -- the backend API contract

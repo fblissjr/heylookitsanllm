@@ -28,6 +28,8 @@ CURRENT_MD = (PROJECT_DIR / "CURRENT.md").resolve()
 _FENCED_RE = re.compile(r"(```.*?```|~~~.*?~~~)", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.M)
+_HTML_ANCHOR_RE = re.compile(r'<a\s+[^>]*(?:id|name)=["\']([^"\']+)["\']', re.I)
 _EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "file://", "javascript:")
 
 
@@ -70,6 +72,56 @@ def _iter_relative_links(md_path: Path):
         yield raw, (md_path.parent / target).resolve()
 
 
+def _slugify_heading(heading: str) -> str:
+    # GitHub-compatible heading anchor slugifier.
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("`", "").strip().lower()
+    text = re.sub(r"[^\w\s-]", "", text)
+    text = re.sub(r"\s", "-", text)
+    return text
+
+
+def _markdown_anchors(md_path: Path) -> set[str]:
+    text = md_path.read_text(encoding="utf-8", errors="replace")
+    cleaned = _FENCED_RE.sub("", text)
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    for match in _HEADING_RE.finditer(cleaned):
+        base = _slugify_heading(match.group(1))
+        if not base:
+            continue
+        idx = counts.get(base, 0)
+        counts[base] = idx + 1
+        anchors.add(base if idx == 0 else f"{base}-{idx}")
+    for match in _HTML_ANCHOR_RE.finditer(cleaned):
+        anchors.add(match.group(1).strip().lower())
+    return anchors
+
+
+def _iter_anchor_links(md_path: Path):
+    text = md_path.read_text(encoding="utf-8", errors="replace")
+    cleaned = _FENCED_RE.sub("", text)
+    cleaned = _INLINE_CODE_RE.sub("", cleaned)
+    for match in _LINK_RE.finditer(cleaned):
+        raw = match.group(1).strip()
+        if not raw or raw.startswith(_EXTERNAL_PREFIXES) or "#" not in raw:
+            continue
+        target_part, anchor = raw.split("#", 1)
+        anchor = anchor.split()[0].strip("<>").lower()
+        if not anchor:
+            continue
+        if not target_part:
+            yield raw, md_path, anchor
+        else:
+            target = target_part.split()[0].strip("<>")
+            if target.startswith("/"):
+                continue
+            resolved = (md_path.parent / target).resolve()
+            if resolved.is_file() and resolved.suffix.lower() == ".md":
+                yield raw, resolved, anchor
+
+
 @pytest.mark.unit
 def test_no_broken_relative_markdown_links():
     broken: list[tuple[str, str]] = []
@@ -79,6 +131,20 @@ def test_no_broken_relative_markdown_links():
             if not resolved.exists():
                 broken.append((rel, raw))
     assert not broken, f"Broken relative markdown links found: {broken}"
+
+
+@pytest.mark.unit
+def test_no_broken_markdown_anchors():
+    anchor_cache: dict[Path, set[str]] = {}
+    broken: list[tuple[str, str]] = []
+    for md_path in _tracked_markdown_files():
+        rel = str(md_path.relative_to(ROOT))
+        for raw, target_md, anchor in _iter_anchor_links(md_path):
+            if target_md not in anchor_cache:
+                anchor_cache[target_md] = _markdown_anchors(target_md)
+            if anchor not in anchor_cache[target_md]:
+                broken.append((rel, raw))
+    assert not broken, f"Broken markdown #anchor links found: {broken}"
 
 
 @pytest.mark.unit

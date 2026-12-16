@@ -1,6 +1,6 @@
 # Hey Look, It's an LLM
 
-Last updated: 2026-12-13
+Last updated: 2026-12-16
 
 <p align="center">
   <a href="assets/heylookitsanllm.jpeg">
@@ -16,7 +16,7 @@ Local multimodal LLM inference server, web UI, and CLI for Apple Silicon. Runs M
 
 ## What It Does
 
-- **One inference wire**: Anthropic Messages-conformant `/v1/messages` with typed content blocks (`text`, `image`, `thinking`, `tool_use`/`tool_result`), Anthropic `tools`/`tool_choice`, structured output, and SSE streaming across both MLX and GGUF; `/v1/models` exposes discovery and live engine/cache/speculative facts.
+- **One inference wire**: Anthropic Messages-conformant `/v1/messages` with typed content blocks (`text`, `image`, `thinking`, `tool_use`/`tool_result`), Anthropic `tools`/`tool_choice`, and SSE streaming across both MLX and GGUF; `/v1/models` exposes discovery and live engine/cache/speculative facts.
 - **Two LLM engines**:
   - **MLX** (`mlx-vlm`, in-process): text and vision models, single-row `b1_runner` with copy-on-write prefix caching, MTP and `DFlash`/`DFlash2` speculative drafting with lossless block verification, `layer_contrast` (DoLa) and `loop_contrast` (LoopCD), per-request stateless `seed`, and preloaded KV prefix snapshots / self-study Cartridges.
   - **GGUF** (`llama.cpp` `llama-server`, one managed subprocess per loaded model): text, vision (`mmproj`), audio clip input, speculative/MTP sidecars, and `ggml-rpc` multi-Mac tensor split.
@@ -78,7 +78,7 @@ Interactive OpenAPI docs at `http://localhost:8000/docs`; live schema at `/opena
 
 | Route Group | Purpose |
 | :--- | :--- |
-| `POST /v1/messages` | Stateless inference (text, image, thinking, tools, structured output, streaming) |
+| `POST /v1/messages` | Stateless inference (text, image, thinking, tools, streaming) |
 | `/v1/conversations/*`, `POST /v1/conversations/{id}/generate` | Server-owned chat persistence, branching/truncation, streaming generation, and live `reasoning-end` |
 | `/v1/presets/*`, `POST /v1/presets/{sync,resolve}`, `POST /v1/cache/warm` | Preset CRUD, rename-safe manifest sync, static capability-filtered resolution, and KV prefix warming |
 | `POST /v1/embeddings` | Ordered multimodal text, image, audio, and windowed video embeddings |
@@ -128,7 +128,7 @@ uv run scripts/build_mlx.py --status            # active MLX / mlx-vlm overlay v
 - [**Engineering Wiki**](./docs/wiki/README.md) — end-to-end architecture, backend, frontend, providers, `llama-server` deep dive, performance, and distributed multi-Mac guides.
 - [**API Integration Guide**](./docs/api_integration.md) — wiring external clients to `/v1/messages`, `/v1/embeddings`, and `/v1/audio/*`.
 - [**Sampling, Thinking & Steering Recipes**](./docs/sampling_and_steering_recipes.md) — sampler cascade, presets, thinking caps, DoLa/LoopCD, and per-model notes.
-- [**Web UI User Guide**](./docs/frontend_v3_user_guide.md) & [**Loom Guide**](./docs/loom.md) — how the browser surfaces work.
+- [**Product & UI Overview**](./PRODUCT.md), [**Frontend Wiki**](./docs/wiki/frontend/README.md) & [**Loom Guide**](./docs/loom.md) — how the browser surfaces work.
 - [**Scripts Reference**](./scripts/README.md) — onboarding, engine builds, profiling, A/B benchmarking, and ANE export tools.
 - [**Vision**](./VISION.md) & [**Full Docs Index**](./docs/README.md) — project principles and complete document catalog.
 

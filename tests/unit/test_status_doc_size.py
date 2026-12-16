@@ -13,9 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 CAPS = {
-    "docs/project/CURRENT.md": 25_000,
-    "docs/project/TODO.md": 50_000,
+    "docs/project/CURRENT.md": 8_000,
+    "docs/project/TODO.md": 8_000,
 }
+
+RULE_MAX_BYTES = 10_000
+RULES_TOTAL_MAX_BYTES = 50_000
+RULES_DIR = ROOT / ".claude" / "rules"
 
 WHERE_HISTORY_GOES = (
     "Move finished history out instead of raising the cap: old TODO sections to "
@@ -30,3 +34,22 @@ WHERE_HISTORY_GOES = (
 def test_session_start_status_doc_stays_under_cap(rel, cap):
     size = (ROOT / rel).stat().st_size
     assert size <= cap, f"{rel} is {size} bytes, over its {cap}-byte cap. {WHERE_HISTORY_GOES}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rule", sorted(RULES_DIR.glob("*.md")), ids=lambda p: p.name)
+def test_rule_file_stays_under_cap(rule):
+    size = rule.stat().st_size
+    assert size <= RULE_MAX_BYTES, (
+        f".claude/rules/{rule.name} is {size} bytes, over its {RULE_MAX_BYTES}-byte cap. "
+        "Keep rules terse and link rationales to docs/architecture/sharp_edges.md."
+    )
+
+
+@pytest.mark.unit
+def test_rules_total_stays_under_cap():
+    total = sum(p.stat().st_size for p in RULES_DIR.glob("*.md"))
+    assert total <= RULES_TOTAL_MAX_BYTES, (
+        f".claude/rules/*.md total is {total} bytes, over the {RULES_TOTAL_MAX_BYTES}-byte aggregate cap. "
+        "Move incident stories to docs/architecture/sharp_edges.md instead of growing rule files."
+    )

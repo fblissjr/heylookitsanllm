@@ -29,7 +29,7 @@ to it, so the headings stay stable as anchors.
   [client URLs](#client-urls-are-dialed-at-the-address-that-was-checked-v20391),
   [login throttle](#login-throttle-behind-a-same-host-proxy-v20391),
   [Messages conformance](#messages-wire-conformance), [cancellation](#cancellation),
-  [DuckDB store](#duckdb-store), [observability](#observability)
+  [SQLite WAL store](#sqlite-wal-store-formerly-duckdb), [observability](#observability)
 - Frontend: [static serving](#static-serving-no-fallback-no-catch-all),
   [generation lifecycle](#generation-lifecycle-and-stream-identity),
   [mirror and resume](#store-mirror-and-resume), [attachments](#attachments-and-paste),
@@ -49,7 +49,7 @@ to it, so the headings stay stable as anchors.
   [template ladders](#template-ladders), [latency checks](#streaming-latency-checks),
   [MTP rejection sampling and rotating cache](#mtp-rejection-sampling-and-rotating-cache),
   [Qwen4 verify](#qwen4-hyper-connection-verify),
-  [MLX activation & CoT steering hooks](#mlx-activation--cot-steering-hooks-cot_thermostatpy-v20308),
+  [MLX activation & CoT steering hooks (retired)](#mlx-activation--cot-steering-hooks-retired),
   [counted gated work](#gated-work-outside-generate-is-counted-too-v20391)
 - Repo conventions: [hand-copied lists](#hand-copied-constant-lists),
   [enforced rules](#enforced-rules-and-the-claude-allowlist), [docs layout](#docs-layout),
@@ -1038,34 +1038,9 @@ in `docs/api_integration.md`; that list is hand-maintained and has been wrong.
 Asymmetry: the `/v1/conversations` store accepts only the nested `source`, so
 nested is the spelling that works on every surface.
 
-### Constrained decoding (owner ruling, 2026-08-30)
+### Constrained decoding (retired, owner ruling 2026-08-30 / v2.0.478)
 
-A consuming client asked for grammar-constrained decoding, with a table of
-shape failures. The owner decided against it as a general feature:
-constrained decoding makes output quality worse in general, so this is not a
-feature the server wants ("not 'not yet', and not a sizing question"). The
-reporter withdrew the ask the same day, and their reasoning is why this is
-recorded rather than deleted: they had optimised for schema conformance
-because it was the axis they had numbers for, while their app's first
-invariant was prose quality, and most of the shape failures were fixed in the
-prompt (an unstated precondition let the model invent a citation).
-
-The one form both sides left open was opt-in, per request and per model
-capability, for jobs where prose quality does not matter (extraction,
-classification), with ordinary generation left unconstrained. That is the
-shape `response_format` on `/v1/messages` was built in (2026-09-25, on the
-owner's list): a request that does not ask is never constrained. Keep it that
-way; a server-wide or default grammar reopens this ruling. (The full original
-entry, with the reporter's words, is in the local archive of the 2026-09-25
-TODO triage.)
-
-On gguf the schema goes to llama-server as OpenAI's `response_format`, never
-as its top-level `json_schema` (v2.0.181). Both reach the chat template's
-reasoning-aware grammar, but a top-level `json_schema` is also compiled into a
-plain grammar (`tools/server/server-schema.cpp`) that clashes with it. Found by
-the 2026-09-27 live pass: on a PEG-parsed template (Muse-Glimmer) every
-structured request failed with "Failed to initialize samplers", while the same
-schema as `response_format` returned the constrained object.
+Grammar-constrained decoding was rejected as a general server feature on 2026-08-30 (prose quality invariant); an opt-in `response_format` path was briefly carried (v2.0.181) and retired in v2.0.478 alongside structured-output schemas. Keep ordinary generation unconstrained.
 
 ### Cancellation
 
@@ -1225,7 +1200,7 @@ wrong blocks a send that should have worked.
 ### Store mirror and resume
 
 Chat takes image (and gguf audio) input and renders image content blocks out
-of the DuckDB store. The page is a mirror of the store with exactly two
+of the SQLite store. The page is a mirror of the store with exactly two
 invalidation points: document select, and resume (`ctx.onResume` ->
 `refreshAfterResume`, v1.79.2). Nothing polls (one exception since v2.0.282:
 a run the page is not subscribed to, below), and re-clicking the active
@@ -1961,76 +1936,7 @@ before storing it, so an image-adding turn on a small model starts slightly
 later; each follow-up turn then skips the tower. Record:
 `internal/claude/vision_cache/`.
 
-Since v2.0.86 the live MLX path is mlx-vlm's engine and its prefix cache
-(APC), not the slot (plan W10, A2; the slot, the mlx-lm decode loop and the
-vision prefill handoff were deleted in v2.0.87). Three traps the switch
-found, each silent:
-- **The APC salt.** Left to `BatchGenerator`, it folds in a hash of the whole
-  prompt's `inputs_embeds`, so no two different prompts ever share a block or
-  checkpoint and every follow-up misses with nothing in the logs. mlx-vlm's
-  own server precomputes the salt from the request's media only;
-  `vlm_engine.semantic_hash` does the same.
-- **Checkpoint settings.** At mlx-vlm's defaults a checkpoint model keeps only
-  its prompt end and one far boundary, so a follow-up (which diverges at the
-  previous reply) restores nothing. `APC_CHECKPOINT_INTERVAL_TOKENS` and
-  `APC_CHECKPOINT_CAPTURES` are the spike's measured settings.
-- **One number was both the checkpoints per request and the store size.**
-  mlx-vlm's `checkpoint_lengths` spends the store's entry cap on one
-  request's captures, so at the spike's setting every request evicted every other
-  conversation, and a request snapshotted only its last stretch: a new chat
-  with the same system prompt and a first message longer than the snapshot
-  spacing reused nothing, and going back to a chat after another reused
-  nothing, while gguf reused both ([measured] 2026-09-24 by the improvement
-  loop, internal/claude/improve scoreboard pairs final2-vision and final2-27b;
-  its smoke probe used a short question and passed by coincidence).
-  heylook now installs its own capture rule per generator
-  (`install_capture_policy`: mlx-vlm's rule with its own count, coarse interior
-  checkpoints via `APC_INTERIOR_STRIDE_TOKENS` / `APC_INTERIOR_MAX_CAPTURES` so
-  long `user_only` shared prefixes hit on the second request instead of the
-  third, a directional `< eff_interval` guard on observed `stable` captures to
-  avoid near-duplicate snapshots, plus the end of the system prompt), and
-  `APC_CHECKPOINT_ENTRIES` is the store size alone, bounded first by the byte
-  budget. `VLMVisionStrategy.generate` must pass `depth=` (from `_depth_kwargs`)
-  rather than the retired `reasoning_effort=` kwarg to `vlm_apply_chat_template`:
-  passing `reasoning_effort=` silently raised `TypeError` inside
-  `system_prefix_tokens`, caching `None` system prefixes on every vision request.
-  `test_our_capture_rule_is_upstreams_with_its_own_count` and
-  `test_vision_strategy_derives_system_prefix_with_depth` pin both invariants.
-  The system-prompt snapshot is stored first and later turns restore from newer
-  ones, so without `refresh_snapshots` it aged out of the LRU after a few turns
-  of one chat (found by the run's review; [measured] live the same day,
-  internal/claude/improve scoreboard pair aging-check). Retention also broke an
-  instrument's premise: `chain_probe.py` made its "fresh" run fresh by sending
-  one unrelated request, which no longer evicts anything, so it clears the cache
-  instead and fails if a fresh run reports reuse.
-- **The byte budget was mlx-vlm's, one size for every model.** "Bounded first
-  by the byte budget" above was reasoned, and on gemma-4 it was wrong for one
-  model and right for the other. mlx-vlm caps the store at
-  `min(8 GiB, a tenth of the working set)`, and a checkpoint is a copy of
-  every layer's cache, so a dense model with four times a MoE model's KV per
-  token (gemma-4 31B vs 26B-A4B: twice the sliding layers at twice the KV
-  heads) filled the cap with about one request's snapshots while the MoE
-  model reached the entry count. Going back to an earlier chat restored only
-  the system prompt on the dense model and re-prefilled the rest, at its much
-  slower prefill (found 2026-11-19 from another agent's API benchmark, where
-  the 31B also lost small reuses the 26B kept; [measured]
-  `internal/claude/perf/apc_budget_gemma4_2026-11-19/`, probe script
-  alongside). heylook now passes its own budget, `APC_MEMORY_SHARE` of the
-  working set, which is safe because APC checks live headroom against its
-  reserve before every store and restore; `APC_MEMORY_MAX_GB` in the
-  environment still wins. `test_apc_takes_our_overrides_and_no_disk` fails if
-  the override stops reaching mlx-vlm, which would put every model back on
-  the 8 GiB cap with nothing else failing.
-- **Chunk-boundary rotating snapshots & single-row batch restore (historical `PATCH_STORE_CHECKPOINT` / `PATCH_RESTORE_BATCH`, v2.0.255–v2.0.256; retired v2.0.462).**
-  When `BatchGenerator` was the primary MLX runner, `PATCH_STORE_CHECKPOINT` and
-  `PATCH_RESTORE_BATCH` wrapped upstream `APCCoordinator` to avoid double copies,
-  per-layer `mx.eval()` syncs, and over-length rotating snapshots. With
-  `b1_runner` handling production B=1 traffic, `v2.0.462` demoted `BatchGenerator`
-  to a thin unpatched passthrough and removed all `BatchGenerator`-only
-  monkeypatches (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`,
-  `PATCH_MTP_B1_WALK`, `PATCH_MTP_LEFT_PADDING`) from `mlx_vlm_patches.py`,
-  leaving only `bind_mtp_drafter` after `PATCH_QWEN4_MOE_MTP` also retired in
-  `v2.0.468` (upstream `mlx-vlm 0.8.5` natively handles Qwen4-MoE MTP).
+- **Historical `BatchGenerator` / `APCManager` path (v2.0.86–v2.0.468, retired).** Before MLX runtime decoupling, heylook ran `mlx-vlm`'s `BatchGenerator` and `APCCoordinator` with custom capture policies, `APC_MEMORY_SHARE` budget overrides, and carried monkeypatches (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_MTP_B1_WALK`, `PATCH_MTP_LEFT_PADDING`, `PATCH_QWEN4_MOE_MTP`). Those were retired in `v2.0.462`–`v2.0.478` in favor of `b1_runner` + `PrefixCacheStore`; only `bind_mtp_drafter` remains in `mlx_vlm_patches.py`.
 - **The detokenizer.** mlx-vlm's BPE streaming detokenizer flushes only on a
   token that starts with a space, so a count, code or CJK text arrived in one
   lump at the end; the engine streams through mlx-lm's (vendored in stage 3
@@ -2044,7 +1950,7 @@ found, each silent:
   - **`PrefixCacheStore` headroom reserve (`v2.0.261`)**: `memory_reserve_bytes` was stored on `__init__` and unused in `v2.0.258`–`v2.0.259`; `_make_room_locked` now checks live Metal working-set headroom (`working_set - active_memory`) against `memory_reserve_bytes` and evicts oldest entries under pressure (incrementing `memory_evictions`). `b1_runner` also unions `model.config.eos_token_id` / `lm.config.eos_token_id` into its stop set (matching `BatchGenerator`) and guards `max_tokens <= 0`.
   - Because Gemma 4's template emits `<|thought>\n<thought|>` on the current open turn and strips it from closed assistant history, a multi-turn follow-up diverges several tokens before `N` (`min_match_len` past `sliding_window`). Retaining `_ROTATING_SLACK_TOKENS` pre-window tokens in rotating snapshots allows trimmed restores down to `min_match_len` without dropping to an earlier interior boundary. Hybrid recurrent `ArraysCache` layers (`min_match_len = N`) cannot trim backward, and templates such as Qwen3.5 likewise strip their `<think>\n\n</think>\n\n` open-turn suffix from historical assistant turns (`LCP < N - 1`), so `b1_runner._plan_chunk_stops` routes `has_recurrent` requests through `vlm_engine.capture_lengths` for near-end interval checkpoints alongside splitting the final token (`N - 1` + `1`).
   - `b1_runner` looks up `PrefixCacheStore` before calling `get_input_embeddings` so warm text-only prompts without extra kwargs or `get_rope_index` can embed `suffix_ids` alone when `to_dict()` contains only `inputs_embeds` / `per_layer_inputs`, and on Qwen 3.5 / Qwen4 (`_heylook_qwen3_5_suffix_embed` / `_heylook_qwen4_suffix_embed`) also skips full-sequence `get_input_embeddings` and `get_rope_index` on media-bearing prompts whose image/video spans all end inside the restored prefix (`qwen_media_suffix_only`, reusing `restored_rd` while keeping `vision_cached_images` telemetry exact). Per-request `mx.clear_cache()` in `mlx_provider.py` stays enabled: controlled pause tests showed the multi-turn idle TTFT cliff on macOS Apple Silicon occurs identically with or without `mx.clear_cache()` and even with pre-load `mx.set_wired_limit(working_set)` because macOS drops idle Metal clocks/residency after a few seconds of GPU inactivity (the same mechanism `llama.cpp` addresses with `GGML_METAL_RESIDENCY_KEEP_ALIVE_S`). `providers/common/metal_keep_alive.py` (`MetalKeepAlive`, `HEYLOOK_MLX_METAL_KEEP_ALIVE_S`) closes that gap on MLX with a bounded post-activity non-blocking `GenerationGate.try_acquire()` micro-pulse on a single persistent daemon thread (never exiting while the process lives, zero wakeups once the window expires or the model unloads). Short recurrent suffixes (`rem_len <= interval`) also skip periodic interval snaps in `_plan_chunk_stops` while preserving explicit system/media boundaries and `N - 1`/`N` snapshots, and `PrefixCacheStore` preserves complete `QSAKVCache.index_block_keys` slices across store, partial-prefix restore, compaction, and snapshot round-trips (`v2.0.354`, local measurements in `internal/log/log_2026-12-09.md`).
-  - `BatchGenerator` + `APCManager` + `HEYLOOK_B1_RUNNER=0` + `kv_bits` were retired in Wave 1 of MLX runtime decoupling: every autoregressive MLX request runs on `b1_runner` + `PrefixCacheStore` (with `_OffsetStubCache` + Rank 0->1 sync on `PrefixCacheStore`, `AttentionSinkKVCache` + `RotatingKVCache(keep > 0)` support, `make_cache()` synthesis, graceful uncached B=1 when a model uses an unknown cache class, and fail-closed rejection of unsupported drafters in `MLXProvider._load_drafter()`). `MLXProvider.describe_observed()` reports `decoding.runner = "b1_runner"` and `cache.reuse_mode` (`cow_prefix` / `cow_prefix_recurrent` / `none`). Generic `mlx_vlm` imports are isolated behind `providers/common/mlx_vlm_adapter.py` (enforced by `tests/unit/test_mlx_decoupling_boundary.py`), and `generation_stream` / `wired_limit` are owned in `providers/common/mlx_stream.py`.
+  - `BatchGenerator` + `APCManager` + `HEYLOOK_B1_RUNNER=0` + `kv_bits` were retired in Wave 1 of MLX runtime decoupling: every autoregressive MLX request runs on `b1_runner` + `PrefixCacheStore` (with `_OffsetStubCache` + Rank 0->1 sync on `PrefixCacheStore`, `AttentionSinkKVCache` + `RotatingKVCache(keep > 0)` support, `make_cache()` synthesis, graceful uncached B=1 when a model uses an unknown cache class, and fail-closed rejection of unsupported drafters in `MLXProvider._load_drafter()`). `MLXProvider.describe_observed()` reports `decoding.runner = "b1_runner"` and `cache.reuse_mode` (`cow_prefix` / `cow_prefix_recurrent` / `uncached`). Generic `mlx_vlm` imports are isolated behind `providers/common/mlx_vlm_adapter.py` (enforced by `tests/unit/test_mlx_decoupling_boundary.py`), and `generation_stream` / `wired_limit` are owned in `providers/common/mlx_stream.py`.
 - **Qwen4: the chain probe's premise does not hold, and the reason is upstream's (v2.0.300).**
   `chain_probe.py` on the 35B came back with one hop diverging, with the
   restored run picking a token a fresh forward ranks below its top two by
@@ -2084,18 +1990,7 @@ found, each silent:
   `internal/claude/qwen4/` (`chunking_q4.log`, `localize_q4.log`,
   `routing_q4.log`, `restore_exact_q4.log`, `restore_cow_q4.log`). The image
   case was checked for text equality only.
-- **A drafter turned on is a path turned on (v2.0.300).** Accepting the
-  Qwen4 MTP head made the `BatchGenerator` fallback draft for a hybrid
-  model for the first time on this model, and it failed on every request:
-  `gemma4_vision._is_unpadded_single_row_batch_cache` asked an `ArraysCache`
-  for `keys` before checking the cache's type. The runner path, which every
-  probe had used, never calls it. Before enabling a drafter for a family,
-  run it once with `HEYLOOK_B1_RUNNER=0`.
-
-The one-hash image salt is also why a turn that adds an image re-prefills;
-any single salt heylook could choose either misses or risks restoring a
-different image behind identical placeholder tokens (owner decision: accepted,
-`internal/claude/w10/apc_new_image_turns.md`).
+- **Prefix-scoped media salting (`PrefixMediaSalt`).** Single-hash image salting previously forced a full re-prefill whenever a turn added a new image. `PrefixMediaSalt` now salts each prefix length by the media spans ending within that prefix, so a turn adding a new image reuses the shared prefix up to the new image while still preventing collisions between different images behind identical placeholder tokens.
 
 ### Logits processor shape
 
@@ -2436,16 +2331,12 @@ decoding across dense and MoE targets (`v2.0.249`, `gemma4_runtime.py`,
 
 - **Post-coda contrast vs. pre-coda on SparseMoE codas.** Extrapolating hidden states before a looped model's coda layers works on dense codas, but Inkling 2 Mini's six coda layers are 128-expert SparseMoE + `AttentionResidual` + `ShortConv`; perturbing `h` before the coda switches discrete experts and scrambles the induced logit shift (near-zero or negative cosine against orthogonal LoopCD-Logits; lab record in `internal/research/inkling_loop_lab/`). Running the reference pass (`R - 1`) through the coda layers and contrasting afterwards recovers orthogonal alignment while Eq. 4 top-2 margin gating plus the `alpha` plausibility floor prevent multilingual vocab tail leaks and thinking starvation.
 - **Evaluate `href` inside `start_speculative_cache` before `abort()`.** `forward_loop_contrast` runs the reference pass against the live pass-`R` coda caches inside `start_speculative_cache(coda_caches, seq_len)` so no parallel coda cache is maintained and cross-request prefix caching (CoW/APC) stays bit-identical to native pass `R`. `mx.eval(href)` must run *before* the context manager exits and calls `abort()` so lazy buffers cannot be invalidated by a cache whose rollback mutates state in place.
-- **`BatchGenerator` intermediate prefill signals `n_to_process`, not `skip_logits`.** `mlx_vlm.generate.ar.PromptBatch.step` passes `n_to_process` on intermediate prefill chunks and discards `output` without setting `skip_logits=True`. Falling through on `kwargs.get("n_to_process") is not None` (in addition to `skip_logits`, `logits_to_keep > 1`, and `batch_size > 1`) avoids running the extra coda pass on discarded prefill chunks.
 - **Batch `[h3_last, hr_last]` into one `_logits_from_norm` call.** Inkling's `_logits_from_norm` caches a wide FP32 projection and takes its fast path whenever `B * T <= 15`. Calling it twice per decode step streams the entire unembedding matrix twice; concatenating `[h3_last, hr_last]` along the sequence axis (`T = 2`) computes both logit vectors in one bandwidth pass with identical math.
 - **Exempt special control tokens from contrastive adjustment.** Contrasting special message-frame and EOS tokens (derived from the tokenizer's `all_special_ids`, `added_tokens_decoder`, and `eos_token_id` via `collect_control_token_ids`) can suppress or distort turn-ending transitions when pass `R - 1` assigns different logits to structural tokens. `forward_loop_contrast` keeps native pass-`R` logits on those IDs while still applying the `alpha` plausibility mask.
 
-### MLX activation & CoT steering hooks (`cot_thermostat.py`, `v2.0.308`)
+### MLX activation & CoT steering hooks (retired)
 
-- **Wrapping `DecoderLayer.__call__` alone silently misses decode and MTP verify.** On architectures with a batch-invariant forward path (such as Qwen4's `Qwen4ExpBatchInvariantForward`), prefill calls `layer(...)` via `Qwen4ExpModel.__call__`, while single-token decode (`_batch_invariant_decode`) and MTP speculative verification (`_speculative_verify`) run `Qwen4ExpBatchInvariantForward._model -> self._layer(layer, ...)`, bypassing `DecoderLayer.__call__` completely. A hook attached only to `layer.__call__` appears to work in a toy forward test and then silently stops firing during decode or causes drafted/undrafted divergence. `cot_thermostat.py` stamps only the target layer instances on the loaded model and installs both a per-instance layer subclass (prefill + standard models) and a one-time signature-guarded wrapper on `Qwen4ExpBatchInvariantForward._layer`.
-- **Multi-token MTP verify blocks can cross `</think>` mid-block.** In sequential decode, emitting `</think>` flips `in_thinking = False` before `</think>` is fed as the next input token. In MTP speculative verification, a single verify call can pass `[prev_bonus, d0, </think>, answer0]` (`T > 1`): applying the thermostat uniformly to the block would steer `</think>` and `answer0`, breaking parity with sequential decode and leaking steering into visible output. During `phase == "decode"` with `T > 1`, `CotThermostatHandle.apply_layer` computes `mx.cumsum((input_ids == think_close_id).astype(mx.int32), axis=1) > 0` (zero host sync) and zeroes the gate from `</think>` onward. That mask must NOT run during `phase == "prefill"`, because multi-turn prompts carry prior turns' `</think>` tokens ahead of the current open `<think>`.
-- **Active prefill steering must salt the prefix cache.** On thinking models, an `enable_thinking=True` prompt and an `enable_thinking=False` prompt can share the exact token prefix up to `<think>`. Without salting, an edgy prompt cached with the thermostat active in prefill would be reused by a later non-thinking turn. `mix_thermostat_salt` folds `(filename, scale)` into `extra_hash` only when `session.active_in_prefill` is true, keeping thinking-on hits intact while isolating them from non-thinking or `scale == 0` prefixes.
-- **Retirement of `weight_patch.py`, `cot_thermostat.py`, and LLM `steering_axes.py`.** Multi-layer output-space rank-4 `AlphaEdit` weight reflection across 56 Qwen4 matrices (`L12..L39`) shifted weights aggressively enough to flip greedy top-1 tokens and regress coding benchmarks, and contrastive 6-prompt residual `steering_axes/` tiled identically across all 4 Qwen4 Gated Residual branches fought Qwen4's branch-selective `GR Write` gates. The `weight_patch` loader was removed on 2026-12-10; follow-up blind held-out evaluations of safe-KL (`0.05`-nat) single-layer EGV vectors on both Qwen4 (`pre_gr_write_attn` `L27`) and Gemma 4 (`post_layer` `L17`) stayed directionally flat against plain `presence_penalty`, `temperature`, and graceful `thinking_budget_tokens`. Both `cot_thermostat` and LLM `steering_axes` were removed in `v2.0.403` (`ThinkingPhaseSession` / `make_phase_session` moved to `layer_cd.py`, research builders archived under `internal/research/`, and `steering` on `/v1/messages` now returns `422`), while TTS `prosody` steering (`/v1/audio/speech`) and `#/anatomy` remain active.
+`weight_patch.py`, `cot_thermostat.py`, and LLM `steering_axes.py` were retired in `v2.0.403` after blind held-out evaluations stayed flat against plain `presence_penalty`, `temperature`, and graceful `thinking_budget_tokens` (`ThinkingPhaseSession` / `make_phase_session` moved to `layer_cd.py`; `/v1/messages` `steering` returns `422`). TTS `prosody` steering (`/v1/audio/speech`) and `#/anatomy` remain active.
 
 ### Gated work outside generate is counted too (v2.0.391)
 
@@ -2606,84 +2497,11 @@ lock with mlx-lm: every MLX model here ships a `tokenizer.json`, and a
 sentencepiece-only checkpoint would now fail at load with transformers naming
 protobuf.
 
-Carried upstream fixes (2026-09-28, v2.0.185). Blaizzy/mlx-vlm#2356, heylook's
-own fix for restored qwen3_5 requests decoding slower than cold ones, sat open
-upstream while every pin move left the slowdown in place ("picked up when the
-pin moves"). Pinning the fork branch would mean rebasing it onto each new
-upstream SHA, so the owner asked for a carry that survives pin moves instead:
-`providers/common/mlx_vlm_patches.py` wraps the one upstream method with the
-PR's own condition. Originally (v2.0.185), retirement was enforced as a
-red-test in `TestCarriedPatches` driving the unpatched upstream path; on
-2026-11-15 (v2.0.247, owner decision), those upstream PR retirement red-tests
-were removed so routine pin bumps do not fail on fixed upstream PRs, while
-keeping signature, binding, call-site, and behavioral checks for active carries.
-In `v2.0.462`, all `BatchGenerator`-only carries (`PATCH_2356`,
-`PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_MTP_B1_WALK`,
-`PATCH_MTP_LEFT_PADDING`) were deleted when `BatchGenerator` became an unpatched
-fallback; `PATCH_QWEN4_MOE_MTP` also retired in `v2.0.468` (native in
-`mlx-vlm 0.8.5`), leaving only `bind_mtp_drafter` in
-`mlx_vlm_patches.py`. This is not the "no mlx-vlm fork" decision in
-`.claude/rules/mlx.md`, which is about carrying assistant-turn image support.
+Carried upstream fixes (v2.0.185–v2.0.468, mostly retired). Earlier `BatchGenerator` carries (`PATCH_2356`, `PATCH_RESTORE_BATCH`, `PATCH_STORE_CHECKPOINT`, `PATCH_MTP_B1_WALK`, `PATCH_MTP_LEFT_PADDING`) and `PATCH_QWEN4_MOE_MTP` were retired in `v2.0.462`–`v2.0.468` (native in `mlx-vlm 0.8.5` + `b1_runner`), leaving only `bind_mtp_drafter` in `providers/common/mlx_vlm_patches.py`. The durable lesson from those carries: any carry wrapping an upstream site needs a test asserting the upstream site still calls the wrapped method, so upstream refactors cannot silently orphan it.
 
-The carry follows its PR (2026-09-30, v2.0.188). Reviewing #2356 found the
-first version's condition could not see the drafter: `merge_rows` belongs to
-the coordinator, which holds no draft state, so every drafted restore got a
-plain cache inside the batch drafting loop, a combination upstream never runs
-(its own drafted restores stay on batch caches) and that was checked only with
-qwen3_5's MTP head. The PR was reworked to one rule, "a restored single row
-gets the cache a cold row would", and the carry had to follow it. It now binds
-per generator (`apply_to`, the same shape as `install_capture_policy`), where
-the drafter, `kv_bits` and the model are visible, and it no longer patches the
-class at load. The retirement check moved with it: it drives upstream's
-unpatched restore site (`_build_mixed_prompt_batch`) and was confirmed red on
-the PR's own code, because the reworked PR fixes the restore site and leaves
-`merge_rows` untouched, so the old check would never have fired.
+MLX speculative decoding (v2.0.187+): `b1_runner` supports native MTP and DFlash drafters (`MLXProvider._load_drafter()` fails closed on unsupported drafter types). A round delivers several tokens per step, so stop-token checks must inspect every token in the round rather than only the last token, and `laguna` is both a real `mlx-vlm` model and a key in the drafter map, so drafter detection cannot rely solely on `model_type`.
 
-A carry on a method nobody calls (2026-11-04, v2.0.223). Upstream #2646
-(`fb3b4623`, in the `003311ec` pin) moved the restore site from
-`coordinator.merge_rows` to `coordinator._merge_and_release_cache_rows`. The
-carry still wrapped `merge_rows`, whose signature had not changed, so it
-installed, logged nothing and never ran, while the new call still built
-`BatchKVCache` for a lone row. The binding test kept passing, because it
-called the wrapped method directly. Only the retirement test went red, and its
-message said to delete the carry, which would have been wrong. The carry now
-binds `mlx_vlm_patches.RESTORE_MERGE`, and a new check reads the restore
-site's source for a call to that name, so a move fails with the right
-instruction. The rule it adds: a carry needs a check that the upstream site
-still calls what the carry wraps.
-
-MLX speculative decoding (2026-09-28, v2.0.187). Plan W10 stage 3 retired the
-MLX drafter fields because mlx-lm's speculative path went with mlx-lm and no
-served MLX model had a drafter; it was a fact about the population, not a
-decision against drafting. It came back when a bf16 qwen3.8 27b conversion ran
-slowly and its MTP head had been stripped at conversion (mlx-vlm's qwen3_5
-sanitize always drops `mtp.*`; `--mtp` writes the head to a separate folder).
-Three traps found on the way in. mlx-vlm's `SpeculativeGenerationBatch` takes
-a sampler only, so wiring the drafter unconditionally would have dropped every
-penalty, logit bias, structured-output constraint and thinking budget without
-a word; `drafting_blocker` runs those requests undrafted. (mlx-vlm#2641 later
-taught the batch thinking budgets, so the budget rule was dropped at the
-003311ec pin and `TestSpeculativeSurface` now fails if the batch loses them
-again.) A round delivers
-several tokens per `next()`, which let a stop only heylook's set holds leak the
-rest of its round as text, and put several tokens' text under one chunk's
-single `token` id, which chain_probe's token alignment reads. And `laguna` is
-both a real mlx-vlm model and a key in the drafter map, so "a model_type the
-drafter map names" alone would have hidden every laguna model.
-
-Nested VLM configs and APC media boundaries (2026-11-15, v2.0.247).
-`vlm_engine.generate` passes `model.language_model` into `BatchGenerator`,
-matching mlx-vlm's own server. On nested VLM checkpoints such as Gemma 4,
-`image_token_id` and `audio_token_id` live on outer `model.config` and
-`processor`, not on `language_model.config` (`TextConfig`), so upstream
-`BatchGenerator._apc_media_token_ids()` returned an empty set. Without those
-placeholder IDs, `adjust_prefix_to_text_suffix_boundary` could split a
-contiguous bidirectional image span across an APC block boundary, corrupting
-bidirectional vision attention on suffix prefill (`vlm_parity_probe.py` caught
-the drift on dense Gemma 4 31B). `vlm_engine.install_media_token_ids` collects
-media token IDs across outer `model.config`, inner `language_model.config`,
-and `processor` and wraps `_apc_media_token_ids()` per generator before
-`install_capture_policy`.
+Nested VLM configs and media boundaries (v2.0.247): on nested VLM checkpoints such as Gemma 4, `image_token_id` and `audio_token_id` live on outer `model.config` and `processor`, not on `language_model.config` (`TextConfig`), so media-token discovery must inspect all three to avoid splitting a contiguous bidirectional image span across a prefix-cache boundary.
 
 The `optloop-lib` bench (itself retired in `v2.0.453`) existed because the
 app-level optloop (retired 2026-07-06) bypassed the server code it claimed to
@@ -2795,35 +2613,7 @@ squatter captures the next run too. An orphan four releases stale was found
 holding that port on 2026-09-06, and nothing in the output said so. A bind
 test races the child for the port, which is why the probe connects.
 
-It must run unsandboxed because bun's non-interactive script shell resolves
-the real node binary, while bare `node run.mjs` from an interactive-derived
-shell hits the nvm lazy-load function, which `export PATH` cannot beat. The
-harness itself still executes under node by design, via the package.json
-scripts.
-
-The streaming-cadence guard is the only automated check for the Phase 1
-delivery fix; server telemetry cannot see it.
-
-The render suite (`bun run e2e:render`, removed in v2.0.281) guarded that the
-chat message list is reconciled, not rebuilt; nothing guards it now. The
-sharpest reason used to be `content-visibility: auto` on
-`.message` (a row's laid-out height lived on the node, so a rebuild collapsed
-`scrollHeight` mid-tick and every pixel-based scroll aimed at a list about to
-grow underneath). That is gone as of v1.79.18, and the CSS says so at its own
-site. The check stands on its own footing: a rebuild still drops open editors
-and the unsaved drafts in them. `E2E_V3_ROOT` is how each check was shown to
-fail against a deliberately broken copy of the frontend.
-
-`skip()` (harness.mjs, v1.79.66) exists because the chat suite's resume check
-hid the mlx-vlm continuation crash behind a legal early exit that reported
-green.
-
-`bun run e2e:ios` (`ios-sim.mjs`) drives real Mobile Safari in the iOS
-Simulator through Apple's `safaridriver` because Chrome cannot see iOS
-keyboard behaviour: with the keyboard up, iOS shrinks only the visual viewport
-and scrolls, while Chrome shrinks the layout viewport, and the fixed bottom
-nav, the `100dvh` shell and the composer all follow the layout viewport. An
-emulated pass proves nothing about the phone.
+The legacy `puppeteer-core` suites were retired in `v2.0.281` in favor of `tests/e2e/run.mjs` (dependency-free `node` + CDP) and `tests/e2e/ios-sim.mjs` (Mobile Safari via `safaridriver`, because Chrome emulation cannot reproduce iOS visual-viewport keyboard resizing). Keyed chat message-list reconciliation (ensuring open inline editors and drafts survive re-renders) was restored into `tests/e2e/run.mjs` in `v2.0.480`.
 
 ### Assertions aimed at strings the code never emits
 
