@@ -617,9 +617,8 @@ slot, was removed with LLM activation steering in v2.0.403.)
   `ram_budget_mib` is `unknown` until load and then `observed` from `_auto_cache_ram_mb()`,
   which sizes `-cram` up to 32768 MiB from live working-set headroom; `checkpoint_min_spacing`
   auto-resolves to 256 on recurrent and sliding-window models). MLX (v2.0.86, mlx-vlm's prefix cache):
-  `reuse`, `reuse_mode` (`cow_prefix` or `cow_prefix_recurrent` when heylook's B=1 runner
-  is active since v2.0.261, or `checkpoints` / `blocks` on the BatchGenerator fallback),
-  `image_reuse` (true on B=1 runner and on checkpoint fallback models), `checkpoint_interval`,
+  `reuse`, `reuse_mode` (`cow_prefix`, `cow_prefix_recurrent`, or `none` when a model uses an unsupported cache class),
+  `image_reuse` (true when `PrefixCacheStore` is active), `checkpoint_interval`,
   `checkpoint_captures` (near-end, coarse interior, and system-prompt snapshots one request
   takes), `checkpoint_entries` (snapshots kept across requests,
   under the byte budget), `memory_budget_bytes` (`vlm_engine.APC_MEMORY_SHARE` of the
@@ -634,15 +633,13 @@ slot, was removed with LLM activation steering in v2.0.403.)
   MLX (v2.0.187): `drafter` (the drafter folder's basename, or null with the reason), `type`
   (the drafter's config.json `model_type`), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
-  `kind == "mtp"` (since v2.0.250) and `b1_runner` `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
-  thinking budget drafts (since v2.0.223); structured output, logit bias, penalties on other non-MTP
-  drafters (such as `ngram` or `BatchGenerator` `dflash`), and prompts exceeding `draft_max_context` run undrafted and carry no
-  `performance.speculative`.
+  `kind == "mtp"` (since v2.0.250) and `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
+  thinking budget drafts (since v2.0.223); structured output, logit bias, and prompts exceeding `draft_max_context` run undrafted and carry no
+  `performance.speculative`. Unsupported drafters fail closed at model load (`drafter_skipped`).
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
   masked-diffusion checkpoint), `request_fields` (the request fields that engine path
   reads; null = every sampler field), and on loaded autoregressive MLX models
-  `runner` (`b1_runner` for heylook's thin B=1 runner, or `batch_generator` with the exact
-  fallback blocker reason, v2.0.261), plus optional observed `pipeline` (asymmetric distributed
+  `runner` (`b1_runner` for heylook's single-row runner), plus optional observed `pipeline` (asymmetric distributed
   pipeline rank summary) and
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
@@ -832,7 +829,7 @@ the model at a temp dir or intercept the PUT.
 `{filename?: "prefix_snapshot.safetensors", pin?: true}` →
 `{filename, tokens, layers, has_drafter, file_bytes, backend, pinned, model?, warning?}`.
 Exports the most recently cached prefix entry from a currently LOADED MLX model
-(`PrefixCacheStore` on `b1_runner` or `APCManager` exact cache on `BatchGenerator`) to a
+(`PrefixCacheStore` on `b1_runner`) to a
 `heylook_prefix_snapshot_v1` `.safetensors` file inside the model directory. Refuses
 non-MLX models and unsafe/non-`.safetensors` filenames (**400**), unloaded models or an
 empty prefix cache (**409**, never loads a model), and readonly instances (**409** via
