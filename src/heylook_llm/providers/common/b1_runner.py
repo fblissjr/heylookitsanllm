@@ -1710,3 +1710,8 @@ def generate_b1(
                         **drafter_post_kw,
                     )
                 b1_cache.compact_pending()
+        if aborted:
+            try:
+                mx.synchronize(_generation_stream())
+            except Exception:
+                logging.debug("b1_runner: aborted stream synchronize skipped", exc_info=True)

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.485] - 2026-12-16
+
+Land Track 3a single-node MLX concurrency hardening: additive `BaseProvider` `READY -> DRAINING -> UNLOADED` lease/drain lifecycle, `MLXProvider` unload/warmup/export/`render_prompt` gating, `b1_runner` aborted-prefill stream synchronization, and `mlx_pipeline` `mx.load` patch lock (`src/heylook_llm/__init__.py`, `src/heylook_llm/providers/{base,mlx_provider,common/b1_runner,common/mlx_pipeline}.py`, `docs/project/active/open-issues.md`, `tests/unit/test_track3a_mlx_concurrency.py`).
+- **Provider lifecycle (`src/heylook_llm/providers/base.py`, `src/heylook_llm/providers/mlx_provider.py`):**
+  - Added additive `acquire_lease()`, `begin_drain()`, and `mark_unloaded()` (`READY -> DRAINING -> UNLOADED`) on `BaseProvider` (keeping `router.get_provider()` backwards-compatible).
+  - Gated `MLXProvider.create_chat_completion`, `warmup()`, `export_prefix_snapshot()`, and `render_prompt()` on `acquire_lease()` (and `_gen_gate` for GPU ops), cleared MLX cache before decrementing `_active_generations` / releasing `_gen_gate`, and replaced `unload(drain=True)`'s polling loop with `begin_drain()`.
+- **Metal abort & load safety (`src/heylook_llm/providers/common/b1_runner.py`, `src/heylook_llm/providers/common/mlx_pipeline.py`):**
+  - Synchronized `_generation_stream()` in `generate_b1`'s `finally:` whenever `aborted` is `True` (even when `b1_cache is None`), and guarded `selective_safetensors_load_scope` with `_MX_LOAD_PATCH_LOCK`.
+- **Verification:** `HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,487/2,487 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`133/133`) and `test_track3a_mlx_concurrency.py` + `test_unload_waiter_safety.py` (`8/8`) clean.
+
 ## [2.0.484] - 2026-12-16
 
 Add per-block Copy buttons + language headers on fenced code/markdown blocks, a floating Jump-to-bottom pill (`↓ Latest`), and mobile iOS 27.3 touch polish (`src/heylook_llm/__init__.py`, `frontend/{js/markdown.js,css/primitives.css,applets/chat/{chat.css,index.js,thread.js}}`, `tests/e2e/run.mjs`, `docs/project/CURRENT.md`).

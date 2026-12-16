@@ -44,6 +44,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -1800,6 +1801,9 @@ def read_total_layers_from_config(model_path: Path) -> int:
     return int(num_layers)
 
 
+_MX_LOAD_PATCH_LOCK = threading.Lock()
+
+
 @contextmanager
 def selective_safetensors_load_scope(
     model_path: Path,
@@ -1814,26 +1818,28 @@ def selective_safetensors_load_scope(
         return
 
     needed_paths = {p.resolve() for p in filter_safetensors_for_rank(model_path, assignment)}
-    orig_mx_load = mx.load
 
-    def _filtered_mx_load(file: Any, *args: Any, **kwargs: Any) -> Any:
-        file_str = str(file)
-        if file_str.endswith(".safetensors"):
-            resolved = Path(file_str).expanduser().resolve()
-            if needed_paths and resolved not in needed_paths:
-                return {}
-            raw = orig_mx_load(file, *args, **kwargs)
-            if isinstance(raw, dict):
-                return {
-                    k: v
-                    for k, v in raw.items()
-                    if should_keep_weight_key(k, assignment)
-                }
-            return raw
-        return orig_mx_load(file, *args, **kwargs)
+    with _MX_LOAD_PATCH_LOCK:
+        orig_mx_load = mx.load
 
-    with patch.object(mx, "load", side_effect=_filtered_mx_load):
-        yield
+        def _filtered_mx_load(file: Any, *args: Any, **kwargs: Any) -> Any:
+            file_str = str(file)
+            if file_str.endswith(".safetensors"):
+                resolved = Path(file_str).expanduser().resolve()
+                if needed_paths and resolved not in needed_paths:
+                    return {}
+                raw = orig_mx_load(file, *args, **kwargs)
+                if isinstance(raw, dict):
+                    return {
+                        k: v
+                        for k, v in raw.items()
+                        if should_keep_weight_key(k, assignment)
+                    }
+                return raw
+            return orig_mx_load(file, *args, **kwargs)
+
+        with patch.object(mx, "load", side_effect=_filtered_mx_load):
+            yield
 
 
 def selective_pipeline_load(

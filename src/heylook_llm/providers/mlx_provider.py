@@ -2043,13 +2043,14 @@ class MLXProvider(BaseProvider):
         renders through mlx-vlm's prepare_inputs, which has no text-only
         rendering); the text template with the text parts is what shows.
         Templating only: no forward pass, no gate, no thread pinning."""
-        if self.processor is None:
-            raise GenerationFailed(f"Model '{self.model_id}' is not loaded")
-        effective_request = self._apply_model_defaults(request)
-        strategy = self._strategies.get('text')
-        if strategy is None:
-            raise GenerationFailed(f"Model '{self.model_id}' has no text strategy")
-        return strategy.render_prompt(request, effective_request, self.model, self.processor)
+        with self.acquire_lease(op="render_prompt"):
+            if self.processor is None:
+                raise GenerationFailed(f"Model '{self.model_id}' is not loaded")
+            effective_request = self._apply_model_defaults(request)
+            strategy = self._strategies.get('text')
+            if strategy is None:
+                raise GenerationFailed(f"Model '{self.model_id}' has no text strategy")
+            return strategy.render_prompt(request, effective_request, self.model, self.processor)
 
     def _apply_model_defaults_with_sampling(self, request: ChatRequest) -> tuple[dict, SamplingReport]:
         """Effective request config + sampling receipt: shared cascade + MLX runtime fields."""
@@ -2182,6 +2183,11 @@ class MLXProvider(BaseProvider):
         )
 
     def create_chat_completion(self, request: ChatRequest, abort_event: "AbortEvent | None" = None) -> Generator:
+        """Create chat completion using appropriate generation strategy."""
+        with self.acquire_lease(op="generation"):
+            yield from self._create_chat_completion_inner(request, abort_event)
+
+    def _create_chat_completion_inner(self, request: ChatRequest, abort_event: "AbortEvent | None" = None) -> Generator:
             """
             Create chat completion using appropriate generation strategy.
 
@@ -2447,13 +2453,17 @@ class MLXProvider(BaseProvider):
 
                     raise GenerationFailed(f"MLX generation failed: {e}") from e
             finally:
-                # Decrement active counter and clear the MLX cache BEFORE
-                # releasing the slot, so GPU cleanup completes before the next
-                # waiter is admitted (preserves one-generation-at-a-time).
-                with self._active_lock:
-                    self._active_generations -= 1
-                mx.clear_cache()
-                self._gen_gate.release()
+                # Clear the MLX cache BEFORE decrementing _active_generations
+                # and releasing _gen_gate so unload() cannot run del self.model
+                # + gc.collect() + mx.clear_cache() concurrently with this thread.
+                try:
+                    mx.clear_cache()
+                finally:
+                    with self._active_lock:
+                        self._active_generations = max(0, self._active_generations - 1)
+                        if self._lease_holders == 0 and self._active_generations == 0:
+                            self._lifecycle_cv.notify_all()
+                    self._gen_gate.release()
                 if getattr(self, "_keep_alive_registered", False):
                     from .common.metal_keep_alive import get_process_metal_keep_alive
 
@@ -2508,37 +2518,47 @@ class MLXProvider(BaseProvider):
         # Diffusion checkpoints must prime the denoising loop, not the AR
         # decode -- priming the path real requests DON'T take is how the VLM
         # LanguageModelOutput bug stayed hidden (see this docstring's warning).
-        if self.is_diffusion:
-            self._warmup_diffusion(prompt_tokens)
-            return
-
-        # Through the SAME engine real requests use (vlm_engine), without the
-        # prefix cache, so warmup tokens never land in it.
-        t0 = time.time()
         try:
-            ids = mx.array([prompt_tokens])
-            sampler, processors = build_sampler({"temperature": 0.0})
-            for _ in vlm_engine.generate(
-                model=self.model, processor=self.processor, apc_manager=None,
-                input_ids=ids, raw_inputs={"input_ids": ids},
-                sampler=sampler, processors=processors,
-                stop_tokens=self._stop_tokens, max_tokens=4, greedy=True,
-                model_id=self.model_id,
-            ):
-                pass
-        except Exception:
-            # Warmup is best-effort (see BaseProvider.warmup contract), but a
-            # failure means this model is never JIT-primed and the first real
-            # request pays the full compilation cost. Log at WARNING so a
-            # consistently-failing warmup is visible rather than buried -- this
-            # is how the VLM LanguageModelOutput bug stayed hidden.
-            logging.warning(
-                f"warmup: {self.model_id} failed to prime; first request will pay "
-                f"JIT compilation cost. Continuing without warmup.",
-                exc_info=True,
-            )
+            with self.acquire_lease(op="warmup"):
+                self._gen_gate.acquire()
+                try:
+                    if self.is_diffusion:
+                        self._warmup_diffusion(prompt_tokens)
+                        return
+
+                    # Through the SAME engine real requests use (vlm_engine), without the
+                    # prefix cache, so warmup tokens never land in it.
+                    t0 = time.time()
+                    try:
+                        ids = mx.array([prompt_tokens])
+                        sampler, processors = build_sampler({"temperature": 0.0})
+                        for _ in vlm_engine.generate(
+                            model=self.model, processor=self.processor, apc_manager=None,
+                            input_ids=ids, raw_inputs={"input_ids": ids},
+                            sampler=sampler, processors=processors,
+                            stop_tokens=self._stop_tokens, max_tokens=4, greedy=True,
+                            model_id=self.model_id,
+                        ):
+                            pass
+                    except Exception:
+                        # Warmup is best-effort (see BaseProvider.warmup contract), but a
+                        # failure means this model is never JIT-primed and the first real
+                        # request pays the full compilation cost. Log at WARNING so a
+                        # consistently-failing warmup is visible rather than buried -- this
+                        # is how the VLM LanguageModelOutput bug stayed hidden.
+                        logging.warning(
+                            f"warmup: {self.model_id} failed to prime; first request will pay "
+                            f"JIT compilation cost. Continuing without warmup.",
+                            exc_info=True,
+                        )
+                        return
+                    logging.info(f"warmup: {self.model_id} primed in {(time.time() - t0) * 1000:.0f}ms")
+                finally:
+                    mx.clear_cache()
+                    self._gen_gate.release()
+        except GenerationFailed:
+            logging.debug(f"warmup: {self.model_id} skipped because model is unloading")
             return
-        logging.info(f"warmup: {self.model_id} primed in {(time.time() - t0) * 1000:.0f}ms")
 
     def _warmup_diffusion(self, prompt_tokens: list) -> None:
         """JIT-prime the denoising engine. Best-effort, same contract as warmup().
@@ -2628,25 +2648,30 @@ class MLXProvider(BaseProvider):
 
     def export_prefix_snapshot(self, out_path: Path | str) -> Dict[str, Any]:
         """Export the most recently cached prefix entry to a `.safetensors` file."""
-        if getattr(self, "model", None) is None or self._apc is None:
-            raise KeyError("prefix snapshot export: model or prefix cache not initialized")
-        from .common import b1_runner
+        with self.acquire_lease(op="export_prefix_snapshot"):
+            if getattr(self, "model", None) is None or self._apc is None:
+                raise KeyError("prefix snapshot export: model or prefix cache not initialized")
+            from .common import b1_runner
 
-        model_type, identity, _ = self._snapshot_identity()
-        store = b1_runner.get_or_create_b1_cache(self._apc)
-        if store is None:
-            raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
-        exported = store.export_snapshot(
-            out_path,
-            model_id=self.model_id,
-            model_type=model_type,
-            template_sha256=identity["template_sha256"],
-            config_sha256=identity["config_sha256"],
-            tokenizer_sha256=identity["tokenizer_sha256"],
-            adapter_sha256=identity["adapter_sha256"],
-        )
-        exported["backend"] = "cow_prefix"
-        return exported
+            self._gen_gate.acquire()
+            try:
+                model_type, identity, _ = self._snapshot_identity()
+                store = b1_runner.get_or_create_b1_cache(self._apc)
+                if store is None:
+                    raise KeyError("prefix snapshot export: CoW PrefixCacheStore unavailable")
+                exported = store.export_snapshot(
+                    out_path,
+                    model_id=self.model_id,
+                    model_type=model_type,
+                    template_sha256=identity["template_sha256"],
+                    config_sha256=identity["config_sha256"],
+                    tokenizer_sha256=identity["tokenizer_sha256"],
+                    adapter_sha256=identity["adapter_sha256"],
+                )
+                exported["backend"] = "cow_prefix"
+                return exported
+            finally:
+                self._gen_gate.release()
 
     def warm_and_export_prefix_snapshot(
         self,
@@ -2908,32 +2933,27 @@ class MLXProvider(BaseProvider):
                 )
                 return
 
+        # Guard against __del__ on a partially initialized or __new__ instance.
+        self._ensure_lifecycle()
         logging.info(f"Unloading MLX model: {self.model_id}")
 
-        # Wait for active generations AND queued waiters to drain.
-        max_wait = 30  # seconds
-        start = time.time()
-        while drain:
-            with self._active_lock:
-                active = self._active_generations
-            stats = self.generation_queue_stats() or {}
-            waiting = stats.get("waiting", 0)
-            if active == 0 and waiting == 0:
-                break
-            elapsed = time.time() - start
-            if elapsed > max_wait:
+        # Transition to draining immediately so no new caller can enter
+        # generation/warmup/render/export behind us; when drain=True wait for
+        # all lease holders, active generations, and gate waiters to clear.
+        max_wait = 30.0
+        if drain:
+            drained = self.begin_drain(
+                timeout=max_wait,
+                extra_busy_check=lambda: bool((self.generation_queue_stats() or {}).get("waiting", 0)),
+            )
+            if not drained:
+                stats = self.generation_queue_stats() or {}
                 logging.warning(
-                    f"Force unloading {self.model_id} after {max_wait}s "
-                    f"with {active} active / {waiting} waiting generation(s)"
+                    f"Force unloading {self.model_id} after {max_wait:.0f}s "
+                    f"with {self.active_generations} active / {stats.get('waiting', 0)} waiting generation(s)"
                 )
-                break
-            # Log every 2 seconds to avoid spam
-            if int(elapsed * 10) % 20 == 0:
-                logging.info(
-                    f"Waiting for {active} active / {waiting} waiting generation(s) "
-                    f"on {self.model_id} before unload ({elapsed:.1f}s elapsed)"
-                )
-            time.sleep(0.1)
+        else:
+            self.begin_drain(timeout=0.0)
 
         # Clear vision feature cache before dropping strategy references
         vision_strategy = self._strategies.get('vision')
@@ -2985,24 +3005,9 @@ class MLXProvider(BaseProvider):
             del self.processor
 
         if not drain:
-            # THE DESTRUCTOR STOPS HERE. Dropping references above is free --
-            # deallocation happens anyway -- but `gc.collect()` and
-            # `mx.clear_cache()` are ENGINE calls, and this runs on whatever
-            # thread the GC fired on.
-            #
-            # It matters most in the case this branch reaches with `active ==
-            # 0`: the active counter is decremented BEFORE `gate.release()`
-            # admits the next waiter, so a woken waiter can be starting a
-            # decode exactly here (tests/unit/test_unload_waiter_safety.py,
-            # and .claude/rules/mlx.md's "never gate teardown on actives alone"). The
-            # deliberate path answers that by WAITING; a destructor cannot
-            # wait, so it declines to make the calls instead.
-            #
-            # The cost is the Metal buffer cache going unswept on a path that
-            # should not be taken at all -- a provider collected without a
-            # deliberate unload. Every real teardown (LRU evict, clear_cache,
-            # explicit unload, idle unload) passes drain=True and sweeps.
+            self.mark_unloaded()
             return
 
         gc.collect()
         mx.clear_cache()
+        self.mark_unloaded()

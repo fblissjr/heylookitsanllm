@@ -1,10 +1,11 @@
 # src/heylook_llm/providers/base.py
 import inspect
 import threading
+import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Generator, Dict, Optional
+from typing import Any, Callable, Generator, Dict, Optional
 from ..config import ChatRequest, ModelMetrics
 
 
@@ -324,6 +325,22 @@ class BaseProvider(ABC):
         # protection of its own.
         self._active_generations = 0
         self._active_lock = threading.Lock()
+        self._lease_holders = 0
+        self._lifecycle_state = "ready"  # "ready" -> "draining" -> "unloaded"
+        self._lifecycle_cv = threading.Condition(self._active_lock)
+
+    def _ensure_lifecycle(self) -> None:
+        """Lazy init for test doubles constructed via ``__new__`` without ``__init__``."""
+        if not hasattr(self, "_active_lock"):
+            self._active_lock = threading.Lock()
+        if not hasattr(self, "_active_generations"):
+            self._active_generations = 0
+        if not hasattr(self, "_lease_holders"):
+            self._lease_holders = 0
+        if not hasattr(self, "_lifecycle_state"):
+            self._lifecycle_state = "ready"
+        if not hasattr(self, "_lifecycle_cv"):
+            self._lifecycle_cv = threading.Condition(self._active_lock)
 
     @property
     def embedding(self):
@@ -331,8 +348,64 @@ class BaseProvider(ABC):
 
     @property
     def active_generations(self) -> int:
+        self._ensure_lifecycle()
         with self._active_lock:
             return self._active_generations
+
+    @property
+    def lifecycle_state(self) -> str:
+        self._ensure_lifecycle()
+        with self._active_lock:
+            return self._lifecycle_state
+
+    @contextmanager
+    def acquire_lease(self, *, op: str = "generation"):
+        """Hold a refcounted provider lease; rejects entry once ``draining`` or ``unloaded``."""
+        self._ensure_lifecycle()
+        with self._active_lock:
+            if self._lifecycle_state != "ready":
+                raise GenerationFailed(
+                    f"Model '{getattr(self, 'model_id', '?')}' is unloading ({op} rejected)"
+                )
+            self._lease_holders += 1
+        try:
+            yield
+        finally:
+            with self._active_lock:
+                self._lease_holders = max(0, self._lease_holders - 1)
+                if self._lease_holders == 0 and self._active_generations == 0:
+                    self._lifecycle_cv.notify_all()
+
+    def begin_drain(
+        self,
+        *,
+        timeout: float = 30.0,
+        extra_busy_check: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Transition ``ready -> draining`` and wait for leases + active ops to finish."""
+        self._ensure_lifecycle()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._active_lock:
+            if self._lifecycle_state == "ready":
+                self._lifecycle_state = "draining"
+            while True:
+                busy = self._lease_holders > 0 or self._active_generations > 0
+                if not busy and extra_busy_check is not None:
+                    busy = bool(extra_busy_check())
+                if not busy:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                wait_for = min(remaining, 0.05) if extra_busy_check is not None else remaining
+                self._lifecycle_cv.wait(timeout=wait_for)
+
+    def mark_unloaded(self) -> None:
+        """Mark provider ``unloaded`` after teardown and wake any lifecycle waiters."""
+        self._ensure_lifecycle()
+        with self._active_lock:
+            self._lifecycle_state = "unloaded"
+            self._lifecycle_cv.notify_all()
 
     @contextmanager
     def generation_active(self):
@@ -344,13 +417,16 @@ class BaseProvider(ABC):
         on close(), and on an abort that closes it, so the count follows the
         real lifetime.
         """
+        self._ensure_lifecycle()
         with self._active_lock:
             self._active_generations += 1
         try:
             yield
         finally:
             with self._active_lock:
-                self._active_generations -= 1
+                self._active_generations = max(0, self._active_generations - 1)
+                if self._lease_holders == 0 and self._active_generations == 0:
+                    self._lifecycle_cv.notify_all()
 
     def describe_observed(self):
         """The engine contract's observed half (providers/contract.py): what
