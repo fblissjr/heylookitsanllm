@@ -48,6 +48,7 @@ class TestConfigEndpoints:
         body = res.json()
         assert body["effective"]["observability_level"] == "off"
         assert body["effective"]["observability_retention_days"] == 30
+        assert body["effective"]["maintenance_interval_days"] == 7
         assert body["effective"]["mlx_cache_limit_gb"] is None
         assert body["stored"] == {}
 
@@ -68,6 +69,7 @@ class TestConfigEndpoints:
     @pytest.mark.parametrize("bodies", [
         pytest.param([{"bogus": 1}], id="put_unknown_key_rejected"),
         pytest.param([{"observability_retention_days": -1}], id="put_invalid_value_rejected"),
+        pytest.param([{"maintenance_interval_days": -1}], id="negative_maintenance_interval_rejected"),
         pytest.param([{"mlx_cache_limit_gb": 0}, {"mlx_cache_limit_gb": -2}],
                      id="nonpositive_mlx_cache_limit_rejected"),
     ])

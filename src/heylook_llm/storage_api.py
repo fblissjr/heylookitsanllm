@@ -12,7 +12,10 @@ Never leaks absolute filesystem paths in public or admin responses.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -591,3 +594,46 @@ async def prune_storage(
         candidates=candidates,
         wal_checkpoint=wal_res,
     )
+
+
+def check_js_security_watch_reminder(
+    interval_days: int,
+    *,
+    state_dir: Path | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Return a startup reminder string when the local JS dependency security check is overdue.
+
+    Pure local file check (zero network I/O, never raises): reads
+    ``latest_report.json`` written by ``scripts/js_security_watch.py run`` under
+    ``$HEYLOOK_JS_WATCH_DIR`` or ``~/.heylook/js-security-watch/``.
+    """
+    if interval_days <= 0:
+        return None
+    if state_dir is None:
+        env_dir = os.environ.get("HEYLOOK_JS_WATCH_DIR")
+        state_dir = Path(env_dir).expanduser() if env_dir else (Path.home() / ".heylook" / "js-security-watch")
+    report_path = state_dir / "latest_report.json"
+    cmd_hint = "python3 scripts/js_security_watch.py run (or scripts/vendor_frontend.py --check)"
+    try:
+        raw = json.loads(report_path.read_text(encoding="utf-8"))
+        checked_at = raw.get("checked_at") if isinstance(raw, dict) else None
+        if not isinstance(checked_at, str) or not checked_at.strip():
+            return f"JS dependency security check has no recorded run — run: {cmd_hint}"
+        checked_dt = datetime.fromisoformat(checked_at.strip().replace("Z", "+00:00"))
+        if checked_dt.tzinfo is None:
+            checked_dt = checked_dt.replace(tzinfo=timezone.utc)
+    except (OSError, ValueError):
+        return f"JS dependency security check has no recorded run — run: {cmd_hint}"
+
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    age_s = (now_dt - checked_dt).total_seconds()
+    if age_s >= interval_days * 86400:
+        age_days = max(interval_days, int(age_s // 86400))
+        return (
+            f"JS dependency security check last ran {age_days}d ago "
+            f"(threshold {interval_days}d) — run: {cmd_hint}"
+        )
+    return None

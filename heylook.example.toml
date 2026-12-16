@@ -54,6 +54,9 @@ folders = [
 # File telemetry is opt-in: "off" (default), "minimal", "standard", "debug".
 observability_level = "off"
 observability_retention_days = 30
+# Days between periodic startup maintenance checks: SQLite VACUUM (when freelist
+# pages exist) and JS dependency security-check reminder (0 disables both).
+maintenance_interval_days = 7
 # Cap on MLX's buffer cache within a request, in GB. Unset = MLX's default.
 # mlx_cache_limit_gb = 16.0
 

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.482] - 2026-12-16
+
+Add configurable periodic startup maintenance (`[settings].maintenance_interval_days`, default `7`, `0` disables) governing automatic SQLite `VACUUM` when freelist pages exist and a zero-network startup reminder when the local JS dependency security check is overdue (`src/heylook_llm/{__init__,settings,db,storage_api,api}.py`, `heylook.example.toml`, `docs/api_contract.md`, `docs/wiki/backend_core.md`, `tests/unit/test_{db_vacuum,settings_resolver,config_api}.py`).
+- **Operational setting (`src/heylook_llm/settings.py`, `heylook.example.toml`):**
+  - Added `maintenance_interval_days: int = Field(default=7, ge=0)` to `SettingsSchema` (exposed via `[settings]` in `heylook.toml` and `GET`/`PUT`/`DELETE /v1/admin/config`).
+- **Startup SQLite `VACUUM` (`src/heylook_llm/db.py`, `src/heylook_llm/api.py`):**
+  - Added `Store.maybe_vacuum(interval_days)` running on the dedicated store thread outside any transaction before serving requests: checks `schema_meta.last_vacuum_at` and `PRAGMA freelist_count`, runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` only when overdue and freelist pages exist, stamps `last_vacuum_at` on clean DBs without rewriting, and logs lock/OS errors without blocking startup.
+- **JS dependency security-check startup reminder (`src/heylook_llm/storage_api.py`, `src/heylook_llm/api.py`):**
+  - Added `check_js_security_watch_reminder(interval_days)` reading local `~/.heylook/js-security-watch/latest_report.json` (`$HEYLOOK_JS_WATCH_DIR`) with zero network I/O and logging a startup warning when no run is recorded or the last run is older than `maintenance_interval_days`.
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,466/2,466 passed, 0 skipped** (2 subtests); `tests/unit/test_db_vacuum.py` **8/8**; `scripts/syntax_check.py` (`133/133`), `ruff check --select F821 src/ tests/ scripts/` (`0` errors), `check_version_sync.py`, `guard_stable_channel.sh`, and docs/cap hygiene clean.
+
 ## [2.0.481] - 2026-12-16
 
 Purge stale agent rules, status docs, and retired v3 documentation, fix active contradictions across API/wiki/`sharp_edges.md`, and tighten automated doc-size, markdown-anchor, and MLX decoupling boundary guards (`src/heylook_llm/__init__.py`, `AGENTS.md`, `.claude/rules/*.md`, `docs/**`, `README.md`, `scripts/README.md`, `tests/{README,smoke/README,eval/README}.md`, `tests/unit/test_{status_doc_size,docs_hygiene,rule_paths,mlx_decoupling_boundary}.py`).

@@ -839,6 +839,118 @@ class Store:
 
         return await asyncio.get_running_loop().run_in_executor(self._executor, _checkpoint)
 
+    async def maybe_vacuum(
+        self,
+        interval_days: int,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run ``VACUUM`` on startup when overdue and freelist pages exist.
+
+        Runs on the dedicated store thread outside any explicit transaction.
+        Never raises on SQLite/OS lock errors: logs a warning and returns
+        ``{"ran": False, "reason": "error", ...}`` so startup stays resilient.
+        """
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        def _vacuum() -> dict[str, Any]:
+            if self._is_memory:
+                return {
+                    "ran": False,
+                    "reason": "memory_db",
+                    "freelist_before": 0,
+                    "bytes_before": 0,
+                    "bytes_after": 0,
+                    "reclaimed_bytes": 0,
+                    "last_vacuum_at": None,
+                }
+            if interval_days <= 0:
+                return {
+                    "ran": False,
+                    "reason": "disabled",
+                    "freelist_before": 0,
+                    "bytes_before": 0,
+                    "bytes_after": 0,
+                    "reclaimed_bytes": 0,
+                    "last_vacuum_at": None,
+                }
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'last_vacuum_at'"
+                ).fetchone()
+                raw_last = row[0] if row is not None else None
+                if raw_last:
+                    try:
+                        last_dt = datetime.fromisoformat(raw_last)
+                        if last_dt.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - last_dt).total_seconds() < interval_days * 86400:
+                            return {
+                                "ran": False,
+                                "reason": "not_due",
+                                "freelist_before": 0,
+                                "bytes_before": 0,
+                                "bytes_after": 0,
+                                "reclaimed_bytes": 0,
+                                "last_vacuum_at": raw_last,
+                            }
+                    except ValueError:
+                        pass
+
+                freelist_row = self._conn.execute("PRAGMA freelist_count").fetchone()
+                freelist_before = int(freelist_row[0]) if freelist_row else 0
+                db_file = Path(self._db_path)
+                bytes_before = db_file.stat().st_size if db_file.exists() else 0
+
+                if freelist_before == 0:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('last_vacuum_at', ?)",
+                        (now_iso,),
+                    )
+                    return {
+                        "ran": False,
+                        "reason": "no_freelist",
+                        "freelist_before": 0,
+                        "bytes_before": bytes_before,
+                        "bytes_after": bytes_before,
+                        "reclaimed_bytes": 0,
+                        "last_vacuum_at": now_iso,
+                    }
+
+                self._conn.execute("VACUUM")
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('last_vacuum_at', ?)",
+                    (now_iso,),
+                )
+                bytes_after = db_file.stat().st_size if db_file.exists() else 0
+                return {
+                    "ran": True,
+                    "reason": "vacuumed",
+                    "freelist_before": freelist_before,
+                    "bytes_before": bytes_before,
+                    "bytes_after": bytes_after,
+                    "reclaimed_bytes": max(0, bytes_before - bytes_after),
+                    "last_vacuum_at": now_iso,
+                }
+            except (sqlite3.OperationalError, OSError) as exc:
+                logger.warning("SQLite startup vacuum skipped: %s", exc)
+                return {
+                    "ran": False,
+                    "reason": "error",
+                    "error": str(exc),
+                    "freelist_before": 0,
+                    "bytes_before": 0,
+                    "bytes_after": 0,
+                    "reclaimed_bytes": 0,
+                    "last_vacuum_at": None,
+                }
+
+        return await asyncio.get_running_loop().run_in_executor(self._executor, _vacuum)
+
     async def close(self):
         def _close():
             try:

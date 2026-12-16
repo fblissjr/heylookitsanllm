@@ -56,6 +56,9 @@ class SettingsSchema(BaseModel):
     # admin UI) when you want telemetry/diagnostics captured.
     observability_level: Literal["off", "minimal", "standard", "debug"] = "off"
     observability_retention_days: int = Field(default=30, ge=0)
+    # Days between periodic startup maintenance checks: SQLite VACUUM when
+    # freelist pages exist + JS dependency security-check reminder (0 disables).
+    maintenance_interval_days: int = Field(default=7, ge=0)
     # Cap on MLX's buffer cache (GB) WITHIN a request. The allocator keeps
     # freed buffers for reuse, but the cache is already cleared after every
     # generation (MLXProvider.create_chat_completion's finally) and on every

@@ -18,7 +18,11 @@ from heylook_llm.settings import SettingsSchema, resolve_settings, resolve_setti
 _RESOLVE_ROWS = [
     pytest.param(
         {},
-        {"observability_level": "off", "observability_retention_days": 30},
+        {
+            "observability_level": "off",
+            "observability_retention_days": 30,
+            "maintenance_interval_days": 7,
+        },
         id="empty_yields_documented_defaults",
     ),
     pytest.param(
@@ -27,8 +31,8 @@ _RESOLVE_ROWS = [
         id="db_value_overrides_default",
     ),
     pytest.param(
-        {"observability_level": "off", "observability_retention_days": 7},
-        {"observability_level": "off", "observability_retention_days": 7},
+        {"observability_level": "off", "observability_retention_days": 7, "maintenance_interval_days": 14},
+        {"observability_level": "off", "observability_retention_days": 7, "maintenance_interval_days": 14},
         id="multiple_values",
     ),
 ]
@@ -53,6 +57,7 @@ class TestRobustness:
         [
             pytest.param({"observability_level": "loud"}, id="invalid_db_value_raises"),
             pytest.param({"observability_retention_days": -5}, id="out_of_range_raises"),
+            pytest.param({"maintenance_interval_days": -1}, id="negative_maintenance_interval_raises"),
         ],
     )
     def test_invalid_stored_value_raises(self, stored):

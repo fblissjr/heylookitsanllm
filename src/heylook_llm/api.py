@@ -103,8 +103,30 @@ async def lifespan(app: FastAPI):
     # [settings] > default -- no env-var override layer, by design) and
     # disclose what's being written (open-source: user must see it's local).
     from heylook_llm.config_api import apply_runtime_settings, observability_log_dir
-    from heylook_llm.storage_api import format_storage_startup_summary
+    from heylook_llm.storage_api import (
+        check_js_security_watch_reminder,
+        format_storage_startup_summary,
+    )
     _obs = apply_runtime_settings(app)
+    try:
+        vac = await app.state.db.maybe_vacuum(_obs.maintenance_interval_days)
+        if vac.get("ran"):
+            logging.info(
+                "SQLite startup vacuum reclaimed %.2f MB (%d -> %d bytes, freelist=%d pages, interval=%dd)",
+                vac["reclaimed_bytes"] / 1_000_000.0,
+                vac["bytes_before"],
+                vac["bytes_after"],
+                vac["freelist_before"],
+                _obs.maintenance_interval_days,
+            )
+    except Exception:
+        logging.debug("SQLite startup vacuum skipped", exc_info=True)
+    try:
+        js_reminder = check_js_security_watch_reminder(_obs.maintenance_interval_days)
+        if js_reminder:
+            logging.warning("%s", js_reminder)
+    except Exception:
+        logging.debug("JS security check reminder skipped", exc_info=True)
     logging.info(
         "Observability: level=%s · %s (JSONL) · %dd retention · nothing transmitted "
         "· configure/disable: /v1/admin/config",
