@@ -48,7 +48,8 @@ dependencies = [
     "torch>=2.13.0",
     # Web framework + server
     "fastapi>=0.141.1",
-    "uvicorn[standard]>=0.52.3",
+    "uvicorn>=0.52.3",
+    "httptools>=0.9.0",        # Fast C HTTP parser (without uvicorn[standard]'s watchfiles/dotenv/websockets)
     "pydantic>=2.13.4",
     # Data + serialization
     "tomli-w>=1.2.0",          # Authoritative for models.toml WRITES (values/layout/order)
@@ -73,7 +74,6 @@ dev = [
     "pytest-asyncio>=1.4.0",
     "httpx>=0.28.1",       # TestClient / API contract tests
     "pyyaml>=6.0.3",       # scripts/export_openapi.py --yaml
-    "py-spy>=0.4.2",       # Sampling profiler
 ]
 # No build/twine: `uv build` and `uv publish` cover both, and this repo is
 # uv-only (dropped 2026-08-18 -- nothing referenced them).
@@ -106,11 +106,18 @@ version = { attr = "heylook_llm.__version__" }
 # Replaces every transformers constraint in the graph (strips the upper bounds
 # mlx-vlm pins). Keep equal to the [project.dependencies] floor.
 override-dependencies = ["transformers>=5.15.0"]
-# orjson never installs (dropped 2026-12-11 over unpatched loads/dumps
-# vulnerabilities; see CHANGELOG 2.0.390). llguidance never installs (pulled
-# lazily by mlx-vlm only for grammar-constrained response_format, which was
-# removed from /v1/messages in v2.0.469).
-exclude-dependencies = ["orjson", "llguidance"]
+# Packages never installed even when pulled transitively by upstream deps
+# (any future eager import fails loudly at test/import time):
+exclude-dependencies = [
+    "orjson",        # dropped 2026-12-11 (unpatched loads/dumps CVEs; v2.0.390)
+    "llguidance",    # lazy in mlx-vlm; /v1/messages response_format removed in v2.0.469
+    "datasets",      # mlx-vlm train/eval only; pulls pyarrow + pandas + multiprocess (~174 MiB)
+    "cryptography",  # mlx-vlm.server Fernet only; unused by heylook (OpenSSL/Rust surface)
+    "hf-xet",        # optional HF Hub Xet binary; heylook loads local Storage/llms/
+    "kernels",       # optional transformers remote Hub kernel loader; unwanted on local server
+    "sounddevice",   # mlx-audio CLI PortAudio playback only; heylook is a headless server
+    "websockets",    # heylook uses SSE only (zero WebSocket routes)
+]
 # Public pyproject.toml / uv.lock stay on clean PyPI releases (zero external git
 # SHAs). Local bleeding-edge builds live outside the repo under ~/.heylook/ via
 # scripts/build_llama.py and scripts/build_mlx.py.

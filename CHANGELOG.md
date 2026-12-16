@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.470] - 2026-12-15
+
+Trim unused transitive bloat and native/network dependency surface from `pyproject.toml` and `uv.lock` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/__init__.py`, `docs/project/CURRENT.md`).
+- **Leaner dependency graph (−16 packages, `105 → 89` third-party packages; `.venv` `1,321.3 → 1,112.1 MiB`, `−209.2 MiB`):**
+  - Replaced `uvicorn[standard]>=0.52.3` with `uvicorn>=0.52.3` + `httptools>=0.9.0` (keeping explicit `uvloop`, dropping unused `watchfiles`, `python-dotenv`, and `websockets`).
+  - Removed unused `py-spy` from `[dependency-groups].dev` (run on demand via `uvx py-spy`).
+  - Expanded `[tool.uv] exclude-dependencies` (alongside `orjson` & `llguidance`) with `datasets` (drops `pyarrow`, `pandas`, `dill`, `multiprocess`, `python-dateutil`, `tzdata`, `xxhash`), `cryptography` (OpenSSL/Rust surface used only by `mlx-vlm`'s unused server), `hf-xet`, `kernels` (remote Hub kernel downloader), `sounddevice` (PortAudio CLI playback), and `websockets` (SSE-only server).
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2425 passed, 0 skipped, 0 failed, 2 subtests passed`); Chrome CDP `cd tests/e2e && node run.mjs` (`51/51 passed`, `0` page errors); `scripts/syntax_check.py` (`131/131`), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene (`15/15`) clean; verified zero excluded packages remain in `.venv`.
+
 ## [2.0.469] - 2026-12-15
 
 Remove grammar-constrained `response_format` from `/v1/messages`, exclude unused `llguidance`, and retire historical `docs/frontend_v3_spec.md` (`pyproject.toml`, `uv.lock`, `src/heylook_llm/{config,messages_api,schema/{messages,converters},providers/{mlx_provider,llama_server_provider,common/template_info}}.py`, `tests/unit/{test_response_format,test_request_schema_parity}.py`, `.claude/rules/engine-contract.md`, `docs/{README,api_contract,api_integration,frontend_v3_user_guide,wiki/{providers_architecture,performance_optimizations},project/CURRENT}.md`, removed `docs/frontend_v3_spec.md`).
