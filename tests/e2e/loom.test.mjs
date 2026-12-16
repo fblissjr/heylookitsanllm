@@ -274,6 +274,22 @@ test('substrates: sanitizeParamsForModel preserves thinking_loop_guard, zero con
   const dropped = sanitizeParamsForModel({ thinking: true, thinking_loop_guard: 'strict' }, ggufRow);
   assert.equal('thinking_loop_guard' in dropped.params, false);
   assert.equal(dropped.warnings.length, 1);
+
+  // Off-depth reasoning_effort keeps thinking disabled in compileMessagesRequest
+  const qwenRow = {
+    id: 'Qwen4-35B-A3B-MLX-8bit',
+    provider: 'mlx',
+    capabilities: ['chat', 'thinking', 'reasoning_effort'],
+    engine: { thinking: { switch: { variable: 'enable_thinking' }, depth: { values: ['off', 'low', 'high'], off: ['off'], default: 'high' } } },
+  };
+  const wOff = createWeave({ text: 'Hello' });
+  const offReq = compileMessagesRequest(wOff, wOff.rootId, {
+    substrate: 'raw',
+    modelRow: qwenRow,
+    baseParams: { reasoning_effort: 'off' },
+  });
+  assert.equal(offReq.body.reasoning_effort, 'off');
+  assert.equal(offReq.body.thinking, undefined);
 });
 
 test('runner: normalizeUsage reads nested build_performance cache contract', () => {
@@ -284,6 +300,9 @@ test('runner: normalizeUsage reads nested build_performance cache contract', () 
       prompt_tps: 310.7,
       generation_duration_ms: 1134,
       cache: { cached_tokens: 180, prompt_tokens: 200, outcome: 'reused' },
+      decoding: { thinking_loop_guard: 'standard', thinking_loop_broken_at: 412 },
+      speculative: { drafted: 20, accepted: 14, acceptance_rate: 0.7 },
+      sampling: { values: { temperature: 1.0 }, sources: { temperature: 'vendor' } },
     },
   );
   assert.equal(norm.prompt_tokens, 200);
@@ -293,6 +312,9 @@ test('runner: normalizeUsage reads nested build_performance cache contract', () 
   assert.equal(norm.tps, 42.3);
   assert.equal(norm.prompt_tps, 310.7);
   assert.equal(norm.duration_ms, 1134);
+  assert.deepEqual(norm.decoding, { thinking_loop_guard: 'standard', thinking_loop_broken_at: 412 });
+  assert.deepEqual(norm.speculative, { drafted: 20, accepted: 14, acceptance_rate: 0.7 });
+  assert.deepEqual(norm.sampling, { values: { temperature: 1.0 }, sources: { temperature: 'vendor' } });
 });
 
 test('weave: dataUrl allowlist and prototype-key sanitization on import', () => {

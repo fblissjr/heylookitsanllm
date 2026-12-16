@@ -33,7 +33,6 @@ globalThis.document = {
 const {
   formatDecodingStats,
   activeDecodingSummary,
-  renderEngineCompact,
 } = await import('../../frontend/js/engine.js');
 
 test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () => {

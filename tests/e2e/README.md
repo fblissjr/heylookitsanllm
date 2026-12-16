@@ -1,6 +1,6 @@
 # Frontend browser checks
 
-Last updated: 2026-11-24
+Last updated: 2026-12-16
 
 Checks that drive the real frontend in a real browser. There is nothing to
 install: the driver is `lib/cdp.mjs`, which starts the system's Chrome headless
@@ -121,20 +121,11 @@ history at commit `310c7ac4` (`git show 310c7ac4:tests/e2e/render.mjs`).
 Ported into `run.mjs`: the streaming-markdown property check, the raw-HTML and
 URL-scheme checks on `renderMarkdown`, and the checks written for v2.0.279.
 
-Not ported, and worth porting first when a change touches their area:
+Not ported, and worth porting only if triggered:
 
-- The server-free chat checks in `render.mjs`, which ran the real page against
-  a stub store and an SSE drip (`serveV3`, `makeStubStore`, `streamDrip`). The
-  stub store is a plain object and the drip is a plain node server; only their
-  wiring used puppeteer. Most of that file's checks were about the message
-  list being reconciled rather than rebuilt, scroll-follow across a mid-stream
-  viewport change, and what an open editor survives.
 - `paint_cost.mjs`, the instrument that read Chrome's layout and script
-  counters across one streamed reply (`docs/project/plan_dark_mode.md`,
-  Phase 5). It depended on the same stub store and drip.
-- The model-driven suites: streaming cadence, edit, regenerate and delete
-  truncation, stop keeping the partial, presets, the Models and Perf pages,
-  the notebook, and the multi-engine arms.
+  counters across one streamed reply (in git history at `310c7ac4`).
+- Multi-engine GGUF browser arms (covered by `tests/smoke/run.py`).
 
 ## Config (env vars)
 
@@ -145,7 +136,7 @@ Not ported, and worth porting first when a change touches their area:
 | `E2E_CHROME` | `/Applications/Google Chrome.app/…` | Chrome binary path |
 | `E2E_HEADFUL` | (unset) | set to any value to watch the browser |
 | `IOS_SIM_BASE` | `http://127.0.0.1:8000` | `ios-sim.mjs` only: the running server to load the frontend from |
-| `IOS_SIM_DEVICE` | `iPhone 15 Pro` | `ios-sim.mjs` only: simulator device name; `IOS_SIM_UDID` bypasses the lookup |
+| `IOS_SIM_DEVICE` | `iPhone 17 Pro` | `ios-sim.mjs` only: simulator device name; `IOS_SIM_UDID` bypasses the lookup |
 | `IOS_SIM_PORT` | `4445` | `ios-sim.mjs` only: safaridriver port |
 | `IOS_SIM_SHOTS` | `<os tmpdir>/heylook-ios-sim` | `ios-sim.mjs` only: where screenshots go |
 | `IOS_SIM_KEEP` | (unset) | `ios-sim.mjs` only: leave the simulator booted afterwards |
@@ -163,5 +154,4 @@ Not ported, and worth porting first when a change touches their area:
 - `lib/harness.mjs`: `Suite`, `assert`, `waitFor`, `skip` and the summary
   printer.
 - `ios-sim.mjs`: the Simulator check above.
-- `embed-kit.test.mjs`, `preset-io.test.mjs`: pure JS unit tests under
-  `node --test`.
+- `*.test.mjs`: pure JS unit tests under `node --test` (`audio-kit`, `decoding-visibility`, `embed-kit`, `frontend-fixes`, `frontend-wiring`, `loom`, `preset-io`, `settings-bag`, `settings-thinking`, `streaming-and-api`).

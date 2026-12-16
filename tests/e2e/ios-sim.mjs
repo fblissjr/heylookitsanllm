@@ -330,7 +330,7 @@ async function main() {
       if (!after) skip(NO_KEYBOARD);
       const navIn = inVisual(after.nav, after);
       const barIn = inVisual(after.bar, after);
-      console.log(`[ios] bottom nav ${navIn ? 'still visible' : 'off the visual viewport'}; top bar ${barIn ? 'still visible' : 'scrolled away'}; page scrolled ${after.scrollY - before.scrollY}px`);
+      console.log(`[ios] top shell bar ${navIn ? 'still visible' : 'off the visual viewport'}; chat bar ${barIn ? 'still visible' : 'scrolled away'}; page scrolled ${after.scrollY - before.scrollY}px`);
       console.log('[ios] decision input: if the nav is visible AND the field is inside the visual viewport, hiding the nav on focus buys vertical space; if the nav is already off-screen, it costs nothing and buys nothing.');
     });
   } finally {

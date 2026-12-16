@@ -373,7 +373,26 @@ test('thinking_loop_guard is capability-gated, hides when thinking off, and flow
   });
   const sel = mlxPanel.find((n) => n.id === 'set-thinking_loop_guard');
   assert.ok(sel, 'expected #set-thinking_loop_guard on MLX thinking_loop_guard-capable model');
+  const guardRow = mlxPanel.find(
+    (n) => n.className.includes('settings-row') && n.find?.((c) => c.id === 'set-thinking_loop_guard'),
+  );
+  assert.ok(guardRow, 'expected .settings-row wrapping #set-thinking_loop_guard');
+  assert.equal(guardRow.hidden, false, 'guard row should be visible while thinking is enabled');
 
+  // Turning thinking off must hide the thinking_loop_guard sub-row.
+  bag.set('enable_thinking', false);
+  const mlxPanelOff = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'thinking_budget', 'thinking_loop_guard'],
+    modelDefaults: { enable_thinking: true },
+  });
+  const guardRowOff = mlxPanelOff.find(
+    (n) => n.className.includes('settings-row') && n.find?.((c) => c.id === 'set-thinking_loop_guard'),
+  );
+  assert.ok(guardRowOff, 'expected guard row node to exist in DOM');
+  assert.equal(guardRowOff.hidden, true, 'guard row must hide when enable_thinking is false');
+
+  bag.set('enable_thinking', true);
   bag.set('thinking_loop_guard', 'strict');
   const mlxModel = { caps: ['chat', 'thinking', 'thinking_budget', 'thinking_loop_guard'], thinking: null };
   const ggufModel = { caps: ['chat', 'thinking', 'thinking_budget'], thinking: null };

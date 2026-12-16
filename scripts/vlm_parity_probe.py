@@ -184,7 +184,7 @@ def _run(args) -> dict:
     from mlx_vlm.generate.ar import generate_step
 
     from heylook_llm.providers import mlx_provider as mp
-    from mlx_vlm.generate.common import generation_stream
+    from heylook_llm.providers.common.mlx_stream import generation_stream
 
     cfg = _resolve_config(args.model)
     if args.step:
@@ -236,7 +236,7 @@ def _run(args) -> dict:
         return toks, align_margins(heylook_calls, [int(t) for t in toks])
 
     def upstream() -> tuple[list[int], list]:
-        inputs = captured[-1]
+        inputs = captured[0]
         extras = {k: v for k, v in inputs.items()
                   if k not in ("input_ids", "pixel_values", "attention_mask")}
         kw = {} if not args.step else {"prefill_step_size": args.step}
@@ -255,7 +255,7 @@ def _run(args) -> dict:
         first = next((i for i in range(n) if ours[i] != theirs[i]), None)
         prompt_ok = None
         if content is not None and prompts:
-            prompt_ok = prompts[-1] == reference_prompt(content)
+            prompt_ok = prompts[0] == reference_prompt(content)
         row = {"case": label, "prompt_matches_mlx_vlm": prompt_ok,
                "heylook_tokens": len(ours), "upstream_tokens": len(theirs),
                "compared": n, "first_divergence": first,

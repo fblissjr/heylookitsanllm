@@ -52,6 +52,7 @@ class FakeElement {
     const out = [];
     const match = (el) => {
       if (sel.startsWith('#')) return el.id === sel.slice(1);
+      if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
       if (sel === 'option[value=""]') return el.tagName === 'OPTION' && el.value === '';
       if (sel.includes(',')) return sel.split(',').some((s) => el.tagName === s.trim().toUpperCase());
       return el.tagName === sel.toUpperCase();
@@ -227,6 +228,18 @@ test('hydratePresetSchema hydrates capability and dependsOn without dead writes'
     });
     const budgetInput = panel.querySelector('#dep-test-thinking_budget_tokens');
     assert.ok(budgetInput);
+    const budgetRow = panel.querySelectorAll('.settings-row').find((r) => r.querySelector('#dep-test-thinking_budget_tokens'));
+    assert.ok(budgetRow, 'expected .settings-row wrapping thinking_budget_tokens');
+    assert.equal(budgetRow.hidden, true, 'budget row must hide when enable_thinking is false');
+
+    bag.set('enable_thinking', true);
+    const panelOn = createSettingsPanel({
+      bag,
+      idPrefix: 'dep-test',
+      caps: ['thinking', 'thinking_budget'],
+    });
+    const budgetRowOn = panelOn.querySelectorAll('.settings-row').find((r) => r.querySelector('#dep-test-thinking_budget_tokens'));
+    assert.equal(budgetRowOn.hidden, false, 'budget row must show when enable_thinking is true');
   } finally {
     Object.keys(PARAM_META.layer_contrast).forEach((k) => delete PARAM_META.layer_contrast[k]);
     Object.assign(PARAM_META.layer_contrast, prevContrast);

@@ -86,7 +86,7 @@ def http_asker():
                                    headers={"Content-Type": "application/json", **client_auth_headers()})
         if json.loads(urllib.request.urlopen(r, timeout=60).read()).get("deleted_count") != 1:
             sys.exit(f"could not clear {a.model}'s prefix cache; a fresh run would not be fresh")
-    return ask, None, clear
+    return ask, None, clear, lambda: None
 
 
 def inproc_asker():
@@ -140,10 +140,13 @@ def inproc_asker():
             time.sleep(0.05)
         sys.exit(f"could not clear {a.model}'s prefix cache; a fresh run would not be fresh")
 
-    return ask, judge, clear
+    def close():
+        on_worker(lambda: provider.unload(drain=False))
+
+    return ask, judge, clear, close
 
 
-ask, judge, evict = http_asker() if a.server else inproc_asker()
+ask, judge, evict, close = http_asker() if a.server else inproc_asker()
 
 
 def run_hop(label, msgs, prime):
@@ -167,17 +170,20 @@ def run_hop(label, msgs, prime):
 questions = ["Name one planet.", "How far is it from the sun, roughly?",
              "What is its largest moon?", "Is that moon larger than ours?"]
 hops, convo, prev = [], [], None
-for i, q in enumerate(questions):
-    msgs = convo + [{"role": "user", "content": q}]
-    hop, fresh = run_hop(f"extend-{i}", msgs, prev)
-    hops.append(hop)
-    prev = msgs
-    convo = msgs + [{"role": "assistant", "content": fresh}]
+try:
+    for i, q in enumerate(questions):
+        msgs = convo + [{"role": "user", "content": q}]
+        hop, fresh = run_hop(f"extend-{i}", msgs, prev)
+        hops.append(hop)
+        prev = msgs
+        convo = msgs + [{"role": "assistant", "content": fresh}]
 
-# edit hop: rewrite the second user turn, keep the first exchange
-edited = convo[:2] + [{"role": "user", "content": "Name its closest neighbour planet."}]
-hop, _ = run_hop("edit", edited, prev)
-hops.append(hop)
+    # edit hop: rewrite the second user turn, keep the first exchange
+    edited = convo[:2] + [{"role": "user", "content": "Name its closest neighbour planet."}]
+    hop, _ = run_hop("edit", edited, prev)
+    hops.append(hop)
+finally:
+    close()
 
 commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 dirty = bool(subprocess.run(["git", "status", "--porcelain", "src"], capture_output=True, text=True).stdout.strip())

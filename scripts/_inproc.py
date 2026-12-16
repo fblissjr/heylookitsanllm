@@ -50,12 +50,13 @@ def resolve_config(model_id: str, overrides: dict | None = None) -> tuple[str, d
 
 def load_provider(model_id: str, overrides: dict | None = None):
     """(provider, provider_name, on_worker). ``on_worker(fn)`` runs ``fn``
-    where the server would: MLX on one pinned thread inside mlx-vlm's
+    where the server would: MLX on one pinned thread inside heylook's
     generation stream (streams are thread-local); gguf inline."""
     provider_name, cfg = resolve_config(model_id, overrides)
     if provider_name == "mlx":
         import mlx.core as mx
-        from mlx_vlm.generate.common import generation_stream
+
+        from heylook_llm.providers.common.mlx_stream import generation_stream
 
         from heylook_llm.providers.mlx_provider import MLXProvider as Provider
         pool = ThreadPoolExecutor(1)

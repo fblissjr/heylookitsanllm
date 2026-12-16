@@ -496,7 +496,8 @@ def worker(args) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         import mlx.core as mx
-        from mlx_vlm.generate.common import generation_stream
+
+        from heylook_llm.providers.common.mlx_stream import generation_stream
 
         from heylook_llm.providers.mlx_provider import MLXProvider as Provider
         pool = ThreadPoolExecutor(1)

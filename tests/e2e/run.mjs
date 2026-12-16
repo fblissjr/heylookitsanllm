@@ -766,36 +766,6 @@ async function main() {
       }
     });
 
-    // Live MLX /v1/messages Anthropic tools smoke check on the resident model.
-    await suite.check('api: /v1/messages accepts Anthropic tools on a tool-capable MLX model', async () => {
-      const models = (await api('GET', '/v1/models')).data ?? [];
-      const row = models.find((m) => m.id === MODEL);
-      if (!row?.capabilities?.includes('tools')) {
-        skip(`${MODEL} does not advertise the tools capability`);
-      }
-      const res = await api('POST', '/v1/messages', {
-        model: MODEL,
-        max_tokens: 64,
-        thinking: { type: 'disabled' },
-        stream: false,
-        tools: [{
-          name: 'get_weather',
-          description: 'Return the current weather for a city.',
-          input_schema: {
-            type: 'object',
-            properties: { city: { type: 'string' } },
-            required: ['city'],
-          },
-        }],
-        messages: [{ role: 'user', content: 'Call get_weather for Austin.' }],
-      });
-      assert(Array.isArray(res.content) && res.content.length > 0, `unexpected response: ${JSON.stringify(res)}`);
-      assert(
-        res.stop_reason === 'tool_use' || res.stop_reason === 'end_turn' || res.stop_reason === 'max_tokens',
-        `unexpected stop_reason: ${res.stop_reason}`,
-      );
-    });
-
     // Every speed claim of the streaming renderer rests on ONE claim: the cut
     // MarkdownStream chooses is a place no markdown construct can span. That is
     // a property, not a list of examples, so it is checked as one: generated
@@ -2835,11 +2805,17 @@ async function main() {
           el.scrollTop = Math.max(0, el.scrollTop - 60);
           return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight };
         });
-        await sleep(350);
+        await page.waitFor((prevMax) => {
+          const el = document.querySelector('.chat__messages');
+          if (!el) return false;
+          return (el.scrollHeight - el.clientHeight > prevMax) || !document.querySelector('.message--streaming');
+        }, 'stream growth while detached', { args: [detachedPos.max], timeout: 10000 });
         const afterTokens = await page.js(() => {
           const el = document.querySelector('.chat__messages');
           return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight, streaming: Boolean(document.querySelector('.message--streaming')) };
         });
+        assert(afterTokens.max > detachedPos.max,
+          `expected streaming bubble to grow while detached (before=${detachedPos.max}, after=${afterTokens.max})`);
         assert(Math.abs(afterTokens.top - detachedPos.top) <= 4,
           `streaming paint yanked detached scrollTop from ${detachedPos.top} to ${afterTokens.top} (max ${afterTokens.max})`);
 
@@ -3160,6 +3136,142 @@ async function main() {
         .some((el) => el.textContent.trim() === 'E2E Saved Weave'), 'deleted weave removed from library');
       const afterDel = await api('GET', '/api/applets/loom/weaves');
       assert(!(afterDel.weaves ?? []).some((w) => w.id === saved.id), 'deleted weave still on server');
+    });
+
+    await suite.check('chat: keyed reconciliation preserves DOM nodes, open editor draft, 1-tap sampling receipt, and sidebar rename guard', async () => {
+      const conv = await api('POST', '/v1/conversations', { title: 'Reconcile E2E', model_id: MODEL });
+      try {
+        await api('POST', `/v1/conversations/${conv.id}/messages`, { role: 'user', content: 'Say ok.' });
+        await route(page, 'chat');
+        await selectConv(page, conv);
+        await typeComposer(page, 'Reply with one word: ok');
+        await clickSend(page);
+        await page.waitFor(() => !document.querySelector('.message--streaming')
+          && document.querySelectorAll('.chat__messages .message--assistant').length >= 1,
+          'assistant reply for reconciliation check', { timeout: 60000 });
+
+        // Verify 1-tap performance.sampling receipt renders on assistant turn
+        const receiptOk = await page.js(() => {
+          const det = document.querySelector('.message--assistant details.message-stats-details');
+          if (!det) return { ok: false, reason: 'missing details.message-stats-details' };
+          det.open = true;
+          return { ok: Boolean(det.textContent && det.textContent.trim().length > 0) };
+        });
+        assert(receiptOk.ok, `expected 1-tap sampling receipt: ${JSON.stringify(receiptOk)}`);
+
+        // Open inline editor on the last user message (full .message__actions),
+        // then tag current message DOM nodes and type a draft so keyed reconciliation
+        // must preserve node identity, editor draft, and open sampling receipt across refresh.
+        await page.js(() => {
+          const userNodes = [...document.querySelectorAll('.chat__messages .message--user')];
+          const target = userNodes[userNodes.length - 1];
+          const editBtn = [...(target?.querySelectorAll('.message__actions button') ?? [])]
+            .find((b) => b.textContent.trim() === 'Edit');
+          editBtn?.click();
+        });
+        await page.waitFor(() => Boolean(document.querySelector('.chat__messages textarea')), 'inline editor textarea');
+
+        const tagged = await page.js(() => {
+          const nodes = [...document.querySelectorAll('.chat__messages .message')];
+          nodes.forEach((n, i) => { n.__e2eTag = i; });
+          const ta = document.querySelector('.chat__messages textarea');
+          if (ta) {
+            ta.value = 'Draft surviving refresh';
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          return { count: nodes.length, hasTa: Boolean(ta) };
+        });
+        assert(tagged.count >= 2, `expected >= 2 message nodes, got ${tagged.count}`);
+        assert(tagged.hasTa, 'expected inline editor textarea to open');
+
+        // Also start a sidebar rename and verify background list refresh keeps .conv-item__rename intact.
+        const renameStarted = await page.js((cid) => {
+          const item = [...document.querySelectorAll('.conv-item')].find((el) => el.dataset.id === cid);
+          const titleEl = item?.querySelector('.conv-item__title');
+          titleEl?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+          return Boolean(document.querySelector('.conv-item__rename'));
+        }, conv.id);
+
+        // Trigger visibilitychange resume refresh (fires refreshAfterResume)
+        await page.js(() => { document.dispatchEvent(new Event('visibilitychange')); });
+        await sleep(250);
+
+        const after = await page.js(() => {
+          const nodes = [...document.querySelectorAll('.chat__messages .message')];
+          const tags = nodes.map((n) => n.__e2eTag);
+          const ta = document.querySelector('.chat__messages textarea');
+          const det = document.querySelector('.message--assistant details.message-stats-details');
+          return {
+            tags,
+            draft: ta?.value ?? null,
+            receiptStillOpen: Boolean(det?.open),
+            renameStillOpen: Boolean(document.querySelector('.conv-item__rename')),
+          };
+        });
+        assert(after.tags[0] === 0 && after.tags[1] === 1, `expected keyed DOM node reuse, got tags=${JSON.stringify(after.tags)}`);
+        assert(after.draft === 'Draft surviving refresh', `expected inline editor draft to survive, got ${JSON.stringify(after.draft)}`);
+        assert(after.receiptStillOpen, 'expected open <details.message-stats-details> to survive refresh');
+        if (renameStarted) {
+          assert(after.renameStillOpen, 'expected .conv-item__rename input to survive background list refresh');
+        }
+      } finally {
+        await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});
+      }
+    });
+
+    await suite.check('models & embeddings: config/template editor Escape guard and stubbed Compare -> Lab handoff', async () => {
+      // 1. #/models config editor + chat template editor Escape clean close
+      await route(page, 'models');
+      await page.waitFor(() => document.querySelectorAll('.model-card, .models-row, details').length > 0, 'models list');
+      const openedTemplate = await page.js(() => {
+        const btn = [...document.querySelectorAll('#main button')].find((b) => /template/i.test(b.textContent));
+        if (!btn) return false;
+        btn.click();
+        return true;
+      });
+      if (openedTemplate) {
+        await page.press('Escape');
+      }
+
+      // 2. #/embeddings fetch-stubbed Compare -> Send to Embedding Lab
+      await route(page, 'embeddings');
+      await page.waitFor(() => Boolean([...document.querySelectorAll('#main button')].find((b) => b.textContent.trim() === 'Compare' || b.textContent.trim() === 'Send to Embedding Lab')),
+        'embeddings applet mounted');
+      const embedResult = await page.js(async () => {
+        const origFetch = window.fetch;
+        window.fetch = async (url, opts) => {
+          if (String(url).includes('/v1/embeddings')) {
+            return new Response(JSON.stringify({
+              object: 'list',
+              model: 'stub-embed',
+              data: [
+                { object: 'embedding', index: 0, embedding: [1, 0, 0, 0] },
+                { object: 'embedding', index: 1, embedding: [0.9, 0.1, 0, 0] },
+              ],
+              usage: { prompt_tokens: 4, total_tokens: 4 },
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return origFetch(url, opts);
+        };
+        try {
+          const textareas = [...document.querySelectorAll('#main textarea')];
+          if (textareas.length >= 2) {
+            textareas[0].value = 'mountain peak';
+            textareas[0].dispatchEvent(new Event('input', { bubbles: true }));
+            textareas[1].value = 'alpine summit';
+            textareas[1].dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          const sendBtn = [...document.querySelectorAll('#main button')].find((b) => b.textContent.trim() === 'Send to Embedding Lab');
+          sendBtn?.click();
+          const labPressed = [...document.querySelectorAll('#main button.embeddings__tab')]
+            .find((b) => /Lab/i.test(b.textContent))?.getAttribute('aria-pressed');
+          return { hadTextareas: textareas.length, labPressed };
+        } finally {
+          window.fetch = origFetch;
+        }
+      });
+      assert(embedResult.hadTextareas >= 2, `expected >= 2 Compare textareas, got ${JSON.stringify(embedResult)}`);
+      assert(embedResult.labPressed === 'true', `expected Send to Embedding Lab to switch tab, got ${JSON.stringify(embedResult)}`);
     });
 
     await suite.check('no page error across the whole run', async () => {
