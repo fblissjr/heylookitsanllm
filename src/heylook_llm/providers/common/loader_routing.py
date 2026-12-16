@@ -55,12 +55,10 @@ def mlx_vlm_supports(model_type: str) -> bool:
     if not model_type:
         return False
     try:
-        import importlib
+        from . import mlx_vlm_adapter
 
-        from mlx_vlm.utils import MODEL_REMAPPING  # type: ignore[import-not-found]
-
-        mt = MODEL_REMAPPING.get(model_type.lower(), model_type.lower())
-        importlib.import_module(f"mlx_vlm.models.{mt}")
+        mt = mlx_vlm_adapter.model_remapping().get(model_type.lower(), model_type.lower())
+        mlx_vlm_adapter.import_model_module(mt)
         return True
     except Exception:
         return False
@@ -80,12 +78,14 @@ def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
     if not isinstance(mt, str):
         return None
     try:
-        from mlx_vlm.speculative.drafters import DRAFTER_KIND_BY_MODEL_TYPE
+        from . import mlx_vlm_adapter
+
+        drafter_map = mlx_vlm_adapter.drafter_kind_by_model_type()
     except Exception:
         return None
-    if not isinstance(DRAFTER_KIND_BY_MODEL_TYPE, dict):
+    if not isinstance(drafter_map, dict):
         return None
-    kind = DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
+    kind = drafter_map.get(mt)
     if not isinstance(kind, str) or mlx_vlm_supports(mt):
         return None
     return kind
@@ -126,9 +126,9 @@ def has_bundled_mlx_mtp(path: Path, config_data: Optional[dict] = None) -> bool:
     if not isinstance(config_data, dict) or not config_data:
         return False
     try:
-        from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+        from . import mlx_vlm_adapter
 
-        splitter = get_mtp_splitter(source_config=config_data)
+        splitter = mlx_vlm_adapter.get_mtp_splitter(source_config=config_data)
         if splitter is None:
             return False
         tc = splitter.read_text_config(config_data)

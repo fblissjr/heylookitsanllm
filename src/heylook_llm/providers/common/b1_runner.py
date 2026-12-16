@@ -44,8 +44,9 @@ def _make_model_cache(lm: Any) -> list[Any]:
         return list(make_cache())
     layers = getattr(lm, "layers", None)
     if layers is not None:
-        from mlx_vlm.models.cache import KVCache
+        from . import mlx_vlm_adapter
 
+        KVCache = mlx_vlm_adapter.kv_cache_class()
         return [KVCache() for _ in range(len(layers))]
     raise ValueError("language_model exposes neither make_cache() nor layers")
 
@@ -161,12 +162,9 @@ def get_or_create_b1_cache(apc_manager: Any) -> Optional[PrefixCacheStore]:
 
 
 def _generation_stream():
-    try:
-        from mlx_vlm.generate.common import generation_stream
+    from .mlx_stream import generation_stream
 
-        return generation_stream
-    except ImportError:
-        return mx.default_stream(mx.default_device())
+    return generation_stream
 
 
 def _resolve_draft_block_size(
@@ -223,7 +221,11 @@ def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
 
 
 def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) -> None:
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, CacheList, RotatingKVCache
+    from . import mlx_vlm_adapter
+
+    _, RotatingKVCache, BufferedRotatingKVCache, _, CacheList = (
+        mlx_vlm_adapter.cache_classes()
+    )
 
     def _convert(entry: Any) -> Any:
         t = type(entry)
@@ -491,7 +493,9 @@ def _plan_chunk_stops(
 
 
 def _uniform_cache_offset(prompt_cache: list[Any]) -> Optional[int]:
-    from mlx_vlm.models.cache import CacheList
+    from . import mlx_vlm_adapter
+
+    _, _, _, _, CacheList = mlx_vlm_adapter.cache_classes()
 
     offsets: list[int] = []
 
@@ -1027,12 +1031,12 @@ def generate_b1(
 
             spec_prefill_kw: dict[str, Any] = {}
             if drafting:
-                from mlx_vlm.speculative.utils import (
-                    speculative_hidden_state,
-                    speculative_prefill_kwargs,
-                )
+                from . import mlx_vlm_adapter
 
-                spec_prefill_kw = speculative_prefill_kwargs(draft[1], draft[0])
+                speculative_hidden_state = mlx_vlm_adapter.speculative_hidden_state
+                spec_prefill_kw = mlx_vlm_adapter.speculative_prefill_kwargs(
+                    draft[1], draft[0]
+                )
                 if draft[1] == "dflash":
                     dflash_prefiller = DFlashPrefiller(
                         model,

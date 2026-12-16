@@ -228,7 +228,7 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
     if not getattr(provider, "is_vlm", False):
         raise InvalidGenerationRequest(f"{provider.model_id} is served as text; it takes no images")
     import mlx.core as mx
-    from mlx_vlm.generate.common import generation_stream
+    from .providers.common.mlx_stream import generation_stream
 
     from .providers.mlx_provider import vlm_apply_chat_template, vlm_prepare_inputs
     from .streaming_utils import _executor_pool

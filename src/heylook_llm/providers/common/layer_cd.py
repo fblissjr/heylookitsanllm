@@ -378,7 +378,9 @@ def forward_layer_contrast(
         )
 
     import mlx.core as mx
-    from mlx_vlm.models.base import LanguageModelOutput
+    from . import mlx_vlm_adapter
+
+    LanguageModelOutput = mlx_vlm_adapter.language_model_output_class()
 
     target_ref = resolve_ref_layer(lm, ref_layer=ref_layer)
     assert target_ref is not None

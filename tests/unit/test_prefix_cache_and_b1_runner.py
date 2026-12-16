@@ -2467,12 +2467,12 @@ def test_gemma4_shared_kv_b1_caches_and_1023_maskless_swa():
 
 @pytest.mark.unit
 def test_b1_runner_and_speculative_session_share_generate_common_stream(monkeypatch):
-    """b1_runner and SpeculativeSession must both use mlx_vlm.generate.common.generation_stream."""
+    """b1_runner and SpeculativeSession must both use mlx_stream.generation_stream."""
     import mlx_vlm.speculative.common as spec_common
-    from mlx_vlm.generate.common import generation_stream
+    from heylook_llm.providers.common import mlx_stream
     from heylook_llm.providers.common.speculative_session import SpeculativeSession
 
-    assert b1_runner._generation_stream() is generation_stream
+    assert b1_runner._generation_stream() is mlx_stream.generation_stream
 
     # Poison speculative.common.generation_stream (which is a separate stream on PyPI 0.8.0)
     # so SpeculativeSession._verify_tokens fails immediately if it ever imports from there.

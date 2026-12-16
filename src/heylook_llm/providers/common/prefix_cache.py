@@ -24,33 +24,21 @@ PREFIX_SNAPSHOT_FORMAT = "heylook_prefix_snapshot_v1"
 
 
 def _cache_classes():
-    from mlx_vlm.models.cache import (
-        ArraysCache,
-        BufferedRotatingKVCache,
-        CacheList,
-        KVCache,
-        RotatingKVCache,
-    )
+    from . import mlx_vlm_adapter
 
-    return KVCache, RotatingKVCache, BufferedRotatingKVCache, ArraysCache, CacheList
+    return mlx_vlm_adapter.cache_classes()
 
 
 def _qsa_kv_cache_class() -> Optional[type]:
-    try:
-        from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+    from . import mlx_vlm_adapter
 
-        return QSAKVCache
-    except Exception:
-        return None
+    return mlx_vlm_adapter.qsa_kv_cache_class()
 
 
 def _attention_sink_kv_cache_class() -> Optional[type]:
-    try:
-        from mlx_vlm.models.cache import AttentionSinkKVCache
+    from . import mlx_vlm_adapter
 
-        return AttentionSinkKVCache
-    except Exception:
-        return None
+    return mlx_vlm_adapter.attention_sink_kv_cache_class()
 
 
 def _offset_stub_cache_class() -> Optional[type]:
@@ -1021,7 +1009,8 @@ def _restore_attention_sink(
     use_buffered_rotating: bool,
     buffer_size: int = 64,
 ) -> Any:
-    from mlx_vlm.models.cache import AttentionSinkKVCache
+    AttentionSinkKVCache = _attention_sink_kv_cache_class()
+    assert AttentionSinkKVCache is not None
 
     max_size = int(snap.max_size) if snap.max_size > 0 else None
     c = AttentionSinkKVCache(max_size=max_size)

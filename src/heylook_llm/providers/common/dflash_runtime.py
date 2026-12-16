@@ -937,7 +937,7 @@ class DFlashSession:
         gen_history: Optional[list[int]] = None,
         prefiller: DFlashPrefiller,
     ) -> None:
-        from mlx_vlm.speculative.common import _SpeculativeSamplerRNG
+        from .speculative_verify import _SpeculativeSamplerRNG
         from mlx_vlm.speculative.mtp import _mtp_cache_positions
 
         self.model = getattr(model, "language_model", model)
@@ -1062,7 +1062,7 @@ class DFlashSession:
         budget: int,
         base_position: int,
     ) -> tuple[int, list[int]]:
-        from mlx_vlm.speculative.common import _speculative_walk
+        from .speculative_verify import _speculative_walk
 
         n_draft = int(proposals.shape[1])
         total_t = n_draft + 1
@@ -1106,7 +1106,7 @@ class DFlashSession:
             abort_speculative_round,
             commit_speculative_round,
         )
-        from mlx_vlm.speculative.common import _record_speculative_round
+        from .speculative_verify import _record_speculative_round
 
         if budget <= 0:
             raise ValueError("DFlashSession.step requires positive token budget")

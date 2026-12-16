@@ -368,15 +368,14 @@ class SpeculativeSession:
         gen_history: Optional[list[int]] = None,
         prefiller: Optional[StatefulDrafterPrefiller] = None,
     ) -> None:
-        from mlx_vlm.speculative.common import (
-            _SpeculativeSamplerRNG,
-            _dflash_block_total,
-        )
-        from mlx_vlm.speculative.mtp import (
-            _mtp_cache_positions,
-            _mtp_draft_hidden,
-            _mtp_draft_kwargs,
-        )
+        from . import mlx_vlm_adapter
+        from .speculative_verify import _SpeculativeSamplerRNG
+
+        _mtp = mlx_vlm_adapter.mtp_module()
+        _dflash_block_total = mlx_vlm_adapter.dflash_block_total
+        _mtp_cache_positions = _mtp._mtp_cache_positions
+        _mtp_draft_hidden = _mtp._mtp_draft_hidden
+        _mtp_draft_kwargs = _mtp._mtp_draft_kwargs
 
         self.model = getattr(model, "language_model", model)
         self.base_draft = draft
@@ -463,11 +462,12 @@ class SpeculativeSession:
         self._bind_shared(init_shared or {})
 
     def _bind_shared(self, shared: dict, *, rejected: int = 0) -> None:
-        from mlx_vlm.speculative.mtp import (
-            _mtp_draft_position,
-            _slice_shared_kv_after_reject,
-        )
+        from . import mlx_vlm_adapter
         from .gemma4_runtime import slice_gemma4_maskless_swa
+
+        _mtp = mlx_vlm_adapter.mtp_module()
+        _mtp_draft_position = _mtp._mtp_draft_position
+        _slice_shared_kv_after_reject = _mtp._slice_shared_kv_after_reject
 
         sliced = _slice_shared_kv_after_reject(shared, rejected) if shared else {}
         if sliced and "sliding_attention" in sliced:
@@ -493,9 +493,11 @@ class SpeculativeSession:
         budget: int,
         base_position: int,
     ) -> tuple[int, list[int]]:
-        from mlx_vlm.generate.common import generation_stream
-        from mlx_vlm.speculative.common import _speculative_walk
-        from mlx_vlm.speculative.mtp import _mtp_logits_from_hidden
+        from . import mlx_vlm_adapter
+        from .mlx_stream import generation_stream
+        from .speculative_verify import _speculative_walk
+
+        _mtp_logits_from_hidden = mlx_vlm_adapter.mtp_module()._mtp_logits_from_hidden
 
         n_draft = int(proposals.shape[1])
         total_t = n_draft + 1
@@ -538,14 +540,15 @@ class SpeculativeSession:
         stop_tokens: set[int],
         thinking_budget_criteria: Any = None,
     ) -> SpeculativeStepResult:
-        from mlx_vlm.speculative.common import _record_speculative_round
-        from mlx_vlm.speculative.mtp import (
-            _mtp_draft_hidden,
-            _mtp_draft_kwargs,
-            _mtp_next_block_size,
-            _mtp_verify_target,
-            _release_shared_kv,
-        )
+        from . import mlx_vlm_adapter
+        from .speculative_verify import _record_speculative_round
+
+        _mtp = mlx_vlm_adapter.mtp_module()
+        _mtp_draft_hidden = _mtp._mtp_draft_hidden
+        _mtp_draft_kwargs = _mtp._mtp_draft_kwargs
+        _mtp_next_block_size = _mtp._mtp_next_block_size
+        _mtp_verify_target = _mtp._mtp_verify_target
+        _release_shared_kv = _mtp._release_shared_kv
 
         if budget <= 0:
             raise ValueError("SpeculativeSession.step requires positive token budget")

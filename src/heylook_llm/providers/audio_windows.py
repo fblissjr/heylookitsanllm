@@ -37,13 +37,33 @@ def pad_audio_sscp(waveform: np.ndarray, *, max_samples: int) -> np.ndarray:
     return np.pad(arr, (0, pad_n), mode="constant")
 
 
+def _load_audio(file, sr: int) -> np.ndarray:
+    """Decode audio file/array into 1D float32 mono samples at ``sr`` Hz."""
+    if isinstance(file, np.ndarray):
+        audio = file.astype(np.float32, copy=False)
+        return audio.mean(axis=1) if audio.ndim > 1 else audio
+
+    from pathlib import Path
+    from mlx_audio.audio_io import read as read_audio
+    from mlx_audio.utils import resample_audio
+
+    src = str(file) if isinstance(file, Path) else file
+    audio, sample_rate = read_audio(src, dtype="float32")
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.size == 0:
+        raise ValueError(f"Decoding {src} returned no samples")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sample_rate != sr:
+        audio = resample_audio(audio, sample_rate, sr)
+    return np.asarray(audio, dtype=np.float32)
+
+
 def embed_audio_windows(provider, prompt, part, check_cancel, too_long, forward):
     """Window vectors for one audio part. Returns (primary, windows, tokens)."""
-    from mlx_vlm.utils import load_audio
-
     proc = provider.processor
     sr = int(getattr(getattr(proc, "feature_extractor", None), "sampling_rate", 16_000) or 16_000)
-    waveform = load_audio(part["path"], sr=sr)
+    waveform = _load_audio(part["path"], sr=sr)
     waveform = np.asarray(waveform, dtype=np.float32)
     if waveform.ndim > 1:
         waveform = waveform.reshape(-1)

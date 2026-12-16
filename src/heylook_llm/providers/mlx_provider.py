@@ -11,9 +11,6 @@ from typing import Any, Generator, Dict, List, Optional, Tuple
 import mlx.core as mx
 from PIL import Image
 
-from mlx_vlm.utils import load as vlm_load, prepare_inputs as _vlm_prepare_inputs
-from mlx_vlm.prompt_utils import apply_chat_template as mlx_vlm_apply_chat_template
-
 from ..config import ChatRequest, ModelMetrics, MLX_RUNTIME_DEFAULT_FIELDS
 from .abort import AbortEvent
 from .base import BaseProvider, GenerationChunk, GenerationFailed, InvalidGenerationRequest, SamplingReport
@@ -29,7 +26,12 @@ from .common.qwen3_5_runtime import bind_qwen3_5_runtime
 from .common.vlm_inputs import (
     carry_message_extras, continue_from_generation_prompt, thinking_for_template)
 from .common.generation_core import continuation_detokenizer, detokenizer_source
-from .common import mlx_vlm_patches, vlm_engine
+from .common import mlx_stream, mlx_vlm_adapter, mlx_vlm_patches, vlm_engine
+from .common.mlx_vlm_adapter import (
+    apply_chat_template as mlx_vlm_apply_chat_template,
+    load_model_and_processor as vlm_load,
+    prepare_inputs as _vlm_prepare_inputs,
+)
 from .common.batch_vision import BatchVisionProcessor
 from .common.vision_feature_cache import (
     VisionFeatureCache,
@@ -1302,14 +1304,9 @@ class DiffusionStrategy:
         self._batch_vision_processor = None
 
     def generate(self, request: ChatRequest, effective_request: dict, model, processor, abort_event: AbortEvent | None = None) -> Generator:
-        # Imported lazily and from the defining module: `is_diffusion_model`
-        # and `stream_diffusion_generate` are not in mlx_vlm.generate.__all__
-        # (only the buffering from_kwargs wrapper is reachable there).
-        from mlx_vlm.generate.diffusion import stream_diffusion_generate
-        from mlx_vlm.generate import (
-            generation_stream as vlm_generation_stream,
-            wired_limit as vlm_wired_limit,
-        )
+        stream_diffusion_generate = mlx_vlm_adapter.stream_diffusion_generate
+        vlm_generation_stream = mlx_vlm_adapter.diffusion_generation_stream()
+        vlm_wired_limit = mlx_vlm_adapter.diffusion_wired_limit
 
         tokenizer = getattr(processor, "tokenizer", processor)
 
@@ -1829,12 +1826,10 @@ class MLXProvider(BaseProvider):
             return None
         name = Path(str(path)).name
         try:
-            from mlx_vlm.speculative.drafters import (
-                load_drafter, validate_drafter_compatibility)
             from .common import dflash_runtime
             dflash_runtime.install_dflash2_compat()
-            drafter, kind = load_drafter(str(Path(str(path)).expanduser()))
-            validate_drafter_compatibility(self.model, drafter, kind)
+            drafter, kind = mlx_vlm_adapter.load_drafter(str(Path(str(path)).expanduser()))
+            mlx_vlm_adapter.validate_drafter_compatibility(self.model, drafter, kind)
             bind_gemma4_drafter(drafter)
             if kind == "mtp":
                 mlx_vlm_patches.bind_mtp_drafter(drafter)
@@ -1868,8 +1863,7 @@ class MLXProvider(BaseProvider):
         behaviour) rather than fail the load.
         """
         try:
-            from mlx_vlm.generate.diffusion import is_diffusion_model
-            return bool(is_diffusion_model(self.model))
+            return mlx_vlm_adapter.is_diffusion_model(self.model)
         except Exception:
             logging.debug(
                 f"diffusion detection failed for {self.model_id}; assuming autoregressive",
@@ -2160,15 +2154,12 @@ class MLXProvider(BaseProvider):
             return None
         if parser_name == "qwen4":
             return Qwen4ToolStreamFilter(tools)
-        from mlx_vlm.tools.extractor import process_tool_calls
-        from mlx_vlm.tools.registry import load_tool_module
-
-        tool_module = load_tool_module(parser_name)
+        tool_module = mlx_vlm_adapter.load_tool_module(parser_name)
         if tool_module is None:
             return None
 
         def _extract(span: str):
-            res = process_tool_calls(span, tool_module, tools)
+            res = mlx_vlm_adapter.process_tool_calls(span, tool_module, tools)
             return res.calls, res.remaining_text
 
         return ToolCallStreamFilter(
@@ -2544,11 +2535,9 @@ class MLXProvider(BaseProvider):
         must not touch conversation state. One short canvas is enough to
         compile the decoder forward, the softcap, and the canvas sampler.
         """
-        from mlx_vlm.generate.diffusion import stream_diffusion_generate
-        from mlx_vlm.generate import (
-            generation_stream as vlm_generation_stream,
-            wired_limit as vlm_wired_limit,
-        )
+        stream_diffusion_generate = mlx_vlm_adapter.stream_diffusion_generate
+        vlm_generation_stream = mlx_vlm_adapter.diffusion_generation_stream()
+        vlm_wired_limit = mlx_vlm_adapter.diffusion_wired_limit
 
         t0 = time.time()
         try:
@@ -2720,7 +2709,7 @@ class MLXProvider(BaseProvider):
         if prompt_sha256 is not None:
             extra_meta["prompt_sha256"] = prompt_sha256
 
-        from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
+        vlm_generation_stream = mlx_stream.generation_stream
 
         extra_hash = vlm_engine.semantic_hash({}, self.model, getattr(self, "processor", None))
 
@@ -2790,7 +2779,7 @@ class MLXProvider(BaseProvider):
         from .common import b1_runner
 
         model_type, identity, layer_count = self._snapshot_identity()
-        from mlx_vlm.generate.common import generation_stream as vlm_generation_stream
+        vlm_generation_stream = mlx_stream.generation_stream
 
         # Counted, not only gated: unload and router eviction wait on the
         # active count and gate waiters, never on the gate holder.

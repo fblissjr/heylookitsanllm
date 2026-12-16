@@ -411,7 +411,7 @@ def test_audio_windows_sliding_sscp_and_long_clip_mean_pooling():
     # -> 2 windows [0, 20] and [16, 35.999]; primary is L2-normalized mean of window embeddings.
     wav_36s = np.ones(36 * 16_000 - 13, dtype=np.float32) * 0.1
     vecs = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
-    with patch("mlx_vlm.utils.load_audio", return_value=wav_36s):
+    with patch("heylook_llm.providers.audio_windows._load_audio", return_value=wav_36s):
         primary, windows, tokens = embed_audio_windows(
             provider, "", {"path": "/tmp/a.wav", "windows": {"seconds": 20.0, "stride": 16.0}},
             lambda: None, lambda n: RuntimeError(str(n)), lambda inp: vecs[inp["clip_idx"]],
@@ -427,7 +427,7 @@ def test_audio_windows_sliding_sscp_and_long_clip_mean_pooling():
     # 10.0s clip covered by one 12s window -> reuses window 0 as primary with zero extra forward pass.
     seen_clips.clear()
     wav_10s = np.ones(10 * 16_000 + 7, dtype=np.float32) * 0.1
-    with patch("mlx_vlm.utils.load_audio", return_value=wav_10s):
+    with patch("heylook_llm.providers.audio_windows._load_audio", return_value=wav_10s):
         primary_s, windows_s, tokens_s = embed_audio_windows(
             provider, "", {"path": "/tmp/b.wav", "windows": {"seconds": 12.0}},
             lambda: None, lambda n: RuntimeError(str(n)), lambda inp: [0.6, 0.8, 0.0, 0.0],

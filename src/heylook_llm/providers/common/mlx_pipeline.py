@@ -56,6 +56,8 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 
+from . import mlx_vlm_adapter
+
 _log = logging.getLogger(__name__)
 
 _LAYER_KEY_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
@@ -1175,14 +1177,12 @@ class _OffsetStubCache:
         return trimmed
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs: Any) -> Any:
-        from mlx_vlm.models.cache import create_attention_mask, create_causal_mask
-
         if self.left_padding is not None:
-            return create_causal_mask(
+            return mlx_vlm_adapter.create_causal_mask(
                 N, offset=self._idx, left_padding=self.left_padding, **kwargs
             )
         window_size = kwargs.get("window_size")
-        return create_attention_mask(N, self._idx, return_array, window_size)
+        return mlx_vlm_adapter.create_attention_mask(N, self._idx, return_array, window_size)
 
     @property
     def state(self) -> list[Any]:
@@ -1670,8 +1670,6 @@ def apply_asymmetric_pipeline(
     if hasattr(lm, "_supports_batch_invariant_decode"):
         setattr(lm, "_supports_batch_invariant_decode", lambda: False)
     if rank == 0 and world_size > 1:
-        from mlx_vlm.speculative.common import verify_forward
-
         if hasattr(lm, "speculative_verify_hidden"):
 
             def _pipeline_speculative_verify_hidden(
@@ -1681,7 +1679,7 @@ def apply_asymmetric_pipeline(
                 return_shared_kv: bool = False,
                 _lm: Any = lm,
             ) -> tuple[Any, Any, Any]:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1703,7 +1701,7 @@ def apply_asymmetric_pipeline(
                 return_shared_kv: bool = False,
                 _lm: Any = lm,
             ) -> Any:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1723,7 +1721,7 @@ def apply_asymmetric_pipeline(
                 target_layer_ids: Optional[list[int]] = None,
                 _lm: Any = lm,
             ) -> tuple[Any, Any, Any]:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1756,7 +1754,7 @@ def apply_asymmetric_pipeline(
                 if hasattr(target_obj, attr) and getattr(target_obj, attr) is not None:
                     setattr(target_obj, attr, _IdentityEmbed())
     if not hasattr(lm, "make_cache"):
-        from mlx_vlm.models.cache import KVCache
+        KVCache = mlx_vlm_adapter.kv_cache_class()
 
         def _default_make_cache(_lm=lm) -> list[Any]:
             return [KVCache() for _ in range(len(_lm.layers))]
@@ -1864,10 +1862,10 @@ def selective_pipeline_load(
     4. Applies `apply_asymmetric_pipeline` to replace off-rank layers with
        `_PassThroughLayer`s before calling `mx.eval(model.parameters())`.
     """
-    from mlx_vlm.utils import get_model_path, load as vlm_load
+    vlm_load = mlx_vlm_adapter.load_model_and_processor
 
     enable_fast_metal_synch()
-    resolved_dir = get_model_path(str(model_path))
+    resolved_dir = mlx_vlm_adapter.get_model_path(str(model_path))
 
     effective_peers = peers if peers is not None else os.environ.get("HEYLOOK_MLX_PEERS")
     if effective_peers and int(rank) == 0 and group is None:
@@ -2088,9 +2086,7 @@ def install_rank0_step_coordinator(
         if kwargs.get("speculative_verify"):
             call_kw = dict(kwargs)
             call_kw.pop("speculative_verify", None)
-            from mlx_vlm.speculative.cache_state import start_speculative_cache
-
-            tx = start_speculative_cache(cache or [], L)
+            tx = mlx_vlm_adapter.start_speculative_cache(cache or [], L)
             try:
                 out = orig_call(inputs, *args, **call_kw)
                 out.gdn_states = tx
@@ -2123,9 +2119,7 @@ def install_rank0_step_coordinator(
 def _clone_worker_cache(cache: Sequence[Any]) -> list[Any]:
     """Deep-clone a worker rank's prompt cache for bounded LRU snapshot storage."""
     try:
-        from mlx_vlm.apc import _clone_prompt_cache_for_apc
-
-        cloned = _clone_prompt_cache_for_apc(cache)
+        cloned = mlx_vlm_adapter.clone_prompt_cache(cache)
         if cloned is not None:
             return cloned
     except Exception:
@@ -2389,11 +2383,9 @@ def run_pipeline_worker_loop(
             req_decode_steps = 0
             continue
         if cmd == CMD_START_SPEC:
-            from mlx_vlm.speculative.cache_state import start_speculative_cache
-
             if worker_spec_tx is not None:
                 worker_spec_tx.abort()
-            worker_spec_tx = start_speculative_cache(worker_cache, B)
+            worker_spec_tx = mlx_vlm_adapter.start_speculative_cache(worker_cache, B)
             continue
         if cmd == CMD_COMMIT_SPEC:
             if worker_spec_tx is not None:
