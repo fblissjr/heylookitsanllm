@@ -8,7 +8,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
-from heylook_llm.config import SEED_MAX, ThinkingDepth
+from heylook_llm.config import SEED_MAX, ThinkingDepth, ThinkingLoopGuard
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES
 from heylook_llm.schema.content_blocks import (
     InputContentBlock,
@@ -170,6 +170,13 @@ class MessageCreateRequest(BaseModel):
                     "/v1/models. Sent as the template's own depth variable. "
                     "A value the model does not offer is a 400. Absent = the "
                     "template's own default.",
+    )
+    thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
+        default=None,
+        description="Online repeating-loop breaker inside `<think>` blocks "
+                    "(`off` | `standard` | `strict`, MLX-only). Requires the "
+                    "`thinking_loop_guard` capability; active values on gguf or "
+                    "unsupported models return 400.",
     )
 
     # NO `include_performance` here, deliberately (removed v1.79.49). This wire

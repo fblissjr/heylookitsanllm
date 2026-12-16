@@ -249,6 +249,7 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         seed=request.seed,
         enable_thinking=thinking_switch(request.thinking),
         thinking_budget_tokens=getattr(request.thinking, "budget_tokens", None),
+        thinking_loop_guard=request.thinking_loop_guard,
         reasoning_effort=request.reasoning_effort,
         tools=anthropic_tools_to_openai(request.tools),
         tool_choice=anthropic_tool_choice_to_openai(request.tool_choice),

@@ -37,6 +37,106 @@ def prompt_sha256(system_prompt: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+_TOKENIZER_IDENTITY_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "vocab.json",
+    "merges.txt",
+)
+
+
+def compute_checkpoint_identity(
+    model_path: str | Path | None,
+    *,
+    template_body: str | None = None,
+    adapter_path: str | Path | None = None,
+) -> dict[str, Optional[str]]:
+    """Compute fail-closed checkpoint identity hashes without importing MLX/Metal.
+
+    Returns ``{config_sha256, tokenizer_sha256, template_sha256, adapter_sha256}``.
+    """
+    config_sha: Optional[str] = None
+    tokenizer_sha: Optional[str] = None
+    template_sha: Optional[str] = (
+        hashlib.sha256(template_body.encode("utf-8")).hexdigest()
+        if template_body
+        else None
+    )
+    adapter_sha: Optional[str] = None
+
+    if model_path:
+        model_dir = Path(str(model_path)).expanduser()
+        if model_dir.is_dir():
+            cfg_file = model_dir / "config.json"
+            if cfg_file.is_file():
+                try:
+                    raw = cfg_file.read_bytes()
+                    try:
+                        canonical = json.dumps(
+                            json.loads(raw.decode("utf-8")),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        canonical = raw
+                    config_sha = hashlib.sha256(canonical).hexdigest()
+                except OSError:
+                    config_sha = None
+
+            tok_hasher = hashlib.sha256()
+            tok_found = False
+            for fname in _TOKENIZER_IDENTITY_FILES:
+                fpath = model_dir / fname
+                if fpath.is_file():
+                    try:
+                        raw = fpath.read_bytes()
+                    except OSError:
+                        continue
+                    tok_hasher.update(f"{fname}:{len(raw)}:\n".encode("utf-8"))
+                    tok_hasher.update(raw)
+                    tok_found = True
+            if tok_found:
+                tokenizer_sha = tok_hasher.hexdigest()
+
+    if adapter_path:
+        ap = Path(str(adapter_path)).expanduser()
+        if ap.is_file():
+            try:
+                adapter_sha = hashlib.sha256(ap.read_bytes()).hexdigest()
+            except OSError:
+                adapter_sha = None
+        elif ap.is_dir():
+            ah = hashlib.sha256()
+            found = False
+            acfg = ap / "adapter_config.json"
+            if acfg.is_file():
+                try:
+                    raw = acfg.read_bytes()
+                    ah.update(f"adapter_config.json:{len(raw)}:\n".encode("utf-8"))
+                    ah.update(raw)
+                    found = True
+                except OSError:
+                    pass
+            for child in sorted(ap.iterdir()):
+                if child.is_file() and child.name != "adapter_config.json":
+                    try:
+                        st = child.stat()
+                    except OSError:
+                        continue
+                    ah.update(f"{child.name}:{st.st_size}\n".encode("utf-8"))
+                    found = True
+            if found:
+                adapter_sha = ah.hexdigest()
+
+    return {
+        "config_sha256": config_sha,
+        "tokenizer_sha256": tokenizer_sha,
+        "template_sha256": template_sha,
+        "adapter_sha256": adapter_sha,
+    }
+
+
 def _slug(value: str, *, max_len: int = 40) -> str:
     clean = _SAFE_RE.sub("_", value.strip()).strip("._-") or "x"
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
@@ -94,6 +194,9 @@ def inspect_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
         "file_bytes": int(path.stat().st_size),
         "prompt_sha256": manifest.get("prompt_sha256"),
         "template_sha256": manifest.get("template_sha256"),
+        "config_sha256": manifest.get("config_sha256"),
+        "tokenizer_sha256": manifest.get("tokenizer_sha256"),
+        "adapter_sha256": manifest.get("adapter_sha256"),
         "backend": manifest.get("snapshot_backend", "cow_prefix"),
         "cartridge": bool(manifest.get("cartridge", False)),
     }

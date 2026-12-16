@@ -345,6 +345,9 @@ export function formatDecodingStats(decoding) {
       parts.push('draft off (LoopCD)');
     }
   }
+  if (decoding.thinking_loop_broken_at != null) {
+    parts.push(`loop broken @ ${decoding.thinking_loop_broken_at}t`);
+  }
   return parts;
 }
 

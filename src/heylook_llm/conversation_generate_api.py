@@ -60,7 +60,7 @@ from heylook_llm.config import ChatMessage, ChatRequest
 from heylook_llm.db import get_db as _get_db
 from heylook_llm.messages_api import StreamOutcome, StreamingEventTranslator, translate_stream
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES, truncate as truncate_at_stop
-from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS
+from heylook_llm.samplers import REQUEST_SAMPLER_FIELDS, SAMPLER_FIELD_SPECS
 from heylook_llm import json_codec
 from heylook_llm.perf_collector import (
     ChunkTelemetry,
@@ -216,10 +216,12 @@ async def _subscribe(run: _Run):
 # surface that generates server-side -- accepted the setting, stored it on the
 # conversation, sent it, and silently dropped it (2026-08-17).
 _SAMPLER_KEYS = REQUEST_SAMPLER_FIELDS
-# Cap-gated keys (the server-side twin of v3's PARAM_META requiresCap).
-_CAP_GATED = {"enable_thinking": "thinking", "reasoning_effort": "reasoning_effort",
-              "thinking_budget_tokens": "thinking_budget", "loop_contrast": "loop_contrast",
-              "layer_contrast": "layer_contrast"}
+# Cap-gated keys (derived from ChatRequest sampler specs, matching PARAM_META requiresCap).
+_CAP_GATED = {
+    k: spec["capability"]
+    for k, spec in SAMPLER_FIELD_SPECS.items()
+    if spec.get("capability")
+}
 
 
 class GenerateRequest(BaseModel):

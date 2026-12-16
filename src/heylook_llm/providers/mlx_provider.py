@@ -164,12 +164,15 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
     token that crosses it is still emitted).
     """
     budget = effective_request.get("thinking_budget_tokens")
-    if not budget:
+    raw_guard = effective_request.get("thinking_loop_guard")
+    active_guard = raw_guard if raw_guard in ("standard", "strict") else None
+    if not budget and active_guard is None:
         return None
     markers = thinking_budget_markers(template_info)
     if markers is None and reply_follows_channel_hop(template_info):
+        which = "thinking budget_tokens" if budget else "thinking_loop_guard"
         raise InvalidGenerationRequest(
-            "thinking budget_tokens is not supported for this model: its thinking "
+            f"{which} is not supported for this model: its thinking "
             "format cannot be closed by the engine (it leaves the reasoning "
             "channel with a multi-token sequence)")
     thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
@@ -181,13 +184,15 @@ def _thinking_budget_criteria(request: ChatRequest, effective_request: dict,
     opener, closer = markers
     post_tool = bool(request.messages and request.messages[-1].role == "tool")
     return GracefulThinkingBudgetCriteria(
-        tokenizer, int(budget), thinking_end_token=closer, thinking_start_token=opener,
+        tokenizer, int(budget) if budget else None,
+        thinking_end_token=closer, thinking_start_token=opener,
         enable_thinking=True,
         prompt_preopens_thinking=starts_inside_thinking(
             template_info, thinking_enabled=True,
             continuing=request.is_continuation(),
             resumes_thinking=request.resumes_thinking(),
-            post_tool_response=post_tool))
+            post_tool_response=post_tool),
+        loop_guard=active_guard)
 
 
 def _end_thinking_criteria(request: ChatRequest, effective_request: dict,
@@ -198,7 +203,10 @@ def _end_thinking_criteria(request: ChatRequest, effective_request: dict,
     Kept out of ``BatchGenerator`` until ``abort_event.pop_end_reasoning()``
     fires so speculative decoding is not blocked unless the user ends thinking.
     """
-    if effective_request.get("thinking_budget_tokens"):
+    if (
+        effective_request.get("thinking_budget_tokens")
+        or effective_request.get("thinking_loop_guard") in ("standard", "strict")
+    ):
         return None
     markers = thinking_budget_markers(template_info)
     thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
@@ -582,10 +590,27 @@ class UnifiedTextStrategy:
         """Render, tokenize the way mlx-vlm's own loop does (prepare_inputs),
         and run the request through vlm_engine (plan W10, A2)."""
         tokenizer = getattr(processor, "tokenizer", processor)
+        from .common.vlm_inputs import (
+            protect_messages_special_tokens,
+            tokenize_protected_prompt,
+        )
 
-        prompt = self.build_prompt(request, effective_request, model, processor)
+        safe_messages, protected_spans = protect_messages_special_tokens(
+            request.messages, tokenizer
+        )
+        eff_req = (
+            request.model_copy(update={"messages": safe_messages})
+            if protected_spans
+            else request
+        )
+
+        prompt = self.build_prompt(eff_req, effective_request, model, processor)
         if isinstance(prompt, str):
-            raw = vlm_prepare_inputs(processor, prompts=prompt)
+            if protected_spans:
+                tok_ids = tokenize_protected_prompt(prompt, protected_spans, tokenizer)
+                raw = {"input_ids": mx.array([tok_ids])}
+            else:
+                raw = vlm_prepare_inputs(processor, prompts=prompt)
         else:
             raw = {"input_ids": mx.array([list(prompt)])}
         input_ids = raw["input_ids"]
@@ -594,17 +619,18 @@ class UnifiedTextStrategy:
             raw = {**raw, "input_ids": input_ids}
         sampler, processors = build_sampler(effective_request)
         shared = _system_prefixes(
-            self._system_prefixes, request,
+            self._system_prefixes, eff_req,
             (_resolve_enable_thinking(effective_request), effective_request.get("reasoning_effort")),
             lambda msgs: self._render_template(msgs, tokenizer, processor, model, effective_request),
-            processor)
+            processor,
+            protected_spans=protected_spans)
         if not request.warm_only and not request.is_continuation():
             from ..tool_calling import prepare_tool_choice_policy
             from .common.turn_checkpoints import next_turn_checkpoint_positions
 
             prompt_list = input_ids.reshape(-1).tolist()
             prepared_msgs, active_tools = prepare_tool_choice_policy(
-                self._prepare_messages(request.messages),
+                self._prepare_messages(eff_req.messages),
                 request.tools,
                 request.tool_choice,
             )
@@ -612,6 +638,8 @@ class UnifiedTextStrategy:
             def _tokenize_probe(rendered):
                 if not isinstance(rendered, str):
                     return list(rendered)
+                if protected_spans:
+                    return tokenize_protected_prompt(rendered, protected_spans, tokenizer)
                 return vlm_prepare_inputs(processor, prompts=rendered)["input_ids"].reshape(-1).tolist()
 
             turn_positions = next_turn_checkpoint_positions(
@@ -737,6 +765,7 @@ def _system_prefixes(
     system_images: list | None = None,
     system_image_keys: tuple[str, ...] = (),
     image_token_index: int | None = None,
+    protected_spans: dict[str, str] | None = None,
 ) -> list[list[int]]:
     """``[tokens]`` a new conversation opening with this request's system
     message would share (``vlm_inputs.system_prefix_tokens``), or ``[]``.
@@ -766,13 +795,21 @@ def _system_prefixes(
         def tokenize(prompt):
             if not isinstance(prompt, str):
                 return list(prompt)
+            tokenizer = getattr(processor, "tokenizer", processor)
             if system_images:
-                ids = vlm_prepare_inputs(
+                inp = vlm_prepare_inputs(
                     processor,
                     images=system_images,
                     prompts=prompt,
                     image_token_index=image_token_index,
-                )["input_ids"]
+                )
+                if protected_spans:
+                    from .common.vlm_inputs import splice_protected_vlm_inputs
+                    inp = splice_protected_vlm_inputs(inp, protected_spans, tokenizer)
+                ids = inp["input_ids"]
+            elif protected_spans:
+                from .common.vlm_inputs import tokenize_protected_prompt
+                return tokenize_protected_prompt(prompt, protected_spans, tokenizer)
             else:
                 ids = vlm_prepare_inputs(processor, prompts=prompt)["input_ids"]
             return ids.reshape(-1).tolist()
@@ -800,6 +837,7 @@ def _leading_user_image_prefixes(
     images: list | None,
     image_keys: tuple[str, ...],
     image_token_index: int | None = None,
+    protected_spans: dict[str, str] | None = None,
 ) -> list[list[int]]:
     """Extra APC checkpoint right after leading image blocks on the first user
     turn (e.g. hoisted ``system_media`` on vision models without native
@@ -851,12 +889,17 @@ def _leading_user_image_prefixes(
         def tokenize(prompt):
             if not isinstance(prompt, str):
                 return list(prompt)
-            ids = vlm_prepare_inputs(
+            inp = vlm_prepare_inputs(
                 processor,
                 images=lead_images,
                 prompts=prompt,
                 image_token_index=image_token_index,
-            )["input_ids"]
+            )
+            if protected_spans:
+                from .common.vlm_inputs import splice_protected_vlm_inputs
+                tokenizer = getattr(processor, "tokenizer", processor)
+                inp = splice_protected_vlm_inputs(inp, protected_spans, tokenizer)
+            ids = inp["input_ids"]
             return ids.reshape(-1).tolist()
 
         try:
@@ -1000,7 +1043,16 @@ class VLMVisionStrategy:
         # already refused media anywhere but a user turn.
         resume = _thinking_resume(request)
         depth = _depth_kwargs(effective_request, self.template_info)
-        source_messages = request.messages[:-1] if resume is not None else request.messages
+        tokenizer = getattr(processor, "tokenizer", processor)
+        from .common.vlm_inputs import (
+            protect_messages_special_tokens,
+            splice_protected_vlm_inputs,
+            tokenize_protected_prompt,
+        )
+        raw_source_messages = request.messages[:-1] if resume is not None else request.messages
+        source_messages, protected_spans = protect_messages_special_tokens(
+            raw_source_messages, tokenizer
+        )
         images, formatted_prompt, _, _ = self._prepare_vlm_inputs_parallel(
             source_messages,
             processor, model.config,
@@ -1045,7 +1097,13 @@ class VLMVisionStrategy:
                 if any(f is not None for f in fps_list):
                     prep_kwargs["fps"] = fps_list
                 per_video_keys = [pv.content_key for pv in prepared_videos]
-            inputs = vlm_prepare_inputs(processor, **prep_kwargs)
+            if not images and not prepared_videos and protected_spans:
+                tok_ids = tokenize_protected_prompt(formatted_prompt, protected_spans, tokenizer)
+                inputs = {"input_ids": mx.array([tok_ids])}
+            else:
+                inputs = vlm_prepare_inputs(processor, **prep_kwargs)
+                if protected_spans:
+                    inputs = splice_protected_vlm_inputs(inputs, protected_spans, tokenizer)
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -1106,8 +1164,13 @@ class VLMVisionStrategy:
             if n_sys_images
             else ()
         )
+        eff_prefix_req = (
+            request.model_copy(update={"messages": source_messages})
+            if protected_spans
+            else request
+        )
         shared = _system_prefixes(
-            self._system_prefixes, request, (enable_thinking, reasoning_effort),
+            self._system_prefixes, eff_prefix_req, (enable_thinking, reasoning_effort),
             lambda msgs: vlm_apply_chat_template(
                 processor, model.config, msgs, num_images=n_sys_images,
                 enable_thinking=enable_thinking, depth=depth,
@@ -1116,11 +1179,12 @@ class VLMVisionStrategy:
             system_images=sys_images,
             system_image_keys=sys_img_keys,
             image_token_index=image_token_index,
+            protected_spans=protected_spans,
         )
         if not n_sys_images and images:
             shared = shared + _leading_user_image_prefixes(
                 self._system_prefixes,
-                request,
+                eff_prefix_req,
                 (enable_thinking, reasoning_effort),
                 lambda msgs, n_img: vlm_apply_chat_template(
                     processor, model.config, msgs, num_images=n_img,
@@ -1130,6 +1194,7 @@ class VLMVisionStrategy:
                 images=images,
                 image_keys=tuple(embed_extras.get("_per_image_keys", ())),
                 image_token_index=image_token_index,
+                protected_spans=protected_spans,
             )
         yield from vlm_engine.generate(
             model=model, processor=processor,
@@ -1254,21 +1319,35 @@ class DiffusionStrategy:
         # Same prompt construction as the VLM paths -- diffusion_gemma is a
         # VLM, so images ride the ordinary mlx-vlm input pipeline and the
         # denoising loop takes pixel_values/mm_token_type_ids directly.
-        from .common.vlm_inputs import prepare_vlm_inputs_parallel
+        from .common.vlm_inputs import (
+            prepare_vlm_inputs_parallel,
+            protect_messages_special_tokens,
+            splice_protected_vlm_inputs,
+            tokenize_protected_prompt,
+        )
+        safe_messages, protected_spans = protect_messages_special_tokens(
+            request.messages, tokenizer
+        )
         images, formatted_prompt, has_images, _ = prepare_vlm_inputs_parallel(
-            request.messages, processor, model.config, self._batch_vision_processor,
+            safe_messages, processor, model.config, self._batch_vision_processor,
             vlm_apply_chat_template,
             enable_thinking=_resolve_enable_thinking(effective_request),
             depth=_depth_kwargs(effective_request, self.template_info),
             template_info=self.template_info,
         )
 
-        inputs = vlm_prepare_inputs(
-            processor,
-            images=images if images else None,
-            prompts=formatted_prompt,
-            image_token_index=getattr(model.config, 'image_token_index', None),
-        )
+        if not images and protected_spans:
+            tok_ids = tokenize_protected_prompt(formatted_prompt, protected_spans, tokenizer)
+            inputs = {"input_ids": mx.array([tok_ids])}
+        else:
+            inputs = vlm_prepare_inputs(
+                processor,
+                images=images if images else None,
+                prompts=formatted_prompt,
+                image_token_index=getattr(model.config, 'image_token_index', None),
+            )
+            if protected_spans:
+                inputs = splice_protected_vlm_inputs(inputs, protected_spans, tokenizer)
         input_ids = inputs["input_ids"]
         if input_ids.ndim == 1:
             input_ids = input_ids[None, :]
@@ -1691,17 +1770,7 @@ class MLXProvider(BaseProvider):
                 snap_path = self.config.get("prefix_snapshot_path")
                 if snap_path and self._apc is not None:
                     from .common import b1_runner, prefix_cache
-                    _tpl_body = (
-                        self._template_info.chat_template or ""
-                        if getattr(self, "_template_info", None) is not None
-                        else ""
-                    )
-                    _tpl_sha = (
-                        hashlib.sha256(_tpl_body.encode("utf-8")).hexdigest()
-                        if _tpl_body
-                        else None
-                    )
-                    _mt = read_model_type(model_path)
+                    _mt, _id_hashes, _layer_count = self._snapshot_identity()
                     _b1_blocker = b1_runner.b1_runner_blocker(
                         model=self.model, apc_manager=self._apc, draft=self._draft
                     )
@@ -1711,14 +1780,22 @@ class MLXProvider(BaseProvider):
                             self._prefix_snapshot_report = store.import_snapshot(
                                 snap_path,
                                 expected_model_type=_mt,
-                                expected_template_sha256=_tpl_sha,
+                                expected_template_sha256=_id_hashes["template_sha256"],
+                                expected_config_sha256=_id_hashes["config_sha256"],
+                                expected_tokenizer_sha256=_id_hashes["tokenizer_sha256"],
+                                expected_adapter_sha256=_id_hashes["adapter_sha256"],
+                                expected_layer_count=_layer_count,
                             )
                     else:
                         self._prefix_snapshot_report = prefix_cache.import_apc_exact_snapshot(
                             self._apc,
                             snap_path,
                             expected_model_type=_mt,
-                            expected_template_sha256=_tpl_sha,
+                            expected_template_sha256=_id_hashes["template_sha256"],
+                            expected_config_sha256=_id_hashes["config_sha256"],
+                            expected_tokenizer_sha256=_id_hashes["tokenizer_sha256"],
+                            expected_adapter_sha256=_id_hashes["adapter_sha256"],
+                            expected_layer_count=_layer_count,
                         )
                     if self._prefix_snapshot_report is not None:
                         logging.info(
@@ -2318,6 +2395,35 @@ class MLXProvider(BaseProvider):
                                 },),
                             )
 
+                    loop_guard = effective_request.get("thinking_loop_guard")
+                    if loop_guard in ("standard", "strict"):
+                        markers_ok = thinking_budget_markers(self._template_info) is not None
+                        if self.is_diffusion or not markers_ok:
+                            if request.thinking_loop_guard in ("standard", "strict"):
+                                raise InvalidGenerationRequest(
+                                    f"Model '{self.model_id}' does not support thinking_loop_guard "
+                                    "(requires an autoregressive MLX model with a single-token thinking closer)."
+                                )
+                            logging.warning(
+                                "stored thinking_loop_guard=%s ignored on unsupported model '%s'",
+                                loop_guard,
+                                self.model_id,
+                            )
+                            effective_request.pop("thinking_loop_guard", None)
+                            s_vals = dict(sampling_report.values)
+                            s_srcs = dict(sampling_report.sources)
+                            prev_src = s_srcs.pop("thinking_loop_guard", "model")
+                            s_vals.pop("thinking_loop_guard", None)
+                            sampling_report = SamplingReport(
+                                values=s_vals,
+                                sources=s_srcs,
+                                dropped=sampling_report.dropped + ({
+                                    "key": "thinking_loop_guard",
+                                    "source": prev_src,
+                                    "reason": "unsupported_capability",
+                                },),
+                            )
+
                     # Diffusion first: the AR text/vision split does not apply
                     # to a denoising engine, which takes images inline.
                     if self.is_diffusion:
@@ -2522,6 +2628,31 @@ class MLXProvider(BaseProvider):
             logging.warning(f"Failed to get MLX metrics: {e}")
             return ModelMetrics(requests_active=self.active_generations)
 
+    def _snapshot_identity(self) -> tuple[Optional[str], dict[str, Optional[str]], Optional[int]]:
+        """Derive fail-closed snapshot identity hashes and cache layer count for this loaded model."""
+        from ..preset_snapshots import compute_checkpoint_identity
+
+        model_path = str(self.config.get("model_path") or "")
+        tinfo = getattr(self, "_template_info", None)
+        tpl_body = (tinfo.chat_template or "") if tinfo is not None else ""
+        identity = compute_checkpoint_identity(
+            model_path or None,
+            template_body=tpl_body or None,
+            adapter_path=self.config.get("adapter_path"),
+        )
+        model_type = read_model_type(model_path) if model_path else None
+        layer_count: Optional[int] = None
+        lm = getattr(self.model, "language_model", self.model) if getattr(self, "model", None) is not None else None
+        make_cache = getattr(lm, "make_cache", None)
+        if callable(make_cache):
+            try:
+                caches = make_cache()
+                if isinstance(caches, (list, tuple)) and caches:
+                    layer_count = len(caches)
+            except Exception:
+                layer_count = None
+        return model_type, identity, layer_count
+
     def export_prefix_snapshot(self, out_path: Path | str) -> Dict[str, Any]:
         """Export the most recently cached prefix entry to a `.safetensors` file.
 
@@ -2530,20 +2661,9 @@ class MLXProvider(BaseProvider):
         """
         if getattr(self, "model", None) is None or self._apc is None:
             raise KeyError("prefix snapshot export: model or APC store not initialized")
-        import hashlib
         from .common import b1_runner, prefix_cache
 
-        tpl_body = (
-            self._template_info.chat_template or ""
-            if getattr(self, "_template_info", None) is not None
-            else ""
-        )
-        tpl_sha = (
-            hashlib.sha256(tpl_body.encode("utf-8")).hexdigest()
-            if tpl_body
-            else None
-        )
-        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        model_type, identity, _ = self._snapshot_identity()
         b1_blocker = b1_runner.b1_runner_blocker(
             model=self.model, apc_manager=self._apc, draft=self._draft
         )
@@ -2555,7 +2675,10 @@ class MLXProvider(BaseProvider):
                 out_path,
                 model_id=self.model_id,
                 model_type=model_type,
-                template_sha256=tpl_sha,
+                template_sha256=identity["template_sha256"],
+                config_sha256=identity["config_sha256"],
+                tokenizer_sha256=identity["tokenizer_sha256"],
+                adapter_sha256=identity["adapter_sha256"],
             )
             exported["backend"] = "cow_prefix"
             return exported
@@ -2564,7 +2687,10 @@ class MLXProvider(BaseProvider):
             out_path,
             model_id=self.model_id,
             model_type=model_type,
-            template_sha256=tpl_sha,
+            template_sha256=identity["template_sha256"],
+            config_sha256=identity["config_sha256"],
+            tokenizer_sha256=identity["tokenizer_sha256"],
+            adapter_sha256=identity["adapter_sha256"],
         )
 
     def warm_and_export_prefix_snapshot(
@@ -2587,7 +2713,6 @@ class MLXProvider(BaseProvider):
             raise KeyError("prefix snapshot warm: model or APC store not initialized")
         if self.is_diffusion:
             raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
-        import hashlib
         from .common import b1_runner, prefix_cache
 
         tok = self.get_tokenizer()
@@ -2599,20 +2724,26 @@ class MLXProvider(BaseProvider):
         tinfo = getattr(self, "_template_info", None)
         depth_kw = _depth_kwargs({"reasoning_effort": eff_depth}, tinfo)
 
+        from .common.vlm_inputs import (
+            protect_messages_special_tokens,
+            tokenize_protected_prompt,
+        )
+
         def _render_ids(probe_user: str) -> list[int]:
             msgs = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": probe_user},
             ]
+            safe_msgs, spans = protect_messages_special_tokens(msgs, tok)
             rendered = _apply_chat_template(
                 tok,
-                msgs,
+                safe_msgs,
                 enable_thinking=eff_think,
                 depth=depth_kw,
                 continuing=False,
                 model_id=self.model_id,
             )
-            return [int(t) for t in tok.encode(rendered, add_special_tokens=False)]
+            return tokenize_protected_prompt(rendered, spans, tok)
 
         ids_a = _render_ids("__HEYLOOK_PREFIX_PROBE_ALPHA__")
         ids_b = _render_ids("__HEYLOOK_PREFIX_PROBE_BETA__")
@@ -2627,9 +2758,7 @@ class MLXProvider(BaseProvider):
             )
 
         lm = self.model.language_model
-        tpl_body = (tinfo.chat_template or "") if tinfo is not None else ""
-        tpl_sha = hashlib.sha256(tpl_body.encode("utf-8")).hexdigest() if tpl_body else None
-        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        model_type, identity, _ = self._snapshot_identity()
         step_size = int(self.config.get("prefill_step_size") or 512)
 
         b1_blocker = b1_runner.b1_runner_blocker(
@@ -2695,7 +2824,10 @@ class MLXProvider(BaseProvider):
                             extra_hash=extra_hash,
                             model_id=self.model_id,
                             model_type=model_type,
-                            template_sha256=tpl_sha,
+                            template_sha256=identity["template_sha256"],
+                            config_sha256=identity["config_sha256"],
+                            tokenizer_sha256=identity["tokenizer_sha256"],
+                            adapter_sha256=identity["adapter_sha256"],
                             extra_manifest=extra_meta,
                         )
                         exported["backend"] = "cow_prefix"
@@ -2710,7 +2842,10 @@ class MLXProvider(BaseProvider):
                         extra_hash=extra_hash,
                         model_id=self.model_id,
                         model_type=model_type,
-                        template_sha256=tpl_sha,
+                        template_sha256=identity["template_sha256"],
+                        config_sha256=identity["config_sha256"],
+                        tokenizer_sha256=identity["tokenizer_sha256"],
+                        adapter_sha256=identity["adapter_sha256"],
                         extra_manifest=extra_meta,
                     )
             finally:
@@ -2720,13 +2855,9 @@ class MLXProvider(BaseProvider):
         """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
         if getattr(self, "model", None) is None or self._apc is None:
             raise KeyError("prefix snapshot import: model or APC store not initialized")
-        import hashlib
         from .common import b1_runner, prefix_cache
 
-        tinfo = getattr(self, "_template_info", None)
-        tpl_body = (tinfo.chat_template or "") if tinfo is not None else ""
-        tpl_sha = hashlib.sha256(tpl_body.encode("utf-8")).hexdigest() if tpl_body else None
-        model_type = read_model_type(str(self.config.get("model_path") or ""))
+        model_type, identity, layer_count = self._snapshot_identity()
         b1_blocker = b1_runner.b1_runner_blocker(
             model=self.model, apc_manager=self._apc, draft=self._draft
         )
@@ -2745,13 +2876,21 @@ class MLXProvider(BaseProvider):
                         return store.import_snapshot(
                             snap_path,
                             expected_model_type=model_type,
-                            expected_template_sha256=tpl_sha,
+                            expected_template_sha256=identity["template_sha256"],
+                            expected_config_sha256=identity["config_sha256"],
+                            expected_tokenizer_sha256=identity["tokenizer_sha256"],
+                            expected_adapter_sha256=identity["adapter_sha256"],
+                            expected_layer_count=layer_count,
                         )
                     return prefix_cache.import_apc_exact_snapshot(
                         self._apc,
                         snap_path,
                         expected_model_type=model_type,
-                        expected_template_sha256=tpl_sha,
+                        expected_template_sha256=identity["template_sha256"],
+                        expected_config_sha256=identity["config_sha256"],
+                        expected_tokenizer_sha256=identity["tokenizer_sha256"],
+                        expected_adapter_sha256=identity["adapter_sha256"],
+                        expected_layer_count=layer_count,
                     )
             finally:
                 self._gen_gate.release()

@@ -181,7 +181,7 @@ class TestRequestSchemaParity:
             "temperature", "top_p", "top_k", "min_p", "max_tokens",
             "repetition_penalty", "repetition_context_size", "presence_penalty",
             "enable_thinking", "reasoning_effort", "thinking_budget_tokens",
-            "loop_contrast", "layer_contrast",
+            "thinking_loop_guard", "loop_contrast", "layer_contrast",
         }
         assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective
         assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed"}

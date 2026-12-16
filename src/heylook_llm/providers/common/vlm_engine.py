@@ -1065,6 +1065,7 @@ def build_decoding_report(
     layer_contrast: Optional[float] = None,
     loop_contrast: Optional[float] = None,
     draft_blocked: Optional[str] = None,
+    thinking_loop_guard: Optional[str] = None,
 ) -> Optional[DecodingReport]:
     """Build a content-free ``DecodingReport`` for this request, or None if nothing is active."""
     from . import layer_cd as _layer_cd
@@ -1084,14 +1085,46 @@ def build_decoding_report(
         if loop_contrast is not None and float(loop_contrast) > 0.0
         else None
     )
+    loop_g = (
+        thinking_loop_guard
+        if thinking_loop_guard in ("standard", "strict")
+        else None
+    )
 
     rep = DecodingReport(
         layer_contrast=lc,
         layer_contrast_ref_layer=ref_layer,
         loop_contrast=loop_c,
         draft_blocked=draft_blocked,
+        thinking_loop_guard=loop_g,
     )
     return rep if rep.has_any else None
+
+
+def finalize_decoding_report(
+    base: Optional[DecodingReport],
+    criteria: Any,
+) -> Optional[DecodingReport]:
+    """Attach end-of-generation loop-breaker status from ``criteria`` onto ``DecodingReport``."""
+    triggered = bool(getattr(criteria, "loop_triggered", False))
+    if not triggered:
+        return base
+    broken_at = getattr(criteria, "loop_trigger_token", None)
+    guard_mode = getattr(criteria, "loop_guard", None)
+    if base is None:
+        rep = DecodingReport(
+            thinking_loop_guard=guard_mode,
+            thinking_loop_broken_at=broken_at,
+        )
+        return rep if rep.has_any else None
+    return DecodingReport(
+        layer_contrast=base.layer_contrast,
+        layer_contrast_ref_layer=base.layer_contrast_ref_layer,
+        loop_contrast=base.loop_contrast,
+        draft_blocked=base.draft_blocked,
+        thinking_loop_guard=base.thinking_loop_guard or guard_mode,
+        thinking_loop_broken_at=broken_at,
+    )
 
 
 def _token_int(t) -> int:
@@ -1284,6 +1317,7 @@ def generate(
         layer_contrast=layer_contrast,
         loop_contrast=loop_contrast,
         draft_blocked=draft_blocked,
+        thinking_loop_guard=getattr(thinking_budget, "loop_guard", None),
     )
     try:
         boundaries = shared_prefix_len(prompt_list, shared_prefixes)
@@ -1501,6 +1535,10 @@ def generate(
                     chunk.cache = cache_rep
                     chunk.decoding = decoding_rep
                     first = False
+                if last and finish is not None:
+                    final_dec = finalize_decoding_report(decoding_rep, thinking_budget)
+                    if final_dec is not None and final_dec is not decoding_rep:
+                        chunk.decoding = final_dec
                 yield chunk
             if finish is not None:
                 return

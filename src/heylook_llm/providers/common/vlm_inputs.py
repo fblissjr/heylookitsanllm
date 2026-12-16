@@ -9,7 +9,9 @@ and dict formats, with error recovery for template failures.
 Previously embedded as VLMVisionStrategy._prepare_vlm_inputs_parallel().
 """
 
-from typing import List, Tuple
+import re
+from typing import Any, List, Sequence, Tuple
+import weakref
 
 from PIL import Image
 
@@ -403,3 +405,297 @@ def prepare_vlm_inputs_parallel(
                     continue_final_message=False, **template_extra))
 
     return images, formatted_prompt, has_images, image_urls
+
+
+# ---------------------------------------------------------------------------
+# Literal special-token protection (`parse_special=False` equivalent for MLX)
+# ---------------------------------------------------------------------------
+
+_SPECIAL_SCAN_CACHE: "weakref.WeakKeyDictionary[Any, tuple[tuple[str, ...], re.Pattern[str] | None]]" = (
+    weakref.WeakKeyDictionary()
+)
+_SENTINEL_PREFIX = "\ue000HEYLOOK_LIT_"
+_SENTINEL_SUFFIX = "\ue001"
+
+
+def tokenizer_special_strings(tokenizer: Any) -> tuple[str, ...]:
+    """Return every declared special control/media token string on ``tokenizer``, longest-first."""
+    if tokenizer is None:
+        return ()
+    try:
+        cached = _SPECIAL_SCAN_CACHE.get(tokenizer)
+        if cached is not None:
+            return cached[0]
+    except TypeError:
+        cached = None
+
+    found: set[str] = set()
+    decoder = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(decoder, dict):
+        for added in decoder.values():
+            if getattr(added, "special", False):
+                content = getattr(added, "content", None)
+                if isinstance(content, str) and content:
+                    found.add(content)
+    all_specials = getattr(tokenizer, "all_special_tokens", None)
+    if isinstance(all_specials, (list, tuple, set)):
+        for tok in all_specials:
+            if isinstance(tok, str) and tok:
+                found.add(tok)
+
+    ordered = tuple(sorted(found, key=len, reverse=True))
+    pattern = re.compile("|".join(re.escape(s) for s in ordered)) if ordered else None
+    try:
+        _SPECIAL_SCAN_CACHE[tokenizer] = (ordered, pattern)
+    except TypeError:
+        pass
+    return ordered
+
+
+def _special_pattern(tokenizer: Any) -> re.Pattern[str] | None:
+    if tokenizer is None:
+        return None
+    try:
+        cached = _SPECIAL_SCAN_CACHE.get(tokenizer)
+        if cached is not None:
+            return cached[1]
+    except TypeError:
+        pass
+    ordered = tokenizer_special_strings(tokenizer)
+    try:
+        cached = _SPECIAL_SCAN_CACHE.get(tokenizer)
+        if cached is not None:
+            return cached[1]
+    except TypeError:
+        pass
+    return re.compile("|".join(re.escape(s) for s in ordered)) if ordered else None
+
+
+def _encode_literal_no_special(tokenizer: Any, text: str) -> list[int]:
+    """Encode literal user/corpus text without matching declared special tokens."""
+    if not text:
+        return []
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
+    except TypeError:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    return [int(t) for t in ids]
+
+
+def protect_messages_special_tokens(
+    messages: Sequence[Any],
+    tokenizer: Any,
+    *,
+    roles: tuple[str, ...] = ("user", "system", "tool"),
+) -> tuple[list[Any], dict[str, str]]:
+    """Substitute text segments containing literal special tokens with deterministic sentinels.
+
+    Fast path: returns ``(list(messages), {})`` with zero message copies when no
+    text in ``roles`` contains any declared special token string on ``tokenizer``.
+    Supports both ``ChatMessage`` objects and plain ``dict`` messages.
+    """
+    pat = _special_pattern(tokenizer)
+    if pat is None or not messages:
+        return list(messages), {}
+
+    role_set = set(roles)
+    all_texts: list[str] = []
+    any_hit = False
+    for msg in messages:
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+        if isinstance(content, str):
+            all_texts.append(content)
+            if role in role_set and pat.search(content):
+                any_hit = True
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text" and isinstance(part.get("text"), str):
+                        t = part["text"]
+                        all_texts.append(t)
+                        if role in role_set and pat.search(t):
+                            any_hit = True
+                elif getattr(part, "type", None) == "text" and isinstance(getattr(part, "text", None), str):
+                    t = part.text
+                    all_texts.append(t)
+                    if role in role_set and pat.search(t):
+                        any_hit = True
+
+    if not any_hit:
+        return list(messages), {}
+
+    protected_spans: dict[str, str] = {}
+    counter = 0
+
+    def _next_sentinel(raw_text: str) -> str:
+        nonlocal counter
+        while True:
+            cand = f"{_SENTINEL_PREFIX}{counter}{_SENTINEL_SUFFIX}"
+            counter += 1
+            if cand not in protected_spans and all(cand not in t for t in all_texts):
+                protected_spans[cand] = raw_text
+                return cand
+
+    out: list[Any] = []
+    for msg in messages:
+        is_dict = isinstance(msg, dict)
+        role = msg.get("role") if is_dict else getattr(msg, "role", None)
+        if role not in role_set:
+            out.append(msg)
+            continue
+        content = msg.get("content") if is_dict else getattr(msg, "content", None)
+        if isinstance(content, str):
+            if pat.search(content):
+                sentinel = _next_sentinel(content)
+                if is_dict:
+                    copied = dict(msg)
+                    copied["content"] = sentinel
+                    out.append(copied)
+                else:
+                    out.append(msg.model_copy(update={"content": sentinel}))
+            else:
+                out.append(msg)
+        elif isinstance(content, list):
+            changed = False
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text" and isinstance(part.get("text"), str) and pat.search(part["text"]):
+                        p_copy = dict(part)
+                        p_copy["text"] = _next_sentinel(part["text"])
+                        new_parts.append(p_copy)
+                        changed = True
+                    else:
+                        new_parts.append(part)
+                elif (
+                    getattr(part, "type", None) == "text"
+                    and isinstance(getattr(part, "text", None), str)
+                    and pat.search(part.text)
+                ):
+                    new_parts.append(part.model_copy(update={"text": _next_sentinel(part.text)}))
+                    changed = True
+                else:
+                    new_parts.append(part)
+            if changed:
+                if is_dict:
+                    copied = dict(msg)
+                    copied["content"] = new_parts
+                    out.append(copied)
+                else:
+                    out.append(msg.model_copy(update={"content": new_parts}))
+            else:
+                out.append(msg)
+        else:
+            out.append(msg)
+
+    return out, protected_spans
+
+
+def tokenize_protected_prompt(
+    prompt: str,
+    protected_spans: dict[str, str],
+    tokenizer: Any,
+) -> list[int]:
+    """Tokenize ``prompt``, encoding sentinel spans with ``split_special_tokens=True``."""
+    if not protected_spans:
+        return [int(t) for t in tokenizer.encode(prompt, add_special_tokens=False)]
+
+    split_re = re.compile(
+        "(" + "|".join(re.escape(s) for s in sorted(protected_spans, key=len, reverse=True)) + ")"
+    )
+    out: list[int] = []
+    for piece in split_re.split(prompt):
+        if not piece:
+            continue
+        raw = protected_spans.get(piece)
+        if raw is not None:
+            out.extend(_encode_literal_no_special(tokenizer, raw))
+        else:
+            out.extend(int(t) for t in tokenizer.encode(piece, add_special_tokens=False))
+    return out
+
+
+def splice_protected_vlm_inputs(
+    inputs: dict[str, Any],
+    protected_spans: dict[str, str],
+    tokenizer: Any,
+) -> dict[str, Any]:
+    """Replace sentinel token subsequences in ``prepare_inputs`` output with literal tokens.
+
+    Preserves real image/video placeholder expansions and updates aligned 1-D/2-D
+    auxiliary tensors (``attention_mask``, ``mm_token_type_ids``, ``token_type_ids``).
+    """
+    if not protected_spans or "input_ids" not in inputs:
+        return inputs
+
+    raw_ids = inputs["input_ids"]
+    if hasattr(raw_ids, "ndim"):
+        was_1d = raw_ids.ndim == 1
+    else:
+        was_1d = not (isinstance(raw_ids, list) and bool(raw_ids) and isinstance(raw_ids[0], list))
+    if hasattr(raw_ids, "tolist"):
+        id_list = raw_ids.tolist()
+    else:
+        id_list = list(raw_ids)
+    if not was_1d:
+        if len(id_list) != 1:
+            return inputs
+        id_list = id_list[0]
+    seq = [int(t) for t in id_list]
+
+    def _to_1d_list(arr: Any) -> tuple[list[int], bool, Any]:
+        if hasattr(arr, "ndim"):
+            arr_1d = arr.ndim == 1
+        else:
+            arr_1d = not (isinstance(arr, list) and bool(arr) and isinstance(arr[0], list))
+        vals = arr.tolist() if hasattr(arr, "tolist") else list(arr)
+        if not arr_1d:
+            vals = vals[0]
+        return [int(v) for v in vals], arr_1d, getattr(arr, "dtype", None)
+
+    aux_seqs: dict[str, tuple[list[int], bool, Any, int]] = {}
+    for key, fill in (
+        ("attention_mask", 1),
+        ("mm_token_type_ids", 0),
+        ("token_type_ids", 0),
+    ):
+        arr = inputs.get(key)
+        if arr is not None:
+            vals, arr_1d, dtype = _to_1d_list(arr)
+            if len(vals) == len(seq):
+                aux_seqs[key] = (vals, arr_1d, dtype, fill)
+
+    changed = False
+    for sentinel, raw_text in protected_spans.items():
+        s_ids = [int(t) for t in tokenizer.encode(sentinel, add_special_tokens=False)]
+        if not s_ids:
+            continue
+        rep_ids = _encode_literal_no_special(tokenizer, raw_text)
+        m = len(s_ids)
+        i = 0
+        while i <= len(seq) - m:
+            if seq[i : i + m] == s_ids:
+                seq[i : i + m] = rep_ids
+                for key, (vals, arr_1d, dtype, fill) in aux_seqs.items():
+                    vals[i : i + m] = [fill] * len(rep_ids)
+                i += len(rep_ids)
+                changed = True
+            else:
+                i += 1
+
+    if not changed:
+        return inputs
+
+    out = dict(inputs)
+    if hasattr(raw_ids, "dtype") and type(raw_ids).__module__.startswith("mlx"):
+        import mlx.core as mx
+
+        out["input_ids"] = mx.array(seq if was_1d else [seq], dtype=raw_ids.dtype)
+        for key, (vals, arr_1d, dtype, _) in aux_seqs.items():
+            out[key] = mx.array(vals if arr_1d else [vals], dtype=dtype)
+    else:
+        out["input_ids"] = seq if was_1d else [seq]
+        for key, (vals, arr_1d, _, _) in aux_seqs.items():
+            out[key] = vals if arr_1d else [vals]
+    return out

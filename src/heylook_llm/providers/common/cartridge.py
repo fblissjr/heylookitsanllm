@@ -29,7 +29,6 @@ header inspection, pure-Python tests) can import helpers without touching GPU.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -534,6 +533,25 @@ def _encode(tokenizer: Any, text: str) -> list[int]:
     return [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
 
 
+def _render_and_encode(
+    tokenizer: Any,
+    messages: list[dict[str, str]],
+    *,
+    add_generation_prompt: bool,
+    enable_thinking: bool = False,
+) -> list[int]:
+    from .vlm_inputs import protect_messages_special_tokens, tokenize_protected_prompt
+
+    safe_msgs, spans = protect_messages_special_tokens(messages, tokenizer)
+    rendered = _render_chat(
+        tokenizer,
+        safe_msgs,
+        add_generation_prompt=add_generation_prompt,
+        enable_thinking=enable_thinking,
+    )
+    return tokenize_protected_prompt(rendered, spans, tokenizer)
+
+
 def compute_system_prefix_ids(
     tokenizer: Any,
     system_prompt: str,
@@ -541,29 +559,23 @@ def compute_system_prefix_ids(
     enable_thinking: bool = False,
 ) -> list[int]:
     """LCP probe matching `MLXProvider.warm_and_export_prefix_snapshot`."""
-    p_a = _encode(
+    p_a = _render_and_encode(
         tokenizer,
-        _render_chat(
-            tokenizer,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "Alpha probe question one."},
-            ],
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        ),
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "Alpha probe question one."},
+        ],
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
     )
-    p_b = _encode(
+    p_b = _render_and_encode(
         tokenizer,
-        _render_chat(
-            tokenizer,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "Zebra probe question two."},
-            ],
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        ),
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "Zebra probe question two."},
+        ],
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
     )
     lcp = 0
     for a, b in zip(p_a, p_b):
@@ -584,30 +596,24 @@ def _build_qa_suffix_tokens(
     *,
     enable_thinking: bool = False,
 ) -> tuple[list[int], int]:
-    q_prompt_ids = _encode(
+    q_prompt_ids = _render_and_encode(
         tokenizer,
-        _render_chat(
-            tokenizer,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question},
-            ],
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        ),
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+        ],
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
     )
-    full_ids = _encode(
+    full_ids = _render_and_encode(
         tokenizer,
-        _render_chat(
-            tokenizer,
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question},
-                {"role": "assistant", "content": answer},
-            ],
-            add_generation_prompt=False,
-            enable_thinking=enable_thinking,
-        ),
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ],
+        add_generation_prompt=False,
+        enable_thinking=enable_thinking,
     )
     k = len(prefix_ids)
     if q_prompt_ids[:k] != prefix_ids or full_ids[:k] != prefix_ids:
@@ -1160,14 +1166,17 @@ def distill_cartridge(
         export_params, layer_specs, len(prefix_ids), freeze_recurrent=cfg.freeze_recurrent
     )
 
+    from ...preset_snapshots import compute_checkpoint_identity
+
     model_type = read_model_type(str(model_path)) or "unknown"
-    tpl_sha: str | None = None
+    tpl_body: str | None = None
     try:
         tinfo = read_template_info(str(model_path), AUTO)
         if tinfo and tinfo.chat_template:
-            tpl_sha = hashlib.sha256(tinfo.chat_template.encode("utf-8")).hexdigest()
+            tpl_body = tinfo.chat_template
     except Exception:
         pass
+    identity = compute_checkpoint_identity(model_path, template_body=tpl_body)
 
     extra_manifest: dict[str, Any] = {
         "snapshot_backend": "cow_prefix",
@@ -1192,7 +1201,9 @@ def distill_cartridge(
         extra_hash=0,
         model_id=model_id,
         model_type=model_type,
-        template_sha256=tpl_sha,
+        template_sha256=identity["template_sha256"],
+        config_sha256=identity["config_sha256"],
+        tokenizer_sha256=identity["tokenizer_sha256"],
         extra_manifest=extra_manifest,
     )
     snap_info.update(

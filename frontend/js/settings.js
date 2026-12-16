@@ -27,6 +27,9 @@ export const PARAM_META = {
   // Hard cap on thinking tokens (plan W7), enforced by the engine (0 = uncap).
   thinking_budget_tokens:  { label: 'Thinking token cap', type: 'number', min: 0, max: 65536, step: 1, section: 'thinking',
                              requiresCap: 'thinking_budget', sub: true, blank: 'no cap' },
+  thinking_loop_guard:     { label: 'Thinking loop guard', type: 'select', options: ['off', 'standard', 'strict'],
+                             section: 'thinking', requiresCap: 'thinking_loop_guard', sub: true,
+                             note: 'Detects repeating loops inside thinking and closes cleanly so the answer continues (MLX only).' },
   temperature:             { label: 'Temperature', type: 'number', min: 0, max: 2, step: 0.05, section: 'core' },
   max_tokens:              { label: 'Max tokens', type: 'number', min: 1, max: 65536, step: 1, section: 'core' },
   top_p:                   { label: 'Top-p', type: 'number', min: 0, max: 1, step: 0.01, section: 'core' },

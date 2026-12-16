@@ -209,8 +209,96 @@ def _is_clean_sentence_boundary(tail_before: str, piece: str) -> bool:
     return True
 
 
+# Sensitivity profiles for the online `<think>` loop-breaker.
+# `short_min_period = 3` avoids false-firing on markdown rules (`----`) or
+# indentation; sustained single/2-token runs still trip the n-gram rule.
+LOOP_GUARD_PROFILES: dict[str, dict[str, int]] = {
+    "standard": {
+        "warmup_tokens": 512,
+        "window_tokens": 512,
+        "ngram_size": 16,
+        "ngram_repeats": 4,
+        "short_min_period": 3,
+        "short_max_period": 12,
+        "short_repeats": 8,
+    },
+    "strict": {
+        "warmup_tokens": 256,
+        "window_tokens": 384,
+        "ngram_size": 12,
+        "ngram_repeats": 3,
+        "short_min_period": 3,
+        "short_max_period": 12,
+        "short_repeats": 5,
+    },
+}
+
+
+class _RollingLoopDetector:
+    """Pure-Python O(1)-amortized repeating-span detector over thinking token IDs."""
+
+    def __init__(self, profile: dict[str, int]) -> None:
+        self._warmup = int(profile["warmup_tokens"])
+        self._window = int(profile["window_tokens"])
+        self._ngram_size = int(profile["ngram_size"])
+        self._ngram_repeats = int(profile["ngram_repeats"])
+        self._short_min = int(profile["short_min_period"])
+        self._short_max = int(profile["short_max_period"])
+        self._short_repeats = int(profile["short_repeats"])
+        self._buf: List[int] = []
+        self._total = 0
+        self._ngram_positions: dict[tuple[int, ...], List[int]] = {}
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._total = 0
+        self._ngram_positions.clear()
+
+    def observe(self, token_id: int) -> bool:
+        buf = self._buf
+        buf.append(int(token_id))
+        pos = self._total
+        self._total = pos + 1
+
+        if len(buf) > self._window * 2:
+            del buf[:-self._window]
+
+        window_floor = pos - self._window
+        if len(buf) >= self._ngram_size:
+            key = tuple(buf[-self._ngram_size:])
+            occ = self._ngram_positions.get(key)
+            if occ is None:
+                self._ngram_positions[key] = [pos]
+            else:
+                if occ[0] < window_floor:
+                    occ = [p for p in occ if p >= window_floor]
+                    self._ngram_positions[key] = occ
+                if not occ or pos - occ[-1] >= self._ngram_size:
+                    occ.append(pos)
+                if self._total >= self._warmup and len(occ) >= self._ngram_repeats:
+                    return True
+
+        if self._total % self._window == 0 and self._ngram_positions:
+            stale_keys = [
+                k for k, v in self._ngram_positions.items() if not v or v[-1] < window_floor
+            ]
+            for k in stale_keys:
+                del self._ngram_positions[k]
+
+        if self._total >= self._warmup:
+            buf_len = len(buf)
+            for p in range(self._short_min, self._short_max + 1):
+                need = p * self._short_repeats
+                if buf_len >= need:
+                    unit = buf[-p:]
+                    if len(set(unit)) >= 2 and buf[-need:] == unit * self._short_repeats:
+                        return True
+
+        return False
+
+
 class GracefulThinkingBudgetCriteria:
-    """Thinking budget criteria with sentence/paragraph-boundary close.
+    """Thinking budget criteria with sentence/paragraph-boundary close and optional loop-breaker.
 
     Drop-in replacement for ``mlx_vlm.utils.ThinkingBudgetCriteria`` exposing
     all attributes and methods consumed by ``b1_runner``, ``SpeculativeSession``,
@@ -220,7 +308,7 @@ class GracefulThinkingBudgetCriteria:
     def __init__(
         self,
         tokenizer: Any,
-        thinking_budget: int,
+        thinking_budget: Optional[int] = None,
         thinking_end_token: str = "</think>",
         thinking_start_token: Optional[str] = None,
         enable_thinking: bool = False,
@@ -228,13 +316,27 @@ class GracefulThinkingBudgetCriteria:
         *,
         graceful_start_ratio: float = GRACEFUL_START_RATIO,
         min_graceful_budget: int = GRACEFUL_MIN_BUDGET,
+        loop_guard: Optional[str] = None,
     ) -> None:
         self.tokenizer = tokenizer
-        self.thinking_budget = int(thinking_budget)
+        self.thinking_budget: Optional[int] = (
+            int(thinking_budget) if thinking_budget is not None else None
+        )
         self.enable_thinking = bool(enable_thinking)
         self.prompt_preopens_thinking = bool(prompt_preopens_thinking)
         self._graceful_start_ratio = float(graceful_start_ratio)
         self._min_graceful_budget = int(min_graceful_budget)
+
+        self.loop_guard: Optional[str] = (
+            loop_guard if loop_guard in LOOP_GUARD_PROFILES else None
+        )
+        self._loop_detector: Optional[_RollingLoopDetector] = (
+            _RollingLoopDetector(LOOP_GUARD_PROFILES[self.loop_guard])
+            if self.loop_guard is not None
+            else None
+        )
+        self.loop_triggered: bool = False
+        self.loop_trigger_token: Optional[int] = None
 
         self.thinking_end_token_id = tokenizer.encode(
             thinking_end_token, add_special_tokens=False
@@ -267,6 +369,8 @@ class GracefulThinkingBudgetCriteria:
     @property
     def soft_threshold(self) -> Optional[int]:
         """Token count at which graceful boundary search begins, or None if disabled."""
+        if self.thinking_budget is None:
+            return None
         budget = int(self.thinking_budget)
         if budget < self._min_graceful_budget or self._decode_fn is None:
             return None
@@ -281,6 +385,10 @@ class GracefulThinkingBudgetCriteria:
         self._forced_index = 0
         self.forced_token_id = None
         self._tail_text = ""
+        self.loop_triggered = False
+        self.loop_trigger_token = None
+        if self._loop_detector is not None:
+            self._loop_detector.reset()
 
     def _decode_piece(self, token_id: int) -> str:
         if self._decode_fn is None:
@@ -301,7 +409,7 @@ class GracefulThinkingBudgetCriteria:
             self._forced_index = 1
 
     def __call__(self, token_id: int) -> Optional[int]:
-        """Process a token and return a forced token ID if budget exceeded, else None."""
+        """Process a token and return a forced token ID if budget/loop triggered, else None."""
         if (
             self.enable_thinking
             and self.thinking_start_token_id is not None
@@ -309,6 +417,8 @@ class GracefulThinkingBudgetCriteria:
         ):
             self.in_thinking = True
             self._tail_text = ""
+            if self._loop_detector is not None:
+                self._loop_detector.reset()
             return None
 
         if token_id == self.thinking_end_token_id:
@@ -317,6 +427,8 @@ class GracefulThinkingBudgetCriteria:
             self._forced_index = 0
             self.forced_token_id = None
             self._tail_text = ""
+            if self._loop_detector is not None:
+                self._loop_detector.reset()
             return None
 
         if self.in_thinking and not self.budget_exceeded:
@@ -326,7 +438,7 @@ class GracefulThinkingBudgetCriteria:
             if soft is not None and self.thinking_token_count >= max(1, soft - TAIL_LOOKBACK):
                 piece = self._decode_piece(token_id)
 
-            if self.thinking_token_count > self.thinking_budget:
+            if self.thinking_budget is not None and self.thinking_token_count > self.thinking_budget:
                 self.budget_exceeded = True
                 if soft is not None and piece.rstrip(" \t").endswith("\n"):
                     self._skip_leading_newline()
@@ -336,6 +448,18 @@ class GracefulThinkingBudgetCriteria:
                     self._skip_leading_newline()
                 elif _is_clean_sentence_boundary(self._tail_text, piece):
                     self.budget_exceeded = True
+
+            if (
+                not self.budget_exceeded
+                and self._loop_detector is not None
+                and self._loop_detector.observe(int(token_id))
+            ):
+                self.budget_exceeded = True
+                self.loop_triggered = True
+                self.loop_trigger_token = self.thinking_token_count
+                trigger_piece = piece or self._decode_piece(token_id)
+                if trigger_piece.rstrip(" \t").endswith("\n"):
+                    self._skip_leading_newline()
 
             if piece:
                 combined = self._tail_text + piece

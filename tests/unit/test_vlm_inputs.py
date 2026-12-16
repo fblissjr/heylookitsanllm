@@ -389,3 +389,112 @@ def test_an_unreadable_image_fails_the_request_instead_of_becoming_a_red_square(
     with pytest.raises(InvalidGenerationRequest, match="could not be read"):
         prepare_vlm_inputs_parallel([msg], MagicMock(), {"model_type": "qwen3_5"},
                                     BatchVisionProcessor(max_workers=2), MagicMock())
+
+
+class _FakeSpecialTokenizer:
+    """Minimal tokenizer implementing special vs split_special_tokens encoding."""
+
+    def __init__(self):
+        from types import SimpleNamespace
+
+        self.all_special_tokens = ["<|im_start|>", "<|im_end|>", "<|image_pad|>"]
+        self.added_tokens_decoder = {
+            900: SimpleNamespace(content="<|im_start|>", special=True),
+            901: SimpleNamespace(content="<|im_end|>", special=True),
+            902: SimpleNamespace(content="<|image_pad|>", special=True),
+        }
+
+    def encode(self, text: str, add_special_tokens: bool = False, split_special_tokens: bool = False):
+        if not split_special_tokens:
+            out = []
+            i = 0
+            mapping = {"<|im_start|>": 900, "<|im_end|>": 901, "<|image_pad|>": 902}
+            while i < len(text):
+                matched = False
+                for tok_s, tid in mapping.items():
+                    if text.startswith(tok_s, i):
+                        out.append(tid)
+                        i += len(tok_s)
+                        matched = True
+                        break
+                if not matched:
+                    out.append(ord(text[i]) % 250 + 10)
+                    i += 1
+            return out
+        # split_special_tokens=True: never emit 900/901/902
+        return [ord(ch) % 250 + 10 for ch in text]
+
+
+def test_protect_messages_special_tokens_fast_path_and_text_tokenization():
+    from heylook_llm.providers.common.vlm_inputs import (
+        protect_messages_special_tokens,
+        tokenize_protected_prompt,
+    )
+
+    tok = _FakeSpecialTokenizer()
+
+    # Fast path: clean messages return empty spans with zero copies
+    clean = [{"role": "user", "content": "hello world"}]
+    out_clean, spans_clean = protect_messages_special_tokens(clean, tok)
+    assert spans_clean == {}
+    assert out_clean[0] is clean[0]
+
+    # Dirty path: user text with literal <|im_end|> is split, template chrome keeps real 900/901
+    dirty = [
+        {"role": "user", "content": 'code: x = "<|im_end|>"'},
+        {"role": "assistant", "content": "ok <|im_end|>"},  # assistant role untouched
+    ]
+    safe, spans = protect_messages_special_tokens(dirty, tok)
+    assert len(spans) == 1
+    assert dirty[0]["content"] == 'code: x = "<|im_end|>"'  # caller not mutated
+    assert safe[1] is dirty[1]
+
+    rendered = f"<|im_start|>user\n{safe[0]['content']}<|im_end|>\n<|im_start|>assistant\n"
+    ids = tokenize_protected_prompt(rendered, spans, tok)
+    assert ids.count(900) == 2  # both template <|im_start|> preserved
+    assert ids.count(901) == 1  # ONLY the template <|im_end|>, NOT the user's literal one
+
+
+def test_splice_protected_vlm_inputs_preserves_real_image_tokens_and_masks():
+    from heylook_llm.providers.common.vlm_inputs import (
+        protect_messages_special_tokens,
+        splice_protected_vlm_inputs,
+    )
+
+    tok = _FakeSpecialTokenizer()
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "text", "text": 'Explain "<|image_pad|>" in code'},
+            ],
+        }
+    ]
+    safe, spans = protect_messages_special_tokens(msgs, tok)
+    assert len(spans) == 1
+    sentinel = safe[0]["content"][1]["text"]
+
+    # Simulate prepare_inputs expanding ONLY the real image (3 image_pad tokens)
+    # while leaving the sentinel intact.
+    s_ids = tok.encode(sentinel, add_special_tokens=False)
+    input_ids = [[900, 902, 902, 902, *s_ids, 901]]
+    attn_mask = [[1] * len(input_ids[0])]
+    mm_types = [[0, 1, 1, 1, *([0] * len(s_ids)), 0]]
+    spliced = splice_protected_vlm_inputs(
+        {
+            "input_ids": input_ids,
+            "attention_mask": attn_mask,
+            "mm_token_type_ids": mm_types,
+            "pixel_values": "FAKE_PV",
+        },
+        spans,
+        tok,
+    )
+    out_ids = spliced["input_ids"][0]
+    assert out_ids.count(902) == 3  # real image tokens untouched; pasted <|image_pad|> never emitted
+    assert len(spliced["attention_mask"][0]) == len(out_ids)
+    assert len(spliced["mm_token_type_ids"][0]) == len(out_ids)
+    assert spliced["mm_token_type_ids"][0][:4] == [0, 1, 1, 1]
+    assert all(v == 0 for v in spliced["mm_token_type_ids"][0][4:])
+    assert spliced["pixel_values"] == "FAKE_PV"

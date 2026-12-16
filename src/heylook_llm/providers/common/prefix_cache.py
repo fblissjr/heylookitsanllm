@@ -1687,6 +1687,9 @@ class PrefixCacheStore:
         model_id: Optional[str] = None,
         model_type: Optional[str] = None,
         template_sha256: Optional[str] = None,
+        config_sha256: Optional[str] = None,
+        tokenizer_sha256: Optional[str] = None,
+        adapter_sha256: Optional[str] = None,
         extra_manifest: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Serialize a cached prefix entry to a self-contained ``.safetensors`` file.
@@ -1803,6 +1806,9 @@ class PrefixCacheStore:
                 "model_id": model_id,
                 "model_type": model_type,
                 "template_sha256": template_sha256,
+                "config_sha256": config_sha256,
+                "tokenizer_sha256": tokenizer_sha256,
+                "adapter_sha256": adapter_sha256,
                 "layers": layers_meta,
                 "drafter_layers": drafter_meta,
             }
@@ -1839,6 +1845,9 @@ class PrefixCacheStore:
         *,
         expected_model_type: Optional[str] = None,
         expected_template_sha256: Optional[str] = None,
+        expected_config_sha256: Optional[str] = None,
+        expected_tokenizer_sha256: Optional[str] = None,
+        expected_adapter_sha256: Optional[str] = None,
         expected_layer_count: Optional[int] = None,
     ) -> dict[str, Any]:
         """Load and insert a ``heylook_prefix_snapshot_v1`` ``.safetensors`` snapshot."""
@@ -1872,6 +1881,32 @@ class PrefixCacheStore:
             raise ValueError(
                 f"prefix snapshot: template_sha256 mismatch ({snap_tpl[:12]} != {expected_template_sha256[:12]})"
             )
+        if expected_config_sha256:
+            snap_cfg = manifest.get("config_sha256")
+            if not snap_cfg:
+                raise ValueError(
+                    "prefix snapshot: missing config_sha256 (re-export snapshot for this checkpoint)"
+                )
+            if snap_cfg != expected_config_sha256:
+                raise ValueError(
+                    f"prefix snapshot: config_sha256 mismatch ({snap_cfg[:12]} != {expected_config_sha256[:12]})"
+                )
+        if expected_tokenizer_sha256:
+            snap_tok = manifest.get("tokenizer_sha256")
+            if not snap_tok:
+                raise ValueError(
+                    "prefix snapshot: missing tokenizer_sha256 (re-export snapshot for this checkpoint)"
+                )
+            if snap_tok != expected_tokenizer_sha256:
+                raise ValueError(
+                    f"prefix snapshot: tokenizer_sha256 mismatch ({snap_tok[:12]} != {expected_tokenizer_sha256[:12]})"
+                )
+        snap_adapter = manifest.get("adapter_sha256")
+        if expected_adapter_sha256 is not None or snap_adapter is not None:
+            if snap_adapter != expected_adapter_sha256:
+                raise ValueError(
+                    f"prefix snapshot: adapter_sha256 mismatch ({(snap_adapter or 'none')[:12]} != {(expected_adapter_sha256 or 'none')[:12]})"
+                )
         layers_meta = manifest.get("layers")
         if not isinstance(layers_meta, list) or not layers_meta:
             raise ValueError(f"prefix snapshot: invalid or empty layers list in {in_path.name}")
@@ -2034,6 +2069,9 @@ def export_apc_exact_snapshot(
     model_id: Optional[str] = None,
     model_type: Optional[str] = None,
     template_sha256: Optional[str] = None,
+    config_sha256: Optional[str] = None,
+    tokenizer_sha256: Optional[str] = None,
+    adapter_sha256: Optional[str] = None,
     extra_manifest: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Export an ``mlx_vlm`` ``APCManager`` exact-cache checkpoint as ``heylook_prefix_snapshot_v1``.
@@ -2109,6 +2147,9 @@ def export_apc_exact_snapshot(
         model_id=model_id,
         model_type=model_type,
         template_sha256=template_sha256,
+        config_sha256=config_sha256,
+        tokenizer_sha256=tokenizer_sha256,
+        adapter_sha256=adapter_sha256,
         extra_manifest=extra_manifest,
     )
     result["backend"] = "apc_exact"
@@ -2121,6 +2162,9 @@ def import_apc_exact_snapshot(
     *,
     expected_model_type: Optional[str] = None,
     expected_template_sha256: Optional[str] = None,
+    expected_config_sha256: Optional[str] = None,
+    expected_tokenizer_sha256: Optional[str] = None,
+    expected_adapter_sha256: Optional[str] = None,
     expected_layer_count: Optional[int] = None,
 ) -> dict[str, Any]:
     """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into ``APCManager``."""
@@ -2129,6 +2173,9 @@ def import_apc_exact_snapshot(
         path,
         expected_model_type=expected_model_type,
         expected_template_sha256=expected_template_sha256,
+        expected_config_sha256=expected_config_sha256,
+        expected_tokenizer_sha256=expected_tokenizer_sha256,
+        expected_adapter_sha256=expected_adapter_sha256,
         expected_layer_count=expected_layer_count,
     )
     if not imp.get("stored") or not tmp_store._entries:

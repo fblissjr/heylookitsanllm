@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.472] - 2026-12-16
+
+Add online `<think>` loop-breaker (`thinking_loop_guard`), fail-closed `heylook_prefix_snapshot_v1` checkpoint identity verification, and literal special-token protection on MLX & `cartridge.py` (`src/heylook_llm/{config,capabilities,samplers,conversation_generate_api,preset_snapshots,schema/{messages,converters,responses},providers/{base,mlx_provider,llama_server_provider,common/{thinking_budget,prefix_cache,vlm_engine,b1_runner,vlm_inputs,cartridge}}}.py`, `frontend/js/{settings,engine}.js`, `tests/unit/{test_thinking_budget,test_prefix_cache_snapshot,test_vlm_inputs,test_request_schema_parity}.py`, `tests/e2e/{settings-thinking,decoding-visibility}.test.mjs`, `docs/{api_contract,project/CURRENT}.md`, `src/heylook_llm/__init__.py`).
+- **Online `<think>` loop-breaker (`thinking_loop_guard`: `off | standard | strict`, MLX-only):**
+  - Extended `GracefulThinkingBudgetCriteria` in `providers/common/thinking_budget.py` with a zero-GPU-sync `_RollingLoopDetector` (non-overlapping n-gram repeats + multi-token periodic cycles after warmup; skips uniform single-token markdown rules) that triggers the existing clean `</think>` close sequence with or without a finite `thinking_budget_tokens` cap, compatible with `b1_runner`, `SpeculativeSession`, `DFlashSession`, and `BatchGenerator`.
+  - Wired through `ChatRequest`, `MLXModelConfig`, `MessageCreateRequest`, `capabilities.py` (`"thinking_loop_guard"` on MLX models with `"thinking_budget"`), `samplers.py`, `conversation_generate_api.py` (derived `_CAP_GATED`), GGUF `400` refusal in `llama_server_provider.py`, `DecodingReport` / `DecodingInfo` (`thinking_loop_guard`, `thinking_loop_broken_at`), and frontend `PARAM_META` + `formatDecodingStats` (`loop broken @ Nt`).
+- **Fail-closed `heylook_prefix_snapshot_v1` identity checks:**
+  - Added Metal-free `compute_checkpoint_identity()` in `preset_snapshots.py` (`config_sha256`, `tokenizer_sha256`, `template_sha256`, `adapter_sha256`) and enforced fail-closed validation (plus `expected_layer_count`) in `PrefixCacheStore.import_snapshot` / `import_apc_exact_snapshot`, wired across `MLXProvider` export/import/preload and `cartridge.py` distillation.
+- **Literal special-token safety (`parse_special=False` equivalent) on MLX & `cartridge.py`:**
+  - Added fast-path sentinel-split tokenization (`protect_messages_special_tokens`, `tokenize_protected_prompt`, `splice_protected_vlm_inputs`) in `providers/common/vlm_inputs.py` so literal `<|im_end|>`, `<|turn>`, `<|image_pad|>`, etc. inside `user`/`system`/`tool` text or cartridge corpora tokenize as non-special subwords without corrupting template framing or VLM image-placeholder expansion, matching `llama-server`'s `!part.is_input()` behavior.
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2432 passed, 0 skipped, 0 failed, 2 subtests passed`); `node --test tests/e2e/*.test.mjs` (`59/59 passed`); `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, and `scripts/guard_stable_channel.sh` clean.
+
 ## [2.0.471] - 2026-12-15
 
 Fix `#/anatomy` mobile (`402×874`) CSS layout glitches discovered during mobile-viewport browser QA (`frontend/applets/anatomy/anatomy.css`, `tests/e2e/run.mjs`, `src/heylook_llm/__init__.py`, `docs/project/CURRENT.md`).

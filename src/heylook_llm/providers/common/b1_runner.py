@@ -671,6 +671,7 @@ def generate_b1(
         layer_contrast=layer_contrast,
         loop_contrast=loop_contrast,
         draft_blocked=draft_blocked,
+        thinking_loop_guard=getattr(thinking_budget, "loop_guard", None),
     )
     try:
         use_buf_rot = _should_use_buffered_rotating(lm, drafting=drafting)
@@ -1310,6 +1311,10 @@ def generate_b1(
                         chunk.text = chunk.text.lstrip()
                     chunk.cache = cache_rep
                     chunk.decoding = decoding_rep
+                if is_last and fin is not None:
+                    final_dec = _ve.finalize_decoding_report(decoding_rep, thinking_budget)
+                    if final_dec is not None and final_dec is not decoding_rep:
+                        chunk.decoding = final_dec
                 return chunk
 
             # Handle zero-token cap and first token (never emit a stop token as text).

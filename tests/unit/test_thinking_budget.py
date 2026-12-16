@@ -359,3 +359,190 @@ class TestGracefulThinkingBudgetCriteria:
         assert crit.pop_forced_token_id() == tok.encode("</think>")[-1]
         assert crit(tok.encode("</think>")[-1]) is None
         assert crit.in_thinking is False
+
+
+@pytest.mark.unit
+class TestThinkingLoopGuard:
+    def test_strict_catches_ngram_loop_after_warmup_and_closes(self):
+        tok = _WordTokenizer()
+        crit = GracefulThinkingBudgetCriteria(
+            tok,
+            thinking_budget=None,
+            thinking_end_token="</think>",
+            thinking_start_token="<think>",
+            enable_thinking=True,
+            prompt_preopens_thinking=True,
+            loop_guard="strict",
+        )
+        assert crit.soft_threshold is None
+        assert crit.loop_guard == "strict"
+
+        # 260 varied warmup tokens: must not trip
+        for i in range(260):
+            assert crit(tok.intern(f" u{i}")) is None
+        assert crit.loop_triggered is False
+
+        # Repeat a 12-token phrase 3 times non-overlapping -> trips on 3rd occurrence
+        phrase = [tok.intern(f" loop{j}") for j in range(12)]
+        forced_seq = []
+        for _ in range(4):
+            for tid in phrase:
+                f = crit(tid)
+                if f is not None:
+                    forced_seq.append(f)
+                    break
+            if forced_seq:
+                break
+        assert crit.loop_triggered is True
+        assert crit.loop_trigger_token is not None and crit.loop_trigger_token >= 256
+        assert forced_seq == [tok.encode("\n")[-1]]
+        assert crit.pop_forced_token_id() == tok.encode("\n")[-1]
+        assert crit(tok.encode("\n")[-1]) == tok.encode("</think>")[-1]
+        assert crit.pop_forced_token_id() == tok.encode("</think>")[-1]
+        assert crit(tok.encode("</think>")[-1]) is None
+        assert crit.in_thinking is False
+
+    def test_catches_short_periodic_cycle_but_ignores_markdown_rule(self):
+        tok = _WordTokenizer()
+        crit = GracefulThinkingBudgetCriteria(
+            tok,
+            thinking_budget=None,
+            thinking_end_token="</think>",
+            thinking_start_token="<think>",
+            enable_thinking=True,
+            prompt_preopens_thinking=True,
+            loop_guard="strict",
+        )
+        for i in range(256):
+            assert crit(tok.intern(f" w{i}")) is None
+
+        # Short 1-token markdown horizontal rule (20 dashes) must NOT trigger
+        dash = tok.intern("-")
+        for _ in range(20):
+            assert crit(dash) is None
+        assert crit.loop_triggered is False
+
+        # 4-token periodic cycle repeated 5 times -> triggers
+        cycle = [tok.intern(f" c{k}") for k in range(4)]
+        hit = False
+        for _ in range(5):
+            for tid in cycle:
+                if crit(tid) is not None:
+                    hit = True
+                    break
+            if hit:
+                break
+        assert hit is True
+        assert crit.loop_triggered is True
+
+    def test_does_not_fire_before_warmup_and_resets_cleanly(self):
+        tok = _WordTokenizer()
+        crit = GracefulThinkingBudgetCriteria(
+            tok,
+            thinking_budget=None,
+            thinking_end_token="</think>",
+            thinking_start_token="<think>",
+            enable_thinking=True,
+            prompt_preopens_thinking=True,
+            loop_guard="standard",
+        )
+        phrase = [tok.intern(f" p{j}") for j in range(16)]
+        # 10 repeats = 160 tokens (< 512 warmup): must not fire yet
+        for _ in range(10):
+            for tid in phrase:
+                assert crit(tid) is None
+        assert crit.loop_triggered is False
+
+        crit.reset_thinking_state()
+        assert crit.loop_triggered is False
+        assert crit.loop_trigger_token is None
+        assert crit.thinking_token_count == 0
+
+    def test_loop_guard_wire_cascade_capability_and_gguf_refusal(self, tmp_path):
+        from heylook_llm.capabilities import infer_model_capabilities
+        from heylook_llm.config import ChatMessage, ChatRequest, GGUFModelConfig, MLXModelConfig, ModelConfig
+        from heylook_llm.conversation_generate_api import _CAP_GATED
+        from heylook_llm.providers.base import DecodingReport, InvalidGenerationRequest
+        from heylook_llm.providers.common.vlm_engine import finalize_decoding_report
+        from heylook_llm.samplers import resolve_effective_sampling_trace
+        from heylook_llm.schema.converters import to_chat_request
+        from heylook_llm.schema.messages import Message, MessageCreateRequest
+        from heylook_llm.schema.responses import DecodingInfo
+
+        # Wire conversion + cap gate
+        wire_req = MessageCreateRequest(
+            model="qwen",
+            messages=[Message(role="user", content="hi")],
+            thinking_loop_guard="strict",
+        )
+        chat_req = to_chat_request(wire_req)
+        assert chat_req.thinking_loop_guard == "strict"
+        assert _CAP_GATED["thinking_loop_guard"] == "thinking_loop_guard"
+
+        # Cascade drops inherited model default when thinking disabled or unsupported
+        req_empty = ChatRequest(messages=[ChatMessage(role="user", content="hi")], enable_thinking=False)
+        trace_off = resolve_effective_sampling_trace(
+            req_empty,
+            {"thinking_loop_guard": "standard"},
+            thinking_capable=True,
+            thinking_budget_capable=True,
+        )
+        assert "thinking_loop_guard" not in trace_off.values
+        assert any(d["key"] == "thinking_loop_guard" and d["reason"] == "thinking_disabled" for d in trace_off.dropped)
+
+        # Explicit request "off" overrides model default "standard"
+        req_override = ChatRequest(
+            messages=[ChatMessage(role="user", content="hi")],
+            enable_thinking=True,
+            thinking_loop_guard="off",
+        )
+        trace_ov = resolve_effective_sampling_trace(
+            req_override,
+            {"thinking_loop_guard": "standard"},
+            thinking_capable=True,
+            thinking_budget_capable=True,
+        )
+        assert trace_ov.values["thinking_loop_guard"] == "off"
+        assert trace_ov.sources["thinking_loop_guard"] == "request"
+
+        # Capabilities: emitted on MLX with thinking_budget, never on GGUF
+        mdir = tmp_path / "qwen-mlx"
+        mdir.mkdir()
+        (mdir / "config.json").write_text('{"model_type": "qwen3"}')
+        (mdir / "tokenizer_config.json").write_text(
+            '{"chat_template": "{% if enable_thinking %}<think>{% endif %}</think>"}'
+        )
+        mlx_mc = ModelConfig(
+            id="qwen-mlx",
+            provider="mlx",
+            config=MLXModelConfig(model_path=str(mdir)),
+        )
+        mlx_caps = infer_model_capabilities(mlx_mc, serves_vision=False)
+        assert "thinking_budget" in mlx_caps
+        assert "thinking_loop_guard" in mlx_caps
+
+        gguf_mc = ModelConfig(
+            id="qwen-gguf",
+            provider="gguf",
+            config=GGUFModelConfig(model_path=str(tmp_path / "m.gguf"), supports_thinking=True),
+        )
+        assert "thinking_loop_guard" not in infer_model_capabilities(gguf_mc, serves_vision=False)
+
+        # GGUF provider refuses active values, allows off/None
+        from heylook_llm.providers.llama_server_provider import LlamaServerProvider
+
+        p = LlamaServerProvider("qwen-gguf", {"model_path": str(tmp_path / "m.gguf")}, verbose=False)
+        with pytest.raises(InvalidGenerationRequest, match="thinking_loop_guard"):
+            p._build_payload(ChatRequest(messages=[ChatMessage(role="user", content="hi")], thinking_loop_guard="standard"))
+        payload = p._build_payload(ChatRequest(messages=[ChatMessage(role="user", content="hi")], thinking_loop_guard="off"))
+        assert "thinking_loop_guard" not in payload
+
+        # DecodingReport + finalize_decoding_report + DecodingInfo roundtrip
+        crit = SimpleNamespace(loop_triggered=True, loop_trigger_token=1024, loop_guard="strict")
+        final = finalize_decoding_report(DecodingReport(thinking_loop_guard="strict"), crit)
+        assert final is not None
+        wire = final.to_wire()
+        assert wire == {"thinking_loop_guard": "strict", "thinking_loop_broken_at": 1024}
+        parsed = DecodingInfo(**wire)
+        assert parsed.thinking_loop_guard == "strict"
+        assert parsed.thinking_loop_broken_at == 1024

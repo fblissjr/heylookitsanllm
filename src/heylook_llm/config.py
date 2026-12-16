@@ -88,6 +88,7 @@ SEED_MAX = 0xFFFFFFFE
 # model-config schemas cannot drift apart.
 ThinkingDepth = Annotated[str, StringConstraints(min_length=1, max_length=32,
                                                  pattern=r"^[A-Za-z0-9_-]+$")]
+ThinkingLoopGuard = Literal["off", "standard", "strict"]
 
 
 class ChatRequest(BaseModel):
@@ -165,6 +166,15 @@ class ChatRequest(BaseModel):
                     "default (or no cap); 0 = explicit uncap overriding any "
                     "model-level default.",
         json_schema_extra={"sampler": {"capability": "thinking_budget", "providers": None, "wire_target": "thinking.budget_tokens", "depends_on": {"enable_thinking": True}}},
+    )
+    thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
+        default=None,
+        description="Online repeating-loop breaker inside `<think>` blocks (MLX-only, "
+                    "requires `thinking_loop_guard` capability). `'standard'` catches clear "
+                    "runaway repetition after 512 thinking tokens; `'strict'` trips earlier "
+                    "(256 tokens) and forces the thinking block closed cleanly so the reply "
+                    "continues. `'off'` explicitly disables any model-level default.",
+        json_schema_extra={"sampler": {"capability": "thinking_loop_guard", "providers": ["mlx"], "wire_target": "thinking_loop_guard", "depends_on": {"enable_thinking": True}}},
     )
 
     # Additional sampler parameters
@@ -693,6 +703,15 @@ class MLXModelConfig(BaseModel):
             "Silently ignored when thinking is off or when this model lacks "
             "the `thinking_budget` capability. A request field overrides this "
             "(send 0 to uncap explicitly)."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
+        default=None,
+        description=(
+            "Per-model default online `<think>` loop-breaker sensitivity "
+            "(`off` | `standard` | `strict`, MLX-only). Unset = off. "
+            "Silently ignored when thinking is off or when this model lacks "
+            "the `thinking_loop_guard` capability. A request field overrides "
+            "this (send `'off'` to disable)."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     # NOTE: no supports_thinking here (removed v1.46.0) -- MLX thinking
     # capability is DERIVED (template probe / enable_thinking / the explicit

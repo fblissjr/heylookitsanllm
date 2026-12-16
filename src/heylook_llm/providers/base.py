@@ -98,6 +98,8 @@ class DecodingReport:
     layer_contrast_ref_layer: Optional[int] = None
     loop_contrast: Optional[float] = None
     draft_blocked: Optional[str] = None
+    thinking_loop_guard: Optional[str] = None
+    thinking_loop_broken_at: Optional[int] = None
 
     @property
     def has_any(self) -> bool:
@@ -107,6 +109,8 @@ class DecodingReport:
                 self.layer_contrast,
                 self.loop_contrast,
                 self.draft_blocked,
+                self.thinking_loop_guard,
+                self.thinking_loop_broken_at,
             )
         )
 
@@ -120,6 +124,10 @@ class DecodingReport:
             out["loop_contrast"] = self.loop_contrast
         if self.draft_blocked is not None:
             out["draft_blocked"] = self.draft_blocked
+        if self.thinking_loop_guard is not None:
+            out["thinking_loop_guard"] = self.thinking_loop_guard
+        if self.thinking_loop_broken_at is not None:
+            out["thinking_loop_broken_at"] = self.thinking_loop_broken_at
         return out
 
 

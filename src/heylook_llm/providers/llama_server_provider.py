@@ -1898,6 +1898,14 @@ class LlamaServerProvider(BaseProvider):
                 "set it to 0."
             )
 
+        loop_guard = merged.get("thinking_loop_guard")
+        if loop_guard in ("standard", "strict"):
+            raise InvalidGenerationRequest(
+                f"Model '{self.model_id}' is served by gguf (llama-server), which "
+                "does not support thinking_loop_guard (MLX-only). Omit "
+                "thinking_loop_guard or set it to 'off'."
+            )
+
         if any(
             isinstance(m.content, list)
             and any(getattr(p, "type", None) == "input_video" for p in m.content)

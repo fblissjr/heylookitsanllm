@@ -66,6 +66,19 @@ test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () =>
     formatDecodingStats({ draft_blocked: 'logits_processor' }),
     ['draft off (processor)'],
   );
+
+  assert.deepEqual(
+    formatDecodingStats({
+      thinking_loop_guard: 'strict',
+      thinking_loop_broken_at: 412,
+    }),
+    ['loop broken @ 412t'],
+  );
+
+  assert.deepEqual(
+    formatDecodingStats({ thinking_loop_guard: 'standard' }),
+    [],
+  );
 });
 
 test('activeDecodingSummary gates modifiers on capabilities and thinkingActive', () => {

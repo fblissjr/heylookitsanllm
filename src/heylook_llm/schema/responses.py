@@ -115,6 +115,14 @@ class DecodingInfo(BaseModel):
         default=None,
         description="Why a loaded speculative drafter was skipped on this request",
     )
+    thinking_loop_guard: Optional[str] = Field(
+        default=None,
+        description="Active online `<think>` loop-breaker mode (`standard` | `strict`) for this request",
+    )
+    thinking_loop_broken_at: Optional[int] = Field(
+        default=None,
+        description="1-based thinking token count where the loop-breaker forced the thinking block closed",
+    )
 
 
 class SamplingDropInfo(BaseModel):

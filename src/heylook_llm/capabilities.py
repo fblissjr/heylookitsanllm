@@ -323,6 +323,7 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
             str(getattr(config, "model_path", "") or ""), tpl_source
         ):
             capabilities.append("thinking_budget")
+            capabilities.append("thinking_loop_guard")
 
         # Depth: the in-force template offers a depth variable (plan W2's
         # detection). NOT implied by thinking -- Qwen3.5 has a switch and no

@@ -272,3 +272,96 @@ def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch)
     assert body["backend"] == "apc_exact"
     assert body["pinned"] is False
     assert (model_dir / "prefix_snapshot.safetensors").read_bytes() == b"SNAP"
+
+
+def test_prefix_cache_snapshot_fail_closed_identity_checks(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.preset_snapshots import compute_checkpoint_identity, inspect_snapshot_file
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    m_dir = tmp_path / "model_4bit"
+    m_dir.mkdir()
+    (m_dir / "config.json").write_text('{"model_type": "gemma4", "quantization": {"bits": 4, "group_size": 32}}')
+    (m_dir / "tokenizer.json").write_text('{"version": "1.0"}')
+    (m_dir / "tokenizer_config.json").write_text('{"eos_token": "<eos>"}')
+
+    id_4bit = compute_checkpoint_identity(m_dir, template_body="tpl_v1")
+    assert id_4bit["config_sha256"] and id_4bit["tokenizer_sha256"] and id_4bit["template_sha256"]
+    assert id_4bit["adapter_sha256"] is None
+
+    # Quantization change produces a different config_sha256
+    m_dir_8bit = tmp_path / "model_8bit"
+    m_dir_8bit.mkdir()
+    (m_dir_8bit / "config.json").write_text('{"model_type": "gemma4", "quantization": {"bits": 8, "group_size": 64}}')
+    (m_dir_8bit / "tokenizer.json").write_text('{"version": "1.0"}')
+    (m_dir_8bit / "tokenizer_config.json").write_text('{"eos_token": "<eos>"}')
+    id_8bit = compute_checkpoint_identity(m_dir_8bit, template_body="tpl_v1")
+    assert id_8bit["config_sha256"] != id_4bit["config_sha256"]
+    assert id_8bit["tokenizer_sha256"] == id_4bit["tokenizer_sha256"]
+
+    kv = KVCache()
+    kv.update_and_fetch(
+        mx.ones((1, 2, 4, 4), dtype=mx.bfloat16),
+        mx.ones((1, 2, 4, 4), dtype=mx.bfloat16),
+    )
+    src = PrefixCacheStore(max_entries=4)
+    assert src.store([1, 2, 3, 4], [kv]) is True
+
+    snap_path = tmp_path / "gemma4_4bit.safetensors"
+    src.export_snapshot(
+        snap_path,
+        model_id="gemma-4bit",
+        model_type="gemma4",
+        template_sha256=id_4bit["template_sha256"],
+        config_sha256=id_4bit["config_sha256"],
+        tokenizer_sha256=id_4bit["tokenizer_sha256"],
+        adapter_sha256=id_4bit["adapter_sha256"],
+    )
+
+    header = inspect_snapshot_file(snap_path)
+    assert header is not None
+    assert header["config_sha256"] == id_4bit["config_sha256"]
+    assert header["tokenizer_sha256"] == id_4bit["tokenizer_sha256"]
+
+    dst = PrefixCacheStore(max_entries=4)
+    with pytest.raises(ValueError, match="config_sha256 mismatch"):
+        dst.import_snapshot(
+            snap_path,
+            expected_model_type="gemma4",
+            expected_config_sha256=id_8bit["config_sha256"],
+            expected_tokenizer_sha256=id_8bit["tokenizer_sha256"],
+        )
+    with pytest.raises(ValueError, match="tokenizer_sha256 mismatch"):
+        dst.import_snapshot(
+            snap_path,
+            expected_model_type="gemma4",
+            expected_config_sha256=id_4bit["config_sha256"],
+            expected_tokenizer_sha256="deadbeef" * 8,
+        )
+    with pytest.raises(ValueError, match="adapter_sha256 mismatch"):
+        dst.import_snapshot(
+            snap_path,
+            expected_model_type="gemma4",
+            expected_config_sha256=id_4bit["config_sha256"],
+            expected_tokenizer_sha256=id_4bit["tokenizer_sha256"],
+            expected_adapter_sha256="1111" * 16,
+        )
+
+    # Legacy snapshot without config_sha256 fails closed when expected_config_sha256 is required
+    legacy_path = tmp_path / "legacy.safetensors"
+    src.export_snapshot(legacy_path, model_id="gemma-4bit", model_type="gemma4")
+    with pytest.raises(ValueError, match="missing config_sha256"):
+        dst.import_snapshot(legacy_path, expected_config_sha256=id_4bit["config_sha256"])
+
+    # Exact match succeeds
+    imp = dst.import_snapshot(
+        snap_path,
+        expected_model_type="gemma4",
+        expected_template_sha256=id_4bit["template_sha256"],
+        expected_config_sha256=id_4bit["config_sha256"],
+        expected_tokenizer_sha256=id_4bit["tokenizer_sha256"],
+        expected_adapter_sha256=id_4bit["adapter_sha256"],
+        expected_layer_count=1,
+    )
+    assert imp["stored"] is True

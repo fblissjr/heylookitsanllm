@@ -356,3 +356,32 @@ test('model.heylook.toml thinking_budget_tokens and repetition_context_size surf
   const repNotes = repRow.findAll((n) => n.className.includes('settings-row__note') && !n.hidden).map((n) => n.textContent);
   assert.ok(repNotes.includes('model file default'), `expected model file default on repetition_context_size, got ${JSON.stringify(repNotes)}`);
 });
+
+test('thinking_loop_guard is capability-gated, hides when thinking off, and flows onto /v1/messages', () => {
+  const bag = createSettingsBag();
+  const ggufPanel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'thinking_budget'],
+    modelDefaults: {},
+  });
+  assert.equal(ggufPanel.find((n) => n.id === 'set-thinking_loop_guard'), null);
+
+  const mlxPanel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'thinking_budget', 'thinking_loop_guard'],
+    modelDefaults: { enable_thinking: true },
+  });
+  const sel = mlxPanel.find((n) => n.id === 'set-thinking_loop_guard');
+  assert.ok(sel, 'expected #set-thinking_loop_guard on MLX thinking_loop_guard-capable model');
+
+  bag.set('thinking_loop_guard', 'strict');
+  const mlxModel = { caps: ['chat', 'thinking', 'thinking_budget', 'thinking_loop_guard'], thinking: null };
+  const ggufModel = { caps: ['chat', 'thinking', 'thinking_budget'], thinking: null };
+  assert.equal(bag.samplerParams(mlxModel).thinking_loop_guard, 'strict');
+  assert.equal(bag.messagesParams(mlxModel).thinking_loop_guard, 'strict');
+  assert.equal(bag.samplerParams(ggufModel).thinking_loop_guard, undefined);
+
+  const dropped = bag.reconcile(ggufModel);
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].key, 'thinking_loop_guard');
+});

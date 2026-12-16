@@ -151,6 +151,10 @@ def _annotation_type_name(annotation: Any) -> str:
         args = typing.get_args(annotation)
         if args:
             return _annotation_type_name(args[0])
+    if origin is typing.Literal:
+        args = typing.get_args(annotation)
+        if args:
+            return _annotation_type_name(type(args[0]))
     if origin in (typing.Union, types.UnionType):
         args = [a for a in typing.get_args(annotation) if a is not type(None)]
         if len(args) == 1:
@@ -311,6 +315,28 @@ def resolve_effective_sampling_trace(
                     "source": prev_source,
                     "reason": "unsupported_capability",
                 })
+
+    request_loop_guard = getattr(request, 'thinking_loop_guard', None)
+    if (
+        request_loop_guard is None
+        and merged.get('thinking_loop_guard') in ('standard', 'strict')
+    ):
+        if not thinking_active:
+            prev_source = sources.pop('thinking_loop_guard', 'model')
+            merged.pop('thinking_loop_guard', None)
+            dropped.append({
+                "key": "thinking_loop_guard",
+                "source": prev_source,
+                "reason": "thinking_disabled",
+            })
+        elif thinking_budget_capable is False:
+            prev_source = sources.pop('thinking_loop_guard', 'model')
+            merged.pop('thinking_loop_guard', None)
+            dropped.append({
+                "key": "thinking_loop_guard",
+                "source": prev_source,
+                "reason": "unsupported_capability",
+            })
 
     if thinking is not None and merged.get('reasoning_effort') is not None:
         from heylook_llm.thinking_controls import check_depth
