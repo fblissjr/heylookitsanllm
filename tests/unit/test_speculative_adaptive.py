@@ -1,57 +1,9 @@
 # tests/unit/test_speculative_adaptive.py
-"""Unit tests for MTPBlockSizer, block_size=1 plain-decode fallback, and Sun et al. block verification."""
+"""Unit tests for block_size=1 plain-decode fallback and Sun et al. block verification."""
 
 from __future__ import annotations
 
 import pytest
-
-
-@pytest.mark.unit
-class TestMTPBlockSizer:
-    def test_starts_at_ceiling_ignores_single_cold_sample_and_adapts(self):
-        from heylook_llm.providers.common.speculative_session import MTPBlockSizer
-
-        sizer = MTPBlockSizer(4)
-        assert sizer.block_size == 4
-
-        # One cold JIT sample at d=3 is not enough to price it; stays at ceiling.
-        sizer.record(drafted=3, accepted=2, duration=0.500)
-        assert sizer.block_size == 4
-
-        # Second sample prices d=3 (lower median = 0.030s); d=0 is unpriced -> probes bs=1.
-        sizer.record(drafted=3, accepted=2, duration=0.030)
-        assert sizer.block_size == 1
-
-        # Price d=0 at 0.024s (2 samples).
-        sizer.record(drafted=0, accepted=0, duration=0.025)
-        assert sizer.block_size == 1
-        sizer.record(drafted=0, accepted=0, duration=0.024)
-        # With high acceptance (~0.8) and 0.024s vs 0.030s, drafting beats bs=1.
-        assert sizer.block_size >= 2
-
-        # Sustained rejections collapse acceptance -> backs off to bs=1 when plain decode is cheaper.
-        for _ in range(30):
-            sizer.record(drafted=1, accepted=0, duration=0.027)
-        for _ in range(30):
-            sizer.record(drafted=2, accepted=0, duration=0.029)
-        for _ in range(30):
-            sizer.record(drafted=3, accepted=0, duration=0.031)
-        assert sizer.block_size == 1
-
-        # After plain decoding lets rejection history fade, optimism recovers drafting.
-        for _ in range(250):
-            sizer.record(drafted=0, accepted=0, duration=0.024)
-        assert sizer.block_size >= 2
-
-    def test_lower_median_resists_single_stall(self):
-        from heylook_llm.providers.common.speculative_session import MTPBlockSizer
-
-        sizer = MTPBlockSizer(3)
-        sizer.record(drafted=2, accepted=2, duration=0.030)
-        sizer.record(drafted=2, accepted=2, duration=0.031)
-        sizer.record(drafted=2, accepted=2, duration=0.900)  # stall outlier
-        # Lower median of [0.030, 0.031, 0.900] is 0.031, not 0.900.
-        assert sizer._lower_median(sizer._round_times[2]) == pytest.approx(0.031)
 
 
 @pytest.mark.unit
@@ -160,9 +112,9 @@ class TestBlockVerification:
         )
 
     def test_speculative_session_block_size_one_plain_decode_keeps_stateful_drafter_aligned(
-        self, monkeypatch
+        self,
     ):
-        """When MTPBlockSizer picks block_size=1, SpeculativeSession runs 0 drafts cleanly
+        """When block_size=1, SpeculativeSession runs 0 drafts cleanly
         and keeps both target and stateful drafter caches aligned for subsequent rounds."""
         import importlib.util
         from pathlib import Path
@@ -172,8 +124,6 @@ class TestBlockVerification:
             StatefulDrafterPrefiller,
             _SessionSamplerProxy,
         )
-
-        monkeypatch.setenv("HEYLOOK_MTP_ADAPTIVE_BLOCK", "on")
 
         spec = importlib.util.spec_from_file_location(
             "_b1_test_helpers",
@@ -215,10 +165,9 @@ class TestBlockVerification:
             prompt_tokens=prompt_ids,
             prefiller=prefiller,
         )
-        assert session._block_sizer is not None
-
         # Force block_size=1 on round 1 -> 0 drafts, 1 emitted token, drafter cache advances cleanly.
-        session._block_sizer.block_size = 1
+        session.block_size = 1
+        session.configured_block_size = 1
         lm.planned_targets = [[11]]
         res1 = session.step(16, 1, stop_tokens={31})
         assert res1.drafted_count == 0
@@ -230,7 +179,8 @@ class TestBlockVerification:
         assert session.draft._cache[0].offset == len(prompt) + 1
 
         # Next round returns to block_size=3 -> drafts 2 tokens normally.
-        session._block_sizer.block_size = 3
+        session.block_size = 3
+        session.configured_block_size = 3
         session.draft.planned_drafts = [[12, 13]]
         lm.planned_targets = [[12, 13, 14]]
         res2 = session.step(15, 2, stop_tokens={31})

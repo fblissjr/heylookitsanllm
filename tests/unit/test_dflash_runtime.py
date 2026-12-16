@@ -369,7 +369,6 @@ class TestDFlashSessionAndSlidingMask:
             ref_tokens.append(tok)
 
         # DFlashSession greedy output must match serial token-for-token!
-        monkeypatch.setenv("HEYLOOK_MTP_ADAPTIVE_BLOCK", "off")
         cache = lm.make_cache()
         prefiller = DFlashPrefiller(wrapper, drafter, cached_len=0)
         p_out = lm(prompt, cache=cache, capture_layer_ids=[0, 2])

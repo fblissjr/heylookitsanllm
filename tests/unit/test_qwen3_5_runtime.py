@@ -946,7 +946,7 @@ def test_qwen4_qsa_short_context_skip_and_mtp_index_share(monkeypatch):
 @pytest.mark.unit
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_gemma4_one_expert_view_aliases_and_matches_full_tensor(monkeypatch):
-    """_verified_one_expert_view aliases index 0 at offset 0 and keeps Gemma 4 T=1 experts bit-identical."""
+    """_verified_one_expert_view aliases index 0 at offset 0 for zero-copy MoE views."""
     import numpy as np
     from heylook_llm.providers.common import gemma4_runtime as gr
 

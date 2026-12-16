@@ -17,7 +17,6 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import dataclass
 import os
-import time
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -34,99 +33,6 @@ def _env_enabled(name: str, default: bool = True) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "off", "false", "no")
-
-
-class MTPBlockSizer:
-    """Adaptive per-round MTP verification block sizer (port of mlx-swift-lm #899).
-
-    Estimates draft acceptance ``a`` over ~64 emitted tokens, prices each draft
-    count by the lower median of its last 3 round durations (requiring at least
-    2 samples so cold Metal JIT rounds cannot poison pricing), and picks the
-    block size minimizing expected wall time per emitted token ``cost[d] / (1 + a + ... + a^d)``.
-    Block size 1 is a plain target decode step with 0 drafts.
-    """
-
-    _MEMORY = 1.0 / 64.0
-    _TIMED_ROUNDS = 3
-    _MIN_TIMED_ROUNDS = 2
-
-    def __init__(self, maximum_block_size: int) -> None:
-        if maximum_block_size < 2:
-            raise ValueError("MTPBlockSizer requires maximum_block_size >= 2")
-        self.maximum_block_size = int(maximum_block_size)
-        # Start drafting immediately at the configured ceiling so short replies
-        # do not spend their first two rounds un-drafted; once the ceiling has
-        # two timed rounds, unmeasured smaller sizes cost 0 and get probed.
-        self.block_size = self.maximum_block_size
-        self._kept = 0.0
-        self._rejected = 0.0
-        self._round_times: list[list[float]] = [[] for _ in range(self.maximum_block_size)]
-
-    @property
-    def acceptance(self) -> float:
-        return (self._kept + 1.0) / (self._kept + self._rejected + 1.0)
-
-    def record(self, *, drafted: int, accepted: int, duration: float) -> None:
-        if drafted < 0 or drafted >= self.maximum_block_size:
-            return
-        fade = (1.0 - self._MEMORY) ** (accepted + 1)
-        self._kept = self._kept * fade + float(accepted)
-        self._rejected = self._rejected * fade + (1.0 if accepted < drafted else 0.0)
-        times = self._round_times[drafted]
-        times.append(max(0.0, float(duration)))
-        if len(times) > self._TIMED_ROUNDS:
-            del times[: len(times) - self._TIMED_ROUNDS]
-        self.block_size = self._fastest_block_size()
-
-    @classmethod
-    def _lower_median(cls, durations: list[float]) -> Optional[float]:
-        if len(durations) < cls._MIN_TIMED_ROUNDS:
-            return None
-        ordered = sorted(durations)
-        return ordered[(len(ordered) - 1) // 2]
-
-    def _round_costs(self) -> list[float]:
-        timed: list[tuple[int, float]] = []
-        for drafts, samples in enumerate(self._round_times):
-            med = self._lower_median(samples)
-            if med is not None:
-                timed.append((drafts, med))
-
-        costs: list[float] = []
-        for drafts in range(self.maximum_block_size):
-            lower = None
-            upper = None
-            for t_drafts, t_cost in timed:
-                if t_drafts <= drafts:
-                    lower = (t_drafts, t_cost)
-                if t_drafts >= drafts and upper is None:
-                    upper = (t_drafts, t_cost)
-            if lower is not None and upper is not None and lower[0] < upper[0]:
-                share = (drafts - lower[0]) / (upper[0] - lower[0])
-                costs.append(lower[1] + (upper[1] - lower[1]) * share)
-            elif lower is not None:
-                costs.append(lower[1])
-            else:
-                costs.append(0.0)
-        return costs
-
-    def _fastest_block_size(self) -> int:
-        costs = self._round_costs()
-        if all(c == 0.0 for c in costs):
-            return self.maximum_block_size
-        acc = self.acceptance
-        expected_tokens = 1.0
-        reach = 1.0
-        best_block = 1
-        best_tpt = costs[0]
-        for drafts in range(1, len(costs)):
-            reach *= acc
-            expected_tokens += reach
-            tpt = costs[drafts] / expected_tokens
-            if tpt < best_tpt:
-                best_block = drafts + 1
-                best_tpt = tpt
-        return best_block
 
 
 class _SessionSamplerProxy:
@@ -397,17 +303,6 @@ class SpeculativeSession:
             or self.block_size
         )
         self._use_block_verify = _env_enabled("HEYLOOK_BLOCK_VERIFY", default=True)
-        seeded = bool(getattr(sampler, "_heylook_seeded", False))
-        adaptive_ok = (
-            _env_enabled("HEYLOOK_MTP_ADAPTIVE_BLOCK", default=False)
-            and self.block_size >= 2
-            and not self.positioned
-            and not seeded
-            and not bool(getattr(draft, "prefer_requested_block_size", False))
-        )
-        self._block_sizer: Optional[MTPBlockSizer] = (
-            MTPBlockSizer(self.block_size) if adaptive_ok else None
-        )
         self.rope_deltas = rope_deltas
         _, positions = _mtp_cache_positions(prompt_cache, 1)
         self.position = int(positions[0])
@@ -553,22 +448,15 @@ class SpeculativeSession:
         if budget <= 0:
             raise ValueError("SpeculativeSession.step requires positive token budget")
 
-        round_start = time.perf_counter()
-        if self._block_sizer is not None:
-            chosen_block = self._block_sizer.block_size
-            block_size = min(chosen_block, budget)
-        else:
-            chosen_block = _mtp_next_block_size(
-                self.draft, self.block_size, self.configured_block_size, budget + 1
-            )
-            block_size = chosen_block
+        block_size = _mtp_next_block_size(
+            self.draft, self.block_size, self.configured_block_size, budget + 1
+        )
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
             self.model._position_ids = None
 
         verify = None
         draft_kw = _mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler)
-        budget_forced = False
         try:
             prev_bonus = int(self.bonus)
             if block_size <= 1:
@@ -617,11 +505,9 @@ class SpeculativeSession:
             else:
                 accepted = 0
 
-            raw_accepted, raw_tokens = accepted, round_tokens
             accepted, round_tokens = _apply_thinking_budget_single(
                 accepted, round_tokens, thinking_budget_criteria
             )
-            budget_forced = (accepted != raw_accepted) or (round_tokens != raw_tokens)
 
             stop_idx: Optional[int] = None
             for idx, tok in enumerate(round_tokens):
@@ -683,17 +569,6 @@ class SpeculativeSession:
 
         _record_speculative_round(self.draft, commit_accepted, block_size - 1)
         _record_speculative_round(self.base_draft, commit_accepted, block_size - 1)
-        if (
-            self._block_sizer is not None
-            and not stopped_on_eos
-            and not budget_forced
-            and block_size == chosen_block
-        ):
-            self._block_sizer.record(
-                drafted=max(0, block_size - 1),
-                accepted=commit_accepted,
-                duration=time.perf_counter() - round_start,
-            )
         return SpeculativeStepResult(
             emitted_tokens=emitted,
             committed_tokens=committed_tokens,
@@ -725,7 +600,6 @@ class SpeculativeSession:
 
 
 __all__ = [
-    "MTPBlockSizer",
     "SpeculativeSession",
     "SpeculativeStepResult",
     "StatefulDrafterPrefiller",

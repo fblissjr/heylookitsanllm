@@ -75,3 +75,42 @@ def test_only_allowlisted_modules_import_mlx_vlm() -> None:
         "Remove modules that no longer import mlx_vlm from _ALLOWED_MLX_VLM_IMPORTERS: "
         + ", ".join(stale)
     )
+
+
+@pytest.mark.unit
+def test_no_default_false_perf_env_flags_in_providers_common() -> None:
+    """Prevent forgotten opt-in (default=False) performance env flags from accumulating."""
+    common_dir = _SRC_ROOT / "providers" / "common"
+    offenders: list[str] = []
+    for py_file in sorted(common_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else ""
+            )
+            if fn_name not in ("_env_enabled", "_qwen4_env_enabled"):
+                continue
+            default_val = None
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                default_val = node.args[1].value
+            for kw in node.keywords:
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant):
+                    default_val = kw.value.value
+            if default_val is False:
+                flag = (
+                    node.args[0].value
+                    if node.args and isinstance(node.args[0], ast.Constant)
+                    else "<dynamic>"
+                )
+                offenders.append(f"{py_file.name}:{node.lineno} ({fn_name}({flag!r}, default=False))")
+    assert not offenders, (
+        "Opt-in default=False perf env flags are forbidden in providers/common/ "
+        "(either promote to default=True after perf_ab or delete): "
+        + ", ".join(offenders)
+    )

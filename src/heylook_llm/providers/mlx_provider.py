@@ -2701,7 +2701,7 @@ class MLXProvider(BaseProvider):
 
         lm = self.model.language_model
         model_type, identity, _ = self._snapshot_identity()
-        step_size = int(self.config.get("prefill_step_size") or 512)
+        step_size = int(self.config.get("prefill_step_size") or 1024)
 
         extra_meta: Dict[str, Any] = {"snapshot_backend": "cow_prefix"}
         if preset_id is not None:
