@@ -256,7 +256,14 @@ async def create_transcription(
     stt_router = get_coreai_router(request) if is_coreai_audio(info) else get_audio_router(request)
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="stt")
     abort = AbortEvent()
-    abort.set_abort_callback(lambda: stt_router.cancel_request_sync(request_id))
+    from heylook_llm.subprocess_lifecycle import fire_and_forget_daemon
+
+    abort.set_abort_callback(
+        lambda: fire_and_forget_daemon(
+            lambda: stt_router.cancel_request_sync(request_id),
+            name=f"stt-cancel-{request_id[:12]}",
+        )
+    )
 
     model_path = str(Path(str(cfg["model_path"])).expanduser())
     started = time.perf_counter()
@@ -560,7 +567,14 @@ async def create_speech(body: SpeechRequest, request: Request):
 
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="tts")
     abort = AbortEvent()
-    abort.set_abort_callback(lambda: audio_router.cancel_request_sync(request_id))
+    from heylook_llm.subprocess_lifecycle import fire_and_forget_daemon
+
+    abort.set_abort_callback(
+        lambda: fire_and_forget_daemon(
+            lambda: audio_router.cancel_request_sync(request_id),
+            name=f"tts-cancel-{request_id[:12]}",
+        )
+    )
 
     effective_ref_text = body.ref_text if body.ref_text is not None else resolved_voice["ref_text"]
     effective_interval = (

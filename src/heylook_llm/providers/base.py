@@ -339,7 +339,7 @@ class BaseProvider(ABC):
             self._lease_holders = 0
         if not hasattr(self, "_lifecycle_state"):
             self._lifecycle_state = "ready"
-        if not hasattr(self, "_lifecycle_cv"):
+        if not hasattr(self, "_lifecycle_cv") or getattr(self._lifecycle_cv, "_lock", None) is not self._active_lock:
             self._lifecycle_cv = threading.Condition(self._active_lock)
 
     @property

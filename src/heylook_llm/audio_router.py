@@ -43,6 +43,7 @@ from heylook_llm.audio_worker import (
     write_frame_async,
     write_json_async,
 )
+from heylook_llm.subprocess_lifecycle import terminate_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,7 @@ class AudioRouter:
         self._socket_dir: Optional[str] = None
         self._socket_path: Optional[str] = None
         self._loaded_models: dict[str, dict[str, Any]] = {}
+        self._shutting_down: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -142,6 +144,8 @@ class AudioRouter:
             )
 
         with self._spawn_lock:
+            if self._shutting_down:
+                raise AudioWorkerError(503, "Audio router is shutting down")
             with self._lock:
                 if self._proc is not None and self._proc.poll() is None and self._socket_path:
                     return self._socket_path
@@ -274,43 +278,26 @@ class AudioRouter:
     def _stop_detached(proc: Optional[subprocess.Popen], sock_dir: Optional[str]) -> None:
         """Signal and reap a detached worker, then remove its socket dir. Never under `_lock`."""
         try:
-            if proc is not None:
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    if proc.poll() is None:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGTERM)
-                        try:
-                            proc.wait(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            logger.warning("[AUDIO] Audio worker ignored SIGTERM; sending SIGKILL")
-                            os.killpg(pgid, signal.SIGKILL)
-                            proc.wait(timeout=2.0)
-                        except BaseException:
-                            try:
-                                if proc.poll() is None:
-                                    os.killpg(pgid, signal.SIGKILL)
-                            except Exception:
-                                pass
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    logger.debug("[AUDIO] Error stopping audio worker", exc_info=True)
+            terminate_process_group(
+                proc,
+                label="[AUDIO] Audio worker",
+                sigterm_timeout=5.0,
+                sigkill_timeout=2.0,
+                close_stdin=True,
+            )
         finally:
             if sock_dir:
                 shutil.rmtree(sock_dir, ignore_errors=True)
 
     def shutdown(self) -> None:
         """Stop the supervised audio worker cleanly. Never raises."""
-        with self._lock:
-            stale = self._detach_locked()
-        if stale[0] is not None:
-            logger.info("[AUDIO] Shutting down isolated audio worker subprocess...")
-        self._stop_detached(*stale)
+        with self._spawn_lock:
+            self._shutting_down = True
+            with self._lock:
+                stale = self._detach_locked()
+            if stale[0] is not None:
+                logger.info("[AUDIO] Shutting down isolated audio worker subprocess...")
+            self._stop_detached(*stale)
 
     def cancel_request_sync(self, request_id: str) -> bool:
         """Send out-of-band cancel on a SEPARATE UDS connection immediately.
@@ -436,6 +423,8 @@ class AudioRouter:
         self, *, model_id: str, model_path: str, kind: str, warm: bool = False
     ) -> dict[str, Any]:
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        with self._lock:
+            worker_proc = self._proc
         try:
             reader, writer = await asyncio.open_unix_connection(sock_path)
         except OSError as exc:
@@ -453,13 +442,14 @@ class AudioRouter:
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Load failed")))
             with self._lock:
-                prev = self._loaded_models.get(model_id) or {}
-                entry: dict[str, Any] = {"kind": kind}
-                if isinstance(data.get("runtime_caps"), dict):
-                    entry["runtime_caps"] = data["runtime_caps"]
-                elif isinstance(prev.get("runtime_caps"), dict):
-                    entry["runtime_caps"] = prev["runtime_caps"]
-                self._loaded_models[model_id] = entry
+                if self._proc is worker_proc and (worker_proc is None or worker_proc.poll() is None):
+                    prev = self._loaded_models.get(model_id) or {}
+                    entry: dict[str, Any] = {"kind": kind}
+                    if isinstance(data.get("runtime_caps"), dict):
+                        entry["runtime_caps"] = data["runtime_caps"]
+                    elif isinstance(prev.get("runtime_caps"), dict):
+                        entry["runtime_caps"] = prev["runtime_caps"]
+                    self._loaded_models[model_id] = entry
             return data
         except (OSError, asyncio.IncompleteReadError) as exc:
             raise AudioWorkerError(502, f"Audio worker disconnected during load: {exc}") from exc
@@ -511,6 +501,8 @@ class AudioRouter:
         language: Optional[str] = None,
     ) -> dict[str, Any]:
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        with self._lock:
+            worker_proc = self._proc
         try:
             reader, writer = await asyncio.open_unix_connection(sock_path)
         except OSError as exc:
@@ -529,7 +521,8 @@ class AudioRouter:
             if ftype == FRAME_ERROR:
                 raise AudioWorkerError(int(data.get("status", 500)), str(data.get("detail", "Transcription failed")))
             with self._lock:
-                self._loaded_models[model_id] = {"kind": "stt"}
+                if self._proc is worker_proc and (worker_proc is None or worker_proc.poll() is None):
+                    self._loaded_models[model_id] = {"kind": "stt"}
             return data
         except (OSError, asyncio.IncompleteReadError) as exc:
             raise AudioWorkerError(502, f"Audio worker disconnected during transcription: {exc}") from exc
@@ -573,6 +566,8 @@ class AudioRouter:
         finally ``("done", summary_dict)``.
         """
         sock_path = await asyncio.to_thread(self._ensure_worker_started)
+        with self._lock:
+            worker_proc = self._proc
         try:
             reader, writer = await asyncio.open_unix_connection(sock_path)
         except OSError as exc:
@@ -625,13 +620,14 @@ class AudioRouter:
                     pass
                 raise AudioWorkerError(500, "Audio worker did not return speech metadata header")
             with self._lock:
-                prev = self._loaded_models.get(model_id) or {}
-                entry: dict[str, Any] = {"kind": "tts"}
-                if isinstance(data.get("runtime_caps"), dict):
-                    entry["runtime_caps"] = data["runtime_caps"]
-                elif isinstance(prev.get("runtime_caps"), dict):
-                    entry["runtime_caps"] = prev["runtime_caps"]
-                self._loaded_models[model_id] = entry
+                if self._proc is worker_proc and (worker_proc is None or worker_proc.poll() is None):
+                    prev = self._loaded_models.get(model_id) or {}
+                    entry: dict[str, Any] = {"kind": "tts"}
+                    if isinstance(data.get("runtime_caps"), dict):
+                        entry["runtime_caps"] = data["runtime_caps"]
+                    elif isinstance(prev.get("runtime_caps"), dict):
+                        entry["runtime_caps"] = prev["runtime_caps"]
+                    self._loaded_models[model_id] = entry
         except (OSError, asyncio.IncompleteReadError) as exc:
             writer.close()
             try:

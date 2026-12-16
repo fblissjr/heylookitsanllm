@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -277,10 +278,15 @@ class AudioWorkerEngine:
         self._state_lock = threading.Lock()
         self._models: dict[str, dict[str, Any]] = {}
         self._active_counts: dict[str, int] = {}
-        self._cancel_events: dict[str, threading.Event] = {}
+        self._cancel_events: dict[str, set[threading.Event]] = {}
         # Bounded ring of pre-cancelled request IDs (handles cancel arriving
         # just before the speech handler registers its event).
         self._early_cancels: dict[str, float] = {}
+        # Single pinned immortal worker thread for all MLX/Metal & @mx.compile
+        # work so ephemeral UDS handler threads never tear down Metal pthread TLS.
+        self._mlx_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="audio-mlx-worker"
+        )
 
     def _register_cancel(self, request_id: str) -> threading.Event:
         ev = threading.Event()
@@ -295,14 +301,21 @@ class AudioWorkerEngine:
             if request_id in self._early_cancels:
                 ev.set()
                 self._early_cancels.pop(request_id, None)
-            self._cancel_events[request_id] = ev
+            self._cancel_events.setdefault(request_id, set()).add(ev)
         return ev
 
-    def _unregister_cancel(self, request_id: str) -> None:
+    def _unregister_cancel(self, request_id: str, ev: Optional[threading.Event] = None) -> None:
         if not request_id:
             return
         with self._state_lock:
-            self._cancel_events.pop(request_id, None)
+            if ev is None:
+                self._cancel_events.pop(request_id, None)
+            else:
+                bucket = self._cancel_events.get(request_id)
+                if bucket is not None:
+                    bucket.discard(ev)
+                    if not bucket:
+                        self._cancel_events.pop(request_id, None)
 
     def cancel_request(self, request_id: str) -> bool:
         """Out-of-band cancel: never waits for _infer_lock."""
@@ -310,10 +323,11 @@ class AudioWorkerEngine:
             return False
         now = time.monotonic()
         with self._state_lock:
-            ev = self._cancel_events.get(request_id)
-            if ev is not None:
-                ev.set()
-                logging.debug("[AUDIO-WORKER] Cancel %s active=True", request_id)
+            bucket = self._cancel_events.get(request_id)
+            if bucket:
+                for ev in list(bucket):
+                    ev.set()
+                logging.debug("[AUDIO-WORKER] Cancel %s active=True count=%d", request_id, len(bucket))
                 return True
             stale = [k for k, ts in self._early_cancels.items() if now - ts > 60.0]
             for k in stale:
@@ -647,7 +661,7 @@ class AudioWorkerEngine:
                 "memory_mb": rss_mb,
             }
         finally:
-            self._unregister_cancel(request_id)
+            self._unregister_cancel(request_id, cancel_ev)
 
     def synthesize_to_socket(
         self,
@@ -1063,7 +1077,7 @@ class AudioWorkerEngine:
             except OSError:
                 pass
         finally:
-            self._unregister_cancel(request_id)
+            self._unregister_cancel(request_id, cancel_ev)
 
 
 class _AudioUnixServer(socketserver.ThreadingUnixStreamServer):
@@ -1102,25 +1116,29 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
 
             if op == "invalidate_voice":
                 raw_mid = req.get("model_id")
-                removed = engine.invalidate_voice(
+                removed = engine._mlx_executor.submit(
+                    engine.invalidate_voice,
                     str(raw_mid) if raw_mid else None,
                     str(req.get("ref_audio_path") or ""),
-                )
+                ).result()
                 send_json_sync(sock, FRAME_DONE, {"removed": removed})
                 return
 
             if op == "load":
-                res = engine.load_model(
+                res = engine._mlx_executor.submit(
+                    engine.load_model,
                     model_id=str(req["model_id"]),
                     model_path=str(req["model_path"]),
                     kind=str(req["kind"]),
                     warm=bool(req.get("warm", False)),
-                )
+                ).result()
                 send_json_sync(sock, FRAME_DONE, res)
                 return
 
             if op == "unload":
-                unloaded = engine.unload_model(req.get("model_id"))
+                unloaded = engine._mlx_executor.submit(
+                    engine.unload_model, req.get("model_id")
+                ).result()
                 send_json_sync(sock, FRAME_DONE, {"unloaded": unloaded})
                 return
 
@@ -1129,13 +1147,14 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                 if btype != FRAME_BYTES:
                     send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": "Expected audio bytes frame"})
                     return
-                res = engine.transcribe(
+                res = engine._mlx_executor.submit(
+                    engine.transcribe,
                     request_id=str(req.get("request_id") or ""),
                     model_id=str(req["model_id"]),
                     model_path=str(req["model_path"]),
                     wav_bytes=wav_bytes,
                     language=req.get("language"),
-                )
+                ).result()
                 send_json_sync(sock, FRAME_DONE, res)
                 return
 
@@ -1146,7 +1165,8 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     if btype != FRAME_BYTES:
                         send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": "Expected ref_audio bytes frame"})
                         return
-                engine.synthesize_to_socket(
+                engine._mlx_executor.submit(
+                    engine.synthesize_to_socket,
                     sock,
                     request_id=str(req.get("request_id") or ""),
                     model_id=str(req["model_id"]),
@@ -1172,7 +1192,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     subtalker_top_p=req.get("subtalker_top_p"),
                     repetition_penalty=req.get("repetition_penalty"),
                     seed=req.get("seed"),
-                )
+                ).result()
                 return
 
             send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": f"Unknown audio worker op: {op!r}"})

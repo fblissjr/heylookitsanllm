@@ -95,8 +95,15 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         from .audio_api import get_coreai_router
         from .audio_router import AudioWorkerError
 
+        from .subprocess_lifecycle import fire_and_forget_daemon
+
         coreai_router = get_coreai_router(request)
-        abort.set_abort_callback(lambda: coreai_router.cancel_request_sync(request_id))
+        abort.set_abort_callback(
+            lambda: fire_and_forget_daemon(
+                lambda: coreai_router.cancel_request_sync(request_id),
+                name=f"coreai-cancel-{request_id[:12]}",
+            )
+        )
         model_path = str(Path(str(cfg["model_path"])).expanduser())
         payload = body.model_dump(exclude_none=True)
         try:

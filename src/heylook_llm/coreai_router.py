@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from heylook_llm.audio_router import AudioWorkerError
+from heylook_llm.subprocess_lifecycle import close_socket_safely, terminate_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -210,8 +211,9 @@ class CoreAIRouter:
         self._active_worker_models: dict[str, str] = {}
         self._loaded_models: dict[str, dict[str, Any]] = {}
         self._requests_active: dict[str, int] = {}
-        self._active_conns: dict[str, http.client.HTTPConnection] = {}
+        self._active_conns: dict[str, set[http.client.HTTPConnection]] = {}
         self._cancelled_requests: OrderedDict[str, None] = OrderedDict()
+        self._shutting_down: bool = False
 
     def sync_registered_models(self, models: dict[str, str]) -> None:
         """Pre-register known CoreAI ANE models without disturbing a running worker.
@@ -265,6 +267,8 @@ class CoreAIRouter:
 
         resolved_path = str(Path(model_path).expanduser().resolve())
         with self._spawn_lock:
+            if self._shutting_down:
+                raise AudioWorkerError(503, "CoreAI router is shutting down")
             with self._lock:
                 if (
                     self._proc is not None
@@ -447,43 +451,26 @@ class CoreAIRouter:
     def _stop_detached(proc: Optional[subprocess.Popen], work_dir: Optional[str]) -> None:
         """Signal and reap a detached worker, then remove its work dir. Never under `_lock`."""
         try:
-            if proc is not None:
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    if proc.poll() is None:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGTERM)
-                        try:
-                            proc.wait(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            logger.warning("[COREAI] CoreAI worker ignored SIGTERM; sending SIGKILL")
-                            os.killpg(pgid, signal.SIGKILL)
-                            proc.wait(timeout=2.0)
-                        except BaseException:
-                            try:
-                                if proc.poll() is None:
-                                    os.killpg(pgid, signal.SIGKILL)
-                            except Exception:
-                                pass
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    logger.debug("[COREAI] Error stopping CoreAI worker", exc_info=True)
+            terminate_process_group(
+                proc,
+                label="[COREAI] CoreAI worker",
+                sigterm_timeout=5.0,
+                sigkill_timeout=2.0,
+                close_stdin=True,
+            )
         finally:
             if work_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
     def shutdown(self) -> None:
         """Stop the supervised CoreAI ANE worker cleanly. Never raises."""
-        with self._lock:
-            stale = self._detach_locked()
-        if stale[0] is not None:
-            logger.info("[COREAI] Shutting down isolated CoreAI ANE worker subprocess...")
-        self._stop_detached(*stale)
+        with self._spawn_lock:
+            self._shutting_down = True
+            with self._lock:
+                stale = self._detach_locked()
+            if stale[0] is not None:
+                logger.info("[COREAI] Shutting down isolated CoreAI ANE worker subprocess...")
+            self._stop_detached(*stale)
 
     def _http_json(
         self,
@@ -515,9 +502,13 @@ class CoreAIRouter:
                 if request_id in self._cancelled_requests:
                     conn.close()
                     raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
-                self._active_conns[request_id] = conn
+                self._active_conns.setdefault(request_id, set()).add(conn)
 
         try:
+            if request_id:
+                with self._inflight_lock:
+                    if request_id in self._cancelled_requests:
+                        raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
@@ -561,19 +552,23 @@ class CoreAIRouter:
         finally:
             if request_id:
                 with self._inflight_lock:
-                    if self._active_conns.get(request_id) is conn:
-                        self._active_conns.pop(request_id, None)
+                    bucket = self._active_conns.get(request_id)
+                    if bucket is not None:
+                        bucket.discard(conn)
+                        if not bucket:
+                            self._active_conns.pop(request_id, None)
             try:
                 conn.close()
             except Exception:
                 pass
 
     def cancel_request_sync(self, request_id: str) -> bool:
-        """Cancel an in-flight CoreAI STT request immediately.
+        """Cancel an in-flight CoreAI request immediately.
 
         Safe to invoke from an ``AbortEvent`` callback on any thread. Forwards
-        ``DELETE /v1/requests/{id}`` to the worker (best-effort) and closes the
-        active loopback HTTP socket so the blocked caller unwinds immediately.
+        ``DELETE /v1/requests/{id}`` to the worker (best-effort) and shuts down
+        active loopback sockets via ``close_socket_safely`` without mutating
+        ``conn.sock = None`` from another thread.
         """
         if not request_id:
             return False
@@ -582,7 +577,7 @@ class CoreAIRouter:
             self._cancelled_requests.move_to_end(request_id)
             while len(self._cancelled_requests) > _MAX_CANCELLED_IDS:
                 self._cancelled_requests.popitem(last=False)
-            conn = self._active_conns.pop(request_id, None)
+            conns = list(self._active_conns.pop(request_id, ()))
 
         cancelled = False
         with self._lock:
@@ -602,21 +597,9 @@ class CoreAIRouter:
             except Exception:
                 pass
 
-        if conn is not None:
+        for conn in conns:
             cancelled = True
-            try:
-                if conn.sock is not None:
-                    try:
-                        conn.sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    conn.sock.close()
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception:
-                pass
+            close_socket_safely(conn)
         return cancelled
 
     def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:
@@ -729,6 +712,8 @@ class CoreAIRouter:
     ) -> dict[str, Any]:
         """Forward ``POST /v1/embeddings`` to the non-evicting CoreAI ANE worker."""
         base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
+        with self._lock:
+            worker_proc = self._proc
         try:
             resp = await asyncio.to_thread(
                 self._http_json,
@@ -738,12 +723,12 @@ class CoreAIRouter:
                 timeout_s=300.0,
                 request_id=request_id,
             )
+            with self._lock:
+                if self._proc is worker_proc and self._proc is not None and self._proc.poll() is None:
+                    self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         finally:
             self._uncount(model_id, request_id)
 
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         return resp
 
     def _unload_sync(self, model_id: Optional[str]) -> list[str]:
@@ -823,7 +808,10 @@ class CoreAIRouter:
         language: Optional[str] = None,
     ) -> dict[str, Any]:
         base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
+        with self._lock:
+            worker_proc = self._proc
         t0 = time.perf_counter()
+        pid: Optional[int] = None
         try:
             payload = {
                 "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
@@ -838,17 +826,17 @@ class CoreAIRouter:
                 timeout_s=120.0,
                 request_id=request_id,
             )
+            with self._lock:
+                alive = self._proc is worker_proc and self._proc is not None and self._proc.poll() is None
+                if alive:
+                    self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
+                    pid = self._proc.pid
         finally:
             self._uncount(model_id, request_id)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))
         rtf = (latency_ms / 1000.0) / duration_s if duration_s > 0 else 0.0
-        with self._lock:
-            alive = self._proc is not None and self._proc.poll() is None
-            if alive:
-                self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
-            pid = self._proc.pid if alive else None
         rss_mb = _proc_rss_mb(pid) if pid is not None else 0.0
         return {
             "text": str(resp.get("text") or ""),

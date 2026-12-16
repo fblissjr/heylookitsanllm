@@ -58,11 +58,6 @@ def terminate_process_group(
                         os.killpg(pgid, signal.SIGKILL)
                 except Exception:
                     pass
-                try:
-                    proc.wait(timeout=1.0)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-                raise
     except ProcessLookupError:
         # Process already exited before killpg -- still reap so it cannot stay a zombie.
         try:

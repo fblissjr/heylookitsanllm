@@ -245,3 +245,56 @@ def test_selective_safetensors_load_scope_serializes_concurrent_callers(tmp_path
     t2.join(timeout=2.0)
     assert entered_2.is_set()
     assert overlap == []
+
+
+def test_mlx_provider_snapshot_warm_import_lease_gated_and_unload_skips_clear_when_gate_busy(
+    tmp_path, monkeypatch
+):
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    p = MLXProvider.__new__(MLXProvider)
+    p.model_id = "mlx-snap-lease-test"
+    p.config = {}
+    p.verbose = False
+    p._embedding = None
+    p.is_diffusion = False
+    p._stop_tokens = set()
+    p.model = SimpleNamespace()
+    p.processor = SimpleNamespace()
+    p._strategies = {}
+    p._apc = SimpleNamespace()
+    p._draft = None
+    p._gen_gate = GenerationGate()
+    p._ensure_lifecycle()
+
+    p.begin_drain(timeout=0.0)
+    with pytest.raises(GenerationFailed, match="is unloading"):
+        p.warm_and_export_prefix_snapshot(tmp_path / "a.safetensors", system_prompt="hi")
+    with pytest.raises(GenerationFailed, match="is unloading"):
+        p.import_prefix_snapshot(tmp_path / "a.safetensors")
+
+    # Reset to a fresh provider and verify unload(drain=True) skips mx.clear_cache()
+    # when the global _gen_gate is held by another model.
+    p2 = MLXProvider.__new__(MLXProvider)
+    p2.model_id = "mlx-unload-gate-busy"
+    p2.config = {}
+    p2.verbose = False
+    p2._strategies = {}
+    p2._apc = None
+    p2._draft = None
+    p2._gen_gate = GenerationGate()
+    p2._ensure_lifecycle()
+
+    clear_calls = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.append(1))
+    # Shorten drain timeout by stubbing begin_drain to return False immediately (simulating busy timeout)
+    monkeypatch.setattr(p2, "begin_drain", lambda **_k: False)
+
+    p2._gen_gate.acquire()
+    try:
+        p2.unload(drain=True)
+    finally:
+        p2._gen_gate.release()
+    assert clear_calls == [], "unload(drain=True) must not call mx.clear_cache() while global _gen_gate is busy"
+    assert p2.lifecycle_state == "unloaded"

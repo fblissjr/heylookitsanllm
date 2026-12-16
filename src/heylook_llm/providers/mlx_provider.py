@@ -2690,162 +2690,164 @@ class MLXProvider(BaseProvider):
         the captured boundary matches EVERY real chat template (including templates
         that require a user message or fold system text into the first user turn).
         """
-        if getattr(self, "model", None) is None or self._apc is None:
-            raise KeyError("prefix snapshot warm: model or APC store not initialized")
-        if self.is_diffusion:
-            raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
-        from .common import b1_runner
+        with self.acquire_lease(op="warm_and_export_prefix_snapshot"):
+            if getattr(self, "model", None) is None or self._apc is None:
+                raise KeyError("prefix snapshot warm: model or APC store not initialized")
+            if self.is_diffusion:
+                raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
+            from .common import b1_runner
 
-        tok = self.get_tokenizer()
-        if tok is None:
-            raise ValueError("Tokenizer unavailable for prefix snapshot warmup")
+            tok = self.get_tokenizer()
+            if tok is None:
+                raise ValueError("Tokenizer unavailable for prefix snapshot warmup")
 
-        eff_depth = reasoning_effort if reasoning_effort is not None else self.config.get("reasoning_effort")
-        eff_think = enable_thinking if enable_thinking is not None else self.config.get("enable_thinking")
-        tinfo = getattr(self, "_template_info", None)
-        depth_kw = _depth_kwargs({"reasoning_effort": eff_depth}, tinfo)
+            eff_depth = reasoning_effort if reasoning_effort is not None else self.config.get("reasoning_effort")
+            eff_think = enable_thinking if enable_thinking is not None else self.config.get("enable_thinking")
+            tinfo = getattr(self, "_template_info", None)
+            depth_kw = _depth_kwargs({"reasoning_effort": eff_depth}, tinfo)
 
-        from .common.vlm_inputs import (
-            protect_messages_special_tokens,
-            tokenize_protected_prompt,
-        )
-
-        def _render_ids(probe_user: str) -> list[int]:
-            msgs = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": probe_user},
-            ]
-            safe_msgs, spans = protect_messages_special_tokens(msgs, tok)
-            rendered = _apply_chat_template(
-                tok,
-                safe_msgs,
-                enable_thinking=eff_think,
-                depth=depth_kw,
-                continuing=False,
-                model_id=self.model_id,
-            )
-            return tokenize_protected_prompt(rendered, spans, tok)
-
-        ids_a = _render_ids("__HEYLOOK_PREFIX_PROBE_ALPHA__")
-        ids_b = _render_ids("__HEYLOOK_PREFIX_PROBE_BETA__")
-        n_common = 0
-        limit = min(len(ids_a), len(ids_b))
-        while n_common < limit and ids_a[n_common] == ids_b[n_common]:
-            n_common += 1
-        prefix_ids = ids_a[:n_common]
-        if len(prefix_ids) < 16:
-            raise ValueError(
-                f"System prompt shared prefix is too short ({len(prefix_ids)} tokens; need at least 16)"
+            from .common.vlm_inputs import (
+                protect_messages_special_tokens,
+                tokenize_protected_prompt,
             )
 
-        lm = self.model.language_model
-        model_type, identity, _ = self._snapshot_identity()
-        step_size = int(self.config.get("prefill_step_size") or 1024)
+            def _render_ids(probe_user: str) -> list[int]:
+                msgs = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": probe_user},
+                ]
+                safe_msgs, spans = protect_messages_special_tokens(msgs, tok)
+                rendered = _apply_chat_template(
+                    tok,
+                    safe_msgs,
+                    enable_thinking=eff_think,
+                    depth=depth_kw,
+                    continuing=False,
+                    model_id=self.model_id,
+                )
+                return tokenize_protected_prompt(rendered, spans, tok)
 
-        extra_meta: Dict[str, Any] = {"snapshot_backend": "cow_prefix"}
-        if preset_id is not None:
-            extra_meta["preset_id"] = preset_id
-        if prompt_sha256 is not None:
-            extra_meta["prompt_sha256"] = prompt_sha256
+            ids_a = _render_ids("__HEYLOOK_PREFIX_PROBE_ALPHA__")
+            ids_b = _render_ids("__HEYLOOK_PREFIX_PROBE_BETA__")
+            n_common = 0
+            limit = min(len(ids_a), len(ids_b))
+            while n_common < limit and ids_a[n_common] == ids_b[n_common]:
+                n_common += 1
+            prefix_ids = ids_a[:n_common]
+            if len(prefix_ids) < 16:
+                raise ValueError(
+                    f"System prompt shared prefix is too short ({len(prefix_ids)} tokens; need at least 16)"
+                )
 
-        vlm_generation_stream = mlx_stream.generation_stream
+            lm = self.model.language_model
+            model_type, identity, _ = self._snapshot_identity()
+            step_size = int(self.config.get("prefill_step_size") or 1024)
 
-        extra_hash = vlm_engine.semantic_hash({}, self.model, getattr(self, "processor", None))
+            extra_meta: Dict[str, Any] = {"snapshot_backend": "cow_prefix"}
+            if preset_id is not None:
+                extra_meta["preset_id"] = preset_id
+            if prompt_sha256 is not None:
+                extra_meta["prompt_sha256"] = prompt_sha256
 
-        # Counted, not only gated: unload and router eviction wait on the
-        # active count and gate waiters, never on the gate holder.
-        with self.generation_active():
-            self._gen_gate.acquire(
-                cancel_check=abort_event.is_set if abort_event is not None else None
-            )
-            try:
-                with mx.stream(vlm_generation_stream):
-                    if not b1_runner.model_prefix_cache_supported(self.model):
-                        raise ValueError("Prefix snapshot warm: model cache layout is unsupported by PrefixCacheStore")
-                    caches = b1_runner._make_model_cache(lm)
-                    get_embeds = getattr(self.model, "get_input_embeddings", None)
-                    rope_deltas = None
-                    if callable(get_embeds):
-                        full_inp = mx.array([prefix_ids], dtype=mx.int32)
-                        embed = get_embeds(full_inp, None)
-                        gen_kwargs = (
-                            {k: v for k, v in embed.to_dict().items() if v is not None}
-                            if hasattr(embed, "to_dict")
-                            else {}
-                        )
-                        full_embeds = gen_kwargs.pop("inputs_embeds", None)
-                        rope_deltas = gen_kwargs.get("rope_deltas")
-                    else:
-                        full_embeds = None
-                        gen_kwargs = {}
-                    pos = 0
-                    while pos < len(prefix_ids):
-                        if abort_event is not None and abort_event.is_set():
-                            raise GenerationCancelled("Prefix snapshot warm cancelled")
-                        chunk = prefix_ids[pos : pos + step_size]
-                        inp = mx.array([chunk], dtype=mx.int32)
-                        if full_embeds is not None:
-                            chunk_embeds = full_embeds[:, pos : pos + len(chunk), :]
-                            step_kw = b1_runner._slice_prompt_kwargs(
-                                gen_kwargs, full_len=len(prefix_ids), start=pos, stop=pos + len(chunk)
-                            ) if hasattr(b1_runner, "_slice_prompt_kwargs") else {}
-                            lm(inputs=inp, inputs_embeds=chunk_embeds, cache=caches, **step_kw)
+            vlm_generation_stream = mlx_stream.generation_stream
+
+            extra_hash = vlm_engine.semantic_hash({}, self.model, getattr(self, "processor", None))
+
+            # Counted, not only gated: unload and router eviction wait on the
+            # active count and gate waiters, never on the gate holder.
+            with self.generation_active():
+                self._gen_gate.acquire(
+                    cancel_check=abort_event.is_set if abort_event is not None else None
+                )
+                try:
+                    with mx.stream(vlm_generation_stream):
+                        if not b1_runner.model_prefix_cache_supported(self.model):
+                            raise ValueError("Prefix snapshot warm: model cache layout is unsupported by PrefixCacheStore")
+                        caches = b1_runner._make_model_cache(lm)
+                        get_embeds = getattr(self.model, "get_input_embeddings", None)
+                        rope_deltas = None
+                        if callable(get_embeds):
+                            full_inp = mx.array([prefix_ids], dtype=mx.int32)
+                            embed = get_embeds(full_inp, None)
+                            gen_kwargs = (
+                                {k: v for k, v in embed.to_dict().items() if v is not None}
+                                if hasattr(embed, "to_dict")
+                                else {}
+                            )
+                            full_embeds = gen_kwargs.pop("inputs_embeds", None)
+                            rope_deltas = gen_kwargs.get("rope_deltas")
                         else:
-                            lm(inputs=inp, cache=caches)
-                        mx.eval([c.state for c in caches if hasattr(c, "state")])
-                        pos += len(chunk)
+                            full_embeds = None
+                            gen_kwargs = {}
+                        pos = 0
+                        while pos < len(prefix_ids):
+                            if abort_event is not None and abort_event.is_set():
+                                raise GenerationCancelled("Prefix snapshot warm cancelled")
+                            chunk = prefix_ids[pos : pos + step_size]
+                            inp = mx.array([chunk], dtype=mx.int32)
+                            if full_embeds is not None:
+                                chunk_embeds = full_embeds[:, pos : pos + len(chunk), :]
+                                step_kw = b1_runner._slice_prompt_kwargs(
+                                    gen_kwargs, full_len=len(prefix_ids), start=pos, stop=pos + len(chunk)
+                                ) if hasattr(b1_runner, "_slice_prompt_kwargs") else {}
+                                lm(inputs=inp, inputs_embeds=chunk_embeds, cache=caches, **step_kw)
+                            else:
+                                lm(inputs=inp, cache=caches)
+                            mx.eval([c.state for c in caches if hasattr(c, "state")])
+                            pos += len(chunk)
 
-                    store = b1_runner.get_or_create_b1_cache(self._apc)
-                    if store is None:
-                        raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
-                    if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
-                        raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
-                    exported = store.export_snapshot(
-                        out_path,
-                        token_ids=prefix_ids,
-                        extra_hash=extra_hash,
-                        model_id=self.model_id,
-                        model_type=model_type,
-                        template_sha256=identity["template_sha256"],
-                        config_sha256=identity["config_sha256"],
-                        tokenizer_sha256=identity["tokenizer_sha256"],
-                        adapter_sha256=identity["adapter_sha256"],
-                        extra_manifest=extra_meta,
-                    )
-                    exported["backend"] = "cow_prefix"
-                    return exported
-            finally:
-                self._gen_gate.release()
+                        store = b1_runner.get_or_create_b1_cache(self._apc)
+                        if store is None:
+                            raise KeyError("prefix snapshot warm: CoW PrefixCacheStore unavailable")
+                        if not store.store(prefix_ids, caches, extra_hash=extra_hash, rope_deltas=rope_deltas):
+                            raise ValueError("Prefix snapshot exceeded PrefixCacheStore memory budget")
+                        exported = store.export_snapshot(
+                            out_path,
+                            token_ids=prefix_ids,
+                            extra_hash=extra_hash,
+                            model_id=self.model_id,
+                            model_type=model_type,
+                            template_sha256=identity["template_sha256"],
+                            config_sha256=identity["config_sha256"],
+                            tokenizer_sha256=identity["tokenizer_sha256"],
+                            adapter_sha256=identity["adapter_sha256"],
+                            extra_manifest=extra_meta,
+                        )
+                        exported["backend"] = "cow_prefix"
+                        return exported
+                finally:
+                    self._gen_gate.release()
 
     def import_prefix_snapshot(self, snap_path: Path | str) -> Dict[str, Any]:
         """Load a ``heylook_prefix_snapshot_v1`` ``.safetensors`` file into live memory."""
-        if getattr(self, "model", None) is None or self._apc is None:
-            raise KeyError("prefix snapshot import: model or prefix cache not initialized")
-        from .common import b1_runner
+        with self.acquire_lease(op="import_prefix_snapshot"):
+            if getattr(self, "model", None) is None or self._apc is None:
+                raise KeyError("prefix snapshot import: model or prefix cache not initialized")
+            from .common import b1_runner
 
-        model_type, identity, layer_count = self._snapshot_identity()
-        vlm_generation_stream = mlx_stream.generation_stream
+            model_type, identity, layer_count = self._snapshot_identity()
+            vlm_generation_stream = mlx_stream.generation_stream
 
-        # Counted, not only gated: unload and router eviction wait on the
-        # active count and gate waiters, never on the gate holder.
-        with self.generation_active():
-            self._gen_gate.acquire()
-            try:
-                with mx.stream(vlm_generation_stream):
-                    store = b1_runner.get_or_create_b1_cache(self._apc)
-                    if store is None:
-                        raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
-                    return store.import_snapshot(
-                        snap_path,
-                        expected_model_type=model_type,
-                        expected_template_sha256=identity["template_sha256"],
-                        expected_config_sha256=identity["config_sha256"],
-                        expected_tokenizer_sha256=identity["tokenizer_sha256"],
-                        expected_adapter_sha256=identity["adapter_sha256"],
-                        expected_layer_count=layer_count,
-                    )
-            finally:
-                self._gen_gate.release()
+            # Counted, not only gated: unload and router eviction wait on the
+            # active count and gate waiters, never on the gate holder.
+            with self.generation_active():
+                self._gen_gate.acquire()
+                try:
+                    with mx.stream(vlm_generation_stream):
+                        store = b1_runner.get_or_create_b1_cache(self._apc)
+                        if store is None:
+                            raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+                        return store.import_snapshot(
+                            snap_path,
+                            expected_model_type=model_type,
+                            expected_template_sha256=identity["template_sha256"],
+                            expected_config_sha256=identity["config_sha256"],
+                            expected_tokenizer_sha256=identity["tokenizer_sha256"],
+                            expected_adapter_sha256=identity["adapter_sha256"],
+                            expected_layer_count=layer_count,
+                        )
+                finally:
+                    self._gen_gate.release()
 
     def clear_cache(self) -> bool:
         """Clear this model's prompt reuse: a fresh, empty prefix cache store and an
@@ -2944,7 +2946,10 @@ class MLXProvider(BaseProvider):
         if drain:
             drained = self.begin_drain(
                 timeout=max_wait,
-                extra_busy_check=lambda: bool((self.generation_queue_stats() or {}).get("waiting", 0)),
+                extra_busy_check=lambda: bool(
+                    (self.generation_queue_stats() or {}).get("active", 0)
+                    or (self.generation_queue_stats() or {}).get("waiting", 0)
+                ),
             )
             if not drained:
                 stats = self.generation_queue_stats() or {}
@@ -3009,5 +3014,16 @@ class MLXProvider(BaseProvider):
             return
 
         gc.collect()
-        mx.clear_cache()
+        gate = getattr(self, "_gen_gate", None)
+        if gate is None:
+            mx.clear_cache()
+        elif gate.try_acquire():
+            try:
+                mx.clear_cache()
+            finally:
+                gate.release()
+        else:
+            logging.debug(
+                f"Skipping mx.clear_cache() on unload of {self.model_id}: global generation gate busy"
+            )
         self.mark_unloaded()

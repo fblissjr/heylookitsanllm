@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.487] - 2026-12-16
+
+Land Track 3c Audio & CoreAI worker concurrency hardening plus Track 3a `MLXProvider` follow-ups: pinned immortal MLX executor thread in `audio_worker.py` with concurrent `/cancel` and multi-handle per-request cancellation, `CoreAIRouter` & `AudioRouter` locked `shutdown()`, `subprocess_lifecycle` process-group termination, safe socket abort without mutating `HTTPConnection.sock`, worker-identity `_loaded_models` updates, non-blocking event-loop cancel callbacks, plus lease-gating on `MLXProvider` snapshot warm/import and `_gen_gate`-guarded `mx.clear_cache()` during multi-model `unload(drain=True)` (`src/heylook_llm/{__init__,audio_worker,audio_router,audio_api,coreai_router,embeddings_api,subprocess_lifecycle}.py`, `src/heylook_llm/providers/{base,mlx_provider}.py`, `docs/project/active/open-issues.md`, `tests/unit/{test_track3a_mlx_concurrency,test_track3c_audio_and_coreai_workers}.py`).
+- **Audio worker pinned MLX thread (`src/heylook_llm/audio_worker.py`):**
+  - Dispatched all MLX/Metal and `@mx.compile` work (`load`, `unload`, `invalidate_voice`, `transcribe`, `speech`) onto a single immortal `ThreadPoolExecutor(max_workers=1)` while keeping `ThreadingUnixStreamServer` multi-threaded for UDS I/O, `/ping`, `/metrics`, and `/cancel`; converted `_cancel_events` to multi-handle sets per `X-Request-ID`.
+- **CoreAI & Audio routers (`src/heylook_llm/{coreai_router,audio_router,audio_api,embeddings_api,subprocess_lifecycle}.py`):**
+  - Serialized `shutdown()` under `_spawn_lock` with `_shutting_down` guard, switched teardown to `terminate_process_group()` (non-raising), converted `CoreAIRouter._active_conns` to multi-handle sets using `close_socket_safely()`, verified `self._proc is worker_proc` before recording `_loaded_models` (and updated before `_uncount`), and offloaded synchronous abort callbacks via `fire_and_forget_daemon()`.
+- **Track 3a `MLXProvider` & `BaseProvider` follow-ups (`src/heylook_llm/providers/{mlx_provider,base}.py`):**
+  - Lease-gated `warm_and_export_prefix_snapshot()` and `import_prefix_snapshot()` on `acquire_lease()`, checked both `active` and `waiting` on `_gen_gate` during `unload(drain=True)` with `try_acquire()` around final `mx.clear_cache()`, and rebound `_lifecycle_cv` in `_ensure_lifecycle()` if `_active_lock` was replaced in test doubles.
+- **Verification:** `HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,497/2,497 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`134/134`) clean.
+
 ## [2.0.486] - 2026-12-16
 
 Land Track 3b GGUF & router lifecycle hardening plus Track 1–2 review cleanup: composable `subprocess_lifecycle.py` helpers, cooperative mid-prefill GGUF socket abort, GGUF unload draining & `BaseException` startup cleanup, `ModelRouter` dead-provider auto-eviction & shutdown `_loading` drain, and `conversation_generate_api.py` review fixes (`src/heylook_llm/{__init__,subprocess_lifecycle,router,conversation_generate_api}.py`, `src/heylook_llm/providers/{base,llama_server_provider}.py`, `docs/project/active/open-issues.md`, `tests/unit/test_track3b_gguf_and_router_lifecycle.py`).
