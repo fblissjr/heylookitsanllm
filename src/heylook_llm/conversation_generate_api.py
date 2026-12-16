@@ -42,15 +42,17 @@ of v3's toWireContent, keyed off the same effective_capabilities.
 """
 
 import asyncio
+import base64
+from contextlib import aclosing
 import logging
 import time
 import uuid
 from typing import Annotated, AsyncGenerator, List, Literal, Optional, cast
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
-from starlette.background import BackgroundTask
 
 from heylook_llm import db
 from heylook_llm.capabilities import effective_capabilities
@@ -72,7 +74,7 @@ from heylook_llm.perf_collector import (
 )
 from heylook_llm.providers.abort import AbortEvent
 from heylook_llm.providers.base import InvalidGenerationRequest
-from heylook_llm.busy_response import model_busy_response
+from heylook_llm.busy_response import map_provider_error, model_busy_response
 from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm.reasoning_parser import (
     merge_presplit_thinking,
@@ -80,10 +82,8 @@ from heylook_llm.reasoning_parser import (
     parser_factory_for,
     specials_stripper,
 )
-from heylook_llm.router import ModelNotFound
 
 logger = logging.getLogger(__name__)
-_BG_TASKS: set[asyncio.Task] = set()
 
 generate_router = APIRouter(
     prefix="/v1/conversations",
@@ -163,21 +163,43 @@ def active_conversation_ids() -> set[str]:
     return set(_ACTIVE)
 
 
-async def _pump(conv_id: str, run: _Run, agen) -> None:
-    """Drive the generation to completion, independent of any subscriber."""
+async def shutdown_active_runs(timeout: float = 5.0) -> None:
+    """Abort and drain all active conversation generation runs during server shutdown."""
+    runs = list(_ACTIVE.values())
+    if not runs:
+        return
+    for run in runs:
+        try:
+            run.abort_event.set()
+        except Exception:
+            pass
+    tasks = [run.task for run in runs if run.task is not None and not run.task.done()]
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _pump(conv_id: str, run: _Run, agen, *, release=None) -> None:
+    """Drive the generation to completion, independent of any subscriber.
+
+    Single owner of ``_ACTIVE[conv_id]`` once scheduled: closes ``agen`` (which
+    completes any shielded disconnect persistence) BEFORE releasing the claim.
+    """
     try:
         async for event_str in agen:
             if run.detached:
                 continue  # nobody listening; the run still finishes and persists
             run.queue.put_nowait(event_str)
     except Exception as exc:
-        # TELL the subscriber. Swallowing this and emitting only the
-        # end-of-stream sentinel hands a still-attached client a clean 200 and
-        # a well-formed but TRUNCATED stream, which its recovery path reads as
-        # "the transport died, the server is committing" -- so a generation
-        # that FAILED is announced as a recovered one. That is the common path
-        # on gguf, where an evicted or killed llama-server surfaces here as a
-        # connection error rather than a GenerationFailed the saga can shape.
         logger.warning(f"[CONV-GEN {conv_id[:8]}] generation task failed", exc_info=True)
         if not run.detached:
             payload = json_codec.dumps({
@@ -187,7 +209,14 @@ async def _pump(conv_id: str, run: _Run, agen) -> None:
             })
             run.queue.put_nowait(f"event: error\ndata: {payload}\n\n")
     finally:
+        with anyio.CancelScope(shield=True):
+            try:
+                await agen.aclose()
+            except Exception:
+                logger.warning(f"[CONV-GEN {conv_id[:8]}] generator close failed", exc_info=True)
         run.queue.put_nowait(None)  # sentinel: end of stream for any subscriber
+        if release is not None:
+            release("run finished")
 
 
 async def _subscribe(run: _Run):
@@ -603,6 +632,27 @@ def _strip_history_specials(request: ChatRequest, provider) -> None:
                 setattr(part, "text", strip(text))
 
 
+def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
+    """Verify inline base64 payloads decode cleanly before committing a user message."""
+    for b in blocks:
+        btype = b.get("type")
+        src = b.get("source")
+        if btype not in ("image", "audio", "video") or not isinstance(src, dict):
+            continue
+        if src.get("type") == "base64" and src.get("data"):
+            try:
+                base64.b64decode(src["data"])
+            except Exception:
+                raise ValueError(f"{btype} block carries invalid base64 data")
+        elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
+            for frame in src["frames"]:
+                if isinstance(frame, dict) and frame.get("data"):
+                    try:
+                        base64.b64decode(frame["data"])
+                    except Exception:
+                        raise ValueError("video frame carries invalid base64 data")
+
+
 @generate_router.post(
     "/{conv_id}/generate",
     summary="Generate Into Conversation",
@@ -638,15 +688,11 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
     # including the `except BaseException` below, which can fire from anywhere
     # inside the try, and the MODEL_BUSY return, which is above where this used
     # to be defined.
-    started = {"flag": False}
+    task_started = False
 
     def _release_claim(source: str):
         if _ACTIVE.get(conv_id) is run:
-            # The stream's own finally is the NORMAL release -- every run ends
-            # there. It logged at WARNING for a year and made each completed
-            # generation look like a recovery; only the belt paths (watchdog,
-            # response cleanup, pre-stream failure) are worth a warning.
-            level = logging.DEBUG if source == "stream finally" else logging.WARNING
+            level = logging.DEBUG if source == "run finished" else logging.WARNING
             logger.log(level, f"[CONV-GEN {conv_id[:8]}] claim released by {source}")
             _ACTIVE.pop(conv_id, None)
 
@@ -668,24 +714,32 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         msgs: list[dict] = conv.get("messages") or []
         saved_user_row: dict | None = None
         continue_row: dict | None = None
+        pending_user_content = None
 
         if body.mode == "append":
             user_content = body.user_content
             if user_content is not None and user_content != "":
                 try:
-                    saved_user_row = await db.append_message(
-                        conn, conv_id, role="user", content=user_content)
+                    norm_user_blocks = db.normalize_blocks(user_content)
+                    _validate_inline_base64_blocks(norm_user_blocks)
                 except ValueError as e:  # malformed content blocks
                     raise HTTPException(status_code=400, detail=str(e))
-                if saved_user_row is None:  # conversation deleted mid-flight
-                    raise HTTPException(status_code=404, detail="Conversation not found")
-                msgs = msgs + [saved_user_row]
-            if not msgs:
-                raise HTTPException(status_code=400, detail=(
-                    "Nothing to generate from: the conversation is empty and "
-                    "no user_content was provided"))
-            prompt_rows = msgs
-            commit_after = msgs[-1]["position"]
+                pending_user_content = user_content
+                next_pos = (msgs[-1]["position"] + 1) if msgs else 0
+                preview_row = {
+                    "role": "user",
+                    "content_blocks": norm_user_blocks,
+                    "position": next_pos,
+                }
+                prompt_rows = msgs + [preview_row]
+                commit_after = next_pos
+            else:
+                if not msgs:
+                    raise HTTPException(status_code=400, detail=(
+                        "Nothing to generate from: the conversation is empty and "
+                        "no user_content was provided"))
+                prompt_rows = msgs
+                commit_after = msgs[-1]["position"]
         else:
             if not body.message_id:
                 raise HTTPException(status_code=400, detail=f"mode={body.mode} requires message_id")
@@ -718,48 +772,48 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 thinking=thinking_controls(model_config),
                 system_media_blobs=sys_media_blobs)
         except ValidationError as e:
-            # A stored or override value outside ChatRequest's bounds (the
-            # panel's number boxes hint at a range but do not clamp). Caught
-            # BEFORE ValueError, its base class: it is the caller's value,
-            # not store corruption, and /v1/messages answers the same value
-            # with a 4xx too.
             bad = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
                             for err in e.errors())
             raise HTTPException(status_code=400, detail=f"Invalid sampler setting: {bad}")
         except ValueError as e:  # referenced blob missing = store corruption
             raise HTTPException(status_code=500, detail=str(e))
 
-        # -- provider + generator (same error mapping as /v1/messages) -----
+        # -- provider + capacity check BEFORE committing user_content ------
         provider = None
         try:
             provider_get_start = time.time()
             provider = await asyncio.to_thread(router.get_provider, chat_request.model)
             provider_get_ms = (time.time() - provider_get_start) * 1000
             provider.check_capacity()
+        except ModelBusyError as e:
+            _release_claim("model busy before the stream started")
+            return model_busy_response(e, provider)
+        except Exception as e:
+            return map_provider_error(e, provider=provider, log_prefix="[CONV-GEN]")
+
+        # Validation, provider resolution, and capacity all succeeded: NOW
+        # persist the user message so 400/503 retries never create duplicates.
+        if pending_user_content is not None:
+            try:
+                saved_user_row = await db.append_message(
+                    conn, conv_id, role="user", content=pending_user_content)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if saved_user_row is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            commit_after = saved_user_row["position"]
+
+        try:
             # AFTER the provider resolves (it owns template_info) and BEFORE
             # the request is handed over -- see _strip_history_specials.
             _strip_history_specials(chat_request, provider)
             generator = await asyncio.to_thread(
                 provider.create_chat_completion, chat_request, abort_event)
-        except RuntimeError as e:
-            if isinstance(e, ModelBusyError):
-                # A RETURN skips the except-BaseException release below and no
-                # stream generator exists yet -- pop here or the conversation
-                # is 409-locked forever (review finding 2026-08-13).
-                # Identity-guarded like every other release: nothing can have
-                # re-claimed this early (the 409 gate holds), so this is for
-                # the reader, who should not have to prove that per call site.
-                _release_claim("model busy before the stream started")
-                # One speller for all three endpoints -- see busy_response.py.
-                return model_busy_response(e, provider)
-            raise HTTPException(status_code=500, detail=str(e))
-        except (ModelNotFound, InvalidGenerationRequest) as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except HTTPException:
-            raise
+        except ModelBusyError as e:
+            _release_claim("model busy before the stream started")
+            return model_busy_response(e, provider)
         except Exception as e:
-            logger.error(f"[CONV-GEN] Provider error: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=str(e))
+            return map_provider_error(e, provider=provider, log_prefix="[CONV-GEN]")
 
         # Built from the REQUEST the provider was handed (post-strip), so the
         # parser starts in the state the engine's prompt is in.
@@ -772,30 +826,10 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                         for r in prompt_rows for b in (r.get("content_blocks") or []))
                     or sys_placement in ("native", "first_user")}
 
-        # The stream generator's finally owns the _ACTIVE release -- but a
-        # generator that is CANCELLED before its first step runs no code at
-        # all (client aborts the fetch in the dispatch window), which would
-        # leak the claim -- and since v1.67.0 a held claim also 409s every
-        # message write, so a leak is a frozen conversation, not just a
-        # blocked Stop. TWO releases close it (second review 2026-08-13):
-        # the response's BackgroundTask runs on Starlette's cleanup path
-        # even when the client disconnected (deterministic, prompt), and
-        # the 60s watchdog stays as the belt for any path that skips both.
-        # Every release is identity-guarded so none can pop a NEWER
-        # generation's claim.
-        def _watchdog():
-            if not started["flag"]:
-                _release_claim("watchdog (stream never started)")
-
-        def _release_if_never_started():
-            if not started["flag"]:
-                _release_claim("response cleanup (stream never started)")
-        asyncio.get_running_loop().call_later(60, _watchdog)
-
-        # The generation runs as its own task and the response merely
-        # subscribes. A client that disconnects (tab switch, conversation
-        # switch, phone lock) ends the SUBSCRIPTION; the task runs to
-        # completion and commits, which is the whole point.
+        # The generation runs as its own task (single owner of _ACTIVE[conv_id]
+        # from spawn through persistence completion) and the response merely
+        # subscribes. A client disconnect ends the subscription; the task runs
+        # to completion and commits.
         run.task = asyncio.create_task(_pump(conv_id, run, _stream_generate(
             conn, conv_id, generator, request,
             provider=provider, abort_event=abort_event,
@@ -803,8 +837,9 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
             saved_user_row=saved_user_row, continue_row=continue_row,
             commit_after=commit_after, dropped=dropped,
             make_parser=make_parser, stop_sequences=body.stop_sequences,
-            perf_ctx=perf_ctx, started=started, release=_release_claim,
-        )))
+            perf_ctx=perf_ctx,
+        ), release=_release_claim))
+        task_started = True
         return StreamingResponse(
             _subscribe(run),
             media_type="text/event-stream",
@@ -812,18 +847,32 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
-            # NOT an unconditional release any more: response cleanup now fires
-            # while the run may still be going, and popping the claim there
-            # would let a second POST start a rival generation into the same
-            # conversation. The task's own finally owns the release; this is
-            # only the belt for a run that never took its first step.
-            background=BackgroundTask(_release_if_never_started),
         )
     except BaseException:
-        # Any failure before the stream starts releases the claim; the
-        # stream generator's finally owns it from here on.
-        _release_claim("failure before the stream started")
+        if not task_started:
+            _release_claim("failure before run task started")
         raise
+
+
+def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
+    """Verify inline base64 payloads decode cleanly before committing a user message."""
+    for b in blocks:
+        btype = b.get("type")
+        src = b.get("source")
+        if btype not in ("image", "audio", "video") or not isinstance(src, dict):
+            continue
+        if src.get("type") == "base64" and src.get("data"):
+            try:
+                base64.b64decode(src["data"])
+            except Exception:
+                raise ValueError(f"{btype} block carries invalid base64 data")
+        elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
+            for frame in src["frames"]:
+                if isinstance(frame, dict) and frame.get("data"):
+                    try:
+                        base64.b64decode(frame["data"])
+                    except Exception:
+                        raise ValueError("video frame carries invalid base64 data")
 
 
 @generate_router.post(
@@ -1006,6 +1055,27 @@ async def stop_generation(conv_id: str):
     return {"status": "stopping", "conversation_id": conv_id}
 
 
+def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
+    """Verify inline base64 payloads decode cleanly before committing a user message."""
+    for b in blocks:
+        btype = b.get("type")
+        src = b.get("source")
+        if btype not in ("image", "audio", "video") or not isinstance(src, dict):
+            continue
+        if src.get("type") == "base64" and src.get("data"):
+            try:
+                base64.b64decode(src["data"])
+            except Exception:
+                raise ValueError(f"{btype} block carries invalid base64 data")
+        elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
+            for frame in src["frames"]:
+                if isinstance(frame, dict) and frame.get("data"):
+                    try:
+                        base64.b64decode(frame["data"])
+                    except Exception:
+                        raise ValueError("video frame carries invalid base64 data")
+
+
 @generate_router.post(
     "/{conv_id}/generate/reasoning-end",
     summary="End Reasoning Early",
@@ -1065,10 +1135,7 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
                            provider, abort_event, model_id, mode,
                            saved_user_row, continue_row, commit_after,
                            dropped, make_parser, perf_ctx,
-                           stop_sequences=None,
-                           started=None, release=None) -> AsyncGenerator[str, None]:
-    if started is not None:
-        started["flag"] = True  # the finally below owns _ACTIVE from here on
+                           stop_sequences=None) -> AsyncGenerator[str, None]:
     message_id = f"msg_{uuid.uuid4().hex[:16]}"
     # ONE factory, both parsers: the streamed split and the persisted split
     # must be built the same way or the row would disagree with what was
@@ -1117,12 +1184,13 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
         return row
 
     try:
-        async for event_str in translate_stream(
+        async with aclosing(translate_stream(
                 generator, translator, telemetry, outcome,
                 http_request=http_request, abort_event=abort_event,
                 abort_on_disconnect=False,
-                log_prefix=f"[CONV-GEN {conv_id[:8]}] "):
-            yield event_str
+                log_prefix=f"[CONV-GEN {conv_id[:8]}] ")) as sse_stream:
+            async for event_str in sse_stream:
+                yield event_str
         if outcome.error == "invalid":
             return  # nothing generated, nothing to persist
         if outcome.error == "failed":
@@ -1168,40 +1236,18 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
 
         _record_perf(perf_ctx, translator, telemetry, model_id)
     finally:
-        # IDENTITY-GUARDED, through the caller's single releaser. This was a
-        # bare `_ACTIVE.pop(conv_id, None)`, contradicting the invariant stated
-        # where the claim is installed ("every release is identity-guarded so
-        # none can pop a NEWER generation's claim") -- and this is the release
-        # most able to break it, because it runs on a detached task that can
-        # outlive the response by the whole length of an abandoned run. If
-        # anything released run A's claim while A was still alive (the 60s
-        # watchdog, or response cleanup winning a race with `started`), a
-        # second POST could claim the conversation as B, and A's finally would
-        # then pop B: B becomes unstoppable (DELETE 404s), reports idle so the
-        # composer shows Send, and a third POST passes the 409 gate and writes
-        # into the same conversation through the positional commit.
-        if release is not None:
-            release("stream finally")
-        else:  # no caller-supplied releaser: nothing can have re-claimed
-            _ACTIVE.pop(conv_id, None)
         if not persisted:
-            # Client disconnected (or the response task was cancelled) before
-            # the inline persist ran. The abort has already stopped the
-            # provider; persistence must still happen -- that is the
-            # server-owned half of "the phone locking mid-stream loses
-            # nothing". A detached task survives this generator's close.
-            task = asyncio.create_task(_persist_after_disconnect(persist, conv_id))
-            _BG_TASKS.add(task)
-            task.add_done_callback(_BG_TASKS.discard)
-
-
-async def _persist_after_disconnect(persist, conv_id: str):
-    try:
-        row = await persist()
-        if row is not None:
-            logger.info(f"[CONV-GEN {conv_id[:8]}] partial persisted after disconnect")
-    except Exception:
-        logger.warning(f"[CONV-GEN {conv_id[:8]}] disconnect persistence failed", exc_info=True)
+            # Complete partial persistence inline while _ACTIVE[conv_id] is
+            # still held by _pump, shielded from task cancellation so a
+            # concurrent message write can never race with positional commit.
+            with anyio.CancelScope(shield=True):
+                try:
+                    row = await persist()
+                    persisted = True
+                    if row is not None:
+                        logger.info(f"[CONV-GEN {conv_id[:8]}] partial persisted on generator close")
+                except Exception:
+                    logger.warning(f"[CONV-GEN {conv_id[:8]}] close persistence failed", exc_info=True)
 
 
 def _record_perf(perf_ctx, translator, telemetry, model_id):

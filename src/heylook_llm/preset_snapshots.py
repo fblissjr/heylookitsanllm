@@ -148,6 +148,11 @@ def snapshot_path_for(preset_id: str, model_id: str) -> Path:
     return preset_snapshot_dir() / f"{_slug(preset_id)}__{_slug(model_id)}.safetensors"
 
 
+def model_snapshot_dir(model_id: str) -> Path:
+    """Managed directory for model-level HTTP prefix snapshots (keeps weight dirs read-only)."""
+    return preset_snapshot_dir() / "models" / _slug(model_id)
+
+
 def read_safetensors_header_metadata(path: Path) -> Optional[dict[str, str]]:
     """Read ``__metadata__`` from a safetensors header without touching tensor bytes."""
     try:

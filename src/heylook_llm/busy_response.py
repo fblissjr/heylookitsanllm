@@ -61,8 +61,10 @@ server had something better to say.
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 # The queue-full wording, which is the right answer for the gate's own refusal
@@ -104,3 +106,39 @@ def model_busy_response(exc: BaseException, provider=None) -> JSONResponse:
             "X-RateLimit-Remaining": "0",
         },
     )
+
+
+def map_provider_error(
+    exc: Exception,
+    *,
+    provider=None,
+    log_prefix: str = "[PROVIDER]",
+) -> JSONResponse:
+    """Canonical error precedence for provider resolution and generation setup.
+
+    Shared by ``/v1/messages``, ``/v1/cache/warm``, and
+    ``/v1/conversations/{id}/generate`` so client routing/capability errors
+    (``ModelNotFound``, ``InvalidGenerationRequest``) are never shadowed by
+    their ``RuntimeError`` base class:
+
+    1. ``HTTPException`` -> re-raised unchanged.
+    2. ``ModelBusyError`` -> 503 ``JSONResponse`` via :func:`model_busy_response`.
+    3. ``ModelNotFound`` / ``InvalidGenerationRequest`` -> 400 ``HTTPException``.
+    4. Other ``RuntimeError`` -> 500 ``HTTPException``.
+    5. Unexpected ``Exception`` -> logged with traceback, 500 ``HTTPException``.
+    """
+    from heylook_llm.providers.base import InvalidGenerationRequest
+    from heylook_llm.providers.common.generation_gate import ModelBusyError
+    from heylook_llm.router import ModelNotFound
+
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, ModelBusyError):
+        return model_busy_response(exc, provider)
+    if isinstance(exc, (ModelNotFound, InvalidGenerationRequest)):
+        logging.warning("%s Model/request rejected: %s", log_prefix, exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, RuntimeError):
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    logging.error("%s Provider error: %s", log_prefix, exc, exc_info=True)
+    raise HTTPException(status_code=500, detail=str(exc)) from exc

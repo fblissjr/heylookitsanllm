@@ -200,22 +200,31 @@ def normalize_blocks(content) -> list[dict]:
             if b.get("text") is not None and not isinstance(b["text"], str):
                 raise ValueError("Text block 'text' must be a string")
             b["text"] = b.get("text") or ""
-        elif b["type"] == "image":
+        elif b["type"] in ("image", "audio"):
+            kind = b["type"]
             src = b.get("source")
             if not isinstance(src, dict):
-                raise ValueError("Image block requires a 'source' object")
+                raise ValueError(f"{kind.capitalize()} block requires a 'source' object")
+            if src.get("media_type") is not None and not isinstance(src.get("media_type"), str):
+                raise ValueError(f"{kind} source 'media_type' must be a string")
+            if src.get("media_id") is not None and not isinstance(src.get("media_id"), str):
+                raise ValueError(f"{kind} source 'media_id' must be a string")
             if src.get("type") == "base64":
                 if not (isinstance(src.get("media_type"), str) and isinstance(src.get("data"), str) and src["data"]):
-                    raise ValueError("base64 image source requires 'media_type' and non-empty 'data'")
+                    raise ValueError(f"base64 {kind} source requires 'media_type' and non-empty 'data'")
             elif src.get("type") == "url":
                 if not (isinstance(src.get("url"), str) and src["url"]):
-                    raise ValueError("url image source requires a non-empty 'url'")
+                    raise ValueError(f"url {kind} source requires a non-empty 'url'")
             else:
-                raise ValueError("Image source 'type' must be 'base64' or 'url'")
+                raise ValueError(f"{kind.capitalize()} source 'type' must be 'base64' or 'url'")
         elif b["type"] == "video":
             src = b.get("source")
             if not isinstance(src, dict):
                 raise ValueError("Video block requires a 'source' object")
+            if src.get("media_type") is not None and not isinstance(src.get("media_type"), str):
+                raise ValueError("video source 'media_type' must be a string")
+            if src.get("media_id") is not None and not isinstance(src.get("media_id"), str):
+                raise ValueError("video source 'media_id' must be a string")
             stype = src.get("type")
             if stype == "base64":
                 if not (isinstance(src.get("media_type"), str) and isinstance(src.get("data"), str) and src["data"]):
@@ -230,6 +239,10 @@ def normalize_blocks(content) -> list[dict]:
                 for frame in frames:
                     if not isinstance(frame, dict):
                         raise ValueError("Each video frame must be an object")
+                    if frame.get("media_type") is not None and not isinstance(frame.get("media_type"), str):
+                        raise ValueError("Each video frame 'media_type' must be a string")
+                    if frame.get("media_id") is not None and not isinstance(frame.get("media_id"), str):
+                        raise ValueError("Each video frame 'media_id' must be a string")
                     has_data = isinstance(frame.get("data"), str) and bool(frame["data"])
                     has_url = isinstance(frame.get("url"), str) and bool(frame["url"])
                     if not (has_data or has_url):
@@ -728,34 +741,45 @@ class Store:
             self._conn.execute("PRAGMA temp_store = MEMORY")
             self._conn.execute("PRAGMA journal_size_limit = 67108864")
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-store")
-        self._create_schema()
-        row = self._conn.execute(
-            "SELECT value FROM schema_meta WHERE key = 'version'"
-        ).fetchone()
-        if row is None:
-            self._conn.execute(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
-                (str(_SCHEMA_VERSION),),
-            )
-        elif row[0] != str(_SCHEMA_VERSION):
-            # Recreate versioned tables rather than writing migrations.
-            # `presets` and `voices` are deliberately NOT in the drop list:
-            # both are versionless user/client config promised to survive
-            # destructive resets.
-            logger.warning(
-                "SQLite schema v%s != v%d -- recreating (fresh-start store)",
-                row[0], _SCHEMA_VERSION,
-            )
-            for table in ("message_stats", "media_blobs", "messages", "conversations", "schema_meta"):
-                self._conn.execute(f"DROP TABLE IF EXISTS {table}")
-            self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._create_schema()
-            self._conn.execute(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
-                (str(_SCHEMA_VERSION),),
-            )
-        self._ensure_preset_columns()
-        self._ensure_conversation_columns()
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'version'"
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
+                    (str(_SCHEMA_VERSION),),
+                )
+            elif row[0] != str(_SCHEMA_VERSION):
+                # Recreate versioned tables rather than writing migrations.
+                # `presets` and `voices` are deliberately NOT in the drop list:
+                # both are versionless user/client config promised to survive
+                # destructive resets.
+                logger.warning(
+                    "SQLite schema v%s != v%d -- recreating (fresh-start store)",
+                    row[0], _SCHEMA_VERSION,
+                )
+                for table in ("message_stats", "media_blobs", "messages", "conversations", "schema_meta"):
+                    self._conn.execute(f"DROP TABLE IF EXISTS {table}")
+                self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
+                self._create_schema()
+                self._conn.execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
+                    (str(_SCHEMA_VERSION),),
+                )
+            self._ensure_preset_columns()
+            self._ensure_conversation_columns()
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    logger.warning("SQLite Store.__init__: ROLLBACK failed", exc_info=True)
+            raise
 
     @property
     def path(self) -> str:
@@ -805,15 +829,24 @@ class Store:
         begin_sql = "BEGIN DEFERRED" if readonly else "BEGIN IMMEDIATE"
 
         def op():
+            if self._conn.in_transaction:
+                logger.warning(
+                    "SQLite Store.run: rolling back leftover open transaction before %s",
+                    begin_sql,
+                )
+                self._conn.execute("ROLLBACK")
             self._conn.execute(begin_sql)
             try:
                 result = fn(self._conn, *args)
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        logger.warning("SQLite Store.run: ROLLBACK failed", exc_info=True)
                 raise
-            if self._conn.in_transaction:
-                self._conn.execute("COMMIT")
             return result
         return await asyncio.get_running_loop().run_in_executor(self._executor, op)
 
@@ -1075,16 +1108,20 @@ def _encode_params(params) -> str:
 
 
 def _normalize_applied_preset_ids(value: Any) -> list[str]:
-    """Validate and normalize an ordered list of preset IDs for conversation provenance."""
+    """Validate, trim, and deduplicate (preserving order) preset IDs for conversation provenance."""
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError("'applied_preset_ids' must be a list of strings")
     out: list[str] = []
+    seen: set[str] = set()
     for item in value:
         if not isinstance(item, str) or not item.strip():
             raise ValueError("Each entry in 'applied_preset_ids' must be a non-empty string")
-        out.append(item.strip())
+        cleaned = item.strip()
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
     if len(out) > MAX_COMPOSITION_REFS:
         raise ValueError(f"'applied_preset_ids' exceeds maximum length ({MAX_COMPOSITION_REFS})")
     return out
@@ -1183,9 +1220,10 @@ async def create_conversation(
     if applied_preset_ids is not None:
         norm_preset_ids = _normalize_applied_preset_ids(applied_preset_ids)
         eff_preset_id = norm_preset_ids[0] if norm_preset_ids else None
-    elif applied_preset_id:
-        eff_preset_id = applied_preset_id
-        norm_preset_ids = [applied_preset_id]
+    elif applied_preset_id is not None:
+        clean_pid = applied_preset_id.strip() if isinstance(applied_preset_id, str) and applied_preset_id.strip() else None
+        eff_preset_id = clean_pid
+        norm_preset_ids = [clean_pid] if clean_pid else []
     else:
         eff_preset_id = None
         norm_preset_ids = []
@@ -1238,15 +1276,19 @@ async def update_conversation(
     has_media_update = "system_media" in updates
     norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
 
-    if "applied_preset_ids" in updates:
+    has_ids_list = "applied_preset_ids" in updates and updates["applied_preset_ids"] is not None
+    if has_ids_list:
         norm_ids = _normalize_applied_preset_ids(updates["applied_preset_ids"])
         updates["applied_preset_ids"] = norm_ids
         updates["applied_preset_id"] = norm_ids[0] if norm_ids else None
-    elif "applied_preset_id" in updates:
+    elif "applied_preset_id" in updates and updates["applied_preset_id"] is not None:
         pid = updates["applied_preset_id"]
         clean_pid = pid.strip() if isinstance(pid, str) and pid.strip() else None
         updates["applied_preset_id"] = clean_pid
         updates["applied_preset_ids"] = [clean_pid] if clean_pid else []
+    elif "applied_preset_ids" in updates or "applied_preset_id" in updates:
+        updates["applied_preset_id"] = None
+        updates["applied_preset_ids"] = []
 
     sql_updates = dict(updates)
     if "params" in sql_updates:
@@ -2018,8 +2060,7 @@ async def get_preset_by_ref(db: Store, ref: str) -> dict | None:
     return await db.run(op, readonly=True)
 
 
-async def create_preset(
-    db: Store,
+def _prepare_create_preset(
     *,
     name: str,
     system_prompt: str | None = None,
@@ -2030,8 +2071,7 @@ async def create_preset(
     prompt_mode: str = "replace",
     composition: list[str] | None = None,
     tags: list[str] | None = None,
-) -> dict:
-    """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
+) -> dict[str, Any]:
     fields = _validate_preset_fields({
         "name": name,
         "params": params or {},
@@ -2042,36 +2082,50 @@ async def create_preset(
         "tags": tags,
     })
     norm_media = normalize_system_media(system_media)
-    preset_id = new_id()
-    now = _now_iso()
-    comp_json = json_codec.dumps(fields["composition"]) if fields["composition"] else None
-    tags_json = json_codec.dumps(fields["tags"]) if fields["tags"] else None
+    for item in norm_media:
+        src = item.get("source")
+        if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+            try:
+                base64.b64decode(src["data"])
+            except Exception:
+                raise ValueError("system_media block carries invalid base64 data")
+    return {
+        "fields": fields,
+        "system_prompt": system_prompt,
+        "norm_media": norm_media,
+        "comp_json": json_codec.dumps(fields["composition"]) if fields["composition"] else None,
+        "tags_json": json_codec.dumps(fields["tags"]) if fields["tags"] else None,
+    }
 
-    def op(conn):
-        if _preset_name_taken(conn, fields["name"]):
-            raise PresetNameTaken(f"Preset name already exists: {fields['name']}")
-        if fields["external_key"] is not None and _preset_external_key_taken(conn, fields["external_key"]):
-            raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
-        conn.execute(
-            "INSERT INTO presets "
-            "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                preset_id,
-                fields["name"],
-                system_prompt,
-                json_codec.dumps(fields["params"]),
-                fields["external_key"],
-                fields["seeded_sha256"],
-                fields["prompt_mode"],
-                comp_json,
-                tags_json,
-                now,
-                now,
-            ),
-        )
-        return _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
-    stored_media = await db.run(op)
+
+def _create_preset_conn(conn, prep: dict[str, Any], now: str) -> dict:
+    fields = prep["fields"]
+    system_prompt = prep["system_prompt"]
+    norm_media = prep["norm_media"]
+    preset_id = new_id()
+    if _preset_name_taken(conn, fields["name"]):
+        raise PresetNameTaken(f"Preset name already exists: {fields['name']}")
+    if fields["external_key"] is not None and _preset_external_key_taken(conn, fields["external_key"]):
+        raise PresetExternalKeyTaken(f"Preset external_key already exists: {fields['external_key']}")
+    conn.execute(
+        "INSERT INTO presets "
+        "(id, name, system_prompt, params, external_key, seeded_sha256, prompt_mode, composition, tags, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            preset_id,
+            fields["name"],
+            system_prompt,
+            json_codec.dumps(fields["params"]),
+            fields["external_key"],
+            fields["seeded_sha256"],
+            fields["prompt_mode"],
+            prep["comp_json"],
+            prep["tags_json"],
+            now,
+            now,
+        ),
+    )
+    stored_media = _write_system_media(conn, "preset", preset_id, norm_media, now) if norm_media else []
     return _attach_preset_derived({
         "id": preset_id,
         "name": fields["name"],
@@ -2089,16 +2143,18 @@ async def create_preset(
     })
 
 
-async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
-    """Update preset fields. Returns the updated preset, or None if not found.
-
-    Omitting ``system_media`` preserves existing preset media; passing ``[]`` or
-    ``None`` clears it. Raises ValueError on no/invalid fields, PresetNameTaken
-    or PresetExternalKeyTaken on collision.
-    """
+def _prepare_update_preset(preset_id: str, fields: dict[str, Any]) -> dict[str, Any]:
     updates = _updatable(fields, _UPDATABLE_PRESET_FIELDS)
     has_media_update = "system_media" in updates
     norm_media = normalize_system_media(updates.pop("system_media")) if has_media_update else None
+    if norm_media:
+        for item in norm_media:
+            src = item.get("source")
+            if isinstance(src, dict) and src.get("type") == "base64" and src.get("data"):
+                try:
+                    base64.b64decode(src["data"])
+                except Exception:
+                    raise ValueError("system_media block carries invalid base64 data")
     updates = _validate_preset_fields(updates)
     if "params" in updates:
         updates["params"] = json_codec.dumps(updates["params"])
@@ -2108,40 +2164,126 @@ async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
     if "tags" in updates:
         tags_val = updates["tags"]
         updates["tags"] = json_codec.dumps(tags_val) if tags_val else None
+    return {
+        "preset_id": preset_id,
+        "updates": updates,
+        "has_media_update": has_media_update,
+        "norm_media": norm_media,
+    }
+
+
+def _update_preset_conn(conn, prep: dict[str, Any], now: str) -> dict | None:
+    preset_id = prep["preset_id"]
+    updates = prep["updates"]
+    has_media_update = prep["has_media_update"]
+    norm_media = prep["norm_media"]
+    row = conn.execute(
+        f"SELECT {_PRESET_COLS} FROM presets WHERE id = ?", (preset_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    if "name" in updates and _preset_name_taken(conn, updates["name"], exclude_id=preset_id):
+        raise PresetNameTaken(f"Preset name already exists: {updates['name']}")
+    if (
+        "external_key" in updates
+        and updates["external_key"] is not None
+        and _preset_external_key_taken(conn, updates["external_key"], exclude_id=preset_id)
+    ):
+        raise PresetExternalKeyTaken(
+            f"Preset external_key already exists: {updates['external_key']}"
+        )
+    if updates:
+        set_clause = ", ".join(f"{k}=?" for k in updates)
+        values = list(updates.values()) + [now, preset_id]
+        conn.execute(f"UPDATE presets SET {set_clause}, updated_at=? WHERE id=?", values)
+    else:
+        conn.execute("UPDATE presets SET updated_at=? WHERE id=?", (now, preset_id))
+    if has_media_update:
+        stored_media = _write_system_media(conn, "preset", preset_id, norm_media or [], now)
+    else:
+        stored_media = _read_system_media(conn, "preset", preset_id)
+    existing = dict(zip(_PRESET_NAMES, row))
+    existing.update(**updates, updated_at=now)
+    out = _preset_row_to_dict([existing[k] for k in _PRESET_NAMES])
+    out["system_media"] = stored_media
+    return _attach_preset_derived(out)
+
+
+async def create_preset(
+    db: Store,
+    *,
+    name: str,
+    system_prompt: str | None = None,
+    system_media: list[dict] | None = None,
+    params: dict | None = None,
+    external_key: str | None = None,
+    seeded_sha256: str | None = None,
+    prompt_mode: str = "replace",
+    composition: list[str] | None = None,
+    tags: list[str] | None = None,
+) -> dict:
+    """Create a preset. Raises PresetNameTaken or PresetExternalKeyTaken on conflict."""
+    prep = _prepare_create_preset(
+        name=name,
+        system_prompt=system_prompt,
+        system_media=system_media,
+        params=params,
+        external_key=external_key,
+        seeded_sha256=seeded_sha256,
+        prompt_mode=prompt_mode,
+        composition=composition,
+        tags=tags,
+    )
+    now = _now_iso()
+    return await db.run(lambda conn: _create_preset_conn(conn, prep, now))
+
+
+async def update_preset(db: Store, preset_id: str, **fields) -> dict | None:
+    """Update preset fields. Returns the updated preset, or None if not found.
+
+    Omitting ``system_media`` preserves existing preset media; passing ``[]`` or
+    ``None`` clears it. Raises ValueError on no/invalid fields, PresetNameTaken
+    or PresetExternalKeyTaken on collision.
+    """
+    prep = _prepare_update_preset(preset_id, fields)
+    now = _now_iso()
+    return await db.run(lambda conn: _update_preset_conn(conn, prep, now))
+
+
+async def apply_preset_sync_batch(db: Store, ops: list[dict[str, Any]]) -> list[dict]:
+    """Execute a batch of preset create/update operations atomically in one SQLite transaction.
+
+    Pre-validates every op (including base64 media payloads) before opening the
+    transaction. If any create/update fails or an update target was deleted
+    concurrently (raises ``LookupError``), the entire batch rolls back.
+    """
+    prepared: list[tuple[str, dict[str, Any]]] = []
+    for item in ops:
+        kind = item["op"]
+        if kind == "create":
+            prepared.append(("create", _prepare_create_preset(**item["kwargs"])))
+        elif kind == "update":
+            prepared.append(("update", _prepare_update_preset(item["preset_id"], item["kwargs"])))
+        else:
+            raise ValueError(f"Unknown preset sync batch op: {kind!r}")
 
     now = _now_iso()
-    def op(conn):
-        row = conn.execute(
-            f"SELECT {_PRESET_COLS} FROM presets WHERE id = ?", (preset_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        if "name" in updates and _preset_name_taken(conn, updates["name"], exclude_id=preset_id):
-            raise PresetNameTaken(f"Preset name already exists: {updates['name']}")
-        if (
-            "external_key" in updates
-            and updates["external_key"] is not None
-            and _preset_external_key_taken(conn, updates["external_key"], exclude_id=preset_id)
-        ):
-            raise PresetExternalKeyTaken(
-                f"Preset external_key already exists: {updates['external_key']}"
-            )
-        if updates:
-            set_clause = ", ".join(f"{k}=?" for k in updates)
-            values = list(updates.values()) + [now, preset_id]
-            conn.execute(f"UPDATE presets SET {set_clause}, updated_at=? WHERE id=?", values)
-        else:
-            conn.execute("UPDATE presets SET updated_at=? WHERE id=?", (now, preset_id))
-        if has_media_update:
-            stored_media = _write_system_media(conn, "preset", preset_id, norm_media or [], now)
-        else:
-            stored_media = _read_system_media(conn, "preset", preset_id)
-        existing = dict(zip(_PRESET_NAMES, row))
-        existing.update(**updates, updated_at=now)
-        out = _preset_row_to_dict([existing[k] for k in _PRESET_NAMES])
-        out["system_media"] = stored_media
-        return _attach_preset_derived(out)
-    return await db.run(op)
+
+    def _run_batch(conn):
+        results: list[dict] = []
+        for kind, prep in prepared:
+            if kind == "create":
+                results.append(_create_preset_conn(conn, prep, now))
+            else:
+                updated = _update_preset_conn(conn, prep, now)
+                if updated is None:
+                    raise LookupError(
+                        f"Preset '{prep['preset_id']}' was deleted concurrently during sync"
+                    )
+                results.append(updated)
+        return results
+
+    return await db.run(_run_batch)
 
 
 async def delete_preset(db: Store, preset_id: str) -> bool:

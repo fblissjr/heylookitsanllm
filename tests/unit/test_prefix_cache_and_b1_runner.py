@@ -1371,6 +1371,8 @@ def test_b1_runner_and_caches_survive_quarantined_worker_thread_switch(monkeypat
     ids1 = mx.array([[10, 11, 12, 13, 14, 15]], dtype=mx.int32)
     ids2 = mx.array([[10, 11, 12, 13, 14, 15, 16, 17]], dtype=mx.int32)
     pix = mx.ones((1, 2, 2, 3), dtype=mx.float32)
+    # mx.ones is lazy on the main thread's stream; realize before handing across threads, matching ids1/ids2.
+    mx.eval(pix)
 
     # Simulate model setting _rope_deltas lazily during forward
     orig_call = model.language_model.__call__

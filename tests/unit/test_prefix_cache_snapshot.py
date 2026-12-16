@@ -225,6 +225,10 @@ def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch)
     app.state.router_instance = _FakeRouter()
     monkeypatch.delenv("HEYLOOK_READONLY_MODEL_CONFIG", raising=False)
     monkeypatch.delenv("HEYLOOK_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("HEYLOOK_PRESET_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+
+    # Seed a checkpoint weight file in model_dir to prove HTTP export never touches it.
+    (model_dir / "model.safetensors").write_bytes(b"ORIGINAL_WEIGHTS")
 
     client = TestClient(app)
 
@@ -253,20 +257,32 @@ def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch)
         json={"filename": "prefix_snapshot.safetensors", "pin": False},
     ).status_code == 409
 
-    # 200 success (pin=False writes file inside model_dir without touching config)
+    # 200 success (pin=False writes file under managed snapshot dir, leaving model_dir untouched)
+    from heylook_llm.preset_snapshots import model_snapshot_dir
+
     loaded_map["inkling-m"] = _FakeProvider(empty=False)
     resp = client.post(
         "/v1/admin/models/inkling-m/prefix-snapshot",
-        json={"filename": "prefix_snapshot.safetensors", "pin": False},
+        json={"filename": "model.safetensors", "pin": False},
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["filename"] == "prefix_snapshot.safetensors"
+    assert body["filename"] == "model.safetensors"
     assert body["tokens"] == 128
     assert body["layers"] == 48
     assert body["backend"] == "apc_exact"
     assert body["pinned"] is False
-    assert (model_dir / "prefix_snapshot.safetensors").read_bytes() == b"SNAP"
+    managed_out = model_snapshot_dir("inkling-m") / "model.safetensors"
+    assert managed_out.read_bytes() == b"SNAP"
+    assert (model_dir / "model.safetensors").read_bytes() == b"ORIGINAL_WEIGHTS"
+
+    # 409 when existing target file lacks heylook_prefix_snapshot_v1 header
+    resp_conflict = client.post(
+        "/v1/admin/models/inkling-m/prefix-snapshot",
+        json={"filename": "model.safetensors", "pin": False},
+    )
+    assert resp_conflict.status_code == 409
+    assert managed_out.read_bytes() == b"SNAP"
 
 
 def test_prefix_cache_snapshot_fail_closed_identity_checks(tmp_path):
@@ -360,3 +376,41 @@ def test_prefix_cache_snapshot_fail_closed_identity_checks(tmp_path):
         expected_layer_count=1,
     )
     assert imp["stored"] is True
+
+
+def test_export_snapshot_refuses_non_snapshot_overwrite_and_writes_atomically(tmp_path, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    store = PrefixCacheStore(max_entries=4)
+    c = KVCache()
+    c.update_and_fetch(mx.ones((1, 2, 4, 4), dtype=mx.float16), mx.ones((1, 2, 4, 4), dtype=mx.float16))
+    assert store.store([1, 2, 3, 4], [c], extra_hash=7)
+
+    # Existing checkpoint weight file (valid safetensors, no snapshot format header)
+    weights_path = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(weights_path), {"weight": mx.zeros((2, 2), dtype=mx.float16)})
+    original_bytes = weights_path.read_bytes()
+
+    with pytest.raises(ValueError, match="Refusing to overwrite non-snapshot safetensors file"):
+        store.export_snapshot(weights_path, model_id="m1")
+    assert weights_path.read_bytes() == original_bytes
+
+    # Writing a new snapshot then overwriting it succeeds atomically and leaves no temp files
+    snap_path = tmp_path / "snap.safetensors"
+    store.export_snapshot(snap_path, model_id="m1")
+    first_bytes = snap_path.read_bytes()
+    store.export_snapshot(snap_path, model_id="m1")
+    assert snap_path.is_file()
+    assert not list(tmp_path.glob("*.tmp.safetensors"))
+
+    # Failed write cleans up its temp file and preserves the previous valid snapshot
+    def _boom(*_a, **_k):
+        raise OSError("simulated ENOSPC")
+
+    monkeypatch.setattr(mx, "save_safetensors", _boom)
+    with pytest.raises(OSError, match="simulated ENOSPC"):
+        store.export_snapshot(snap_path, model_id="m1")
+    assert snap_path.read_bytes() == first_bytes
+    assert not list(tmp_path.glob("*.tmp.safetensors"))

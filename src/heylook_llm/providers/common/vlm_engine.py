@@ -21,6 +21,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 
@@ -443,6 +444,11 @@ def _hash_payload(payload: Any) -> Optional[int]:
     return hash_image_payload(image_ref=payload)
 
 
+def _unique_uncacheable_salt() -> int:
+    """Return a non-zero random 64-bit signed int so failed media/dep hashes never collide."""
+    return int.from_bytes(os.urandom(8), "little", signed=True) or 1
+
+
 def hash_image_payload(
     pixel_values: Any = None,
     image_ref: Any = None,
@@ -455,8 +461,14 @@ def hash_image_payload(
                 if folded is not None:
                     return folded
             return _tensor_content_hash(pixel_values)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning(
+                "hash_image_payload: failed to hash pixel_values (%s); using unique non-reusable salt",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            if image_ref is None:
+                return _unique_uncacheable_salt()
     if image_ref is None:
         return 0
     if isinstance(image_ref, (list, tuple)):
@@ -489,8 +501,15 @@ def model_key_dependencies(model: Any = None, processor: Any = None) -> tuple[in
                 sub = _hash_payload(dep)
                 if sub is not None:
                     deps.append(sub)
-        except Exception:
-            continue
+        except Exception as exc:
+            logging.warning(
+                "model_key_dependencies: apc_key_dependencies failed on %s (%s); "
+                "folding unique non-reusable salt",
+                type(obj).__name__,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            deps.append(_unique_uncacheable_salt())
     return tuple(deps)
 
 

@@ -1744,12 +1744,25 @@ class MLXProvider(BaseProvider):
                 snap_path = self.config.get("prefix_snapshot_path")
                 if snap_path and self._apc is not None:
                     from .common import b1_runner
+                    from heylook_llm.preset_snapshots import model_snapshot_dir
+
+                    resolved_snap = Path(str(snap_path)).expanduser()
+                    if not resolved_snap.is_absolute():
+                        managed_candidate = model_snapshot_dir(self.model_id) / resolved_snap
+                        if managed_candidate.is_file():
+                            resolved_snap = managed_candidate
+                        else:
+                            raw_model_path = self.config.get("model_path")
+                            if raw_model_path:
+                                model_candidate = Path(str(raw_model_path)).expanduser() / resolved_snap
+                                if model_candidate.is_file():
+                                    resolved_snap = model_candidate
 
                     _mt, _id_hashes, _layer_count = self._snapshot_identity()
                     store = b1_runner.get_or_create_b1_cache(self._apc)
                     if store is not None:
                         self._prefix_snapshot_report = store.import_snapshot(
-                            snap_path,
+                            resolved_snap,
                             expected_model_type=_mt,
                             expected_template_sha256=_id_hashes["template_sha256"],
                             expected_config_sha256=_id_hashes["config_sha256"],
@@ -2644,6 +2657,7 @@ class MLXProvider(BaseProvider):
         enable_thinking: Optional[bool] = None,
         preset_id: Optional[str] = None,
         prompt_sha256: Optional[str] = None,
+        abort_event: Optional[AbortEvent] = None,
     ) -> Dict[str, Any]:
         """Prefill ONLY a system-prompt prefix and export it as ``heylook_prefix_snapshot_v1``.
 
@@ -2716,7 +2730,9 @@ class MLXProvider(BaseProvider):
         # Counted, not only gated: unload and router eviction wait on the
         # active count and gate waiters, never on the gate holder.
         with self.generation_active():
-            self._gen_gate.acquire()
+            self._gen_gate.acquire(
+                cancel_check=abort_event.is_set if abort_event is not None else None
+            )
             try:
                 with mx.stream(vlm_generation_stream):
                     if not b1_runner.model_prefix_cache_supported(self.model):
@@ -2739,6 +2755,8 @@ class MLXProvider(BaseProvider):
                         gen_kwargs = {}
                     pos = 0
                     while pos < len(prefix_ids):
+                        if abort_event is not None and abort_event.is_set():
+                            raise GenerationCancelled("Prefix snapshot warm cancelled")
                         chunk = prefix_ids[pos : pos + step_size]
                         inp = mx.array([chunk], dtype=mx.int32)
                         if full_embeds is not None:

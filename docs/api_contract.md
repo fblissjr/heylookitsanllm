@@ -828,7 +828,10 @@ the model at a temp dir or intercept the PUT.
 `{filename, tokens, layers, has_drafter, file_bytes, backend, pinned, model?, warning?}`.
 Exports the most recently cached prefix entry from a currently LOADED MLX model
 (`PrefixCacheStore` on `b1_runner`) to a
-`heylook_prefix_snapshot_v1` `.safetensors` file inside the model directory. Refuses
+`heylook_prefix_snapshot_v1` `.safetensors` file under the managed
+`data/prefix_snapshots/models/<slug>/` directory (keeping model weight directories
+read-only; writes atomically and refuses overwriting non-snapshot `.safetensors`
+files with **409**). Refuses
 non-MLX models and unsafe/non-`.safetensors` filenames (**400**), unloaded models or an
 empty prefix cache (**409**, never loads a model), and readonly instances (**409** via
 `refuse_if_readonly`). When `pin: true` (default), writes `prefix_snapshot_path` to the

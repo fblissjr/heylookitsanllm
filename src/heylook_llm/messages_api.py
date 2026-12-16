@@ -13,7 +13,7 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import closing
+from contextlib import aclosing, closing
 from dataclasses import dataclass, field
 from typing import AsyncGenerator
 
@@ -22,11 +22,10 @@ from fastapi.responses import Response, StreamingResponse
 
 from heylook_llm.providers.abort import AbortEvent
 from heylook_llm.providers.base import GenerationFailed, InvalidGenerationRequest
-from heylook_llm.busy_response import model_busy_response
+from heylook_llm.busy_response import map_provider_error, model_busy_response
 from heylook_llm.providers.common.generation_gate import ModelBusyError
 from heylook_llm import json_codec
 from heylook_llm.request_registry import resolve_request_id, track_request, tracked_stream
-from heylook_llm.router import ModelNotFound
 from heylook_llm.schema.converters import (
     from_openai_response_dict,
     to_chat_request,
@@ -159,7 +158,7 @@ class StreamingEventTranslator:
             safe_text, extracted = self._tool_filter.feed(delta_text)
             if safe_text:
                 events.extend(self._emit_text_or_thinking("text", safe_text))
-            if extracted:
+            if extracted and not self.stopped:
                 events.extend(self._emit_tool_blocks(extracted))
             return events
         return self._emit_text_or_thinking(block_type, delta_text)
@@ -221,7 +220,7 @@ class StreamingEventTranslator:
             rem_text, extracted = self._tool_filter.flush()
             if rem_text:
                 events.extend(self._emit_text_or_thinking("text", rem_text))
-            if extracted:
+            if extracted and not self.stopped:
                 events.extend(self._emit_tool_blocks(extracted))
 
         # The reply ended without a match: the held-back tail is reply text.
@@ -475,15 +474,10 @@ async def _warm_cache(
         generator = await asyncio.to_thread(
             provider.create_chat_completion, chat_request, abort_event
         )
-    except RuntimeError as e:
-        if isinstance(e, ModelBusyError):
-            return model_busy_response(e, provider)
-        raise HTTPException(status_code=500, detail=str(e))
-    except (ModelNotFound, InvalidGenerationRequest) as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
     except Exception as e:
-        logging.error(f"[CACHE WARM] Provider error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        return map_provider_error(e, provider=provider, log_prefix="[CACHE WARM]")
 
     telemetry = ChunkTelemetry()
 
@@ -600,21 +594,11 @@ async def _create_message(request: Request, msg_request: MessageCreateRequest,
         provider.check_capacity()
         generator = await asyncio.to_thread(provider.create_chat_completion, chat_request, abort_event)
 
-    except RuntimeError as e:
-        if isinstance(e, ModelBusyError):
-            # One speller for all three endpoints -- see busy_response.py.
-            return model_busy_response(e, provider)
-        raise HTTPException(status_code=500, detail=str(e))
-    except (ModelNotFound, InvalidGenerationRequest) as e:
-        # Model ROUTING failed: unknown/disabled id, no model named, or a
-        # non-chat model (e.g. STT/TTS) -- the client's pick, so 400 not 500.
-        # Deliberately NOT a bare `except ValueError`: get_provider re-raises
-        # load failures too, and those keep their 500 and their traceback.
-        logging.warning(f"[MESSAGES] Model not resolved: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+    except ModelBusyError as e:
+        # One speller for all three endpoints -- see busy_response.py.
+        return model_busy_response(e, provider)
     except Exception as e:
-        logging.error(f"[MESSAGES] Provider error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        return map_provider_error(e, provider=provider, log_prefix="[MESSAGES]")
 
     # Detect images/videos in messages or system blocks for perf tracking
     had_images = any(
@@ -975,48 +959,49 @@ async def translate_stream(generator, translator, telemetry, outcome, *,
     from heylook_llm.streaming_utils import async_generator_with_abort, control_frame
 
     try:
-        async for chunk in async_generator_with_abort(
+        async with aclosing(async_generator_with_abort(
                 generator, http_request, abort_event,
-                abort_on_disconnect=abort_on_disconnect, log_prefix=log_prefix):
-            # Marker guard FIRST: keepalive is the grammar's own `ping`,
-            # progress the namespaced heylook_progress.
-            frame = control_frame(chunk)
-            if frame:
-                yield frame
-                continue
-            # The provider speaks OpenAI's finish_reason vocabulary; the ONE
-            # mapper renames it at this boundary.
-            chunk_finish = getattr(chunk, "finish_reason", None)
-            if chunk_finish and not translator.stopped and translator.stop_reason != "tool_use":
-                translator.stop_reason = to_stop_reason(chunk_finish)
-            telemetry.absorb(chunk)
-            translator.prompt_tokens = telemetry.prompt_tokens
-            translator.completion_tokens = telemetry.completion_tokens
-            translator.cache = telemetry.cache
-            # Pre-split reasoning (chunk.thinking) goes straight to the
-            # thinking block; the parser only ever sees chunk.text.
-            chunk_thinking = getattr(chunk, "thinking", None)
-            if chunk_thinking:
-                outcome.pre_thinking.append(chunk_thinking)
-                for event_str in translator.process_presplit_thinking(chunk_thinking):
-                    yield event_str
-            if chunk.text:
-                outcome.full_text += chunk.text
-                for event_str in translator.process_chunk(
-                        chunk.text, token_id=getattr(chunk, "token", None)):
-                    yield event_str
-            chunk_tools = getattr(chunk, "tool_calls", None)
-            if chunk_tools:
-                outcome.tool_calls.extend(chunk_tools)
-                for event_str in translator.emit_tool_calls(chunk_tools):
-                    yield event_str
-            if not chunk.text and not chunk_tools:
-                continue
-            # A stop sequence matched: end the generation between tokens.
-            # The loop keeps draining (the translator drops what follows), so
-            # the provider's own finally still runs in order.
-            if translator.stopped and abort_event is not None and not abort_event.is_set():
-                abort_event.set()
+                abort_on_disconnect=abort_on_disconnect, log_prefix=log_prefix)) as chunk_stream:
+            async for chunk in chunk_stream:
+                # Marker guard FIRST: keepalive is the grammar's own `ping`,
+                # progress the namespaced heylook_progress.
+                frame = control_frame(chunk)
+                if frame:
+                    yield frame
+                    continue
+                # The provider speaks OpenAI's finish_reason vocabulary; the ONE
+                # mapper renames it at this boundary.
+                chunk_finish = getattr(chunk, "finish_reason", None)
+                if chunk_finish and not translator.stopped and translator.stop_reason != "tool_use":
+                    translator.stop_reason = to_stop_reason(chunk_finish)
+                telemetry.absorb(chunk)
+                translator.prompt_tokens = telemetry.prompt_tokens
+                translator.completion_tokens = telemetry.completion_tokens
+                translator.cache = telemetry.cache
+                # Pre-split reasoning (chunk.thinking) goes straight to the
+                # thinking block; the parser only ever sees chunk.text.
+                chunk_thinking = getattr(chunk, "thinking", None)
+                if chunk_thinking:
+                    outcome.pre_thinking.append(chunk_thinking)
+                    for event_str in translator.process_presplit_thinking(chunk_thinking):
+                        yield event_str
+                if chunk.text:
+                    outcome.full_text += chunk.text
+                    for event_str in translator.process_chunk(
+                            chunk.text, token_id=getattr(chunk, "token", None)):
+                        yield event_str
+                chunk_tools = getattr(chunk, "tool_calls", None)
+                if chunk_tools:
+                    outcome.tool_calls.extend(chunk_tools)
+                    for event_str in translator.emit_tool_calls(chunk_tools):
+                        yield event_str
+                if not chunk.text and not chunk_tools:
+                    continue
+                # A stop sequence matched: end the generation between tokens.
+                # The loop keeps draining (the translator drops what follows), so
+                # the provider's own finally still runs in order.
+                if translator.stopped and abort_event is not None and not abort_event.is_set():
+                    abort_event.set()
     except InvalidGenerationRequest as e:
         # Request-shape guards fire at the first advance, after headers --
         # typed in-band as the CLIENT error it is (invalid_request_error).
@@ -1078,11 +1063,12 @@ async def _stream_messages(
 
     telemetry = ChunkTelemetry()  # per-chunk counters/rates tagged by the engine
     outcome = StreamOutcome()
-    async for event_str in translate_stream(
+    async with aclosing(translate_stream(
             generator, translator, telemetry, outcome,
             http_request=http_request, abort_event=abort_event,
-            log_prefix=f"[MESSAGES {request_id[:12]}] "):
-        yield event_str
+            log_prefix=f"[MESSAGES {request_id[:12]}] ")) as sse_stream:
+        async for event_str in sse_stream:
+            yield event_str
     if outcome.error:
         return
 
@@ -1139,13 +1125,13 @@ async def _stream_messages(
         get_perf_collector().record_request(RequestEvent(
             timestamp=now,
             model=model,
-            success=True,
+            success=not outcome.aborted,
             total_ms=total_ms,
             model_load_ms=p_get_ms if p_get_ms >= 100 else 0.0,
             token_generation_ms=gen_time_s * 1000,
             prompt_tokens=translator.prompt_tokens,
             completion_tokens=gen_tokens,
-            tokens_per_second=tps,
+            tokens_per_second=0.0 if (outcome.aborted and gen_tokens == 0) else tps,
             had_images=had_imgs,
             was_streaming=True,
             queue_wait_ms=round(telemetry.queue_wait_ms, 1),

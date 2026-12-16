@@ -161,6 +161,15 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # Abort and drain active conversation generation tasks BEFORE unloading
+    # models or closing SQLite so in-flight partials persist cleanly and no
+    # task touches a closed DB connection.
+    try:
+        from heylook_llm.conversation_generate_api import shutdown_active_runs
+        await shutdown_active_runs(timeout=5.0)
+    except Exception:
+        logging.error("Error draining active conversation runs at shutdown", exc_info=True)
+
     # Reap child processes FIRST and in its own try: the gguf provider's
     # "loaded model" is a running llama-server subprocess in its own process
     # group, which the terminal's Ctrl-C never reaches. Anything still loaded

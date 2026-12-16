@@ -46,6 +46,8 @@ import re
 import threading
 import uuid
 
+import anyio
+
 from .providers.abort import AbortEvent
 
 # Client ids reach logs and the JSONL telemetry streams, so they are bounded
@@ -234,10 +236,12 @@ class _TrackedAsyncStream:
         try:
             return await self._agen.__anext__()
         except StopAsyncIteration:
-            await self.aclose()
+            with anyio.CancelScope(shield=True):
+                await self.aclose()
             raise
         except BaseException:
-            await self.aclose()
+            with anyio.CancelScope(shield=True):
+                await self.aclose()
             raise
 
     async def aclose(self) -> None:
@@ -245,15 +249,16 @@ class _TrackedAsyncStream:
             self._release()
             return
         self._closed = True
-        try:
-            await self._agen.aclose()
-        finally:
-            if self._on_close is not None:
-                try:
-                    await self._on_close()
-                except Exception:
-                    pass
-            self._release()
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._agen.aclose()
+            finally:
+                if self._on_close is not None:
+                    try:
+                        await self._on_close()
+                    except Exception:
+                        pass
+                self._release()
 
     def __del__(self) -> None:
         if not self._closed:

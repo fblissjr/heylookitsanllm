@@ -584,8 +584,8 @@ class MLXModelConfig(BaseModel):
         description=(
             "Optional path to a `heylook_prefix_snapshot_v1` `.safetensors` KV/recurrent "
             "prefix snapshot preloaded into the B=1 CoW PrefixCacheStore at model load. "
-            "Relative paths in model.heylook.toml resolve against the model folder; "
-            "changing this requires reload."),
+            "Relative paths resolve under the managed `data/prefix_snapshots/models/<slug>/` "
+            "directory first, then against the model folder; changing this requires reload."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "advanced"})
     # In-flight + queued requests admitted before 503 backpressure. Consumed
     # by the generation gate (process-wide; the first provider created wins).

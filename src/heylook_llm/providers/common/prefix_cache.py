@@ -13,9 +13,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any, Callable, Optional, Sequence
+import uuid
 import weakref
 
 import mlx.core as mx
@@ -1882,17 +1884,33 @@ class PrefixCacheStore:
                         manifest[mk] = mv
 
         out_path = Path(str(path)).expanduser()
+        if out_path.exists():
+            from heylook_llm.preset_snapshots import read_safetensors_header_metadata
+
+            existing_meta = read_safetensors_header_metadata(out_path)
+            if not existing_meta or existing_meta.get("format") != PREFIX_SNAPSHOT_FORMAT:
+                raise ValueError(
+                    f"Refusing to overwrite non-snapshot safetensors file: {out_path.name}"
+                )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if tensors:
             mx.eval(*tensors.values())
-        mx.save_safetensors(
-            str(out_path),
-            tensors,
-            metadata={
-                "format": PREFIX_SNAPSHOT_FORMAT,
-                "manifest": json.dumps(manifest, separators=(",", ":")),
-            },
+        tmp_path = out_path.with_name(
+            f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.safetensors"
         )
+        try:
+            mx.save_safetensors(
+                str(tmp_path),
+                tensors,
+                metadata={
+                    "format": PREFIX_SNAPSHOT_FORMAT,
+                    "manifest": json.dumps(manifest, separators=(",", ":")),
+                },
+            )
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return {
             "filename": out_path.name,
             "tokens": len(manifest["token_ids"]),

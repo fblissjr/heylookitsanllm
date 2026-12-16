@@ -21,10 +21,14 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, Response, Up
 from pydantic import BaseModel, Field
 
 from heylook_llm import db, preset_io, preset_snapshots, preset_sync
+from heylook_llm.busy_response import model_busy_response
 from heylook_llm.capabilities import derived_model_facts
 from heylook_llm.conversation_api import serve_media_blob_response
 from heylook_llm.db import get_db as _get_db
+from heylook_llm.providers.abort import AbortEvent
+from heylook_llm.providers.common.generation_gate import GenerationCancelled, ModelBusyError
 from heylook_llm.providers.contract import thinking_controls
+from heylook_llm.request_registry import resolve_request_id, track_request
 from heylook_llm.samplers import (
     PRESET_CHANNELS,
     REQUEST_SAMPLER_FIELDS,
@@ -1111,7 +1115,11 @@ async def _run_preset_sync(
     out_actions: list[PresetSyncActionItem] = []
     counts = {"create": 0, "update": 0, "skip_existing": 0, "unchanged": 0}
 
-    for act in planned:
+    batch_ops: list[dict[str, Any]] = []
+    batch_indices: list[int] = []
+    snapshots_to_delete: list[str] = []
+
+    for idx, act in enumerate(planned):
         counts[act.action] += 1
         remote = remote_by_id.get(act.remote_id) if act.remote_id else None
         preset_id = act.remote_id
@@ -1125,65 +1133,55 @@ async def _run_preset_sync(
         out_seeded = act.remote_seeded_sha256
 
         if mode == "apply":
-            try:
-                if act.action == "create":
-                    created = await db.create_preset(
-                        conn,
-                        name=out_name,
-                        system_prompt=act.new_system_prompt,
-                        system_media=list(act.entry.system_media) if act.entry.system_media is not None else None,
-                        params=act.new_params,
-                        external_key=act.stamp_external_key,
-                        seeded_sha256=act.new_prompt_sha256,
-                        prompt_mode=act.new_prompt_mode,
-                        composition=list(act.new_composition) if act.new_composition else None,
-                        tags=list(act.new_tags) if act.new_tags else None,
-                    )
-                    preset_id = created["id"]
-                    out_name = created["name"]
-                    out_ext_key = created["external_key"]
-                    out_sha = created["prompt_sha256"]
-                    out_seeded = created["seeded_sha256"]
-                elif act.action == "update" and act.remote_id:
-                    update_kwargs: dict[str, Any] = {
+            if act.action == "create":
+                batch_ops.append({
+                    "op": "create",
+                    "kwargs": {
+                        "name": out_name,
+                        "system_prompt": act.new_system_prompt,
+                        "system_media": list(act.entry.system_media) if act.entry.system_media is not None else None,
+                        "params": act.new_params,
+                        "external_key": act.stamp_external_key,
                         "seeded_sha256": act.new_prompt_sha256,
-                    }
-                    if act.prompt_changed:
-                        update_kwargs["system_prompt"] = act.new_system_prompt
-                    if act.stamp_external_key is not None:
-                        update_kwargs["external_key"] = act.stamp_external_key
-                    if act.update_params:
-                        update_kwargs["params"] = act.new_params
-                    if act.update_prompt_mode:
-                        update_kwargs["prompt_mode"] = act.new_prompt_mode
-                    if act.update_composition:
-                        update_kwargs["composition"] = list(act.new_composition) if act.new_composition else None
-                    if act.update_tags:
-                        update_kwargs["tags"] = list(act.new_tags) if act.new_tags else []
-                    if act.update_media and act.entry.system_media is not None:
-                        update_kwargs["system_media"] = list(act.entry.system_media)
-                    updated = await db.update_preset(conn, act.remote_id, **update_kwargs)
-                    if updated is not None:
-                        preset_id = updated["id"]
-                        out_name = updated["name"]
-                        out_ext_key = updated["external_key"]
-                        out_sha = updated["prompt_sha256"]
-                        out_seeded = updated["seeded_sha256"]
-                    thinking_changed = bool(
-                        act.update_params
-                        and any(
-                            (act.old_params or {}).get(k) != (act.new_params or {}).get(k)
-                            for k in _SNAPSHOT_THINKING_KEYS
-                        )
+                        "prompt_mode": act.new_prompt_mode,
+                        "composition": list(act.new_composition) if act.new_composition else None,
+                        "tags": list(act.new_tags) if act.new_tags else None,
+                    },
+                })
+                batch_indices.append(idx)
+            elif act.action == "update" and act.remote_id:
+                update_kwargs: dict[str, Any] = {
+                    "seeded_sha256": act.new_prompt_sha256,
+                }
+                if act.prompt_changed:
+                    update_kwargs["system_prompt"] = act.new_system_prompt
+                if act.stamp_external_key is not None:
+                    update_kwargs["external_key"] = act.stamp_external_key
+                if act.update_params:
+                    update_kwargs["params"] = act.new_params
+                if act.update_prompt_mode:
+                    update_kwargs["prompt_mode"] = act.new_prompt_mode
+                if act.update_composition:
+                    update_kwargs["composition"] = list(act.new_composition) if act.new_composition else None
+                if act.update_tags:
+                    update_kwargs["tags"] = list(act.new_tags) if act.new_tags else []
+                if act.update_media and act.entry.system_media is not None:
+                    update_kwargs["system_media"] = list(act.entry.system_media)
+                batch_ops.append({
+                    "op": "update",
+                    "preset_id": act.remote_id,
+                    "kwargs": update_kwargs,
+                })
+                batch_indices.append(idx)
+                thinking_changed = bool(
+                    act.update_params
+                    and any(
+                        (act.old_params or {}).get(k) != (act.new_params or {}).get(k)
+                        for k in _SNAPSHOT_THINKING_KEYS
                     )
-                    if act.prompt_changed or act.update_media or act.update_composition or thinking_changed:
-                        await asyncio.to_thread(
-                            preset_snapshots.delete_preset_snapshots, act.remote_id
-                        )
-            except (db.PresetNameTaken, db.PresetExternalKeyTaken) as e:
-                raise HTTPException(status_code=409, detail=str(e))
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
+                )
+                if act.prompt_changed or act.update_media or act.update_composition or thinking_changed:
+                    snapshots_to_delete.append(act.remote_id)
 
         out_actions.append(
             PresetSyncActionItem(
@@ -1207,6 +1205,30 @@ async def _run_preset_sync(
                 prompt_diff=list(act.prompt_diff),
             )
         )
+
+    if mode == "apply" and batch_ops:
+        try:
+            applied_rows = await db.apply_preset_sync_batch(conn, batch_ops)
+        except (db.PresetNameTaken, db.PresetExternalKeyTaken, LookupError) as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        for action_idx, saved in zip(batch_indices, applied_rows):
+            item = out_actions[action_idx]
+            out_actions[action_idx] = item.model_copy(
+                update={
+                    "preset_id": saved["id"],
+                    "name": saved["name"],
+                    "external_key": saved["external_key"],
+                    "prompt_sha256": saved["prompt_sha256"],
+                    "seeded_sha256": saved["seeded_sha256"],
+                }
+            )
+
+        # Unlink invalidated disk snapshots only AFTER the SQLite transaction commits.
+        for pid in dict.fromkeys(snapshots_to_delete):
+            await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, pid)
 
     return PresetSyncResponse(
         mode=mode,
@@ -1658,17 +1680,38 @@ async def load_preset_snapshot(
         )
 
     router = request.app.state.router_instance
+    model_cfg = next(
+        (m for m in router.app_config.models if m.id == body.model_id), None
+    )
+    if model_cfg is None:
+        raise HTTPException(status_code=404, detail=f"Model '{body.model_id}' not found")
+    if model_cfg.provider != "mlx":
+        raise HTTPException(
+            status_code=400,
+            detail="Preset prefix snapshots are only supported on MLX models",
+        )
     provider = router.get_loaded_models().get(body.model_id)
     if provider is None:
         raise HTTPException(
             status_code=409,
             detail=f"Model '{body.model_id}' is not loaded",
         )
+    try:
+        if hasattr(provider, "check_capacity"):
+            provider.check_capacity()
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
+
+    request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="snap")
+    abort_event = AbortEvent()
     from heylook_llm.streaming_utils import run_on_pinned_worker
 
     try:
-        imp = await run_on_pinned_worker(lambda: provider.import_prefix_snapshot(snap_path))
-    except ValueError as e:
+        with track_request(request_id, abort_event):
+            imp = await run_on_pinned_worker(lambda: provider.import_prefix_snapshot(snap_path))
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
+    except (ValueError, KeyError) as e:
         raise HTTPException(status_code=409, detail=str(e))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Snapshot file not found")
@@ -1724,16 +1767,35 @@ async def create_preset_snapshot(
             status_code=409,
             detail=f"Model '{body.model_id}' is not loaded; load it first",
         )
+    try:
+        if hasattr(provider, "check_capacity"):
+            provider.check_capacity()
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
 
     canonical_id = preset["id"]
     out_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
     p_hash = preset_snapshots.prompt_sha256(sys_prompt)
     params = preset.get("params") or {}
+    request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="snap")
+    abort_event = AbortEvent()
     from heylook_llm.streaming_utils import run_on_pinned_worker
 
-    try:
-        exported = await run_on_pinned_worker(
-            lambda: provider.warm_and_export_prefix_snapshot(
+    def _run_warm():
+        try:
+            return provider.warm_and_export_prefix_snapshot(
+                out_path,
+                system_prompt=sys_prompt,
+                reasoning_effort=params.get("reasoning_effort"),
+                enable_thinking=params.get("enable_thinking"),
+                preset_id=canonical_id,
+                prompt_sha256=p_hash,
+                abort_event=abort_event,
+            )
+        except TypeError as exc:
+            if "abort_event" not in str(exc):
+                raise
+            return provider.warm_and_export_prefix_snapshot(
                 out_path,
                 system_prompt=sys_prompt,
                 reasoning_effort=params.get("reasoning_effort"),
@@ -1741,7 +1803,14 @@ async def create_preset_snapshot(
                 preset_id=canonical_id,
                 prompt_sha256=p_hash,
             )
-        )
+
+    try:
+        with track_request(request_id, abort_event):
+            exported = await run_on_pinned_worker(_run_warm)
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
+    except GenerationCancelled:
+        raise HTTPException(status_code=499, detail="Prefix snapshot warm cancelled")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:

@@ -199,3 +199,35 @@ def test_capture_lengths_coarse_interior_checkpoints():
     assert capture_lengths(16000, **base) == [4096, 8192, 12288, 15872, 15936, 16000]
     got = capture_lengths(3500, boundaries=[1000], **base)
     assert 1000 in got and 1024 not in got and 2048 in got and 3072 in got
+
+
+@pytest.mark.unit
+def test_hash_image_payload_and_model_key_deps_fail_closed_without_zero_collision(caplog):
+    from heylook_llm.providers.common.vlm_engine import model_key_dependencies
+
+    class _BrokenTensor:
+        def __array__(self, *_a, **_k):
+            raise RuntimeError("simulated tensor conversion failure")
+
+    with caplog.at_level("WARNING"):
+        h1 = hash_image_payload(pixel_values=_BrokenTensor(), image_ref=None)
+        h2 = hash_image_payload(pixel_values=_BrokenTensor(), image_ref=None)
+
+    assert h1 != 0 and h2 != 0
+    assert h1 != h2
+    assert "hash_image_payload: failed to hash pixel_values" in caplog.text
+
+    caplog.clear()
+
+    class _BrokenModel:
+        def apc_key_dependencies(self):
+            raise RuntimeError("simulated dep hook failure")
+
+    with caplog.at_level("WARNING"):
+        d1 = model_key_dependencies(model=_BrokenModel())
+        d2 = model_key_dependencies(model=_BrokenModel())
+
+    assert len(d1) == 1 and len(d2) == 1
+    assert d1[0] != 0 and d2[0] != 0
+    assert d1 != d2
+    assert "model_key_dependencies: apc_key_dependencies failed" in caplog.text

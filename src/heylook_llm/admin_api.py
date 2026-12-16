@@ -633,9 +633,11 @@ def delete_chat_template(model_id: str, request: Request):
     summary="Export Prefix Snapshot",
     description=(
         "Export the most recently cached prefix from a loaded MLX model to a "
-        "`heylook_prefix_snapshot_v1` `.safetensors` file inside the model folder, "
-        "optionally pinning `prefix_snapshot_path` in `model.heylook.toml` so it "
-        "preloads on subsequent model loads. Never loads an idle model (409)."
+        "`heylook_prefix_snapshot_v1` `.safetensors` file under the managed "
+        "`data/prefix_snapshots/models/<slug>/` directory (keeping model weight "
+        "directories read-only), optionally pinning `prefix_snapshot_path` in "
+        "`model.heylook.toml` so it preloads on subsequent model loads. Never "
+        "loads an idle model (409)."
     ),
     response_model=PrefixSnapshotExportResponse,
 )
@@ -644,8 +646,6 @@ def export_prefix_snapshot(
     request: Request,
     body: PrefixSnapshotExportRequest = Body(default_factory=PrefixSnapshotExportRequest),
 ):
-    from pathlib import Path
-
     model = _resolve_config(request, model_id)
     if model is None:
         raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
@@ -683,16 +683,25 @@ def export_prefix_snapshot(
 
     model_registry.refuse_if_readonly("prefix_snapshot")
 
-    cfg = config_dict(model.config)
-    model_dir = Path(str(cfg.get("model_path") or "")).expanduser()
-    if not model_dir.is_dir():
-        raise HTTPException(
-            status_code=400,
-            detail="Model directory does not exist on disk",
-        )
-    out_path = (model_dir / filename).resolve()
-    if out_path.parent != model_dir.resolve():
+    from .preset_snapshots import (
+        PREFIX_SNAPSHOT_FORMAT,
+        model_snapshot_dir,
+        read_safetensors_header_metadata,
+    )
+
+    snap_dir = model_snapshot_dir(model_id)
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_dir_resolved = snap_dir.resolve()
+    out_path = (snap_dir_resolved / filename).resolve()
+    if out_path.parent != snap_dir_resolved:
         raise HTTPException(status_code=400, detail="Invalid snapshot filename")
+    if out_path.exists():
+        meta = read_safetensors_header_metadata(out_path)
+        if not meta or meta.get("format") != PREFIX_SNAPSHOT_FORMAT:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refusing to overwrite non-snapshot file '{filename}'",
+            )
 
     try:
         exported = provider.export_prefix_snapshot(out_path)

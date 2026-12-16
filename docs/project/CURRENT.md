@@ -8,7 +8,7 @@ Session-start dashboard: active multi-day mini-projects, live operational caveat
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| v2.0.481 Audit Remediation | [active/open-issues.md](./active/open-issues.md) | Security/DB boundaries, concurrency/unload/ring lifecycle, Metal/disk leaks, API contracts, clean-PyPI overlays | Active (Waves 1–5; `frontend-polish.md` retired at `v2.0.480`) |
+| v2.0.481 Audit Remediation | [active/open-issues.md](./active/open-issues.md) | Security/DB boundaries, concurrency/unload/ring lifecycle, Metal/disk leaks, API contracts, clean-PyPI overlays | Active (Tracks 1–7, rebased on `v2.0.482`) |
 
 Parallel sessions add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above, then `git rm` both when done.
 
