@@ -105,7 +105,7 @@ export function normalizeUsage(usage, performance) {
   const tps = Number(perf.generation_tps ?? 0) || 0;
   const promptTps = Number(perf.prompt_tps ?? 0) || 0;
   const durationMs = Number(perf.generation_duration_ms ?? perf.request_duration_ms ?? 0) || 0;
-  return {
+  const out = {
     prompt_tokens: promptTokens,
     cached_tokens: cachedTokens,
     cache_outcome: cache.outcome ?? null,
@@ -114,6 +114,10 @@ export function normalizeUsage(usage, performance) {
     prompt_tps: promptTps ? Math.round(promptTps * 10) / 10 : 0,
     duration_ms: durationMs ? Math.round(durationMs) : 0,
   };
+  if (perf.decoding) out.decoding = perf.decoding;
+  if (perf.speculative) out.speculative = perf.speculative;
+  if (perf.sampling) out.sampling = perf.sampling;
+  return out;
 }
 
 // Runs Fork xN strictly sequentially so Fork #1 warms PrefixCacheStore + VisionFeatureCache

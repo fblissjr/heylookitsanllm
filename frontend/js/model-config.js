@@ -21,6 +21,7 @@
 
 import { createEl, armedConfirm, debounce, formatBytes } from './utils.js';
 import { api } from './api.js';
+import { readFact } from './engine.js';
 
 const LIVE_EFFECTS = new Set(['per_request', 'applies_live', 'descriptive']);
 
@@ -744,7 +745,13 @@ function buildFitMeter({ model, overrides, onGate }) {
 // first turn matching that prefix skips prefill.
 export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
   if (model.provider !== 'mlx') return null;
-  const pinnedRaw = model.config?.prefix_snapshot_path || null;
+  if (model.engine?.embedding || model.engine?.audio) return null;
+  if (readFact(model.engine?.decoding?.mode) === 'diffusion') return null;
+  if (readFact(model.engine?.cache?.reuse_mode) === 'uncached') return null;
+  const observedSnap = readFact(model.engine?.decoding?.prefix_snapshot);
+  const pinnedRaw = model.config?.prefix_snapshot_path
+    || (typeof observedSnap === 'string' ? observedSnap : observedSnap?.filename)
+    || null;
   const pinnedName = pinnedRaw ? String(pinnedRaw).split(/[\\/]/).pop() : null;
   let busy = false;
 

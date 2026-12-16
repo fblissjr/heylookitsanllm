@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional
 
+import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
@@ -263,36 +264,39 @@ def test_apply_asymmetric_pipeline_2rank_forward_and_cache_sync(
     assert [c.offset for c in c1] == [5] * 10
 
 
-def test_offset_stub_cache_batch_and_apc_checkpoint_contract() -> None:
-    from mlx_vlm.apc_adapters import build_prefix_cache_plan_from_caches
+def test_offset_stub_cache_prefix_cache_store_contract() -> None:
+    """_OffsetStubCache integrates with PrefixCacheStore across store, trim_tail, and partial restore."""
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
     from mlx_vlm.models.cache import KVCache
 
-    caches = [KVCache(), _OffsetStubCache()]
-    plan = build_prefix_cache_plan_from_caches(caches)
-    assert plan.restorable is True
-    assert plan.strategy == "checkpoint"
+    kv = KVCache()
+    kv.update_and_fetch(mx.zeros((1, 2, 8, 4)), mx.zeros((1, 2, 8, 4)))
+    mx.eval(kv.state)
+    sentinel_group = object()
+    stub = _OffsetStubCache(offset=8, spec_notify_group=sentinel_group)
+    caches = [kv, stub]
+    assert cache_layout_supported(caches) is True
 
-    stub = _OffsetStubCache(offset=12)
-    snap = stub.prefix_cache_snapshot()
-    restored = _OffsetStubCache()
-    restored.prefix_cache_restore(snap)
-    assert restored.offset == 12
+    store = PrefixCacheStore(max_entries=4, memory_max_bytes=1 << 24)
+    tokens = [10, 20, 30, 40, 50, 60, 70, 80]
+    assert store.store(tokens, caches, trim_tail=2) is True
 
-    batched = stub.to_batch([0, 2])
-    assert isinstance(batched, _OffsetStubCache)
-    batched.advance(5)
-    assert batched.offset.tolist() == [17, 15]
-    single = batched.extract(1)
-    assert single.offset == 15
-    batched.filter([0])
-    assert batched.offset.tolist() == [17]
-    batched.extend(_OffsetStubCache(offset=9))
-    assert batched.offset.tolist() == [17, 9]
+    # Exact 6-token lookup matches trimmed entry (reserve 1 suffix token)
+    hit6 = store.lookup_full(tokens[:6] + [999])
+    assert hit6.matched_tokens == 6
+    assert hit6.layers is not None
+    assert hit6.layers[0].offset == 6
+    assert isinstance(hit6.layers[1], _OffsetStubCache)
+    assert hit6.layers[1].offset == 6
+    assert hit6.layers[1]._spec_notify_group is sentinel_group
 
-    merged = _OffsetStubCache.merge([_OffsetStubCache(offset=4), _OffsetStubCache(offset=8)])
-    assert merged.offset.tolist() == [4, 8]
-    pm = stub.prefix_cache_merge([_OffsetStubCache(offset=3), _OffsetStubCache(offset=7)], [3, 7])
-    assert pm is not None and pm.offset.tolist() == [3, 7]
+    # Partial 4-token prefix trims both KV and _OffsetStubCache to 4
+    hit4 = store.lookup_full(tokens[:4] + [999, 998])
+    assert hit4.matched_tokens == 4
+    assert hit4.layers is not None
+    assert hit4.layers[0].offset == 4
+    assert hit4.layers[1].offset == 4
+    assert hit4.layers[1]._spec_notify_group is sentinel_group
 
 
 def test_repoint_model_probe_indices_moves_fa_and_ssm_idx_to_owned_slice() -> None:
@@ -916,3 +920,53 @@ def test_rank0_and_rank1_speculative_cache_transaction_sync(
 
 
 
+
+
+def test_install_rank0_apc_sync_real_prefix_store_trim_tail_and_lru_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real PrefixCacheStore + install_rank0_apc_sync sends L = len - trim_tail on
+    CMD_SAVE_SNAPSHOT, trims Rank 1's stored snapshot to L, and respects LRU eviction."""
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+    from mlx_vlm.models.cache import KVCache
+
+    sent_headers: list[list[int]] = []
+    monkeypatch.setattr(
+        mp.mx.distributed,
+        "send",
+        lambda x, dst, group=None: sent_headers.append(x.tolist()) or x,
+    )
+
+    store = PrefixCacheStore(max_entries=4, memory_max_bytes=1 << 24)
+    mp.install_rank0_apc_sync(store, group=_FakeGroup(rank=0, size=2), max_entries=1)
+
+    kv = KVCache()
+    kv.update_and_fetch(mx.zeros((1, 2, 8, 4)), mx.zeros((1, 2, 8, 4)))
+    mx.eval(kv.state)
+    tokens8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert store.store(tokens8, [kv], trim_tail=3) is True
+    assert len(sent_headers) == 1
+    assert sent_headers[0][0] == mp.CMD_SAVE_SNAPSHOT
+    assert sent_headers[0][2] == 5  # len(tokens8) - trim_tail
+    snap_id_1 = sent_headers[0][1]
+
+    # Verify Rank 1 _WorkerSnapshotStore trims on save(prefix_len=5)
+    worker_store = mp._WorkerSnapshotStore(max_entries=1)
+    r1_kv = KVCache()
+    r1_kv.update_and_fetch(mx.zeros((1, 2, 8, 4)), mx.zeros((1, 2, 8, 4)))
+    mx.eval(r1_kv.state)
+    worker_store.save(snap_id_1, [r1_kv], prefix_len=5)
+    restored = worker_store.restore(snap_id_1, prefix_len=5)
+    assert restored is not None and restored[0].offset == 5
+
+    # Storing a second distinct entry evicts entry 1 from resident (max_entries=1),
+    # so looking up entry 1 must miss instead of sending an un-restorable CMD_RESTORE_SNAPSHOT.
+    kv2 = KVCache()
+    kv2.update_and_fetch(mx.zeros((1, 2, 4, 4)), mx.zeros((1, 2, 4, 4)))
+    mx.eval(kv2.state)
+    assert store.store([90, 91, 92, 93], [kv2]) is True
+    prev_sent = len(sent_headers)
+    miss = store.lookup_full(tokens8[:5])
+    assert miss.matched_tokens == 0
+    assert len(sent_headers) == prev_sent
+    assert len(sent_headers) == prev_sent

@@ -24,7 +24,7 @@ is prose, and prose rots — the shapes are derived, the story around them is
 not. Treat the schema as the field reference and this document as the map.
 
 **`GET /v1/capabilities`** — what this server build can do: `server_version`,
-active `optimizations`, Metal device info, and the `endpoints` map (including
+`features` & `recommendations`, Metal device info, and the `endpoints` map (including
 `audio_transcriptions` when either MLX audio or the CoreAI ANE worker is
 available, and `audio_speech` when MLX audio is available). Query it once at
 integration time. (It carried a `samplers.available` roster of named bundles
@@ -44,7 +44,7 @@ themselves.)
   "engine": { "runtime": {...}, "context": {...}, "template": {...},
               "settings": {...}, "cache": {...}, "thinking": {...},
               "decoding": {...}, "speculative": {...},
-              "image": null, "embedding": null,
+              "vision": {...}, "image": null, "embedding": null,
               "audio": null } }
 ```
 
@@ -65,7 +65,9 @@ Four slots a client reads directly:
 - `engine.decoding`: `mode` (autoregressive, or diffusion for a
   masked-diffusion checkpoint), `request_fields` (the sampler fields that
   engine path reads; null = all of them — hide a control whose field is not
-  listed), and on loaded MLX models observed `runner`, plus optional `pipeline`
+  listed), and on loaded autoregressive MLX models observed `runner` (always
+  `"b1_runner"` since v2.0.477; `engine.cache.reuse_mode` reports `"cow_prefix"`,
+  `"cow_prefix_recurrent"`, or `"uncached"`), plus optional `pipeline`
   and `prefix_snapshot`.
 - `engine.embedding`: null on a chat or audio model; on an embedding model, its
   dimensions, prompt names and input modalities (see [§10](#10-embeddings)).
@@ -190,7 +192,7 @@ Response (non-streaming):
 { "id": "msg_...", "type": "message", "role": "assistant", "model": "...",
   "content": [ { "type": "thinking", "thinking": "...", "text": "..." },
                 { "type": "text", "text": "..." } ],
-  "stop_reason": "end_turn" | "max_tokens" | "stop_sequence",
+  "stop_reason": "end_turn" | "max_tokens" | "stop_sequence" | "tool_use",
   "usage": { "input_tokens": 0, "output_tokens": 0,
              "cache_read_input_tokens": null,
              "thinking_tokens": null, "content_tokens": null } }
@@ -250,17 +252,19 @@ not the run's KV; `performance.cache` says what a request reused.
   Best-effort: the log lines behind it are read asynchronously, so an event
   can be attributed to the request after the one it happened during.
 - `speculative` (v2.0.78), when a drafter ran: `{drafted, accepted, emitted,
-  acceptance_rate, draft_share}`. `acceptance_rate` is accepted out of
-  drafted (gguf only, the drafter's proposals are known there);
-  `draft_share` is accepted out of emitted (both engines). They are different
-  quantities and are never merged; the old `draft_acceptance` carried either
-  one depending on the engine and is gone. On MLX `b1_runner` (v2.0.421+),
-  both `kind == "mtp"` and `kind == "dflash"` (`DFlash` / causal
-  sliding-window `DFlash2`) run with Sun et al. lossless block verification,
-  `PrefixCacheStore` / `/v1/cache/warm` persistence, stateless
-  `presence_penalty` / `repetition_penalty`, and `thinking.budget_tokens`
-  (`Qwen4-35B-A3B` keeps fused-MoE MTP as default while supporting `DFlash2`
-  opt-in).
+  acceptance_rate, draft_share}`. Both GGUF and MLX `b1_runner` populate
+  `drafted` and `acceptance_rate` (`accepted / drafted`) alongside
+  `draft_share` (`accepted / emitted`). They are different quantities and are
+  never merged; the old `draft_acceptance` carried either one depending on the
+  engine and is gone. On MLX `b1_runner` (v2.0.421+), both `kind == "mtp"` and
+  supported `kind == "dflash"` (`DFlash` / causal sliding-window `DFlash2`) run
+  with Sun et al. lossless block verification, `PrefixCacheStore` /
+  `/v1/cache/warm` persistence, stateless `presence_penalty` /
+  `repetition_penalty`, and `thinking.budget_tokens` (`Qwen4-35B-A3B` keeps
+  fused-MoE MTP as default while supporting `DFlash2` opt-in). Unsupported
+  drafters fail closed at load (`engine.speculative.in_force.value == false`,
+  reason in `source`; model serves undrafted).
+- `decoding` (when active): optional `{thinking_loop_guard, thinking_loop_broken_at, layer_contrast, layer_contrast_ref_layer, loop_contrast, draft_blocked}`. `thinking_loop_broken_at` (v2.0.472) is the 1-based thinking token count where `thinking_loop_guard` closed a repeating `<think>` loop cleanly.
 - `sampling` (v2.0.458): `{values, sources, dropped?}` — the effective
   sampling receipt produced directly by the shared sampler cascade
   (`resolve_effective_sampling_trace`) on both MLX and gguf. `values` holds
@@ -282,7 +286,7 @@ returns explicit `null` (its response goes through `PerformanceInfo`, which
 materialises every declared field). Null-check either way and you are correct.
 The omission covers `performance`'s own keys only: inside a nested object
 (`cache`, `speculative`) a field that does not apply is an explicit `null` in
-both modes, e.g. `speculative.drafted` and `acceptance_rate` on MLX.
+both modes, e.g. `cache.cause` and `cache.reason` on a cache hit.
 
 **The two spans, which is the part to read if you read nothing else.**
 `total_duration_ms` is GONE. It meant request-arrival in one mode and
@@ -372,7 +376,7 @@ a mean dragged to zero by non-streaming requests and a literal `0.0`.
 produce a response at all — it is an HTTP 4xx/5xx — so there is no error
 member and no branch to write for one.
 
-You will see `end_turn` and `max_tokens` from both engines (the MLX engine
+You will see `end_turn`, `max_tokens`, and `tool_use` from both engines (the MLX engine
 and llama-server both report OpenAI's `stop`/`length`, renamed at the
 boundary), and `stop_sequence` when a request's `stop_sequences` matched
 (v2.0.151, see [Knobs](#knobs)); the response and the `message_delta` then
@@ -527,7 +531,7 @@ speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 `4294967295` for a random seed; on MLX since v2.0.422, seeded requests are
 isolated via stateless per-request `mx.random.key` with no global MLX RNG
 mutation),
-`thinking`, `reasoning_effort`, `stop_sequences`,
+`thinking`, `reasoning_effort`, `thinking_loop_guard` (`"off" | "standard" | "strict"`, MLX-only rolling `<think>` loop breaker gated on the `"thinking_loop_guard"` capability; active value on GGUF or unsupported MLX models answers `400`, while stored model defaults drop with a `performance.sampling.dropped` receipt), `stop_sequences`,
 `tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
 still sends `include_usage` gets what it asked for and the field is ignored.)
@@ -616,7 +620,7 @@ MLX, heylook's
 reaches the final 15% of the cap, the engine closes cleanly on the next natural
 line break or sentence boundary (guarding against decimals, abbreviations, and
 dotted code identifiers, and avoiding duplicate newlines) before falling back to
-a hard close once the count passes the budget (as in mlx-vlm, the token that
+a hard close once the count passes the budget (the token that
 crosses it is still emitted, so the close comes one token over); budgets `< 32` and live
 `reasoning-end` signals close immediately. Once closed, the thinking block
 finishes normally and the answer follows with MTP speculative drafting intact.
@@ -978,7 +982,7 @@ sets no token); everything else is open.
 |---|---|
 | `POST /v1/messages` | The inference wire (§2-§5) |
 | `GET /v1/models` | Served models, capabilities, the `engine` object (§1) |
-| `GET /v1/capabilities` | Server version, optimizations, Metal info (§1) |
+| `GET /v1/capabilities` | Server version, features, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
 | `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
 | `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size, resident models only (§3, `api_contract.md` "Image plan") |
@@ -1015,7 +1019,7 @@ a bare `detail` until v2.0.181). Metadata PUTs stay open.
 
 A conversation's `params` and a generate's `overrides` are the store's
 sampler bag, not wire fields: they take the internal names
-`enable_thinking` and `thinking_budget_tokens` (not `thinking`), beside
+`enable_thinking`, `thinking_budget_tokens`, and `thinking_loop_guard` (not `thinking`), beside
 `reasoning_effort` and the sampler knobs. An unknown key is dropped, and so
 is a key the model lacks the capability for, silently. A preset's `params`
 use the same names, so expanding one onto `/v1/messages` means either renaming
@@ -1054,7 +1058,7 @@ retired in v2.0.364.)
 | `POST /v1/presets/sync` | Idempotent batch sync (`mode: "dry_run" \| "apply"`, default `"dry_run"`; flags `overwrite`, `auto_update`, `sync_params`, `reset_params`). Matches `external_key` first (preserving user-renamed `name`), falling back to `name` with key stamping (`409` on collision). Preserves/updates `prompt_mode`, `composition`, and `tags`. With `auto_update: true`, performs a 3-way check (`seeded_sha256 != null && prompt_sha256 == seeded_sha256`) so user-edited or unseeded presets are never clobbered (returning `skip_existing` with `remote_system_prompt`). `apply` stamps `seeded_sha256` and invalidates cached prefix snapshots on prompt/media changes. |
 | `POST /v1/presets/resolve` | Chain one or more presets (`presets: [id \| external_key \| exact name]`) left-to-right, optionally fitted to `model`, with optional caller base `system`, `system_override`, `params` (caller wins last), and `inline_media` (`true` default; `false` preserves compact blob URL refs). Pure 3-stage pipeline (`compose_preset_layers` -> `fit_composed_to_model` -> `to_messages_payload`): recursively expands any recipe `composition` (`404` missing ref, `400` cycle/depth > 4), composes `system_prompt` by `prompt_mode`, unions `system_media` and `tags`, merges `params`, and returns a full resolution trace (`system_segments` in rendered order, `param_sources`, `shadowed`, `resolved_tags`). When `model` is omitted, returns the unfitted composition + trace (`model: null`, `messages_payload: null`); when `model` is given, statically filters unsupported capabilities **without loading an unloaded model** and populates `messages_payload` + `dropped`. |
 | `GET /v1/presets/{id_or_key}/resolve[?model=<id>]` | Convenience single-preset resolver (`id` first, fallback `external_key`; optional `model`, `system`, `system_override`, and `inline_media` query params), including recursive recipe expansion, returning the same response shape without loading the model |
-| `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, `POST /v1/presets/{id}/snapshot/load` | List, save, delete, and preload managed disk prefix snapshots for a preset's system prompt on the currently loaded MLX model (`409` if the target model is not loaded) |
+| `GET /v1/presets/snapshots`, `POST/DELETE /v1/presets/{id}/snapshot`, `POST /v1/presets/{id}/snapshot/load` | List, save, delete, and preload managed disk prefix snapshots for a preset's system prompt on the currently loaded MLX model (`409` if the target model is not loaded, prompt changed, or `heylook_prefix_snapshot_v1` checkpoint/tokenizer/template/adapter identity mismatches) |
 
 **Model administration** (admin; `api_contract.md` "Admin models"):
 
@@ -1066,7 +1070,7 @@ retired in v2.0.364.)
 | `GET/PUT /v1/admin/models/scan-config` | The folders models are discovered from |
 | `POST /v1/admin/models/{id}/fit` | Will it fit memory, with optional candidate edits |
 | `GET /v1/admin/models/{id}/status` | Loaded state, memory, context use, requests active and queued |
-| `POST /v1/admin/models/{id}/prefix-snapshot` | Export the most recently cached prefix from a loaded MLX model to a `heylook_prefix_snapshot_v1` `.safetensors` file (never loads an idle model: 409) |
+| `POST /v1/admin/models/{id}/prefix-snapshot` | Export the most recently cached prefix from a loaded MLX model to a `heylook_prefix_snapshot_v1` `.safetensors` file with fail-closed checkpoint/tokenizer/template/adapter identity hashes (never loads an idle model: 409) |
 | `POST /v1/admin/models/{id}/unload` | Unload (409 while it is generating) |
 | `POST /v1/admin/models/{id}/reload` | Unload then load(+warm) as one operation; JSON body `{ctx_size, flash_attn}` |
 | `GET/PUT/DELETE /v1/admin/models/{id}/chat-template` | Read, override or reset the chat template in force |

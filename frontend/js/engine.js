@@ -161,6 +161,12 @@ function thinkingRows(thinking) {
     rows.push(factRow('depth', 'none', 'derived',
       `${from}: no depth levels${thinking.switch ? ', so thinking is on or off only' : ''}.`));
   }
+  if (thinking.budget && typeof thinking.budget === 'object') {
+    const enforced = thinking.budget.enforced;
+    const val = enforced === true ? 'enforced' : enforced === false ? 'unsupported' : 'unknown';
+    rows.push(factRow('budget', val, enforced == null ? 'unknown' : 'derived',
+      thinking.budget.reason || (enforced === true ? 'thinking_budget_tokens is enforced by the engine' : '')));
+  }
   return rows;
 }
 

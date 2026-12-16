@@ -18,6 +18,7 @@
 
 import { createEl, armedConfirm, wireDialogLightDismiss } from './utils.js';
 import { api } from './api.js';
+import { readFact } from './engine.js';
 import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
 import { paramValuesEqual, PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
@@ -411,8 +412,11 @@ export function createPresetBar(ctx, {
       const fullRow = activeModelId ? (ctx?.server?.modelsById?.get(activeModelId) ?? null) : null;
       const isMlxModel = fullRow?.engine?.runtime?.value === 'mlx-vlm'
         || (fullRow?.provider ?? activeModel?.provider) === 'mlx';
-      const trimmable = (fullRow?.engine?.cache?.trimmable ?? activeModel?.engine?.cache?.trimmable) !== false;
-      const canPreload = isMlxModel && ((res.system_segments?.length ?? 0) <= 1 || trimmable);
+      const reuseMode = readFact(fullRow?.engine?.cache?.reuse_mode)
+        ?? readFact(activeModel?.engine?.cache?.reuse_mode);
+      const canCache = reuseMode !== 'uncached';
+      const trimmable = reuseMode !== 'cow_prefix_recurrent' && reuseMode !== 'uncached';
+      const canPreload = isMlxModel && canCache && ((res.system_segments?.length ?? 0) <= 1 || trimmable);
       if (activeModelId && canPreload && applyPrompt && leadingId) {
         api.loadPresetSnapshot(leadingId, { model_id: activeModelId }).catch(() => {});
       }

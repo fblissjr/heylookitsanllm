@@ -75,12 +75,8 @@ def create_mlx_module_mocks() -> dict:
     mock_mlx_vlm.utils = MagicMock()
     mock_mlx_vlm.generate = MagicMock()
     mock_mlx_vlm.generate.common = MagicMock()
-    mock_mlx_vlm.stream_generate = MagicMock()
     mock_mlx_vlm.prompt_utils = MagicMock()
     mock_mlx_vlm.prompt_utils.apply_chat_template = MagicMock(return_value="formatted prompt")
-    mock_mlx_vlm.sample_utils = MagicMock()
-    mock_mlx_vlm.sample_utils.make_sampler = MagicMock()
-    mock_mlx_vlm.sample_utils.make_logits_processors = MagicMock(return_value=[])
 
     mock_pil = MagicMock()
     mock_transformers = MagicMock()
@@ -96,7 +92,6 @@ def create_mlx_module_mocks() -> dict:
         "mlx_vlm.generate": mock_mlx_vlm.generate,
         "mlx_vlm.generate.common": mock_mlx_vlm.generate.common,
         "mlx_vlm.prompt_utils": mock_mlx_vlm.prompt_utils,
-        "mlx_vlm.sample_utils": mock_mlx_vlm.sample_utils,
         # PIL
         "PIL": mock_pil,
         "PIL.Image": mock_pil.Image,
@@ -128,16 +123,6 @@ def create_mock_vlm_model():
     return model
 
 
-def create_mock_tokenizer():
-    """Create a mock tokenizer with apply_chat_template, encode, decode."""
-    tokenizer = MagicMock()
-    tokenizer.apply_chat_template.return_value = "formatted prompt"
-    tokenizer.encode.return_value = [1, 2, 3, 4]
-    tokenizer.decode.return_value = "decoded text"
-    tokenizer.eos_token_id = 0
-    return tokenizer
-
-
 def create_mock_processor():
     """Create a mock VLM processor mirroring mlx-vlm's processor shape.
 
@@ -152,7 +137,15 @@ def create_mock_processor():
     """
     processor = MagicMock()
     del processor._tokenizer  # match real processors: no private _tokenizer attr
-    processor.tokenizer = create_mock_tokenizer()
+    tok = MagicMock()
+    tok.encode.return_value = [1, 2, 3, 4, 5]
+    tok.decode.return_value = "mock decoded text"
+    tok.eos_token_id = 2
+    tok.eos_token = "</s>"
+    tok.bos_token = "<s>"
+    tok.apply_chat_template.return_value = "User: hello\nAssistant:"
+    tok.detokenizer = MagicMock()
+    processor.tokenizer = tok
     return processor
 
 

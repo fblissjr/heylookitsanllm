@@ -617,7 +617,7 @@ slot, was removed with LLM activation steering in v2.0.403.)
   `ram_budget_mib` is `unknown` until load and then `observed` from `_auto_cache_ram_mb()`,
   which sizes `-cram` up to 32768 MiB from live working-set headroom; `checkpoint_min_spacing`
   auto-resolves to 256 on recurrent and sliding-window models). MLX (v2.0.86, mlx-vlm's prefix cache):
-  `reuse`, `reuse_mode` (`cow_prefix`, `cow_prefix_recurrent`, or `none` when a model uses an unsupported cache class),
+  `reuse`, `reuse_mode` (`cow_prefix`, `cow_prefix_recurrent`, or `uncached` when a model uses an unsupported cache class),
   `image_reuse` (true when `PrefixCacheStore` is active), `checkpoint_interval`,
   `checkpoint_captures` (near-end, coarse interior, and system-prompt snapshots one request
   takes), `checkpoint_entries` (snapshots kept across requests,

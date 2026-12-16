@@ -278,6 +278,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     delete src.enable_thinking;
   }
 
+  const INT_KEYS = new Set(['max_tokens', 'top_k', 'repetition_context_size', 'seed']);
   for (const key of [
     'temperature', 'max_tokens', 'top_p', 'top_k', 'min_p',
     'repetition_penalty', 'repetition_context_size', 'presence_penalty', 'seed',
@@ -285,7 +286,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     const raw = src[key];
     if (raw === null || raw === undefined || raw === '') continue;
     const meta = PARAM_META[key];
-    const parsed = meta?.type === 'int' ? Math.floor(Number(raw)) : Number(raw);
+    const parsed = INT_KEYS.has(key) ? Math.floor(Number(raw)) : Number(raw);
     if (!Number.isFinite(parsed)) continue;
     if (key === 'seed') {
       if (parsed >= (meta?.min ?? 0) && parsed <= (meta?.max ?? 4294967294)) {
@@ -305,9 +306,9 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     if (raw === null || raw === undefined || raw === '') continue;
     const meta = PARAM_META[contrastKey];
     const val = clamp(Number(raw), meta?.min ?? 0.0, meta?.max ?? 2.0);
-    if (val <= 0) continue;
+    if (!Number.isFinite(val) || val < 0) continue;
     if (hasCaps && !caps.has(contrastKey)) {
-      warnings.push(`Dropped ${contrastKey} (not supported by ${modelRow.id}).`);
+      if (val > 0) warnings.push(`Dropped ${contrastKey} (not supported by ${modelRow.id}).`);
     } else {
       out[contrastKey] = val;
     }
@@ -354,6 +355,18 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
             type: 'enabled',
             budget_tokens: budget,
           };
+        }
+      }
+      if (
+        typeof src.thinking_loop_guard === 'string' &&
+        ['off', 'standard', 'strict'].includes(src.thinking_loop_guard)
+      ) {
+        if (hasCaps && !caps.has('thinking_loop_guard')) {
+          if (src.thinking_loop_guard !== 'off') {
+            warnings.push(`Dropped thinking_loop_guard (not supported by ${modelRow.id}).`);
+          }
+        } else {
+          out.thinking_loop_guard = src.thinking_loop_guard;
         }
       }
     }
@@ -445,11 +458,13 @@ export function compileMessagesRequest(
   const combinedVisualNote = [visualNote, focusNote].filter(Boolean).join(' ');
 
   const mergedRawParams = { ...baseParams, ...(armOverride.params || {}) };
+  const offDepth = rowThinking(modelRow)?.depth?.off ?? null;
+  const effStr = typeof mergedRawParams.reasoning_effort === 'string' ? mergedRawParams.reasoning_effort.trim() : '';
   const explicitThinking =
     mergedRawParams.thinking === true ||
     mergedRawParams.enable_thinking === true ||
     (mergedRawParams.thinking && typeof mergedRawParams.thinking === 'object' && mergedRawParams.thinking.type === 'enabled') ||
-    Boolean(mergedRawParams.reasoning_effort) ||
+    (Boolean(effStr) && effStr !== offDepth) ||
     (mergedRawParams.thinking_budget_tokens !== null &&
       mergedRawParams.thinking_budget_tokens !== undefined &&
       mergedRawParams.thinking_budget_tokens !== '');

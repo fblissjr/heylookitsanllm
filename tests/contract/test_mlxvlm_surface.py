@@ -562,3 +562,30 @@ class TestVideoWindowHooks:
         assert "video_metadata" in inspect.signature(P.preprocess).parameters
         source = inspect.getsource(P.preprocess)
         assert "do_sample_frames" in source and "Set `do_sample_frames=False`" in source
+
+
+@pytest.mark.contract
+class TestMlxVlmAdapterSurface:
+    """Every lazy resolver in providers/common/mlx_vlm_adapter.py resolves against real mlx_vlm."""
+
+    def test_adapter_resolvers_and_callables_resolve(self):
+        from heylook_llm.providers.common import mlx_vlm_adapter
+
+        kv, rot, brot, arr, clist = mlx_vlm_adapter.cache_classes()
+        assert mlx_vlm_adapter.kv_cache_class() is kv
+        assert all(isinstance(c, type) for c in (kv, rot, brot, arr, clist))
+        assert mlx_vlm_adapter.attention_sink_kv_cache_class() is not None
+        assert isinstance(mlx_vlm_adapter.model_remapping(), dict)
+        assert isinstance(mlx_vlm_adapter.drafter_kind_by_model_type(), dict)
+        assert isinstance(mlx_vlm_adapter.language_model_output_class(), type)
+        assert isinstance(mlx_vlm_adapter.embedding_gemma2_processor_class(), type)
+        assert hasattr(mlx_vlm_adapter.mtp_module(), "_mtp_next_block_size")
+        assert mlx_vlm_adapter.diffusion_generation_stream() is not None
+        assert callable(mlx_vlm_adapter.load_model_and_processor)
+        assert callable(mlx_vlm_adapter.prepare_inputs)
+        assert callable(mlx_vlm_adapter.apply_chat_template)
+        assert callable(mlx_vlm_adapter.stream_diffusion_generate)
+        assert callable(mlx_vlm_adapter.load_tool_module)
+        assert callable(mlx_vlm_adapter.process_tool_calls)
+        assert callable(mlx_vlm_adapter.start_speculative_cache)
+        assert callable(mlx_vlm_adapter.verify_forward)

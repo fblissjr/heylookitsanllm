@@ -35,8 +35,8 @@ function modelHasCapability(row, cap) {
   if (caps.includes(cap)) return true;
   if (cap === 'chat') return !row.engine?.embedding && !row.engine?.audio;
   if (cap === 'embedding') return Boolean(row.engine?.embedding);
-  if (cap === 'tts') return Boolean(row.engine?.tts || row.engine?.audio?.task === 'tts' || row.engine?.audio?.tts);
-  if (cap === 'stt') return Boolean(row.engine?.stt || row.engine?.audio?.task === 'stt' || row.engine?.audio?.stt);
+  if (cap === 'tts') return Boolean(row.engine?.tts || row.engine?.audio?.kind === 'tts' || row.engine?.audio?.tts);
+  if (cap === 'stt') return Boolean(row.engine?.stt || row.engine?.audio?.kind === 'stt' || row.engine?.audio?.stt);
   return false;
 }
 

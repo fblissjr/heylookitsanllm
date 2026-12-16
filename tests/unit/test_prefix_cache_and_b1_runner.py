@@ -2963,3 +2963,249 @@ def test_b1_runner_mid_prefill_abort_preserves_completed_chunks(with_recurrent):
 
 
 
+
+
+@pytest.mark.unit
+def test_speculative_session_block_size_one_plain_decode_keeps_stateful_drafter_aligned():
+    """When block_size=1, SpeculativeSession runs 0 drafts cleanly and keeps both
+    target and stateful drafter caches aligned for subsequent rounds."""
+    from heylook_llm.providers.common.speculative_session import (
+        SpeculativeSession,
+        StatefulDrafterPrefiller,
+        _SessionSamplerProxy,
+    )
+
+    outer, drafter = _make_toy_stateful_mtp_pair(vocab_size=32, hidden_dim=8)
+    lm = outer.language_model
+    prompt = [1, 2, 3, 4]
+    prompt_ids = mx.array([prompt], dtype=mx.int32)
+    cache = lm.make_cache()
+    out = lm(prompt_ids, cache=cache, return_hidden=True)
+    first_tok = 10
+
+    prefiller = StatefulDrafterPrefiller(
+        outer,
+        drafter,
+        token_dtype=mx.int32,
+        greedy=True,
+        proxy_sampler=_SessionSamplerProxy(None, greedy=True),
+        cached_len=0,
+    )
+    prefiller.feed_chunk(prompt_ids, out.hidden_states[-1])
+
+    session = SpeculativeSession(
+        outer,
+        drafter,
+        cache,
+        out.hidden_states[-1],
+        first_tok,
+        4,
+        None,
+        mx.int32,
+        True,
+        prompt_tokens=prompt_ids,
+        prefiller=prefiller,
+    )
+    session.block_size = 1
+    session.configured_block_size = 1
+    lm.planned_targets = [[11]]
+    res1 = session.step(16, 1, stop_tokens={31})
+    assert res1.drafted_count == 0
+    assert res1.accepted_count == 0
+    assert res1.emitted_tokens == [11]
+    assert res1.committed_tokens == [first_tok]
+    assert session.position == len(prompt) + 1
+    assert cache[0].offset == len(prompt) + 1
+    assert session.draft._cache[0].offset == len(prompt) + 1
+
+    session.block_size = 3
+    session.configured_block_size = 3
+    session.draft.planned_drafts = [[12, 13]]
+    lm.planned_targets = [[12, 13, 14]]
+    res2 = session.step(15, 2, stop_tokens={31})
+    assert res2.drafted_count == 2
+    assert res2.accepted_count == 2
+    assert res2.emitted_tokens == [12, 13, 14]
+    assert session.position == len(prompt) + 4
+    assert cache[0].offset == len(prompt) + 4
+    assert session.draft._cache[0].offset == len(prompt) + 4
+
+
+@pytest.mark.unit
+def test_attention_sink_kv_cache_bounded_and_unbounded_partial_prefix_trim():
+    """Bounded AttentionSinkKVCache trims partial prefixes when offset <= max_size,
+    refuses partial matches once evicted (offset > max_size), and unbounded trims freely."""
+    from mlx_vlm.models.cache import AttentionSinkKVCache
+
+    store = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
+
+    # 1. Bounded, offset=6 <= max_size=8 -> partial prefix of 4 trims K/V to 4
+    c_bounded_fit = AttentionSinkKVCache(max_size=8)
+    k6 = mx.arange(1 * 2 * 6 * 4, dtype=mx.float32).reshape(1, 2, 6, 4)
+    v6 = k6 + 100.0
+    c_bounded_fit.update_and_fetch(k6, v6)
+    mx.eval(c_bounded_fit.state)
+    toks6 = [10, 11, 12, 13, 14, 15]
+    assert store.store(toks6, [c_bounded_fit]) is True
+    hit4 = store.lookup_full([10, 11, 12, 13, 99, 98])
+    assert hit4.matched_tokens == 4
+    assert hit4.layers is not None
+    assert hit4.layers[0].offset == 4
+    assert tuple(hit4.layers[0].state[0].shape) == (1, 2, 4, 4)
+    assert mx.array_equal(hit4.layers[0].state[0], k6[..., :4, :]).item()
+
+    # 2. Bounded, offset=12 > max_size=8 -> partial query misses, exact query hits
+    store2 = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
+    c_evicted = AttentionSinkKVCache(max_size=8)
+    k12 = mx.zeros((1, 2, 12, 4), dtype=mx.float32)
+    c_evicted.update_and_fetch(k12, k12)
+    mx.eval(c_evicted.state)
+    toks12 = list(range(100, 112))
+    assert store2.store(toks12, [c_evicted]) is True
+    assert store2.lookup_full(toks12[:10] + [999, 998]).matched_tokens == 0
+    hit12 = store2.lookup_full(toks12 + [999])
+    assert hit12.matched_tokens == 12
+    assert hit12.layers is not None and hit12.layers[0].offset == 12
+
+    # 3. Unbounded (max_size=None) -> partial prefix of 6 trims K/V from 10 to 6
+    store3 = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
+    c_unbounded = AttentionSinkKVCache(max_size=None)
+    k10 = mx.ones((1, 2, 10, 4), dtype=mx.float32)
+    c_unbounded.update_and_fetch(k10, k10)
+    mx.eval(c_unbounded.state)
+    toks10 = list(range(200, 210))
+    assert store3.store(toks10, [c_unbounded]) is True
+    hit6 = store3.lookup_full(toks10[:6] + [888, 887])
+    assert hit6.matched_tokens == 6
+    assert hit6.layers is not None
+    assert hit6.layers[0].offset == 6
+    assert tuple(hit6.layers[0].state[0].shape) == (1, 2, 6, 4)
+
+
+@pytest.mark.unit
+def test_b1_runner_uncached_fallback_and_plain_model_make_cache_synthesis():
+    """b1_runner runs uncached cleanly when cache layout is unsupported or apc_manager is None,
+    and synthesizes KVCache layers when a plain model exposes lm.layers without make_cache()."""
+    from types import SimpleNamespace
+
+    class _DummyDetok:
+        def __init__(self) -> None:
+            self.last_segment = ""
+
+        def reset(self) -> None:
+            self.last_segment = ""
+
+        def add_token(self, tok: int) -> None:
+            self.last_segment = f"t{tok}"
+
+        def finalize(self) -> None:
+            self.last_segment = ""
+
+    class _UnsupportedCache:
+        def __init__(self) -> None:
+            self.offset = 0
+            self.state = []
+
+    class _UnsupportedCacheLM:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(eos_token_id=99)
+
+        def make_cache(self):
+            return [_UnsupportedCache()]
+
+        def __call__(self, inputs=None, inputs_embeds=None, cache=None, **_kw):
+            n = int(inputs_embeds.shape[1]) if inputs_embeds is not None else int(inputs.shape[1])
+            if cache:
+                cache[0].offset += n
+            logits = mx.full((1, n, 16), -10.0)
+            logits[:, :, 5] = 10.0
+            return SimpleNamespace(logits=logits)
+
+    def _dummy_embed(input_ids, pixel_values=None, **_kw):
+        return SimpleNamespace(
+            to_dict=lambda: {"inputs_embeds": mx.zeros((1, int(input_ids.shape[1]), 4), dtype=mx.float32)}
+        )
+
+    model_unsup = SimpleNamespace(
+        language_model=_UnsupportedCacheLM(),
+        config=SimpleNamespace(),
+        get_input_embeddings=_dummy_embed,
+    )
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    apc = PrefixCacheStore(max_entries=4, memory_max_bytes=1 << 20)
+    chunks = list(
+        b1_runner.generate_b1(
+            model=model_unsup,
+            processor=None,
+            apc_manager=apc,
+            input_ids=ids,
+            raw_inputs={"input_ids": ids},
+            sampler=None,
+            processors=[],
+            stop_tokens=(),
+            max_tokens=2,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert [c.token for c in chunks if c.token is not None] == [5, 5]
+    cache_rep = next(c.cache for c in chunks if c.cache is not None)
+    assert cache_rep.cached_tokens == 0
+
+    # Plain model without make_cache(): synthesizes KVCache from len(lm.layers) and reuses on turn 2
+    class _PlainLMNoMakeCache:
+        def __init__(self) -> None:
+            self.layers = [object(), object()]
+            self.config = SimpleNamespace(eos_token_id=99)
+
+        def __call__(self, inputs=None, inputs_embeds=None, cache=None, **_kw):
+            n = int(inputs_embeds.shape[1]) if inputs_embeds is not None else int(inputs.shape[1])
+            assert cache is not None and len(cache) == 2
+            for c in cache:
+                c.update_and_fetch(mx.zeros((1, 2, n, 4)), mx.zeros((1, 2, n, 4)))
+            logits = mx.full((1, n, 16), -10.0)
+            logits[:, :, 7] = 10.0
+            return SimpleNamespace(logits=logits)
+
+    model_plain = SimpleNamespace(
+        language_model=_PlainLMNoMakeCache(),
+        config=SimpleNamespace(),
+        get_input_embeddings=_dummy_embed,
+    )
+    apc_plain = PrefixCacheStore(max_entries=4, memory_max_bytes=1 << 20)
+    c1 = list(
+        b1_runner.generate_b1(
+            model=model_plain,
+            processor=None,
+            apc_manager=apc_plain,
+            input_ids=ids,
+            raw_inputs={"input_ids": ids},
+            sampler=None,
+            processors=[],
+            stop_tokens=(),
+            max_tokens=2,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    assert [c.token for c in c1 if c.token is not None] == [7, 7]
+
+    ids2 = mx.array([[1, 2, 3, 4, 7, 8]], dtype=mx.int32)
+    c2 = list(
+        b1_runner.generate_b1(
+            model=model_plain,
+            processor=None,
+            apc_manager=apc_plain,
+            input_ids=ids2,
+            raw_inputs={"input_ids": ids2},
+            sampler=None,
+            processors=[],
+            stop_tokens=(),
+            max_tokens=1,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    rep2 = next(c.cache for c in c2 if c.cache is not None)
+    assert rep2.outcome == "reused"
+    assert rep2.cached_tokens >= 4

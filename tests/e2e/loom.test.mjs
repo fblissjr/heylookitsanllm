@@ -245,6 +245,37 @@ test('substrates: compileMessagesRequest builds deterministic multimodal prefill
   assert.equal(voiceReq.body.messages[1].content.endsWith('\n@skeptic: '), true);
 });
 
+test('substrates: sanitizeParamsForModel preserves thinking_loop_guard, zero contrast override, and floors ints', () => {
+  const mlxRow = {
+    id: 'Qwen4-35B-A3B-MLX-8bit',
+    provider: 'mlx',
+    capabilities: ['chat', 'thinking', 'thinking_budget', 'thinking_loop_guard', 'layer_contrast'],
+  };
+  const { params, warnings } = sanitizeParamsForModel(
+    {
+      max_tokens: 128.9,
+      top_k: 40.7,
+      seed: 42.3,
+      layer_contrast: 0,
+      thinking: true,
+      thinking_loop_guard: 'standard',
+    },
+    mlxRow,
+  );
+  assert.equal(warnings.length, 0);
+  assert.equal(params.max_tokens, 128);
+  assert.equal(params.top_k, 40);
+  assert.equal(params.seed, 42);
+  assert.equal(params.layer_contrast, 0);
+  assert.equal(params.thinking_loop_guard, 'standard');
+
+  // Unsupported model drops thinking_loop_guard with warning
+  const ggufRow = { id: 'gguf-m', provider: 'gguf', capabilities: ['chat', 'thinking'] };
+  const dropped = sanitizeParamsForModel({ thinking: true, thinking_loop_guard: 'strict' }, ggufRow);
+  assert.equal('thinking_loop_guard' in dropped.params, false);
+  assert.equal(dropped.warnings.length, 1);
+});
+
 test('runner: normalizeUsage reads nested build_performance cache contract', () => {
   const norm = normalizeUsage(
     { input_tokens: 200, output_tokens: 48 },

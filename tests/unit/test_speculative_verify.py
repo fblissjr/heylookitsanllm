@@ -239,3 +239,87 @@ def test_dflash_session_seeded_draft_and_penalty_walk(monkeypatch):
         0,
         [1],
     )
+
+
+@pytest.mark.unit
+def test_block_verify_dense_and_sparse_match_target_distribution_and_beat_leviathan():
+    """Monte Carlo exactness proof for Sun et al. Algorithm 2 (arXiv:2403.10444)."""
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common.samplers import (
+        SparseDraftProbs,
+        block_verify_dense,
+        block_verify_sparse,
+        leviathan_verify_sparse,
+    )
+
+    p = mx.array(
+        [
+            [0.40, 0.30, 0.20, 0.10],
+            [0.10, 0.70, 0.10, 0.10],
+            [0.25, 0.25, 0.25, 0.25],
+        ],
+        dtype=mx.float32,
+    )
+    q = mx.array(
+        [
+            [0.70, 0.10, 0.10, 0.10],
+            [0.60, 0.20, 0.10, 0.10],
+        ],
+        dtype=mx.float32,
+    )
+    all_idx = mx.broadcast_to(mx.arange(4, dtype=mx.int32)[None, :], (3, 4))
+    q_sparse = SparseDraftProbs(all_idx[:2], q, 4)
+
+    log_q = mx.log(q)
+    n_trials = 6000
+    mx.random.seed(20261212)
+
+    dense_counts_t0 = [0, 0, 0, 0]
+    dense_counts_t1_given_t0_0 = [0, 0, 0, 0]
+    dense_acc_total = 0
+    sparse_acc_total = 0
+    lev_acc_total = 0
+
+    d0_all = mx.random.categorical(mx.broadcast_to(log_q[0:1], (n_trials, 4)))
+    d1_all = mx.random.categorical(mx.broadcast_to(log_q[1:2], (n_trials, 4)))
+    mx.eval(d0_all, d1_all)
+    d0_list = d0_all.tolist()
+    d1_list = d1_all.tolist()
+
+    m = 2000
+    for i in range(m):
+        prop = mx.array([d0_list[i], d1_list[i]], dtype=mx.int32)
+        acc, bonus = block_verify_dense(prop, p, q)
+        acc_s, bonus_s = block_verify_sparse(prop, all_idx, p, q_sparse)
+        acc_l, _ = leviathan_verify_sparse(prop, all_idx, p, q_sparse)
+        mx.eval(acc, bonus, acc_s, bonus_s, acc_l)
+
+        a_d = int(acc.item())
+        b_d = int(bonus.item())
+        dense_acc_total += a_d
+        sparse_acc_total += int(acc_s.item())
+        lev_acc_total += int(acc_l.item())
+
+        tok0 = d0_list[i] if a_d >= 1 else b_d
+        dense_counts_t0[tok0] += 1
+        if a_d >= 1 and tok0 == 0:
+            tok1 = d1_list[i] if a_d >= 2 else b_d
+            dense_counts_t1_given_t0_0[tok1] += 1
+
+    expected_p0 = [0.40, 0.30, 0.20, 0.10]
+    for tok, exp in enumerate(expected_p0):
+        obs = dense_counts_t0[tok] / m
+        assert abs(obs - exp) < 0.04, f"t0={tok}: obs={obs:.3f} vs exp={exp:.3f}"
+
+    tot_t0_0 = sum(dense_counts_t1_given_t0_0)
+    assert tot_t0_0 == dense_counts_t0[0] and tot_t0_0 > 500
+    expected_p1 = [0.10, 0.70, 0.10, 0.10]
+    for tok, exp in enumerate(expected_p1):
+        obs = dense_counts_t1_given_t0_0[tok] / tot_t0_0
+        assert abs(obs - exp) < 0.05, f"t1|t0=0 tok={tok}: obs={obs:.3f} vs exp={exp:.3f}"
+
+    mean_dense = dense_acc_total / m
+    mean_sparse = sparse_acc_total / m
+    mean_lev = lev_acc_total / m
+    assert mean_dense > mean_lev + 0.03
+    assert abs(mean_dense - mean_sparse) < 0.06

@@ -487,7 +487,7 @@ function buildCacheTable(rows) {
 
 // Token-weighted ratios, each shown only when the range reported it: an
 // all "--" column is noise. The two draft rates are different quantities
-// (accepted out of drafted, gguf only; out of emitted, both engines).
+// (accepted out of drafted, GGUF and MLX b1_runner; out of emitted, both engines).
 const TREND_RATIOS = [
   ['cache_share', 'Cache'],
   ['draft_acceptance', 'Draft acc'],

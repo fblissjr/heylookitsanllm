@@ -272,6 +272,7 @@ def test_reasoning_content_survives_mlx_vlms_message_rebuild():
     Driven through the REAL mlx-vlm rebuild with a recording tokenizer."""
     import pytest
 
+    pytest.importorskip("mlx_vlm.prompt_utils")
     from heylook_llm.providers.mlx_provider import vlm_apply_chat_template
 
     config = {"model_type": "gemma4"}
@@ -282,14 +283,11 @@ def test_reasoning_content_survives_mlx_vlms_message_rebuild():
             seen["messages"] = messages
             return "rendered"
 
-    try:
-        vlm_apply_chat_template(
-            Recorder(), config,
-            [{"role": "user", "content": "hi"},
-             {"role": "assistant", "content": "partial", "reasoning_content": "THOUGHT"}],
-            enable_thinking=True, continue_final_message=True)
-    except Exception as e:  # a missing mlx-vlm model registry entry, say
-        pytest.skip(f"mlx-vlm could not rebuild gemma4 messages here: {e}")
+    vlm_apply_chat_template(
+        Recorder(), config,
+        [{"role": "user", "content": "hi"},
+         {"role": "assistant", "content": "partial", "reasoning_content": "THOUGHT"}],
+        enable_thinking=True, continue_final_message=True)
     assert seen["messages"][-1].get("reasoning_content") == "THOUGHT"
 
 

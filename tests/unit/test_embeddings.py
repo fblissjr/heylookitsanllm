@@ -520,3 +520,45 @@ def test_video_windows_content_mode_skips_zero_decoded_frames():
     )
     assert windows == []
     assert tokens == 0
+
+
+def test_audio_windows_load_audio_real_stereo_resampling_and_empty_error(tmp_path):
+    """Real audio_windows._load_audio folds stereo to mono float32, resamples 48 kHz -> 16 kHz,
+    and raises ValueError on empty audio."""
+    import wave
+    import numpy as np
+    from heylook_llm.providers.audio_windows import _load_audio
+
+    # 1. 2D stereo ndarray -> 1D float32 mono mean
+    stereo = np.stack([np.full(160, 0.2, dtype=np.float32), np.full(160, 0.6, dtype=np.float32)], axis=1)
+    mono = _load_audio(stereo, sr=16_000)
+    assert mono.ndim == 1 and mono.dtype == np.float32 and len(mono) == 160
+    assert np.allclose(mono, 0.4, atol=1e-5)
+
+    # 2. Real 48 kHz stereo PCM16 WAV resampled to 16 kHz mono float32
+    wav_48k = tmp_path / "tone_48k_stereo.wav"
+    sr_in = 48_000
+    n_frames = sr_in // 4  # 0.25s -> ~4000 samples at 16 kHz
+    t = np.linspace(0.0, 0.25, n_frames, endpoint=False, dtype=np.float32)
+    sig = (0.25 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+    pcm = np.stack([sig, sig], axis=1)
+    with wave.open(str(wav_48k), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr_in)
+        wf.writeframes(pcm.tobytes())
+
+    loaded = _load_audio(str(wav_48k), sr=16_000)
+    assert loaded.ndim == 1 and loaded.dtype == np.float32
+    assert np.all(np.isfinite(loaded))
+    assert abs(len(loaded) - 4_000) <= 32
+
+    # 3. Empty 0-frame WAV raises ValueError
+    empty_wav = tmp_path / "empty.wav"
+    with wave.open(str(empty_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16_000)
+        wf.writeframes(b"")
+    with pytest.raises(ValueError):
+        _load_audio(str(empty_wav), sr=16_000)

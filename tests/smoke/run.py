@@ -850,19 +850,16 @@ def cache_reuse_checks(server, r, arm, model_id, caps):
         r.fail(f"{arm}: an image conversation reuses its history", f"turns answered {st_1}, {st_2}")
     else:
         judge(f"{arm}: an image conversation reuses its history", i1, i2)
-    # A turn that ADDS an image. On MLX, mlx-vlm's prefix cache keys a
-    # request's images as ONE hash, so a new image changes every key and
-    # the turn re-prefills; the engine reports it as cause `new_image_set`
-    # (owner decision 2026-09-23: accepted, recorded in
-    # internal/claude/w10/apc_new_image_turns.md). gguf reuses here.
+    # A turn that ADDS an image: b1_runner's prefix-scoped media salt reuses
+    # earlier text/pinned-image prefixes on supported cache layouts (and gguf
+    # reuses too). Only an uncached model layout may legitimately miss here.
     st_3, i3 = ask(history + [{"role": "user", "content": [
         {"type": "text", "text": "And this one?"}, image(_png(48, 48))]}])
     name = f"{arm}: a new-image turn reuses the history"
     if st_3 != 200:
         r.fail(name, f"answered {st_3}")
-    elif (((i3 or {}).get("performance") or {}).get("cache") or {}).get("cause") == "new_image_set":
-        r.skip(name, "known gap (new_image_set): the MLX prefix cache keys a request's "
-                     "images as one hash, so a turn that adds an image re-prefills")
+    elif (((i3 or {}).get("performance") or {}).get("cache") or {}).get("cause") == "unsupported_cache":
+        r.skip(name, "model uses an uncached layout")
     else:
         judge(name, i1, i3)
 

@@ -493,3 +493,27 @@ class TestResolveEffectiveSamplingTrace:
             d["key"] == "thinking_budget_tokens" and d["reason"] == "thinking_disabled"
             for d in mlx_report.dropped
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "token_lists, penalty",
+    [
+        pytest.param([[1, 5, 10, 5, 20, 1]], 1.5, id="penalty_lowers_seen_token_logits"),
+        pytest.param([list(range(n)) for n in (5, 10, 50, 100)], 1.0, id="varying_batch_sizes"),
+    ],
+)
+def test_presence_penalty_seen_ids_drop_by_exactly_penalty(token_lists, penalty):
+    """Subtract (not assign) on nonzero random-normal 1-D logits across varying lengths."""
+    from heylook_llm.providers.common.samplers import make_presence_penalty_processor
+
+    processor = make_presence_penalty_processor(penalty)
+    for toks in token_lists:
+        logits = mx.random.normal((32000,))
+        result = processor(mx.array(toks, dtype=mx.int32), mx.array(logits))
+        mx.synchronize()
+        assert result.shape == logits.shape
+        seen = mx.array(sorted(set(toks)), dtype=mx.int32)
+        assert mx.max(mx.abs(result[seen] - logits[seen] + penalty)).item() < 1e-5
+        unseen = max(toks) + 1
+        assert abs((result[unseen] - logits[unseen]).item()) < 1e-6

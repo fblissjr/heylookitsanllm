@@ -519,3 +519,50 @@ class TestDFlashSessionAndSlidingMask:
         assert p._draft is None
         assert drafter2.embed_tokens is None and drafter2.lm_head is None
         assert not hasattr(lm, "_heylook_verify_dflash")
+
+
+@pytest.mark.unit
+def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
+    """dflash_b1_supported rejects targets lacking rollback_speculative_cache or d2t drafters,
+    and MLXProvider._load_drafter fails closed with drafter_skipped on unsupported drafters."""
+    from types import SimpleNamespace
+    from heylook_llm.providers.common import dflash_runtime, mlx_vlm_adapter
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    good_lm = SimpleNamespace(rollback_speculative_cache=lambda *a, **k: None)
+    good_model = SimpleNamespace(language_model=good_lm)
+    good_drafter = SimpleNamespace(
+        config=SimpleNamespace(target_layer_ids=[0, 2]),
+        layers=[object()],
+        norm=object(),
+        rope=object(),
+        fc=object(),
+    )
+    assert dflash_runtime.dflash_b1_supported(good_model, good_drafter) is True
+
+    # Target without rollback_speculative_cache -> False
+    no_rollback = SimpleNamespace(language_model=SimpleNamespace())
+    assert dflash_runtime.dflash_b1_supported(no_rollback, good_drafter) is False
+
+    # Reduced-vocab d2t drafter -> False
+    d2t_drafter = SimpleNamespace(**vars(good_drafter), d2t=object())
+    assert dflash_runtime.dflash_b1_supported(good_model, d2t_drafter) is False
+
+    # MLXProvider._load_drafter fails closed on unknown kind and unsupported dflash target
+    monkeypatch.setattr(mlx_vlm_adapter, "validate_drafter_compatibility", lambda *a, **k: None)
+
+    p_unknown = MLXProvider("test-model", {"draft_model_path": "/tmp/fake-eagle"}, verbose=False)
+    p_unknown.model = good_model
+    p_unknown.drafter_skipped = None
+    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (object(), "eagle3"))
+    assert p_unknown._load_drafter() is None
+    assert p_unknown.drafter_skipped and "not supported by b1_runner" in p_unknown.drafter_skipped
+
+    p_dflash = MLXProvider("test-inkling", {"draft_model_path": "/tmp/fake-dflash"}, verbose=False)
+    p_dflash.model = no_rollback
+    p_dflash.drafter_skipped = None
+    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (good_drafter, "dflash"))
+    monkeypatch.setattr(dflash_runtime, "maybe_quantize_dflash_drafter", lambda _d: None)
+    monkeypatch.setattr(dflash_runtime, "bind_dflash_target", lambda *a, **k: None)
+    assert p_dflash._load_drafter() is None
+    assert p_dflash.drafter_skipped and "not supported by b1_runner" in p_dflash.drafter_skipped

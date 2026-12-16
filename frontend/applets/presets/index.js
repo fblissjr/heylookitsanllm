@@ -32,6 +32,7 @@
 import { createApplet } from '../../core/applet.js';
 import { api } from '../../js/api.js';
 import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
+import { readFact } from '../../js/engine.js';
 import { PARAM_META } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
 import { createSystemMediaStrip, systemMediaPreviewSrc } from '../../js/prompt-section.js';
@@ -297,7 +298,13 @@ async function load(ctx) {
       list.push(snap);
       s.snapshotsByPreset.set(snap.preset_id, list);
     }
-    s.loadedMlxModels = adminRows.filter((m) => m.loaded && m.provider === 'mlx');
+    s.loadedMlxModels = adminRows.filter((m) => (
+      m.loaded
+      && m.provider === 'mlx'
+      && !m.engine?.embedding
+      && !m.engine?.audio
+      && readFact(m.engine?.decoding?.mode) !== 'diffusion'
+    ));
     const chatModels = (modelRows ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
     s.chatModelId = s.loadedMlxModels[0]?.id ?? chatModels[0]?.id ?? null;
   } catch (err) {

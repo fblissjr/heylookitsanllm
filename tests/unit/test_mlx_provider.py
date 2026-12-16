@@ -548,29 +548,36 @@ class TestCreateChatCompletion:
         with pytest.raises(InvalidGenerationRequest, match="text-only"):
             list(mock_mlx_provider.create_chat_completion(req))
 
-    def _check_gate_free(provider):
-        # the next queued request can run instead of deadlocking
-        assert provider._gen_gate.busy is False
-        provider.check_capacity()  # no raise
+    @pytest.mark.parametrize("should_raise", [False, True], ids=["normal_completion", "mid_stream_error"])
+    def test_state_is_released_after_the_generation(self, mock_mlx_provider, should_raise):
+        """Whether generation completes normally or raises mid-stream, the generator's
+        finally must release the gate and return active_generations to 0."""
+        from heylook_llm.providers.base import GenerationChunk, GenerationFailed
 
-    @pytest.mark.parametrize("check", [_check_gate_free],
-                             ids=["generation_gate_released_after_error"])
-    def test_state_is_released_after_the_generation(self, mock_mlx_provider, check):
-        """Whether the mocked generation completes or raises, the generator's
-        finally must run: gate released and the active counter back to 0."""
         mock_mlx_provider.model = create_mock_model()
         mock_mlx_provider.processor = create_mock_processor()
-        mock_mlx_provider._compile_strategies()
 
-        req = ChatRequest(
-            messages=[ChatMessage(role="user", content="hi")],
-        )
-        from heylook_llm.providers.base import GenerationFailed
-        try:
-            list(mock_mlx_provider.create_chat_completion(req))
-        except GenerationFailed:
-            pass  # the mock strategy may error; the state must reset either way
-        check(mock_mlx_provider)
+        class _DeterministicStrategy:
+            def generate(self, request, effective_request, model, processor, abort_event=None):
+                assert mock_mlx_provider.active_generations == 1
+                assert mock_mlx_provider._gen_gate.busy is True
+                yield GenerationChunk(text="ok", token=1, finish_reason=None if should_raise else "stop")
+                if should_raise:
+                    raise RuntimeError("boom")
+
+        mock_mlx_provider._strategies = {"text": _DeterministicStrategy()}
+        req = ChatRequest(messages=[ChatMessage(role="user", content="hi")])
+        if should_raise:
+            with pytest.raises(GenerationFailed):
+                list(mock_mlx_provider.create_chat_completion(req))
+        else:
+            chunks = list(mock_mlx_provider.create_chat_completion(req))
+            assert len(chunks) == 1
+            assert chunks[0].text == "ok"
+
+        assert mock_mlx_provider._gen_gate.busy is False
+        assert mock_mlx_provider.active_generations == 0
+        mock_mlx_provider.check_capacity()
 
 
 @pytest.mark.unit
