@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-16, v2.0.474, `main`.
+Last updated: 2026-12-16, v2.0.475, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -26,6 +26,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.475 Add opt-in `HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL` (`mx.async_eval` overlap in `Gemma4AssistantDraftModel.draft_block` for Gemma 4 26B-A4B MoE & 31B Dense MTP drafters) and record `vllm-metal #1576` grouped-GQA NAX SDPA prefill as an upstream `ml-explore/mlx` watch item in `TODO.md` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2454/2454 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.475 |
 | v2.0.474 Route `mlx-vlm` Gated Delta Net kernels through native `mx.fast.gated_delta_update` (`PATCH_NATIVE_GDN` in `qwen3_5_runtime.py`, `HEYLOOK_NATIVE_GDN=off` A/B switch) and clear drafter target refs on `MLXProvider.unload()` (`detach_drafter_target_refs` in `dflash_runtime.py`; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2451/2451 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.474 |
 | v2.0.473 Wire GGUF `--no-chat-input-special` (`v2.0.472` parity), recover tool calls emitted inside unclosed `<think>` blocks (`ToolExitSpec` in `tool_calling.py` + `thinking_parser.py` + `reasoning_parser.py`), and guard quoted inline `<tool_call>` mentions in `ToolCallStreamFilter` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2448/2448 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene clean. | v2.0.473 |
 | v2.0.472 Add MLX `<think>` loop-breaker (`thinking_loop_guard`: `off\|standard\|strict` + `performance.decoding.thinking_loop_broken_at`), fail-closed `heylook_prefix_snapshot_v1` identity hashes (`config_sha256`/`tokenizer_sha256`/`adapter_sha256`/`layer_count`), and literal special-token protection on MLX & `cartridge.py` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2432/2432 passed, 0 skipped** (2 subtests); `node --test tests/e2e/*.test.mjs` **59/59 passed**; `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene clean. | v2.0.472 |

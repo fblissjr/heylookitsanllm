@@ -60,8 +60,16 @@ ENV_8BIT_QMV = "HEYLOOK_8BIT_QMV"
 # module on upstream SwitchGLU, so perf_ab can measure what the kernel buys
 # against a given MLX build (`--arm-env`). Read at bind time (model load).
 ENV_GEMMA4_EXPERTS_T1 = "HEYLOOK_GEMMA4_EXPERTS_T1"
+ENV_GEMMA4_DRAFT_ASYNC_EVAL = "HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL"
 _OFF_WORDS = ("off", "0", "false", "no", "upstream")
+_ON_WORDS = ("on", "1", "true", "yes")
 _experts_t1_off_logged = False
+
+
+def gemma4_draft_async_eval_enabled() -> bool:
+    """True when ``HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL`` opts into per-step ``mx.async_eval``."""
+    mode = (os.environ.get(ENV_GEMMA4_DRAFT_ASYNC_EVAL) or "").strip().lower()
+    return mode in _ON_WORDS
 
 
 def _experts_t1_disabled() -> bool:
@@ -1995,8 +2003,9 @@ def bind_gemma4_drafter(
                 masks = None
                 sliding_window = self.config.text_config.sliding_window
                 kv_valid_len = self._kv_valid_len
+                draft_async_eval = gemma4_draft_async_eval_enabled()
 
-                for _ in range(block_size - 1):
+                for step in range(block_size - 1):
                     tok_embed = self._input_embed(tok) * self._input_embed_scale
                     inputs_embeds = mx.concatenate([tok_embed, h_prev], axis=-1)
                     h = self.pre_projection(inputs_embeds)
@@ -2044,6 +2053,8 @@ def bind_gemma4_drafter(
                             else:
                                 tok = sampler(logits)
                     tokens.append(tok)
+                    if draft_async_eval and step < block_size - 2:
+                        mx.async_eval(tok, h_prev)
 
                 out_toks = mx.concatenate(tokens, axis=1)
                 if q_rows:

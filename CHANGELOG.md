@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.475] - 2026-12-16
+
+Add opt-in `HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL` CPU/GPU overlap for Gemma 4 MTP drafting and record the upstream `ml-explore/mlx` grouped-GQA NAX SDPA prefill watch item (`src/heylook_llm/{__init__,providers/common/gemma4_runtime}.py`, `tests/unit/test_gemma4_runtime.py`, `docs/project/{CURRENT,TODO}.md`).
+- **Opt-in Gemma 4 MTP draft overlap (`providers/common/gemma4_runtime.py`):**
+  - Added `ENV_GEMMA4_DRAFT_ASYNC_EVAL` (`HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL`, default off until certified via `scripts/perf_ab.py`) and `gemma4_draft_async_eval_enabled()`.
+  - When enabled, `_HeylookGemma4DraftModel.draft_block()` schedules `mx.async_eval(tok, h_prev)` on intermediate draft steps (`step < block_size - 2`), overlapping GPU execution of step `k` with CPU graph building of step `k + 1` across both Gemma 4 26B-A4B MoE and Gemma 4 31B Dense MTP drafters without changing token outputs.
+  - Added unit/Metal parity test `test_gemma4_drafter_async_eval_toggle_and_bit_parity` in `tests/unit/test_gemma4_runtime.py`.
+- **Upstream grouped-GQA NAX SDPA watch (`docs/project/TODO.md`):**
+  - Recorded `vllm-metal #1576` (`h4` grouped-GQA NAX SDPA prefill) alongside parked `#3a` as an upstream `ml-explore/mlx` watch item rather than carrying a custom Metal kernel.
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2454 passed, 0 skipped, 0 failed, 2 subtests passed`); `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene (`15/15`) clean.
+
 ## [2.0.474] - 2026-12-16
 
 Route `mlx-vlm` Gated Delta Net kernels through native `mx.fast.gated_delta_update` and clear drafter target references on `MLXProvider.unload()` (`src/heylook_llm/{__init__,providers/{mlx_provider,common/{qwen3_5_runtime,dflash_runtime}}}.py`, `tests/unit/{test_qwen3_5_runtime,test_dflash_runtime}.py`, `docs/project/CURRENT.md`).
