@@ -99,6 +99,8 @@ DEFAULT_SAMPLING = {
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0,
     "enable_thinking": False,
+    "thinking_budget_tokens": None,
+    "reasoning_effort": None,
 }
 FILLER = ("The archive held letters from a lighthouse keeper who wrote every "
           "evening about the weather, the ships, the gulls and the long dark. ")
@@ -358,24 +360,38 @@ def _request(model_id, messages, gen, seed, sampling: dict | None = None):
     from heylook_llm.config import ChatRequest
 
     eff = {**DEFAULT_SAMPLING, **(sampling or {})}
-    return ChatRequest.model_validate({
+    payload = {
         "model": model_id, "messages": messages, "max_tokens": gen,
         "temperature": eff["temperature"], "top_p": eff["top_p"],
         "top_k": eff["top_k"], "min_p": eff["min_p"],
         "presence_penalty": eff["presence_penalty"],
         "repetition_penalty": eff["repetition_penalty"],
-        "enable_thinking": eff["enable_thinking"], "seed": seed})
+        "enable_thinking": eff["enable_thinking"], "seed": seed,
+    }
+    if eff.get("thinking_budget_tokens") is not None:
+        payload["thinking_budget_tokens"] = int(eff["thinking_budget_tokens"])
+    if eff.get("reasoning_effort") is not None:
+        payload["reasoning_effort"] = eff["reasoning_effort"]
+    return ChatRequest.model_validate(payload)
 
 
 def _timed(provider, request) -> dict:
     t0 = time.perf_counter()
     first = last = None
     n, prompt_tokens, cached, text = 0, None, None, ""
+    thinking_chars = 0
+    finish_reason = None
     spec_accepted = spec_drafted = spec_emitted = spec_rounds = None
     spec_accept_hist = None
     for chunk in provider.create_chat_completion(request):
         now = time.perf_counter()
         text += chunk.text or ""
+        thinking_delta = getattr(chunk, "thinking", None)
+        if thinking_delta:
+            thinking_chars += len(thinking_delta)
+        fr = getattr(chunk, "finish_reason", None)
+        if fr is not None:
+            finish_reason = fr
         # The clock runs off the first chunk that CARRIES generated output
         # (text or pre-split thinking), not off `generation_tokens`: gguf
         # reports the count only on its final usage chunk, so keying on it
@@ -425,6 +441,9 @@ def _timed(provider, request) -> dict:
             "spec_draft_accept_rate": spec_draft_rate,
             "spec_tokens_per_round": spec_tpr,
             "spec_accept_hist": spec_accept_hist,
+            "thinking_chars": thinking_chars,
+            "reply_chars": len(text),
+            "finish_reason": finish_reason,
             "wall_s": round(time.perf_counter() - t0, 4), "reply": text}
 
 
@@ -559,7 +578,10 @@ def worker(args) -> None:
                            followup_spec_accept_rate=fu["spec_accept_rate"],
                            followup_spec_draft_accept_rate=fu["spec_draft_accept_rate"],
                            followup_spec_tokens_per_round=fu["spec_tokens_per_round"],
-                           followup_spec_accept_hist=fu["spec_accept_hist"])
+                           followup_spec_accept_hist=fu["spec_accept_hist"],
+                           followup_thinking_chars=fu["thinking_chars"],
+                           followup_reply_chars=fu["reply_chars"],
+                           followup_finish_reason=fu["finish_reason"])
             row.pop("reply", None)
             row.update(workload=name, rep=rep, warmup=rep == 0)
             requests.append(row)
@@ -754,6 +776,8 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
         "presence_penalty": float(args.presence_penalty),
         "repetition_penalty": 1.0,
         "enable_thinking": bool(args.thinking),
+        "thinking_budget_tokens": args.thinking_budget,
+        "reasoning_effort": args.reasoning_effort,
     }
     record = {"model": args.model, "workloads": args.workloads, "reps": args.reps,
               "rounds": args.rounds, "interval": args.interval,
@@ -1101,6 +1125,10 @@ def main() -> None:
     r.add_argument("--presence-penalty", type=float, default=DEFAULT_SAMPLING["presence_penalty"])
     r.add_argument("--thinking", action="store_true",
                    help="enable_thinking=True on every request (default: False)")
+    r.add_argument("--thinking-budget", type=int, default=None,
+                   help="thinking_budget_tokens cap when thinking is enabled (default: uncapped)")
+    r.add_argument("--reasoning-effort", type=str, default=None,
+                   help="reasoning_effort thinking depth in the model's template spelling (default: template default)")
     r.add_argument("--max-tokens", type=int, default=None,
                    help="override workload generation cap (default: per-workload)")
     r.add_argument("--out")

@@ -132,8 +132,13 @@ def inproc_asker():
                                 fresh_tokens, restored_tokens)
 
     def clear():
-        if not on_worker(provider.clear_cache):
-            sys.exit(f"could not clear {a.model}'s prefix cache; a fresh run would not be fresh")
+        import time
+
+        for _ in range(40):
+            if on_worker(provider.clear_cache):
+                return
+            time.sleep(0.05)
+        sys.exit(f"could not clear {a.model}'s prefix cache; a fresh run would not be fresh")
 
     return ask, judge, clear
 

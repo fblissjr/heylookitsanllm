@@ -403,3 +403,41 @@ def test_mlx_build_is_checked_and_a_mid_run_rebuild_contaminates(tmp_path):
     assert any("MLX build changed" in n for n in perf_ab.contamination(record))
     runs[1]["mlx_build"] = {"version": "0.33.0.dev1+a"}
     assert perf_ab.contamination(record) == []
+
+
+@pytest.mark.unit
+def test_request_and_timed_thinking_budget_and_completion_metadata(monkeypatch):
+    from types import SimpleNamespace
+
+    req_default = perf_ab._request("test-model", [{"role": "user", "content": "hi"}], 64, 1, {})
+    assert req_default.thinking_budget_tokens is None
+    assert req_default.reasoning_effort is None
+
+    req_think = perf_ab._request(
+        "test-model",
+        [{"role": "user", "content": "hi"}],
+        512,
+        1,
+        {"enable_thinking": True, "thinking_budget_tokens": 192, "reasoning_effort": "high"},
+    )
+    assert req_think.enable_thinking is True
+    assert req_think.thinking_budget_tokens == 192
+    assert req_think.reasoning_effort == "high"
+
+    clock = iter([30.0, 30.1, 30.2, 30.25])
+    monkeypatch.setattr(perf_ab.time, "perf_counter", lambda: next(clock))
+    chunks = [
+        SimpleNamespace(text="", thinking="step 1", generation_tokens=0, prompt_tokens=10, finish_reason=None),
+        SimpleNamespace(text="Final answer.", thinking=None, generation_tokens=8, prompt_tokens=10, finish_reason="stop"),
+    ]
+
+    class _FakeProvider:
+        def create_chat_completion(self, _req):
+            yield from chunks
+
+    res = perf_ab._timed(_FakeProvider(), req_think)
+    assert res["thinking_chars"] == len("step 1")
+    assert res["reply_chars"] == len("Final answer.")
+    assert res["finish_reason"] == "stop"
+    assert "thinking_chars" not in perf_ab.METRICS
+    assert "reply_chars" not in perf_ab.METRICS

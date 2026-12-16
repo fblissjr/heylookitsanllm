@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.476] - 2026-12-16
+
+Expose native Gated Delta Net bindings in in-process runtime audits, add thinking budget/effort controls and completion metadata to `scripts/perf_ab.py`, and harden `scripts/chain_probe.py` against transient keep-alive gate pulses (`src/heylook_llm/__init__.py`, `scripts/{_inproc,perf_ab,chain_probe}.py`, `tests/unit/{test_mlx_profile,test_perf_ab_verdict}.py`).
+- **Native GDN binding visibility (`scripts/_inproc.py`):**
+  - Extended `collect_runtime_bindings()` to inspect `mlx_vlm.models.qwen3_5.gated_delta` and `mlx_vlm.models.gated_delta` for `PATCH_NATIVE_GDN` patches and record `runtime.native_gdn_enabled` in `root_stamps`, so `perf_ab.py`, `mlx_profile.py`, and `perf_dashboard.py` distinguish `HEYLOOK_NATIVE_GDN=off` vs `on` arms cleanly.
+- **Thinking budget/effort flags & completion metadata (`scripts/perf_ab.py`):**
+  - Added optional `--thinking-budget` and `--reasoning-effort` CLI flags (omitted from `ChatRequest` when unset for full backwards compatibility).
+  - Recorded informational `thinking_chars`, `reply_chars`, and `finish_reason` on request and follow-up rows without altering speed/memory verdicts.
+- **Keep-alive retry on cache clear (`scripts/chain_probe.py`):**
+  - Retries `provider.clear_cache()` up to 2s in 50ms intervals in `inproc_asker().clear()` so a brief `MetalKeepAlive` pulse on `_gen_gate` does not abort the parity probe.
+- **Tests:** Added unit coverage in `tests/unit/test_mlx_profile.py` and `tests/unit/test_perf_ab_verdict.py`; full Metal unit + contract suite and `scripts/syntax_check.py` clean.
+
 ## [2.0.475] - 2026-12-16
 
 Add opt-in `HEYLOOK_GEMMA4_DRAFT_ASYNC_EVAL` CPU/GPU overlap for Gemma 4 MTP drafting and record the upstream `ml-explore/mlx` grouped-GQA NAX SDPA prefill watch item (`src/heylook_llm/{__init__,providers/common/gemma4_runtime}.py`, `tests/unit/test_gemma4_runtime.py`, `docs/project/{CURRENT,TODO}.md`).

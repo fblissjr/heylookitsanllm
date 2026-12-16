@@ -306,19 +306,40 @@ def collect_runtime_bindings(provider) -> dict:
         except Exception:  # noqa: BLE001
             pass
 
-    # Inspect top-level callables in visited model/cache modules + mlx_vlm MTP module.
+    # Inspect top-level callables in visited model/cache modules + mlx_vlm MTP/GDN modules.
     module_names = set(visited_modules)
     if "mlx_vlm.speculative.mtp" in sys.modules:
         module_names.add("mlx_vlm.speculative.mtp")
+    gdn_modules = ("mlx_vlm.models.qwen3_5.gated_delta", "mlx_vlm.models.gated_delta")
+    if model is not None:
+        for gdn_mod in gdn_modules:
+            if gdn_mod in sys.modules:
+                module_names.add(gdn_mod)
     for mod_name in sorted(module_names):
         mod_obj = sys.modules.get(mod_name)
         if mod_obj is None:
             continue
-        short_mod = mod_name.rsplit(".", 1)[-1]
+        if mod_name == "mlx_vlm.models.qwen3_5.gated_delta":
+            short_mod = "qwen3_5.gated_delta"
+        else:
+            short_mod = mod_name.rsplit(".", 1)[-1]
         for attr, val in list(vars(mod_obj).items()):
             tag = getattr(val, "_heylook_patch", None)
             if isinstance(tag, str) and tag:
                 patches.add(f"{short_mod}.{attr}={tag}")
+
+    if model is not None and (
+        any("heylook#native-gated-delta" in p for p in patches)
+        or any(gdn_mod in sys.modules for gdn_mod in gdn_modules)
+    ):
+        try:
+            from heylook_llm.providers.common import qwen3_5_runtime
+
+            root_stamps["runtime.native_gdn_enabled"] = bool(
+                qwen3_5_runtime.native_gdn_enabled()
+            )
+        except Exception:  # noqa: BLE001 - safe on minimal/fake environments
+            pass
 
     return {
         "model_class": type(model).__name__ if model is not None else None,
