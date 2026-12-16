@@ -28,11 +28,12 @@ def _load_embedding_gemma2_tf5(model_path: str):
     or ``_resolve_subprocessors`` directly.
     """
     from transformers.processing_utils import ProcessorMixin
-    from mlx_vlm import load as load_vlm
-    from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
-        EmbeddingGemma2Processor,
-    )
-    from mlx_vlm.utils import get_model_path, load_model as load_weights
+    from .common import mlx_vlm_adapter
+
+    load_vlm = mlx_vlm_adapter.load_model_and_processor
+    EmbeddingGemma2Processor = mlx_vlm_adapter.embedding_gemma2_processor_class()
+    get_model_path = mlx_vlm_adapter.get_model_path
+    load_weights = mlx_vlm_adapter.load_weights_only
 
     if (
         not hasattr(ProcessorMixin, "_resolve_subprocessors")
@@ -62,8 +63,10 @@ def _load_embedding_gemma2_tf5(model_path: str):
 
 def _load(provider):
     import mlx.core as mx
-    from mlx_vlm import load as load_model
-    from mlx_vlm.generate.common import generation_stream
+    from .common import mlx_vlm_adapter
+    from .common.mlx_stream import generation_stream
+
+    load_model = mlx_vlm_adapter.load_model_and_processor
     model_path = provider.config["model_path"]
     with mx.stream(generation_stream):
         if read_json(Path(model_path) / "config.json").get("model_type") == EMBEDDING_GEMMA2["mlx"]:
@@ -210,7 +213,7 @@ def _embed_text_rows(provider, rows, items, vectors, abort):
 
 def embed(provider, items, abort, *, vision_tokens=None):
     import mlx.core as mx
-    from mlx_vlm.generate.common import generation_stream
+    from .common.mlx_stream import generation_stream
     vectors, tokens = [None] * len(items), 0
     text_rows = [i for i, (_, parts) in enumerate(items) if all(p["type"] == "text" for p in parts)]
     text_set = set(text_rows)

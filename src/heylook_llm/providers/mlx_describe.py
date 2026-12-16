@@ -221,7 +221,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         speculative=_speculative(cfg, derived, written),
         cache=_cache_static(),
         runtime=Fact(value="mlx-vlm", provenance="derived",
-                     source="heylook thin B=1 runner over mlx-vlm models (BatchGenerator fallback for unsupported layouts/drafters/pipeline)"),
+                     source="heylook B=1 runner over mlx-vlm model modules"),
         context=ContextFacts(
             length=length_fact,
             running=Fact(provenance="not_applicable",
@@ -439,18 +439,16 @@ def _thinking(model_id: str, cfg: dict):
 
 
 def _cache_static() -> dict:
-    """The prefix cache (vlm_engine: mlx-vlm's APC, in memory), as far as is
-    knowable before load. Mode, image reuse and the byte budget depend on the
-    loaded model and the machine; describe_observed fills them in."""
+    """Heylook's in-memory CoW prefix cache, as far as is knowable before load.
+    Mode, image reuse and the byte budget depend on the loaded model and the
+    machine; describe_observed fills them in."""
     from heylook_llm.providers.common import vlm_engine
 
     return {
         "reuse": Fact(value="prefix cache across requests", provenance="derived",
-                      source="heylook CoW prefix cache on B=1 runner (mlx-vlm APC on BatchGenerator fallback), held in memory per loaded model"),
+                      source="heylook CoW prefix cache on B=1 runner, held in memory per loaded model"),
         "reuse_mode": Fact(provenance="unknown",
-                           source=("decided at load from the runner and cache layers: "
-                                   "cow_prefix / cow_prefix_recurrent on B=1 runner, or "
-                                   "checkpoints / blocks on BatchGenerator fallback")),
+                           source="decided at load from the model's cache layers: cow_prefix, cow_prefix_recurrent, or uncached"),
         "image_reuse": Fact(provenance="unknown",
                             source="decided at load with the reuse mode"),
         "checkpoint_interval": Fact(value=vlm_engine.APC_CHECKPOINT_INTERVAL_TOKENS, provenance="derived",

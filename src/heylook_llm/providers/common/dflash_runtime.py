@@ -11,7 +11,6 @@ from __future__ import annotations
 from copy import copy
 import logging
 import os
-import time
 from typing import Any, Optional, Sequence
 
 import mlx.core as mx
@@ -24,7 +23,6 @@ from .speculative_verify import (
 from .fast_sampling import fast_top_k_indices
 from .samplers import SparseDraftProbs
 from .speculative_session import (
-    MTPBlockSizer,
     SpeculativeStepResult,
     _SessionSamplerProxy,
     _apply_thinking_budget_single,
@@ -937,7 +935,7 @@ class DFlashSession:
         gen_history: Optional[list[int]] = None,
         prefiller: DFlashPrefiller,
     ) -> None:
-        from mlx_vlm.speculative.common import _SpeculativeSamplerRNG
+        from .speculative_verify import _SpeculativeSamplerRNG
         from mlx_vlm.speculative.mtp import _mtp_cache_positions
 
         self.model = getattr(model, "language_model", model)
@@ -958,17 +956,6 @@ class DFlashSession:
         self.configured_block_size = trained_block
         self._use_block_verify = _env_enabled("HEYLOOK_BLOCK_VERIFY", default=True)
         self._use_conv_kernel = _env_enabled("HEYLOOK_DFLASH_CONV_KERNEL", default=True)
-        seeded = bool(getattr(sampler, "_heylook_seeded", False))
-        adaptive_ok = (
-            _env_enabled("HEYLOOK_MTP_ADAPTIVE_BLOCK", default=False)
-            and self.block_size >= 2
-            and not self.positioned
-            and not seeded
-            and not bool(getattr(draft, "prefer_requested_block_size", False))
-        )
-        self._block_sizer: Optional[MTPBlockSizer] = (
-            MTPBlockSizer(self.block_size) if adaptive_ok else None
-        )
         self.rope_deltas = rope_deltas
         _, positions = _mtp_cache_positions(prompt_cache, 1)
         self.position = int(positions[0])
@@ -1062,7 +1049,7 @@ class DFlashSession:
         budget: int,
         base_position: int,
     ) -> tuple[int, list[int]]:
-        from mlx_vlm.speculative.common import _speculative_walk
+        from .speculative_verify import _speculative_walk
 
         n_draft = int(proposals.shape[1])
         total_t = n_draft + 1
@@ -1106,18 +1093,12 @@ class DFlashSession:
             abort_speculative_round,
             commit_speculative_round,
         )
-        from mlx_vlm.speculative.common import _record_speculative_round
+        from .speculative_verify import _record_speculative_round
 
         if budget <= 0:
             raise ValueError("DFlashSession.step requires positive token budget")
 
-        round_start = time.perf_counter()
-        if self._block_sizer is not None:
-            chosen_block = self._block_sizer.block_size
-            block_size = min(chosen_block, budget)
-        else:
-            chosen_block = min(self.block_size, budget)
-            block_size = chosen_block
+        block_size = min(self.block_size, budget)
 
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
@@ -1125,7 +1106,6 @@ class DFlashSession:
             self.model._position_ids = None
 
         tx = None
-        budget_forced = False
         try:
             prev_bonus = int(self.bonus)
             if block_size <= 1:
@@ -1164,11 +1144,9 @@ class DFlashSession:
             else:
                 accepted = 0
 
-            raw_accepted, raw_tokens = accepted, round_tokens
             accepted, round_tokens = _apply_thinking_budget_single(
                 accepted, round_tokens, thinking_budget_criteria
             )
-            budget_forced = (accepted != raw_accepted) or (round_tokens != raw_tokens)
 
             stop_idx: Optional[int] = None
             for idx, tok in enumerate(round_tokens):
@@ -1213,17 +1191,6 @@ class DFlashSession:
         _record_speculative_round(
             self.base_draft, commit_accepted, max(0, block_size - 1)
         )
-        if (
-            self._block_sizer is not None
-            and not stopped_on_eos
-            and not budget_forced
-            and block_size == chosen_block
-        ):
-            self._block_sizer.record(
-                drafted=max(0, block_size - 1),
-                accepted=commit_accepted,
-                duration=time.perf_counter() - round_start,
-            )
         return SpeculativeStepResult(
             emitted_tokens=emitted,
             committed_tokens=committed_tokens,

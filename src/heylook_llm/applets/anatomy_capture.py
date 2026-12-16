@@ -436,7 +436,7 @@ def _greedy_rollout(
     abort_event: Optional[threading.Event],
 ) -> tuple[list[int], list[int], bool]:
     import mlx.core as mx
-    from mlx_vlm.generate import generate_step
+    from heylook_llm.providers.common import b1_runner
 
     if abort_event is not None and abort_event.is_set():
         raise AnatomyCaptureCancelled("Capture cancelled before rollout")
@@ -449,20 +449,30 @@ def _greedy_rollout(
         depth_variable=depth_variable,
     )
     gen_ids: list[int] = []
-    for tok_id, _lp in generate_step(
-        mx.array([pids], dtype=mx.int32),
-        model,
-        None,
-        None,
-        max_tokens=max_tokens,
-        temperature=0.0,
-    ):
-        if abort_event is not None and abort_event.is_set():
-            raise AnatomyCaptureCancelled("Capture cancelled during rollout")
-        tid = int(tok_id)
-        if tid in stop_ids:
-            break
-        gen_ids.append(tid)
+    if max_tokens <= 0 or not pids:
+        return pids, gen_ids, starts_in_think
+
+    lm = getattr(model, "language_model", model)
+    with mx.stream(b1_runner._generation_stream()):
+        cache = b1_runner._make_model_cache(lm)
+        out = lm(mx.array([pids], dtype=mx.int32), cache=cache)
+        logits = out.logits if hasattr(out, "logits") else out
+        y = mx.argmax(logits[:, -1, :], axis=-1)
+        mx.eval(y, [c.state for c in cache if hasattr(c, "state")])
+
+        for _ in range(max_tokens):
+            if abort_event is not None and abort_event.is_set():
+                raise AnatomyCaptureCancelled("Capture cancelled during rollout")
+            tid = int(y.item())
+            if tid in stop_ids:
+                break
+            gen_ids.append(tid)
+            if len(gen_ids) >= max_tokens:
+                break
+            step_out = lm(mx.array([[tid]], dtype=mx.int32), cache=cache)
+            step_logits = step_out.logits if hasattr(step_out, "logits") else step_out
+            y = mx.argmax(step_logits[:, -1, :], axis=-1)
+            mx.eval(y)
     return pids, gen_ids, starts_in_think
 
 

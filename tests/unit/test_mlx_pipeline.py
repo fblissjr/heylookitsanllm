@@ -726,44 +726,65 @@ def test_worker_loop_handles_apc_snapshot_restore_and_unload(
                     c.advance(s)
             return inputs
 
-    class _FakeAPC:
+    from heylook_llm.providers.common.prefix_cache import CacheLookupResult
+
+    class _FakePrefixStore:
         def __init__(self) -> None:
             self._exact: dict[tuple[tuple[int, ...], int], Any] = {}
 
-        def store_exact_cache(self, token_ids: list[int], prompt_cache: Any, *, extra_hash: int = 0) -> bool:
-            self._exact[(tuple(token_ids), int(extra_hash))] = [c.offset for c in prompt_cache]
+        def store(
+            self,
+            token_ids: list[int],
+            prompt_cache: Any,
+            *,
+            extra_hash: int = 0,
+            trim_tail: int = 0,
+            **_kw: Any,
+        ) -> bool:
+            end = len(token_ids) - max(0, int(trim_tail))
+            self._exact[(tuple(token_ids[:end]), int(extra_hash))] = [
+                c.offset for c in prompt_cache
+            ]
             return True
 
-        def lookup_exact_cache(self, token_ids: list[int], extra_hash: int = 0):
+        def lookup_full(
+            self,
+            token_ids: list[int],
+            *,
+            extra_hash: int = 0,
+            extra_hash_fn: Any = None,
+            **_kw: Any,
+        ) -> CacheLookupResult:
             for n in range(len(token_ids), 0, -1):
-                key = (tuple(token_ids[:n]), int(extra_hash))
+                h = int(extra_hash_fn(n)) if extra_hash_fn is not None else int(extra_hash)
+                key = (tuple(token_ids[:n]), h)
                 if key in self._exact:
                     saved = self._exact[key]
                     restored = [_FakeKVCache() for _ in saved]
                     for c, off in zip(restored, saved):
                         c.offset = off
-                    return restored, n
-            return None, 0
+                    return CacheLookupResult(layers=restored, matched_tokens=n, rope_deltas=None)
+            return CacheLookupResult(layers=None, matched_tokens=0, rope_deltas=None)
 
     r0_lm = _DummyLM(seen_r0)
     r1_lm = _DummyLM(seen_r1)
     g0 = _FakeGroup(0, 2)
     g1 = _FakeGroup(1, 2)
     mp.install_rank0_step_coordinator(r0_lm, group=g0)
-    apc = _FakeAPC()
-    mp.install_rank0_apc_sync(apc, group=g0)
+    store = _FakePrefixStore()
+    mp.install_rank0_apc_sync(store, group=g0)
 
-    # Turn 1: prefill 5 tokens -> store APC snapshot at 5 tokens
+    # Turn 1: prefill 5 tokens -> store snapshot at 5 tokens
     c0 = r0_lm.make_cache()
     r0_lm(mp.mx.zeros((1, 5), dtype=mp.mx.int32), cache=c0)
-    apc.store_exact_cache([10, 20, 30, 40, 50], c0)
+    store.store([10, 20, 30, 40, 50], c0)
     # Decode 1 token (offset advances to 6)
     r0_lm(mp.mx.zeros((1, 1), dtype=mp.mx.int32), cache=c0)
 
-    # Turn 2: restore APC snapshot at 5 tokens -> prefill 3 suffix tokens (starting from offset 5!)
-    c0_turn2, prefix_len = apc.lookup_exact_cache([10, 20, 30, 40, 50, 60, 70, 80])
-    assert prefix_len == 5
-    r0_lm(mp.mx.zeros((1, 3), dtype=mp.mx.int32), cache=c0_turn2)
+    # Turn 2: restore snapshot at 5 tokens -> prefill 3 suffix tokens (starting from offset 5!)
+    hit = store.lookup_full([10, 20, 30, 40, 50, 60, 70, 80])
+    assert hit.matched_tokens == 5
+    r0_lm(mp.mx.zeros((1, 3), dtype=mp.mx.int32), cache=hit.layers)
 
     # Unload model on Rank 0 -> Rank 1 loop exits cleanly while keeping ring alive
     mp.send_pipeline_unload(group=g0)

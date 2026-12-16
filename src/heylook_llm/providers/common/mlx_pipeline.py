@@ -56,6 +56,8 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 
+from . import mlx_vlm_adapter
+
 _log = logging.getLogger(__name__)
 
 _LAYER_KEY_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
@@ -1175,14 +1177,12 @@ class _OffsetStubCache:
         return trimmed
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs: Any) -> Any:
-        from mlx_vlm.models.cache import create_attention_mask, create_causal_mask
-
         if self.left_padding is not None:
-            return create_causal_mask(
+            return mlx_vlm_adapter.create_causal_mask(
                 N, offset=self._idx, left_padding=self.left_padding, **kwargs
             )
         window_size = kwargs.get("window_size")
-        return create_attention_mask(N, self._idx, return_array, window_size)
+        return mlx_vlm_adapter.create_attention_mask(N, self._idx, return_array, window_size)
 
     @property
     def state(self) -> list[Any]:
@@ -1670,8 +1670,6 @@ def apply_asymmetric_pipeline(
     if hasattr(lm, "_supports_batch_invariant_decode"):
         setattr(lm, "_supports_batch_invariant_decode", lambda: False)
     if rank == 0 and world_size > 1:
-        from mlx_vlm.speculative.common import verify_forward
-
         if hasattr(lm, "speculative_verify_hidden"):
 
             def _pipeline_speculative_verify_hidden(
@@ -1681,7 +1679,7 @@ def apply_asymmetric_pipeline(
                 return_shared_kv: bool = False,
                 _lm: Any = lm,
             ) -> tuple[Any, Any, Any]:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1703,7 +1701,7 @@ def apply_asymmetric_pipeline(
                 return_shared_kv: bool = False,
                 _lm: Any = lm,
             ) -> Any:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1723,7 +1721,7 @@ def apply_asymmetric_pipeline(
                 target_layer_ids: Optional[list[int]] = None,
                 _lm: Any = lm,
             ) -> tuple[Any, Any, Any]:
-                out, tx = verify_forward(
+                out, tx = mlx_vlm_adapter.verify_forward(
                     _lm,
                     inputs,
                     cache,
@@ -1756,7 +1754,7 @@ def apply_asymmetric_pipeline(
                 if hasattr(target_obj, attr) and getattr(target_obj, attr) is not None:
                     setattr(target_obj, attr, _IdentityEmbed())
     if not hasattr(lm, "make_cache"):
-        from mlx_vlm.models.cache import KVCache
+        KVCache = mlx_vlm_adapter.kv_cache_class()
 
         def _default_make_cache(_lm=lm) -> list[Any]:
             return [KVCache() for _ in range(len(_lm.layers))]
@@ -1864,10 +1862,10 @@ def selective_pipeline_load(
     4. Applies `apply_asymmetric_pipeline` to replace off-rank layers with
        `_PassThroughLayer`s before calling `mx.eval(model.parameters())`.
     """
-    from mlx_vlm.utils import get_model_path, load as vlm_load
+    vlm_load = mlx_vlm_adapter.load_model_and_processor
 
     enable_fast_metal_synch()
-    resolved_dir = get_model_path(str(model_path))
+    resolved_dir = mlx_vlm_adapter.get_model_path(str(model_path))
 
     effective_peers = peers if peers is not None else os.environ.get("HEYLOOK_MLX_PEERS")
     if effective_peers and int(rank) == 0 and group is None:
@@ -2088,9 +2086,7 @@ def install_rank0_step_coordinator(
         if kwargs.get("speculative_verify"):
             call_kw = dict(kwargs)
             call_kw.pop("speculative_verify", None)
-            from mlx_vlm.speculative.cache_state import start_speculative_cache
-
-            tx = start_speculative_cache(cache or [], L)
+            tx = mlx_vlm_adapter.start_speculative_cache(cache or [], L)
             try:
                 out = orig_call(inputs, *args, **call_kw)
                 out.gdn_states = tx
@@ -2123,9 +2119,7 @@ def install_rank0_step_coordinator(
 def _clone_worker_cache(cache: Sequence[Any]) -> list[Any]:
     """Deep-clone a worker rank's prompt cache for bounded LRU snapshot storage."""
     try:
-        from mlx_vlm.apc import _clone_prompt_cache_for_apc
-
-        cloned = _clone_prompt_cache_for_apc(cache)
+        cloned = mlx_vlm_adapter.clone_prompt_cache(cache)
         if cloned is not None:
             return cloned
     except Exception:
@@ -2149,9 +2143,12 @@ class _WorkerSnapshotStore:
         self.max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[int, list[Any]] = OrderedDict()
 
-    def save(self, snapshot_id: int, cache: Sequence[Any]) -> None:
+    def save(self, snapshot_id: int, cache: Sequence[Any], prefix_len: int = 0) -> None:
         sid = int(snapshot_id)
-        self._entries[sid] = _clone_worker_cache(cache)
+        cloned = _clone_worker_cache(cache)
+        if prefix_len > 0:
+            _sync_worker_cache_offset(cloned, int(prefix_len))
+        self._entries[sid] = cloned
         self._entries.move_to_end(sid)
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
@@ -2180,51 +2177,57 @@ def _snapshot_id_for_tokens(token_ids: Sequence[int], extra_hash: int = 0) -> in
 
 
 def install_rank0_apc_sync(
-    apc_manager: Any,
+    store: Any,
     group: Any = None,
     *,
     max_entries: int = DEFAULT_SNAPSHOT_MAX_ENTRIES,
 ) -> None:
-    """Wrap `apc_manager.store_exact_cache` and `apc_manager.get_exact_cache`
-    on Rank 0 so checkpoint stores and restores broadcast `CMD_SAVE_SNAPSHOT`
-    and `CMD_RESTORE_SNAPSHOT` headers to Rank 1 in lockstep.
+    """Wrap ``PrefixCacheStore.store`` and ``PrefixCacheStore.lookup_full`` on
+    Rank 0 so checkpoint stores and restores broadcast ``CMD_SAVE_SNAPSHOT``
+    and ``CMD_RESTORE_SNAPSHOT`` headers to Rank 1 in lockstep.
 
-    Tracks the exact same bounded LRU key set (`max_entries`) on Rank 0 so that
-    if a snapshot was evicted on Rank 1, `get_exact_cache` safely reports a miss
-    (`(None, 0)`) rather than restoring a prefix Rank 1 no longer holds.
+    Tracks the exact same bounded LRU key set (``max_entries``) on Rank 0 so
+    that if a snapshot was evicted on Rank 1, ``lookup_full`` safely reports a
+    miss rather than restoring a prefix Rank 1 no longer holds.
     """
-    if apc_manager is None:
+    if store is None:
         return
     group = group or mx.distributed.init()
     if int(group.size()) <= 1 or int(group.rank()) != 0:
         return
-    if getattr(apc_manager, "_heylook_apc_sync_wrapped", False):
+    if getattr(store, "_heylook_pipeline_sync_wrapped", False):
         return
 
-    orig_store = getattr(apc_manager, "store_exact_cache", None)
-    lookup_attr = (
-        "lookup_exact_cache"
-        if callable(getattr(apc_manager, "lookup_exact_cache", None))
-        else "get_exact_cache"
-    )
-    orig_get = getattr(apc_manager, lookup_attr, None)
-    if not callable(orig_store) or not callable(orig_get):
+    orig_store = getattr(store, "store", None)
+    orig_lookup = getattr(store, "lookup_full", None)
+    if not callable(orig_store) or not callable(orig_lookup):
         return
+
+    from .prefix_cache import CacheLookupResult
 
     resident: OrderedDict[tuple[tuple[int, ...], int], int] = OrderedDict()
     cap = max(1, int(max_entries))
 
-    def _synced_store_exact_cache(
+    def _synced_store(
         token_ids: Sequence[int],
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        trim_tail: int = 0,
+        **kwargs: Any,
     ) -> bool:
         stored = bool(
-            orig_store(token_ids, prompt_cache, extra_hash=extra_hash)
+            orig_store(
+                token_ids,
+                prompt_cache,
+                extra_hash=extra_hash,
+                trim_tail=trim_tail,
+                **kwargs,
+            )
         )
         if stored:
-            tok_tuple = tuple(int(t) for t in token_ids)
+            raw_len = len(token_ids) - max(0, int(trim_tail))
+            tok_tuple = tuple(int(t) for t in token_ids[:raw_len])
             key = (tok_tuple, int(extra_hash))
             snap_id = _snapshot_id_for_tokens(tok_tuple, int(extra_hash))
             resident[key] = snap_id
@@ -2238,25 +2241,34 @@ def install_rank0_apc_sync(
             mx.eval(mx.distributed.send(header, 1, group=group))
         return stored
 
-    def _synced_get_exact_cache(
+    def _synced_lookup_full(
         token_ids: Sequence[int],
+        *,
         extra_hash: int = 0,
-        *args: Any,
+        extra_hash_fn: Any = None,
         **kwargs: Any,
-    ) -> tuple[Any, int]:
-        prompt_cache, prefix_len = orig_get(
-            token_ids, extra_hash, *args, **kwargs
+    ) -> CacheLookupResult:
+        res = orig_lookup(
+            token_ids,
+            extra_hash=extra_hash,
+            extra_hash_fn=extra_hash_fn,
+            **kwargs,
         )
-        if prompt_cache is None or int(prefix_len) <= 0:
-            return None, 0
-        matched_tuple = tuple(int(t) for t in token_ids[: int(prefix_len)])
-        key = (matched_tuple, int(extra_hash))
+        if res is None or res.layers is None or int(res.matched_tokens) <= 0:
+            return res
+        matched_len = int(res.matched_tokens)
+        matched_tuple = tuple(int(t) for t in token_ids[:matched_len])
+        eff_hash = (
+            int(extra_hash_fn(matched_len))
+            if extra_hash_fn is not None
+            else int(extra_hash)
+        )
+        key = (matched_tuple, eff_hash)
         snap_id = resident.get(key)
         if snap_id is None:
-            # Check if a longer trimmable prefix in resident covers matched_tuple
             for (stored_toks, stored_extra), cand_id in reversed(list(resident.items())):
                 if (
-                    stored_extra == int(extra_hash)
+                    stored_extra == eff_hash
                     and len(stored_toks) >= len(matched_tuple)
                     and stored_toks[: len(matched_tuple)] == matched_tuple
                 ):
@@ -2264,18 +2276,18 @@ def install_rank0_apc_sync(
                     key = (stored_toks, stored_extra)
                     break
         if snap_id is None:
-            return None, 0
+            return CacheLookupResult(layers=None, matched_tokens=0, rope_deltas=None)
         resident.move_to_end(key)
         header = mx.array(
-            [CMD_RESTORE_SNAPSHOT, snap_id, int(prefix_len), 0, 0, 0, 0, 0],
+            [CMD_RESTORE_SNAPSHOT, snap_id, matched_len, 0, 0, 0, 0, 0],
             dtype=mx.int32,
         )
         mx.eval(mx.distributed.send(header, 1, group=group))
-        return prompt_cache, int(prefix_len)
+        return res
 
-    apc_manager.store_exact_cache = _synced_store_exact_cache
-    setattr(apc_manager, lookup_attr, _synced_get_exact_cache)
-    setattr(apc_manager, "_heylook_apc_sync_wrapped", True)
+    store.store = _synced_store
+    store.lookup_full = _synced_lookup_full
+    setattr(store, "_heylook_pipeline_sync_wrapped", True)
 
 
 def send_pipeline_reset_cache(group: Any = None) -> None:
@@ -2374,11 +2386,9 @@ def run_pipeline_worker_loop(
             req_decode_steps = 0
             continue
         if cmd == CMD_START_SPEC:
-            from mlx_vlm.speculative.cache_state import start_speculative_cache
-
             if worker_spec_tx is not None:
                 worker_spec_tx.abort()
-            worker_spec_tx = start_speculative_cache(worker_cache, B)
+            worker_spec_tx = mlx_vlm_adapter.start_speculative_cache(worker_cache, B)
             continue
         if cmd == CMD_COMMIT_SPEC:
             if worker_spec_tx is not None:
@@ -2391,7 +2401,7 @@ def run_pipeline_worker_loop(
                 worker_spec_tx = None
             continue
         if cmd == CMD_SAVE_SNAPSHOT:
-            snapshot_store.save(B, worker_cache)
+            snapshot_store.save(B, worker_cache, prefix_len=L)
             _log.debug(
                 "Pipeline worker rank %d saved APC snapshot id=%d (tokens=%d)",
                 group.rank(),

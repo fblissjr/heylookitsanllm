@@ -353,3 +353,7 @@ audit; design context `internal/research/expert_offload_design_frontend.md`
 - [ ] Add GitHub Actions workflow (`.github/workflows/test.yml`, `.github/workflows/lint.yml`)
 - [ ] Automated testing on commit/push
 - [ ] Coverage reporting
+
+### MLX Runtime Decoupling — Deferred Wave 3 Horizons (2026-12-16, post-`v2.0.477`)
+- [ ] **Wave 3A (Optional, aligned with `VISION.md` Principle 6):** Own daily-driver model definitions (`gemma4`, `qwen4`/`qwen3_5`, and their drafters) natively — folding runtime bindings directly into owned layers (useful if `@mx.compile` fusion across `hyper_conn` + `linear_attn` requires owned layer code) — while keeping `providers/common/mlx_vlm_adapter.py` as the day-0 fallback zoo for all other checkpoints.
+- [ ] **Wave 3B (Blocked on explicit `VISION.md` edit):** Full removal of `mlx-vlm` from `pyproject.toml`. Do not start unless `VISION.md` Principle 6 ("not a model zoo" / day-0 model coverage) is explicitly revised by the owner.

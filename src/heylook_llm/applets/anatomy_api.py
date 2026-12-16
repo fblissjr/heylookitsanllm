@@ -581,7 +581,7 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
         # `run_on_pinned_worker` can return while a worker it quarantined is
         # still computing, so neither count nor gate may be held by the route.
         import mlx.core as mx
-        from mlx_vlm.generate.common import generation_stream
+        from heylook_llm.providers.common.mlx_stream import generation_stream
 
         cache_lock = getattr(router, "cache_lock", None) or contextlib.nullcontext()
         with contextlib.ExitStack() as stack:

@@ -54,7 +54,7 @@ def _make_default_pulse() -> Callable[[], None]:
         stream = state["stream"]
         if stream is None:
             try:
-                from mlx_vlm.generate.common import generation_stream
+                from .mlx_stream import generation_stream
 
                 stream = generation_stream
             except Exception:

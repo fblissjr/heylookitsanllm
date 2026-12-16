@@ -1,22 +1,14 @@
-"""Thin single-row (B=1) MLX execution path backed by Heylook's CoW prefix cache.
-
-Bypasses ``BatchGenerator`` / ``APCCoordinator`` multi-row batching, deep
-cache clones, capacity pre-allocation, and mid-prefill 64-token checkpointing
-for standard B=1 requests while keeping ``BatchGenerator`` intact as the
-fallback for unsupported cache types, non-MTP drafters, KV quantization,
-pipeline-parallel workers, and ``HEYLOOK_B1_RUNNER=0``.
-"""
+"""Single-row (B=1) MLX execution engine backed by Heylook's CoW prefix cache."""
 
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Any, Generator, Iterable, Optional
 
 import mlx.core as mx
 
-from ..base import GenerationChunk, InvalidGenerationRequest, SpecReport
+from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
 from .dflash_runtime import (
     DFlashPrefiller,
     DFlashSession,
@@ -45,40 +37,32 @@ def _is_mock_or_none(obj: Any) -> bool:
     return obj is None or "unittest.mock" in type(obj).__module__
 
 
-def b1_runner_blocker(
-    *,
-    model: Any,
-    apc_manager: Any = None,
-    draft: Any = None,
-    kv_bits: Optional[int] = None,
-) -> Optional[str]:
-    """Reason this request cannot use the B=1 runner, or ``None`` when eligible."""
-    if os.environ.get("HEYLOOK_B1_RUNNER", "1") == "0":
-        return "disabled via HEYLOOK_B1_RUNNER=0"
-    if kv_bits is not None:
-        return f"KV cache quantization (kv_bits={kv_bits})"
-    if getattr(apc_manager, "_heylook_apc_sync_wrapped", False):
-        return "pipeline-parallel synchronized APC wrapper is active"
-    if draft is not None:
-        if not isinstance(draft, tuple) or len(draft) < 2:
-            return f"non-MTP drafter ({type(draft).__name__}) uses BatchGenerator"
-        kind = draft[1]
-        if kind == "dflash":
-            if not dflash_b1_supported(model, draft[0]):
-                return "unsupported DFlash drafter uses BatchGenerator"
-        elif kind != "mtp":
-            return f"non-MTP drafter ({kind}) uses BatchGenerator"
-    if _is_mock_or_none(model):
-        return "no loaded model"
-    lm = getattr(model, "language_model", None)
-    if _is_mock_or_none(lm) or not callable(getattr(lm, "make_cache", None)):
-        return "language_model does not expose make_cache()"
+def _make_model_cache(lm: Any) -> list[Any]:
+    """Create a fresh per-layer cache list for ``lm``."""
+    make_cache = getattr(lm, "make_cache", None)
+    if callable(make_cache):
+        return list(make_cache())
+    layers = getattr(lm, "layers", None)
+    if layers is not None:
+        from . import mlx_vlm_adapter
 
+        KVCache = mlx_vlm_adapter.kv_cache_class()
+        return [KVCache() for _ in range(len(layers))]
+    raise ValueError("language_model exposes neither make_cache() nor layers")
+
+
+def model_prefix_cache_supported(model: Any) -> bool:
+    """True when ``model``'s cache layout supports CoW ``PrefixCacheStore`` snapshots."""
+    if _is_mock_or_none(model):
+        return False
+    lm = getattr(model, "language_model", None)
+    if _is_mock_or_none(lm):
+        return False
     cached_ok = getattr(lm, "_heylook_b1_layout_ok", None)
     if cached_ok is None:
         has_rec = False
         try:
-            sample = lm.make_cache()
+            sample = _make_model_cache(lm)
             cached_ok = bool(sample) and cache_layout_supported(sample)
             if cached_ok:
                 has_rec = cache_has_recurrent(sample)
@@ -89,8 +73,33 @@ def b1_runner_blocker(
             lm._heylook_b1_has_recurrent = has_rec
         except Exception:  # noqa: BLE001
             pass
-    if not cached_ok:
-        return "model cache layout is unsupported by CoW PrefixCacheStore"
+    return bool(cached_ok)
+
+
+def b1_runner_blocker(
+    *,
+    model: Any,
+    apc_manager: Any = None,
+    draft: Any = None,
+) -> Optional[str]:
+    """Reason this request cannot run on ``b1_runner``, or ``None`` when eligible."""
+    del apc_manager
+    if draft is not None:
+        if not isinstance(draft, tuple) or len(draft) < 2:
+            return f"unsupported drafter ({type(draft).__name__})"
+        kind = draft[1]
+        if kind == "dflash":
+            if not dflash_b1_supported(model, draft[0]):
+                return "unsupported DFlash drafter"
+        elif kind != "mtp":
+            return f"unsupported drafter kind ({kind})"
+    if _is_mock_or_none(model):
+        return "no loaded model"
+    lm = getattr(model, "language_model", None)
+    if _is_mock_or_none(lm):
+        return "no language_model"
+    if not callable(getattr(lm, "make_cache", None)) and getattr(lm, "layers", None) is None:
+        return "language_model exposes neither make_cache() nor layers"
     return None
 
 
@@ -99,32 +108,28 @@ def can_use_b1_runner(
     model: Any,
     apc_manager: Any = None,
     draft: Any = None,
-    kv_bits: Optional[int] = None,
 ) -> bool:
-    """True when this request can execute safely on the B=1 runner."""
+    """True when this request can execute on ``b1_runner``."""
     return (
         b1_runner_blocker(
             model=model,
             apc_manager=apc_manager,
             draft=draft,
-            kv_bits=kv_bits,
         )
         is None
     )
 
 
 def model_has_recurrent_cache(model: Any) -> bool:
-    """True when ``model.language_model.make_cache()`` contains recurrent ``ArraysCache`` layers."""
+    """True when ``model.language_model`` cache contains recurrent ``ArraysCache`` layers."""
     lm = getattr(model, "language_model", None)
     if _is_mock_or_none(lm):
         return False
     cached = getattr(lm, "_heylook_b1_has_recurrent", None)
     if isinstance(cached, bool):
         return cached
-    if not callable(getattr(lm, "make_cache", None)):
-        return False
     try:
-        has_rec = cache_has_recurrent(lm.make_cache())
+        has_rec = cache_has_recurrent(_make_model_cache(lm))
     except Exception:  # noqa: BLE001
         return False
     try:
@@ -135,9 +140,11 @@ def model_has_recurrent_cache(model: Any) -> bool:
 
 
 def get_or_create_b1_cache(apc_manager: Any) -> Optional[PrefixCacheStore]:
-    """Attach and return the model-scoped CoW prefix cache on ``apc_manager``."""
+    """Return the model-scoped CoW :class:`PrefixCacheStore`."""
     if apc_manager is None:
         return None
+    if isinstance(apc_manager, PrefixCacheStore):
+        return apc_manager
     store = getattr(apc_manager, "_heylook_b1_cache", None)
     if store is None:
         max_entries = int(
@@ -155,12 +162,9 @@ def get_or_create_b1_cache(apc_manager: Any) -> Optional[PrefixCacheStore]:
 
 
 def _generation_stream():
-    try:
-        from mlx_vlm.generate.common import generation_stream
+    from .mlx_stream import generation_stream
 
-        return generation_stream
-    except ImportError:
-        return mx.default_stream(mx.default_device())
+    return generation_stream
 
 
 def _resolve_draft_block_size(
@@ -217,7 +221,11 @@ def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
 
 
 def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) -> None:
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, CacheList, RotatingKVCache
+    from . import mlx_vlm_adapter
+
+    _, RotatingKVCache, BufferedRotatingKVCache, _, CacheList = (
+        mlx_vlm_adapter.cache_classes()
+    )
 
     def _convert(entry: Any) -> Any:
         t = type(entry)
@@ -239,6 +247,45 @@ def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) 
         prompt_cache[idx] = _convert(entry)
 
 
+_SEQUENCE_ALIGNED_PROMPT_KWARGS = frozenset(
+    {
+        "attention_mask",
+        "decoder_inputs_embeds",
+        "deepstack_visual_embeds",
+        "visual_pos_masks",
+        "per_layer_inputs",
+        "full_text_row_masked_out_mask",
+        "position_ids",
+        "pos_hw",
+        "mm_token_type_ids",
+        "token_type_ids",
+    }
+)
+
+
+def _is_mrope_position_ids_prompt_kwarg(key: str, v: mx.array) -> bool:
+    return key == "position_ids" and v.ndim == 3 and v.shape[0] == 3
+
+
+def _is_sequence_aligned_prompt_kwarg(
+    key: str, v: mx.array, sequence_length: int
+) -> bool:
+    if key not in _SEQUENCE_ALIGNED_PROMPT_KWARGS:
+        return False
+    if _is_mrope_position_ids_prompt_kwarg(key, v):
+        return int(v.shape[2]) == sequence_length
+    return v.ndim >= 2 and int(v.shape[1]) == sequence_length
+
+
+def _slice_sequence_aligned_prompt_kwarg(
+    key: str, v: mx.array, start: Optional[int] = None, stop: Optional[int] = None
+) -> mx.array:
+    sequence_axis = 2 if _is_mrope_position_ids_prompt_kwarg(key, v) else 1
+    slices = [slice(None)] * v.ndim
+    slices[sequence_axis] = slice(start, stop)
+    return v[tuple(slices)]
+
+
 def _slice_prompt_kwargs(
     kwargs: dict[str, Any],
     *,
@@ -248,14 +295,6 @@ def _slice_prompt_kwargs(
 ) -> dict[str, Any]:
     if not kwargs:
         return {}
-    try:
-        from mlx_vlm.generate.ar import (
-            _is_sequence_aligned_prompt_kwarg,
-            _slice_sequence_aligned_prompt_kwarg,
-        )
-    except ImportError:
-        return dict(kwargs)
-
     out = {}
     for k, v in kwargs.items():
         if isinstance(v, mx.array) and _is_sequence_aligned_prompt_kwarg(
@@ -454,7 +493,9 @@ def _plan_chunk_stops(
 
 
 def _uniform_cache_offset(prompt_cache: list[Any]) -> Optional[int]:
-    from mlx_vlm.models.cache import CacheList
+    from . import mlx_vlm_adapter
+
+    _, _, _, _, CacheList = mlx_vlm_adapter.cache_classes()
 
     offsets: list[int] = []
 
@@ -619,12 +660,19 @@ def generate_b1(
         raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
         eff_greedy = False
 
+    cache_unsupported_reason: Optional[str] = None
     b1_cache = get_or_create_b1_cache(apc_manager)
+    if b1_cache is not None and not model_prefix_cache_supported(model):
+        b1_cache = None
+        cache_unsupported_reason = (
+            "model cache layout is not snapshottable by PrefixCacheStore"
+        )
     detok = detokenizer
     if detok is None:
-        from mlx_vlm.tokenizer_utils import make_streaming_detokenizer
+        from .lm_detokenizer import NaiveStreamingDetokenizer
 
-        detok = make_streaming_detokenizer(processor)
+        tok = getattr(processor, "tokenizer", processor)
+        detok = NaiveStreamingDetokenizer(tok)
 
     boundaries = _ve.shared_prefix_len(prompt_list, shared_prefixes)
     salt_plan: Optional[_ve.PrefixMediaSalt] = None
@@ -778,7 +826,7 @@ def generate_b1(
                 else:
                     cached = 0
             if not prompt_cache:
-                prompt_cache = list(lm.make_cache())
+                prompt_cache = _make_model_cache(lm)
                 if use_buf_rot:
                     _ensure_buffered_rotating_caches(prompt_cache, buf_size)
                 if hasattr(lm, "_rope_deltas"):
@@ -983,12 +1031,12 @@ def generate_b1(
 
             spec_prefill_kw: dict[str, Any] = {}
             if drafting:
-                from mlx_vlm.speculative.utils import (
-                    speculative_hidden_state,
-                    speculative_prefill_kwargs,
-                )
+                from . import mlx_vlm_adapter
 
-                spec_prefill_kw = speculative_prefill_kwargs(draft[1], draft[0])
+                speculative_hidden_state = mlx_vlm_adapter.speculative_hidden_state
+                spec_prefill_kw = mlx_vlm_adapter.speculative_prefill_kwargs(
+                    draft[1], draft[0]
+                )
                 if draft[1] == "dflash":
                     dflash_prefiller = DFlashPrefiller(
                         model,
@@ -1042,9 +1090,7 @@ def generate_b1(
                     m, salt_plan.spans, max_prefix_tokens=n - 1
                 )
             elif media_ids:
-                from mlx_vlm.apc import adjust_prefix_to_text_suffix_boundary
-
-                adjust_fn = lambda m: adjust_prefix_to_text_suffix_boundary(
+                adjust_fn = lambda m: _ve.adjust_prefix_to_text_suffix_boundary(
                     prompt_list, m, media_ids, max_prefix_tokens=n - 1
                 )
 
@@ -1258,20 +1304,28 @@ def generate_b1(
             prefill_done_at = time.perf_counter()
             if report_progress is not None:
                 report_progress(rem_len, rem_len)
-            memory = (
-                _ve.apc_memory_pressure(apc_manager)
-                if apc_manager is not None
-                else None
-            )
-            cache_rep = _ve.cache_report(
-                n,
-                cached,
-                cold=cold,
-                has_media=has_media,
-                memory=memory,
-                vision_cached_images=vision_cached_images,
-                vision_total_images=vision_total_images,
-            )
+            if cache_unsupported_reason is not None:
+                cache_rep = CacheReport(
+                    prompt_tokens=n,
+                    cached_tokens=0,
+                    outcome="miss",
+                    reason=cache_unsupported_reason,
+                )
+            else:
+                memory = (
+                    _ve.apc_memory_pressure(apc_manager)
+                    if apc_manager is not None
+                    else None
+                )
+                cache_rep = _ve.cache_report(
+                    n,
+                    cached,
+                    cold=cold,
+                    has_media=has_media,
+                    memory=memory,
+                    vision_cached_images=vision_cached_images,
+                    vision_total_images=vision_total_images,
+                )
 
             def _emit_chunk(tok: Optional[int], *, is_last: bool, is_first: bool, fin: Optional[str]) -> GenerationChunk:
                 nonlocal generated

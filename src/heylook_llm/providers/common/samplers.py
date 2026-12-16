@@ -25,9 +25,57 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import mlx.core as mx
-from mlx_vlm.sample_utils import clamp_temperature, make_logits_processors, make_sampler
 
 from ...samplers import GLOBAL_SAMPLER_FLOOR
+
+MIN_SAMPLING_TEMPERATURE = 0.01
+
+
+def clamp_temperature(temperature: float) -> float:
+    """Clamp positive sampling temperatures, preserving zero for greedy decoding."""
+    if 0 < temperature < MIN_SAMPLING_TEMPERATURE:
+        return MIN_SAMPLING_TEMPERATURE
+    return temperature
+
+
+def _penalty_inputs(tokens, logits: mx.array, context_size: int):
+    tokens = tokens[-context_size:]
+    if not isinstance(tokens, mx.array):
+        tokens = mx.array(tokens)
+    vocab_size = logits.shape[-1]
+    tokens = mx.where((tokens >= 0) & (tokens < vocab_size), tokens, vocab_size)
+    return tokens, mx.pad(logits, [(0, 0), (0, 1)])
+
+
+def make_repetition_penalty(penalty: float, context_size: int = 20):
+    """Build a repetition penalty logits processor (Keskar et al. 2019)."""
+    if penalty < 0 or not isinstance(penalty, (int, float)):
+        raise ValueError(f"penalty must be a non-negative float, got {penalty}")
+
+    def repetition_penalty_processor(tokens, logits):
+        if len(tokens) > 0:
+            tok_idx, padded = _penalty_inputs(tokens, logits, context_size)
+            selected = padded[:, tok_idx]
+            selected = mx.where(selected < 0, selected * penalty, selected / penalty)
+            padded[:, tok_idx] = selected
+            logits = padded[:, :-1]
+        return logits
+
+    return repetition_penalty_processor
+
+
+def make_logits_processors(
+    *,
+    repetition_penalty: float | None = None,
+    repetition_context_size: int = 20,
+) -> list:
+    """Build active stateless logits processors (omitting identity defaults)."""
+    processors = []
+    if repetition_penalty is not None and repetition_penalty not in (0, 1.0):
+        processors.append(
+            make_repetition_penalty(repetition_penalty, repetition_context_size)
+        )
+    return processors
 from .fast_sampling import (
     RequestRNG,
     apply_min_p_logspace,
@@ -351,7 +399,7 @@ def build(params: dict) -> tuple[callable, list[callable]]:
     top_k = int(params.get("top_k", GLOBAL_SAMPLER_FLOOR["top_k"]) or 0)
 
     if temp <= 0.0:
-        sampler = make_sampler(temp=0.0)
+        sampler = lambda x: mx.argmax(x, axis=-1)
         sampler._heylook_greedy = True
         sampler._heylook_seeded = seed is not None
         sampler._heylook_rng = None
