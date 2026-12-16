@@ -3024,6 +3024,13 @@ class MLXProvider(BaseProvider):
         # Clear caches
         self._strategies.clear()
         self._apc = None
+        if self._draft is not None:
+            try:
+                from .common import dflash_runtime
+
+                dflash_runtime.detach_drafter_target_refs(self._draft)
+            except Exception:
+                pass
         self._draft = None
         self._prefix_snapshot_report = None
 
@@ -3039,11 +3046,13 @@ class MLXProvider(BaseProvider):
         # Clean up models
         if hasattr(self, 'model'):
             lm_ref = getattr(self.model, "language_model", self.model)
-            if lm_ref is not None and hasattr(lm_ref, "_heylook_coordinated_call"):
-                try:
-                    delattr(lm_ref, "_heylook_coordinated_call")
-                except Exception:
-                    pass
+            if lm_ref is not None:
+                for attr in ("_heylook_coordinated_call", "_heylook_verify_dflash"):
+                    if hasattr(lm_ref, attr):
+                        try:
+                            delattr(lm_ref, attr)
+                        except Exception:
+                            pass
             del self.model
         if hasattr(self, 'processor'):
             del self.processor

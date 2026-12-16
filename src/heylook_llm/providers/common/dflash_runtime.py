@@ -1252,12 +1252,43 @@ class DFlashSession:
         }
 
 
+_DRAFTER_TARGET_REF_ATTRS = (
+    "embed_tokens",
+    "lm_head",
+    "argmax_from_hidden",
+    "_input_embed",
+    "_lm_head_fn",
+    "_fused_context_kv_weight",
+)
+
+
+def detach_drafter_target_refs(draft: Any) -> None:
+    """Clear target-bound references from a loaded drafter before model unload."""
+    if draft is None:
+        return
+    drafter = draft[0] if isinstance(draft, tuple) and draft else draft
+    if drafter is None:
+        return
+    targets = [drafter]
+    inner = getattr(drafter, "model", None)
+    if inner is not None and inner is not drafter:
+        targets.append(inner)
+    for obj in targets:
+        for attr in _DRAFTER_TARGET_REF_ATTRS:
+            if hasattr(obj, attr):
+                try:
+                    setattr(obj, attr, None)
+                except Exception:
+                    pass
+
+
 __all__ = [
     "DFlashPrefiller",
     "DFlashSession",
     "PATCH_DFLASH2_CAUSAL_CONFIG",
     "PATCH_QWEN4_DFLASH_TARGET",
     "bind_dflash_target",
+    "detach_drafter_target_refs",
     "dflash_b1_supported",
     "install_dflash2_compat",
     "maybe_quantize_dflash_drafter",

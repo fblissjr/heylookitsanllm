@@ -1090,5 +1090,143 @@ def test_qwen4_fused_moe_decode_and_verify_window_parity_and_bypass(monkeypatch,
         block.shared_expert.__class__ = orig_shared_cls
 
 
+class TestNativeGatedDeltaFastPath:
+    """Verify native mx.fast.gated_delta_update routing, state shaping, fallback, and Metal parity."""
+
+    def test_run_native_gdn_shapes_fallback_and_env_off(self, monkeypatch):
+        import mlx.core as mx
+        import heylook_llm.providers.common.qwen3_5_runtime as qr
+
+        calls = []
+
+        def _fake_gdn(q, k, v, g, beta, initial_state=None, mask=None, intermediate_states=False):
+            calls.append((q.shape, mask is not None, intermediate_states))
+            B, T, _Hk, Dk = q.shape
+            Hv, Dv = v.shape[-2:]
+            y = mx.ones((B, T, Hv, Dv), dtype=q.dtype)
+            if intermediate_states:
+                all_s = mx.arange(T * B * Hv * Dv * Dk, dtype=mx.float32).reshape(T, B, Hv, Dv, Dk)
+                return y, all_s
+            return y, mx.full((B, Hv, Dv, Dk), 7.0, dtype=mx.float32)
+
+        monkeypatch.setattr(mx.fast, "gated_delta_update", _fake_gdn, raising=False)
+        monkeypatch.setattr(qr, "_native_gdn_caps", lambda: (True, True, True))
+        monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+
+        B, T, Hk, Hv, Dk, Dv = 1, 5, 2, 4, 32, 32
+        q = mx.zeros((B, T, Hk, Dk), dtype=mx.bfloat16)
+        k = mx.zeros((B, T, Hk, Dk), dtype=mx.bfloat16)
+        v = mx.zeros((B, T, Hv, Dv), dtype=mx.bfloat16)
+        g = mx.ones((B, T, Hv), dtype=mx.float32)
+        beta = mx.ones((B, T, Hv), dtype=mx.float32)
+        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.bfloat16)
+
+        # state_steps=None -> (y, final_state) with state dtype preserved
+        out = qr._run_native_gdn(q, k, v, g, beta, state, mask=None, state_steps=None)
+        assert out is not None
+        y, st = out
+        assert y.shape == (B, T, Hv, Dv)
+        assert st.shape == (B, Hv, Dv, Dk) and st.dtype == mx.bfloat16
+
+        # state_steps=0 -> empty (B, 0, Hv, Dv, Dk) stacked states
+        out0 = qr._run_native_gdn(q, k, v, g, beta, state, mask=None, state_steps=0)
+        assert out0 is not None
+        y0, st0, stacked0 = out0
+        assert y0.shape == (B, T, Hv, Dv)
+        assert st0.shape == (B, Hv, Dv, Dk)
+        assert stacked0.shape == (B, 0, Hv, Dv, Dk) and stacked0.dtype == mx.bfloat16
+
+        # state_steps=3 -> final_state = all_states[-1], stacked = swapaxes(all_states[:3], 0, 1)
+        out3 = qr._run_native_gdn(q, k, v, g, beta, state, mask=None, state_steps=3)
+        assert out3 is not None
+        y3, st3, stacked3 = out3
+        assert y3.shape == (B, T, Hv, Dv)
+        assert st3.shape == (B, Hv, Dv, Dk) and st3.dtype == mx.bfloat16
+        assert stacked3.shape == (B, 3, Hv, Dv, Dk) and stacked3.dtype == mx.bfloat16
+
+        # Env off bypasses native GDN completely
+        monkeypatch.setenv("HEYLOOK_NATIVE_GDN", "off")
+        assert qr._run_native_gdn(q, k, v, g, beta, state) is None
+        monkeypatch.delenv("HEYLOOK_NATIVE_GDN", raising=False)
+
+        # Capability gates fall back cleanly when mask or intermediate_states unsupported
+        monkeypatch.setattr(qr, "_native_gdn_caps", lambda: (True, False, False))
+        assert qr._run_native_gdn(q, k, v, g, beta, state, mask=mx.ones((B, T), dtype=mx.bool_)) is None
+        assert qr._run_native_gdn(q, k, v, g, beta, state, state_steps=3) is None
+
+        # TypeError from older MLX signature falls back cleanly
+        monkeypatch.setattr(qr, "_native_gdn_caps", lambda: (True, True, True))
+        monkeypatch.setattr(
+            mx.fast,
+            "gated_delta_update",
+            lambda *a, **kw: (_ for _ in ()).throw(TypeError("unsupported kwarg")),
+            raising=False,
+        )
+        assert qr._run_native_gdn(q, k, v, g, beta, state, state_steps=3) is None
+
+    def test_install_native_gated_delta_metal_parity_and_idempotency(self, monkeypatch):
+        import mlx.core as mx
+        import numpy as np
+        from mlx_vlm.models.qwen3_5 import gated_delta as q35_gd
+        import heylook_llm.providers.common.qwen3_5_runtime as qr
+
+        if not mx.metal.is_available() or not callable(getattr(mx.fast, "gated_delta_update", None)):
+            pytest.skip("mx.fast.gated_delta_update unavailable on this MLX build")
+
+        qr._reset_native_gdn_caps_cache()
+        assert qr.install_native_gated_delta() is True
+        # Idempotent second install does not double-wrap.
+        first_fn = q35_gd.gated_delta_kernel
+        assert qr.install_native_gated_delta() is True
+        assert q35_gd.gated_delta_kernel is first_fn
+        assert getattr(first_fn, "_heylook_patch", None) == qr.PATCH_NATIVE_GDN
+
+        mx.random.seed(42)
+        B, Hk, Hv, Dk, Dv = 1, 2, 4, 32, 32
+        for T in (1, 16):
+            q = mx.random.normal((B, T, Hk, Dk)).astype(mx.float32) * 0.2
+            k = mx.random.normal((B, T, Hk, Dk)).astype(mx.float32)
+            k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+            v = mx.random.normal((B, T, Hv, Dv)).astype(mx.float32) * 0.2
+            g = mx.random.uniform(low=0.5, high=0.99, shape=(B, T, Hv)).astype(mx.float32)
+            beta = mx.sigmoid(mx.random.normal((B, T, Hv)).astype(mx.float32))
+            state = mx.random.normal((B, Hv, Dv, Dk)).astype(mx.float32) * 0.1
+            mx.eval(q, k, v, g, beta, state)
+
+            ref_y, ref_st = q35_gd.gated_delta_ops(q, k, v, g, beta, state)
+            got_y, got_st = q35_gd.gated_delta_kernel(q, k, v, g, beta, state)
+            mx.eval(ref_y, ref_st, got_y, got_st)
+            assert np.allclose(np.array(got_y), np.array(ref_y), atol=1e-3, rtol=1e-3)
+            assert np.allclose(np.array(got_st), np.array(ref_st), atol=1e-3, rtol=1e-3)
+
+        # If active MLX supports intermediate_states, verify rollback states parity too.
+        _avail, _has_mask, has_inter = qr._native_gdn_caps()
+        if has_inter:
+            T = 5
+            q = mx.random.normal((B, T, Hk, Dk)).astype(mx.float32) * 0.2
+            k = mx.random.normal((B, T, Hk, Dk)).astype(mx.float32)
+            k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+            v = mx.random.normal((B, T, Hv, Dv)).astype(mx.float32) * 0.2
+            a = mx.random.normal((B, T, Hv)).astype(mx.float32) * 0.2
+            b = mx.random.normal((B, T, Hv)).astype(mx.float32) * 0.2
+            A_log = mx.zeros((Hv,), dtype=mx.float32)
+            dt_bias = mx.zeros((Hv,), dtype=mx.float32)
+            state = mx.random.normal((B, Hv, Dv, Dk)).astype(mx.float32) * 0.1
+            mx.eval(q, k, v, a, b, A_log, dt_bias, state)
+
+            got_y, got_st, got_hist = q35_gd.gated_delta_update_with_states(
+                q, k, v, a, b, A_log, dt_bias, state=state, state_steps=3
+            )
+            monkeypatch.setenv("HEYLOOK_NATIVE_GDN", "off")
+            ref_y, ref_st, ref_hist = q35_gd.gated_delta_update_with_states(
+                q, k, v, a, b, A_log, dt_bias, state=state, state_steps=3
+            )
+            mx.eval(got_y, got_st, got_hist, ref_y, ref_st, ref_hist)
+            assert got_hist.shape == ref_hist.shape == (B, 3, Hv, Dv, Dk)
+            assert np.allclose(np.array(got_y), np.array(ref_y), atol=1e-3, rtol=1e-3)
+            assert np.allclose(np.array(got_st), np.array(ref_st), atol=1e-3, rtol=1e-3)
+            assert np.allclose(np.array(got_hist), np.array(ref_hist), atol=1e-3, rtol=1e-3)
+
+
 
 

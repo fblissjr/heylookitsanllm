@@ -71,6 +71,7 @@ PATCH_QWEN4_QSA_SELECT_FAST = "heylook#qwen4-qsa-select-fast"
 PATCH_QWEN4_MTP_INDEX_SHARE = "heylook#qwen4-mtp-index-share"
 PATCH_QWEN4_DENSE_VERIFY_SDPA = "heylook#qwen4-dense-verify-sdpa"
 PATCH_QWEN4_PLE_FAST = "heylook#qwen4-ple-fast"
+PATCH_NATIVE_GDN = "heylook#native-gated-delta"
 QWEN4_SDPA_ROWS_ATTR = "_heylook_qsa_sdpa_rows"
 QWEN4_SDPA_DTYPE_ATTR = "_heylook_qsa_sdpa_dtype"
 QWEN4_ATTN_PARAMS = (
@@ -1802,6 +1803,261 @@ def install_qwen4_mtp_index_share() -> bool:
     return True
 
 
+_NATIVE_GDN_CAPS: Optional[tuple[bool, bool, bool]] = None
+
+
+def native_gdn_enabled() -> bool:
+    """True unless ``HEYLOOK_NATIVE_GDN`` is explicitly turned off."""
+    return _qwen4_env_enabled("HEYLOOK_NATIVE_GDN", default=True)
+
+
+def _reset_native_gdn_caps_cache() -> None:
+    global _NATIVE_GDN_CAPS
+    _NATIVE_GDN_CAPS = None
+
+
+def _native_gdn_caps() -> tuple[bool, bool, bool]:
+    """Return ``(available, supports_mask, supports_intermediate_states)`` for ``mx.fast.gated_delta_update``."""
+    global _NATIVE_GDN_CAPS
+    if _NATIVE_GDN_CAPS is not None:
+        return _NATIVE_GDN_CAPS
+    try:
+        import mlx.core as mx
+    except Exception:
+        _NATIVE_GDN_CAPS = (False, False, False)
+        return _NATIVE_GDN_CAPS
+
+    fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
+    if not callable(fn) or not mx.metal.is_available():
+        _NATIVE_GDN_CAPS = (False, False, False)
+        return _NATIVE_GDN_CAPS
+
+    q = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
+    k = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
+    v = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
+    g = mx.ones((1, 2, 1), dtype=mx.float32)
+    beta = mx.zeros((1, 2, 1), dtype=mx.float32)
+    h0 = mx.zeros((1, 1, 32, 32), dtype=mx.float32)
+
+    try:
+        out, st = fn(q, k, v, g, beta, initial_state=h0)
+        mx.eval(out, st)
+    except Exception:
+        _NATIVE_GDN_CAPS = (False, False, False)
+        return _NATIVE_GDN_CAPS
+
+    supports_mask = False
+    try:
+        m = mx.ones((1, 2), dtype=mx.bool_)
+        out_m, st_m = fn(q, k, v, g, beta, initial_state=h0, mask=m)
+        mx.eval(out_m, st_m)
+        supports_mask = True
+    except Exception:
+        supports_mask = False
+
+    supports_inter = False
+    try:
+        out_i, st_i = fn(q, k, v, g, beta, initial_state=h0, intermediate_states=True)
+        mx.eval(out_i, st_i)
+        supports_inter = tuple(st_i.shape) == (2, 1, 1, 32, 32)
+    except Exception:
+        supports_inter = False
+
+    _NATIVE_GDN_CAPS = (True, supports_mask, supports_inter)
+    return _NATIVE_GDN_CAPS
+
+
+def _run_native_gdn(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    state,
+    mask=None,
+    state_steps: Optional[int] = None,
+):
+    """Run ``mx.fast.gated_delta_update`` when available, or return ``None`` to fall back."""
+    if not native_gdn_enabled():
+        return None
+    try:
+        import mlx.core as mx
+    except Exception:
+        return None
+    if mx.default_device() != mx.gpu:
+        return None
+    fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
+    if not callable(fn):
+        return None
+
+    avail, has_mask, has_inter = _native_gdn_caps()
+    if not avail:
+        return None
+    if mask is not None and not has_mask:
+        return None
+    if state_steps is not None and state_steps > 0 and not has_inter:
+        return None
+
+    state_dtype = state.dtype if state is not None else mx.float32
+    try:
+        if state_steps is None:
+            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
+            if new_state.dtype != state_dtype:
+                new_state = new_state.astype(state_dtype)
+            return y, new_state
+        if state_steps == 0:
+            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
+            if new_state.dtype != state_dtype:
+                new_state = new_state.astype(state_dtype)
+            empty = mx.zeros((q.shape[0], 0, *new_state.shape[1:]), dtype=state_dtype)
+            return y, new_state, empty
+        y, all_states = fn(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            mask=mask,
+            intermediate_states=True,
+        )
+        final_state = all_states[-1]
+        stacked = mx.swapaxes(all_states[:state_steps], 0, 1)
+        if final_state.dtype != state_dtype:
+            final_state = final_state.astype(state_dtype)
+        if stacked.dtype != state_dtype:
+            stacked = stacked.astype(state_dtype)
+        return y, final_state, stacked
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
+def install_native_gated_delta() -> bool:
+    """Route ``mlx_vlm`` Gated Delta Net kernels through native ``mx.fast.gated_delta_update``.
+
+    Unlocks MLX's native NAX chunked prefill kernel, Metal mask support, and
+    ``intermediate_states`` rollback capture while falling back cleanly to
+    upstream ``mlx_vlm`` whenever disabled (``HEYLOOK_NATIVE_GDN=off``) or
+    unsupported by the active MLX build.
+    """
+    avail, has_mask, has_inter = _native_gdn_caps()
+    if not avail:
+        return False
+
+    patched_any = False
+
+    try:
+        from mlx_vlm.models.qwen3_5 import gated_delta as q35_gd
+    except ImportError:
+        q35_gd = None
+
+    if q35_gd is not None:
+        orig_kernel = getattr(q35_gd, "gated_delta_kernel", None)
+        if callable(orig_kernel):
+            if getattr(orig_kernel, "_heylook_patch", None) == PATCH_NATIVE_GDN:
+                patched_any = True
+            else:
+                def _q35_native_kernel(q, k, v, g, beta, state, mask=None):
+                    res = _run_native_gdn(q, k, v, g, beta, state, mask=mask, state_steps=None)
+                    if res is not None:
+                        return res
+                    return orig_kernel(q, k, v, g, beta, state, mask)
+
+                _q35_native_kernel._heylook_patch = PATCH_NATIVE_GDN
+                _q35_native_kernel._heylook_upstream = orig_kernel
+                q35_gd.gated_delta_kernel = _q35_native_kernel
+                patched_any = True
+
+        orig_with_states = getattr(q35_gd, "gated_delta_update_with_states", None)
+        compute_g_beta = getattr(q35_gd, "_compute_g_beta", None)
+        if callable(orig_with_states) and callable(compute_g_beta):
+            if getattr(orig_with_states, "_heylook_patch", None) == PATCH_NATIVE_GDN:
+                patched_any = True
+            else:
+                def _q35_native_with_states(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    state=None,
+                    mask=None,
+                    use_kernel=True,
+                    state_steps=None,
+                ):
+                    if use_kernel and native_gdn_enabled():
+                        import mlx.core as mx
+
+                        B, T, _Hk, Dk = k.shape
+                        steps = T if state_steps is None else int(state_steps)
+                        if 0 <= steps <= T and mx.default_device() == mx.gpu and mx.metal.is_available():
+                            g, beta = compute_g_beta(A_log, a, b, dt_bias)
+                            if g.ndim == 3:
+                                init = (
+                                    state
+                                    if state is not None
+                                    else mx.zeros((B, v.shape[-2], v.shape[-1], Dk), dtype=mx.float32)
+                                )
+                                res = _run_native_gdn(
+                                    q, k, v, g, beta, init, mask=mask, state_steps=steps
+                                )
+                                if res is not None:
+                                    return res
+                    return orig_with_states(
+                        q,
+                        k,
+                        v,
+                        a,
+                        b,
+                        A_log,
+                        dt_bias,
+                        state=state,
+                        mask=mask,
+                        use_kernel=use_kernel,
+                        state_steps=state_steps,
+                    )
+
+                _q35_native_with_states._heylook_patch = PATCH_NATIVE_GDN
+                _q35_native_with_states._heylook_upstream = orig_with_states
+                q35_gd.gated_delta_update_with_states = _q35_native_with_states
+                patched_any = True
+
+    try:
+        from mlx_vlm.models import gated_delta as top_gd
+    except ImportError:
+        top_gd = None
+
+    if top_gd is not None:
+        orig_top = getattr(top_gd, "gated_delta_kernel", None)
+        if callable(orig_top):
+            if getattr(orig_top, "_heylook_patch", None) == PATCH_NATIVE_GDN:
+                patched_any = True
+            else:
+                def _top_native_kernel(q, k, v, g, beta, state, mask=None, state_steps=None):
+                    res = _run_native_gdn(
+                        q, k, v, g, beta, state, mask=mask, state_steps=state_steps
+                    )
+                    if res is not None:
+                        return res
+                    return orig_top(q, k, v, g, beta, state, mask, state_steps)
+
+                _top_native_kernel._heylook_patch = PATCH_NATIVE_GDN
+                _top_native_kernel._heylook_upstream = orig_top
+                top_gd.gated_delta_kernel = _top_native_kernel
+                patched_any = True
+
+    if patched_any:
+        logging.info(
+            "%s active (mask=%s, intermediate_states=%s)",
+            PATCH_NATIVE_GDN,
+            has_mask,
+            has_inter,
+        )
+    return patched_any
+
+
 def _bind_qwen4_shared(model, lm) -> bool:
     """Bind the pieces a Qwen4 model shares with Qwen 3.5, plus its own Wave 1
     decode/verify bindings, and nothing else.
@@ -1810,6 +2066,7 @@ def _bind_qwen4_shared(model, lm) -> bool:
     verify binding and ``_heylook_qwen3_5_suffix_embed`` assume Qwen 3.5's
     decoder layout and stay off.
     """
+    gdn_ok = install_native_gated_delta()
     vision_ok = bind_qwen3_5_vision(model)
     hc_ok = bind_qwen4_hc_verify(lm)
     hc_fused_ok = bind_qwen4_hc_fused_down_inject(lm)
@@ -1832,7 +2089,8 @@ def _bind_qwen4_shared(model, lm) -> bool:
     if suffix_ok:
         lm._heylook_qwen4_suffix_embed = True
     bound = bool(
-        vision_ok
+        gdn_ok
+        or vision_ok
         or hc_ok
         or hc_fused_ok
         or trim_ok
@@ -1864,6 +2122,7 @@ def bind_qwen3_5_runtime(model) -> bool:
     if not any(tag in lm_mod for tag in _QWEN_LM_MODULES):
         return False
 
+    gdn_ok = install_native_gated_delta()
     verify_ok = _bind_qwen3_5_verify(lm)
     vision_ok = bind_qwen3_5_vision(model)
 
@@ -1876,7 +2135,7 @@ def bind_qwen3_5_runtime(model) -> bool:
     ):
         lm._heylook_qwen3_5_suffix_embed = True
 
-    bound = bool(verify_ok or vision_ok)
+    bound = bool(gdn_ok or verify_ok or vision_ok)
     if bound:
         lm._heylook_qwen3_5_runtime = True
     return bound

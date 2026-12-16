@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.474] - 2026-12-16
+
+Route `mlx-vlm` Gated Delta Net kernels through native `mx.fast.gated_delta_update` and clear drafter target references on `MLXProvider.unload()` (`src/heylook_llm/{__init__,providers/{mlx_provider,common/{qwen3_5_runtime,dflash_runtime}}}.py`, `tests/unit/{test_qwen3_5_runtime,test_dflash_runtime}.py`, `docs/project/CURRENT.md`).
+- **Native `mx.fast.gated_delta_update` fast path (`providers/common/qwen3_5_runtime.py`):**
+  - Added signature- and capability-guarded `install_native_gated_delta()` (`PATCH_NATIVE_GDN`, gated by `HEYLOOK_NATIVE_GDN=off` for `perf_ab.py --arm-env`) wrapping `mlx_vlm.models.qwen3_5.gated_delta.{gated_delta_kernel,gated_delta_update_with_states}` and `mlx_vlm.models.gated_delta.gated_delta_kernel`, wired from `bind_qwen3_5_runtime` and `_bind_qwen4_shared`.
+  - Probes `(available, supports_mask, supports_intermediate_states)` once per process so `mlx 0.33.0.dev` overlays unlock native NAX chunked GDN prefill, Metal `mask`, and `intermediate_states=True` speculative rollback capture while older `mlx` builds fall back cleanly to upstream `mlx-vlm`.
+- **Drafter target-ref unload hygiene (`providers/common/dflash_runtime.py`, `providers/mlx_provider.py`):**
+  - Added `detach_drafter_target_refs()` clearing target-bound attributes (`embed_tokens`, `lm_head`, `argmax_from_hidden`, `_input_embed`, `_lm_head_fn`, `_fused_context_kv_weight`) on `self._draft` before dropping it in `MLXProvider.unload()`, and cleared `_heylook_verify_dflash` on `lm_ref` alongside `_heylook_coordinated_call`.
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2451 passed, 0 skipped, 0 failed, 2 subtests passed`); `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene (`15/15`) clean.
+
 ## [2.0.473] - 2026-12-16
 
 Wire GGUF `--no-chat-input-special` parity with `v2.0.472`, recover tool calls emitted inside unclosed `<think>` blocks, and guard quoted inline `<tool_call>` mentions (`src/heylook_llm/{providers/llama_server_provider,tool_calling,thinking_parser,reasoning_parser,__init__}.py`, `tests/unit/{test_llama_server_provider,test_tool_calling,test_thinking_parser}.py`, `.claude/rules/gguf.md`, `docs/project/CURRENT.md`).

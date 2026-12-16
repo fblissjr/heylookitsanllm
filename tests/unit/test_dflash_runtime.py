@@ -471,3 +471,52 @@ class TestDFlashSessionAndSlidingMask:
         monkeypatch.setattr(conv, "prepare", lambda h: (calls.append("prep"), orig_prep(h))[1])
         _dflash2_conv_prepare(conv, x, use_kernel=False)
         assert calls == ["prep"]
+
+    def test_detach_drafter_target_refs_and_mlx_provider_unload(self):
+        from heylook_llm.providers.common.dflash_runtime import detach_drafter_target_refs
+        from heylook_llm.providers.mlx_provider import MLXProvider
+
+        # No-op on None
+        detach_drafter_target_refs(None)
+
+        inner = SimpleNamespace(embed_tokens=object(), lm_head=object())
+        drafter = SimpleNamespace(
+            embed_tokens=object(),
+            lm_head=object(),
+            argmax_from_hidden=lambda h: h,
+            _input_embed=object(),
+            _lm_head_fn=object(),
+            _fused_context_kv_weight=object(),
+            model=inner,
+        )
+        detach_drafter_target_refs((drafter, "dflash"))
+        for attr in (
+            "embed_tokens",
+            "lm_head",
+            "argmax_from_hidden",
+            "_input_embed",
+            "_lm_head_fn",
+            "_fused_context_kv_weight",
+        ):
+            assert getattr(drafter, attr) is None
+        assert inner.embed_tokens is None and inner.lm_head is None
+
+        # End-to-end through MLXProvider.unload(drain=False)
+        import threading
+
+        p = MLXProvider.__new__(MLXProvider)
+        p.model_id = "test-dflash-unload"
+        p._active_lock = threading.Lock()
+        p._active_generations = 0
+        p._strategies = {}
+        p._apc = None
+        drafter2 = SimpleNamespace(embed_tokens=object(), lm_head=object())
+        p._draft = (drafter2, "dflash")
+        p._prefix_snapshot_report = None
+        lm = SimpleNamespace(_heylook_verify_dflash=lambda *a: None)
+        p.model = SimpleNamespace(language_model=lm)
+
+        p.unload(drain=False)
+        assert p._draft is None
+        assert drafter2.embed_tokens is None and drafter2.lm_head is None
+        assert not hasattr(lm, "_heylook_verify_dflash")
