@@ -1610,6 +1610,32 @@ def test_cache_and_checkpoint_decisions_match_between_argv_and_describe(monkeypa
         assert desc.cache["kv_shift"].value is bool(want_reuse > 0)
 
 
+@pytest.mark.unit
+def test_no_chat_input_special_emitted_by_default_and_respects_overrides():
+    """Chat models pass --no-chat-input-special by default (GGUF parity with MLX
+    literal special-token safety), omitted on embedding models and when extra_args
+    sets --no-jinja or an explicit --chat-input-special override."""
+    chat_args = make_provider()._build_args(Path("/bin/llama-server"), 1234)
+    assert "--no-chat-input-special" in chat_args
+
+    embed_provider = make_provider()
+    embed_provider._embedding = True
+    embed_args = embed_provider._build_args(Path("/bin/llama-server"), 1234)
+    assert "--no-chat-input-special" not in embed_args
+
+    no_jinja_args = make_provider(extra_args=["--no-jinja"])._build_args(
+        Path("/bin/llama-server"), 1234
+    )
+    assert "--no-chat-input-special" not in no_jinja_args
+    assert "--no-jinja" in no_jinja_args
+
+    explicit_on_args = make_provider(extra_args=["--chat-input-special"])._build_args(
+        Path("/bin/llama-server"), 1234
+    )
+    assert "--no-chat-input-special" not in explicit_on_args
+    assert "--chat-input-special" in explicit_on_args
+
+
 def test_gguf_metrics_report_what_is_known_and_null_the_rest(tmp_path, monkeypatch):
     """gguf was absent from /v1/system/metrics (no get_metrics), so the perf
     page said "No models loaded" with a gguf model resident. Read through the

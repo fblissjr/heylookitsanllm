@@ -1176,7 +1176,16 @@ class LlamaServerProvider(BaseProvider):
         # and a few dozen per request, not per token. Before extra_args, so
         # an explicit -lv there wins (llama.cpp takes the last occurrence).
         args += ["-lv", "4"]
-        args += list(cfg.get("extra_args") or [])
+        extra_args = list(cfg.get("extra_args") or [])
+        # llama-server defaults chat_input_special=true; pass --no-chat-input-special
+        # for parity with MLX literal special-token safety unless --no-jinja or an
+        # explicit chat-input-special override is present in extra_args.
+        if not any(
+            str(a) in ("--no-jinja", "--chat-input-special", "--no-chat-input-special")
+            for a in extra_args
+        ):
+            args += ["--no-chat-input-special"]
+        args += extra_args
         return args
 
     def _record_load_report(self, auto_ubatch: Optional[int],

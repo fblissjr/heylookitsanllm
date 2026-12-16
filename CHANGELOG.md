@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.473] - 2026-12-16
+
+Wire GGUF `--no-chat-input-special` parity with `v2.0.472`, recover tool calls emitted inside unclosed `<think>` blocks, and guard quoted inline `<tool_call>` mentions (`src/heylook_llm/{providers/llama_server_provider,tool_calling,thinking_parser,reasoning_parser,__init__}.py`, `tests/unit/{test_llama_server_provider,test_tool_calling,test_thinking_parser}.py`, `.claude/rules/gguf.md`, `docs/project/CURRENT.md`).
+- **GGUF literal special-token safety parity (`providers/llama_server_provider.py`):**
+  - `_build_args` now passes `--no-chat-input-special` on chat spawns by default (matching `v2.0.472`'s MLX literal special-token safety, since `llama-server` defaults `chat_input_special=true`), omitted on embedding spawns and whenever `extra_args` specifies `--no-jinja` or an explicit `--chat-input-special` / `--no-chat-input-special` override.
+- **Unclosed `<think>` tool-call recovery (`tool_calling.py`, `thinking_parser.py`, `reasoning_parser.py`):**
+  - Added canonical `ToolExitSpec` / `tool_exit_spec(parser_name)` and wired it through `parser_factory_for` -> `select_reasoning_parser` -> `HybridThinkingParser` / `StreamingThinkingParser` when `tools` are offered and `tool_choice != "none"`.
+  - Valid closed tool calls emitted before `</think>` (followed by EOF, another call, or a late `</think>`, which is dropped cleanly) exit reasoning into `content` for both streaming and non-streaming paths, while bare mentions, drafted calls followed by more reasoning, and truncated calls stay in `thinking`.
+- **Quoted inline `<tool_call>` guard (`tool_calling.py`):**
+  - `ToolCallStreamFilter` now preserves cross-chunk lookbehind (`_prev_char`) and emits single-quoted/double-quoted/backticked marker mentions (e.g. `` `<tool_call>` ``) directly as prose without stalling streaming.
+- **Verification:** `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal (`2448 passed, 0 skipped, 0 failed, 2 subtests passed`); `scripts/syntax_check.py` (`131/131`), `scripts/check_version_sync.py`, `scripts/guard_stable_channel.sh`, and docs hygiene clean.
+
 ## [2.0.472] - 2026-12-16
 
 Add online `<think>` loop-breaker (`thinking_loop_guard`), fail-closed `heylook_prefix_snapshot_v1` checkpoint identity verification, and literal special-token protection on MLX & `cartridge.py` (`src/heylook_llm/{config,capabilities,samplers,conversation_generate_api,preset_snapshots,schema/{messages,converters,responses},providers/{base,mlx_provider,llama_server_provider,common/{thinking_budget,prefix_cache,vlm_engine,b1_runner,vlm_inputs,cartridge}}}.py`, `frontend/js/{settings,engine}.js`, `tests/unit/{test_thinking_budget,test_prefix_cache_snapshot,test_vlm_inputs,test_request_schema_parity}.py`, `tests/e2e/{settings-thinking,decoding-visibility}.test.mjs`, `docs/{api_contract,project/CURRENT}.md`, `src/heylook_llm/__init__.py`).

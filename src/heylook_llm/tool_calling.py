@@ -106,6 +106,52 @@ def tool_preserve_tokens(parser_name: Optional[str]) -> frozenset[str]:
     return _TOOL_PRESERVE_TOKENS.get(parser_name, frozenset())
 
 
+class ToolExitSpec(NamedTuple):
+    """Tool-call open/close markers used to exit an unclosed ``<think>`` block."""
+
+    open_marker: str
+    close_marker: str
+    head_kind: str
+
+    def head_state(self, body: str) -> str:
+        """Return ``'match'``, ``'pending'``, or ``'reject'`` for text right after ``open_marker``."""
+        if self.head_kind == "xml_function":
+            stripped = body.lstrip(" \t\r\n")
+            if not stripped:
+                return "pending"
+            if stripped.startswith("<function="):
+                return "match"
+            if "<function=".startswith(stripped):
+                return "pending"
+            return "reject"
+        if self.head_kind == "json_object":
+            stripped = body.lstrip()
+            if not stripped:
+                return "pending"
+            return "match" if stripped[0] in "{[" else "reject"
+        stripped = body.lstrip()
+        if not stripped:
+            return "pending"
+        return "reject" if stripped.startswith("</") else "match"
+
+
+_TOOL_EXIT_SPECS: dict[str, ToolExitSpec] = {
+    "qwen4": ToolExitSpec("<tool_call>", "</tool_call>", "xml_function"),
+    "qwen3_coder": ToolExitSpec("<tool_call>", "</tool_call>", "xml_function"),
+    "json_tools": ToolExitSpec("<tool_call>", "</tool_call>", "json_object"),
+    "glm47": ToolExitSpec("<tool_call>", "</tool_call>", "non_empty"),
+    "minimax_m2": ToolExitSpec("<minimax:tool_call>", "</minimax:tool_call>", "non_empty"),
+    "longcat": ToolExitSpec("<longcat_tool_call>", "</longcat_tool_call>", "non_empty"),
+}
+
+
+def tool_exit_spec(parser_name: Optional[str]) -> Optional[ToolExitSpec]:
+    """Return the unclosed-``<think>`` exit spec for ``parser_name``, or ``None``."""
+    if not parser_name:
+        return None
+    return _TOOL_EXIT_SPECS.get(parser_name)
+
+
 def anthropic_tools_to_openai(tools: Optional[Sequence[Any]]) -> Optional[list[dict[str, Any]]]:
     """Convert Anthropic ``ToolDefinition`` list to OpenAI function-tool dicts."""
     if not tools:
@@ -300,6 +346,7 @@ class ToolCallStreamFilter:
         self._hold = max(len(start_marker) - 1, 0)
         self._buf = ""
         self._in_tool = False
+        self._prev_char = ""
 
     def feed(self, text: str) -> tuple[str, list[dict[str, Any]]]:
         """Feed text; returns ``(safe_prose_to_emit, completed_tool_calls)``."""
@@ -309,21 +356,38 @@ class ToolCallStreamFilter:
         emit_parts: list[str] = []
         calls: list[dict[str, Any]] = []
 
+        def _emit(chunk: str) -> None:
+            if chunk:
+                emit_parts.append(chunk)
+                self._prev_char = chunk[-1]
+
         while self._buf:
             if not self._in_tool:
                 idx = self._buf.find(self.start_marker)
                 if idx >= 0:
+                    before = self._buf[idx - 1] if idx > 0 else self._prev_char
+                    if before in ("`", '"', "'"):
+                        after_pos = idx + len(self.start_marker)
+                        if after_pos >= len(self._buf):
+                            if idx > 0:
+                                _emit(self._buf[:idx])
+                                self._buf = self._buf[idx:]
+                            break
+                        if self._buf[after_pos] == before:
+                            _emit(self._buf[: after_pos + 1])
+                            self._buf = self._buf[after_pos + 1 :]
+                            continue
                     if idx > 0:
-                        emit_parts.append(self._buf[:idx])
+                        _emit(self._buf[:idx])
                     self._buf = self._buf[idx:]
                     self._in_tool = True
                     continue
                 if self._hold and len(self._buf) > self._hold:
                     cut = len(self._buf) - self._hold
-                    emit_parts.append(self._buf[:cut])
+                    _emit(self._buf[:cut])
                     self._buf = self._buf[cut:]
                 elif not self._hold:
-                    emit_parts.append(self._buf)
+                    _emit(self._buf)
                     self._buf = ""
                 break
             else:
@@ -345,7 +409,7 @@ class ToolCallStreamFilter:
                 if parsed_calls:
                     calls.extend(parsed_calls)
                 elif rem:
-                    emit_parts.append(rem)
+                    _emit(rem)
                 self._in_tool = False
 
         return "".join(emit_parts), calls

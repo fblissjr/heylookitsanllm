@@ -826,6 +826,7 @@ def select_reasoning_parser(
     resumes_thinking: bool = False,
     preserve_tokens: frozenset[str] = frozenset(),
     post_tool_response: bool = False,
+    tool_exit_spec: Any = None,
 ) -> ReasoningParser:
     """Pick a parser from ``ModelTemplateInfo``. ``None`` returns a
     pass-through so shutdown paths + unit tests don't need a full load.
@@ -899,6 +900,7 @@ def select_reasoning_parser(
             initial_thinking=initial,
             allow_open=not prefilled_closed,
             strip_leading_open=bool(initial and prefills and not resumes_thinking),
+            tool_exit_spec=tool_exit_spec,
         )
     else:
         parser = PassThroughParser()
@@ -937,18 +939,26 @@ def parser_factory_for(provider: Any, chat_request: Any):
     msgs = getattr(chat_request, "messages", None) or ()
     post_tool_response = bool(msgs and getattr(msgs[-1], "role", None) == "tool")
     preserve_tokens: frozenset[str] = frozenset()
+    exit_spec = None
     if getattr(chat_request, "tools", None) and template_info is not None:
-        from heylook_llm.tool_calling import infer_tool_parser_name, tool_preserve_tokens
+        from heylook_llm.tool_calling import (
+            infer_tool_parser_name,
+            tool_exit_spec as _tool_exit_spec,
+            tool_preserve_tokens,
+        )
 
         parser_name = infer_tool_parser_name(getattr(template_info, "chat_template", None))
         preserve_tokens = tool_preserve_tokens(parser_name)
+        if getattr(chat_request, "tool_choice", None) != "none":
+            exit_spec = _tool_exit_spec(parser_name)
 
     def make_parser() -> ReasoningParser:
         return select_reasoning_parser(
             template_info, thinking_enabled=thinking_enabled,
             continuing=continuing, resumes_thinking=resumes_thinking,
             strip_specials=True, preserve_tokens=preserve_tokens,
-            post_tool_response=post_tool_response)
+            post_tool_response=post_tool_response,
+            tool_exit_spec=exit_spec)
 
     return make_parser
 

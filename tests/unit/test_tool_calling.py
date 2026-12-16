@@ -723,3 +723,134 @@ class TestQwen4ToolCalling:
             if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"
         )
         assert json.loads(json_deltas) == {"path": "a.py", "content": "hello"}
+
+    @pytest.mark.parametrize("quote", ["`", '"', "'"])
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_tool_call_stream_filter_guards_quoted_inline_mentions(self, quote, char_by_char):
+        text = (
+            f"Wrap calls in {quote}<tool_call>{quote} tags when invoking tools. "
+            'Here is the real call: <tool_call>{"name": "get_preset", "arguments": {"name": "Pirate"}}</tool_call>'
+        )
+        filt = ToolCallStreamFilter("<tool_call>", "</tool_call>", _fake_qwen_extractor)
+        chunks = list(text) if char_by_char else [text]
+        prose_parts: list[str] = []
+        calls: list[dict] = []
+        saw_mention_before_real = False
+        for ch in chunks:
+            p, c = filt.feed(ch)
+            if p:
+                prose_parts.append(p)
+            if c:
+                calls.extend(c)
+            if not calls and f"{quote}<tool_call>{quote}" in "".join(prose_parts):
+                saw_mention_before_real = True
+        p, c = filt.flush()
+        if p:
+            prose_parts.append(p)
+        if c:
+            calls.extend(c)
+
+        prose = "".join(prose_parts)
+        assert prose == f"Wrap calls in {quote}<tool_call>{quote} tags when invoking tools. Here is the real call: "
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "get_preset"
+        if char_by_char:
+            assert saw_mention_before_real
+
+    def test_parser_factory_recovers_unclosed_think_tool_call_streaming_and_non_streaming(self):
+        from heylook_llm.providers.common.template_info import ModelTemplateInfo
+        from heylook_llm.reasoning_parser import parser_factory_for
+
+        class _StubProvider:
+            def __init__(self, info):
+                self._info = info
+
+            def template_info(self):
+                return self._info
+
+            def effective_thinking(self, _req):
+                return True
+
+        qwen4_tmpl = (
+            "Reasoning effort is set to medium."
+            "<tool_call>\n<function={function-name}>\n</function>\n</tool_call>"
+        )
+        info = ModelTemplateInfo(
+            chat_template=qwen4_tmpl,
+            has_thinking_markers=True,
+            prefills_thinking=True,
+            special_tokens=frozenset({"<|im_end|>", "<tool_call>", "</tool_call>"}),
+        )
+        provider = _StubProvider(info)
+        tools = self._tools()
+        chat_req = ChatRequest(
+            model="qwen4",
+            messages=[ChatMessage(role="user", content="Edit a.py")],
+            tools=tools,
+        )
+        make_parser = parser_factory_for(provider, chat_req)
+
+        # Streaming through StreamingEventTranslator
+        translator = StreamingEventTranslator(
+            "msg_unclosed", "qwen4", thinking_parser=make_parser(), tool_filter=Qwen4ToolStreamFilter(tools)
+        )
+        raw_stream = (
+            "Need to edit a.py.\n"
+            "<tool_call>\n<function=edit_file>\n<parameter=path>\na.py\n</parameter>\n"
+            "<parameter=content>\nhello\n</parameter>\n</function>\n</tool_call>\n</think><|im_end|>"
+        )
+        raw_events = []
+        for ch in list(raw_stream):
+            raw_events.extend(translator.process_chunk(ch))
+        raw_events.extend(translator.flush())
+        raw_events.append(translator.message_delta_event())
+
+        parsed = [json.loads(ev.split("data: ", 1)[1]) for ev in raw_events]
+        starts = [e["content_block"] for e in parsed if e["type"] == "content_block_start"]
+        assert [b["type"] for b in starts] == ["thinking", "tool_use"]
+        assert starts[1]["name"] == "edit_file"
+        thinking_text = "".join(
+            e["delta"]["thinking"]
+            for e in parsed
+            if e["type"] == "content_block_delta" and e["delta"]["type"] == "thinking_delta"
+        )
+        assert thinking_text == "Need to edit a.py.\n"
+
+        # Non-streaming through _non_stream_messages
+        msg_req = MessageCreateRequest(
+            model="qwen4",
+            messages=[Message(role="user", content="Edit a.py")],
+            tools=[_sample_tool()],
+        )
+
+        def _gen():
+            yield GenerationChunk(text=raw_stream, finish_reason="stop", prompt_tokens=5, generation_tokens=20)
+
+        resp = asyncio.run(
+            _non_stream_messages(
+                _gen(),
+                msg_req,
+                "req_unclosed",
+                0.0,
+                provider=provider,
+                make_parser=make_parser,
+                tool_filter=Qwen4ToolStreamFilter(tools),
+            )
+        )
+        assert resp.stop_reason == "tool_use"
+        assert [b.type for b in resp.content] == ["thinking", "tool_use"]
+        assert resp.content[0].thinking == "Need to edit a.py.\n"
+        assert resp.content[1].name == "edit_file"
+        assert resp.content[1].input == {"path": "a.py", "content": "hello"}
+
+        # tool_choice="none" keeps <tool_call> inside thinking
+        chat_none = ChatRequest(
+            model="qwen4",
+            messages=[ChatMessage(role="user", content="Edit a.py")],
+            tools=tools,
+            tool_choice="none",
+        )
+        p_none = parser_factory_for(provider, chat_none)()
+        out_none = p_none.process_chunk(raw_stream) + p_none.flush()
+        assert "".join(t for k, t in out_none if k == "content") == ""
+        assert "<function=edit_file>" in "".join(t for k, t in out_none if k == "thinking")

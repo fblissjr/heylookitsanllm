@@ -11,7 +11,7 @@ paths:
 
 ## Templates
 
-- llama-server runs `--jinja` with reasoning pre-split. The provider's `template_info()` is None, which routes heylook's parsers to pass-through. Never re-parse another engine's split output.
+- llama-server runs `--jinja` with reasoning pre-split. The provider's `template_info()` is None, which routes heylook's parsers to pass-through. Never re-parse another engine's split output. Chat spawns also pass `--no-chat-input-special` by default (matching MLX literal special-token safety) unless `extra_args` specifies `--no-jinja` or an explicit `--chat-input-special` override.
 - The template is a four-rung ladder resolved at spawn, and every spawn logs which rung won: explicit `chat_template_path` (`--chat-template-file`) > the operator override `chat_template.heylook.jinja` > a `chat_template.jinja` sidecar beside the .gguf > the template embedded in the GGUF. `use_sidecar_chat_template = false` keeps the embedded one without deleting a file from a downloaded snapshot.
 - A template can change with no heylook.toml change (drop a file next to the weights). Any measurement that varies by prompt format must first establish which template each arm ran against.
 - `chat_template_source` is MLX-only and does not reach this provider; it is a different mechanism with a deliberately different name.

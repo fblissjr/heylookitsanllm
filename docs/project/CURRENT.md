@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-16, v2.0.472, `main`.
+Last updated: 2026-12-16, v2.0.473, `main`.
 
 This file is the **session-start dashboard**: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -26,6 +26,7 @@ Only what was actually run, and when. A suite not re-run is listed as such rathe
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.473 Wire GGUF `--no-chat-input-special` (`v2.0.472` parity), recover tool calls emitted inside unclosed `<think>` blocks (`ToolExitSpec` in `tool_calling.py` + `thinking_parser.py` + `reasoning_parser.py`), and guard quoted inline `<tool_call>` mentions in `ToolCallStreamFilter` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2448/2448 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene clean. | v2.0.473 |
 | v2.0.472 Add MLX `<think>` loop-breaker (`thinking_loop_guard`: `off\|standard\|strict` + `performance.decoding.thinking_loop_broken_at`), fail-closed `heylook_prefix_snapshot_v1` identity hashes (`config_sha256`/`tokenizer_sha256`/`adapter_sha256`/`layer_count`), and literal special-token protection on MLX & `cartridge.py` (`CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2432/2432 passed, 0 skipped** (2 subtests); `node --test tests/e2e/*.test.mjs` **59/59 passed**; `scripts/syntax_check.py` (`131/131`), `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene clean. | v2.0.472 |
 | v2.0.471 Fix `#/anatomy` mobile CSS glitches (`frontend/applets/anatomy/anatomy.css`) — `<select>` ellipsis/clip & narrow-toolbar stacking, `minmax(0, 1fr)` + `min-width: 0` isolating table horizontal scroll to `.table-wrapper`, & `.anatomy-peek .btn` nowrap, plus mobile regression guards in `tests/e2e/run.mjs` (`CHANGELOG.md`) | Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.471 |
 | v2.0.470 Trim unused transitive bloat & native/network surface (`pyproject.toml`, `uv.lock`) — replaced `uvicorn[standard]` with `uvicorn` + `httptools`, dropped `py-spy` from dev, excluded `datasets`/`cryptography`/`hf-xet`/`kernels`/`sounddevice`/`websockets` (**−16 packages**, `105 → 89`; `.venv` `1,321.3 → 1,112.1 MiB`, `−209.2 MiB`; `CHANGELOG.md`) | `.venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2425/2425 passed, 0 skipped** (2 subtests); Chrome CDP `cd tests/e2e && node run.mjs` **51/51 passed** (`0` page errors); `scripts/syntax_check.py` (`131/131`), `scripts/vendor_frontend.py --verify`, `check_version_sync.py`, `guard_stable_channel.sh`, & docs hygiene (`15/15`) clean. | v2.0.470 |

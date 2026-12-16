@@ -106,3 +106,73 @@ class TestHybridThinkingParser:
         )
         assert thinking == 'Thinking'
         assert content == 'Answer'
+
+
+class TestUnclosedThinkToolExit:
+    """Tool calls emitted before </think> exit reasoning cleanly without false positives."""
+
+    def _run(self, text: str, parser_name: str, *, char_by_char: bool = False):
+        from heylook_llm.tool_calling import tool_exit_spec
+
+        spec = tool_exit_spec(parser_name)
+        parser = HybridThinkingParser(initial_thinking=True, tool_exit_spec=spec)
+        chunks = list(text) if char_by_char else [text]
+        out = []
+        for ch in chunks:
+            out.extend(parser.process_chunk(ch))
+        out.extend(parser.flush())
+        content = "".join(t for k, t in out if k == "content")
+        thinking = "".join(t for k, t in out if k == "thinking")
+        return content, thinking
+
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_qwen4_unclosed_think_tool_call_exits_to_content(self, char_by_char):
+        raw = (
+            "Need to inspect the file.\n"
+            "<tool_call>\n<function=edit_file>\n<parameter=path>\na.py\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        content, thinking = self._run(raw, "qwen4", char_by_char=char_by_char)
+        assert thinking == "Need to inspect the file.\n"
+        assert content.startswith("<tool_call>\n<function=edit_file>")
+        assert content.endswith("</tool_call>")
+
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_json_tools_unclosed_think_with_late_close_drops_close(self, char_by_char):
+        raw = 'Checking preset.\n<tool_call>{"name": "get_preset", "arguments": {"name": "a"}}</tool_call>\n</think>'
+        content, thinking = self._run(raw, "json_tools", char_by_char=char_by_char)
+        assert thinking == "Checking preset.\n"
+        assert content == '<tool_call>{"name": "get_preset", "arguments": {"name": "a"}}</tool_call>'
+
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_multiple_tool_calls_before_close_both_exit(self, char_by_char):
+        raw = (
+            "Two calls.\n"
+            "<tool_call>\n<function=a>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=b>\n</function>\n</tool_call>"
+        )
+        content, thinking = self._run(raw, "qwen4", char_by_char=char_by_char)
+        assert thinking == "Two calls.\n"
+        assert content.count("<tool_call>") == 2
+        assert content.count("</tool_call>") == 2
+
+    @pytest.mark.parametrize("char_by_char", [False, True])
+    def test_mention_draft_and_truncated_calls_stay_in_thinking(self, char_by_char):
+        mention = "Maybe call <tool_call> edit_file later.</think>Hi"
+        c1, t1 = self._run(mention, "qwen4", char_by_char=char_by_char)
+        assert t1 == "Maybe call <tool_call> edit_file later."
+        assert c1 == "Hi"
+
+        draft = (
+            "Suppose I emit <tool_call>\n<function=edit_file>\n</function>\n</tool_call>\n"
+            "Wait, no, I should check first.</think>Done"
+        )
+        c2, t2 = self._run(draft, "qwen4", char_by_char=char_by_char)
+        assert "<function=edit_file>" in t2
+        assert "Wait, no, I should check first." in t2
+        assert c2 == "Done"
+
+        truncated = "Thinking...\n<tool_call>\n<function=edit_file>\n<parameter=path>\na.py"
+        c3, t3 = self._run(truncated, "qwen4", char_by_char=char_by_char)
+        assert c3 == ""
+        assert "<function=edit_file>" in t3

@@ -14,7 +14,7 @@ model's output then starts inside the block and never emits the opening
 tag itself. Selection is driven by ``ModelTemplateInfo.prefills_thinking``
 + the request's effective thinking flag (see select_reasoning_parser).
 """
-from typing import Tuple, Optional, List
+from typing import Any, Tuple, Optional, List
 
 
 class StreamingThinkingParser:
@@ -31,10 +31,12 @@ class StreamingThinkingParser:
         *,
         allow_open: bool = True,
         strip_leading_open: bool = False,
+        tool_exit_spec: Any = None,
     ):
         self._initial_thinking = initial_thinking
         self._allow_open = allow_open
         self._strip_leading_open = strip_leading_open
+        self._tool_exit_spec = tool_exit_spec
         self.reset()
 
     def process_chunk(self, chunk_text: str) -> list[Tuple[str, str]]:
@@ -84,22 +86,88 @@ class StreamingThinkingParser:
                     break
 
             elif self.in_thinking:
-                # Inside thinking block, looking for </think>
-                if '</think>' in self.buffer:
-                    idx = self.buffer.index('</think>')
-                    # Emit thinking content
-                    if idx > 0:
-                        results.append(('thinking', self.buffer[:idx]))
-                    self.buffer = self.buffer[idx + 8:]  # Skip </think>
-                    self.in_thinking = False
-                    self.thinking_complete = True
+                spec = self._tool_exit_spec
+                if spec is None:
+                    # Inside thinking block, looking for </think>
+                    if '</think>' in self.buffer:
+                        idx = self.buffer.index('</think>')
+                        # Emit thinking content
+                        if idx > 0:
+                            results.append(('thinking', self.buffer[:idx]))
+                        self.buffer = self.buffer[idx + 8:]  # Skip </think>
+                        self.in_thinking = False
+                        self.thinking_complete = True
+                    else:
+                        # Check for partial </think> tag
+                        if len(self.buffer) > 8:
+                            emit_len = len(self.buffer) - 8
+                            results.append(('thinking', self.buffer[:emit_len]))
+                            self.buffer = self.buffer[emit_len:]
+                        break
                 else:
-                    # Check for partial </think> tag
-                    if len(self.buffer) > 8:
-                        emit_len = len(self.buffer) - 8
-                        results.append(('thinking', self.buffer[:emit_len]))
-                        self.buffer = self.buffer[emit_len:]
-                    break
+                    open_m = spec.open_marker
+                    close_m = spec.close_marker
+                    think_idx = self.buffer.find('</think>')
+                    open_idx = self.buffer.find(open_m)
+                    if open_idx == -1 or (think_idx >= 0 and think_idx < open_idx):
+                        if think_idx >= 0:
+                            if think_idx > 0:
+                                results.append(('thinking', self.buffer[:think_idx]))
+                            self.buffer = self.buffer[think_idx + 8:]
+                            self.in_thinking = False
+                            self.thinking_complete = True
+                        else:
+                            keep = max(8, len(open_m) - 1)
+                            if len(self.buffer) > keep:
+                                emit_len = len(self.buffer) - keep
+                                results.append(('thinking', self.buffer[:emit_len]))
+                                self.buffer = self.buffer[emit_len:]
+                            break
+                    else:
+                        if open_idx > 0:
+                            results.append(('thinking', self.buffer[:open_idx]))
+                            self.buffer = self.buffer[open_idx:]
+                            continue
+                        body = self.buffer[len(open_m):]
+                        close_in_body = body.find(close_m)
+                        think_in_body = body.find('</think>')
+                        if think_in_body >= 0 and (close_in_body == -1 or think_in_body < close_in_body):
+                            results.append(('thinking', self.buffer[:len(open_m) + think_in_body]))
+                            self.buffer = self.buffer[len(open_m) + think_in_body + 8:]
+                            self.in_thinking = False
+                            self.thinking_complete = True
+                            continue
+                        state = spec.head_state(body)
+                        if state == "reject":
+                            results.append(('thinking', open_m))
+                            self.buffer = body
+                            continue
+                        if state == "pending":
+                            break
+                        if close_in_body == -1:
+                            break
+                        call_end = len(open_m) + close_in_body + len(close_m)
+                        after = self.buffer[call_end:]
+                        after_stripped = after.lstrip(" \t\r\n")
+                        if not after_stripped:
+                            break
+                        if after_stripped.startswith('</think>'):
+                            results.append(('content', self.buffer[:call_end]))
+                            self.buffer = after_stripped[8:]
+                            self.in_thinking = False
+                            self.thinking_complete = True
+                            continue
+                        if after_stripped.startswith(open_m):
+                            results.append(('content', self.buffer[:call_end]))
+                            self.buffer = self.buffer[call_end:]
+                            self.in_thinking = False
+                            self.thinking_complete = True
+                            continue
+                        if '</think>'.startswith(after_stripped) or open_m.startswith(after_stripped):
+                            break
+                        results.append(('thinking', self.buffer[:call_end]))
+                        self.buffer = self.buffer[call_end:]
+                        continue
 
             else:
                 # Thinking complete, everything else is content
@@ -121,6 +189,20 @@ class StreamingThinkingParser:
         """
         results = []
         if self.buffer:
+            spec = self._tool_exit_spec
+            if self.in_thinking and spec is not None and self.buffer.startswith(spec.open_marker):
+                body = self.buffer[len(spec.open_marker):]
+                close_in_body = body.find(spec.close_marker)
+                if (
+                    close_in_body >= 0
+                    and spec.head_state(body) == "match"
+                    and not body[close_in_body + len(spec.close_marker):].strip()
+                ):
+                    results.append(('content', self.buffer))
+                    self.buffer = ""
+                    self.in_thinking = False
+                    self.thinking_complete = True
+                    return results
             if self.in_thinking:
                 results.append(('thinking', self.buffer))
             else:
@@ -157,11 +239,13 @@ class HybridThinkingParser:
         *,
         allow_open: bool = True,
         strip_leading_open: bool = False,
+        tool_exit_spec: Any = None,
     ):
         self._parser = StreamingThinkingParser(
             initial_thinking=initial_thinking,
             allow_open=allow_open,
             strip_leading_open=strip_leading_open,
+            tool_exit_spec=tool_exit_spec,
         )
 
     def process_chunk(
