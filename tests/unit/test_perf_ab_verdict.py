@@ -441,3 +441,38 @@ def test_request_and_timed_thinking_budget_and_completion_metadata(monkeypatch):
     assert res["finish_reason"] == "stop"
     assert "thinking_chars" not in perf_ab.METRICS
     assert "reply_chars" not in perf_ab.METRICS
+
+
+@pytest.mark.unit
+def test_default_perf_dir_and_progress_line_format():
+    inproc = perf_ab._load_inproc()
+    assert inproc.DEFAULT_PERF_DIR == perf_ab.REPO / "data" / "perf"
+
+    line = perf_ab._format_progress_line({
+        "workload": "followup",
+        "rep": 1,
+        "warmup": False,
+        "ttft_s": 1.25,
+        "decode_tps": 84.3,
+        "gen_tokens": 256,
+        "finish_reason": "stop",
+        "spec_tokens_per_round": 2.45,
+        "followup_ttft_s": 0.42,
+        "followup_decode_tps": 88.1,
+    })
+    assert "followup:1 " in line
+    assert "ttft=1.25s" in line
+    assert "decode=84.3tok/s" in line
+    assert "finish=stop" in line
+    assert "tpr=2.45" in line
+    assert "fu=0.42s/88.1tok/s" in line
+
+    warmup_line = perf_ab._format_progress_line({
+        "workload": "short",
+        "rep": 0,
+        "warmup": True,
+        "ttft_s": 0.2,
+        "decode_tps": 90.0,
+        "gen_tokens": 64,
+    })
+    assert "short:0(warmup)" in warmup_line

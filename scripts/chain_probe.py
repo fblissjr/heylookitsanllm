@@ -55,7 +55,7 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--max-tokens", type=int, default=48)
 ap.add_argument("--config", default="{}",
                 help="in-process only: JSON merged into the model's config (a variant, or a moved model_path)")
-ap.add_argument("--out", default="internal/claude/chain_probe",
+ap.add_argument("--out", default="data/chain_probe",
                 help="directory for the JSON record (gitignored by default)")
 a = ap.parse_args()
 

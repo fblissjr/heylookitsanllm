@@ -17,7 +17,7 @@ can point at a file instead of standing alone.
     # overlay); env reaches only that arm's processes
     uv run python scripts/perf_ab.py run --model <mlx-id> --arm old=. --arm new=. \\
         --arm-env old:HEYLOOK_MLX_OVERLAY=<dir holding mlx/>
-    uv run python scripts/perf_ab.py report internal/claude/perf/ab_<...>.json
+    uv run python scripts/perf_ab.py report data/perf/ab_<...>.json
 
 HOW IT KEEPS AN A/B HONEST
 - One arm per FRESH process (a failed Metal command buffer or a warm
@@ -447,6 +447,26 @@ def _timed(provider, request) -> dict:
             "wall_s": round(time.perf_counter() - t0, 4), "reply": text}
 
 
+def _format_progress_line(row: dict) -> str:
+    """Compact one-line progress summary for a finished request rep."""
+    tag = "(warmup)" if row.get("warmup") else ""
+    parts = [
+        f"{row['workload']}:{row['rep']}{tag}",
+        f"ttft={row.get('ttft_s')}s",
+        f"decode={row.get('decode_tps')}tok/s",
+        f"gen={row.get('gen_tokens')}",
+    ]
+    if row.get("finish_reason") is not None:
+        parts.append(f"finish={row['finish_reason']}")
+    if row.get("spec_tokens_per_round") is not None:
+        parts.append(f"tpr={row['spec_tokens_per_round']}")
+    if row.get("followup_ttft_s") is not None or row.get("followup_decode_tps") is not None:
+        parts.append(
+            f"fu={row.get('followup_ttft_s')}s/{row.get('followup_decode_tps')}tok/s"
+        )
+    return " ".join(parts)
+
+
 def worker(args) -> None:
     import heylook_llm
     from heylook_llm.mlx_overlay import activate_all_overlays
@@ -493,40 +513,8 @@ def worker(args) -> None:
             return fn()
 
     provider = Provider(args.model, cfg, False)
-    live_meta = json.loads(args.live_meta) if getattr(args, "live_meta", None) else None
-    live_dir = Path(live_meta["perf_dir"]) if live_meta and live_meta.get("perf_dir") else None
-
-    def _emit_live(phase: str, **extra) -> None:
-        if not live_meta:
-            return
-        latest = sampler.samples[-1] if sampler.samples else {}
-        _load_inproc().write_live_status(
-            {
-                "job": "perf_ab",
-                "status": "running",
-                "pid": live_meta.get("parent_pid", os.getpid()),
-                "model": args.model,
-                "record_file": live_meta.get("record_file"),
-                "round": live_meta.get("round"),
-                "rounds": live_meta.get("rounds"),
-                "arm": live_meta.get("arm"),
-                "arm_spec": live_meta.get("arm_spec"),
-                "completed_steps": live_meta.get("completed_steps", 0),
-                "total_steps": live_meta.get("total_steps", 1),
-                "started_at": live_meta.get("started_at"),
-                "phase": phase,
-                "live_sample": {
-                    k: latest.get(k)
-                    for k in ("gpu_util", "mlx_active_gb", "mlx_peak_gb", "footprint_gb", "pressure")
-                    if k in latest
-                },
-                **extra,
-            },
-            perf_dir=live_dir,
-        )
 
     sampler.phase = "load"
-    _emit_live("load")
     t = time.perf_counter()
     on_worker(provider.load_model)
     load_s = round(time.perf_counter() - t, 3)
@@ -536,7 +524,7 @@ def worker(args) -> None:
         bindings = _load_inproc().collect_runtime_bindings(provider)
     except Exception:  # noqa: BLE001 - never fail an arm on passive metadata
         bindings = None
-    _emit_live("loaded", load_s=load_s)
+    print(f"PROGRESS loaded load_s={load_s}s", flush=True)
     sampling = json.loads(args.sampling) if getattr(args, "sampling", None) else {}
     max_tokens_override = getattr(args, "max_tokens", None)
 
@@ -556,7 +544,6 @@ def worker(args) -> None:
                            {"type": "text", "text": content}]
             messages = [{"role": "user", "content": content}]
             sampler.phase = f"{name}:{rep}"
-            _emit_live(f"{name}:{rep}", workload=name, rep=rep, warmup=rep == 0)
             row = on_worker(
                 lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
             )
@@ -564,7 +551,6 @@ def worker(args) -> None:
                 messages += [{"role": "assistant", "content": row["reply"]},
                              {"role": "user", "content": _prompt(0, spec["followup"])}]
                 sampler.phase = f"{name}:{rep}:followup"
-                _emit_live(f"{name}:{rep}:followup", workload=name, rep=rep, warmup=rep == 0)
                 fu = on_worker(
                     lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
                 )
@@ -585,18 +571,7 @@ def worker(args) -> None:
             row.pop("reply", None)
             row.update(workload=name, rep=rep, warmup=rep == 0)
             requests.append(row)
-            _emit_live(
-                f"{name}:{rep}:done",
-                workload=name,
-                rep=rep,
-                warmup=rep == 0,
-                last_metrics={
-                    "ttft_s": row["ttft_s"],
-                    "decode_tps": row["decode_tps"],
-                    "spec_draft_accept_rate": row["spec_draft_accept_rate"],
-                    "spec_tokens_per_round": row["spec_tokens_per_round"],
-                },
-            )
+            print(f"PROGRESS {_format_progress_line(row)}", flush=True)
     sampler.phase = "done"
     time.sleep(args.interval * 2)
     sampler.stop()
@@ -765,8 +740,8 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
     for name, env in parse_arm_env(args.arm_env, arms).items():
         arms[name]["env"] = env
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out or REPO / "internal" / "claude" / "perf" /
-               f"ab_{args.model}_{stamp}.json")
+    inproc = _load_inproc()
+    out = Path(args.out or inproc.DEFAULT_PERF_DIR / f"ab_{args.model}_{stamp}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     sampling = {
         "temperature": float(args.temperature),
@@ -791,8 +766,6 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
     base_config_json = json.dumps({"provider": base_provider, "config": cfg})
     record["page_cache"] = prime_page_cache(str(cfg.get("model_path") or ""))
     out.write_text(json.dumps(record, indent=1))
-    inproc = _load_inproc()
-    started_at = round(time.time(), 3)
     names = list(arms)
     total_steps = args.rounds * len(names)
     completed_steps = 0
@@ -802,43 +775,9 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
             arm = arms[name]
             part = scratch / f"{stamp}-{name}-{rnd}.json"
             nonce += 100_000
-            inproc.write_live_status(
-                {
-                    "job": "perf_ab",
-                    "status": "running",
-                    "model": args.model,
-                    "record_file": out.name,
-                    "round": rnd,
-                    "rounds": args.rounds,
-                    "arm": name,
-                    "arm_spec": arm["spec"],
-                    "completed_steps": completed_steps,
-                    "total_steps": total_steps,
-                    "started_at": started_at,
-                    "phase": "waiting_quiet",
-                },
-                perf_dir=out.parent,
-            )
             quiet = wait_quiet(args.quiet_timeout, gpu_max=int(args.gpu_max))
             print(f"round {rnd} arm {name} ({arm['spec']}) waited {quiet['waited_s']}s"
                   f"{'' if quiet['quiet'] else ' -- NOT quiet'}", flush=True)
-            live_meta = {
-                "parent_pid": os.getpid(),
-                "perf_dir": str(out.parent),
-                "record_file": out.name,
-                "round": rnd,
-                "rounds": args.rounds,
-                "arm": name,
-                "arm_spec": arm["spec"],
-                "completed_steps": completed_steps,
-                "total_steps": total_steps,
-                "started_at": started_at,
-            }
-            inproc.write_live_status(
-                {**live_meta, "job": "perf_ab", "status": "running",
-                 "pid": os.getpid(), "model": args.model, "phase": "starting_arm"},
-                perf_dir=out.parent,
-            )
             env = {**os.environ, **arm["env"], "PYTHONPATH": arm["src"]}
             cmd = [sys.executable, "-u", __file__, "_worker", "--model", args.model,
                    "--workloads", args.workloads, "--reps", str(args.reps),
@@ -846,17 +785,38 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
                    "--overrides", json.dumps(arm["overrides"]),
                    "--base-config", base_config_json,
                    "--sampling", json.dumps(sampling),
-                   "--live-meta", json.dumps(live_meta),
                    "--out", str(part)]
             if args.max_tokens is not None:
                 cmd += ["--max-tokens", str(args.max_tokens)]
-            proc = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
-            imported = re.search(r"HEYLOOK_FILE (.+)", proc.stdout)
+            proc = subprocess.Popen(
+                cmd, cwd=REPO, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            )
+            stderr_chunks: list[str] = []
+
+            def _drain_stderr(pipe=proc.stderr, sink=stderr_chunks):
+                if pipe is not None:
+                    sink.append(pipe.read())
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+            stdout_lines: list[str] = []
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    stdout_lines.append(line)
+                    if line.startswith("PROGRESS "):
+                        print(f"  [r{rnd} {name}] {line[len('PROGRESS '):]}", flush=True)
+            proc.wait()
+            err_thread.join(timeout=5)
+            stdout_text = "\n".join(stdout_lines)
+            stderr_text = "".join(stderr_chunks)
+            imported = re.search(r"HEYLOOK_FILE (.+)", stdout_text)
             expect = str(Path(arm["src"]) / "heylook_llm")
             if not imported or not imported.group(1).startswith(expect):
                 sys.exit(f"arm {name}: imported {imported.group(1) if imported else '?'}, "
-                         f"expected under {expect}\n{proc.stderr[-2000:]}")
-            build = re.search(r"MLX_BUILD (\S+) (.+)", proc.stdout)
+                         f"expected under {expect}\n{stderr_text[-2000:]}")
+            build = re.search(r"MLX_BUILD (\S+) (.+)", stdout_text)
             mlx_build = {"version": build.group(1), "file": build.group(2)} if build else None
             if mlx_build:
                 bad = overlay_mismatch(arm["env"], mlx_build["file"],
@@ -866,26 +826,19 @@ def _run(args, scratch: Path, created: list[Path]) -> None:
             elif arm["env"].get("HEYLOOK_MLX_OVERLAY"):
                 sys.exit(f"arm {name}: sets HEYLOOK_MLX_OVERLAY but reported no MLX build")
             if proc.returncode != 0 or not part.exists():
-                sys.exit(f"arm {name} failed:\n{proc.stderr[-3000:]}")
-            arm["runs"].append({"round": rnd, "quiet_wait": quiet, "mlx_build": mlx_build,
-                                **json.loads(part.read_text())})
+                sys.exit(f"arm {name} failed:\n{stderr_text[-3000:]}")
+            arm_run = {"round": rnd, "quiet_wait": quiet, "mlx_build": mlx_build,
+                       **json.loads(part.read_text())}
+            arm["runs"].append(arm_run)
             completed_steps += 1
+            print(
+                f"  [r{rnd} {name}] done ({completed_steps}/{total_steps}) "
+                f"load={arm_run.get('load_s')}s idle_gpu={arm_run.get('idle_gpu_util')}%",
+                flush=True,
+            )
             out.write_text(json.dumps(record, indent=1))
     record["status"] = "done"
     out.write_text(json.dumps(record, indent=1))
-    inproc.write_live_status(
-        {
-            "job": "perf_ab",
-            "status": "done",
-            "model": args.model,
-            "record_file": out.name,
-            "completed_steps": completed_steps,
-            "total_steps": total_steps,
-            "started_at": started_at,
-            "phase": "done",
-        },
-        perf_dir=out.parent,
-    )
     print(f"wrote {out}")
     report_text(record)
 
@@ -1135,7 +1088,7 @@ def main() -> None:
     p = sub.add_parser("report")
     p.add_argument("path")
     w = sub.add_parser("_worker")
-    for flag in ("--model", "--workloads", "--overrides", "--base-config", "--sampling", "--live-meta", "--out"):
+    for flag in ("--model", "--workloads", "--overrides", "--base-config", "--sampling", "--out"):
         w.add_argument(flag)
     w.add_argument("--reps", type=int)
     w.add_argument("--interval", type=float)

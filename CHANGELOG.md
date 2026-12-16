@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.479] - 2026-12-16
+
+Retire `scripts/perf_dashboard.py` and `.live_status.json` heartbeat plumbing, stream live per-rep progress directly to stdout in `scripts/perf_ab.py`, and move default benchmark/probe output storage from `internal/claude/` to `data/` (`src/heylook_llm/__init__.py`, `scripts/{_inproc,perf_ab,mlx_profile,chain_probe,README.md}`, `tests/unit/test_perf_ab_verdict.py`).
+- **Retired standalone dashboard (`scripts/perf_dashboard.py`, `tests/unit/test_perf_dashboard.py`, `.agents/skills/perf-dashboard/SKILL.md`):**
+  - Removed the standalone `:8787` HTTP dashboard, its unit tests, its skill, and `write_live_status`/`read_live_status` heartbeat plumbing from `scripts/_inproc.py`, `scripts/perf_ab.py`, and `scripts/mlx_profile.py`.
+- **Live stdout progress (`scripts/perf_ab.py`):**
+  - Streamed `_worker` stdout line-by-line in `_run()`, printing per-rep TTFT, decode tok/s, token count, finish reason, speculative `tpr`, and follow-up timings as each rep completes.
+- **Unified `data/` output paths (`scripts/_inproc.py`, `scripts/perf_ab.py`, `scripts/mlx_profile.py`, `scripts/chain_probe.py`):**
+  - Moved `DEFAULT_PERF_DIR` to `data/perf/` and `scripts/chain_probe.py` default `--out` to `data/chain_probe/` (both gitignored under `/data/*`).
+
 ## [2.0.478] - 2026-12-16
 
 End-to-end **frontend wiring, anti-theater test hardening, and API/plugin alignment** pass following `v2.0.477`: fix Loom sampler/capability bugs and dead frontend engine-fact reads, prune obsolete test scaffolding while adding P0 Wave 1–2 runtime coverage, and sync `docs/api_contract.md`, `docs/api_integration.md`, and `heylook-provider v0.30.14` (`c1a7b3f`).
