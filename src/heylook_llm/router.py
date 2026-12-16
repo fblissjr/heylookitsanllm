@@ -104,6 +104,7 @@ class ModelRouter:
 
         # Observability (S1.2). Set by api.py lifespan after construction.
         self.memory_manager: Optional[Any] = None
+        self._shutting_down: bool = False
 
         # Startup pre-warm is OPT-IN and only ever explicit (`--model-id`):
         # opening the server must not pin a multi-GB model into RAM nobody
@@ -320,15 +321,30 @@ class ModelRouter:
             return self.loading_locks[model_id]
 
     def _check_cache(self, model_id: str) -> Optional[BaseProvider]:
-        """Check if model is in cache. Uses fine-grained locking."""
+        """Check if model is in cache; auto-evict dead providers so callers reload cleanly."""
+        dead_provider: Optional[BaseProvider] = None
         with self.cache_lock:
             if model_id in self.providers:
-                if self.log_level <= logging.DEBUG:
-                    logging.debug(f"Cache hit for model: {model_id}. Reusing existing provider.")
-                self.providers.move_to_end(model_id)
-                self._last_used_ts[model_id] = time.time()
-                return self.providers[model_id]
-            return None
+                provider = self.providers[model_id]
+                is_alive_fn = getattr(provider, "is_alive", None)
+                if callable(is_alive_fn) and not is_alive_fn():
+                    logging.warning(
+                        f"Cached provider for '{model_id}' is no longer alive; evicting before reload"
+                    )
+                    dead_provider = self.providers.pop(model_id)
+                    self._last_used_ts.pop(model_id, None)
+                else:
+                    if self.log_level <= logging.DEBUG:
+                        logging.debug(f"Cache hit for model: {model_id}. Reusing existing provider.")
+                    self.providers.move_to_end(model_id)
+                    self._last_used_ts[model_id] = time.time()
+                    return provider
+        if dead_provider is not None:
+            try:
+                dead_provider.unload(drain=False)
+            except Exception:
+                logging.debug("Dead provider teardown skipped", exc_info=True)
+        return None
 
     def _teardown_provider(self, provider: BaseProvider) -> None:
         """Run a provider's unload + GC + Metal-cache clear sequence.
@@ -561,7 +577,11 @@ class ModelRouter:
             model_path = model_config.config.model_path if hasattr(model_config.config, 'model_path') else 'unknown'
             logging.info(f"Model path: {model_path}")
 
+            new_provider = None
             try:
+                with self.cache_lock:
+                    if self._shutting_down:
+                        raise RuntimeError(f"Server is shutting down; refusing to load '{model_id}'")
                 # Reserve capacity BEFORE loading (evicting if needed) so the
                 # capacity check and the load are one atomic commitment.
                 # Without a reservation, two concurrent different-model loads
@@ -638,10 +658,20 @@ class ModelRouter:
                 new_provider.warmup()
 
                 # Publish: the reservation becomes the real provider.
+                publish_aborted = False
                 with self.cache_lock:
                     self._loading.pop(model_id, None)
-                    self.providers[model_id] = new_provider
-                    self._last_used_ts[model_id] = time.time()
+                    if self._shutting_down:
+                        publish_aborted = True
+                    else:
+                        self.providers[model_id] = new_provider
+                        self._last_used_ts[model_id] = time.time()
+                if publish_aborted:
+                    try:
+                        new_provider.unload(drain=False)
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"Server shut down while loading model '{model_id}'")
 
                 load_time = time.time() - load_start_time
                 logging.info(f"Successfully loaded model: {model_id} in {load_time:.2f}s")
@@ -672,14 +702,19 @@ class ModelRouter:
 
                 return new_provider
 
-            except Exception as e:
-                # Release the reservation so the failed load doesn't hold
-                # capacity forever.
+            except BaseException as e:
+                # Release the reservation so the failed/cancelled load doesn't
+                # hold capacity forever, and unload any partially started provider.
                 with self.cache_lock:
                     self._loading.pop(model_id, None)
+                if new_provider is not None:
+                    try:
+                        new_provider.unload(drain=False)
+                    except Exception:
+                        logging.debug("Cleanup of failed provider load skipped", exc_info=True)
                 load_time = time.time() - load_start_time
                 logging.error(f"Failed to load model '{model_id}' after {load_time:.2f}s: {e}")
-                raise e
+                raise
 
     def list_available_models(self) -> list[str]:
         return [m.id for m in self.app_config.models]
@@ -896,6 +931,18 @@ class ModelRouter:
 
         Returns the ids it unloaded.
         """
+        with self.cache_lock:
+            self._shutting_down = True
+
+        # Wait briefly for any in-flight model loads to notice _shutting_down
+        # and unwind before sweeping remaining resident providers.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.cache_lock:
+                if not self._loading:
+                    break
+            time.sleep(0.05)
+
         with self.cache_lock:
             items = list(self.providers.items())
             self.providers.clear()

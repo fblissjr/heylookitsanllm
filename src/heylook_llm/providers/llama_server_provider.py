@@ -45,11 +45,15 @@ import threading
 import time
 import http.client
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Dict, Generator, Optional
 
 from .. import observability, ram_fit
+from ..subprocess_lifecycle import close_socket_safely, fire_and_forget_daemon, terminate_process_group
+
+_REAL_URLOPEN = urllib.request.urlopen
 from ..chat_template_files import (
     _MEDIA_BRANCH,
     _MEDIA_MARKERS,
@@ -1615,40 +1619,48 @@ class LlamaServerProvider(BaseProvider):
 
         timeout_s = float(self.config.get("startup_timeout_s") or 300.0)
         deadline = time.time() + timeout_s
-        while True:
-            rc = self._proc.poll()
-            if rc is not None:
-                # The process is gone but the pump may still be reading what
-                # it printed on the way out, which is the error; the pipe hits
-                # EOF on its own, so this wait is short.
-                pump.join(timeout=2.0)
-                with _ACTIVE_PROCS_LOCK:
-                    _ACTIVE_PROCS.discard(self._proc)
-                self._proc = None
-                self._base_url = None
-                self._cleanup_handles()
-                raise LlamaServerLoadExit(
-                    f"llama-server exited with code {rc} while loading "
-                    f"'{self.model_id}' -- {log_ref}"
-                    + self._spawn_log.error_excerpt()
-                )
-            try:
-                with urllib.request.urlopen(self._base_url + "/health", timeout=5) as resp:
-                    if resp.status == 200:
-                        break
-            except urllib.error.HTTPError as e:
-                if e.code != 503:  # 503 = "Loading model", keep waiting
-                    logging.debug(f"[GGUF] health probe HTTP {e.code}")
-            except (urllib.error.URLError, OSError):
-                pass  # not listening yet
-            if time.time() > deadline:
-                excerpt = self._spawn_log.error_excerpt()
-                self.unload()
-                raise RuntimeError(
-                    f"llama-server for '{self.model_id}' not ready after "
-                    f"{timeout_s:.0f}s -- {log_ref}" + excerpt
-                )
-            time.sleep(0.5)
+        try:
+            while True:
+                rc = self._proc.poll()
+                if rc is not None:
+                    # The process is gone but the pump may still be reading what
+                    # it printed on the way out, which is the error; the pipe hits
+                    # EOF on its own, so this wait is short.
+                    pump.join(timeout=2.0)
+                    with _ACTIVE_PROCS_LOCK:
+                        _ACTIVE_PROCS.discard(self._proc)
+                    self._proc = None
+                    self._base_url = None
+                    self._cleanup_handles()
+                    raise LlamaServerLoadExit(
+                        f"llama-server exited with code {rc} while loading "
+                        f"'{self.model_id}' -- {log_ref}"
+                        + self._spawn_log.error_excerpt()
+                    )
+                try:
+                    with urllib.request.urlopen(self._base_url + "/health", timeout=5) as resp:
+                        if resp.status == 200:
+                            break
+                except urllib.error.HTTPError as e:
+                    if e.code != 503:  # 503 = "Loading model", keep waiting
+                        logging.debug(f"[GGUF] health probe HTTP {e.code}")
+                except (urllib.error.URLError, OSError):
+                    pass  # not listening yet
+                if time.time() > deadline:
+                    excerpt = self._spawn_log.error_excerpt()
+                    self.unload()
+                    raise RuntimeError(
+                        f"llama-server for '{self.model_id}' not ready after "
+                        f"{timeout_s:.0f}s -- {log_ref}" + excerpt
+                    )
+                time.sleep(0.5)
+        except BaseException:
+            if self._proc is not None:
+                try:
+                    self.unload(drain=False)
+                except Exception:
+                    pass
+            raise
 
         self._spawn_log.loaded()
         self.running_ctx = self._read_running_ctx()
@@ -1740,6 +1752,17 @@ class LlamaServerProvider(BaseProvider):
                 _ACTIVE_PROCS.discard(p)
             _ACTIVE_PROCS.add(proc)
 
+    def is_alive(self) -> bool:
+        """True while llama-server is ready and its subprocess (if spawned) has not exited."""
+        if self.lifecycle_state != "ready":
+            return False
+        if not getattr(self, "_base_url", None):
+            return False
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is not None:
+            return False
+        return True
+
     def unload(self, *, drain: bool = True):
         """Stop this model's llama-server.
 
@@ -1756,6 +1779,20 @@ class LlamaServerProvider(BaseProvider):
         llama-server holding GPU memory for the life of the parent, which is
         far worse than an unreaped child -- and skips both waits.
         """
+        self._ensure_lifecycle()
+        if drain:
+            drained = self.begin_drain(
+                timeout=30.0,
+                extra_busy_check=lambda: bool((self.generation_queue_stats() or {}).get("waiting", 0)),
+            )
+            if not drained:
+                logging.warning(
+                    f"[GGUF] Force unloading '{self.model_id}' after 30s with "
+                    f"{self.active_generations} active generation(s)"
+                )
+        else:
+            self.begin_drain(timeout=0.0)
+
         proc = getattr(self, "_proc", None)
         self._proc = None
         self._base_url = None
@@ -1766,6 +1803,7 @@ class LlamaServerProvider(BaseProvider):
             with _ACTIVE_PROCS_LOCK:
                 _ACTIVE_PROCS.discard(proc)
             self._cleanup_handles()
+            self.mark_unloaded()
             return
         if not drain:
             try:
@@ -1778,17 +1816,7 @@ class LlamaServerProvider(BaseProvider):
                     exc_info=True,
                 )
             self._cleanup_handles()
-            # LEFT REGISTERED, deliberately: this call did not wait, so it
-            # cannot know the server exited, and dropping it from the registry
-            # would leave nothing at all watching the pid. It is SAFE to leave
-            # precisely because we did not wait -- the Popen is unreaped, so
-            # `poll()` in _kill_orphans still speaks for this pid rather than
-            # for whatever may have inherited it.
-            #
-            # What that backstop gives is a SIGTERM followed by SIGKILL
-            # escalation at interpreter exit if the subprocess still ignores
-            # SIGTERM. The deliberate teardown path (router eviction, lifespan
-            # shutdown) waits cleanly instead of deferring to atexit.
+            self.mark_unloaded()
             logging.warning(
                 f"[GGUF] llama-server for '{self.model_id}' was signalled from a "
                 "destructor and not waited on. A provider collected with a live "
@@ -1802,20 +1830,15 @@ class LlamaServerProvider(BaseProvider):
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.discard(proc)
         try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)  # llama-server handles SIGTERM gracefully
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                logging.warning(f"[GGUF] llama-server for '{self.model_id}' ignored SIGTERM; killing")
-                os.killpg(pgid, signal.SIGKILL)
-                proc.wait(timeout=5)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            logging.error(f"[GGUF] error stopping llama-server for '{self.model_id}'", exc_info=True)
+            terminate_process_group(
+                proc,
+                label=f"[GGUF] llama-server for '{self.model_id}'",
+                sigterm_timeout=10.0,
+                sigkill_timeout=5.0,
+            )
         finally:
             self._cleanup_handles()
+            self.mark_unloaded()
             logging.info(f"[GGUF] llama-server for '{self.model_id}' stopped")
 
     # ------------------------------------------------------------------
@@ -2249,7 +2272,65 @@ class LlamaServerProvider(BaseProvider):
             raise GenerationFailed("llama-server /apply-template returned no prompt")
         return prompt
 
+    def _open_cancellable_stream(self, url: str, body: bytes, timeout: float, abort_event):
+        """Open a streaming POST to llama-server with cooperative socket abort."""
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        cancel_lock = threading.Lock()
+        cancelled = {"flag": False}
+
+        def _abort_socket():
+            with cancel_lock:
+                cancelled["flag"] = True
+            close_socket_safely(conn)
+
+        if abort_event is not None and getattr(abort_event, "set_abort_callback", None) is not None:
+            abort_event.set_abort_callback(_abort_socket)
+
+        with cancel_lock:
+            if cancelled["flag"] or (abort_event is not None and abort_event.is_set()):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return None, None
+
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+        )
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            raw = resp.read()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            detail = f"llama-server returned HTTP {resp.status}"
+            try:
+                parsed_err = json.loads(raw.decode(errors="replace"))
+                if isinstance(parsed_err, dict):
+                    detail = parsed_err.get("error", {}).get("message") or str(parsed_err)
+            except Exception:
+                pass
+            if resp.status == 400:
+                raise InvalidGenerationRequest(detail)
+            raise GenerationFailed(detail)
+        return resp, conn
+
     def create_chat_completion(self, request: ChatRequest, abort_event=None) -> Generator:
+        with self.acquire_lease(op="generation"):
+            yield from self._create_chat_completion_inner(request, abort_event)
+
+    def _create_chat_completion_inner(self, request: ChatRequest, abort_event=None) -> Generator:
         if self.embedding:
             raise InvalidGenerationRequest("Embedding models accept /v1/embeddings, not generation")
         if self._base_url is None:
@@ -2257,9 +2338,11 @@ class LlamaServerProvider(BaseProvider):
         payload, sampling_report = self._build_payload_with_sampling(request)
         echo_chars, echo_thinking_chars = self._continuation_echo_chars(request, payload)
 
+        url = self._base_url + "/v1/chat/completions"
+        body_bytes = json.dumps(payload).encode()
         http_request = urllib.request.Request(
-            self._base_url + "/v1/chat/completions",
-            data=json.dumps(payload).encode(),
+            url,
+            data=body_bytes,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -2295,19 +2378,38 @@ class LlamaServerProvider(BaseProvider):
         # (Before that, nothing counted at all: the base returned None for
         # generation_queue_stats, which made every gguf model look idle.)
         with self.generation_active():
+            conn_to_close = None
             try:
                 try:
-                    response = urllib.request.urlopen(http_request, timeout=self._request_timeout())
+                    if urllib.request.urlopen is _REAL_URLOPEN:
+                        response, conn_to_close = self._open_cancellable_stream(
+                            url, body_bytes, self._request_timeout(), abort_event
+                        )
+                        if response is None:
+                            self._gen_gate.release()
+                            return
+                    else:
+                        response = urllib.request.urlopen(http_request, timeout=self._request_timeout())
+                except (InvalidGenerationRequest, GenerationFailed):
+                    raise
                 except urllib.error.HTTPError as e:
                     detail = self._error_detail(e)
                     if e.code == 400:
                         raise InvalidGenerationRequest(detail)
                     raise GenerationFailed(detail)
-                except (urllib.error.URLError, OSError) as e:
+                except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
+                    if abort_event is not None and abort_event.is_set():
+                        self._gen_gate.release()
+                        return
                     raise GenerationFailed(
                         f"llama-server for '{self.model_id}' unreachable: {e}"
                     )
             except BaseException:
+                if conn_to_close is not None:
+                    try:
+                        conn_to_close.close()
+                    except Exception:
+                        pass
                 self._gen_gate.release()
                 raise
             inner = self._explained(self._stream_chunks(
@@ -2328,6 +2430,9 @@ class LlamaServerProvider(BaseProvider):
                         self._context_used = chunk.prompt_tokens + (chunk.generation_tokens or 0)
                     yield chunk
             except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError) as e:
+                if abort_event is not None and abort_event.is_set():
+                    logging.info(f"[GGUF] generation aborted mid-stream for '{self.model_id}'")
+                    return
                 raise GenerationFailed(
                     f"llama-server stream for '{self.model_id}' failed: {e}"
                 ) from e
@@ -2338,6 +2443,11 @@ class LlamaServerProvider(BaseProvider):
                     response.close()
                 except Exception:
                     pass
+                if conn_to_close is not None:
+                    try:
+                        conn_to_close.close()
+                    except Exception:
+                        pass
                 self._gen_gate.release()
 
     def _explained(self, chunks, payload: dict) -> Generator:
@@ -2467,7 +2577,13 @@ class LlamaServerProvider(BaseProvider):
                     and getattr(abort_event, "set_end_reasoning_callback", None) is not None):
                 cmpl_id = str(frame["id"])
                 abort_event.set_end_reasoning_callback(
-                    lambda cid=cmpl_id: self._control_reasoning_end(cid)
+                    lambda cid=cmpl_id: (
+                        fire_and_forget_daemon(
+                            lambda: self._control_reasoning_end(cid),
+                            name=f"gguf-reasoning-end-{self.model_id}",
+                        ),
+                        True,
+                    )[1]
                 )
                 control_bound = True
             self._report_prefill_progress(frame.get("prompt_progress"), abort_event)

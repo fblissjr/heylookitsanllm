@@ -358,6 +358,10 @@ class BaseProvider(ABC):
         with self._active_lock:
             return self._lifecycle_state
 
+    def is_alive(self) -> bool:
+        """True while this provider is ready to serve requests (overridden by subprocess backends)."""
+        return self.lifecycle_state == "ready"
+
     @contextmanager
     def acquire_lease(self, *, op: str = "generation"):
         """Hold a refcounted provider lease; rejects entry once ``draining`` or ``unloaded``."""

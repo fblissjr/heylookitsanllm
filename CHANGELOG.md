@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.486] - 2026-12-16
+
+Land Track 3b GGUF & router lifecycle hardening plus Track 1–2 review cleanup: composable `subprocess_lifecycle.py` helpers, cooperative mid-prefill GGUF socket abort, GGUF unload draining & `BaseException` startup cleanup, `ModelRouter` dead-provider auto-eviction & shutdown `_loading` drain, and `conversation_generate_api.py` review fixes (`src/heylook_llm/{__init__,subprocess_lifecycle,router,conversation_generate_api}.py`, `src/heylook_llm/providers/{base,llama_server_provider}.py`, `docs/project/active/open-issues.md`, `tests/unit/test_track3b_gguf_and_router_lifecycle.py`).
+- **Composable subprocess helpers (`src/heylook_llm/subprocess_lifecycle.py`):**
+  - Added `terminate_process_group()` (reaping zombies on `ProcessLookupError`), `close_socket_safely()` (shutting down OS sockets without mutating `conn.sock = None`), and `fire_and_forget_daemon()` for non-blocking event-loop abort/control callbacks.
+- **GGUF & Router lifecycle (`src/heylook_llm/providers/{base,llama_server_provider}.py`, `src/heylook_llm/router.py`):**
+  - Wired `abort_event.set_abort_callback` to close active `llama-server` loopback sockets immediately during prefill/SSE (preventing 120–300s `_gen_gate` stalls and worker thread quarantine), offloaded `reasoning_end` HTTP control off the event loop, drained active leases on `LlamaServerProvider.unload(drain=True)`, added `BaseException` cleanup around `/health` polling, and added `BaseProvider.is_alive()` for automatic dead-provider eviction + `unload_all()` `_loading` drain in `ModelRouter`.
+- **Track 1–2 review polish (`src/heylook_llm/conversation_generate_api.py`):**
+  - Removed duplicate `_validate_inline_base64_blocks` definitions, enforced strict `base64.b64decode(..., validate=True)`, moved `_strip_history_specials` + `create_chat_completion` ahead of `db.append_message`, and switched outer pre-task claim release to `finally: if not task_started:`.
+- **Verification:** `HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,492/2,492 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`134/134`), `test_llama_server_provider.py` (`120/120`), and `test_track3b_gguf_and_router_lifecycle.py` (`5/5`) clean.
+
 ## [2.0.485] - 2026-12-16
 
 Land Track 3a single-node MLX concurrency hardening: additive `BaseProvider` `READY -> DRAINING -> UNLOADED` lease/drain lifecycle, `MLXProvider` unload/warmup/export/`render_prompt` gating, `b1_runner` aborted-prefill stream synchronization, and `mlx_pipeline` `mx.load` patch lock (`src/heylook_llm/__init__.py`, `src/heylook_llm/providers/{base,mlx_provider,common/b1_runner,common/mlx_pipeline}.py`, `docs/project/active/open-issues.md`, `tests/unit/test_track3a_mlx_concurrency.py`).

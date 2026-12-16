@@ -641,14 +641,14 @@ def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
             continue
         if src.get("type") == "base64" and src.get("data"):
             try:
-                base64.b64decode(src["data"])
+                base64.b64decode("".join(src["data"].split()), validate=True)
             except Exception:
                 raise ValueError(f"{btype} block carries invalid base64 data")
         elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
             for frame in src["frames"]:
                 if isinstance(frame, dict) and frame.get("data"):
                     try:
-                        base64.b64decode(frame["data"])
+                        base64.b64decode("".join(frame["data"].split()), validate=True)
                     except Exception:
                         raise ValueError("video frame carries invalid base64 data")
 
@@ -778,32 +778,13 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
         except ValueError as e:  # referenced blob missing = store corruption
             raise HTTPException(status_code=500, detail=str(e))
 
-        # -- provider + capacity check BEFORE committing user_content ------
+        # -- provider, capacity, and generator BEFORE committing user_content --
         provider = None
         try:
             provider_get_start = time.time()
             provider = await asyncio.to_thread(router.get_provider, chat_request.model)
             provider_get_ms = (time.time() - provider_get_start) * 1000
             provider.check_capacity()
-        except ModelBusyError as e:
-            _release_claim("model busy before the stream started")
-            return model_busy_response(e, provider)
-        except Exception as e:
-            return map_provider_error(e, provider=provider, log_prefix="[CONV-GEN]")
-
-        # Validation, provider resolution, and capacity all succeeded: NOW
-        # persist the user message so 400/503 retries never create duplicates.
-        if pending_user_content is not None:
-            try:
-                saved_user_row = await db.append_message(
-                    conn, conv_id, role="user", content=pending_user_content)
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-            if saved_user_row is None:
-                raise HTTPException(status_code=404, detail="Conversation not found")
-            commit_after = saved_user_row["position"]
-
-        try:
             # AFTER the provider resolves (it owns template_info) and BEFORE
             # the request is handed over -- see _strip_history_specials.
             _strip_history_specials(chat_request, provider)
@@ -814,6 +795,19 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
             return model_busy_response(e, provider)
         except Exception as e:
             return map_provider_error(e, provider=provider, log_prefix="[CONV-GEN]")
+
+        # Validation, provider resolution, capacity, and generator creation all
+        # succeeded: NOW persist the user message so 400/503 retries never
+        # create duplicate user rows.
+        if pending_user_content is not None:
+            try:
+                saved_user_row = await db.append_message(
+                    conn, conv_id, role="user", content=pending_user_content)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if saved_user_row is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            commit_after = saved_user_row["position"]
 
         # Built from the REQUEST the provider was handed (post-strip), so the
         # parser starts in the state the engine's prompt is in.
@@ -848,31 +842,9 @@ async def generate_in_conversation(conv_id: str, request: Request, body: Generat
                 "X-Accel-Buffering": "no",
             },
         )
-    except BaseException:
+    finally:
         if not task_started:
-            _release_claim("failure before run task started")
-        raise
-
-
-def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
-    """Verify inline base64 payloads decode cleanly before committing a user message."""
-    for b in blocks:
-        btype = b.get("type")
-        src = b.get("source")
-        if btype not in ("image", "audio", "video") or not isinstance(src, dict):
-            continue
-        if src.get("type") == "base64" and src.get("data"):
-            try:
-                base64.b64decode(src["data"])
-            except Exception:
-                raise ValueError(f"{btype} block carries invalid base64 data")
-        elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
-            for frame in src["frames"]:
-                if isinstance(frame, dict) and frame.get("data"):
-                    try:
-                        base64.b64decode(frame["data"])
-                    except Exception:
-                        raise ValueError("video frame carries invalid base64 data")
+            _release_claim("request ended before run task started")
 
 
 @generate_router.post(
@@ -1053,27 +1025,6 @@ async def stop_generation(conv_id: str):
         raise HTTPException(status_code=404, detail="No active generation for this conversation")
     run.abort_event.set()
     return {"status": "stopping", "conversation_id": conv_id}
-
-
-def _validate_inline_base64_blocks(blocks: list[dict]) -> None:
-    """Verify inline base64 payloads decode cleanly before committing a user message."""
-    for b in blocks:
-        btype = b.get("type")
-        src = b.get("source")
-        if btype not in ("image", "audio", "video") or not isinstance(src, dict):
-            continue
-        if src.get("type") == "base64" and src.get("data"):
-            try:
-                base64.b64decode(src["data"])
-            except Exception:
-                raise ValueError(f"{btype} block carries invalid base64 data")
-        elif btype == "video" and src.get("type") == "frames" and isinstance(src.get("frames"), list):
-            for frame in src["frames"]:
-                if isinstance(frame, dict) and frame.get("data"):
-                    try:
-                        base64.b64decode(frame["data"])
-                    except Exception:
-                        raise ValueError("video frame carries invalid base64 data")
 
 
 @generate_router.post(
