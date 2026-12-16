@@ -7,7 +7,6 @@ import logging
 from typing import Any, Iterator, Optional, Sequence
 
 import mlx.core as mx
-from mlx.utils import tree_reduce
 
 if hasattr(mx, "new_thread_local_stream"):
     generation_stream = mx.new_thread_local_stream(mx.default_device())
@@ -24,6 +23,8 @@ def wired_limit(
     if not mx.metal.is_available():
         yield
         return
+
+    from mlx.utils import tree_reduce
 
     model_bytes = tree_reduce(
         lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,

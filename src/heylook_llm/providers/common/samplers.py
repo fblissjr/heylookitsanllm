@@ -71,7 +71,7 @@ def make_logits_processors(
 ) -> list:
     """Build active stateless logits processors (omitting identity defaults)."""
     processors = []
-    if repetition_penalty is not None and repetition_penalty != 0:
+    if repetition_penalty is not None and repetition_penalty not in (0, 1.0):
         processors.append(
             make_repetition_penalty(repetition_penalty, repetition_context_size)
         )

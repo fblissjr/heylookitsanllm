@@ -2143,9 +2143,12 @@ class _WorkerSnapshotStore:
         self.max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[int, list[Any]] = OrderedDict()
 
-    def save(self, snapshot_id: int, cache: Sequence[Any]) -> None:
+    def save(self, snapshot_id: int, cache: Sequence[Any], prefix_len: int = 0) -> None:
         sid = int(snapshot_id)
-        self._entries[sid] = _clone_worker_cache(cache)
+        cloned = _clone_worker_cache(cache)
+        if prefix_len > 0:
+            _sync_worker_cache_offset(cloned, int(prefix_len))
+        self._entries[sid] = cloned
         self._entries.move_to_end(sid)
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
@@ -2200,7 +2203,7 @@ def install_rank0_apc_sync(
     if not callable(orig_store) or not callable(orig_lookup):
         return
 
-    from .prefix_cache import LookupResult
+    from .prefix_cache import CacheLookupResult
 
     resident: OrderedDict[tuple[tuple[int, ...], int], int] = OrderedDict()
     cap = max(1, int(max_entries))
@@ -2244,7 +2247,7 @@ def install_rank0_apc_sync(
         extra_hash: int = 0,
         extra_hash_fn: Any = None,
         **kwargs: Any,
-    ) -> LookupResult:
+    ) -> CacheLookupResult:
         res = orig_lookup(
             token_ids,
             extra_hash=extra_hash,
@@ -2273,7 +2276,7 @@ def install_rank0_apc_sync(
                     key = (stored_toks, stored_extra)
                     break
         if snap_id is None:
-            return LookupResult(layers=None, matched_tokens=0, rope_deltas=None)
+            return CacheLookupResult(layers=None, matched_tokens=0, rope_deltas=None)
         resident.move_to_end(key)
         header = mx.array(
             [CMD_RESTORE_SNAPSHOT, snap_id, matched_len, 0, 0, 0, 0, 0],
@@ -2398,7 +2401,7 @@ def run_pipeline_worker_loop(
                 worker_spec_tx = None
             continue
         if cmd == CMD_SAVE_SNAPSHOT:
-            snapshot_store.save(B, worker_cache)
+            snapshot_store.save(B, worker_cache, prefix_len=L)
             _log.debug(
                 "Pipeline worker rank %d saved APC snapshot id=%d (tokens=%d)",
                 group.rank(),

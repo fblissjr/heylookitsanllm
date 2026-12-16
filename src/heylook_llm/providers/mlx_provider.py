@@ -2719,7 +2719,9 @@ class MLXProvider(BaseProvider):
             self._gen_gate.acquire()
             try:
                 with mx.stream(vlm_generation_stream):
-                    caches = lm.make_cache()
+                    if not b1_runner.model_prefix_cache_supported(self.model):
+                        raise ValueError("Prefix snapshot warm: model cache layout is unsupported by PrefixCacheStore")
+                    caches = b1_runner._make_model_cache(lm)
                     get_embeds = getattr(self.model, "get_input_embeddings", None)
                     rope_deltas = None
                     if callable(get_embeds):

@@ -1017,7 +1017,7 @@ def _restore_attention_sink(
     if snap.keys is not None and snap.values is not None and snap.offset > 0:
         k = snap.keys
         v = snap.values
-        if max_size is None and 0 < match_len < snap.offset:
+        if (max_size is None or snap.offset <= max_size) and 0 < match_len < snap.offset:
             k = k[..., :match_len, :]
             v = v[..., :match_len, :]
             eff_offset = int(match_len)

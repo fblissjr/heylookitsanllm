@@ -328,15 +328,15 @@ class TestGracefulThinkingBudgetCriteria:
         assert crit.thinking_budget == 256
         assert crit.soft_threshold == int(256 * 0.85)
 
-        # Standby end_thinking_criteria stays an immediate budget=0 closer.
+        # Standby end_thinking_criteria is an immediate budget=0 GracefulThinkingBudgetCriteria.
         standby = _end_thinking_criteria(
             req,
             {"enable_thinking": True},
             info,
             tokenizer=tok,
         )
-        assert standby is not None
-        assert not isinstance(standby, GracefulThinkingBudgetCriteria)
+        assert isinstance(standby, GracefulThinkingBudgetCriteria)
+        assert standby.thinking_budget == 0
 
     def test_end_reasoning_override_forces_immediate_close(self):
         tok = _WordTokenizer()

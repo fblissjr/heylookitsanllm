@@ -25,7 +25,6 @@ import os
 from typing import Any, Callable, Generator, Iterable, Optional, Sequence
 
 import mlx.core as mx
-import numpy as np
 
 from ..base import CacheReport, DecodingReport, GenerationChunk
 
@@ -406,6 +405,8 @@ def _tenant_scoped_hash(tenant: Optional[str], payload_hash: int = 0) -> int:
 
 def _tensor_content_hash(t: Any) -> int:
     """Lossless content hash of a tensor: shape + dtype + exact bytes."""
+    import numpy as np
+
     dtype = str(getattr(t, "dtype", ""))
     shape = tuple(getattr(t, "shape", ()))
     if isinstance(t, mx.array):
@@ -435,6 +436,8 @@ def _hash_payload(payload: Any) -> Optional[int]:
                 folded = _stable_int_hash(folded, sub)
                 seen = True
         return folded if seen else None
+    import numpy as np
+
     if isinstance(payload, (mx.array, np.ndarray)):
         return _tensor_content_hash(payload)
     return hash_image_payload(image_ref=payload)
