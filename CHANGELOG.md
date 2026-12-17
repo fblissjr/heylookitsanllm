@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.492] - 2026-12-16
+
+Land 5-reviewer follow-up triage fixes across MLX teardown gate capture, audio worker cancel propagation & overlay fail-loud exit, `clear_cache` lease guard, atomic preset snapshot temp-name/dotfile hygiene, and Track 6 thinking-budget / layer-CD FSM edge cases (`src/heylook_llm/{__init__,audio_worker,preset_api,preset_snapshots,router}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/providers/common/{b1_runner,layer_cd,thinking_budget}.py`, `tests/unit/test_review_polish.py`).
+- **Lifecycle, audio worker & preset snapshots (`router.py`, `audio_worker.py`, `mlx_provider.py`, `preset_api.py`, `preset_snapshots.py`):**
+  - Captured instance `provider._gen_gate` before `del provider` in `ModelRouter._teardown_provider` so `mx.clear_cache()` is truly gated when another MLX generation is active.
+  - Passed handler's pre-registered `cancel_ev` into `AudioWorkerEngine.transcribe` and `synthesize_to_socket` (registering/unregistering inside only when `cancel_ev is None`), and returned exit code `2` on explicit-overlay `RuntimeError` in `audio_worker.main()`.
+  - Moved `with self.acquire_lease():` inside `try/except GenerationFailed:` in `MLXProvider.clear_cache()` so draining/unloaded providers return `False` cleanly.
+  - Used a short server-generated `uuid.uuid4().hex[:12]` temp filename suffix (avoiding APFS `NAME_MAX` / duplicate `X-Request-ID` collisions), ran `os.replace(tmp_path, out_path)` synchronously after the TOCTOU check in `create_preset_snapshot`, and skipped dotfiles in `list_preset_snapshots()`.
+- **Track 6 FSM edge cases (`thinking_budget.py`, `b1_runner.py`, `layer_cd.py`):**
+  - Added `observe_standby_token()` for standby `end_thinking_criteria` (never reviving terminal `DONE` and honoring Gemma 4 `AWAITING_CHANNEL`), prevented non-thought `<channel|>` closes in `BEFORE_THINK` from tripping `DONE`, handled consecutive `<|channel><|channel>thought` in both `GracefulThinkingBudgetCriteria` and `ThinkingPhaseSession`, cleared `loop_guard=None` when criteria is disabled and let `layer_contrast` fall back to `make_phase_session_from_template()`, and enabled `make_phase_session_from_template()` on always-reasoning Muse/Harmony protocols even when `thinking_enabled=False`.
+- **Verification:** `HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,540/2,540 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`135/135`) clean.
+
 ## [2.0.491] - 2026-12-16
 
 Land post-Track-6 4-agent code-review polish addressing all 3 confirmed P0s plus P1/P2 hardening across auth, worker shutdown/cancellation, SSRF media boundaries, lazy pixel budgets, CoW prefix-cache reserve accounting, preset snapshot atomicity, and reference-cycle hygiene (`src/heylook_llm/{__init__,admin_api,api,audio_runtime,audio_worker,auth,conversation_generate_api,coreai_router,host_check,model_importer,preset_api,router,utils}.py`, `src/heylook_llm/providers/{llama_server_provider,mlx_provider}.py`, `src/heylook_llm/providers/common/{batch_vision,mlx_pipeline,prefix_cache,video_input,vision_feature_cache}.py`, `tests/unit/{test_review_polish,test_track4_memory_and_leaks}.py`).

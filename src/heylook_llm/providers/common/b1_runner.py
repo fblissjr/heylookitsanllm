@@ -548,6 +548,10 @@ def _apply_forced_budget_check(criteria: Any, tok: int) -> Optional[int]:
 def _track_end_thinking_criteria(end_crit: Any, tok: int) -> None:
     if end_crit is None:
         return
+    observe = getattr(end_crit, "observe_standby_token", None)
+    if callable(observe):
+        observe(tok)
+        return
     if (
         not getattr(end_crit, "in_thinking", False)
         and getattr(end_crit, "thinking_start_token_id", None) is not None
@@ -712,9 +716,14 @@ def generate_b1(
     prefill_gen_kwargs: dict[str, Any] = {}
 
     phase_criteria = thinking_budget or end_thinking_criteria
+    usable_phase_criteria = (
+        phase_criteria
+        if (phase_criteria is not None and not getattr(phase_criteria, "disabled", False))
+        else None
+    )
     if layer_contrast is not None and float(layer_contrast) > 0.0:
-        if phase_criteria is not None:
-            phase_session = _layer_cd.make_phase_session(phase_criteria)
+        if usable_phase_criteria is not None:
+            phase_session = _layer_cd.make_phase_session(usable_phase_criteria)
         elif template_info is not None:
             tok = getattr(processor, "tokenizer", processor)
             phase_session = _layer_cd.make_phase_session_from_template(

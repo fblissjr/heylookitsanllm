@@ -601,6 +601,8 @@ class ThinkingPhaseSession:
                     piece = ""
             if piece == "thought" or piece.startswith("thought"):
                 self.in_thinking = True
+            elif self.think_open_id is not None and tok_i == self.think_open_id:
+                self._awaiting_channel = True
             return
         if self.in_thinking:
             if self.think_close_id is not None and tok_i == self.think_close_id:
@@ -649,7 +651,13 @@ def make_phase_session_from_template(
     post_tool_response: bool = False,
 ) -> ThinkingPhaseSession | None:
     """Build a parser-driven ``ThinkingPhaseSession`` for channel-hop models (Muse, Inkling 2, Harmony)."""
-    if template_info is None or not thinking_enabled or tokenizer is None:
+    if template_info is None or tokenizer is None:
+        return None
+    always_channel_reasoning = bool(
+        getattr(template_info, "has_recipient_channel_structure", False)
+        or getattr(template_info, "has_harmony_structure", False)
+    )
+    if not thinking_enabled and not always_channel_reasoning:
         return None
     decode_fn = getattr(tokenizer, "decode", None)
     if not callable(decode_fn):

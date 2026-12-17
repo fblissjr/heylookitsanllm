@@ -359,6 +359,7 @@ class ModelRouter:
         # getattr(provider, "provider") gate matched nothing and made this
         # cache-clear dead code.
         is_mlx_model = getattr(provider, "provider_name", "") == "mlx"
+        gate = getattr(provider, "_gen_gate", None) if is_mlx_model else None
         try:
             provider.unload()
         except Exception:
@@ -366,15 +367,9 @@ class ModelRouter:
         del provider
         gc.collect()
         if HAS_MLX and is_mlx_model:
-            # Guard Metal cache clear with the shared MLX generation gate so
+            # Guard Metal cache clear with the provider's MLX generation gate so
             # tearing down an evicted/idle model cannot clear Metal buffers
             # while another MLX generation is actively encoding/decoding.
-            try:
-                from heylook_llm.providers.mlx_provider import MLXProvider
-
-                gate = MLXProvider._gen_gate
-            except Exception:
-                gate = None
             if gate is None:
                 mx.clear_cache()
             elif gate.try_acquire():

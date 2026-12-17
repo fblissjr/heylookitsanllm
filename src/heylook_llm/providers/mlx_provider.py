@@ -2876,50 +2876,49 @@ class MLXProvider(BaseProvider):
             logging.warning(f"Skipping clear_cache for {self.model_id}: generation active")
             return False
         try:
-            lease_cm = self.acquire_lease()
-        except Exception:
+            with self.acquire_lease():
+                gate = getattr(self, "_gen_gate", None)
+                acquired = False
+                if gate is not None:
+                    if not gate.try_acquire():
+                        logging.warning(f"Skipping clear_cache for {self.model_id}: generation gate busy")
+                        return False
+                    acquired = True
+                try:
+                    old_apc = self._apc
+                    if old_apc is not None:
+                        try:
+                            old_apc.clear()
+                        except Exception:
+                            pass
+                        if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
+                            from .common.mlx_pipeline import uninstall_rank0_apc_sync
+
+                            uninstall_rank0_apc_sync(old_apc)
+                        self._apc = vlm_engine.make_prefix_cache_store()
+                        if getattr(self, "_pipeline_group", None) is not None:
+                            from .common.mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
+
+                            send_pipeline_reset_cache(group=self._pipeline_group)
+                            install_rank0_apc_sync(self._apc, group=self._pipeline_group)
+                    self._prefix_snapshot_report = None
+                    vision = self._strategies.get("vision")
+                    if vision is not None:
+                        vision._vision_cache.clear()
+                    old_apc = None
+                    gc.collect()
+                    mx.clear_cache()
+                    logging.info(f"Cleared prompt cache for {self.model_id}")
+                    return True
+                except Exception as e:
+                    logging.warning(f"Failed to clear cache for {self.model_id}: {e}")
+                    return False
+                finally:
+                    if acquired and gate is not None:
+                        gate.release()
+        except GenerationFailed:
             logging.warning(f"Skipping clear_cache for {self.model_id}: provider draining or unloaded")
             return False
-        with lease_cm:
-            gate = getattr(self, "_gen_gate", None)
-            acquired = False
-            if gate is not None:
-                if not gate.try_acquire():
-                    logging.warning(f"Skipping clear_cache for {self.model_id}: generation gate busy")
-                    return False
-                acquired = True
-            try:
-                old_apc = self._apc
-                if old_apc is not None:
-                    try:
-                        old_apc.clear()
-                    except Exception:
-                        pass
-                    if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
-                        from .common.mlx_pipeline import uninstall_rank0_apc_sync
-
-                        uninstall_rank0_apc_sync(old_apc)
-                    self._apc = vlm_engine.make_prefix_cache_store()
-                    if getattr(self, "_pipeline_group", None) is not None:
-                        from .common.mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
-
-                        send_pipeline_reset_cache(group=self._pipeline_group)
-                        install_rank0_apc_sync(self._apc, group=self._pipeline_group)
-                self._prefix_snapshot_report = None
-                vision = self._strategies.get("vision")
-                if vision is not None:
-                    vision._vision_cache.clear()
-                old_apc = None
-                gc.collect()
-                mx.clear_cache()
-                logging.info(f"Cleared prompt cache for {self.model_id}")
-                return True
-            except Exception as e:
-                logging.warning(f"Failed to clear cache for {self.model_id}: {e}")
-                return False
-            finally:
-                if acquired and gate is not None:
-                    gate.release()
 
     def unload(self, *, drain: bool = True):
         """Cleanup with cache clearing and performance logging.

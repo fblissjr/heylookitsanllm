@@ -596,8 +596,12 @@ class AudioWorkerEngine:
         model_path: str,
         wav_bytes: bytes,
         language: Optional[str],
+        cancel_ev: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
-        cancel_ev = self._register_cancel(request_id)
+        owned_cancel = cancel_ev is None
+        if owned_cancel:
+            cancel_ev = self._register_cancel(request_id)
+        assert cancel_ev is not None
         try:
             t_decode0 = time.perf_counter()
             samples, sr = decode_wav_bytes(wav_bytes)
@@ -682,7 +686,8 @@ class AudioWorkerEngine:
                 "memory_mb": rss_mb,
             }
         finally:
-            self._unregister_cancel(request_id, cancel_ev)
+            if owned_cancel:
+                self._unregister_cancel(request_id, cancel_ev)
 
     def synthesize_to_socket(
         self,
@@ -712,8 +717,12 @@ class AudioWorkerEngine:
         subtalker_top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         seed: Optional[int] = None,
+        cancel_ev: Optional[threading.Event] = None,
     ) -> None:
-        cancel_ev = self._register_cancel(request_id)
+        owned_cancel = cancel_ev is None
+        if owned_cancel:
+            cancel_ev = self._register_cancel(request_id)
+        assert cancel_ev is not None
         try:
             if cancel_ev.is_set():
                 send_json_sync(sock, FRAME_ERROR, {"status": 409, "detail": "Speech request cancelled"})
@@ -1098,7 +1107,8 @@ class AudioWorkerEngine:
             except OSError:
                 pass
         finally:
-            self._unregister_cancel(request_id, cancel_ev)
+            if owned_cancel:
+                self._unregister_cancel(request_id, cancel_ev)
 
 
 class _AudioUnixServer(socketserver.ThreadingUnixStreamServer):
@@ -1180,6 +1190,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                         model_path=str(req["model_path"]),
                         wav_bytes=wav_bytes,
                         language=req.get("language"),
+                        cancel_ev=cancel_ev,
                     ).result()
                 finally:
                     engine._unregister_cancel(req_id, cancel_ev)
@@ -1225,6 +1236,7 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                         subtalker_top_p=req.get("subtalker_top_p"),
                         repetition_penalty=req.get("repetition_penalty"),
                         seed=req.get("seed"),
+                        cancel_ev=cancel_ev,
                     ).result()
                 finally:
                     engine._unregister_cancel(req_id, cancel_ev)
@@ -1292,6 +1304,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         activate_all_overlays()
     except RuntimeError as exc:
         logging.error("[AUDIO-WORKER] Explicit MLX overlay override failed: %s", exc)
+        return 2
     except Exception as exc:
         logging.warning("[AUDIO-WORKER] Overlay activation skipped: %s", exc)
 

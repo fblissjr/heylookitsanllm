@@ -396,6 +396,8 @@ class GracefulThinkingBudgetCriteria:
             )
             self.disabled = True
             self.enable_thinking = False
+            self.loop_guard = None
+            self._loop_detector = None
             self._state: ThinkingState = ThinkingState.DONE
             return
 
@@ -440,6 +442,40 @@ class GracefulThinkingBudgetCriteria:
             self._state = ThinkingState.CLOSING
         elif not value and self._state == ThinkingState.CLOSING:
             self._state = ThinkingState.DONE
+
+    def observe_standby_token(self, token_id: int) -> None:
+        """Track thinking open/close transitions for standby ``end_thinking_criteria``.
+
+        Never revives terminal ``DONE`` and respects Gemma 4's ``AWAITING_CHANNEL``
+        gate and consecutive ``<|channel><|channel>thought`` tokens.
+        """
+        if self.disabled or self._state == ThinkingState.DONE:
+            return
+        if self._state == ThinkingState.BEFORE_THINK:
+            if (
+                self.thinking_start_token_id is not None
+                and token_id == self.thinking_start_token_id
+            ):
+                if self._requires_thought_channel:
+                    self._state = ThinkingState.AWAITING_CHANNEL
+                else:
+                    self._state = ThinkingState.IN_THINK
+            elif not self._requires_thought_channel and token_id == self.thinking_end_token_id:
+                self._enter_done()
+        elif self._state == ThinkingState.AWAITING_CHANNEL:
+            piece = self._decode_piece(token_id).strip().lower()
+            if piece == "thought" or piece.startswith("thought"):
+                self._state = ThinkingState.IN_THINK
+            elif (
+                self.thinking_start_token_id is not None
+                and token_id == self.thinking_start_token_id
+            ):
+                self._state = ThinkingState.AWAITING_CHANNEL
+            else:
+                self._state = ThinkingState.BEFORE_THINK
+        elif self._state == ThinkingState.IN_THINK:
+            if token_id == self.thinking_end_token_id:
+                self._enter_done()
 
     def force_close(self) -> Optional[int]:
         """Immediately transition ``IN_THINK -> CLOSING`` and return the next forced token ID."""
@@ -524,7 +560,7 @@ class GracefulThinkingBudgetCriteria:
                         self._loop_detector.reset()
                 self.forced_token_id = None
                 return None
-            if token_id == self.thinking_end_token_id:
+            if not self._requires_thought_channel and token_id == self.thinking_end_token_id:
                 self._enter_done()
                 return None
             self.forced_token_id = None
@@ -537,8 +573,11 @@ class GracefulThinkingBudgetCriteria:
                 self._tail_text = ""
                 if self._loop_detector is not None:
                     self._loop_detector.reset()
-            elif token_id == self.thinking_end_token_id:
-                self._enter_done()
+            elif (
+                self.thinking_start_token_id is not None
+                and token_id == self.thinking_start_token_id
+            ):
+                self._state = ThinkingState.AWAITING_CHANNEL
             else:
                 self._state = ThinkingState.BEFORE_THINK
             self.forced_token_id = None

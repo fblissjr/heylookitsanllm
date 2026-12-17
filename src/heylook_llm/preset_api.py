@@ -18,6 +18,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
+import uuid
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
@@ -1867,7 +1868,7 @@ async def create_preset_snapshot(
     start_epoch = _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0)
     params = preset.get("params") or {}
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="snap")
-    tmp_path = out_path.with_name(f".{out_path.stem}.{request_id}.tmp.safetensors")
+    tmp_path = out_path.with_name(f".{out_path.stem[:180]}.{uuid.uuid4().hex[:12]}.tmp.safetensors")
     abort_event = AbortEvent()
     from heylook_llm.streaming_utils import run_on_pinned_worker
 
@@ -1921,7 +1922,7 @@ async def create_preset_snapshot(
                 detail="Preset or snapshot was modified or deleted during warmup",
             )
         if tmp_path.exists():
-            await asyncio.to_thread(os.replace, tmp_path, out_path)
+            os.replace(tmp_path, out_path)
     finally:
         await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
 

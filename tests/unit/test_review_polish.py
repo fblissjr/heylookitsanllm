@@ -293,3 +293,164 @@ async def test_pump_releases_claim_even_if_aclose_raises_cancelled():
 
     assert released == ["run finished"]
     assert run.queue.get_nowait() is None
+
+
+# ---------------------------------------------------------------------------
+# Follow-up triage fixes (v2.0.492)
+# ---------------------------------------------------------------------------
+
+
+def test_router_teardown_captures_instance_gen_gate_before_del(monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    from heylook_llm.providers.common.generation_gate import GenerationGate
+    from heylook_llm.router import ModelRouter
+
+    cleared = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(True))
+
+    gate = GenerationGate()
+    assert gate.try_acquire() is True
+    try:
+        provider = SimpleNamespace(
+            provider_name="mlx",
+            _gen_gate=gate,
+            unload=lambda: None,
+        )
+        r = ModelRouter.__new__(ModelRouter)
+        r._teardown_provider(provider)
+        # Gate was held, so mx.clear_cache() must have been skipped
+        assert cleared == []
+    finally:
+        gate.release()
+
+    # When gate is free, mx.clear_cache() runs
+    provider2 = SimpleNamespace(
+        provider_name="mlx",
+        _gen_gate=gate,
+        unload=lambda: None,
+    )
+    r._teardown_provider(provider2)
+    assert cleared == [True]
+
+
+def test_mlx_provider_clear_cache_returns_false_when_draining_or_unloaded():
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    p = MLXProvider.__new__(MLXProvider)
+    p.model_id = "draining-mlx"
+    p._strategies = {}
+    p.unload = lambda *, drain=True: None  # type: ignore[method-assign]
+    p._ensure_lifecycle()
+    p.mark_unloaded()
+    assert p.clear_cache() is False
+
+
+def test_list_preset_snapshots_skips_dotfiles(tmp_path: Path, monkeypatch):
+    from heylook_llm import preset_snapshots
+
+    monkeypatch.setattr(preset_snapshots, "preset_snapshot_dir", lambda: tmp_path)
+    (tmp_path / ".hidden.123456.tmp.safetensors").write_bytes(b"partial")
+    assert preset_snapshots.list_preset_snapshots() == []
+
+
+def test_thinking_budget_and_layer_cd_fsm_edge_cases():
+    from heylook_llm.providers.common.layer_cd import make_phase_session, make_phase_session_from_template
+    from heylook_llm.providers.common.thinking_budget import (
+        GracefulThinkingBudgetCriteria,
+        ThinkingState,
+    )
+
+    class _Tok:
+        def __init__(self, vocab: dict[str, list[int]]):
+            self._enc = vocab
+            self._dec = {ids[0]: text for text, ids in vocab.items() if len(ids) == 1}
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return list(self._enc.get(text, [999]))
+
+        def decode(self, ids):
+            return "".join(self._dec.get(int(i), "") for i in ids)
+
+    tok = _Tok(
+        {
+            "<|channel>": [10],
+            "thought": [11],
+            "call:": [12],
+            "<channel|>": [13],
+            "\n": [14],
+            "body": [15],
+        }
+    )
+
+    # 1. Non-thought channel (<|channel>call:...<channel|>) in BEFORE_THINK must NOT trip DONE
+    crit = GracefulThinkingBudgetCriteria(
+        tokenizer=tok,
+        thinking_budget=5,
+        enable_thinking=True,
+        thinking_start_token="<|channel>",
+        thinking_end_token="<channel|>",
+        prompt_preopens_thinking=False,
+    )
+    assert crit.state == ThinkingState.BEFORE_THINK
+    crit(10)  # <|channel>
+    assert crit.state == ThinkingState.AWAITING_CHANNEL
+    crit(12)  # call: -> returns to BEFORE_THINK
+    assert crit.state == ThinkingState.BEFORE_THINK
+    crit(13)  # <channel|> closing call: -> must stay BEFORE_THINK, not DONE
+    assert crit.state == ThinkingState.BEFORE_THINK
+
+    # 2. Consecutive <|channel><|channel>thought enters IN_THINK
+    crit(10)
+    crit(10)
+    assert crit.state == ThinkingState.AWAITING_CHANNEL
+    crit(11)
+    assert crit.state == ThinkingState.IN_THINK
+    crit(13)
+    assert crit.state == ThinkingState.DONE
+
+    # 3. Standby observe_standby_token never revives terminal DONE
+    crit.observe_standby_token(10)
+    crit.observe_standby_token(11)
+    assert crit.state == ThinkingState.DONE
+    assert crit.in_thinking is False
+
+    # 4. Layer-CD ThinkingPhaseSession handles consecutive <|channel><|channel>thought
+    crit2 = GracefulThinkingBudgetCriteria(
+        tokenizer=tok,
+        thinking_budget=5,
+        enable_thinking=True,
+        thinking_start_token="<|channel>",
+        thinking_end_token="<channel|>",
+        prompt_preopens_thinking=False,
+    )
+    sess = make_phase_session(crit2)
+    sess.observe_tokens([10, 10, 11])
+    assert sess.in_thinking is True
+
+    # 5. Disabled criteria clears loop_guard=None
+    bad_tok = _Tok({"<think>": [1, 2], "</think>": [3], "\n": [4]})
+    disabled_crit = GracefulThinkingBudgetCriteria(
+        tokenizer=bad_tok,
+        thinking_budget=10,
+        enable_thinking=True,
+        loop_guard="balanced",
+        thinking_start_token="<think>",
+        thinking_end_token="</think>",
+    )
+    assert disabled_crit.disabled is True
+    assert disabled_crit.loop_guard is None
+
+    # 6. Always-reasoning Muse/Harmony models build phase session even when thinking_enabled=False
+    muse_info = SimpleNamespace(
+        has_harmony_structure=False,
+        has_gemma_channel_structure=False,
+        has_recipient_channel_structure=True,
+        has_message_frame_structure=False,
+        has_thinking_markers=False,
+        declared_specials=frozenset(),
+        chat_template="",
+    )
+    muse_sess = make_phase_session_from_template(muse_info, tok, thinking_enabled=False)
+    assert muse_sess is not None
+    assert muse_sess.enabled is True
+

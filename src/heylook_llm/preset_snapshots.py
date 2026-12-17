@@ -245,6 +245,8 @@ def list_preset_snapshots(preset_id: Optional[str] = None) -> list[dict[str, Any
         return []
     out: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.safetensors")):
+        if path.name.startswith("."):
+            continue
         info = inspect_preset_snapshot(path)
         if info is None:
             continue
