@@ -28,9 +28,9 @@ from .common.vlm_inputs import (
     carry_message_extras, continue_from_generation_prompt, thinking_for_template)
 from .common.generation_core import continuation_detokenizer, detokenizer_source
 from .common import mlx_stream, mlx_vlm_adapter, mlx_vlm_patches, vlm_engine
+from ..models.registry import load_model_and_processor as vlm_load
 from .common.mlx_vlm_adapter import (
     apply_chat_template as mlx_vlm_apply_chat_template,
-    load_model_and_processor as vlm_load,
     prepare_inputs as _vlm_prepare_inputs,
 )
 from .common.batch_vision import BatchVisionProcessor
@@ -1526,10 +1526,15 @@ class MLXProvider(BaseProvider):
         from .common import b1_runner
 
         if not self.is_diffusion:
+            _is_native = bool(getattr(self.model, "_heylook_native_model", False))
             decoding["runner"] = Fact(
                 value="b1_runner",
                 provenance="observed",
-                source="heylook thin B=1 runner with zero-copy CoW prefix cache",
+                source=(
+                    "heylook thin B=1 runner over heylook native model modules with zero-copy CoW prefix cache"
+                    if _is_native
+                    else "heylook thin B=1 runner with zero-copy CoW prefix cache"
+                ),
             )
         ps = getattr(self, "_prefix_snapshot_report", None)
         if ps is not None:
@@ -1611,7 +1616,13 @@ class MLXProvider(BaseProvider):
             return
         model_path = self.config['model_path']
 
-        logging.info(f"Loading model with mlx-vlm from: {model_path}")
+        from ..models.registry import resolve_loader_backend
+
+        _backend, _canon_mt = resolve_loader_backend(model_path)
+        if _backend == "native":
+            logging.info(f"Loading model with heylook native ({_canon_mt}) from: {model_path}")
+        else:
+            logging.info(f"Loading model with mlx-vlm from: {model_path}")
 
         try:
             # Every MLX model, text-only included, loads and runs on mlx-vlm's
@@ -1766,6 +1777,11 @@ class MLXProvider(BaseProvider):
                     _mt, _id_hashes, _layer_count = self._snapshot_identity()
                     store = b1_runner.get_or_create_b1_cache(self._apc)
                     if store is not None:
+                        _qsa_cls = None
+                        if getattr(self.model, "_heylook_native_model", False):
+                            from ..models._primitives.caches import get_qsa_kv_cache_class
+
+                            _qsa_cls = get_qsa_kv_cache_class()
                         self._prefix_snapshot_report = store.import_snapshot(
                             resolved_snap,
                             expected_model_type=_mt,
@@ -1774,6 +1790,7 @@ class MLXProvider(BaseProvider):
                             expected_tokenizer_sha256=_id_hashes["tokenizer_sha256"],
                             expected_adapter_sha256=_id_hashes["adapter_sha256"],
                             expected_layer_count=_layer_count,
+                            qsa_cache_cls=_qsa_cls,
                         )
                     if self._prefix_snapshot_report is not None:
                         logging.info(
@@ -1870,8 +1887,13 @@ class MLXProvider(BaseProvider):
         try:
             from .common import dflash_runtime
             dflash_runtime.install_dflash2_compat()
-            drafter, kind = mlx_vlm_adapter.load_drafter(str(Path(str(path)).expanduser()))
-            mlx_vlm_adapter.validate_drafter_compatibility(self.model, drafter, kind)
+            from ..models.registry import (
+                load_drafter as _load_drafter,
+                validate_drafter_compatibility as _validate_drafter,
+            )
+
+            drafter, kind = _load_drafter(str(Path(str(path)).expanduser()))
+            _validate_drafter(self.model, drafter, kind)
             bind_gemma4_drafter(drafter)
             if kind == "mtp":
                 mlx_vlm_patches.bind_mtp_drafter(drafter)
@@ -2876,6 +2898,11 @@ class MLXProvider(BaseProvider):
                         store = b1_runner.get_or_create_b1_cache(self._apc)
                         if store is None:
                             raise KeyError("prefix snapshot import: CoW PrefixCacheStore unavailable")
+                        _qsa_cls = None
+                        if getattr(self.model, "_heylook_native_model", False):
+                            from ..models._primitives.caches import get_qsa_kv_cache_class
+
+                            _qsa_cls = get_qsa_kv_cache_class()
                         return store.import_snapshot(
                             snap_path,
                             expected_model_type=model_type,
@@ -2884,6 +2911,7 @@ class MLXProvider(BaseProvider):
                             expected_tokenizer_sha256=identity["tokenizer_sha256"],
                             expected_adapter_sha256=identity["adapter_sha256"],
                             expected_layer_count=layer_count,
+                            qsa_cache_cls=_qsa_cls,
                         )
                 finally:
                     self._gen_gate.release()

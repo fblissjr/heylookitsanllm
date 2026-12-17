@@ -37,6 +37,23 @@ def _qsa_kv_cache_class() -> Optional[type]:
     return mlx_vlm_adapter.qsa_kv_cache_class()
 
 
+def _native_qsa_kv_cache_class() -> Optional[type]:
+    try:
+        from heylook_llm.models._primitives.caches import get_qsa_kv_cache_class
+
+        return get_qsa_kv_cache_class()
+    except Exception:
+        return None
+
+
+def _qsa_kv_cache_classes() -> tuple[type, ...]:
+    classes: list[type] = []
+    for cls in (_qsa_kv_cache_class(), _native_qsa_kv_cache_class()):
+        if cls is not None and cls not in classes:
+            classes.append(cls)
+    return tuple(classes)
+
+
 def _attention_sink_kv_cache_class() -> Optional[type]:
     from . import mlx_vlm_adapter
 
@@ -59,7 +76,7 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
     KVCache, RotatingKVCache, BufferedRotatingKVCache, ArraysCache, CacheList = (
         _cache_classes()
     )
-    qsa_cls = _qsa_kv_cache_class()
+    qsa_classes = _qsa_kv_cache_classes()
     attn_sink_cls = _attention_sink_kv_cache_class()
     stub_cls = _offset_stub_cache_class()
 
@@ -67,7 +84,7 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
         t = type(c)
         if t is KVCache:
             return True
-        if qsa_cls is not None and t is qsa_cls:
+        if t in qsa_classes:
             return True
         if attn_sink_cls is not None and t is attn_sink_cls:
             return True
@@ -312,6 +329,7 @@ class _LayerSnapshot:
     index_block_backing_len: int = 0
     arrays: Optional[list[Optional[mx.array]]] = None
     children: Optional[tuple["_LayerSnapshot", ...]] = None
+    cache_cls: Optional[type] = None
 
     @property
     def trimmable(self) -> bool:
@@ -483,6 +501,7 @@ def _snapshot_qsa_kv(
             offset=0,
             idx=0,
             min_offset=0,
+            cache_cls=type(c),
             needs_compact=False,
             backing_token=None,
             backing_len=0,
@@ -554,6 +573,7 @@ def _snapshot_qsa_kv(
         backing_len=backing_len,
         index_backing_len=ik_backing,
         index_block_backing_len=iblk_backing,
+        cache_cls=type(c),
     )
 
 
@@ -790,8 +810,7 @@ def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
     attn_sink_cls = _attention_sink_kv_cache_class()
     if attn_sink_cls is not None:
         handlers[attn_sink_cls] = _snapshot_attention_sink
-    qsa_cls = _qsa_kv_cache_class()
-    if qsa_cls is not None:
+    for qsa_cls in _qsa_kv_cache_classes():
         handlers[qsa_cls] = _snapshot_qsa_kv
     stub_cls = _offset_stub_cache_class()
     if stub_cls is not None:
@@ -927,7 +946,7 @@ def _restore_qsa_kv(
     buffer_size: int,
 ) -> Any:
     del use_buffered_rotating, buffer_size
-    qsa_cls = _qsa_kv_cache_class()
+    qsa_cls = snap.cache_cls or _qsa_kv_cache_class() or _native_qsa_kv_cache_class()
     if qsa_cls is None:
         raise RuntimeError("QSAKVCache unavailable in installed mlx_vlm")
     c = qsa_cls()
@@ -2117,6 +2136,7 @@ class PrefixCacheStore:
         expected_tokenizer_sha256: Optional[str] = None,
         expected_adapter_sha256: Optional[str] = None,
         expected_layer_count: Optional[int] = None,
+        qsa_cache_cls: Optional[type] = None,
     ) -> dict[str, Any]:
         """Load and insert a ``heylook_prefix_snapshot_v1`` ``.safetensors`` snapshot."""
         in_path = Path(str(path)).expanduser()
@@ -2244,6 +2264,7 @@ class PrefixCacheStore:
                     backing_len=backing_len,
                     index_backing_len=ik_backing_len,
                     index_block_backing_len=iblk_backing_len if iblk_ratio is not None else 0,
+                    cache_cls=qsa_cache_cls,
                 )
             if kind == "arrays":
                 slot_names = node.get("arrays") or []

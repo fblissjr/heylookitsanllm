@@ -1602,7 +1602,7 @@ def selective_pipeline_load(
     4. Applies `apply_asymmetric_pipeline` to replace off-rank layers with
        `_PassThroughLayer`s before calling `mx.eval(model.parameters())`.
     """
-    vlm_load = mlx_vlm_adapter.load_model_and_processor
+    from heylook_llm.models.registry import load_model_and_processor as vlm_load
 
     enable_fast_metal_synch()
     resolved_dir = mlx_vlm_adapter.get_model_path(str(model_path))
@@ -1676,6 +1676,12 @@ def selective_pipeline_load(
     setattr(model, "_pipeline_group", group)
     mx.eval(model.parameters())
     model.eval()
+    if getattr(model, "_heylook_native_model", False):
+        _bind_native = getattr(
+            getattr(model, "language_model", None), "bind_runtime_optimizations", None
+        )
+        if callable(_bind_native):
+            _bind_native()
     # Barrier across ranks after materialization
     mx.eval(mx.distributed.all_sum(mx.array([1], dtype=mx.int32), group=group))
     return model, processor

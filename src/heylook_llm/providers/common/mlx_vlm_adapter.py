@@ -256,3 +256,171 @@ def mtp_module() -> Any:
     from mlx_vlm.speculative import mtp
 
     return mtp
+
+
+def rollback_speculative_cache(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.cache_state import (
+        rollback_speculative_cache as _rollback,
+    )
+
+    return _rollback(*args, **kwargs)
+
+
+def validate_dflash_target(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.drafters.compatibility import (
+        validate_dflash_target as _validate,
+    )
+
+    return _validate(*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# LoRA, processor, attention, RoPE & row-invariant verifier primitives
+# (consumed by src/heylook_llm/models/** without direct mlx_vlm imports)
+# ---------------------------------------------------------------------------
+
+
+def apply_lora_layers(model: Any, adapter_path: str) -> Any:
+    from mlx_vlm.utils import apply_lora_layers as _apply_lora
+
+    return _apply_lora(model, adapter_path)
+
+
+def load_processor_for_checkpoint(
+    model_path: Any,
+    *,
+    model_type: Optional[str] = None,
+    eos_token_ids: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Load the HF/mlx-vlm processor and optional image processor for a checkpoint.
+
+    Best-effort imports ``mlx_vlm.models.<model_type>`` first so architectures
+    that register a custom ``AutoProcessor`` patch (e.g. ``Qwen4Processor`` with
+    its ``tokenizer-compat`` template fallback) resolve without loading the
+    upstream model weights.
+    """
+    from mlx_vlm.utils import load_image_processor, load_processor
+
+    if model_type:
+        mt = model_remapping().get(model_type.lower(), model_type.lower())
+        try:
+            import_model_module(mt)
+        except Exception:
+            pass
+
+    image_processor = load_image_processor(model_path, **kwargs)
+    processor = load_processor(model_path, True, eos_token_ids=eos_token_ids, **kwargs)
+    if image_processor is not None:
+        processor.image_processor = image_processor
+    return processor
+
+
+def scaled_dot_product_attention(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.base import scaled_dot_product_attention as _sdpa
+
+    return _sdpa(*args, **kwargs)
+
+
+def ensure_fused_sdpa(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.base import ensure_fused_sdpa as _ensure
+
+    return _ensure(*args, **kwargs)
+
+
+def kv_sequence_length(*args: Any, **kwargs: Any) -> int:
+    from mlx_vlm.models.base import kv_sequence_length as _kv_len
+
+    return _kv_len(*args, **kwargs)
+
+
+def cache_position_offset(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.base import cache_position_offset as _offset
+
+    return _offset(*args, **kwargs)
+
+
+def slice_kv_sequence(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.base import slice_kv_sequence as _slice_kv
+
+    return _slice_kv(*args, **kwargs)
+
+
+def project_logits(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.base import project_logits as _project
+
+    return _project(*args, **kwargs)
+
+
+def mrope_rotary_embedding_class() -> type:
+    from mlx_vlm.models.rope_utils import MRoPERotaryEmbedding
+
+    return MRoPERotaryEmbedding
+
+
+def mrope_apply_kernel_fn() -> Any:
+    from mlx_vlm.models.rope_utils import _mrope_apply_kernel
+
+    return _mrope_apply_kernel
+
+
+def apply_multimodal_rotary_pos_emb(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.rope_utils import apply_multimodal_rotary_pos_emb as _apply
+
+    return _apply(*args, **kwargs)
+
+
+def initialize_rope(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.rope_utils import initialize_rope as _init_rope
+
+    return _init_rope(*args, **kwargs)
+
+
+def singleton_quantized_linear(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.quantized_verifier import singleton_quantized_linear as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def supports_optimized_affine_head(*args: Any, **kwargs: Any) -> bool:
+    from mlx_vlm.models.quantized_verifier import supports_optimized_affine_head as _fn
+
+    return bool(_fn(*args, **kwargs))
+
+
+def pad_verify_token_mask(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.models.quantized_verifier import pad_token_mask as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def target_verify_linear(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.ops.linear import _target_verify_linear as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def target_verify_linears(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.ops.linear import _target_verify_linears as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def target_verify_embedding_as_linear(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.ops.linear import (
+        _target_verify_embedding_as_linear as _fn,
+    )
+
+    return _fn(*args, **kwargs)
+
+
+def target_verify_quantized_linear(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.ops.linear import _target_verify_quantized_linear as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def target_verify_quantized_argmax(*args: Any, **kwargs: Any) -> Any:
+    from mlx_vlm.speculative.ops.linear import _target_verify_quantized_argmax as _fn
+
+    return _fn(*args, **kwargs)

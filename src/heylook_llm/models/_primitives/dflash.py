@@ -1,0 +1,732 @@
+"""Shared ``B=1`` DFlash and DFlash2 drafter primitives.
+
+Unlike upstream ``mlx-vlm``'s ``DFlash2Config.validate()`` (which rejects
+``is_causal=True``), ``DFlash2Config`` here natively permits ``is_causal=True``
+when every layer uses ``sliding_attention``, matching causal sliding-window
+DFlash2 checkpoints (e.g. Qwen4-35B-A3B) and defaulting ``runtime_block_size``
+to ``min(4, max(2, int(trained)))`` when unset.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from heylook_llm.providers.common import mlx_vlm_adapter
+
+from .caches import (
+    create_causal_mask,
+    make_buffered_rotating_kv_cache,
+    make_kv_cache,
+    make_rotating_kv_cache,
+)
+from .moe import swiglu
+from .protocol import BaseModelConfig, config_kwargs
+from .rope import initialize_rope
+
+
+def _is_strictly_increasing_ints(values: list[int]) -> bool:
+    return all(
+        isinstance(value, int) and (idx == 0 or values[idx - 1] < value)
+        for idx, value in enumerate(values)
+    )
+
+
+@dataclass
+class DFlashConfig(BaseModelConfig):
+    hidden_size: int = 2560
+    intermediate_size: int = 9728
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 32
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    rms_norm_eps: float = 1e-6
+    vocab_size: int = 248320
+    max_position_embeddings: int = 262144
+    rope_theta: float = 10000000.0
+    rope_scaling: Optional[dict[str, Any]] = None
+    attention_bias: bool = False
+    tie_word_embeddings: bool = True
+    block_size: int = 16
+    mask_token_id: int = 248070
+    target_layer_ids: list[int] = field(default_factory=lambda: [1, 8, 15, 22, 29])
+    num_target_layers: int = 32
+    layer_types: list[str] = field(default_factory=list)
+    sliding_window: Optional[int] = None
+    final_logit_softcapping: Optional[float] = None
+    runtime_block_size: Optional[int] = None
+    draft_window_size: Optional[int] = None
+    is_causal: bool = False
+    attention_sink_bias: bool = False
+
+    @classmethod
+    def from_dict(cls, params: Mapping[str, Any]) -> "DFlashConfig":
+        flat = dict(params)
+        dflash_cfg = flat.pop("dflash_config", None) or {}
+        for key in (
+            "mask_token_id",
+            "num_target_layers",
+            "runtime_block_size",
+            "draft_window_size",
+        ):
+            if key in dflash_cfg:
+                flat[key] = dflash_cfg[key]
+        if "target_layer_ids" in dflash_cfg:
+            flat["target_layer_ids"] = list(dflash_cfg["target_layer_ids"])
+        if "causal" in dflash_cfg:
+            flat["is_causal"] = bool(dflash_cfg["causal"])
+        elif "dflash_query_causal" in flat:
+            flat["is_causal"] = bool(flat.pop("dflash_query_causal"))
+        if "attention_sink_bias" in dflash_cfg:
+            flat["attention_sink_bias"] = bool(dflash_cfg["attention_sink_bias"])
+        if "num_target_layers" not in flat and flat.get("target_layer_ids"):
+            flat["num_target_layers"] = max(flat["target_layer_ids"]) + 1
+        rope_parameters = flat.pop("rope_parameters", None)
+        if isinstance(rope_parameters, Mapping):
+            rp = dict(rope_parameters)
+            if "rope_theta" in rp:
+                flat["rope_theta"] = rp.pop("rope_theta")
+            flat["rope_scaling"] = rp
+        return cls(**config_kwargs(cls, flat))
+
+    from_hf_dict = from_dict
+
+
+@dataclass
+class DFlash2Config(DFlashConfig):
+    model_type: str = "dflash2"
+    backbone_model_type: str = "qwen3"
+    architectures: list[str] = field(default_factory=list)
+    hidden_act: str = "silu"
+    rope_is_neox_style: bool = True
+    input_embedding_scale: float = 1.0
+    output_multiplier: float = 1.0
+    conv_kernel_size: int = 0
+    conv_group_size: int = 0
+    selector_rank: int = 0
+    selector_top_k: int = 0
+    is_causal: bool = False
+    no_rope_layers: list[int] = field(default_factory=list)
+    num_target_layers: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if not self.layer_types:
+            self.layer_types = ["full_attention"] * self.num_hidden_layers
+        self.validate()
+
+    def validate(self) -> None:
+        positive_fields = (
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "vocab_size",
+            "max_position_embeddings",
+            "block_size",
+            "conv_kernel_size",
+            "conv_group_size",
+            "selector_rank",
+            "selector_top_k",
+        )
+        for key in positive_fields:
+            value = getattr(self, key)
+            if not isinstance(value, int) or value <= 0:
+                raise ValueError(f"DFlash2 requires a positive integer {key}.")
+        if self.num_target_layers is not None and (
+            not isinstance(self.num_target_layers, int) or self.num_target_layers <= 0
+        ):
+            raise ValueError("DFlash2 requires a positive integer num_target_layers.")
+        if self.model_type != "dflash2":
+            raise ValueError(
+                f"DFlash2 requires normalized model_type='dflash2', got {self.model_type!r}."
+            )
+        if self.num_attention_heads % self.num_key_value_heads:
+            raise ValueError("DFlash2 attention heads must be divisible by KV heads.")
+        if self.hidden_size % self.conv_group_size:
+            raise ValueError("DFlash2 hidden_size must be divisible by conv_group_size.")
+        if self.hidden_act != "silu":
+            raise ValueError("DFlash2 currently supports only hidden_act='silu'.")
+        if not 0 < self.selector_top_k <= self.vocab_size:
+            raise ValueError("DFlash2 selector_top_k must fit inside the vocabulary.")
+        if not 0 <= self.mask_token_id < self.vocab_size:
+            raise ValueError("DFlash2 mask_token_id must be inside the vocabulary.")
+        if len(self.layer_types) != self.num_hidden_layers or any(
+            lt not in {"full_attention", "sliding_attention"} for lt in self.layer_types
+        ):
+            raise ValueError(
+                "DFlash2 requires one supported attention type per draft layer."
+            )
+        if "sliding_attention" in self.layer_types and self.sliding_window is None:
+            raise ValueError(
+                "DFlash2 requires sliding_window for sliding_attention layers."
+            )
+        if (
+            not self.target_layer_ids
+            or not _is_strictly_increasing_ints(self.target_layer_ids)
+            or any(
+                lid < 0
+                or (self.num_target_layers is not None and lid >= self.num_target_layers)
+                for lid in self.target_layer_ids
+            )
+        ):
+            raise ValueError(
+                "DFlash2 target_layer_ids must be unique, increasing indices "
+                "inside the target layer range."
+            )
+        if self.runtime_block_size is not None and (
+            not isinstance(self.runtime_block_size, int)
+            or not 2 <= self.runtime_block_size <= self.block_size
+        ):
+            raise ValueError(
+                "DFlash2 runtime_block_size must be between 2 and block_size."
+            )
+        if self.is_causal and set(self.layer_types) != {"sliding_attention"}:
+            raise ValueError(
+                "DFlash2 causal draft blocks are only supported when all layers "
+                "use sliding_attention."
+            )
+
+    @classmethod
+    def from_dict(cls, params: Mapping[str, Any]) -> "DFlash2Config":
+        flat = dict(params)
+        dflash = flat.pop("dflash_config", None)
+        if not isinstance(dflash, Mapping):
+            raise TypeError("DFlash2 requires a dflash_config object.")
+        flat["backbone_model_type"] = str(flat.pop("model_type", "qwen3"))
+        flat["model_type"] = "dflash2"
+        for key in (
+            "block_size",
+            "mask_token_id",
+            "target_layer_ids",
+            "runtime_block_size",
+            "draft_window_size",
+            "final_logit_softcapping",
+            "input_embedding_scale",
+            "output_multiplier",
+            "conv_kernel_size",
+            "conv_group_size",
+            "selector_rank",
+            "selector_top_k",
+        ):
+            if key in dflash:
+                flat[key] = dflash[key]
+        if "target_layer_ids" in flat:
+            flat["target_layer_ids"] = list(flat["target_layer_ids"])
+        if dflash.get("num_target_layers") is not None:
+            flat["num_target_layers"] = dflash["num_target_layers"]
+        if dflash.get("use_swa"):
+            if not flat.get("layer_types"):
+                num_layers = flat.get("num_hidden_layers", cls.num_hidden_layers)
+                flat["layer_types"] = ["sliding_attention"] * num_layers
+            if flat.get("sliding_window") is None:
+                flat["sliding_window"] = dflash.get("swa_window_size")
+        rope_parameters = flat.pop("rope_parameters", None)
+        if isinstance(rope_parameters, Mapping):
+            rp = dict(rope_parameters)
+            if "rope_theta" in rp:
+                flat["rope_theta"] = rp.pop("rope_theta")
+            flat["rope_scaling"] = rp
+        if "runtime_block_size" not in flat:
+            trained = int(flat["block_size"])
+            if flat.get("is_causal"):
+                flat["runtime_block_size"] = min(4, max(2, trained))
+            else:
+                flat["runtime_block_size"] = min(5, max(2, trained))
+        return cls(**config_kwargs(cls, flat))
+
+    from_hf_dict = from_dict
+
+
+def _build_rope(config: DFlashConfig) -> Any:
+    traditional = not bool(getattr(config, "rope_is_neox_style", True))
+    return initialize_rope(
+        dims=config.head_dim,
+        base=config.rope_theta,
+        traditional=traditional,
+        scaling_config=config.rope_scaling,
+        max_position_embeddings=config.max_position_embeddings,
+    )
+
+
+def _no_rope(x: mx.array, offset: int = 0) -> mx.array:
+    del offset
+    return x
+
+
+class DFlashAttention(nn.Module):
+    def __init__(self, config: DFlashConfig, layer_idx: int) -> None:
+        super().__init__()
+        dim = config.hidden_size
+        self.n_heads = config.num_attention_heads
+        self.n_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.scale = self.head_dim**-0.5
+        layer_types = config.layer_types or ["full_attention"] * config.num_hidden_layers
+        self.is_sliding = layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = config.sliding_window if self.is_sliding else None
+        self.is_causal = bool(getattr(config, "is_causal", False))
+        self.attention_sink_bias = (
+            mx.zeros((self.n_heads,))
+            if getattr(config, "attention_sink_bias", False)
+            else None
+        )
+        self.q_proj = nn.Linear(dim, self.n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_heads * self.head_dim, dim, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def _project_kv(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        return self.k_proj(x), self.v_proj(x)
+
+    def __call__(
+        self,
+        x: mx.array,
+        x_ctx: mx.array,
+        rope: Any,
+        cache: Any,
+        projected_context: Optional[tuple[mx.array, mx.array]] = None,
+    ) -> mx.array:
+        b, seq_len, _ = x.shape
+        ctx_len = x_ctx.shape[1]
+        if self.is_sliding:
+            if self.sliding_window is None:
+                raise ValueError("sliding_window is required for sliding layers.")
+            keep_ctx = self.sliding_window - 1
+            if ctx_len > keep_ctx:
+                skip = ctx_len - keep_ctx
+                x_ctx = x_ctx[:, skip:]
+                if projected_context is not None:
+                    projected_context = tuple(v[:, skip:] for v in projected_context)  # type: ignore[assignment]
+                ctx_len = x_ctx.shape[1]
+                cache.offset += skip
+
+        queries = self.q_proj(x)
+        ctx_k, ctx_v = (
+            self._project_kv(x_ctx) if projected_context is None else projected_context
+        )
+        prop_k, prop_v = self._project_kv(x)
+        queries = self.q_norm(queries.reshape(b, seq_len, self.n_heads, -1)).transpose(
+            0, 2, 1, 3
+        )
+        ctx_k = self.k_norm(ctx_k.reshape(b, ctx_len, self.n_kv_heads, -1)).transpose(
+            0, 2, 1, 3
+        )
+        ctx_v = ctx_v.reshape(b, ctx_len, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        prop_k = self.k_norm(prop_k.reshape(b, seq_len, self.n_kv_heads, -1)).transpose(
+            0, 2, 1, 3
+        )
+        prop_v = prop_v.reshape(b, seq_len, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+
+        queries = rope(queries, offset=cache.offset + ctx_len)
+        ctx_k = rope(ctx_k, offset=cache.offset)
+        prop_k = rope(prop_k, offset=cache.offset + ctx_len)
+        keys, values = cache.update_and_fetch(ctx_k, ctx_v)
+        keys = mx.concatenate([keys, prop_k], axis=2)
+        values = mx.concatenate([values, prop_v], axis=2)
+        mask = (
+            create_causal_mask(
+                seq_len,
+                offset=keys.shape[2] - seq_len,
+                window_size=self.sliding_window,
+            )
+            if self.is_causal
+            else None
+        )
+        out = mx.fast.scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            scale=self.scale,
+            mask=mask,
+            sinks=self.attention_sink_bias,
+        )
+        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(b, seq_len, -1))
+
+
+class DFlashMLP(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
+        self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+
+
+class DFlashDecoderLayer(nn.Module):
+    def __init__(self, config: DFlashConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.self_attn = DFlashAttention(config, layer_idx)
+        self.mlp = DFlashMLP(config.hidden_size, config.intermediate_size)
+        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        x_ctx: mx.array,
+        rope: Any,
+        cache: Any,
+        projected_context: Optional[tuple[mx.array, mx.array]] = None,
+    ) -> mx.array:
+        h = x + self.self_attn(
+            self.input_layernorm(x), x_ctx, rope, cache, projected_context
+        )
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class DFlashDraftModel(nn.Module):
+    layer_class: type = DFlashDecoderLayer
+
+    def __init__(self, config: DFlashConfig) -> None:
+        super().__init__()
+        self.config = config
+        if not self.config.layer_types:
+            self.config.layer_types = ["full_attention"] * self.config.num_hidden_layers
+        concat_dim = len(config.target_layer_ids) * config.hidden_size
+        self.fc = nn.Linear(concat_dim, config.hidden_size, bias=False)
+        self.hidden_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.layers = [
+            self.layer_class(config, i) for i in range(config.num_hidden_layers)
+        ]
+        self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.rope = _build_rope(config)
+        self.embed_tokens: Any = None
+        self.embed_scale = 1.0
+        self.lm_head: Any = None
+        self.argmax_from_hidden: Any = None
+        self._fused_context_kv_weight: Optional[mx.array] = None
+        self.accept_lens: list[int] = []
+        self.draft_lens: list[int] = []
+
+    def bind(self, target_model: Any) -> "DFlashDraftModel":
+        if self.embed_tokens is None:
+            if hasattr(target_model, "embed_tokens"):
+                inner = target_model
+            elif hasattr(target_model, "model") and hasattr(
+                target_model.model, "embed_tokens"
+            ):
+                inner = target_model.model
+            elif (
+                hasattr(target_model, "language_model")
+                and hasattr(target_model.language_model, "model")
+                and hasattr(target_model.language_model.model, "embed_tokens")
+            ):
+                inner = target_model.language_model.model
+            else:
+                raise AttributeError(
+                    f"Cannot find embed_tokens in {type(target_model).__name__}"
+                )
+            self.embed_tokens = inner.embed_tokens
+            self.embed_scale = getattr(
+                self.embed_tokens, "embed_scale", getattr(inner, "embed_scale", 1.0)
+            )
+        lm = getattr(target_model, "language_model", target_model)
+        self.lm_head = (
+            getattr(target_model, "lm_head", None)
+            or getattr(lm, "lm_head", None)
+            or self.embed_tokens.as_linear
+        )
+        self.argmax_from_hidden = getattr(lm, "speculative_argmax_from_hidden", None)
+        return self
+
+    def make_cache(self) -> list[Any]:
+        window = getattr(self.config, "draft_window_size", None)
+        if window is not None and int(window) > 0:
+            return [
+                make_buffered_rotating_kv_cache(max_size=int(window), buffer_size=64)
+                for _ in self.layers
+            ]
+        caches = []
+        for lt in self.config.layer_types:
+            if lt == "sliding_attention":
+                if self.config.sliding_window is None:
+                    raise ValueError("sliding_window required for sliding layers.")
+                caches.append(
+                    make_rotating_kv_cache(max_size=self.config.sliding_window - 1, keep=0)
+                )
+            else:
+                caches.append(make_kv_cache())
+        return caches
+
+    def reset(self, target_model: Any) -> list[Any]:
+        self.bind(target_model)
+        self.accept_lens = []
+        self.draft_lens = []
+        return self.make_cache()
+
+    def _project_context_kv(self, hidden: mx.array) -> Any:
+        projections = [
+            proj
+            for layer in self.layers
+            for proj in (layer.self_attn.k_proj, layer.self_attn.v_proj)
+        ]
+        if not all(isinstance(p, nn.Linear) for p in projections):
+            return None
+        if self._fused_context_kv_weight is None:
+            self._fused_context_kv_weight = mx.concatenate(
+                [p.weight for p in projections], axis=0
+            )
+        projected = hidden @ self._fused_context_kv_weight.T
+        chunks = mx.split(projected, len(projections), axis=-1)
+        return list(zip(chunks[::2], chunks[1::2]))
+
+    def _embed_input_tokens(self, inputs: mx.array) -> mx.array:
+        return self.embed_tokens(inputs) * self.embed_scale
+
+    def _logits(self, hidden: mx.array) -> mx.array:
+        logits = self.lm_head(hidden)
+        if self.config.final_logit_softcapping is not None:
+            softcap = self.config.final_logit_softcapping
+            logits = mx.tanh(logits / softcap) * softcap
+        return logits
+
+    def _hidden(
+        self, inputs: mx.array, target_hidden: mx.array, cache: list[Any]
+    ) -> mx.array:
+        h = self._embed_input_tokens(inputs)
+        h_ctx = self.hidden_norm(self.fc(target_hidden))
+        projected_context = self._project_context_kv(h_ctx)
+        for idx, (layer, c) in enumerate(zip(self.layers, cache)):
+            layer_ctx = None if projected_context is None else projected_context[idx]
+            h = layer(h, h_ctx, self.rope, c, layer_ctx)
+        return self.norm(h)
+
+    def __call__(
+        self, inputs: mx.array, target_hidden: mx.array, cache: list[Any]
+    ) -> mx.array:
+        return self._logits(self._hidden(inputs, target_hidden, cache))
+
+    def draft_block(
+        self,
+        last_bonus: Any,
+        hidden: mx.array,
+        cache: list[Any],
+        block_size: int,
+        sampler: Callable[[mx.array], mx.array],
+        token_dtype: mx.Dtype = mx.int32,
+    ) -> mx.array:
+        mask_id = int(self.config.mask_token_id)
+        if isinstance(last_bonus, int):
+            block = mx.array([[last_bonus] + [mask_id] * (block_size - 1)], dtype=token_dtype)
+        else:
+            b = last_bonus.shape[0]
+            masks = mx.full((b, block_size - 1), mask_id, dtype=token_dtype)
+            block = mx.concatenate([last_bonus[:, None].astype(token_dtype), masks], axis=1)
+        draft_hidden = self._hidden(block, hidden, cache)
+        return sampler(self._logits(draft_hidden[:, 1:]))
+
+
+def _grouped_dynamic_convolve(
+    hidden: mx.array,
+    dynamic: mx.array,
+    base: mx.array,
+    group_size: int,
+) -> mx.array:
+    batch, length, hidden_size = hidden.shape
+    groups = hidden_size // group_size
+    blocks = hidden.reshape(batch, length, groups, group_size)
+    dynamic = dynamic.reshape(batch, length, base.shape[0], groups, 1)
+    output = mx.zeros_like(blocks)
+    for offset in range(base.shape[0]):
+        values = (
+            blocks
+            if offset == 0
+            else mx.concatenate(
+                [mx.zeros_like(blocks[:, :offset]), blocks[:, :-offset]], axis=1
+            )
+        )
+        kernel = base[offset].reshape(1, 1, groups, group_size).astype(hidden.dtype)
+        output = output + (kernel + dynamic[:, :, offset]) * values
+    return output.reshape(hidden.shape)
+
+
+class GroupedDynamicCausalConv(nn.Module):
+    def __init__(self, hidden_size: int, kernel_size: int, group_size: int) -> None:
+        super().__init__()
+        self.kernel_size = kernel_size
+        self.group_size = group_size
+        groups = hidden_size // group_size
+        self.base_kernel = mx.zeros((2, kernel_size, hidden_size))
+        self.kernel_projection = nn.Linear(
+            hidden_size, 2 * kernel_size * groups, bias=False
+        )
+
+    def prepare(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        groups = hidden.shape[-1] // self.group_size
+        dynamic = self.kernel_projection(hidden).reshape(
+            *hidden.shape[:-1], 2, self.kernel_size, groups
+        )
+        prepared = _grouped_dynamic_convolve(
+            hidden, dynamic[..., 0, :, :], self.base_kernel[0], self.group_size
+        )
+        return prepared, dynamic[..., 1, :, :]
+
+    def finish(self, hidden: mx.array, dynamic: mx.array) -> mx.array:
+        return _grouped_dynamic_convolve(
+            hidden, dynamic, self.base_kernel[1], self.group_size
+        )
+
+
+class DFlash2DecoderLayer(DFlashDecoderLayer):
+    def __init__(self, config: DFlash2Config, layer_idx: int) -> None:
+        super().__init__(config, layer_idx)
+        self.use_rope = layer_idx not in config.no_rope_layers
+        self.attention_conv = GroupedDynamicCausalConv(
+            config.hidden_size, config.conv_kernel_size, config.conv_group_size
+        )
+        self.mlp_conv = GroupedDynamicCausalConv(
+            config.hidden_size, config.conv_kernel_size, config.conv_group_size
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        x_ctx: mx.array,
+        rope: Any,
+        cache: Any,
+        projected_context: Optional[tuple[mx.array, mx.array]] = None,
+    ) -> mx.array:
+        if not self.use_rope:
+            rope = _no_rope
+        residual = x
+        x_prep, kernel = self.attention_conv.prepare(self.input_layernorm(x))
+        x = residual + self.attention_conv.finish(
+            self.self_attn(x_prep, x_ctx, rope, cache, projected_context), kernel
+        )
+        residual = x
+        x_prep, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(x))
+        return residual + self.mlp_conv.finish(self.mlp(x_prep), kernel)
+
+
+class CandidateSelector(nn.Module):
+    def __init__(self, config: DFlash2Config) -> None:
+        super().__init__()
+        self.top_k = config.selector_top_k
+        self.predecessor_codebook = nn.Embedding(config.vocab_size, config.selector_rank)
+        self.successor_codebook = nn.Embedding(config.vocab_size, config.selector_rank)
+        self.hidden_projection = nn.Linear(
+            config.hidden_size, config.selector_rank, bias=False
+        )
+
+    def select(
+        self,
+        hidden: mx.array,
+        logits: mx.array,
+        anchor_ids: mx.array,
+        sampler: Callable[[mx.array], mx.array],
+    ) -> mx.array:
+        candidates = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k :]
+        unary = mx.take_along_axis(logits, candidates, axis=-1)
+        hidden = self.hidden_projection(hidden)
+        predecessor = anchor_ids.reshape(-1)
+        path = []
+        sample_proposal = getattr(sampler, "sample_proposal", None)
+        for pos in range(hidden.shape[1]):
+            edges = mx.sum(
+                self.predecessor_codebook(predecessor)[:, None]
+                * hidden[:, pos, None]
+                * self.successor_codebook(candidates[:, pos]),
+                axis=-1,
+            )
+            scores = unary[:, pos] + edges
+            selected = (
+                sample_proposal(scores)
+                if callable(sample_proposal)
+                else mx.argmax(scores, axis=-1)
+            ).reshape(-1)
+            predecessor = mx.take_along_axis(
+                candidates[:, pos], selected[:, None], axis=-1
+            )[:, 0]
+            path.append(predecessor)
+        return mx.stack(path, axis=1)
+
+
+class DFlash2DraftModel(DFlashDraftModel):
+    layer_class = DFlash2DecoderLayer
+    prefer_requested_block_size = False
+    dflash_initial_block_size = 3
+    dflash_min_block_size = 3
+
+    def __init__(self, config: DFlash2Config) -> None:
+        super().__init__(config)
+        self.candidate_selector = CandidateSelector(config)
+
+    def validate_target_compatibility(self, target_model: Any) -> None:
+        mlx_vlm_adapter.validate_dflash_target(self.config, target_model, "DFlash2")
+
+    def bind(self, target_model: Any) -> "DFlash2DraftModel":
+        self.validate_target_compatibility(target_model)
+        super().bind(target_model)
+        return self
+
+    def _embed_input_tokens(self, inputs: mx.array) -> mx.array:
+        return (
+            self.embed_tokens(inputs)
+            * self.embed_scale
+            * self.config.input_embedding_scale
+        )
+
+    def _logits(self, hidden: mx.array) -> mx.array:
+        logits = self.lm_head(hidden) * self.config.output_multiplier
+        if self.config.final_logit_softcapping is not None:
+            softcap = self.config.final_logit_softcapping
+            logits = mx.tanh(logits / softcap) * softcap
+        return logits
+
+    def draft_block(
+        self,
+        last_bonus: Any,
+        hidden: mx.array,
+        cache: list[Any],
+        block_size: int,
+        sampler: Callable[[mx.array], mx.array],
+        token_dtype: mx.Dtype = mx.int32,
+    ) -> mx.array:
+        proposal_length = int(block_size) - 1
+        if proposal_length <= 0:
+            batch = 1 if isinstance(last_bonus, int) else int(last_bonus.shape[0])
+            return mx.zeros((batch, 0), dtype=token_dtype)
+        anchor = (
+            mx.array([last_bonus], dtype=token_dtype)
+            if isinstance(last_bonus, int)
+            else last_bonus.reshape(-1).astype(token_dtype)
+        )
+        masks = mx.full(
+            (anchor.shape[0], proposal_length),
+            int(self.config.mask_token_id),
+            dtype=token_dtype,
+        )
+        draft_inputs = mx.concatenate([anchor[:, None], masks], axis=1)
+        draft_hidden = self._hidden(draft_inputs, hidden, cache)[:, 1:]
+        return self.candidate_selector.select(
+            draft_hidden, self._logits(draft_hidden), anchor, sampler
+        ).astype(token_dtype)
+
+    def sanitize(self, weights: Mapping[str, mx.array]) -> dict[str, mx.array]:
+        normalized: dict[str, mx.array] = {}
+        codebooks = {
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+        }
+        for key, value in weights.items():
+            key = key.removeprefix("model.")
+            if key in codebooks:
+                key = f"{key}.weight"
+            if key in normalized:
+                raise ValueError(
+                    f"Duplicate DFlash2 weight key after sanitization: {key}"
+                )
+            normalized[key] = value
+        return normalized

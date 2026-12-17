@@ -1,0 +1,323 @@
+"""Two-tier MLX model & drafter registry (native ``B=1`` modules + ``mlx_vlm`` fallback).
+
+This module intentionally avoids importing ``mlx`` or concrete model modules at
+import time so ``mlx_describe.py`` and CPU-only / mocked-MLX unit tests can query
+``resolve_loader_backend``, ``native_models_enabled``, and ``has_bundled_native_mtp``
+without touching Metal or ``mlx_vlm``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import struct
+from typing import Any, Optional
+
+NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {"qwen4_exp_text": "qwen4_moe_text"}
+NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe", "qwen4_exp", "qwen4"})
+NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe_text", "qwen4_text"})
+_CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
+    NATIVE_VLM_MODEL_TYPES | NATIVE_TEXT_MODEL_TYPES
+)
+NATIVE_MODEL_TYPES: frozenset[str] = _CANONICAL_NATIVE_MODEL_TYPES | frozenset(
+    NATIVE_MODEL_TYPE_ALIASES
+)
+NATIVE_DRAFTER_KIND_BY_MODEL_TYPE: dict[str, str] = {
+    "qwen4_exp_mtp": "mtp",
+    "dflash2": "dflash",
+    "qwen3_dflash": "dflash",
+}
+_MTP_WEIGHT_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
+
+
+def native_models_enabled() -> bool:
+    """Whether native ``src/heylook_llm/models/`` loaders are active (default True)."""
+    raw = os.environ.get("HEYLOOK_NATIVE_MODELS")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
+
+
+def canonical_native_model_type(model_type: Optional[str]) -> Optional[str]:
+    """Return canonical native ``model_type`` for ``model_type``, or ``None``."""
+    if not isinstance(model_type, str) or not model_type:
+        return None
+    mt = model_type.strip().lower()
+    mt = NATIVE_MODEL_TYPE_ALIASES.get(mt, mt)
+    return mt if mt in _CANONICAL_NATIVE_MODEL_TYPES else None
+
+
+def read_checkpoint_model_type(path_or_repo: str | Path) -> Optional[str]:
+    """Read ``model_type`` from a local checkpoint directory, or ``None``."""
+    if not path_or_repo:
+        return None
+    try:
+        path = Path(str(path_or_repo)).expanduser()
+    except Exception:
+        return None
+    if not path.is_dir():
+        return None
+    from heylook_llm.modality_detect import read_model_config_json
+
+    cfg = read_model_config_json(path)
+    if not isinstance(cfg, dict) and (path / "params.json").is_file():
+        try:
+            cfg = json.loads((path / "params.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = None
+    if isinstance(cfg, dict):
+        mt = cfg.get("model_type")
+        if isinstance(mt, str) and mt:
+            return mt
+    return None
+
+
+def resolve_loader_backend(
+    path_or_repo: str | Path, *, model_type: Optional[str] = None
+) -> tuple[str, Optional[str]]:
+    """Return ``("native", canonical_mt)`` or ``("mlx_vlm", raw_mt)``."""
+    mt = model_type or read_checkpoint_model_type(path_or_repo)
+    if native_models_enabled():
+        canon = canonical_native_model_type(mt)
+        if canon is not None:
+            return "native", canon
+    return "mlx_vlm", mt
+
+
+def has_bundled_native_mtp(
+    path: Path, config_data: Optional[dict[str, Any]] = None
+) -> bool:
+    """Pure JSON/safetensors-header check for bundled ``mtp.*`` tensors in a native checkpoint."""
+    if not path or not path.is_dir():
+        return False
+    mt = (config_data or {}).get("model_type") if isinstance(config_data, dict) else None
+    if mt is None:
+        mt = read_checkpoint_model_type(path)
+    if canonical_native_model_type(mt) is None:
+        return False
+    index_file = path / "model.safetensors.index.json"
+    if index_file.is_file():
+        try:
+            weight_map = json.loads(index_file.read_text(encoding="utf-8")).get(
+                "weight_map", {}
+            )
+            if isinstance(weight_map, dict):
+                return any(
+                    isinstance(k, str) and k.startswith(_MTP_WEIGHT_PREFIXES)
+                    for k in weight_map
+                )
+        except (OSError, ValueError):
+            pass
+    for shard in sorted(path.glob("*.safetensors")):
+        try:
+            with shard.open("rb") as fh:
+                hlen = struct.unpack("<Q", fh.read(8))[0]
+                header = json.loads(fh.read(hlen))
+            if isinstance(header, dict) and any(
+                k.startswith(_MTP_WEIGHT_PREFIXES) for k in header
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _resolve_local_dir(path_or_repo: str | Path) -> Optional[Path]:
+    candidate = Path(str(path_or_repo)).expanduser()
+    return candidate if candidate.is_dir() else None
+
+
+def load_model_and_processor(
+    path_or_repo: str | Path,
+    *,
+    adapter_path: Optional[str] = None,
+    lazy: bool = False,
+    strict: bool = True,
+    skip_audio: bool = False,
+    **kwargs: Any,
+) -> tuple[Any, Any]:
+    """Load an MLX model + processor via Heylook's native loader or ``mlx_vlm``."""
+    from heylook_llm.providers.common import mlx_vlm_adapter
+
+    resolved_dir = _resolve_local_dir(path_or_repo)
+    if resolved_dir is None:
+        return mlx_vlm_adapter.load_model_and_processor(
+            str(path_or_repo),
+            adapter_path=adapter_path,
+            lazy=lazy,
+            strict=strict,
+            skip_audio=skip_audio,
+            **kwargs,
+        )
+    backend, canon_mt = resolve_loader_backend(resolved_dir)
+    if backend != "native" or canon_mt is None:
+        return mlx_vlm_adapter.load_model_and_processor(
+            str(path_or_repo),
+            adapter_path=adapter_path,
+            lazy=lazy,
+            strict=strict,
+            skip_audio=skip_audio,
+            **kwargs,
+        )
+
+    from ._primitives.loader import (
+        install_model_weights,
+        load_checkpoint_config,
+        load_checkpoint_weights,
+    )
+    from .qwen4 import (
+        Qwen4ModelConfig,
+        Qwen4ModelWrapper,
+        Qwen4TextConfig,
+        Qwen4TextModelWrapper,
+    )
+
+    raw_cfg = load_checkpoint_config(resolved_dir)
+    weights, declared_keys = load_checkpoint_weights(resolved_dir)
+
+    if canon_mt in NATIVE_VLM_MODEL_TYPES:
+        cfg: Any = Qwen4ModelConfig.from_dict(raw_cfg)
+        cfg.model_path = str(resolved_dir)
+        model: Any = Qwen4ModelWrapper(cfg)
+    else:
+        nested_text = raw_cfg.get("text_config")
+        text_raw = (
+            dict(nested_text)
+            if isinstance(nested_text, dict) and nested_text
+            else dict(raw_cfg)
+        )
+        text_raw.setdefault("model_type", canon_mt)
+        for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
+            if text_raw.get(key) is None and raw_cfg.get(key) is not None:
+                text_raw[key] = raw_cfg[key]
+        cfg = Qwen4TextConfig.from_dict(text_raw)
+        cfg.model_path = str(resolved_dir)
+        model = Qwen4TextModelWrapper(cfg)
+
+    weights = model.sanitize(weights)
+    install_model_weights(
+        model,
+        raw_cfg,
+        weights,
+        resolved_dir,
+        lazy=lazy,
+        strict=strict,
+        declared_keys=declared_keys,
+    )
+
+    if adapter_path:
+        model = mlx_vlm_adapter.apply_lora_layers(model, adapter_path)
+        model.eval()
+
+    model._heylook_native_model = True
+    model._heylook_native_model_type = canon_mt
+    model.language_model._heylook_native_model = True
+    model.language_model._heylook_native_model_type = canon_mt
+
+    if not lazy and callable(getattr(model.language_model, "bind_runtime_optimizations", None)):
+        model.language_model.bind_runtime_optimizations()
+
+    processor = mlx_vlm_adapter.load_processor_for_checkpoint(
+        resolved_dir,
+        model_type=canon_mt,
+        eos_token_ids=getattr(cfg, "eos_token_id", None),
+    )
+    return model, processor
+
+
+def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, str]:
+    """Load an MTP or DFlash drafter natively when supported, else via ``mlx_vlm``."""
+    from heylook_llm.providers.common import mlx_vlm_adapter
+
+    resolved_dir = _resolve_local_dir(path_or_repo)
+    if native_models_enabled() and resolved_dir is not None:
+        from ._primitives.dflash import (
+            DFlash2Config,
+            DFlash2DraftModel,
+            DFlashConfig,
+            DFlashDraftModel,
+        )
+        from ._primitives.fp8 import convert_qwen4_fp8_weights
+        from ._primitives.loader import (
+            install_model_weights,
+            load_checkpoint_config,
+            load_checkpoint_weights,
+        )
+        from .qwen4.mtp import (
+            Qwen4ExpMTPConfig,
+            Qwen4ExpMTPDraftModel,
+            has_bundled_qwen4_mtp,
+            load_bundled_qwen4_mtp,
+        )
+
+        raw_cfg = load_checkpoint_config(resolved_dir)
+        mt = str(raw_cfg.get("model_type") or "")
+        dflash_cfg = raw_cfg.get("dflash_config")
+
+        if isinstance(dflash_cfg, dict) or mt in ("dflash2", "qwen3_dflash"):
+            is_dflash2 = mt == "dflash2" or (
+                isinstance(dflash_cfg, dict) and "selector_top_k" in dflash_cfg
+            )
+            cfg: Any = (
+                DFlash2Config.from_dict(raw_cfg)
+                if is_dflash2
+                else DFlashConfig.from_dict(raw_cfg)
+            )
+            drafter: Any = (
+                DFlash2DraftModel(cfg) if is_dflash2 else DFlashDraftModel(cfg)
+            )
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = drafter.sanitize(weights)
+            install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
+            drafter._heylook_native_drafter = True
+            return drafter, "dflash"
+
+        if mt == "qwen4_exp_mtp":
+            cfg = Qwen4ExpMTPConfig.from_dict(raw_cfg)
+            drafter = Qwen4ExpMTPDraftModel(cfg)
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = convert_qwen4_fp8_weights(weights)
+            weights = drafter.sanitize(weights)
+            install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
+
+        if canonical_native_model_type(mt) is not None and has_bundled_qwen4_mtp(resolved_dir):
+            drafter = load_bundled_qwen4_mtp(resolved_dir, lazy=lazy)
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
+
+    if lazy:
+        return mlx_vlm_adapter.load_drafter(str(path_or_repo), lazy=True)
+    return mlx_vlm_adapter.load_drafter(str(path_or_repo))
+
+
+def validate_drafter_compatibility(target_model: Any, drafter: Any, kind: str) -> None:
+    """Validate that ``drafter`` fits ``target_model``."""
+    from heylook_llm.providers.common import mlx_vlm_adapter
+
+    if getattr(target_model, "_heylook_native_model", False) or getattr(
+        drafter, "_heylook_native_drafter", False
+    ):
+        validate_fn = getattr(drafter, "validate_target_compatibility", None)
+        if callable(validate_fn):
+            validate_fn(target_model)
+        target_args = getattr(
+            getattr(target_model, "language_model", target_model), "args", None
+        )
+        t_hidden = getattr(target_args, "hidden_size", None)
+        if kind == "mtp":
+            d_hidden = getattr(getattr(drafter, "args", None), "hidden_size", None)
+            if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
+                raise ValueError(
+                    f"MTP hidden_size ({d_hidden}) does not match target ({t_hidden})."
+                )
+        elif kind == "dflash":
+            d_hidden = getattr(getattr(drafter, "config", None), "hidden_size", None)
+            if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
+                raise ValueError(
+                    f"DFlash hidden_size ({d_hidden}) does not match target ({t_hidden})."
+                )
+        return
+    mlx_vlm_adapter.validate_drafter_compatibility(target_model, drafter, kind)

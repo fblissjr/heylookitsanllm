@@ -31,7 +31,6 @@ _ALLOWED_MLX_VLM_IMPORTERS = frozenset(
         "providers/common/dflash_runtime.py",
         # Experimental / research applets with direct model-internals hooks
         "providers/common/cartridge.py",
-        "applets/anatomy_capture.py",
     }
 )
 

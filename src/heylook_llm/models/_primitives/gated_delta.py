@@ -1,0 +1,490 @@
+"""Shared ``B=1`` Gated Delta Net primitives.
+
+Routes GPU updates through ``qwen3_5_runtime._run_native_gdn``
+(``mx.fast.gated_delta_update`` with native NAX chunked prefill, mask support,
+and ``intermediate_states`` rollback capture) whenever enabled and supported,
+falling back to MLX Metal / reference ops kernels otherwise.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache, partial
+from typing import Any, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+
+
+@partial(mx.compile, shapeless=True)
+def compute_g(a_log: mx.array, a: mx.array, dt_bias: mx.array) -> mx.array:
+    return mx.exp(-mx.exp(a_log.astype(mx.float32)) * nn.softplus(a + dt_bias))
+
+
+@partial(mx.compile, shapeless=True)
+def compute_g_beta(
+    a_log: mx.array, a: mx.array, b: mx.array, dt_bias: mx.array
+) -> tuple[mx.array, mx.array]:
+    return compute_g(a_log, a, dt_bias), mx.sigmoid(b)
+
+
+@lru_cache(maxsize=4)
+def _make_gated_delta_kernel(has_mask: bool = False, vectorized: bool = False):
+    if not mx.metal.is_available():
+        return None
+    mask_source = "mask[b_idx * T + t]" if has_mask else "true"
+    if vectorized:
+        g_setup = "auto g_ = g + (b_idx * T * Hv + hv_idx) * Dk;"
+        g_access = "g_[s_idx]"
+        g_advance = "g_ += Hv * Dk;"
+    else:
+        g_setup = "auto g_ = g + b_idx * T * Hv;"
+        g_access = "g_[hv_idx]"
+        g_advance = "g_ += Hv;"
+    source = f"""
+        auto n = thread_position_in_grid.z;
+        auto b_idx = n / Hv;
+        auto hv_idx = n % Hv;
+        auto hk_idx = hv_idx / (Hv / Hk);
+        constexpr int n_per_t = Dk / 32;
+        auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
+        y += b_idx * T * Hv * Dv + hv_idx * Dv;
+        auto dk_idx = thread_position_in_threadgroup.x;
+        auto dv_idx = thread_position_in_grid.y;
+        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+        auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+        float state[n_per_t];
+        for (int i = 0; i < n_per_t; ++i) {{
+          state[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
+        }}
+        {g_setup}
+        auto beta_ = beta + b_idx * T * Hv;
+        for (int t = 0; t < T; ++t) {{
+          if ({mask_source}) {{
+            float kv_mem = 0.0f;
+            for (int i = 0; i < n_per_t; ++i) {{
+              auto s_idx = n_per_t * dk_idx + i;
+              state[i] = state[i] * {g_access};
+              kv_mem += state[i] * k_[s_idx];
+            }}
+            kv_mem = simd_sum(kv_mem);
+            auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+            float out = 0.0f;
+            for (int i = 0; i < n_per_t; ++i) {{
+              auto s_idx = n_per_t * dk_idx + i;
+              state[i] = state[i] + k_[s_idx] * delta;
+              out += state[i] * q_[s_idx];
+            }}
+            out = simd_sum(out);
+            if (thread_index_in_simdgroup == 0) {{
+              y[dv_idx] = static_cast<InT>(out);
+            }}
+          }} else {{
+            y[dv_idx] = static_cast<InT>(0);
+          }}
+          q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y += Hv * Dv;
+          {g_advance}
+          beta_ += Hv;
+        }}
+        for (int i = 0; i < n_per_t; ++i) {{
+          o_state[n_per_t * dk_idx + i] = static_cast<StT>(state[i]);
+        }}
+    """
+    inputs = ["q", "k", "v", "g", "beta", "state_in", "T"]
+    if has_mask:
+        inputs.append("mask")
+    suffix = ("_vec" if vectorized else "") + ("_mask" if has_mask else "")
+    return mx.fast.metal_kernel(
+        name=f"heylook_gated_delta_step{suffix}",
+        input_names=inputs,
+        output_names=["y", "state_out"],
+        source=source,
+    )
+
+
+@lru_cache(maxsize=2)
+def _make_gated_delta_with_states_kernel(has_mask: bool = False):
+    if not mx.metal.is_available():
+        return None
+    mask_source = "mask[b_idx * T + t]" if has_mask else "true"
+    source = f"""
+        auto n = thread_position_in_grid.z;
+        auto b_idx = n / Hv;
+        auto hv_idx = n % Hv;
+        auto hk_idx = hv_idx / (Hv / Hk);
+        constexpr int n_per_t = Dk / 32;
+        auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
+        y += b_idx * T * Hv * Dv + hv_idx * Dv;
+        states += ((b_idx * StateT * Hv + hv_idx) * Dv) * Dk;
+        auto dk_idx = thread_position_in_threadgroup.x;
+        auto dv_idx = thread_position_in_grid.y;
+        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+        auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+        auto states_ = states + dv_idx * Dk;
+        float state[n_per_t];
+        for (int i = 0; i < n_per_t; ++i) {{
+          state[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
+        }}
+        auto g_ = g + b_idx * T * Hv;
+        auto beta_ = beta + b_idx * T * Hv;
+        for (int t = 0; t < T; ++t) {{
+          if ({mask_source}) {{
+            float kv_mem = 0.0f;
+            for (int i = 0; i < n_per_t; ++i) {{
+              auto s_idx = n_per_t * dk_idx + i;
+              state[i] = state[i] * g_[hv_idx];
+              kv_mem += state[i] * k_[s_idx];
+            }}
+            kv_mem = simd_sum(kv_mem);
+            auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+            float out = 0.0f;
+            for (int i = 0; i < n_per_t; ++i) {{
+              auto s_idx = n_per_t * dk_idx + i;
+              state[i] = state[i] + k_[s_idx] * delta;
+              out += state[i] * q_[s_idx];
+            }}
+            out = simd_sum(out);
+            if (thread_index_in_simdgroup == 0) {{
+              y[dv_idx] = static_cast<InT>(out);
+            }}
+          }} else {{
+            y[dv_idx] = static_cast<InT>(0);
+          }}
+          if (t < StateT) {{
+            for (int i = 0; i < n_per_t; ++i) {{
+              states_[n_per_t * dk_idx + i] = static_cast<StT>(state[i]);
+            }}
+          }}
+          q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y += Hv * Dv;
+          if (t < StateT) {{ states_ += Hv * Dv * Dk; }}
+          g_ += Hv; beta_ += Hv;
+        }}
+        for (int i = 0; i < n_per_t; ++i) {{
+          o_state[n_per_t * dk_idx + i] = static_cast<StT>(state[i]);
+        }}
+    """
+    inputs = ["q", "k", "v", "g", "beta", "state_in", "T"]
+    if has_mask:
+        inputs.append("mask")
+    suffix = "_mask" if has_mask else ""
+    return mx.fast.metal_kernel(
+        name=f"heylook_gated_delta_with_states{suffix}",
+        input_names=inputs,
+        output_names=["y", "state_out", "states"],
+        source=source,
+    )
+
+
+def _gated_delta_ops(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: mx.array,
+    mask: Optional[mx.array] = None,
+    state_steps: Optional[int] = None,
+):
+    b, seq_len, hk, _dk = q.shape
+    hv = v.shape[-2]
+    if (repeat := hv // hk) > 1:
+        q = mx.repeat(q, repeat, -2)
+        k = mx.repeat(k, repeat, -2)
+    ys = []
+    states = []
+    for t in range(seq_len):
+        old_state = state
+        decay = g[:, t, :, None, None] if g.ndim == 3 else g[:, t, :, None, :]
+        state = state * decay
+        kv_mem = (state * k[:, t, :, None, :]).sum(axis=-1)
+        delta = (v[:, t] - kv_mem) * beta[:, t, :, None]
+        state = state + k[:, t, :, None, :] * delta[..., None]
+        y = (state * q[:, t, :, None, :]).sum(axis=-1)
+        if mask is not None:
+            valid = mask[:, t]
+            state = mx.where(valid[:, None, None, None], state, old_state)
+            y = mx.where(valid[:, None, None], y, 0)
+        ys.append(y.astype(q.dtype))
+        if state_steps is not None and t < state_steps:
+            states.append(state)
+    y_out = mx.stack(ys, axis=1)
+    if state_steps is None:
+        return y_out, state
+    stacked = (
+        mx.stack(states, axis=1)
+        if states
+        else mx.zeros((b, 0, *state.shape[1:]), dtype=state.dtype)
+    )
+    return y_out, state, stacked
+
+
+def _try_native_gdn(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: mx.array,
+    mask: Optional[mx.array],
+    state_steps: Optional[int],
+):
+    from heylook_llm.providers.common.qwen3_5_runtime import _run_native_gdn
+
+    return _run_native_gdn(q, k, v, g, beta, state, mask=mask, state_steps=state_steps)
+
+
+def gated_delta_update(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    a: mx.array,
+    b: mx.array,
+    a_log: mx.array,
+    dt_bias: mx.array,
+    state: Optional[mx.array] = None,
+    mask: Optional[mx.array] = None,
+    use_kernel: bool = True,
+    state_steps: Optional[int] = None,
+    cache: Any = None,
+    cache_index: int = 1,
+):
+    if cache is not None:
+        if state is not None or state_steps is not None:
+            raise ValueError("The cache owns recurrent state and history retention.")
+        return cache.update_recurrent(
+            cache_index,
+            q.shape[1],
+            lambda initial, steps: gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                a_log,
+                dt_bias,
+                state=(
+                    initial
+                    if initial is None or initial.shape[0] == q.shape[0]
+                    else None
+                ),
+                mask=mask,
+                use_kernel=use_kernel,
+                state_steps=steps,
+            ),
+        )
+
+    g, beta = compute_g_beta(a_log, a, b, dt_bias)
+    batch, seq_len, hk, dk = q.shape
+    hv, dv = v.shape[-2:]
+    if state is None:
+        state = mx.zeros((batch, hv, dv, dk), dtype=mx.float32)
+
+    if use_kernel and g.ndim == 3:
+        native = _try_native_gdn(q, k, v, g, beta, state, mask, state_steps)
+        if native is not None:
+            return native
+
+    if (
+        not use_kernel
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or dk % 32 != 0
+    ):
+        return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps)
+
+    if state_steps is not None:
+        if g.ndim != 3:
+            return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps)
+        kernel = _make_gated_delta_with_states_kernel(mask is not None)
+        if kernel is None:
+            return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps)
+        inputs = [q, k, v, g, beta, state, seq_len]
+        if mask is not None:
+            inputs.append(mask)
+        return kernel(
+            inputs=inputs,
+            template=[
+                ("InT", q.dtype),
+                ("StT", state.dtype),
+                ("Dk", dk),
+                ("Dv", dv),
+                ("Hk", hk),
+                ("Hv", hv),
+                ("StateT", int(state_steps)),
+            ],
+            grid=(32, dv, batch * hv),
+            threadgroup=(32, 4, 1),
+            output_shapes=[
+                (batch, seq_len, hv, dv),
+                state.shape,
+                (batch, int(state_steps), hv, dv, dk),
+            ],
+            output_dtypes=[q.dtype, state.dtype, state.dtype],
+        )
+
+    kernel = _make_gated_delta_kernel(mask is not None, g.ndim == 4)
+    if kernel is None:
+        return _gated_delta_ops(q, k, v, g, beta, state, mask, None)
+    inputs = [q, k, v, g, beta, state, seq_len]
+    if mask is not None:
+        inputs.append(mask)
+    return kernel(
+        inputs=inputs,
+        template=[
+            ("InT", q.dtype),
+            ("StT", state.dtype),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("Hk", hk),
+            ("Hv", hv),
+        ],
+        grid=(32, dv, batch * hv),
+        threadgroup=(32, 4, 1),
+        output_shapes=[(batch, seq_len, hv, dv), state.shape],
+        output_dtypes=[q.dtype, state.dtype],
+    )
+
+
+@partial(mx.compile, shapeless=True)
+def precise_swiglu(h: mx.array, gate: mx.array, x: mx.array) -> mx.array:
+    return (nn.silu(gate.astype(mx.float32)) * x.astype(mx.float32)).astype(h.dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def decode_depthwise_conv(conv_input: mx.array, weight: mx.array) -> mx.array:
+    out = mx.sum(conv_input.astype(mx.float32) * weight[None, :, :], axis=1)
+    return out.astype(conv_input.dtype)[:, None, :]
+
+
+class RMSNormGated(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = mx.ones(hidden_size)
+
+    def __call__(
+        self, hidden_states: mx.array, gate: Optional[mx.array] = None
+    ) -> mx.array:
+        x = mx.fast.rms_norm(hidden_states, self.weight, self.eps)
+        if gate is not None:
+            return precise_swiglu(hidden_states, gate, x)
+        return x.astype(hidden_states.dtype)
+
+
+class GatedDeltaNetBase(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.num_v_heads = config.linear_num_value_heads
+        self.num_k_heads = config.linear_num_key_heads
+        self.head_k_dim = config.linear_key_head_dim
+        self.head_v_dim = config.linear_value_head_dim
+        self.key_dim = self.head_k_dim * self.num_k_heads
+        self.value_dim = self.head_v_dim * self.num_v_heads
+        if self.num_v_heads % self.num_k_heads != 0:
+            raise ValueError(
+                f"num_v_heads ({self.num_v_heads}) must be divisible by "
+                f"num_k_heads ({self.num_k_heads})"
+            )
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+        self.layer_norm_epsilon = config.rms_norm_eps
+        self.conv_dim = self.key_dim * 2 + self.value_dim
+        self.conv1d = nn.Conv1d(
+            in_channels=self.conv_dim,
+            out_channels=self.conv_dim,
+            bias=False,
+            kernel_size=self.conv_kernel_size,
+            groups=self.conv_dim,
+            padding=0,
+        )
+        self.in_proj_qkv = nn.Linear(self.hidden_size, self.conv_dim, bias=False)
+        self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim, bias=False)
+        self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
+        self.dt_bias = mx.ones(self.num_v_heads)
+        self.A_log = mx.log(mx.random.uniform(low=0, high=16, shape=(self.num_v_heads,)))
+        self.norm = RMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
+        self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
+
+    def _causal_conv1d_decode(self, conv_input: mx.array) -> mx.array:
+        cached = getattr(self, "_heylook_decode_conv_weight", None)
+        cache_key = id(self.conv1d.weight)
+        if cached is None or cached[0] != cache_key:
+            weight = self.conv1d.weight[:, :, 0].T.astype(mx.float32)
+            mx.eval(weight)
+            cached = (cache_key, weight)
+            self._heylook_decode_conv_weight = cached
+        return decode_depthwise_conv(conv_input, cached[1])
+
+    def _normalize_qk(self, q: mx.array, k: mx.array) -> tuple[mx.array, mx.array]:
+        inv_scale = k.shape[-1] ** -0.5
+        eps = 1e-6 / k.shape[-1]
+        q = (inv_scale**2) * mx.fast.rms_norm(q, None, eps)
+        k = inv_scale * mx.fast.rms_norm(k, None, eps)
+        return q, k
+
+    def _project_gates(self, inputs: mx.array) -> tuple[mx.array, mx.array]:
+        return self.in_proj_b(inputs), self.in_proj_a(inputs)
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        mask: Optional[mx.array] = None,
+        cache: Any = None,
+    ) -> mx.array:
+        batch, seq_len, _ = inputs.shape
+        mixed_qkv = self.in_proj_qkv(inputs)
+        z = self.in_proj_z(inputs).reshape(batch, seq_len, -1, self.head_v_dim)
+        b, a = self._project_gates(inputs)
+
+        if cache is not None and cache[0] is not None and cache[0].shape[0] == batch:
+            conv_state = cache[0]
+        else:
+            conv_state = mx.zeros(
+                (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype
+            )
+        if mask is not None and mask.shape[0] == batch:
+            mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+        else:
+            mask = None
+
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+        if cache is not None:
+            cache.update_window(
+                0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
+            )
+        if (
+            seq_len == 1
+            and conv_input.shape[1] == self.conv_kernel_size
+            and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
+        ):
+            conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
+        else:
+            conv_out = nn.silu(self.conv1d(conv_input))
+
+        q_raw, k_raw, v_raw = mx.split(
+            conv_out, [self.key_dim, 2 * self.key_dim], axis=-1
+        )
+        q = q_raw.reshape(batch, seq_len, self.num_k_heads, self.head_k_dim)
+        k = k_raw.reshape(batch, seq_len, self.num_k_heads, self.head_k_dim)
+        v = v_raw.reshape(batch, seq_len, self.num_v_heads, self.head_v_dim)
+        q, k = self._normalize_qk(q, k)
+
+        out, _ = gated_delta_update(
+            q,
+            k,
+            v,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            mask=mask,
+            use_kernel=not self.training,
+            cache=cache,
+        )
+        if cache is not None and hasattr(cache, "advance"):
+            cache.advance(seq_len)
+        return self.out_proj(self.norm(out, z).reshape(batch, seq_len, -1))

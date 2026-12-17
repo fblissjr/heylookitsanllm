@@ -164,8 +164,13 @@ def static_inputs(model_id: str, cfg: dict, written: bool,
     source = cfg.get("chat_template_source")
     if isinstance(source, str) and ("/" in source or source.startswith("~")):
         files.append(str(Path(source).expanduser()))
-    return StaticInputs(files=tuple(files), engine_build=_engine_build(),
-                        config_digest=config_digest(cfg, written, derived))
+    from heylook_llm.models.registry import native_models_enabled
+
+    return StaticInputs(
+        files=tuple(files),
+        engine_build=f"{_engine_build()}+native={int(native_models_enabled())}",
+        config_digest=config_digest(cfg, written, derived),
+    )
 
 
 def _template(model_id: str, cfg: dict) -> TemplateFacts:
@@ -223,11 +228,19 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         provenance="derived",
     )
 
+    from heylook_llm.models.registry import resolve_loader_backend
+
+    _backend, _canon_mt = resolve_loader_backend(cfg.get("model_path", "") or "")
+    _runtime_source = (
+        f"heylook B=1 runner over heylook native model modules ({_canon_mt})"
+        if _backend == "native"
+        else "heylook B=1 runner over mlx-vlm model modules"
+    )
+
     return EngineDescription(
         speculative=_speculative(cfg, derived, written),
         cache=_cache_static(),
-        runtime=Fact(value="mlx-vlm", provenance="derived",
-                     source="heylook B=1 runner over mlx-vlm model modules"),
+        runtime=Fact(value="mlx-vlm", provenance="derived", source=_runtime_source),
         context=ContextFacts(
             length=length_fact,
             running=Fact(provenance="not_applicable",

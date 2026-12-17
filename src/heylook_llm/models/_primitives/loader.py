@@ -1,0 +1,233 @@
+"""Architecture-agnostic ``.safetensors`` loader for native ``B=1`` models."""
+
+from __future__ import annotations
+
+import glob
+import json
+import logging
+from pathlib import Path
+from typing import Any, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten
+
+_MULTIMODAL_MODULES = (
+    "vision",
+    "aligner",
+    "vision_model",
+    "vision_tower",
+    "vl_connector",
+    "sam_model",
+    "audio_model",
+    "audio_tower",
+    "embed_audio",
+    "code_predictor",
+    "img_projector",
+    "multi_modal_projector",
+    "patch_merge_mlp",
+)
+_TOP_LEVEL_QUANT_KEYS = frozenset({"group_size", "bits", "mode"})
+
+
+def skip_multimodal_module(path: str) -> bool:
+    return any(module in path for module in _MULTIMODAL_MODULES)
+
+
+def _has_quantized_weights(path: str, weights: Optional[dict[str, mx.array]]) -> bool:
+    return weights is not None and f"{path}.scales" in weights
+
+
+def load_checkpoint_config(model_path: Path) -> dict[str, Any]:
+    """Read ``config.json`` (or ``params.json``) and merge ``generation_config.json`` defaults."""
+    config_file = "config.json" if (model_path / "config.json").exists() else "params.json"
+    cfg_path = model_path / config_file
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Config not found at {model_path}")
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    gen_cfg_path = model_path / "generation_config.json"
+    if gen_cfg_path.exists():
+        try:
+            gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            gen_cfg = {}
+        if isinstance(gen_cfg, dict):
+            existing_gen = config.setdefault("generation_config", {})
+            if isinstance(existing_gen, dict):
+                for key, value in gen_cfg.items():
+                    existing_gen.setdefault(key, value)
+            for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+                if config.get(key) is None and gen_cfg.get(key) is not None:
+                    config[key] = gen_cfg[key]
+
+    if "llm_config" in config and "text_config" not in config:
+        config["text_config"] = config.pop("llm_config")
+    config.setdefault("text_config", {})
+    config.setdefault("vision_config", {})
+
+    text_cfg = config.get("text_config")
+    if isinstance(text_cfg, dict):
+        ple_storage = text_cfg.get("ple_storage")
+        if isinstance(ple_storage, dict) and (manifest := ple_storage.get("manifest")):
+            manifest_path = Path(manifest)
+            if not manifest_path.is_absolute():
+                ple_storage = dict(ple_storage)
+                ple_storage["manifest"] = str(model_path / manifest_path)
+                text_cfg["ple_storage"] = ple_storage
+    return config
+
+
+def load_checkpoint_weights(
+    model_path: Path,
+) -> tuple[dict[str, mx.array], set[str]]:
+    """Load all checkpoint ``.safetensors`` shards via ``mx.load``.
+
+    Uses ``mx.load`` directly so ``mlx_pipeline.selective_safetensors_load_scope``
+    filters off-rank keys and shards without duplicating filtering logic.
+    """
+    index_file = model_path / "model.safetensors.index.json"
+    weight_files: list[str] = []
+    declared_keys: set[str] = set()
+    if index_file.exists():
+        try:
+            weight_map = json.loads(index_file.read_text(encoding="utf-8")).get(
+                "weight_map", {}
+            )
+            if isinstance(weight_map, dict):
+                declared_keys = set(weight_map)
+                weight_files = [
+                    str(model_path / shard)
+                    for shard in sorted(set(weight_map.values()))
+                    if (model_path / shard).exists()
+                ]
+        except (OSError, ValueError):
+            weight_files = []
+            declared_keys = set()
+
+    unindexed = not weight_files
+    if unindexed:
+        weight_files = sorted(
+            wf
+            for wf in glob.glob(str(model_path / "*.safetensors"))
+            if not wf.endswith("consolidated.safetensors")
+        )
+
+    if not weight_files:
+        raise FileNotFoundError(f"No safetensors found in {model_path}")
+
+    weights: dict[str, mx.array] = {}
+    weight_sources: dict[str, str] = {}
+    for wf in weight_files:
+        shard_weights = mx.load(wf)
+        if unindexed:
+            for key in shard_weights:
+                if key in weight_sources:
+                    raise ValueError(
+                        f"Duplicate weight {key!r} in {weight_sources[key]!r} and {wf!r}."
+                    )
+                weight_sources[key] = wf
+        weights.update(shard_weights)
+        del shard_weights
+    return weights, declared_keys
+
+
+def quantization_for_module_path(
+    quantization: dict[str, Any],
+    path: str,
+    model: nn.Module,
+) -> Optional[dict[str, Any] | bool]:
+    """Resolve a per-module quantization override (or ``False`` to skip)."""
+    candidates = [path]
+    alias_fn = getattr(model, "quantization_path_aliases", None)
+    if callable(alias_fn):
+        candidates.extend(alias_fn(path))
+    for candidate in candidates:
+        if candidate in _TOP_LEVEL_QUANT_KEYS:
+            continue
+        if candidate in quantization:
+            val = quantization[candidate]
+            if isinstance(val, (dict, bool)):
+                return val
+    return None
+
+
+def drop_modules_without_weights(
+    model: nn.Module,
+    weights: dict[str, mx.array],
+    declared_keys: Optional[set[str]] = None,
+) -> None:
+    """Disable top-level non-``language_model`` children omitted by the checkpoint."""
+    weighted_modules = {key.partition(".")[0] for key in weights}
+    declared_modules = {key.partition(".")[0] for key in (declared_keys or weights)}
+    dropped: list[str] = []
+    for name, child in list(model.items()):
+        if name == "language_model" or not isinstance(child, nn.Module):
+            continue
+        if not tree_flatten(child.parameters()) or name in weighted_modules:
+            continue
+        if name in declared_modules:
+            continue
+        setattr(model, name, None)
+        dropped.append(name)
+    if dropped:
+        logging.warning(
+            "Checkpoint has no weights for module(s): %s. Disabling them.",
+            ", ".join(dropped),
+        )
+
+
+def install_model_weights(
+    model: nn.Module,
+    config: dict[str, Any],
+    weights: dict[str, mx.array],
+    model_path: Path,
+    *,
+    lazy: bool = False,
+    strict: bool = True,
+    declared_keys: Optional[set[str]] = None,
+) -> nn.Module:
+    """Apply quantization, load sanitized weights, and materialize resident tensors."""
+    quantization = config.get("quantization")
+    if isinstance(quantization, dict) and "bits" in quantization and "group_size" in quantization:
+        skip_vision = bool((config.get("vision_config") or {}).get("skip_vision", False))
+
+        def _class_predicate(path: str, module: nn.Module):
+            if not hasattr(module, "to_quantized"):
+                return False
+            per_mod = quantization_for_module_path(quantization, path, model)
+            if per_mod is False:
+                return False
+            if (
+                skip_multimodal_module(path)
+                and skip_vision
+                and not _has_quantized_weights(path, weights)
+            ):
+                return False
+            if isinstance(per_mod, dict):
+                if not _has_quantized_weights(path, weights):
+                    return False
+                return per_mod
+            return _has_quantized_weights(path, weights)
+
+        nn.quantize(
+            model,
+            group_size=int(quantization["group_size"]),
+            bits=int(quantization["bits"]),
+            mode=str(quantization.get("mode", "affine")),
+            class_predicate=_class_predicate,
+        )
+
+    if declared_keys is not None:
+        drop_modules_without_weights(model, weights, declared_keys)
+
+    model.load_weights(list(weights.items()), strict=strict)
+
+    if not lazy:
+        # Materialize on the loading worker so mmap views never stay bound to a
+        # transient thread-local stream when served across request workers.
+        mx.eval(model.parameters())
+
+    model.model_path = model_path
+    model.eval()
+    return model

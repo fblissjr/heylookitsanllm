@@ -309,6 +309,17 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
     lm = getattr(model, "language_model", model)
     if lm is None or "unittest.mock" in type(lm).__module__:
         return False
+    cfg_fn = getattr(lm, "configure_dflash_capture", None)
+    if callable(cfg_fn):
+        mode = _dflash_capture_mode()
+        cfg_fn(mode)
+        logging.info(
+            "%s bound (native): capture_mode=%s target_layers=%s",
+            PATCH_QWEN4_DFLASH_TARGET,
+            mode,
+            list(getattr(getattr(drafter, "config", None), "target_layer_ids", []) or []),
+        )
+        return True
     try:
         from mlx_vlm.models.qwen4_exp import language as q4
     except ImportError:

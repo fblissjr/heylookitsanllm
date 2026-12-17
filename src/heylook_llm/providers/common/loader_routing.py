@@ -55,6 +55,13 @@ def mlx_vlm_supports(model_type: str) -> bool:
     if not model_type:
         return False
     try:
+        from heylook_llm.models.registry import NATIVE_VLM_MODEL_TYPES
+
+        if model_type.lower() in NATIVE_VLM_MODEL_TYPES:
+            return True
+    except Exception:
+        pass
+    try:
         from . import mlx_vlm_adapter
 
         mt = mlx_vlm_adapter.model_remapping().get(model_type.lower(), model_type.lower())
@@ -74,9 +81,23 @@ def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
     every laguna model. This is the folder ``mlx_vlm.convert --mtp`` or
     ``mlx_vlm.split_mtp`` writes (``qwen3_5_mtp``, no ``architectures``).
     Any failure, a mocked mlx-vlm included, is None."""
-    mt = (config_data or {}).get("model_type")
+    cfg = config_data or {}
+    if isinstance(cfg.get("dflash_config"), dict):
+        return "dflash"
+    mt = cfg.get("model_type")
     if not isinstance(mt, str):
         return None
+    try:
+        from heylook_llm.models.registry import (
+            NATIVE_DRAFTER_KIND_BY_MODEL_TYPE,
+            NATIVE_MODEL_TYPES,
+        )
+
+        native_kind = NATIVE_DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
+        if native_kind is not None and mt not in NATIVE_MODEL_TYPES:
+            return native_kind
+    except Exception:
+        pass
     try:
         from . import mlx_vlm_adapter
 
@@ -125,6 +146,13 @@ def has_bundled_mlx_mtp(path: Path, config_data: Optional[dict] = None) -> bool:
         config_data = read_model_config_json(path)
     if not isinstance(config_data, dict) or not config_data:
         return False
+    try:
+        from heylook_llm.models.registry import has_bundled_native_mtp
+
+        if has_bundled_native_mtp(path, config_data):
+            return True
+    except Exception:
+        pass
     try:
         from . import mlx_vlm_adapter
 

@@ -781,8 +781,10 @@ def _capture_qwen4_resident(
 ) -> dict[str, Any]:
     import mlx.core as mx
     import mlx.nn as nn
-    from mlx_vlm.models.qwen3_5.language import _create_qwen3_5_ssm_mask
-    from mlx_vlm.models.qwen4_exp.language import _create_qwen4_exp_attention_mask
+    from heylook_llm.models.qwen4.language import (
+        create_qwen4_attention_mask,
+        create_qwen4_ssm_mask,
+    )
 
     lm = model.language_model
     qmodel = lm.model
@@ -860,8 +862,8 @@ def _capture_qwen4_resident(
         try:
             inputs = mx.array([full_ids], dtype=mx.int32)
             hidden = mx.tile(qmodel.embed_tokens(inputs), (1, 1, hc_count))
-            fa_mask = _create_qwen4_exp_attention_mask(hidden, cache[qmodel.fa_idx])
-            ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache[qmodel.ssm_idx])
+            fa_mask = create_qwen4_attention_mask(hidden, cache[qmodel.fa_idx])
+            ssm_mask = create_qwen4_ssm_mask(hidden, cache[qmodel.ssm_idx])
 
             for idx, layer in enumerate(qmodel.layers):
                 if abort_event is not None and abort_event.is_set():

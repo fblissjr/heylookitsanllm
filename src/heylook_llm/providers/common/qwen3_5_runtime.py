@@ -2117,6 +2117,12 @@ def bind_qwen3_5_runtime(model) -> bool:
     A Qwen4 model gets the shared subset only (``_bind_qwen4_shared``)."""
     if _is_mock(model):
         return False
+    if getattr(model, "_heylook_native_model", False) or getattr(
+        getattr(model, "language_model", None), "_heylook_native_model", False
+    ):
+        return bool(
+            getattr(getattr(model, "language_model", None), "_heylook_qwen4_runtime", True)
+        )
     lm = getattr(model, "language_model", None)
     if _is_mock(lm):
         return False
