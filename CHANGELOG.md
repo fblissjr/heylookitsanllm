@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.493] - 2026-12-16
+
+Close the `v2.0.481` audit remediation track (`git rm docs/project/active/open-issues.md`) after landing Tracks 1–6 and both review-polish passes, defer Track 7 (distributed MLX ring `mlx_pipeline.py` deadlocks + 2-rank mock-ring harness) to `docs/project/BACKLOG.md` per owner confirmation, and sync engineering wiki and sharp-edges documentation (`src/heylook_llm/__init__.py`, `docs/project/{CURRENT,BACKLOG}.md`, `docs/wiki/{backend_core,providers_architecture,performance_optimizations}.md`, `docs/architecture/sharp_edges.md`, `CHANGELOG.md`).
+- **Documentation & plan closure:**
+  - Removed `docs/project/active/open-issues.md` and cleared its Active Mini-Projects row in `docs/project/CURRENT.md`; added deferred Track 7 to `docs/project/BACKLOG.md`.
+  - Synced `docs/wiki/backend_core.md` (security, proxy/auth, SSRF media boundaries, atomic SQLite/preset sync), `docs/wiki/providers_architecture.md` (lease/drain lifecycle, worker routers, `ThinkingState` FSM, AST `mlx_vlm` boundary), `docs/wiki/performance_optimizations.md` (CoW `backing_len` accounting, `WeakBoundMethod`, RAM-derived `VisionFeatureCache`), and `docs/architecture/sharp_edges.md` (Tracks 1–6 invariants).
+- **Live verification gates (run against `v2.0.492`):**
+  - `scripts/vendor_frontend.py --check`: PASS (`marked 18.4.2`, `dompurify 3.5.1` sha256 ok).
+  - Chrome CDP E2E (`cd tests/e2e && node run.mjs`): **53/53 passed**, `0` page errors.
+  - 4-arm live smoke (`tests/smoke/run.py --server http://127.0.0.1:8991` + `--arm audio`): **108/108 unique checks passed** (`94/94` across `mlx-text` `Qwen3-0.6B-8bit-mlx`, `mlx-vision` `Qwen3.5-0.8B-MLX-8bit`, `gguf` `JonathanColetti_Qwen3.8-27B-Uncensored-GGUF` + `25/25` on `audio` with `cohere-transcribe-2.0-nano_q8_ane` CoreAI ANE STT & `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16` MLX TTS; 5 uncovered/skipped rows: thinking depth on `mlx-text` & `mlx-vision`, vision on `mlx-text`, audio modality on `gguf`).
+  - Live eval (`tests/eval/run.py --models Qwen3.5-0.8B-MLX-8bit`): **12/12 passed**.
+  - In-process `scripts/chain_probe.py --model Qwen3.5-0.8B-MLX-8bit`: PASS (`5/5` restored, 4 exact matches + 1 BF16 `NEAR-TIE` at token 4 margin `0.125`, exit `0`).
+  - `scripts/vlm_parity_probe.py --model Qwen3.5-0.8B-MLX-8bit`: **3/3 MATCH** (`ok: true`, `feature_cache_hit: true`, `equals_cold_run: true`).
+  - Full Metal unit + contract suite (`HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q`): **2,540/2,540 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py`, `scripts/check_version_sync.py`, `test_docs_hygiene.py`, and `test_status_doc_size.py` clean.
+
 ## [2.0.492] - 2026-12-16
 
 Land 5-reviewer follow-up triage fixes across MLX teardown gate capture, audio worker cancel propagation & overlay fail-loud exit, `clear_cache` lease guard, atomic preset snapshot temp-name/dotfile hygiene, and Track 6 thinking-budget / layer-CD FSM edge cases (`src/heylook_llm/{__init__,audio_worker,preset_api,preset_snapshots,router}.py`, `src/heylook_llm/providers/mlx_provider.py`, `src/heylook_llm/providers/common/{b1_runner,layer_cd,thinking_budget}.py`, `tests/unit/test_review_polish.py`).

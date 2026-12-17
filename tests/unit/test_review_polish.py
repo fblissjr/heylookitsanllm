@@ -433,7 +433,7 @@ def test_thinking_budget_and_layer_cd_fsm_edge_cases():
         tokenizer=bad_tok,
         thinking_budget=10,
         enable_thinking=True,
-        loop_guard="balanced",
+        loop_guard="standard",
         thinking_start_token="<think>",
         thinking_end_token="</think>",
     )
