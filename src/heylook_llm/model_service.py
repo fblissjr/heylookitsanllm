@@ -348,7 +348,12 @@ class ModelService:
         derived = dict(entry.get("derived") or entry["config"])
         effective = {k: v for k, v in derived.items() if k not in unset}
         for key, value in stored.items():
-            if key.endswith("_path") and isinstance(value, str) and not Path(value).expanduser().is_absolute():
+            if (
+                key.endswith("_path")
+                and key != "prefix_snapshot_path"
+                and isinstance(value, str)
+                and not Path(value).expanduser().is_absolute()
+            ):
                 value = str(folder / value)
             effective[key] = value
         try:

@@ -1753,19 +1753,13 @@ class MLXProvider(BaseProvider):
                 snap_path = self.config.get("prefix_snapshot_path")
                 if snap_path and self._apc is not None:
                     from .common import b1_runner
-                    from heylook_llm.preset_snapshots import model_snapshot_dir
+                    from heylook_llm.preset_snapshots import resolve_model_prefix_snapshot_path
 
-                    resolved_snap = Path(str(snap_path)).expanduser()
-                    if not resolved_snap.is_absolute():
-                        managed_candidate = model_snapshot_dir(self.model_id) / resolved_snap
-                        if managed_candidate.is_file():
-                            resolved_snap = managed_candidate
-                        else:
-                            raw_model_path = self.config.get("model_path")
-                            if raw_model_path:
-                                model_candidate = Path(str(raw_model_path)).expanduser() / resolved_snap
-                                if model_candidate.is_file():
-                                    resolved_snap = model_candidate
+                    resolved_snap = resolve_model_prefix_snapshot_path(
+                        self.model_id,
+                        snap_path,
+                        self.config.get("model_path"),
+                    )
 
                     _mt, _id_hashes, _layer_count = self._snapshot_identity()
                     store = b1_runner.get_or_create_b1_cache(self._apc)
@@ -1856,12 +1850,12 @@ class MLXProvider(BaseProvider):
             if kind == "mtp":
                 mlx_vlm_patches.bind_mtp_drafter(drafter)
             elif kind == "dflash":
-                dflash_runtime.maybe_quantize_dflash_drafter(drafter)
-                dflash_runtime.bind_dflash_target(self.model, drafter, kind)
                 if not dflash_runtime.dflash_b1_supported(self.model, drafter):
                     raise ValueError(
                         f"dflash drafter {name} is not supported by b1_runner"
                     )
+                dflash_runtime.maybe_quantize_dflash_drafter(drafter)
+                dflash_runtime.bind_dflash_target(self.model, drafter, kind)
             else:
                 raise ValueError(
                     f"drafter kind {kind!r} is not supported by b1_runner"

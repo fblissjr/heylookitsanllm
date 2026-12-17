@@ -211,7 +211,12 @@ class ModelImporter:
         derived = dict(entry["config"])
         config = {k: v for k, v in derived.items() if k not in unset}
         for key, value in data.items():
-            if key.endswith("_path") and isinstance(value, str) and not Path(value).expanduser().is_absolute():
+            if (
+                key.endswith("_path")
+                and key != "prefix_snapshot_path"
+                and isinstance(value, str)
+                and not Path(value).expanduser().is_absolute()
+            ):
                 value = str(folder / value)
             config[key] = value
         return {**entry, "config": config, "derived": derived, "sidecar": str(f)}
@@ -324,17 +329,9 @@ class ModelImporter:
         return is_coreai_embedding_dir(path)
 
     def _is_decision_checkpoint(self, config_data: Optional[dict]) -> bool:
-        """LiquidAI d1 decision checkpoints (D1Model).
-
-        d1-2B, d1-omni-2B, and d1-3B reuse lfm3_vl / lfm3_omni / lfm2_vl
-        model_type with no causal chat head; mlx-vlm refuses them at load
-        (c62dbf92). Refuse them here before the mlx branch imports them as
-        enabled chat models."""
-        if not config_data:
-            return False
-        architectures = config_data.get("architectures") or ()
-        auto_model = str((config_data.get("auto_map") or {}).get("AutoModel", ""))
-        return "D1Model" in architectures or auto_model.endswith("D1Model")
+        """LiquidAI d1 decision checkpoints (D1Model)."""
+        from .modality_detect import is_decision_checkpoint
+        return is_decision_checkpoint(config_data)
 
     def _is_gguf_model(self, path: Path) -> bool:
         """Dir containing >=1 PRIMARY .gguf file (root level only).

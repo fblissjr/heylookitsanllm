@@ -803,7 +803,17 @@ def update_model_config(model_id: str, request: Request, updates: ModelUpdateReq
     router = request.app.state.router_instance
     try:
         update_dict = updates.model_dump(exclude_none=True)
+        cfg_updates = update_dict.get("config")
+        cleared_snapshot = (
+            isinstance(cfg_updates, dict)
+            and "prefix_snapshot_path" in cfg_updates
+            and cfg_updates["prefix_snapshot_path"] is None
+        )
         config, reload_fields = service.update_config(model_id, update_dict)
+        if cleared_snapshot and config.provider == "mlx":
+            from heylook_llm.preset_snapshots import delete_model_snapshots
+
+            delete_model_snapshots(model_id)
         warning = _safe_reload_config(request)
         loaded_ids = _get_loaded_model_ids(request)
         response = _model_config_to_response(
@@ -864,6 +874,9 @@ async def remove_model_config(model_id: str, request: Request):
     if not removed:
         raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
+    from heylook_llm.preset_snapshots import delete_model_snapshots
+
+    await asyncio.to_thread(delete_model_snapshots, model_id)
     warning = await asyncio.to_thread(_safe_reload_config, request)
     result: dict = {"status": "removed", "model_id": model_id}
     if warning:
@@ -1026,6 +1039,8 @@ def _field_options(cls) -> list[dict]:
         for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "enum", "items"):
             if key in inner:
                 entry[key] = inner[key]
+            elif key in prop:
+                entry[key] = prop[key]
         # Pass-through hints declared on the field: `description` (what it
         # does and why you would reach for it), `arg` (the flag
         # actually emitted -- pinned to the argv builder by a test), `ui`,

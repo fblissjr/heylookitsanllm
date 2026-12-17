@@ -87,3 +87,18 @@ def detect_modalities(path: Path, config_data: Optional[dict] = None) -> list[st
     if bool(cfg.get("video_config")) or "video_token_id" in cfg:
         mods.append("video")
     return mods
+
+
+def is_decision_checkpoint(config_data: Optional[dict]) -> bool:
+    """True for LiquidAI d1 calibrated-decision checkpoints (``D1Model``).
+
+    d1-2B, d1-omni-2B, and d1-3B reuse ``lfm3_vl`` / ``lfm3_omni`` /
+    ``lfm2_vl`` ``model_type`` with no causal chat head; ``mlx-vlm`` refuses
+    them at load. Shared by ``ModelImporter`` (discovery) and
+    ``MLXModelConfig`` (explicit ``heylook.toml`` entries).
+    """
+    if not isinstance(config_data, dict):
+        return False
+    architectures = config_data.get("architectures") or ()
+    auto_model = str((config_data.get("auto_map") or {}).get("AutoModel", ""))
+    return "D1Model" in architectures or auto_model.endswith("D1Model")

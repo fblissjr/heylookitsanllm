@@ -41,7 +41,6 @@ from helpers.mlx_mock import create_mlx_module_mocks
 def pytest_configure(config):
     config.addinivalue_line("markers", "unit: Unit tests")
     config.addinivalue_line("markers", "integration: Integration tests")
-    config.addinivalue_line("markers", "mlx_perf: MLX performance tests")
 
 
 @pytest.fixture(autouse=True)

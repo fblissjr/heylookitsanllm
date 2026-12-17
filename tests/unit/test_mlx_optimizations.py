@@ -6,7 +6,6 @@ Covers:
 - Cached tokens passthrough: generation_core attaches cached_tokens
 """
 
-from unittest.mock import MagicMock
 
 import pytest
 

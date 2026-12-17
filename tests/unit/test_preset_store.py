@@ -42,7 +42,7 @@ class TestPresetCrud:
     @pytest.mark.asyncio
     async def test_params_round_trip_types(self, conn):
         params = {"temperature": 0.7, "top_k": 40, "enable_thinking": True, "seed": 0}
-        p = await db.create_preset(conn, name="typed", params=params)
+        await db.create_preset(conn, name="typed", params=params)
         got = await db.list_presets(conn)
         assert got[0]["params"] == params
 

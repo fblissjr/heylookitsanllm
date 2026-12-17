@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from types import SimpleNamespace
 
 import pytest
@@ -529,16 +528,56 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     from heylook_llm.providers.common import dflash_runtime, mlx_vlm_adapter
     from heylook_llm.providers.mlx_provider import MLXProvider
 
+    def _make_attn(*, with_project_kv: bool = True, is_sliding: bool = False, is_causal: bool = False, sliding_window=None):
+        attrs = dict(
+            q_proj=lambda x: x,
+            o_proj=lambda x: x,
+            q_norm=lambda x: x,
+            k_norm=lambda x: x,
+            is_sliding=is_sliding,
+            is_causal=is_causal,
+            sliding_window=sliding_window,
+            scale=0.125,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=64,
+        )
+        if with_project_kv:
+            attrs["_project_kv"] = lambda x: (x, x)
+        return SimpleNamespace(**attrs)
+
+    def _make_layer(attn):
+        return SimpleNamespace(
+            input_layernorm=lambda x: x,
+            post_attention_layernorm=lambda x: x,
+            mlp=lambda x: x,
+            self_attn=attn,
+        )
+
     good_lm = SimpleNamespace(rollback_speculative_cache=lambda *a, **k: None)
     good_model = SimpleNamespace(language_model=good_lm)
     good_drafter = SimpleNamespace(
-        config=SimpleNamespace(target_layer_ids=[0, 2]),
-        layers=[object()],
-        norm=object(),
-        rope=object(),
-        fc=object(),
+        config=SimpleNamespace(target_layer_ids=[0, 2], mask_token_id=0),
+        _embed_input_tokens=lambda x: x,
+        _logits=lambda x: x,
+        reset=lambda *a, **k: [],
+        layers=[_make_layer(_make_attn())],
+        norm=lambda x: x,
+        rope=lambda x, offset=0: x,
+        fc=lambda x: x,
+        hidden_norm=lambda x: x,
     )
     assert dflash_runtime.dflash_b1_supported(good_model, good_drafter) is True
+
+    # Attention missing _project_kv (e.g. MuseGlimmerAssistantAttention) -> False
+    no_proj_kv = SimpleNamespace(**{**vars(good_drafter), "layers": [_make_layer(_make_attn(with_project_kv=False))]})
+    assert dflash_runtime.dflash_b1_supported(good_model, no_proj_kv) is False
+
+    # Sliding non-causal attention -> False
+    non_causal_swa = SimpleNamespace(
+        **{**vars(good_drafter), "layers": [_make_layer(_make_attn(is_sliding=True, is_causal=False, sliding_window=64))]}
+    )
+    assert dflash_runtime.dflash_b1_supported(good_model, non_causal_swa) is False
 
     # Target without rollback_speculative_cache -> False
     no_rollback = SimpleNamespace(language_model=SimpleNamespace())
@@ -549,6 +588,7 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     assert dflash_runtime.dflash_b1_supported(good_model, d2t_drafter) is False
 
     # MLXProvider._load_drafter fails closed on unknown kind and unsupported dflash target
+    # BEFORE invoking maybe_quantize_dflash_drafter or bind_dflash_target.
     monkeypatch.setattr(mlx_vlm_adapter, "validate_drafter_compatibility", lambda *a, **k: None)
 
     p_unknown = MLXProvider("test-model", {"draft_model_path": "/tmp/fake-eagle"}, verbose=False)
@@ -558,11 +598,14 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     assert p_unknown._load_drafter() is None
     assert p_unknown.drafter_skipped and "not supported by b1_runner" in p_unknown.drafter_skipped
 
+    quant_or_bind_called = []
+    monkeypatch.setattr(dflash_runtime, "maybe_quantize_dflash_drafter", lambda _d: quant_or_bind_called.append("quant"))
+    monkeypatch.setattr(dflash_runtime, "bind_dflash_target", lambda *a, **k: quant_or_bind_called.append("bind"))
+
     p_dflash = MLXProvider("test-inkling", {"draft_model_path": "/tmp/fake-dflash"}, verbose=False)
-    p_dflash.model = no_rollback
+    p_dflash.model = good_model
     p_dflash.drafter_skipped = None
-    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (good_drafter, "dflash"))
-    monkeypatch.setattr(dflash_runtime, "maybe_quantize_dflash_drafter", lambda _d: None)
-    monkeypatch.setattr(dflash_runtime, "bind_dflash_target", lambda *a, **k: None)
+    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (no_proj_kv, "dflash"))
     assert p_dflash._load_drafter() is None
     assert p_dflash.drafter_skipped and "not supported by b1_runner" in p_dflash.drafter_skipped
+    assert quant_or_bind_called == []

@@ -433,7 +433,7 @@ class TestPresetResolveEndpoints:
             "params": {"temperature": 1.15},
         })).json()
 
-        p_settings = (await client.post("/v1/presets", json={
+        (await client.post("/v1/presets", json={
             "name": "Settings Only",
             "system_prompt": None,
             "params": {"top_p": 1.0},

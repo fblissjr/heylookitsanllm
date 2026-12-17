@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from steering_lab.bank import ModelFingerprint, create_demo_bank
+from steering_lab.bank import ModelFingerprint
 from steering_lab.cli import main as cli_main
 from steering_lab.operators import LayerVector, VectorSpec
 from steering_lab.runtime import (
@@ -791,7 +791,6 @@ def test_mlx_cpu_capture_filters_special_ids_and_bundled_mtp_fallback(
 
 
 def test_mlx_cpu_layer_scale_budget_and_posthoc_mtp_share_at_temp_gt_0():
-    import mlx.core as mx
 
     rt = _make_runtime_with_vectors(supports_verify_hook=True)
     # 1. Layer scale budget prevents 3x/4x compounding across multi-layer FA concepts!

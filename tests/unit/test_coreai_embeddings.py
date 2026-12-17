@@ -31,7 +31,7 @@ from heylook_llm.embedding_models import (
 )
 from heylook_llm.embeddings_api import embeddings_router
 from heylook_llm.model_importer import ModelImporter
-from heylook_llm.model_ops_api import load_and_warm, model_ops_router, models_router
+from heylook_llm.model_ops_api import model_ops_router, models_router
 from heylook_llm.providers import contract
 from heylook_llm.ram_fit import size_config_gb
 from heylook_llm.requests_api import requests_router

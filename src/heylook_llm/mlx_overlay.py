@@ -711,7 +711,11 @@ def discover_python_overlays(
 
     root = canonical_overlays_dir(env)
     if root.is_dir():
-        for child in sorted(root.iterdir()):
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            entries = []
+        for child in entries:
             if not child.is_dir() or child.name.startswith("."):
                 continue
             manifest = read_package_manifest(child)

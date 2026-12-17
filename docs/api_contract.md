@@ -186,11 +186,11 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   takes Anthropic's object form `{type?: "enabled"|"disabled", budget_tokens?}`
   (v2.0.91): `budget_tokens` is the engine-enforced thinking cap (`thinking_budget_tokens`
   in the conversation's params bag, where it is gated on the `thinking_budget`
-  capability; on MLX, budgets `>= 32` close gracefully on a natural line break or
-  sentence boundary inside the final 15% of the budget before falling back to a hard
-  close once the count passes the budget: as in mlx-vlm's `ThinkingBudgetCriteria`,
-  the token that crosses it is still emitted, so a hard close follows `budget_tokens + 1`
-  thinking tokens), and an absent `type` keeps the model's default; `thinking_loop_guard`
+  capability; on MLX, `GracefulThinkingBudgetCriteria` closes budgets `>= 32`
+  gracefully on a natural line break or sentence boundary inside the final 15%
+  of the budget before falling back to a hard close once the count passes the
+  budget: the token that crosses it is still emitted, so a hard close follows
+  `budget_tokens + 1` thinking tokens), and an absent `type` keeps the model's default; `thinking_loop_guard`
   (`"off" | "standard" | "strict"`, v2.0.472, MLX-only, gated on the `thinking_loop_guard`
   capability; active values on GGUF or unsupported models return `400`) runs a zero-GPU-sync
   rolling token-ID repetition detector inside `<think>` blocks and triggers the same clean
@@ -904,7 +904,7 @@ outcomes:{<outcome>:n},causes:{<cause>:n}}], resource_timeline, bottlenecks}`. T
 counts only requests whose engine sent a cache report (built-in in-memory ring buffer, lost on restart; returns empty buckets when no requests have been recorded).
 **Clear** `POST /v1/data/clear` (admin) → `{conversations_deleted}` (presets and registered voices survive).
 **Reload** `POST /v1/admin/reload` (admin) → `{status, message, cache_cleared, models_available}`: unloads active worker routers, clears loaded models and caches, and re-reads `heylook.toml` off the event loop without restarting the server.
-**Storage inventory & prune** (admin, `src/heylook_llm/storage_api.py`): `GET /v1/admin/storage` → `{database, voices, prefix_snapshots, research_artifacts, logs, loom_weaves?, total_managed_bytes}` with zero absolute paths, attributing voices by `owner_app`, summarizing optional `data/loom.db` (`loom_weaves`), and classifying prefix snapshots (`fresh | stale_prompt | orphan_preset | orphan_model | invalid`); `POST /v1/admin/storage/prune` body `{dry_run?: true, prune_stale_snapshots?: true, prune_orphan_voice_files?: true, checkpoint_wal?: true, orphan_min_age_seconds?: 60}` (dry-run by default) removes stale/orphan snapshots and aged unreferenced `data/voices/` files (serialized with voice writes via `voice_io_lock`) and runs `PRAGMA wal_checkpoint(TRUNCATE)` outside any transaction (consumed on demand by the Storage section on `#/perf`, with dry-run preview and armed-confirm pruning).
+**Storage inventory & prune** (admin, `src/heylook_llm/storage_api.py`): `GET /v1/admin/storage` → `{database, voices, prefix_snapshots, research_artifacts, logs, loom_weaves?, total_managed_bytes}` with zero absolute paths, attributing voices by `owner_app`, summarizing optional `data/loom.db` (`loom_weaves`), and classifying prefix snapshots (both preset snapshots under `data/prefix_snapshots/*.safetensors` and managed model snapshots under `data/prefix_snapshots/models/<slug>/*.safetensors`: `fresh | stale_prompt | orphan_preset | orphan_model | invalid`); `POST /v1/admin/storage/prune` body `{dry_run?: true, prune_stale_snapshots?: true, prune_orphan_voice_files?: true, checkpoint_wal?: true, orphan_min_age_seconds?: 60}` (dry-run by default) removes stale/orphan snapshots and aged unreferenced `data/voices/` files (serialized with voice writes via `voice_io_lock`) and runs `PRAGMA wal_checkpoint(TRUNCATE)` outside any transaction (consumed on demand by the Storage section on `#/perf`, with dry-run preview and armed-confirm pruning).
 **Operational config & observability logs** (admin, `src/heylook_llm/config_api.py`):
 `GET /v1/admin/config` → `{effective, stored, access:{enabled,source,source_detail,admin_token_enabled,error?}, memory_only?, error?}` (`access` reports gate state and key source, never the key),
 `PUT /v1/admin/config` body `{observability_level?, observability_retention_days?, maintenance_interval_days?, mlx_cache_limit_gb?}` → snapshot,

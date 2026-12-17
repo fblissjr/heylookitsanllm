@@ -13,12 +13,9 @@ from heylook_llm.config import (
     ChatMessage,
     ChatRequest,
     GGUFModelConfig,
-    ImageContentPart,
-    ImageUrl,
     MLX_RUNTIME_DEFAULT_FIELDS,
     MLXModelConfig,
     ModelConfig,
-    TextContentPart,
 )
 
 

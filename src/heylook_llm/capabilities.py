@@ -289,6 +289,18 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
     capabilities = []
     provider = model_config.provider
     config = model_config.config
+    kind = getattr(model_config, "kind", None)
+
+    if kind != "chat":
+        resolved = config_dict(config)
+        from heylook_llm.audio_models import audio_capabilities, audio_info
+        audio = audio_info(provider, resolved)
+        if audio:
+            return audio_capabilities(audio)
+        from heylook_llm.embedding_models import embedding_info
+        embedding = embedding_info(provider, resolved)
+        if embedding:
+            return ["embedding", *embedding["modalities"]]
 
     # Chat models (MLX)
     if provider == "mlx":

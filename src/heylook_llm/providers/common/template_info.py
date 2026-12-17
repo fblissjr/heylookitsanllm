@@ -88,6 +88,7 @@ TEMPLATE_INPUT_FILES = (
     "chat_template.json",
     "tokenizer.json",
     "generation_config.json",
+    "config.json",
 )
 
 def _template_can_stop(body: str, eos_tokens: "frozenset[str]") -> bool:
@@ -276,11 +277,18 @@ def read_template_info(
     eos_tokens = _read_eos_tokens(model_dir, tokenizer_json, tokenizer_config)
     template, template_source = _read_template(model_dir, source)
 
+    from heylook_llm.embedding_models import EMBEDDING_GEMMA2
+
+    cfg_json = _read_json(model_dir / "config.json")
+    is_embedding = isinstance(cfg_json, dict) and cfg_json.get("model_type") == EMBEDDING_GEMMA2["mlx"]
+
     # Robustness: reject a template that renders none of the model's OWN stop
     # tokens (it would run away). Walk the remaining file sources for a valid one;
     # if none, install NOTHING (empty template -> install_chat_template no-ops ->
     # the loader's built-in template stands) rather than force-install a broken file.
-    if template and not _template_can_stop(template, eos_tokens):
+    # Embedding checkpoints format inputs via chat_template and never generate
+    # autoregressive stop tokens, so skip this check for them.
+    if template and not is_embedding and not _template_can_stop(template, eos_tokens):
         logging.warning(
             "chat template for %s (source=%s) renders none of the model's stop "
             "tokens %s -- it would generate until the max_tokens cap. Trying other sources.",

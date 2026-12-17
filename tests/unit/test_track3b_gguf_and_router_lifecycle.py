@@ -8,7 +8,6 @@ import time
 from collections import OrderedDict
 from types import SimpleNamespace
 
-import pytest
 
 from heylook_llm.config import ChatMessage, ChatRequest, GGUFModelConfig, ModelConfig
 from heylook_llm.providers.abort import AbortEvent

@@ -415,6 +415,15 @@ def load_setting_fields(cls: type) -> frozenset:
                      if _extra(field).get("load_setting"))
 
 
+CHAT_TEMPLATE_SOURCE_CHOICES: tuple[str, ...] = (
+    "auto",
+    "jinja",
+    "tokenizer_config",
+    "chat_template_json",
+)
+CHAT_TEMPLATE_SOURCE_KEYWORDS: frozenset[str] = frozenset(CHAT_TEMPLATE_SOURCE_CHOICES)
+
+
 class MLXModelConfig(BaseModel):
     # Runtime-default fields (marked with ``is_runtime_default=True``) flow
     # from heylook.toml into each request's effective_request dict via
@@ -750,16 +759,21 @@ class MLXModelConfig(BaseModel):
             "Which chat template to install: \"auto\" (trust the tokenizer, "
             "filling a missing one from chat_template.jinja > "
             "tokenizer_config.json > chat_template.json), \"jinja\", "
-            "\"tokenizer_config\", \"chat_template_json\", or an absolute path "
-            "to a .jinja file. Use it when a model ships a broken template "
-            "but a working alternative, or to test one without re-exporting. "
+            "\"tokenizer_config\", or \"chat_template_json\". HTTP/UI and "
+            "`model.heylook.toml` accept only these four keywords; an absolute "
+            "path to a `.jinja` file may only be set in `heylook.toml`. "
+            "Use it when a model ships a broken template but a working "
+            "alternative, or to test one without re-exporting. "
             "MLX ONLY and deliberately NOT the same mechanism as gguf's "
             "`chat_template_path`/`use_sidecar_chat_template` -- different "
             "vocabulary, different resolution order, different name on "
             "purpose. For an operator-owned edit prefer the "
             "`/v1/admin/models/{id}/chat-template` route, which writes one "
             "file and no config at all."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD})
+        json_schema_extra={
+            "effect": EFFECT_REQUIRES_RELOAD,
+            "enum": list(CHAT_TEMPLATE_SOURCE_CHOICES),
+        })
     # Asymmetric distributed pipeline split ratios across MLX ranks (e.g.
     # [0.8, 0.2] for a larger primary and a smaller worker).
     pipeline_ratios: Optional[List[float]] = Field(
@@ -836,14 +850,22 @@ class MLXModelConfig(BaseModel):
         # API serializes config with exclude_unset precisely to distinguish
         # set from default, and this validator must not erase that line.
         provided = set(self.__pydantic_fields_set__)
+        from pathlib import Path
+        from .modality_detect import (
+            detect_modalities,
+            is_decision_checkpoint,
+            read_model_config_json,
+        )
+        cfg_json = read_model_config_json(Path(self.model_path))
+        if is_decision_checkpoint(cfg_json):
+            raise ValueError(
+                f"'{self.model_path}' is a calibrated-decision (D1Model) "
+                "checkpoint, not a generative chat or embedding model."
+            )
         if self.modalities is None:
             detected = None
             try:
-                from pathlib import Path
-
-                from .modality_detect import detect_modalities, read_model_config_json
                 model_dir = Path(self.model_path)
-                cfg_json = read_model_config_json(model_dir)
                 if cfg_json is not None:
                     detected = detect_modalities(model_dir, cfg_json)
             except Exception as exc:
@@ -1253,8 +1275,9 @@ class GGUFModelConfig(BaseModel):
         description=(
             "Comma-separated `host:port` list of `ggml-rpc` worker servers "
             "(e.g. `\"worker.local:50052\"` over Thunderbolt Bridge, started "
-            "with `scripts/rpc_worker.sh`). File-only (`model.heylook.toml` or "
-            "`heylook.toml`) because it directs `llama-server` to open outbound "
+            "with `scripts/rpc_worker.sh`). File-only (`heylook.toml` only; "
+            "stripped from `model.heylook.toml` sidecars) because it directs "
+            "`llama-server` to open outbound "
             "TCP connections. Note device order: `llama.cpp` registers RPC "
             "devices BEFORE the local Metal GPU (`src/llama.cpp`), so pair "
             "with `tensor_split = \"20,80\"` to put 20% on the RPC worker and "
@@ -1481,14 +1504,15 @@ class GGUFModelConfig(BaseModel):
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden"})
     # Raw passthrough flags. requires_reload because they are spawn argv. It
     # is argv injection into a subprocess, so it is file_only (v2.0.123):
-    # set in the model's model.heylook.toml, refused over HTTP.
+    # set in heylook.toml only, stripped from model.heylook.toml sidecars,
+    # and refused over HTTP.
     extra_args: List[str] = Field(
         default_factory=list,
         description=(
             "Raw flags appended to the llama-server command line, for options "
-            "heylook has no field for. Set it in the model's "
-            "model.heylook.toml; it is refused over HTTP, because raw argv "
-            "into a subprocess is a way to run a command. The three llama.cpp flags that write to "
+            "heylook has no field for. Set it in `heylook.toml` only (stripped "
+            "from `model.heylook.toml` sidecars and refused over HTTP), because "
+            "raw argv into a subprocess is a way to run a command. The three llama.cpp flags that write to "
             "disk on their own are REFUSED here -- one of them writes PROMPT "
             "TEXT, at observability_level=off, with nothing announcing it."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden",
@@ -2031,14 +2055,6 @@ class ScanConfigResponse(BaseModel):
         default=None, description="Saved, but the router reload failed.")
 
 
-CHAT_TEMPLATE_SOURCE_KEYWORDS: frozenset[str] = frozenset({
-    "auto",
-    "jinja",
-    "tokenizer_config",
-    "chat_template_json",
-})
-
-
 def _validate_http_chat_template_source(cfg: Optional[Dict]) -> None:
     """Enforce keyword-only values for ``chat_template_source`` over HTTP (OD-1)."""
     if not isinstance(cfg, dict) or "chat_template_source" not in cfg:
@@ -2050,7 +2066,7 @@ def _validate_http_chat_template_source(cfg: Optional[Dict]) -> None:
         raise ValueError(
             "chat_template_source over HTTP accepts only 'auto', 'jinja', "
             "'tokenizer_config', or 'chat_template_json'; filesystem paths "
-            "must be set in heylook.toml or model.heylook.toml"
+            "must be configured in heylook.toml"
         )
 
 
@@ -2076,8 +2092,8 @@ class ModelCreateRequest(BaseModel):
         refused = sorted(FILE_ONLY_FIELDS & set(self.config or {}))
         if refused:
             raise ValueError(
-                f"{', '.join(refused)} can only be set by editing heylook.toml "
-                "or model.heylook.toml directly, not over HTTP")
+                f"{', '.join(refused)} cannot be set over HTTP. "
+                "Configure them in heylook.toml instead.")
         _validate_http_chat_template_source(self.config)
         return self
 
@@ -2103,8 +2119,8 @@ class ModelUpdateRequest(BaseModel):
         refused = sorted(FILE_ONLY_FIELDS & set(self.config or {}))
         if refused:
             raise ValueError(
-                f"{', '.join(refused)} can only be set by editing the model's "
-                "model.heylook.toml, not over HTTP")
+                f"{', '.join(refused)} cannot be set over HTTP. "
+                "Configure them in heylook.toml instead.")
         _validate_http_chat_template_source(self.config)
         return self
 

@@ -15,7 +15,6 @@ import argparse
 import contextlib
 import json
 import os
-import shutil
 import struct
 import sys
 import tomllib
@@ -30,7 +29,6 @@ from heylook_llm.audio_models import (  # noqa: E402
     audio_capabilities,
     audio_info,
     qwen3_builtin_speakers,
-    resolve_qwen3_prosody_axes_source,
     resolve_qwen3_speaker_encoder_source,
 )
 

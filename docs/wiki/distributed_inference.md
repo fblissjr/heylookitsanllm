@@ -65,8 +65,13 @@ To use two physical Thunderbolt cables simultaneously:
      --model <model-id-or-gguf-path> \
      --tensor-split 20,80
    ```
-3. **Configure the model's `model.heylook.toml`** (inside the model's folder; plain top-level keys, no `[table]`):
+3. **Configure `rpc` in `heylook.toml`** (inside a `[[models]]` entry, because `rpc` is `file_only=True` and stripped from untrusted `model.heylook.toml` sidecars at discovery; `tensor_split` may live in either `heylook.toml` or `model.heylook.toml`):
    ```toml
+   [[models]]
+   id = "<model-id>"
+   provider = "gguf"
+   [models.config]
+   model_path = "/path/to/model.gguf"
    rpc = "<worker-ip>:50052"
    tensor_split = "20,80"
    ```
@@ -109,8 +114,13 @@ Instead, [`src/heylook_llm/providers/common/mlx_pipeline.py`](../../src/heylook_
    uv run python scripts/worker_node.py
    ```
    *(To bidirectionally sync all missing MLX and GGUF models, tokenizers, vision towers, and `model.heylook.toml` files with the other Mac's `[scan].folders[0]`, add `--sync-peer <other-mac-ip>`, or `--sync-peer <other-mac-ip> --sync-metadata-only` to sync folder structure/configs/tokenizers immediately and stream weight shards on demand.)*
-2. **Configure `pipeline_ratios` and `pipeline_peers` in the model's `model.heylook.toml`** (inside the model's folder; plain top-level keys, no `[table]`):
+2. **Configure `pipeline_peers` in `heylook.toml`** (or via `HEYLOOK_MLX_PEERS`, because `pipeline_peers` is `file_only=True` and stripped from untrusted `model.heylook.toml` sidecars at discovery; `pipeline_ratios` may live in either `model.heylook.toml` or `heylook.toml`):
    ```toml
+   [[models]]
+   id = "<model-id>"
+   provider = "mlx"
+   [models.config]
+   model_path = "/path/to/model"
    pipeline_ratios = [0.8, 0.2]
    pipeline_peers = ["<primary-ip>", "<worker-ip>"]
    ```

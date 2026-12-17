@@ -18,7 +18,7 @@ import base64
 import io
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
 

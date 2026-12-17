@@ -1740,7 +1740,7 @@ def test_prefix_cache_drafter_cache_store_restore_and_cross_worker_detach():
 def test_cross_worker_torture_all_cache_classes_rotating_eviction_and_cancel(monkeypatch):
     import queue
     import threading
-    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+    from mlx_vlm.models.cache import KVCache
 
     monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
     monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 31)
@@ -2273,7 +2273,6 @@ def test_speculative_session_greedy_no_logsumexp_and_non_greedy_sampler_isolatio
     from heylook_llm.providers.common import samplers as heylook_samplers
     from heylook_llm.providers.common.speculative_session import (
         SpeculativeSession,
-        _SessionSamplerProxy,
     )
 
     outer, drafter = _make_toy_stateful_mtp_pair(vocab_size=32, hidden_dim=8)
@@ -2315,7 +2314,6 @@ def test_speculative_session_greedy_no_logsumexp_and_non_greedy_sampler_isolatio
     # Emit non-greedy drafts + capture q_probs through proxy.
     def _sampling_draft_block(last_bonus, hidden, cache, block_size, s, token_dtype=mx.int32, greedy=False):
         del last_bonus, hidden, cache
-        q_rows = []
         toks = []
         buf: list[mx.array] = []
         s._heylook_captured_q = buf
@@ -2835,7 +2833,6 @@ def test_gemma4_qkv_load_time_fusion_bit_exact_and_shared_kv_safe():
 @pytest.mark.unit
 def test_b1_runner_non_rope_media_suffix_only_skips_vision_and_reports_cached_images():
     """Pure-text suffix after a cached image prefix on non-MRoPE VLMs (Gemma 4) skips pixel_values."""
-    from mlx_vlm.models.base import InputEmbeddingsFeatures
 
     model, _ = _make_toy_vlm(vocab_size=32, window_size=8)
     model.config = SimpleNamespace(image_token_id=29)

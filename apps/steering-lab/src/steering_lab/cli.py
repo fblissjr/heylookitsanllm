@@ -15,7 +15,7 @@ from .chain_lens import (
     fit_jlens_transport,
     run_chain_lens,
 )
-from .runtime import DEFAULT_QWEN38_LAYERS, SteeringLabRuntime, SteeringPlan
+from .runtime import DEFAULT_QWEN38_LAYERS, SteeringLabRuntime
 from .server import LabState, create_app
 
 

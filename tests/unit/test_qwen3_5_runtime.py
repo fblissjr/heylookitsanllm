@@ -504,7 +504,6 @@ def test_qwen4_qsa_trim_preserves_valid_index_blocks(monkeypatch):
 def test_qwen4_qsa_single_rope_matches_upstream_with_single_kernel_launch(monkeypatch):
     from mlx_vlm.models import rope_utils as ru
     from mlx_vlm.models.qwen4_exp import language as q4
-    from mlx_vlm.models.qwen4_exp.config import TextConfig as Qwen4TextConfig
 
     rt = qwen3_5_runtime
     monkeypatch.setattr(q4.Qwen4ExpQSAIndexer, "_apply_rope", q4.Qwen4ExpQSAIndexer._apply_rope)
@@ -671,7 +670,6 @@ def test_qwen4_dense_verify_sdpa_contract(monkeypatch):
 def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen4_exp import language as q4
-    from mlx_vlm.models.qwen4_exp.config import TextConfig as Qwen4TextConfig
 
     rt = qwen3_5_runtime
     monkeypatch.setattr(q4.Qwen4ExpNGramEmbedding, "__call__", q4.Qwen4ExpNGramEmbedding.__call__)
@@ -840,7 +838,6 @@ def test_qwen4_qsa_short_context_skip_and_mtp_index_share(monkeypatch):
     """Short-context multi-row QSA skips scoring/argpartition while keeping
     QSAKVCache.index_keys exact across the sparse boundary; MTP IndexShare
     reuses selected_blocks within the same complete-block boundary."""
-    from types import SimpleNamespace
     from mlx_vlm.models.qwen4_exp import language as q4
     from mlx_vlm.models.qwen4_exp.config import TextConfig
     from heylook_llm.providers.common import qwen3_5_runtime as qrt

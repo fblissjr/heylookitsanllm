@@ -12,7 +12,7 @@ import zlib
 
 import pytest
 
-from heylook_llm import cli, db
+from heylook_llm import cli
 from heylook_llm.preset_io import (
     PresetFormatError,
     PresetRecord,

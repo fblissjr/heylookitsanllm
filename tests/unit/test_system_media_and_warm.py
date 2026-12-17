@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from heylook_llm import db
 from heylook_llm.chat_template_files import template_supports_system_media
-from heylook_llm.config import ChatMessage, MLXModelConfig, ModelConfig
+from heylook_llm.config import ChatMessage, MLXModelConfig
 from heylook_llm.conversation_api import conversation_router
 from heylook_llm.conversation_generate_api import (
     _build_chat_request,
@@ -29,7 +29,7 @@ from heylook_llm.conversation_generate_api import (
 )
 from heylook_llm.messages_api import messages_router
 from heylook_llm.preset_api import preset_router
-from heylook_llm.providers.base import CacheReport, GenerationChunk, InvalidGenerationRequest
+from heylook_llm.providers.base import CacheReport, GenerationChunk
 from heylook_llm.providers.common.vlm_inputs import (
     leading_user_image_prefix_tokens,
     render_warm_prompt,
@@ -37,8 +37,8 @@ from heylook_llm.providers.common.vlm_inputs import (
 from heylook_llm.providers.mlx_describe import _vision as mlx_describe_vision
 from heylook_llm.providers.mlx_provider import _non_user_image_roles
 from heylook_llm.request_registry import get_request_registry
-from heylook_llm.schema.converters import to_chat_request, warm_to_chat_request
-from heylook_llm.schema.messages import CacheWarmRequest, MessageCreateRequest
+from heylook_llm.schema.converters import to_chat_request
+from heylook_llm.schema.messages import MessageCreateRequest
 
 _TINY_PNG_B64 = base64.b64encode(
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"

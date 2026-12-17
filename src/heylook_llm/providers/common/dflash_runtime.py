@@ -136,7 +136,16 @@ def maybe_quantize_dflash_drafter(drafter: Any) -> int:
 
 
 def dflash_b1_supported(model: Any, drafter: Any) -> bool:
-    """True when ``drafter`` (kind ``'dflash'``) can run inside ``b1_runner``."""
+    """True when ``drafter`` (kind ``'dflash'``) can run inside ``b1_runner``.
+
+    Fails closed against every attribute and attention contract invoked by
+    ``_make_chronological_dflash_cache``, ``_project_dflash_context``,
+    ``_ingest_dflash_context``, ``_dflash_layer_attend``,
+    ``_dflash_draft_hidden``, and ``bind_dflash_target`` so incompatible
+    DFlash variants (e.g. ``MuseGlimmerAssistantDraftModel``,
+    ``LagunaDFlashDraftModel``) fall cleanly into ``drafter_skipped`` before
+    quantization or target mutation.
+    """
     if model is None or drafter is None:
         return False
     if "unittest.mock" in type(model).__module__ or "unittest.mock" in type(drafter).__module__:
@@ -150,12 +159,46 @@ def dflash_b1_supported(model: Any, drafter: Any) -> bool:
     layer_ids = getattr(cfg, "target_layer_ids", None)
     if not layer_ids:
         return False
-    return (
-        hasattr(drafter, "layers")
-        and hasattr(drafter, "norm")
-        and hasattr(drafter, "rope")
-        and (hasattr(drafter, "fc") or hasattr(drafter, "encoder"))
+    if getattr(cfg, "mask_token_id", None) is None:
+        return False
+
+    for method_name in ("_embed_input_tokens", "_logits", "reset"):
+        if not callable(getattr(drafter, method_name, None)):
+            return False
+    if getattr(drafter, "norm", None) is None or getattr(drafter, "rope", None) is None:
+        return False
+    has_encoder = getattr(drafter, "encoder", None) is not None
+    has_fc = (
+        getattr(drafter, "fc", None) is not None
+        and getattr(drafter, "hidden_norm", None) is not None
     )
+    if not (has_encoder or has_fc):
+        return False
+
+    layers = getattr(drafter, "layers", None)
+    if not layers or not isinstance(layers, (list, tuple)):
+        return False
+    needs_fused_kv = hasattr(drafter, "_fused_context_kv_weight")
+    for layer in layers:
+        for attr in ("input_layernorm", "post_attention_layernorm", "mlp"):
+            if getattr(layer, attr, None) is None:
+                return False
+        attn = getattr(layer, "self_attn", None)
+        if attn is None:
+            return False
+        for fn_name in ("_project_kv", "q_proj", "o_proj", "q_norm", "k_norm"):
+            if not callable(getattr(attn, fn_name, None)):
+                return False
+        for attr in ("is_sliding", "is_causal", "scale", "n_heads", "n_kv_heads", "head_dim"):
+            if not hasattr(attn, attr):
+                return False
+        if needs_fused_kv and not (hasattr(attn, "k_proj") and hasattr(attn, "v_proj")):
+            return False
+        if bool(getattr(attn, "is_sliding", False)):
+            window = getattr(attn, "sliding_window", None)
+            if window is None or int(window) <= 1 or not bool(getattr(attn, "is_causal", False)):
+                return False
+    return True
 
 
 def _qwen4_dflash_verify_forward(

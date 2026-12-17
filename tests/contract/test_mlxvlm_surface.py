@@ -36,7 +36,6 @@
 # needs a live model (scripts/vlm_parity_probe.py).
 
 import inspect
-import re
 import sys
 from unittest.mock import patch
 
@@ -45,7 +44,6 @@ import pytest
 # --- Real mlx_vlm surface -----------------------------------------------------
 from mlx_vlm.utils import prepare_inputs
 from mlx_vlm.prompt_utils import apply_chat_template, MODEL_CONFIG
-from mlx_vlm.models.gemma4 import gemma4 as _gemma4_module
 
 
 # ---------------------------------------------------------------------------
@@ -743,3 +741,119 @@ class TestAstGeneratedMlxVlmSurfacePins:
         assert attrs, "Expected AST to discover _mtp_* helper accesses"
         for attr in sorted(attrs):
             assert hasattr(mtp_mod, attr), f"mlx_vlm.speculative.mtp missing helper: {attr}"
+
+    def test_dflash_drafter_class_contract(self):
+        from types import SimpleNamespace
+        from mlx_vlm.speculative.drafters import (
+            DRAFTER_KIND_BY_MODEL_TYPE,
+            DFlash2DraftModel,
+            DFlashDraftModel,
+            LagunaDFlashDraftModel,
+            MuseGlimmerAssistantDraftModel,
+        )
+        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+        from mlx_vlm.speculative.drafters.laguna_dflash.config import (
+            DFlashConfig as LagunaDFlashConfig,
+        )
+        from mlx_vlm.speculative.drafters.muse_glimmer_assistant.config import (
+            MuseGlimmerAssistantConfig,
+        )
+        from mlx_vlm.speculative.drafters.qwen3_dflash.config import DFlashConfig
+        from heylook_llm.providers.common.dflash_runtime import dflash_b1_supported
+
+        assert DRAFTER_KIND_BY_MODEL_TYPE.get("muse_glimmer_assistant") == "dflash"
+        assert DRAFTER_KIND_BY_MODEL_TYPE.get("laguna") == "dflash"
+
+        dummy_target = SimpleNamespace(
+            language_model=SimpleNamespace(rollback_speculative_cache=lambda *a, **k: None)
+        )
+
+        qwen_dflash = DFlashDraftModel(
+            DFlashConfig(
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=16,
+                vocab_size=64,
+                max_position_embeddings=64,
+                block_size=4,
+                mask_token_id=1,
+                target_layer_ids=[0, 1],
+                num_target_layers=2,
+            )
+        )
+        dflash2 = DFlash2DraftModel(
+            DFlash2Config(
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=16,
+                vocab_size=64,
+                max_position_embeddings=64,
+                block_size=4,
+                mask_token_id=1,
+                target_layer_ids=[0, 1],
+                num_target_layers=2,
+                conv_kernel_size=2,
+                conv_group_size=16,
+                selector_rank=8,
+                selector_top_k=16,
+            )
+        )
+        muse = MuseGlimmerAssistantDraftModel(
+            MuseGlimmerAssistantConfig(
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=16,
+                vocab_size=64,
+                max_position_embeddings=64,
+                sliding_window=16,
+                block_size=4,
+                mask_token_id=1,
+                bos_token_id=2,
+                eos_token_id=3,
+                pad_token_id=4,
+                target_layer_ids=[0],
+                num_target_layers=2,
+            )
+        )
+        laguna = LagunaDFlashDraftModel(
+            LagunaDFlashConfig.from_dict(
+                {
+                    "model_type": "laguna",
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "vocab_size": 64,
+                    "draft_vocab_size": 64,
+                    "max_position_embeddings": 64,
+                    "rope_theta": 10000.0,
+                    "layer_types": ["sliding_attention"],
+                    "sliding_window": 16,
+                    "gating": "per-head",
+                    "eagle_aux_hidden_state_layer_ids": [0],
+                    "dflash_config": {
+                        "block_size": 4,
+                        "mask_token_id": 1,
+                        "target_layer_ids": [0],
+                        "num_target_layers": 2,
+                        "causal": True,
+                    },
+                }
+            )
+        )
+
+        assert dflash_b1_supported(dummy_target, qwen_dflash) is True
+        assert dflash_b1_supported(dummy_target, dflash2) is True
+        assert dflash_b1_supported(dummy_target, muse) is False
+        assert dflash_b1_supported(dummy_target, laguna) is False

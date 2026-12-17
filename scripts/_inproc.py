@@ -8,7 +8,6 @@ what derives `modalities`).
 """
 from __future__ import annotations
 
-import json
 import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -232,7 +231,6 @@ def collect_runtime_bindings(provider) -> dict:
                 model=model,
                 apc_manager=getattr(provider, "_apc", None),
                 draft=draft_entry,
-                kv_bits=cfg.get("kv_bits"),
             )
     except Exception:  # noqa: BLE001 - safe on minimal/fake environments
         pass

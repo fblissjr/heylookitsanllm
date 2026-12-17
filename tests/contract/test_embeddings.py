@@ -13,7 +13,6 @@ from heylook_llm.embeddings_api import embeddings_router
 from heylook_llm.config import AppConfig
 from heylook_llm.providers.base import BaseProvider
 from heylook_llm.providers.common.generation_gate import GenerationGate
-from heylook_llm.providers.common.embedding import finish, resolved_items
 
 
 class EmbeddingProvider(BaseProvider):

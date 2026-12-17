@@ -12,7 +12,7 @@ import pytest
 
 from heylook_llm import cli
 from heylook_llm.config import ChatMessage, ChatRequest
-from heylook_llm.messages_api import StreamingEventTranslator, _non_stream_messages, _stream_messages
+from heylook_llm.messages_api import StreamingEventTranslator, _non_stream_messages
 from heylook_llm.perf_collector import PerfCollector
 from heylook_llm.providers.base import GenerationChunk, InvalidGenerationRequest
 from heylook_llm.providers.llama_server_provider import LlamaServerProvider

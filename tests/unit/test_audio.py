@@ -1,14 +1,12 @@
 """Unit tests for audio model discovery, strict schemas, UDS IPC, and AudioEvent perf."""
 from __future__ import annotations
 
-import io
 import json
 import os
 import socket
 import tempfile
 import threading
 import time
-import wave
 from pathlib import Path
 
 import numpy as np

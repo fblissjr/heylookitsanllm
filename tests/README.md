@@ -11,7 +11,6 @@ Backend tests for the heylookitsanllm API server. Frontend coverage is the brows
 ```
 tests/
   unit/              # Fast isolated tests, no server required
-  unit/mlx_perf/     # MLX performance correctness tests
   contract/          # API contract tests with TestClient (no server required)
   smoke/             # Live smoke against a running server, per engine arm (opt-in)
   eval/              # Behavioural eval bank against a running server (opt-in)

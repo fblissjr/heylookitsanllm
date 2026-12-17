@@ -204,7 +204,7 @@ def test_b1_runner_aborted_chunked_prefill_synchronizes_stream_when_b1_cache_non
 
 
 def test_selective_safetensors_load_scope_serializes_concurrent_callers(tmp_path, monkeypatch):
-    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx.core")
     from heylook_llm.providers.common import mlx_pipeline
 
     assignment = mlx_pipeline.PipelineAssignment(

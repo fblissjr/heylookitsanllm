@@ -26,7 +26,6 @@ import asyncio
 import base64
 import io
 import logging
-from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI

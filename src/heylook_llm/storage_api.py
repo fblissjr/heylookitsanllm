@@ -34,7 +34,12 @@ from .db import (
     referenced_voice_sha256s,
 )
 from .observability import current_level as current_observability_level
-from .preset_snapshots import inspect_preset_snapshot, preset_snapshot_dir
+from .preset_snapshots import (
+    inspect_preset_snapshot,
+    inspect_snapshot_file,
+    preset_snapshot_dir,
+    resolve_model_prefix_snapshot_path,
+)
 from .voice_store import (
     DEFAULT_ORPHAN_MIN_AGE_S,
     get_voice_io_lock,
@@ -226,6 +231,8 @@ def _classify_prefix_snapshots(
     presets_by_id: dict[str, dict[str, Any]],
     model_ids: set[str],
     root: Optional[Path] = None,
+    *,
+    models_by_id: Optional[dict[str, Any]] = None,
 ) -> list[tuple[StorageSnapshotItem, Path]]:
     snap_dir = root if root is not None else preset_snapshot_dir()
     if not snap_dir.is_dir() or snap_dir.is_symlink():
@@ -269,6 +276,60 @@ def _classify_prefix_snapshots(
             ),
             path,
         ))
+
+    models_dir = snap_dir / "models"
+    if models_dir.is_dir() and not models_dir.is_symlink():
+        pinned_paths: set[Path] = set()
+        for mid, mc in (models_by_id or {}).items():
+            raw_snap = getattr(getattr(mc, "config", None), "prefix_snapshot_path", None)
+            if not raw_snap:
+                continue
+            model_folder = getattr(getattr(mc, "config", None), "model_path", None)
+            try:
+                pinned_paths.add(
+                    resolve_model_prefix_snapshot_path(
+                        mid, raw_snap, model_folder, root=snap_dir
+                    ).resolve()
+                )
+            except OSError:
+                continue
+        for path in sorted(models_dir.glob("*/*.safetensors")):
+            if path.is_symlink() or not path.is_file() or path.parent.is_symlink():
+                continue
+            size = _safe_file_size(path)
+            rel_name = path.relative_to(snap_dir).as_posix()
+            info = inspect_snapshot_file(path)
+            if info is None:
+                out.append((
+                    StorageSnapshotItem(
+                        filename=rel_name,
+                        preset_id=None,
+                        model_id=None,
+                        bytes=size,
+                        status="invalid",
+                    ),
+                    path,
+                ))
+                continue
+            mid = info.get("model_id") if isinstance(info.get("model_id"), str) else None
+            try:
+                resolved = path.resolve()
+            except OSError:
+                resolved = path
+            if resolved in pinned_paths and mid in (models_by_id or {}):
+                mstatus: SnapshotStatus = "fresh"
+            else:
+                mstatus = "orphan_model"
+            out.append((
+                StorageSnapshotItem(
+                    filename=rel_name,
+                    preset_id=None,
+                    model_id=mid,
+                    bytes=size,
+                    status=mstatus,
+                ),
+                path,
+            ))
     return out
 
 
@@ -298,7 +359,7 @@ def format_storage_startup_summary(
     v_files, v_bytes = _dir_file_stats(voices_root if voices_root is not None else voices_dir())
     s_files, s_bytes = _dir_file_stats(
         snapshots_root if snapshots_root is not None else preset_snapshot_dir(),
-        recursive=False,
+        recursive=True,
     )
     resolved_log_dir = log_dir if log_dir is not None else observability_log_dir()
     l_files, l_bytes = _dir_file_stats(resolved_log_dir, recursive=False)
@@ -344,7 +405,8 @@ def format_storage_startup_summary(
 async def get_storage_inventory(request: Request):
     db = get_db(request)
     router = request.app.state.router_instance
-    model_ids = {mc.id for mc in getattr(router.app_config, "models", [])}
+    models_by_id = {mc.id: mc for mc in getattr(router.app_config, "models", [])}
+    model_ids = set(models_by_id)
 
     table_counts, voice_rows, preset_rows = await asyncio.gather(
         get_storage_table_counts(db),
@@ -361,7 +423,9 @@ async def get_storage_inventory(request: Request):
 
         fname, main_b, wal_b, shm_b = _database_file_sizes(db.path)
         voice_disk = scan_voice_disk_files()
-        snaps = _classify_prefix_snapshots(presets_by_id, model_ids)
+        snaps = _classify_prefix_snapshots(
+            presets_by_id, model_ids, models_by_id=models_by_id
+        )
         eval_files, eval_bytes = _dir_file_stats(paths.steering_evals_dir())
         anat_files, anat_bytes = _dir_file_stats(get_anatomy_dir())
         log_files, log_bytes = _dir_file_stats(observability_log_dir(), recursive=False)
@@ -493,7 +557,8 @@ async def prune_storage(
     opts = body if body is not None else StoragePruneRequest()
     db = get_db(request)
     router = request.app.state.router_instance
-    model_ids = {mc.id for mc in getattr(router.app_config, "models", [])}
+    models_by_id = {mc.id: mc for mc in getattr(router.app_config, "models", [])}
+    model_ids = set(models_by_id)
 
     async def _run_prune():
         preset_rows, referenced_shas = await asyncio.gather(
@@ -513,7 +578,9 @@ async def prune_storage(
             if opts.prune_stale_snapshots:
                 snap_root = preset_snapshot_dir()
                 snap_root_resolved = snap_root.resolve() if snap_root.exists() else None
-                for item, path in _classify_prefix_snapshots(presets_by_id, model_ids, root=snap_root):
+                for item, path in _classify_prefix_snapshots(
+                    presets_by_id, model_ids, root=snap_root, models_by_id=models_by_id
+                ):
                     if item.status == "fresh":
                         continue
                     candidates.append(PruneCandidate(
@@ -531,9 +598,15 @@ async def prune_storage(
                             ):
                                 logger.warning("Refusing to prune unsafe snapshot path %s", item.filename)
                                 continue
+                            parent_resolved = path.resolve().parent
                             path.unlink()
                             snaps_pruned += 1
                             snaps_bytes += item.bytes
+                            if parent_resolved != snap_root_resolved and parent_resolved.parent == snap_root_resolved / "models":
+                                try:
+                                    parent_resolved.rmdir()
+                                except OSError:
+                                    pass
                         except OSError:
                             logger.warning("Failed to prune stale snapshot %s", item.filename, exc_info=True)
 

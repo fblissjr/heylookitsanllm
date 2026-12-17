@@ -148,9 +148,72 @@ def snapshot_path_for(preset_id: str, model_id: str) -> Path:
     return preset_snapshot_dir() / f"{_slug(preset_id)}__{_slug(model_id)}.safetensors"
 
 
-def model_snapshot_dir(model_id: str) -> Path:
+def model_snapshot_dir(model_id: str, *, root: Optional[Path] = None) -> Path:
     """Managed directory for model-level HTTP prefix snapshots (keeps weight dirs read-only)."""
-    return preset_snapshot_dir() / "models" / _slug(model_id)
+    base = root if root is not None else preset_snapshot_dir()
+    return base / "models" / _slug(model_id)
+
+
+def resolve_model_prefix_snapshot_path(
+    model_id: str,
+    raw_path: str | Path,
+    model_folder: str | Path | None = None,
+    *,
+    root: Optional[Path] = None,
+) -> Path:
+    """Resolve a model's ``prefix_snapshot_path``.
+
+    Absolute paths are returned as-is (after ``~`` expansion). Relative paths
+    check the managed ``data/prefix_snapshots/models/<slug>/`` directory first,
+    then ``model_folder`` for legacy files colocated beside weights, and
+    otherwise return the canonical managed path so missing-file errors name it.
+    """
+    candidate = Path(str(raw_path)).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    managed = model_snapshot_dir(model_id, root=root) / candidate
+    if managed.is_file():
+        return managed
+    if model_folder is not None:
+        folder_candidate = Path(str(model_folder)).expanduser() / candidate
+        if folder_candidate.is_file():
+            return folder_candidate
+    return managed
+
+
+def delete_model_snapshots(
+    model_id: str,
+    *,
+    filename: Optional[str] = None,
+    root: Optional[Path] = None,
+) -> int:
+    """Delete managed model-level prefix snapshot file(s) for ``model_id``.
+
+    When ``filename`` is given, deletes only that file inside the model's
+    managed directory; otherwise deletes all ``*.safetensors`` there. Removes
+    the directory if it becomes empty. Never creates the directory.
+    """
+    snap_dir = model_snapshot_dir(model_id, root=root)
+    if not snap_dir.is_dir():
+        return 0
+    targets = (
+        [snap_dir / Path(filename).name]
+        if filename is not None
+        else list(snap_dir.glob("*.safetensors"))
+    )
+    removed = 0
+    for path in targets:
+        try:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+    try:
+        snap_dir.rmdir()
+    except OSError:
+        pass
+    return removed
 
 
 def read_safetensors_header_metadata(path: Path) -> Optional[dict[str, str]]:

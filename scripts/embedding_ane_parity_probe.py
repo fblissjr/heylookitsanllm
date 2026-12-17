@@ -26,7 +26,6 @@ import math
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
