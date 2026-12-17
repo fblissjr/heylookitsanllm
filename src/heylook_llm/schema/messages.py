@@ -198,6 +198,17 @@ class MessageCreateRequest(BaseModel):
         description="How the model should choose among declared tools: auto, any, none, or a named tool.",
     )
 
+    # Per-request prompt/prefix-cache toggle
+    cache_prompt: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Per-request prompt/prefix-cache toggle. `false` forces a cold prefill "
+            "(skipping `PrefixCacheStore` lookup/store and `VisionFeatureCache` on MLX, "
+            "and forwarding `cache_prompt: false` to `llama-server` on GGUF) without "
+            "clearing existing cached entries. `true` or omitted uses normal caching."
+        ),
+    )
+
     # Metadata passthrough
     metadata: Optional[Dict[str, str]] = Field(
         default=None, description="Arbitrary metadata passed through to the response"

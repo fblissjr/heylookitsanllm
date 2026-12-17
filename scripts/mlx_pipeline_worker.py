@@ -521,7 +521,14 @@ def main(argv: list[str] | None = None) -> int:
                 lm = getattr(model, "language_model", model)
                 cache = lm.make_cache()
                 out_tokens: list[int] = []
-                cur = ids
+                total_len = int(ids.shape[1])
+                pos = 0
+                prefill_step = 512
+                while pos + prefill_step < total_len:
+                    lm(ids[:, pos : pos + prefill_step], cache=cache)
+                    mx.eval([c.state for c in cache])
+                    pos += prefill_step
+                cur = ids[:, pos:]
                 for _ in range(args.max_tokens):
                     out = lm(cur, cache=cache)
                     logits = out.logits if hasattr(out, "logits") else out

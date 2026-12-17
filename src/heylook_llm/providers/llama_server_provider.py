@@ -2079,6 +2079,8 @@ class LlamaServerProvider(BaseProvider):
                 else int(merged.get("max_tokens") or GLOBAL_SAMPLER_FLOOR["max_tokens"])
             ),
         }
+        if request.cache_prompt is not None:
+            payload["cache_prompt"] = bool(request.cache_prompt)
         for src, dst in _PAYLOAD_KEY_MAP:
             value = merged.get(src)
             if value is not None:
@@ -2558,6 +2560,18 @@ class LlamaServerProvider(BaseProvider):
         """Attach the cache witness's why to the request's CacheReport, and
         remember this request once llama-server has reported on it."""
         witness = self._cache_witness
+        if payload.get("cache_prompt") is False:
+            for chunk in chunks:
+                if chunk.cache is not None and chunk.cache.cached_tokens == 0:
+                    chunk.cache = CacheReport(
+                        prompt_tokens=chunk.cache.prompt_tokens,
+                        cached_tokens=0,
+                        outcome="ineligible",
+                        cause="cache_prompt_false",
+                        reason="prompt caching bypassed for this request (cache_prompt=false)",
+                    )
+                yield chunk
+            return
         if witness is None:
             yield from chunks
             return

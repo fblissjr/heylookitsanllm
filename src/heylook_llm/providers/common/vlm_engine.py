@@ -1198,6 +1198,7 @@ def generate(
     thinking_enabled: Optional[bool] = None,
     resumes_thinking: bool = False,
     post_tool_response: bool = False,
+    cache_prompt: Optional[bool] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Run one autoregressive MLX request via ``b1_runner.generate_b1``."""
     from . import b1_runner
@@ -1233,4 +1234,5 @@ def generate(
         thinking_enabled=thinking_enabled,
         resumes_thinking=resumes_thinking,
         post_tool_response=post_tool_response,
+        cache_prompt=cache_prompt,
     )

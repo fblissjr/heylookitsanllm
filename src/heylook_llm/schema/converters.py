@@ -253,6 +253,7 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         reasoning_effort=request.reasoning_effort,
         tools=anthropic_tools_to_openai(request.tools),
         tool_choice=anthropic_tool_choice_to_openai(request.tool_choice),
+        cache_prompt=request.cache_prompt,
     )
 
 

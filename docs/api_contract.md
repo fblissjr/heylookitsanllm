@@ -215,6 +215,13 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   where the stream was; it is not a stored param. `max_tokens` is deliberately OPTIONAL unlike Anthropic's:
   absent = the server-side sampler cascade's default (a hard schema default
   here silently overrode the cascade for every client that omitted it).
+  `cache_prompt` (optional `bool`, v2.0.498): `false` forces a cold prefill for
+  that request without clearing existing cached entries — on MLX it bypasses
+  `PrefixCacheStore` lookup/touch/store and `VisionFeatureCache`, and on GGUF it
+  forwards `cache_prompt: false` to `llama-server`; both report
+  `performance.cache` with `outcome: "ineligible"` and
+  `cause: "cache_prompt_false"` (when `cached_tokens == 0`). Omitted or `true`
+  uses normal caching.
   `show_special_tokens` was REMOVED in v2.0.38 and is a 422, not a silent
   drop. It was a per-BROWSER display pref that decided what the conversation
   store PERSISTED, so the same conversation continued from two devices

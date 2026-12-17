@@ -687,6 +687,7 @@ class UnifiedTextStrategy:
             thinking_enabled=_resolve_enable_thinking(effective_request),
             resumes_thinking=request.resumes_thinking(),
             post_tool_response=bool(request.messages and request.messages[-1].role == "tool"),
+            cache_prompt=request.cache_prompt,
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -1135,7 +1136,7 @@ class VLMVisionStrategy:
             per_keys = per_image_content_keys(images) if has_pv_img else []
             all_keys = list(per_keys) + list(per_video_keys if has_pv_vid else ())
             embed_extras = {
-                "vision_cache": self._vision_cache,
+                "vision_cache": None if request.cache_prompt is False else self._vision_cache,
                 "_image_key": "|".join(all_keys),
             }
             if has_pv_img:
@@ -1237,6 +1238,7 @@ class VLMVisionStrategy:
             thinking_enabled=_resolve_enable_thinking(effective_request),
             resumes_thinking=request.resumes_thinking(),
             post_tool_response=bool(request.messages and request.messages[-1].role == "tool"),
+            cache_prompt=request.cache_prompt,
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,

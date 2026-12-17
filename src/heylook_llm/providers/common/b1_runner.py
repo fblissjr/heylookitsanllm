@@ -597,6 +597,7 @@ def generate_b1(
     thinking_enabled: Optional[bool] = None,
     resumes_thinking: bool = False,
     post_tool_response: bool = False,
+    cache_prompt: Optional[bool] = None,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import layer_cd as _layer_cd
@@ -671,8 +672,9 @@ def generate_b1(
         raw_procs = [getattr(p, "_heylook_raw_processor", p) for p in active]
         eff_greedy = False
 
+    cache_bypassed = cache_prompt is False
     cache_unsupported_reason: Optional[str] = None
-    b1_cache = get_or_create_b1_cache(apc_manager)
+    b1_cache = None if cache_bypassed else get_or_create_b1_cache(apc_manager)
     if b1_cache is not None and not model_prefix_cache_supported(model):
         b1_cache = None
         cache_unsupported_reason = (
@@ -1327,7 +1329,15 @@ def generate_b1(
             prefill_done_at = time.perf_counter()
             if report_progress is not None:
                 report_progress(rem_len, rem_len)
-            if cache_unsupported_reason is not None:
+            if cache_bypassed:
+                cache_rep = CacheReport(
+                    prompt_tokens=n,
+                    cached_tokens=0,
+                    outcome="ineligible",
+                    cause="cache_prompt_false",
+                    reason="prompt caching bypassed for this request (cache_prompt=false)",
+                )
+            elif cache_unsupported_reason is not None:
                 cache_rep = CacheReport(
                     prompt_tokens=n,
                     cached_tokens=0,

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.498] - 2026-12-17
+
+Add per-request prompt/prefix-cache bypass (`cache_prompt: false`) across MLX and GGUF without clearing cached entries, and exercise 512-token chunked prefill in `scripts/mlx_pipeline_worker.py --smoke-prompt` for live 2-rank loopback parity (`src/heylook_llm/{__init__.py,config.py,schema/{messages,converters}.py,providers/{mlx_provider,llama_server_provider}.py,providers/common/{vlm_engine,b1_runner}.py}`, `scripts/mlx_pipeline_worker.py`, `tests/unit/test_cache_prompt_bypass.py`, `docs/{api_contract.md,project/{TODO,CURRENT}.md}`, `CHANGELOG.md`).
+- **Per-request `cache_prompt: false`:** Added `cache_prompt: Optional[bool] = Field(default=None)` to both `MessageCreateRequest` and `ChatRequest` (forwarded in `to_chat_request`; not a sampler knob so `SamplerParams` and `PARAM_META` stay unchanged). On MLX, `cache_prompt=False` skips `PrefixCacheStore` lookup/touch/store in `b1_runner` and skips `VisionFeatureCache` in `VLMVisionStrategy` while leaving existing warm entries intact. On GGUF, `cache_prompt` is forwarded to `llama-server` `/v1/chat/completions` and bypassed requests skip `CacheWitness.record`. Both engines emit `CacheReport(outcome="ineligible", cause="cache_prompt_false")` when `cached_tokens == 0`.
+- **2-rank loopback smoke chunked prefill:** Updated `scripts/mlx_pipeline_worker.py --smoke-prompt` to prefill prompts `> 512` tokens in 512-token chunks evaluating `mx.eval([c.state for c in cache])` on interior chunks so `scripts/distributed_probe.py mlx-local` directly exercises the `v2.0.497` `_FinalStageRecvWrapper` `Recv` anchor over live `mx.distributed` ring sockets.
+
 ## [2.0.497] - 2026-12-17
 
 Simplify 2-Mac distributed MLX pipeline (`mlx_pipeline.py`) to a clean, workable `B=1` undrafted contract, fix the `_FinalStageRecvWrapper` chunked-prefill `Recv` dead-code-elimination deadlock, unwind Rank 1 on post-init load failures, and bound control-socket timeouts (closes deferred Track 7; `src/heylook_llm/{__init__.py,providers/mlx_provider.py,providers/common/{mlx_pipeline.py,prefix_cache.py,vlm_engine.py,b1_runner.py}}`, `scripts/mlx_pipeline_worker.py`, `tests/unit/{test_mlx_pipeline.py,test_prefix_cache_and_b1_runner.py}`, `docs/{wiki/distributed_inference.md,architecture/sharp_edges.md,project/{CURRENT,TODO,BACKLOG}.md}`, `CHANGELOG.md`).

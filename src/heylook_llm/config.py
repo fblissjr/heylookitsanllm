@@ -212,6 +212,15 @@ class ChatRequest(BaseModel):
     tool_choice: Optional[Union[str, Dict[str, Any]]] = Field(
         default=None, description="OpenAI-format tool_choice policy"
     )
+    cache_prompt: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Per-request prompt/prefix-cache toggle. `false` forces a cold prefill "
+            "(skipping `PrefixCacheStore` lookup/store and `VisionFeatureCache` on MLX, "
+            "and forwarding `cache_prompt: false` to `llama-server` on GGUF) without "
+            "clearing existing cached entries. `true` or omitted uses normal caching."
+        ),
+    )
 
     # Streaming options (OpenAI-compatible)
 
