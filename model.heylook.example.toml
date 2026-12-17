@@ -32,9 +32,11 @@ max_tokens = 8192
 # Unload this model after this many idle seconds (0 = never).
 # unload_after_idle_seconds = 600
 # Asymmetric distributed MLX pipeline split across ranks (e.g. 80% on the
-# larger Mac at rank 0, 20% on the smaller one at rank 1); file-only.
+# larger Mac at rank 0, 20% on the smaller one at rank 1).
+# Note: `pipeline_peers`, `rpc`, `extra_args`, `server_binary`, `host`, and
+# `port` are file-only fields ignored in model sidecars -- set them in
+# `heylook.toml` instead.
 # pipeline_ratios = [0.8, 0.2]
-# pipeline_peers = ["<primary-ip>", "<worker-ip>"]
 
 # --- gguf model (llama-server subprocess) -----------------------------------
 
@@ -45,6 +47,6 @@ max_tokens = 8192
 # mmproj_path = "mmproj-F16.gguf"        # relative to this folder
 # draft_model_path = "mtp-model.gguf"    # turns speculative decoding on
 # unset = ["draft_model_path"]           # or: turn off a drafter discovery found
-# rpc = "worker.local:50052"             # ggml-rpc worker(s); file-only
 # tensor_split = "20,80"                 # 20% on RPC worker, 80% on local Metal
-# extra_args = ["--no-mmap"]             # raw llama-server flags; file-only
+# (Set `rpc`, `extra_args`, `server_binary`, `host`, `port` in heylook.toml;
+#  file-only fields are stripped from model.heylook.toml sidecars.)

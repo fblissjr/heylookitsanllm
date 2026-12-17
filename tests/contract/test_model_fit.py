@@ -41,7 +41,7 @@ class TestFitEndpoint:
         assert res.status_code == 422
         assert res.json()["detail"]["field"] == "model_path"
 
-    def test_existing_dir_with_no_weight_files_422s(self, client, tmp_path):
+    def test_existing_dir_with_no_weight_files_422s(self, client, tmp_path, mock_service, monkeypatch):
         """The half the "does not exist" guard could not see (v1.79.56).
 
         The route used to require BOTH `weights_gb == 0.0` AND the exact note
@@ -56,10 +56,10 @@ class TestFitEndpoint:
         empty = tmp_path / "interrupted-download"
         empty.mkdir()
         (empty / "config.json").write_text("{}")  # looks like a model dir
-        res = client.post(
-            "/v1/admin/models/test-mlx-model/fit",
-            json={"config_overrides": {"model_path": str(empty)}},
+        monkeypatch.setattr(
+            mock_service.get_config("test-mlx-model").config, "model_path", str(empty)
         )
+        res = client.post("/v1/admin/models/test-mlx-model/fit", json={})
         assert res.status_code == 422, (
             f"an unsizeable model answered {res.status_code}: {res.json()}"
         )
@@ -69,11 +69,13 @@ class TestFitEndpoint:
         # the caller cannot tell them apart from a bare 422.
         assert res.json()["detail"]["error"] == "no weight files found"
 
-    def test_fit_report_shape_and_mlx_hard_flag(self, client, stable_ceilings):
+    def test_fit_report_shape_and_mlx_hard_flag(self, client, stable_ceilings, mock_service, monkeypatch):
+        monkeypatch.setattr(
+            mock_service.get_config("test-mlx-model").config, "model_path", str(stable_ceilings)
+        )
         res = client.post(
             "/v1/admin/models/test-mlx-model/fit",
-            json={"config_overrides": {"model_path": str(stable_ceilings)},
-                  "headroom_gb": 4.0},
+            json={"headroom_gb": 4.0},
         )
         assert res.status_code == 200
         body = res.json()
@@ -89,32 +91,34 @@ class TestFitEndpoint:
         assert ceilings == ["reclaimable_ram", "metal_working_set"]
         assert all(line["verdict"] == "pass" for line in body["lines"])
 
-    def test_overrides_are_candidate_state(self, client, stable_ceilings):
-        # A sidecar supplied as an override is counted; nulling a key drops
-        # it (reset-to-default, the PATCH spelling) instead of crashing
-        # sizing. Sidecar lives OUTSIDE the weights dir so it is counted
-        # once, via the override, not by the dir rglob.
-        sidecar = stable_ceilings.parent / "mmproj.gguf"
+    def test_overrides_are_candidate_state(self, client, stable_ceilings, mock_service, monkeypatch):
+        # A configured optional sidecar is counted in baseline; nulling it via
+        # config_overrides drops it (reset-to-default, the PATCH spelling),
+        # while supplying new *_path strings over HTTP is stripped for security.
+        sidecar = stable_ceilings.parent / "draft.safetensors"
         sidecar.write_bytes(b"\0" * ram_fit.GB)
+        cfg = mock_service.get_config("test-mlx-model").config
+        monkeypatch.setattr(cfg, "model_path", str(stable_ceilings))
+        monkeypatch.setattr(cfg, "draft_model_path", str(sidecar))
         with_sidecar = client.post(
             "/v1/admin/models/test-mlx-model/fit",
-            json={"config_overrides": {
-                "model_path": str(stable_ceilings),
-                "mmproj_path": str(sidecar),
-            }},
+            json={},
         )
         assert with_sidecar.status_code == 200
         assert with_sidecar.json()["weights_gb"] == pytest.approx(2.0)
-        assert any("mmproj" in n for n in with_sidecar.json()["sizing_notes"])
         nulled = client.post(
             "/v1/admin/models/test-mlx-model/fit",
-            json={"config_overrides": {
-                "model_path": str(stable_ceilings),
-                "mmproj_path": None,
-            }},
+            json={"config_overrides": {"draft_model_path": None}},
         )
         assert nulled.status_code == 200
         assert nulled.json()["weights_gb"] == pytest.approx(1.0)
+        # Attacker-supplied *_path string overrides are ignored
+        ignored = client.post(
+            "/v1/admin/models/test-mlx-model/fit",
+            json={"config_overrides": {"model_path": "/etc", "mmproj_path": str(sidecar)}},
+        )
+        assert ignored.status_code == 200
+        assert ignored.json()["weights_gb"] == pytest.approx(2.0)
 
     def test_fit_is_read_only(self, client, stable_ceilings, mock_service):
         before = mock_service.get_config("test-mlx-model").config.model_dump()

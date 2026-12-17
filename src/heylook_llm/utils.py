@@ -276,6 +276,52 @@ def _download_remote_image_bytes(source_str: str) -> bytes:
     )
 
 
+MAX_BASE64_IMAGE_BYTES = MAX_REMOTE_IMAGE_BYTES
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_REQUEST_DECODED_PIXELS = 128_000_000
+
+
+def resolve_remote_media_to_base64(
+    source_str: str,
+    *,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+    label: str = "media",
+    timeout: int = 10,
+) -> tuple[str, Optional[str], int]:
+    """Fetch and SSRF-validate an http(s) media URL, returning ``(b64, media_type, raw_len)``."""
+    raw, media_type = _download_remote_media(
+        source_str, max_bytes=max_bytes, label=label, timeout=timeout
+    )
+    return base64.b64encode(raw).decode("ascii"), media_type, len(raw)
+
+
+def inline_remote_media_data_url(
+    source_str: str,
+    *,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+    label: str = "image",
+    timeout: int = 10,
+    default_media_type: str = "image/jpeg",
+) -> tuple[str, int]:
+    """Fetch and SSRF-validate an http(s) media URL, returning ``(data_url, raw_len)``."""
+    b64, media_type, raw_len = resolve_remote_media_to_base64(
+        source_str, max_bytes=max_bytes, label=label, timeout=timeout
+    )
+    return f"data:{media_type or default_media_type};base64,{b64}", raw_len
+
+
+def _open_bounded_rgb_image(raw_bytes: bytes) -> Image.Image:
+    """Open image bytes with a pixel-count ceiling before full RGB expansion."""
+    img = Image.open(io.BytesIO(raw_bytes))
+    pixels = int(img.width) * int(img.height)
+    if pixels > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"Image resolution {img.width}x{img.height} ({pixels:,} pixels) "
+            f"exceeds maximum limit ({MAX_IMAGE_PIXELS:,} pixels)"
+        )
+    return img.convert("RGB")
+
+
 def load_image(source_str: str) -> Image.Image:
     """Load an image from a data URL or an http(s) URL.
 
@@ -294,16 +340,26 @@ def load_image(source_str: str) -> Image.Image:
     start_time = time.time()
     if source_str.startswith("data:image"):
         _, encoded = source_str.split(",", 1)
-        base64_size = len(encoded)
-        image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+        compact = "".join(encoded.split())
+        max_b64_chars = ((MAX_BASE64_IMAGE_BYTES + 2) // 3) * 4
+        if len(compact) > max_b64_chars:
+            raise ValueError(
+                f"Base64 image exceeds {MAX_BASE64_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+            )
+        raw_bytes = base64.b64decode(compact)
+        if len(raw_bytes) > MAX_BASE64_IMAGE_BYTES:
+            raise ValueError(
+                f"Base64 image exceeds {MAX_BASE64_IMAGE_BYTES // (1024 * 1024)} MiB limit"
+            )
+        image = _open_bounded_rgb_image(raw_bytes)
         logging.info(f"[IMAGE LOAD] Base64 image loaded | Size: {image.size} | "
-                     f"Base64: {_format_bytes((base64_size * 3) // 4)} | "
+                     f"Base64: {_format_bytes(len(raw_bytes))} | "
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms")
         return image
     if source_str.startswith(("http://", "https://")):
         raw_bytes = _download_remote_image_bytes(source_str)
         content_size = len(raw_bytes)
-        image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        image = _open_bounded_rgb_image(raw_bytes)
         logging.info(f"[IMAGE LOAD] URL image loaded | Size: {image.size} | "
                      f"Download: {_format_bytes(content_size)} | "
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms | "

@@ -46,19 +46,26 @@ class BatchVisionProcessor:
         
         if len(image_urls) == 1:
             # Single image, no need for parallelization
-            return [load_image(image_urls[0])]
-        
-        # Submission order IS marker order: the caller lines this list up
-        # with the image markers the template renders, so results are
-        # collected in the order they were submitted, never as they finish.
-        # (Until 2026-09-24 this enumerated as_completed(), so the "sort by
-        # original index" sorted by completion order and a multi-image
-        # request could hand the model its images shuffled.)
-        futures = [self._executor.submit(load_image, url) for url in image_urls]
-        images = [f.result() for f in futures]
+            images = [load_image(image_urls[0])]
+        else:
+            # Submission order IS marker order: the caller lines this list up
+            # with the image markers the template renders, so results are
+            # collected in the order they were submitted, never as they finish.
+            # (Until 2026-09-24 this enumerated as_completed(), so the "sort by
+            # original index" sorted by completion order and a multi-image
+            # request could hand the model its images shuffled.)
+            futures = [self._executor.submit(load_image, url) for url in image_urls]
+            images = [f.result() for f in futures]
 
         load_time = time.time() - start_time
         total_pixels = sum(img.width * img.height for img in images)
+        from heylook_llm.utils import MAX_REQUEST_DECODED_PIXELS
+
+        if total_pixels > MAX_REQUEST_DECODED_PIXELS:
+            raise ValueError(
+                f"Total decoded image pixels ({total_pixels:,}) exceeds request limit "
+                f"({MAX_REQUEST_DECODED_PIXELS:,})"
+            )
         sizes_summary = ", ".join([f"{img.size}" for img in images[:3]])
         if len(images) > 3:
             sizes_summary += f", ... ({len(images)} total)"

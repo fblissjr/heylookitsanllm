@@ -1460,7 +1460,8 @@ class GGUFModelConfig(BaseModel):
         description=(
             "Interface the llama-server subprocess binds. Plumbing -- leave "
             "it on loopback; this subprocess is heylook's, not a service."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden"})
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden",
+                           "file_only": True})
     # 0 = pick a free port at load
     port: int = Field(
         default=0,
@@ -1468,7 +1469,8 @@ class GGUFModelConfig(BaseModel):
             "Port for the llama-server subprocess. 0 means pick a free one, "
             "which is the correct behaviour -- pinning it only creates a "
             "collision you have to debug."),
-        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden"})
+        json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD, "ui": "hidden",
+                           "file_only": True})
     startup_timeout_s: float = Field(
         default=300.0,
         description=(
@@ -1901,6 +1903,16 @@ class AppConfig(BaseModel):
                     "localhost and the machine's own names: a LAN DNS or VPN "
                     "name it is reached by. [\"*\"] turns the Host check off.",
     )
+    trusted_proxies: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of reverse-proxy IP addresses or CIDR ranges whose "
+            "X-Forwarded-* / Forwarded headers are trusted beyond loopback. "
+            "When empty, X-Forwarded-Proto / X-Forwarded-Host trust loopback "
+            "and private/LAN peers, while login throttling trusts loopback "
+            "only unless listed here."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -2015,6 +2027,29 @@ class ScanConfigResponse(BaseModel):
         default=None, description="Saved, but the router reload failed.")
 
 
+CHAT_TEMPLATE_SOURCE_KEYWORDS: frozenset[str] = frozenset({
+    "auto",
+    "jinja",
+    "tokenizer_config",
+    "chat_template_json",
+})
+
+
+def _validate_http_chat_template_source(cfg: Optional[Dict]) -> None:
+    """Enforce keyword-only values for ``chat_template_source`` over HTTP (OD-1)."""
+    if not isinstance(cfg, dict) or "chat_template_source" not in cfg:
+        return
+    val = cfg["chat_template_source"]
+    if val is None:
+        return
+    if not isinstance(val, str) or val.strip() not in CHAT_TEMPLATE_SOURCE_KEYWORDS:
+        raise ValueError(
+            "chat_template_source over HTTP accepts only 'auto', 'jinja', "
+            "'tokenizer_config', or 'chat_template_json'; filesystem paths "
+            "must be set in heylook.toml or model.heylook.toml"
+        )
+
+
 class ModelCreateRequest(BaseModel):
     """Create a new explicit model entry in heylook.toml over HTTP.
 
@@ -2039,6 +2074,7 @@ class ModelCreateRequest(BaseModel):
             raise ValueError(
                 f"{', '.join(refused)} can only be set by editing heylook.toml "
                 "or model.heylook.toml directly, not over HTTP")
+        _validate_http_chat_template_source(self.config)
         return self
 
 
@@ -2065,6 +2101,7 @@ class ModelUpdateRequest(BaseModel):
             raise ValueError(
                 f"{', '.join(refused)} can only be set by editing the model's "
                 "model.heylook.toml, not over HTTP")
+        _validate_http_chat_template_source(self.config)
         return self
 
 

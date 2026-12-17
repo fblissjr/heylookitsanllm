@@ -1317,6 +1317,34 @@ async def export_presets(
     return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
 
+MAX_IMPORT_FILES = 100
+MAX_IMPORT_SINGLE_TEXT_BYTES = preset_io.MAX_ZIP_ENTRY_BYTES
+_UPLOAD_READ_CHUNK_BYTES = 64 * 1024
+
+
+async def _read_upload_bounded(
+    upload: UploadFile,
+    *,
+    file_limit: int,
+    total_remaining: int,
+    filename: str,
+) -> bytes:
+    """Stream-read an uploaded file in chunks, enforcing per-file and cumulative caps."""
+    cap = min(file_limit, total_remaining)
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(_UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > cap:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded preset payload '{filename or 'upload'}' exceeds maximum allowed size",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @preset_router.post(
     "/import",
     summary="Import Presets from JSON, Markdown, or ZIP Files",
@@ -1336,6 +1364,11 @@ async def import_presets(
 ):
     if not files:
         raise HTTPException(status_code=400, detail="Upload at least one .json, .md, or .zip preset file")
+    if len(files) > MAX_IMPORT_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many uploaded files (max {MAX_IMPORT_FILES})",
+        )
 
     conn = _get_db(request)
     records: list[preset_io.PresetRecord] = []
@@ -1344,30 +1377,43 @@ async def import_presets(
 
     for upload in files:
         filename = (upload.filename or "").strip()
-        raw = await upload.read()
-        total_bytes += len(raw)
-        if total_bytes > preset_io.MAX_ZIP_ARCHIVE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Uploaded preset payload exceeds maximum size ({preset_io.MAX_ZIP_ARCHIVE_BYTES} bytes)",
-            )
         lower = filename.lower()
+        if lower.endswith(".zip"):
+            file_limit = preset_io.MAX_ZIP_ARCHIVE_BYTES
+        elif lower.endswith((".json", ".md", ".markdown")):
+            file_limit = MAX_IMPORT_SINGLE_TEXT_BYTES
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported preset file '{filename or '(unnamed)'}' (expected .json, .md, or .zip)",
+            )
+        remaining = preset_io.MAX_ZIP_ARCHIVE_BYTES - total_bytes
+        raw = await _read_upload_bounded(
+            upload,
+            file_limit=file_limit,
+            total_remaining=remaining,
+            filename=filename,
+        )
+        total_bytes += len(raw)
         try:
             if lower.endswith(".zip"):
-                parsed = preset_io.parse_presets_zip(raw, archive_name=filename or "upload.zip")
+                parsed = await asyncio.to_thread(
+                    preset_io.parse_presets_zip, raw, archive_name=filename or "upload.zip"
+                )
             elif lower.endswith(".json"):
                 parsed = [preset_io.parse_preset_json(raw.decode("utf-8"))]
-            elif lower.endswith(".md") or lower.endswith(".markdown"):
-                parsed = [preset_io.parse_preset_markdown(raw.decode("utf-8"), fallback_name=Path(filename).stem)]
             else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Unsupported preset file '{filename or '(unnamed)'}' (expected .json, .md, or .zip)",
-                )
+                parsed = [preset_io.parse_preset_markdown(raw.decode("utf-8"), fallback_name=Path(filename).stem)]
         except HTTPException:
             raise
         except (preset_io.PresetFormatError, UnicodeDecodeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=f"{filename or 'upload'}: {e}")
+
+        if len(records) + len(parsed) > preset_io.MAX_ZIP_ENTRIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many imported presets across uploads (max {preset_io.MAX_ZIP_ENTRIES})",
+            )
 
         for rec in parsed:
             if rec.name in seen_names:

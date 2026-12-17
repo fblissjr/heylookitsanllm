@@ -355,12 +355,14 @@ class TestModelHeylookToml:
         return d
 
     def test_values_layer_over_derivation_and_unset_drops_one(self, tmp_path):
-        d = self._model(tmp_path, sidecar='ctx_size = 8192\nchat_template_path = "t.jinja"\n'
+        d = self._model(tmp_path, sidecar='ctx_size = 8192\nmmproj_path = "mmproj.gguf"\n'
+                                           'chat_template_path = "t.jinja"\n'
                                            'unset = ["draft_model_path"]\n')
         found = scan({"scan": {"folders": [str(tmp_path)]}})
         (e,) = found.entries
         assert e["config"]["ctx_size"] == 8192
-        assert e["config"]["chat_template_path"] == str(d / "t.jinja")   # relative to the folder
+        assert e["config"]["mmproj_path"] == str(d / "mmproj.gguf")        # relative to the folder
+        assert "chat_template_path" not in e["config"]                     # file-only stripped from sidecar
         assert "draft_model_path" not in e["config"]                       # spec decode off
         assert e["derived"]["draft_model_path"] == str(d / "mtp-drafter.gguf")
         assert found.failed == []

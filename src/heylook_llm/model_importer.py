@@ -167,11 +167,30 @@ class ModelImporter:
             for key in ("model_path", "id"):
                 if key in data or key in unset:
                     raise ValueError(f"`{key}` is not settable here: the folder is the model")
-            from heylook_llm.config import PROVIDER_CONFIG_CLASSES
+            from heylook_llm.config import FILE_ONLY_FIELDS, PROVIDER_CONFIG_CLASSES
 
             fields = PROVIDER_CONFIG_CLASSES[entry["provider"]].model_fields
             if unknown := sorted(set(unset) - set(fields)):
                 raise ValueError(f"`unset` names no field of this engine: {', '.join(unknown)}")
+            stripped_data = sorted(FILE_ONLY_FIELDS & set(data))
+            if stripped_data:
+                logging.warning(
+                    "[scan] %s: ignoring file-only field(s) in model sidecar "
+                    "(configure in heylook.toml instead): %s",
+                    f,
+                    ", ".join(stripped_data),
+                )
+                for k in stripped_data:
+                    data.pop(k, None)
+            stripped_unset = sorted(FILE_ONLY_FIELDS & set(unset))
+            if stripped_unset:
+                logging.warning(
+                    "[scan] %s: ignoring file-only field(s) in sidecar `unset` "
+                    "(configure in heylook.toml instead): %s",
+                    f,
+                    ", ".join(stripped_unset),
+                )
+                unset = [k for k in unset if k not in FILE_ONLY_FIELDS]
         except (OSError, tomllib.TOMLDecodeError, ValueError) as e:
             logging.warning("[scan] not served: %s: %s", f, e)
             self.rejected.append((str(f), str(e)))

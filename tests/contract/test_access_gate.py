@@ -609,10 +609,13 @@ class TestAlwaysOnOriginAndFramingGuards:
         with TestClient(
             app, base_url="http://127.0.0.1:42193", raise_server_exceptions=False
         ) as c:
+            from heylook_llm.auth import _CSP_APP
+
             res = c.request(method, path, headers=bad_headers, json=body)
             assert res.status_code == 403, f"{method} {path} with {bad_headers} -> {res.status_code}"
             assert res.json()["error"]["code"] == "csrf_rejected"
-            assert res.headers.get("content-security-policy") == "frame-ancestors 'self'"
+            assert res.headers.get("content-security-policy") == _CSP_APP.decode("latin-1")
+            assert "frame-ancestors 'self'" in res.headers.get("content-security-policy", "")
 
     def test_same_origin_ui_tailscale_serve_and_cli_succeed_with_key_and_admin_token_unset(
         self, app, mock_router, monkeypatch: pytest.MonkeyPatch
@@ -622,7 +625,10 @@ class TestAlwaysOnOriginAndFramingGuards:
         monkeypatch.delenv("HEYLOOK_ADMIN_TOKEN", raising=False)
 
         with TestClient(
-            app, base_url="http://127.0.0.1:42193", raise_server_exceptions=False
+            app,
+            base_url="http://127.0.0.1:42193",
+            client=("127.0.0.1", 50000),
+            raise_server_exceptions=False,
         ) as c:
             # 1. Same-origin loopback frontend works on admin routes with no admin token.
             same_origin = {
@@ -670,9 +676,13 @@ class TestAlwaysOnOriginAndFramingGuards:
         monkeypatch.delenv("HEYLOOK_API_KEY", raising=False)
         monkeypatch.setenv("HEYLOOK_API_KEY_FILE", "")
 
+        from heylook_llm.auth import _CSP_APP
+        expected_csp = _CSP_APP.decode("latin-1")
+
         for path in ("/", "/js/app.js", "/health", "/v1/models", "/missing-route"):
             res = client.get(path)
-            assert res.headers.get("content-security-policy") == "frame-ancestors 'self'", path
+            assert res.headers.get("content-security-policy") == expected_csp, path
+            assert "frame-ancestors 'self'" in res.headers.get("content-security-policy", ""), path
             assert res.headers.get("x-frame-options") == "SAMEORIGIN", path
             assert res.headers.get("x-content-type-options") == "nosniff", path
             assert res.headers.get("referrer-policy") == "same-origin", path
@@ -691,7 +701,8 @@ class TestAlwaysOnOriginAndFramingGuards:
             ("/v1/models", {"x-api-key": TEST_KEY}),
         ):
             res = client.get(path, headers=hdrs)
-            assert res.headers.get("content-security-policy") == "frame-ancestors 'self'", path
+            assert res.headers.get("content-security-policy") == expected_csp, path
+            assert "frame-ancestors 'self'" in res.headers.get("content-security-policy", ""), path
             assert res.headers.get("x-frame-options") == "SAMEORIGIN", path
             assert res.headers.get("x-content-type-options") == "nosniff", path
             assert res.headers.get("referrer-policy") == "same-origin", path

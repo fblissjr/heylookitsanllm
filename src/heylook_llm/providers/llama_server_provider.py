@@ -143,6 +143,14 @@ _SSE_READ_TIMEOUT_S = 120.0
 # heylook passes neither. Every OTHER LLAMA_ARG_* is a behaviour knob someone
 # may be setting deliberately -- those are warned about, never removed.
 _ENV_STRIPPED_AT_SPAWN = ("LLAMA_ARG_LOG_FILE",)
+_ENV_STRIPPED_SECURITY = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS",
+    "LLAMA_ARG_MEDIA_PATH",
+)
 
 # llama-server reads three env vars that do NOT carry the LLAMA_ARG_ prefix
 # the warning loop keys on, so they were invisible to it. Two are worth
@@ -1550,6 +1558,12 @@ class LlamaServerProvider(BaseProvider):
                     f"heylook captures into that file. heylook owns this "
                     f"subprocess's log destination."
                 )
+        for key in _ENV_STRIPPED_SECURITY:
+            if child_env.pop(key, None) is not None:
+                logging.warning(
+                    f"[GGUF] {key} was set in the environment and has been "
+                    f"REMOVED from llama-server's environment for SSRF/media isolation."
+                )
 
         # Metal residency keep-alive (plan W9). llama.cpp keeps the weights'
         # residency sets requested for this long after the last GPU work, then
@@ -1868,6 +1882,30 @@ class LlamaServerProvider(BaseProvider):
         if out.get("tool_calls"):
             from ..tool_calling import normalize_tool_calls_for_openai_wire
             out["tool_calls"] = normalize_tool_calls_for_openai_wire(out["tool_calls"])
+        content = out.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image_url":
+                    continue
+                img_obj = part.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                if not isinstance(url, str):
+                    continue
+                if url.startswith(("http://", "https://")):
+                    from ..utils import inline_remote_media_data_url
+
+                    try:
+                        data_url, _ = inline_remote_media_data_url(url, label="image")
+                    except Exception as exc:
+                        raise InvalidGenerationRequest(
+                            f"Failed to fetch remote image URL: {exc}"
+                        ) from exc
+                    img_obj["url"] = data_url
+                elif not url.startswith("data:"):
+                    raise InvalidGenerationRequest(
+                        "Local file paths are not accepted for image_url; "
+                        "send a data: URI or http(s) URL"
+                    )
         return out
 
     def _vendor_defaults(self) -> Dict:
@@ -2295,6 +2333,18 @@ class LlamaServerProvider(BaseProvider):
 
         with cancel_lock:
             if cancelled["flag"] or (abort_event is not None and abort_event.is_set()):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return None, None
+
+        # Connect eagerly so conn.sock is non-None before sending request bytes;
+        # then re-check cancel_lock so an abort racing with connect() cannot miss.
+        conn.connect()
+        with cancel_lock:
+            if cancelled["flag"] or (abort_event is not None and abort_event.is_set()):
+                close_socket_safely(conn)
                 try:
                     conn.close()
                 except Exception:

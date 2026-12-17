@@ -326,8 +326,16 @@ def evaluate_model_fit(model_id: str, request: Request, body: FitRequest):
 
     # exclude_none: absent and None both mean "use the provider default";
     # sizing only reads the path fields anyway.
+    from heylook_llm.config import FILE_ONLY_FIELDS
+
     config = mc.config.model_dump(exclude_none=True)
     for key, value in body.config_overrides.items():
+        if key in FILE_ONLY_FIELDS:
+            logger.debug("fit(%s): ignoring file-only override key %r", model_id, key)
+            continue
+        if key == "model_path" or (key.endswith("_path") and value is not None):
+            logger.debug("fit(%s): ignoring path override key %r", model_id, key)
+            continue
         if value is None:
             # null = reset-to-default, same spelling as the PATCH contract
             config.pop(key, None)

@@ -505,9 +505,13 @@ class CoreAIRouter:
                 self._active_conns.setdefault(request_id, set()).add(conn)
 
         try:
+            # Connect eagerly so conn.sock is non-None before sending request bytes,
+            # then re-check _cancelled_requests under _inflight_lock.
+            conn.connect()
             if request_id:
                 with self._inflight_lock:
                     if request_id in self._cancelled_requests:
+                        close_socket_safely(conn)
                         raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()

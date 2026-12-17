@@ -37,7 +37,11 @@ def host_only(value: str) -> str:
     v = value.strip().lower()
     if v.startswith("["):
         end = v.find("]")
-        return v[1:end] if end > 0 else v
+        if end > 1:
+            rest = v[end + 1:]
+            if rest == "" or (rest.startswith(":") and rest[1:].isdigit()):
+                return v[1:end]
+        return v
     if v.count(":") == 1:
         v = v.rsplit(":", 1)[0]
     return v.rstrip(".")
@@ -80,6 +84,13 @@ def configured_hosts(scope) -> frozenset[str]:
     router = getattr(getattr(scope.get("app"), "state", None), "router_instance", None)
     hosts = getattr(getattr(router, "app_config", None), "allowed_hosts", None) or ()
     return frozenset(host_only(h) if h != "*" else h for h in hosts)
+
+
+def configured_trusted_proxies(scope) -> tuple[str, ...]:
+    """heylook.toml's trusted_proxies (IPs/CIDRs), read through the router's config."""
+    router = getattr(getattr(scope.get("app"), "state", None), "router_instance", None)
+    proxies = getattr(getattr(router, "app_config", None), "trusted_proxies", None) or ()
+    return tuple(str(p).strip() for p in proxies if str(p).strip())
 
 
 _configured = configured_hosts

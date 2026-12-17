@@ -70,6 +70,7 @@ from fastapi import HTTPException, Request
 from heylook_llm import observability
 from heylook_llm.host_check import (
     configured_hosts as _configured_hosts,
+    configured_trusted_proxies as _configured_trusted_proxies,
     host_only,
     own_names,
 )
@@ -421,10 +422,51 @@ class LoginRateLimiter:
 
 
 _login_rate_limiter = LoginRateLimiter()
+API_KEY_RATE_LIMIT_MAX_FAILURES = 20
+_api_key_rate_limiter = LoginRateLimiter(
+    max_failures=API_KEY_RATE_LIMIT_MAX_FAILURES,
+    window_seconds=LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+)
 
 
 def get_login_rate_limiter() -> LoginRateLimiter:
     return _login_rate_limiter
+
+
+def get_api_key_rate_limiter() -> LoginRateLimiter:
+    return _api_key_rate_limiter
+
+
+_LAN_PROXY_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy_peer(scope: dict[str, Any], *, allow_private_default: bool) -> bool:
+    """True when the direct socket peer is trusted to supply X-Forwarded-* / Forwarded headers."""
+    peer = peer_ip_from_scope(scope)
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    configured = _configured_trusted_proxies(scope)
+    if configured:
+        for entry in configured:
+            try:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+    if allow_private_default:
+        return any(ip.version == net.version and ip in net for net in _LAN_PROXY_NETS)
+    return False
 
 
 def peer_ip_from_scope(scope: dict[str, Any]) -> str:
@@ -436,22 +478,15 @@ def peer_ip_from_scope(scope: dict[str, Any]) -> str:
 
 
 def login_throttle_key(scope: dict[str, Any]) -> str:
-    """The client a ``POST /login`` attempt is counted against.
+    """The client a ``POST /login`` or API-key attempt is counted against.
 
-    The socket peer, except when that peer is loopback and the request carries
-    ``X-Forwarded-For``: then a reverse proxy on this machine (Caddy,
-    ``tailscale serve``) accepted the connection, every client arrives from its
-    address, and keying on the peer would make one bucket for everyone (one
-    stranger's failures would lock the owner out). The client is then the
-    address the proxy appended, the rightmost entry. A non-loopback peer's
-    header is never read: any LAN client can write one. uvicorn still runs with
-    ``proxy_headers=False``; only this key reads the header.
+    The socket peer, except when that peer is loopback (or explicitly listed in
+    ``trusted_proxies``) and the request carries ``X-Forwarded-For``: then a
+    reverse proxy accepted the connection and the rightmost entry is the client
+    address the proxy appended. Untrusted peers' headers are never read.
     """
     peer = peer_ip_from_scope(scope)
-    try:
-        if not ipaddress.ip_address(peer).is_loopback:
-            return peer
-    except ValueError:
+    if not _is_trusted_proxy_peer(scope, allow_private_default=False):
         return peer
     entries = [
         part.strip()
@@ -499,17 +534,27 @@ _FORWARDED_PROTO_RE = re.compile(r"(?:^|;)\s*proto\s*=\s*\"?([a-zA-Z0-9+.-]+)\"?
 
 
 def is_https_transport(scope: dict[str, Any]) -> bool:
-    """True when the request arrived over TLS directly or through an HTTPS reverse proxy."""
+    """True when the request arrived over TLS directly or through a trusted HTTPS reverse proxy."""
     if str(scope.get("scheme") or "").lower() == "https":
         return True
-    xfp = _header_first(scope, b"x-forwarded-proto")
-    if xfp:
-        first_hop = xfp.split(",", 1)[0].strip().lower()
-        return first_hop == "https"
-    fwd = _header_first(scope, b"forwarded")
-    if fwd:
-        first_element = fwd.split(",", 1)[0]
-        m = _FORWARDED_PROTO_RE.search(first_element)
+    if not _is_trusted_proxy_peer(scope, allow_private_default=True):
+        return False
+    xfp_parts = [
+        part.strip().lower()
+        for raw in _headers_all(scope, b"x-forwarded-proto")
+        for part in raw.split(",")
+        if part.strip()
+    ]
+    if xfp_parts:
+        return xfp_parts[-1] == "https"
+    fwd_parts = [
+        part.strip()
+        for raw in _headers_all(scope, b"forwarded")
+        for part in raw.split(",")
+        if part.strip()
+    ]
+    if fwd_parts:
+        m = _FORWARDED_PROTO_RE.search(fwd_parts[-1])
         if m:
             return m.group(1).lower() == "https"
     return False
@@ -625,18 +670,24 @@ def check_request_origin(
         if host_auth is not None and origin_auth == host_auth:
             return True, "ok"
 
-        # Proxies like `tailscale serve` rewrite `Host` to 127.0.0.1:<port> and
-        # pass the public hostname in `X-Forwarded-Host`. Accept it ONLY when
-        # that hostname is one of this server's recognized non-wildcard names.
-        xfh_raw = _header_first(scope, b"x-forwarded-host")
-        if xfh_raw:
-            xfh_first = xfh_raw.split(",", 1)[0].strip()
-            xfh_auth = _normalized_authority(xfh_first, effective_scheme)
-            if xfh_auth is not None and origin_auth == xfh_auth:
-                known = ((own if own is not None else own_names()) | _configured_hosts(scope)) - {"*", "localhost"}
-                if xfh_auth[0] in known:
-                    return True, "ok"
-                return False, f"unlisted_forwarded_host:{_clean_log_token(xfh_auth[0], 96)}"
+        # Proxies like `tailscale serve` or a LAN reverse proxy rewrite `Host`
+        # and pass the public hostname in `X-Forwarded-Host`. Accept the
+        # rightmost entry ONLY from a trusted proxy peer and ONLY when that
+        # hostname is one of this server's recognized non-wildcard names.
+        if _is_trusted_proxy_peer(scope, allow_private_default=True):
+            xfh_parts = [
+                part.strip()
+                for raw in _headers_all(scope, b"x-forwarded-host")
+                for part in raw.split(",")
+                if part.strip()
+            ]
+            if xfh_parts:
+                xfh_auth = _normalized_authority(xfh_parts[-1], effective_scheme)
+                if xfh_auth is not None and origin_auth == xfh_auth:
+                    known = ((own if own is not None else own_names()) | _configured_hosts(scope)) - {"*", "localhost"}
+                    if xfh_auth[0] in known:
+                        return True, "ok"
+                    return False, f"unlisted_forwarded_host:{_clean_log_token(xfh_auth[0], 96)}"
 
         return False, "origin_mismatch"
 
@@ -763,15 +814,24 @@ async def _send_asgi_response(
 
 
 _CSP_FRAME_ANCESTORS = b"frame-ancestors 'self'"
+_CSP_APP = (
+    b"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    b"img-src 'self' data: blob:; media-src 'self' data: blob:; "
+    b"connect-src 'self' blob: data:; object-src 'none'; base-uri 'self'; "
+    b"frame-ancestors 'self'; form-action 'self'"
+)
+_CSP_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 _X_FRAME_OPTIONS = b"SAMEORIGIN"
 _X_CONTENT_TYPE_OPTIONS = b"nosniff"
 _REFERRER_POLICY = b"same-origin"
 
 
-def _ensure_framing_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+def _ensure_framing_headers(
+    headers: list[tuple[bytes, bytes]], *, csp: bytes = _CSP_APP
+) -> list[tuple[bytes, bytes]]:
     present = {k.lower() for k, _ in headers}
     if b"content-security-policy" not in present:
-        headers.append((b"content-security-policy", _CSP_FRAME_ANCESTORS))
+        headers.append((b"content-security-policy", csp))
     if b"x-frame-options" not in present:
         headers.append((b"x-frame-options", _X_FRAME_OPTIONS))
     if b"x-content-type-options" not in present:
@@ -781,7 +841,14 @@ def _ensure_framing_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[by
     return headers
 
 
-def _with_security_headers(send, *, extra_response_headers: list[tuple[bytes, bytes]] | None = None):
+def _with_security_headers(
+    send,
+    *,
+    path: str = "",
+    extra_response_headers: list[tuple[bytes, bytes]] | None = None,
+):
+    csp = _CSP_FRAME_ANCESTORS if path in _CSP_DOCS_PATHS else _CSP_APP
+
     async def wrapped(message):
         if message["type"] == "http.response.start":
             hdrs = list(message.get("headers") or ())
@@ -790,7 +857,7 @@ def _with_security_headers(send, *, extra_response_headers: list[tuple[bytes, by
                 for ek, ev in extra_response_headers:
                     if ek.lower() not in existing:
                         hdrs.append((ek, ev))
-            _ensure_framing_headers(hdrs)
+            _ensure_framing_headers(hdrs, csp=csp)
             message = {**message, "headers": hdrs}
         await send(message)
 
@@ -836,8 +903,8 @@ class AccessGateMiddleware:
         if scope_type not in ("http", "websocket"):
             return await self.app(scope, receive, send)
 
-        send_out = _with_security_headers(send) if scope_type == "http" else send
         path = scope.get("path") or ""
+        send_out = _with_security_headers(send, path=path) if scope_type == "http" else send
         method = str(scope.get("method") or ("GET" if scope_type == "websocket" else "")).upper()
         is_state_changing = scope_type == "websocket" or method not in _SAFE_METHODS
 
@@ -884,26 +951,59 @@ class AccessGateMiddleware:
         expected = state.key
         failure_reason = "missing_credentials"
 
-        # 1. x-api-key: <key> (Anthropic SDK default)
         api_key_hdr = _header_first(scope, b"x-api-key")
+        auth_hdr = _header_first(scope, b"authorization")
+        has_api_cred = bool((api_key_hdr and api_key_hdr.strip()) or (auth_hdr and auth_hdr.strip()))
+        throttle_key = login_throttle_key(scope) if has_api_cred else None
+        if throttle_key is not None:
+            retry_after = get_api_key_rate_limiter().check(throttle_key)
+            if retry_after is not None:
+                log_auth_failure(scope, reason="api_key_rate_limited")
+                if scope_type == "websocket":
+                    return await send({"type": "websocket.close", "code": 1008})
+                payload = json.dumps({
+                    "detail": f"Too many failed authentication attempts. Retry after {retry_after}s.",
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "code": "auth_rate_limited",
+                        "message": f"Too many failed authentication attempts. Retry after {retry_after}s.",
+                    },
+                }).encode("utf-8")
+                return await _send_asgi_response(
+                    send_out,
+                    scope,
+                    status=429,
+                    content_type=b"application/json",
+                    body=payload,
+                    extra_headers=[(b"retry-after", str(retry_after).encode("ascii"))],
+                )
+
+        # 1. x-api-key: <key> (Anthropic SDK default)
         if api_key_hdr is not None:
             candidate = api_key_hdr.strip()
             if candidate and verify_api_key(candidate, expected):
+                if throttle_key is not None:
+                    get_api_key_rate_limiter().record_success(throttle_key)
                 return await self.app(scope, receive, send_out)
             if candidate:
                 failure_reason = "invalid_api_key"
 
         # 2. Authorization: Bearer <key> (OpenAI discovery & Anthropic auth_token)
-        auth_hdr = _header_first(scope, b"authorization")
         if auth_hdr is not None:
             scheme, _, bearer_tok = auth_hdr.strip().partition(" ")
             candidate = bearer_tok.strip()
             if scheme.lower() == "bearer" and candidate:
                 if verify_api_key(candidate, expected):
+                    if throttle_key is not None:
+                        get_api_key_rate_limiter().record_success(throttle_key)
                     return await self.app(scope, receive, send_out)
                 failure_reason = "invalid_bearer_token"
             elif auth_hdr.strip():
                 failure_reason = "unsupported_authorization_scheme"
+
+        if throttle_key is not None and failure_reason in ("invalid_api_key", "invalid_bearer_token"):
+            get_api_key_rate_limiter().record_failure(throttle_key)
 
         # 3. Session cookie (web UI)
         session_tokens = extract_session_cookies(scope)
@@ -921,7 +1021,7 @@ class AccessGateMiddleware:
                         return await _send_csrf_403(send_out, scope, reason=csrf_reason)
                 if scope_type == "http":
                     send_session = _with_security_headers(
-                        send, extra_response_headers=[(b"x-heylook-session", b"1")],
+                        send, path=path, extra_response_headers=[(b"x-heylook-session", b"1")],
                     )
                     return await self.app(scope, receive, send_session)
                 return await self.app(scope, receive, send)

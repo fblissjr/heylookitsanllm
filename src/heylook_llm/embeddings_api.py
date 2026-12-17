@@ -20,6 +20,50 @@ from .streaming_utils import _executor_pool
 embeddings_router = APIRouter(prefix="/v1", tags=["Embeddings"])
 
 
+def _pre_resolve_coreai_media_urls(payload: dict) -> dict:
+    """Resolve all ``source.type == 'url'`` blocks at the Python API boundary before CoreAI."""
+    from .schema.embeddings import MAX_REQUEST_MEDIA_BYTES, MEDIA_BYTES_BY_TYPE
+    from .utils import resolve_remote_media_to_base64
+
+    remaining = MAX_REQUEST_MEDIA_BYTES
+    for item in payload.get("input") or ():
+        if not isinstance(item, dict):
+            continue
+        for block in item.get("content") or ():
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype not in MEDIA_BYTES_BY_TYPE:
+                continue
+            src = block.get("source")
+            if not isinstance(src, dict):
+                continue
+            src_type = src.get("type")
+            if src_type == "base64":
+                approx_bytes = (len(src.get("data") or "") * 3) // 4
+                remaining -= approx_bytes
+                if remaining < 0:
+                    raise ValueError(
+                        f"Request media exceeds {MAX_REQUEST_MEDIA_BYTES // (1024 * 1024)} MiB total limit"
+                    )
+            elif src_type == "url":
+                cap = min(MEDIA_BYTES_BY_TYPE[btype], max(0, remaining))
+                if cap <= 0:
+                    raise ValueError(
+                        f"Request media exceeds {MAX_REQUEST_MEDIA_BYTES // (1024 * 1024)} MiB total limit"
+                    )
+                b64, _mt, raw_len = resolve_remote_media_to_base64(
+                    str(src.get("url") or ""), max_bytes=cap, label=btype
+                )
+                remaining -= raw_len
+                block["source"] = {
+                    "type": "base64",
+                    "media_type": src["media_type"],
+                    "data": b64,
+                }
+    return payload
+
+
 @embeddings_router.post(
     "/embeddings",
     response_model=EmbeddingResult,
@@ -106,6 +150,12 @@ async def create_embeddings(body: EmbeddingRequest, request: Request, response: 
         )
         model_path = str(Path(str(cfg["model_path"])).expanduser())
         payload = body.model_dump(exclude_none=True)
+        try:
+            payload = await asyncio.to_thread(_pre_resolve_coreai_media_urls, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to fetch remote media URL: {exc}") from exc
         try:
             with track_request(request_id, abort):
                 raw = await coreai_router.embed(

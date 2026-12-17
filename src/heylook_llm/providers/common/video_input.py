@@ -100,6 +100,9 @@ def prepare_video_inputs(
     with tempfile.TemporaryDirectory(prefix="heylook-video-") as tmp_dir:
         prepared: list[PreparedVideo] = []
         total_clip_bytes = 0
+        total_frame_pixels = 0
+        from ...utils import MAX_REQUEST_DECODED_PIXELS
+
         for idx, vp in enumerate(video_parts):
             fps = getattr(vp, "fps", None)
             frames = getattr(vp, "frames", None)
@@ -110,6 +113,12 @@ def prepare_video_inputs(
             if frames:
                 try:
                     pil_frames = batch_vision_processor.load_images_parallel(list(frames))
+                    total_frame_pixels += sum(im.width * im.height for im in pil_frames)
+                    if total_frame_pixels > MAX_REQUEST_DECODED_PIXELS:
+                        raise ValueError(
+                            f"Cumulative decoded video frame pixels ({total_frame_pixels:,}) "
+                            f"exceeds request limit ({MAX_REQUEST_DECODED_PIXELS:,})"
+                        )
                     arr = _frames_to_tchw(pil_frames)
                 except Exception as exc:  # noqa: BLE001
                     raise InvalidGenerationRequest(
