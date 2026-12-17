@@ -740,9 +740,10 @@ def _down_window_kernel(routed: _AffineFormat, shared: _AffineFormat):
     )
 
 
-def _quantized_ok(layer: Any, cls: type) -> bool:
+def _quantized_ok(layer: Any, cls: type | tuple[type, ...]) -> bool:
+    allowed = cls if isinstance(cls, tuple) else (cls,)
     return (
-        type(layer) is cls
+        type(layer) in allowed
         and getattr(layer, "bits", None) in _BITS
         and getattr(layer, "group_size", None) in _GROUP_SIZES
         and getattr(layer, "mode", None) == "affine"
@@ -803,10 +804,38 @@ def _weight_key(block: Any) -> Optional[tuple[int, ...]]:
         return None
 
 
-def _build_plan(block: Any) -> Optional[_Qwen4MoEPlan]:
+def _switch_layer_classes() -> tuple[tuple[type, ...], tuple[type, ...], tuple[type, ...]]:
+    """Return ``(qswitch_classes, swiglu_classes, moe_block_classes)`` for upstream + native Qwen4."""
+    qswitch: list[type] = []
+    swiglu: list[type] = []
+    moe_blocks: list[type] = []
     try:
+        from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
         from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
+
+        qswitch.append(QuantizedSwitchLinear)
+        swiglu.append(SwiGLU)
+        moe_blocks.append(Qwen3_5MoeSparseMoeBlock)
     except ImportError:
+        pass
+    try:
+        from heylook_llm.models._primitives.moe import (
+            QuantizedSwitchLinear as NativeQuantizedSwitchLinear,
+            SwiGLU as NativeSwiGLU,
+        )
+        from heylook_llm.models.qwen4.language import Qwen4SparseMoeBlock
+
+        qswitch.append(NativeQuantizedSwitchLinear)
+        swiglu.append(NativeSwiGLU)
+        moe_blocks.append(Qwen4SparseMoeBlock)
+    except ImportError:
+        pass
+    return tuple(qswitch), tuple(swiglu), tuple(moe_blocks)
+
+
+def _build_plan(block: Any) -> Optional[_Qwen4MoEPlan]:
+    qswitch_classes, swiglu_classes, _ = _switch_layer_classes()
+    if not qswitch_classes or not swiglu_classes:
         return None
 
     if getattr(block, "training", False):
@@ -823,12 +852,12 @@ def _build_plan(block: Any) -> Optional[_Qwen4MoEPlan]:
         return None
 
     smlp = getattr(block, "switch_mlp", None)
-    if smlp is None or type(getattr(smlp, "activation", None)) is not SwiGLU:
+    if smlp is None or type(getattr(smlp, "activation", None)) not in swiglu_classes:
         return None
     r_gate = getattr(smlp, "gate_proj", None)
     r_up = getattr(smlp, "up_proj", None)
     r_down = getattr(smlp, "down_proj", None)
-    if not all(_quantized_ok(m, QuantizedSwitchLinear) for m in (r_gate, r_up, r_down)):
+    if not all(_quantized_ok(m, qswitch_classes) for m in (r_gate, r_up, r_down)):
         return None
 
     shared = getattr(block, "shared_expert", None)
@@ -1044,18 +1073,16 @@ def bind_qwen4_moe_fused(lm: Any) -> bool:
     """Install fused MoE decode/verify hooks for Qwen4 (and prebuild plans on the load worker)."""
     if not mx.metal.is_available():
         return False
-    try:
-        from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
-        from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
-    except ImportError:
+    _, _, moe_block_classes = _switch_layer_classes()
+    if not moe_block_classes:
         return False
 
     inner = getattr(lm, "model", None)
-    layers = getattr(inner, "layers", None) or ()
+    layers = getattr(inner, "layers", None) or getattr(lm, "layers", None) or ()
     moe_blocks = [
         getattr(layer, "mlp", None)
         for layer in layers
-        if isinstance(getattr(layer, "mlp", None), Qwen3_5MoeSparseMoeBlock)
+        if isinstance(getattr(layer, "mlp", None), moe_block_classes)
     ]
     if not moe_blocks:
         return False
@@ -1065,9 +1092,29 @@ def bind_qwen4_moe_fused(lm: Any) -> bool:
     built = 0
     for block in moe_blocks:
         if get_qwen4_moe_plan(block) is not None:
+            block._heylook_moe_fused_bound = True
             built += 1
     if built == 0:
         return False
+
+    try:
+        from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+        from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+    except ImportError:
+        Qwen3_5BatchInvariantForward = None
+        Qwen3_5MoeSparseMoeBlock = None
+
+    has_upstream = Qwen3_5MoeSparseMoeBlock is not None and any(
+        isinstance(b, Qwen3_5MoeSparseMoeBlock) for b in moe_blocks
+    )
+    if not has_upstream:
+        logger.info(
+            "%s bound: fused MoE decode+verify active on %d/%d blocks",
+            PATCH_QWEN4_MOE_FUSED,
+            built,
+            len(moe_blocks),
+        )
+        return True
 
     # 1. Patch verifier `_feed_forward` (handles T=1..16 verify windows).
     vf_orig = getattr(Qwen3_5BatchInvariantForward, "_feed_forward", None)

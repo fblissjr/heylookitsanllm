@@ -503,3 +503,70 @@ def test_native_qwen4_vision_dense_text_and_drafters(tmp_path: Path, monkeypatch
     assert "model.layers.0.mlp.experts.gate_up_proj" in conv_fp8
     assert "model.layers.0.mlp.experts.down_proj" in conv_fp8
     assert all(not k.endswith("_scale_inv") for k in conv_fp8)
+
+
+@pytest.mark.unit
+def test_native_qwen4_moe_fused_binds_and_matches_unfused() -> None:
+    mx = _require_metal()
+    import mlx.nn as nn
+    import numpy as np
+
+    from heylook_llm.models.qwen4.config import Qwen4TextConfig
+    from heylook_llm.models.qwen4.language import Qwen4SparseMoeBlock
+    from heylook_llm.providers.common.qwen4_moe_kernels import (
+        bind_qwen4_moe_fused,
+        run_fused_qwen4_moe,
+    )
+
+    mx.random.seed(7)
+    cfg = Qwen4TextConfig.from_dict(
+        {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 512,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "vocab_size": 256,
+            "eos_token_id": 0,
+        }
+    )
+    block = Qwen4SparseMoeBlock(cfg)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(
+        block,
+        group_size=64,
+        bits=4,
+        mode="affine",
+        class_predicate=lambda p, m: (
+            {"group_size": 64, "bits": 8, "mode": "affine"}
+            if hasattr(m, "to_quantized") and p.endswith("gate")
+            else hasattr(m, "to_quantized")
+        ),
+    )
+    mx.eval(block.parameters())
+    block.eval()
+
+    holder = type("H", (), {"layers": [type("L", (), {"mlp": block})()]})()
+    x = mx.random.normal((1, 2, 512)).astype(mx.bfloat16)
+    unfused = block(x)
+    mx.eval(unfused)
+
+    assert bind_qwen4_moe_fused(holder) is True
+    assert block._heylook_moe_fused_bound is True
+    fused = run_fused_qwen4_moe(block, x)
+    assert fused is not None
+    mx.eval(fused)
+    diff = float(
+        np.max(np.abs(np.array(fused.astype(mx.float32)) - np.array(unfused.astype(mx.float32))))
+    )
+    assert diff < 0.25, f"fused vs unfused MoE max_abs={diff}"

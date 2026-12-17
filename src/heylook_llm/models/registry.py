@@ -280,6 +280,8 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             weights = convert_qwen4_fp8_weights(weights)
             weights = drafter.sanitize(weights)
             install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
+            if not lazy:
+                drafter.bind_runtime_optimizations()
             drafter._heylook_native_drafter = True
             return drafter, "mtp"
 

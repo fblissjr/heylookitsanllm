@@ -575,6 +575,31 @@ class Qwen4GatedResidual(nn.Module):
         activate, mix_streams, injection_gate = _qwen4_hyper_pointwise(
             self.hc_count, self.hidden_size
         )
+        fused = self._heylook_hc_fused
+        seq_len = int(hyper_input.shape[1]) if hyper_input.ndim == 3 else 0
+        if (
+            not self.training
+            and fused is not None
+            and "block_inject_weight" in self
+            and 1 <= seq_len <= self._heylook_hc_fused_rows
+            and hyper_input.dtype == self._heylook_hc_fused_dtype
+        ):
+            from heylook_llm.providers.common.qwen3_5_runtime import _qwen4_hc_split_gates
+
+            raw = mx.quantized_matmul(
+                normed,
+                fused.weight,
+                scales=fused.scales,
+                biases=fused.biases,
+                transpose=True,
+                group_size=fused.group_size,
+                bits=fused.bits,
+                mode=fused.mode,
+            )
+            mix, injection_weights = _qwen4_hc_split_gates(
+                int(self.hc_count), fused.down_out
+            )(raw)
+            return mix_streams(self.input_mix_weight_up(mix), normed), hyper_input, injection_weights
         mix = activate(self.input_mix_weight_down(normed))
         mixed_input = mix_streams(self.input_mix_weight_up(mix), normed)
         if "block_inject_weight" not in self:
@@ -605,11 +630,24 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.switch_mlp = SwitchGLU(dim, args.moe_intermediate_size, self.num_experts)
         self.shared_expert = Qwen4MLP(dim, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
+        self._heylook_moe_fused_bound = False
 
     def _shared_expert_scale(self, x: mx.array) -> mx.array:
         return mx.sigmoid(_row_invariant_quantized_projection(self.shared_expert_gate, x))
 
     def __call__(self, x: mx.array) -> mx.array:
+        if (
+            not self.training
+            and self._heylook_moe_fused_bound
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and x.shape[1] == 1
+        ):
+            from heylook_llm.providers.common.qwen4_moe_kernels import run_fused_qwen4_moe
+
+            out = run_fused_qwen4_moe(self, x)
+            if out is not None:
+                return out
         gates = mx.softmax(self.gate(x), axis=-1, precise=True)
         k = self.top_k
         inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
@@ -1407,9 +1445,10 @@ class Qwen4BatchInvariantForward:
         )
 
     def _feed_forward(self, mlp: nn.Module, x: mx.array) -> mx.array:
-        fused_fn = getattr(mlp, "_heylook_moe_fused_call", None)
-        if callable(fused_fn):
-            out = fused_fn(x)
+        if isinstance(mlp, Qwen4SparseMoeBlock) and mlp._heylook_moe_fused_bound:
+            from heylook_llm.providers.common.qwen4_moe_kernels import run_fused_qwen4_moe
+
+            out = run_fused_qwen4_moe(mlp, x, linear_fn=self._linear)
             if out is not None:
                 return out
         if isinstance(mlp, Qwen4MLP):

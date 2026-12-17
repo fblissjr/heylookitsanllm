@@ -195,6 +195,46 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
                 idx._heylook_index_share_active = False
                 idx._heylook_index_share_state = None
 
+    def bind_runtime_optimizations(self) -> bool:
+        """Prebuild fused MoE plans and load-time-verified fused HC down+inject on the MTP layer."""
+        from heylook_llm.providers.common.qwen3_5_runtime import (
+            _build_fused_hc_down_inject,
+            _qwen4_hc_exact_rows,
+            _qwen4_hc_fused_exact_rows,
+        )
+        from heylook_llm.providers.common.qwen4_moe_kernels import bind_qwen4_moe_fused
+        from .language import Qwen4BatchInvariantForward, _FORWARD
+
+        bound = bool(not self.args.is_dense and bind_qwen4_moe_fused(self))
+        hc_modules = [
+            mod
+            for layer in self.layers
+            for mod in (layer.attn_hyper_connection, layer.mlp_hyper_connection)
+        ]
+        hc_modules.append(self.hyper_connection_mixer)
+        rows, dtype = _qwen4_hc_exact_rows(
+            _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, hc_modules
+        )
+        for mod in hc_modules:
+            mod._heylook_hc_plain_rows = rows
+            mod._heylook_hc_plain_dtype = dtype
+        pairs = [
+            (m, f)
+            for m in hc_modules
+            if (f := _build_fused_hc_down_inject(m)) is not None
+        ]
+        if pairs:
+            frows, fdtype = _qwen4_hc_fused_exact_rows(
+                _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, pairs
+            )
+            for mod, fused in pairs:
+                mod._heylook_hc_fused = fused if frows >= 1 else None
+                mod._heylook_hc_fused_rows = frows
+                mod._heylook_hc_fused_dtype = fdtype
+            if frows >= 1:
+                bound = True
+        return bound
+
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         stripped: dict[str, mx.array] = {}
         for key, value in weights.items():
@@ -277,4 +317,6 @@ def load_bundled_qwen4_mtp(
     drafter = Qwen4ExpMTPDraftModel(cfg)
     sanitized = drafter.sanitize(mtp_weights)
     install_model_weights(drafter, mtp_cfg_dict, sanitized, path, lazy=lazy, strict=True)
+    if not lazy:
+        drafter.bind_runtime_optimizations()
     return drafter
