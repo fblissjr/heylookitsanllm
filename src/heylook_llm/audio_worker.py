@@ -48,8 +48,19 @@ _MAX_EARLY_CANCELS = 256
 # Sync socket framing (used inside the worker subprocess)
 # ---------------------------------------------------------------------------
 
-def send_frame_sync(sock: socket.socket, frame_type: int, payload: bytes) -> None:
-    sock.sendall(FRAME_HEADER.pack(frame_type, len(payload)) + payload)
+def send_frame_sync(
+    sock: socket.socket, frame_type: int, payload: bytes, *, timeout_s: float = 30.0
+) -> None:
+    previous = sock.gettimeout()
+    if previous is None or previous > timeout_s:
+        sock.settimeout(timeout_s)
+    try:
+        sock.sendall(FRAME_HEADER.pack(frame_type, len(payload)) + payload)
+    finally:
+        try:
+            sock.settimeout(previous)
+        except OSError:
+            pass
 
 
 # A streamed PCM frame is sent in polled slices so a reader that stops reading
@@ -316,6 +327,16 @@ class AudioWorkerEngine:
                     bucket.discard(ev)
                     if not bucket:
                         self._cancel_events.pop(request_id, None)
+
+    def cancel_all(self) -> int:
+        """Signal every active cancel event (used on worker shutdown)."""
+        count = 0
+        with self._state_lock:
+            for bucket in list(self._cancel_events.values()):
+                for ev in list(bucket):
+                    ev.set()
+                    count += 1
+        return count
 
     def cancel_request(self, request_id: str) -> bool:
         """Out-of-band cancel: never waits for _infer_lock."""
@@ -1147,14 +1168,21 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                 if btype != FRAME_BYTES:
                     send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": "Expected audio bytes frame"})
                     return
-                res = engine._mlx_executor.submit(
-                    engine.transcribe,
-                    request_id=str(req.get("request_id") or ""),
-                    model_id=str(req["model_id"]),
-                    model_path=str(req["model_path"]),
-                    wav_bytes=wav_bytes,
-                    language=req.get("language"),
-                ).result()
+                req_id = str(req.get("request_id") or "")
+                cancel_ev = engine._register_cancel(req_id)
+                try:
+                    if cancel_ev.is_set():
+                        raise InterruptedError(f"Transcribe request {req_id} cancelled before start")
+                    res = engine._mlx_executor.submit(
+                        engine.transcribe,
+                        request_id=req_id,
+                        model_id=str(req["model_id"]),
+                        model_path=str(req["model_path"]),
+                        wav_bytes=wav_bytes,
+                        language=req.get("language"),
+                    ).result()
+                finally:
+                    engine._unregister_cancel(req_id, cancel_ev)
                 send_json_sync(sock, FRAME_DONE, res)
                 return
 
@@ -1165,34 +1193,41 @@ class _AudioRequestHandler(socketserver.BaseRequestHandler):
                     if btype != FRAME_BYTES:
                         send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": "Expected ref_audio bytes frame"})
                         return
-                engine._mlx_executor.submit(
-                    engine.synthesize_to_socket,
-                    sock,
-                    request_id=str(req.get("request_id") or ""),
-                    model_id=str(req["model_id"]),
-                    model_path=str(req["model_path"]),
-                    text=str(req["text"]),
-                    speaker=req.get("speaker"),
-                    ref_audio_path=req.get("ref_audio_path"),
-                    ref_audio_bytes=ref_bytes,
-                    ref_audio_suffix=str(req.get("ref_audio_suffix") or ".wav"),
-                    ref_text=req.get("ref_text"),
-                    instruct=req.get("instruct"),
-                    prosody=req.get("prosody"),
-                    prosody_end=req.get("prosody_end"),
-                    response_format=str(req.get("response_format") or "pcm"),
-                    stream=bool(req.get("stream", True)),
-                    streaming_interval=float(req.get("streaming_interval", 0.16)),
-                    language=req.get("language"),
-                    temperature=req.get("temperature"),
-                    top_k=req.get("top_k"),
-                    top_p=req.get("top_p"),
-                    subtalker_temperature=req.get("subtalker_temperature"),
-                    subtalker_top_k=req.get("subtalker_top_k"),
-                    subtalker_top_p=req.get("subtalker_top_p"),
-                    repetition_penalty=req.get("repetition_penalty"),
-                    seed=req.get("seed"),
-                ).result()
+                req_id = str(req.get("request_id") or "")
+                cancel_ev = engine._register_cancel(req_id)
+                try:
+                    if cancel_ev.is_set():
+                        raise InterruptedError(f"Speech request {req_id} cancelled before start")
+                    engine._mlx_executor.submit(
+                        engine.synthesize_to_socket,
+                        sock,
+                        request_id=req_id,
+                        model_id=str(req["model_id"]),
+                        model_path=str(req["model_path"]),
+                        text=str(req["text"]),
+                        speaker=req.get("speaker"),
+                        ref_audio_path=req.get("ref_audio_path"),
+                        ref_audio_bytes=ref_bytes,
+                        ref_audio_suffix=str(req.get("ref_audio_suffix") or ".wav"),
+                        ref_text=req.get("ref_text"),
+                        instruct=req.get("instruct"),
+                        prosody=req.get("prosody"),
+                        prosody_end=req.get("prosody_end"),
+                        response_format=str(req.get("response_format") or "pcm"),
+                        stream=bool(req.get("stream", True)),
+                        streaming_interval=float(req.get("streaming_interval", 0.16)),
+                        language=req.get("language"),
+                        temperature=req.get("temperature"),
+                        top_k=req.get("top_k"),
+                        top_p=req.get("top_p"),
+                        subtalker_temperature=req.get("subtalker_temperature"),
+                        subtalker_top_k=req.get("subtalker_top_k"),
+                        subtalker_top_p=req.get("subtalker_top_p"),
+                        repetition_penalty=req.get("repetition_penalty"),
+                        seed=req.get("seed"),
+                    ).result()
+                finally:
+                    engine._unregister_cancel(req_id, cancel_ev)
                 return
 
             send_json_sync(sock, FRAME_ERROR, {"status": 400, "detail": f"Unknown audio worker op: {op!r}"})
@@ -1275,6 +1310,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         pass
 
     def _handle_sigterm(signum, frame):
+        engine.cancel_all()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -1300,6 +1336,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 except OSError:
                     pass
                 logging.info("[AUDIO-WORKER] Parent pipe closed (EOF); shutting down.")
+                engine.cancel_all()
                 server.shutdown()
 
             threading.Thread(target=_watch_parent_eof, daemon=True).start()

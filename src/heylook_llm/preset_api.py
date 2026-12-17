@@ -13,7 +13,9 @@ import asyncio
 import base64
 from dataclasses import dataclass, field as dc_field
 import hashlib
+import io
 import logging
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1369,11 +1371,22 @@ async def import_presets(
             status_code=400,
             detail=f"Too many uploaded files (max {MAX_IMPORT_FILES})",
         )
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw) > preset_io.MAX_ZIP_ARCHIVE_BYTES + 1024 * 1024:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Uploaded preset payload exceeds maximum size limit",
+                )
+        except ValueError:
+            pass
 
     conn = _get_db(request)
     records: list[preset_io.PresetRecord] = []
     seen_names: set[str] = set()
     total_bytes = 0
+    total_uncompressed_zip_bytes = 0
 
     for upload in files:
         filename = (upload.filename or "").strip()
@@ -1397,9 +1410,32 @@ async def import_presets(
         total_bytes += len(raw)
         try:
             if lower.endswith(".zip"):
+                import zipfile
+
+                remaining_uncompressed = preset_io.MAX_ZIP_TOTAL_BYTES - total_uncompressed_zip_bytes
+                if remaining_uncompressed <= 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Combined ZIP uncompressed size exceeds limit ({preset_io.MAX_ZIP_TOTAL_BYTES} bytes)",
+                    )
                 parsed = await asyncio.to_thread(
-                    preset_io.parse_presets_zip, raw, archive_name=filename or "upload.zip"
+                    preset_io.parse_presets_zip,
+                    raw,
+                    archive_name=filename or "upload.zip",
+                    max_total_bytes=remaining_uncompressed,
                 )
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        total_uncompressed_zip_bytes += sum(
+                            max(0, int(info.file_size)) for info in zf.infolist()
+                        )
+                except Exception:
+                    total_uncompressed_zip_bytes += len(raw)
+                if total_uncompressed_zip_bytes > preset_io.MAX_ZIP_TOTAL_BYTES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Combined ZIP uncompressed size exceeds limit ({preset_io.MAX_ZIP_TOTAL_BYTES} bytes)",
+                    )
             elif lower.endswith(".json"):
                 parsed = [preset_io.parse_preset_json(raw.decode("utf-8"))]
             else:
@@ -1831,13 +1867,14 @@ async def create_preset_snapshot(
     start_epoch = _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0)
     params = preset.get("params") or {}
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="snap")
+    tmp_path = out_path.with_name(f".{out_path.stem}.{request_id}.tmp.safetensors")
     abort_event = AbortEvent()
     from heylook_llm.streaming_utils import run_on_pinned_worker
 
     def _run_warm():
         try:
             return provider.warm_and_export_prefix_snapshot(
-                out_path,
+                tmp_path,
                 system_prompt=sys_prompt,
                 reasoning_effort=params.get("reasoning_effort"),
                 enable_thinking=params.get("enable_thinking"),
@@ -1849,7 +1886,7 @@ async def create_preset_snapshot(
             if "abort_event" not in str(exc):
                 raise
             return provider.warm_and_export_prefix_snapshot(
-                out_path,
+                tmp_path,
                 system_prompt=sys_prompt,
                 reasoning_effort=params.get("reasoning_effort"),
                 enable_thinking=params.get("enable_thinking"),
@@ -1858,35 +1895,40 @@ async def create_preset_snapshot(
             )
 
     try:
-        with track_request(request_id, abort_event):
-            exported = await run_on_pinned_worker(_run_warm)
-    except ModelBusyError as e:
-        return model_busy_response(e, provider)
-    except GenerationCancelled:
-        raise HTTPException(status_code=499, detail="Prefix snapshot warm cancelled")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except KeyError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        try:
+            with track_request(request_id, abort_event):
+                exported = await run_on_pinned_worker(_run_warm, abort_event=abort_event)
+        except ModelBusyError as e:
+            return model_busy_response(e, provider)
+        except GenerationCancelled:
+            raise HTTPException(status_code=499, detail="Prefix snapshot warm cancelled")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except KeyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
 
-    # Guard warm-vs-delete/update TOCTOU: if the preset or its snapshots were
-    # modified or deleted while warming, unlink the stale artifact and report 409.
-    latest = await db.get_preset(conn, canonical_id)
-    if (
-        latest is None
-        or _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0) != start_epoch
-        or preset_snapshots.prompt_sha256(latest.get("system_prompt") or "") != p_hash
-    ):
-        await asyncio.to_thread(out_path.unlink, missing_ok=True)
-        raise HTTPException(
-            status_code=409,
-            detail="Preset or snapshot was modified or deleted during warmup",
-        )
+        # Guard warm-vs-delete/update TOCTOU: if the preset or its snapshots were
+        # modified or deleted while warming, discard only our temp file and report 409
+        # without clobbering any newer warmup's committed snapshot.
+        latest = await db.get_preset(conn, canonical_id)
+        if (
+            latest is None
+            or _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0) != start_epoch
+            or preset_snapshots.prompt_sha256(latest.get("system_prompt") or "") != p_hash
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Preset or snapshot was modified or deleted during warmup",
+            )
+        if tmp_path.exists():
+            await asyncio.to_thread(os.replace, tmp_path, out_path)
+    finally:
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
 
     return PresetSnapshotInfo(
         preset_id=canonical_id,
         model_id=body.model_id,
-        filename=exported["filename"],
+        filename=out_path.name,
         tokens=int(exported["tokens"]),
         layers=int(exported["layers"]),
         file_bytes=int(exported["file_bytes"]),

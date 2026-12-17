@@ -366,7 +366,22 @@ class ModelRouter:
         del provider
         gc.collect()
         if HAS_MLX and is_mlx_model:
-            mx.clear_cache()
+            # Guard Metal cache clear with the shared MLX generation gate so
+            # tearing down an evicted/idle model cannot clear Metal buffers
+            # while another MLX generation is actively encoding/decoding.
+            try:
+                from heylook_llm.providers.mlx_provider import MLXProvider
+
+                gate = MLXProvider._gen_gate
+            except Exception:
+                gate = None
+            if gate is None:
+                mx.clear_cache()
+            elif gate.try_acquire():
+                try:
+                    mx.clear_cache()
+                finally:
+                    gate.release()
 
     def _is_generating(self, model_id: str) -> bool:
         """Is this model in the middle of a generation right now?

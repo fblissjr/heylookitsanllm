@@ -101,7 +101,9 @@ def prepare_video_inputs(
         prepared: list[PreparedVideo] = []
         total_clip_bytes = 0
         total_frame_pixels = 0
-        from ...utils import MAX_REQUEST_DECODED_PIXELS
+        from ...utils import MAX_REQUEST_DECODED_PIXELS, PixelBudget
+
+        frame_pixel_budget = PixelBudget(MAX_REQUEST_DECODED_PIXELS)
 
         for idx, vp in enumerate(video_parts):
             fps = getattr(vp, "fps", None)
@@ -112,7 +114,12 @@ def prepare_video_inputs(
 
             if frames:
                 try:
-                    pil_frames = batch_vision_processor.load_images_parallel(list(frames))
+                    try:
+                        pil_frames = batch_vision_processor.load_images_parallel(
+                            list(frames), pixel_budget=frame_pixel_budget
+                        )
+                    except TypeError:
+                        pil_frames = batch_vision_processor.load_images_parallel(list(frames))
                     total_frame_pixels += sum(im.width * im.height for im in pil_frames)
                     if total_frame_pixels > MAX_REQUEST_DECODED_PIXELS:
                         raise ValueError(

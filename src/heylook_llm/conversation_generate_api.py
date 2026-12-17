@@ -209,14 +209,16 @@ async def _pump(conv_id: str, run: _Run, agen, *, release=None) -> None:
             })
             run.queue.put_nowait(f"event: error\ndata: {payload}\n\n")
     finally:
-        with anyio.CancelScope(shield=True):
-            try:
-                await agen.aclose()
-            except Exception:
-                logger.warning(f"[CONV-GEN {conv_id[:8]}] generator close failed", exc_info=True)
-        run.queue.put_nowait(None)  # sentinel: end of stream for any subscriber
-        if release is not None:
-            release("run finished")
+        try:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await agen.aclose()
+                except Exception:
+                    logger.warning(f"[CONV-GEN {conv_id[:8]}] generator close failed", exc_info=True)
+        finally:
+            run.queue.put_nowait(None)  # sentinel: end of stream for any subscriber
+            if release is not None:
+                release("run finished")
 
 
 async def _subscribe(run: _Run):

@@ -384,21 +384,51 @@ class CoreAIRouter:
             self._stop_detached(*stale)
             raise AudioWorkerError(503, "Timed out waiting for CoreAI ANE worker subprocess to start")
 
-    def _start_counted(self, model_id: str, model_path: str, request_id: str) -> str:
+    def _start_counted(
+        self,
+        model_id: str,
+        model_path: str,
+        request_id: str,
+        abort_box: Optional[dict[str, bool]] = None,
+    ) -> str:
         """Start the worker if needed and count one request against it, atomically.
 
         Counting under `_spawn_lock` closes the window between getting the URL
         and being counted, in which a restart for another model would kill the
-        request without waiting for it.
+        request without waiting for it. ``abort_box`` (guarded by
+        ``_inflight_lock``) closes the ``CancelledError`` window around
+        ``asyncio.to_thread(_start_counted, ...)`` so a cancelled coroutine can
+        never leak ``_requests_active[model_id]``.
         """
         with self._spawn_lock:
             base_url = self._ensure_worker_started(model_id, model_path)
             with self._inflight_lock:
-                if request_id in self._cancelled_requests:
+                if (
+                    (abort_box is not None and abort_box.get("cancelled"))
+                    or request_id in self._cancelled_requests
+                ):
                     self._cancelled_requests.pop(request_id, None)
                     raise AudioWorkerError(499, f"CoreAI request {request_id} cancelled")
                 self._requests_active[model_id] = self._requests_active.get(model_id, 0) + 1
+                if abort_box is not None:
+                    abort_box["counted"] = True
             return base_url
+
+    def _release_counted(
+        self, model_id: str, request_id: str, abort_box: dict[str, bool]
+    ) -> None:
+        """Mark ``abort_box`` cancelled and uncount if ``_start_counted`` counted it."""
+        with self._inflight_cv:
+            abort_box["cancelled"] = True
+            if abort_box.get("counted"):
+                abort_box["counted"] = False
+                cur = self._requests_active.get(model_id, 1) - 1
+                if cur <= 0:
+                    self._requests_active.pop(model_id, None)
+                else:
+                    self._requests_active[model_id] = cur
+            self._cancelled_requests.pop(request_id, None)
+            self._inflight_cv.notify_all()
 
     def _uncount(self, model_id: str, request_id: str) -> None:
         with self._inflight_cv:
@@ -638,11 +668,14 @@ class CoreAIRouter:
         # Counted like a request (`_start_counted`), so a restart to add another
         # model waits for this load and its warm-up instead of killing them.
         load_id = f"load:{model_id}:{time.monotonic_ns()}"
-        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, load_id)
+        abort_box = {"cancelled": False, "counted": False}
         try:
+            base_url = await asyncio.to_thread(
+                self._start_counted, model_id, model_path, load_id, abort_box
+            )
             return await self._load_on(base_url, model_id=model_id, kind=kind, warm=warm)
         finally:
-            self._uncount(model_id, load_id)
+            self._release_counted(model_id, load_id, abort_box)
 
     async def _load_on(
         self, base_url: str, *, model_id: str, kind: str, warm: bool
@@ -715,10 +748,13 @@ class CoreAIRouter:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         """Forward ``POST /v1/embeddings`` to the non-evicting CoreAI ANE worker."""
-        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
-        with self._lock:
-            worker_proc = self._proc
+        abort_box = {"cancelled": False, "counted": False}
         try:
+            base_url = await asyncio.to_thread(
+                self._start_counted, model_id, model_path, request_id, abort_box
+            )
+            with self._lock:
+                worker_proc = self._proc
             resp = await asyncio.to_thread(
                 self._http_json,
                 "POST",
@@ -731,7 +767,7 @@ class CoreAIRouter:
                 if self._proc is worker_proc and self._proc is not None and self._proc.poll() is None:
                     self._loaded_models[model_id] = {"kind": "embedding", "compute": "ane"}
         finally:
-            self._uncount(model_id, request_id)
+            self._release_counted(model_id, request_id, abort_box)
 
         return resp
 
@@ -811,12 +847,15 @@ class CoreAIRouter:
         wav_bytes: bytes,
         language: Optional[str] = None,
     ) -> dict[str, Any]:
-        base_url = await asyncio.to_thread(self._start_counted, model_id, model_path, request_id)
-        with self._lock:
-            worker_proc = self._proc
+        abort_box = {"cancelled": False, "counted": False}
         t0 = time.perf_counter()
         pid: Optional[int] = None
         try:
+            base_url = await asyncio.to_thread(
+                self._start_counted, model_id, model_path, request_id, abort_box
+            )
+            with self._lock:
+                worker_proc = self._proc
             payload = {
                 "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
                 "language_hint": language or "en",
@@ -836,7 +875,7 @@ class CoreAIRouter:
                     self._loaded_models[model_id] = {"kind": "stt", "compute": "ane"}
                     pid = self._proc.pid
         finally:
-            self._uncount(model_id, request_id)
+            self._release_counted(model_id, request_id, abort_box)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         duration_s = float(resp.get("duration_seconds") or _wav_duration_seconds(wav_bytes))

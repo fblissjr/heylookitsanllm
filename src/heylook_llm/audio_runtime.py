@@ -232,6 +232,7 @@ def bind_parakeet_runtime(model: Any) -> dict[str, Any]:
     try:
         dec_pred = model.decoder.prediction
         joint = model.joint
+        blank_id = int(model.blank_id)
         if (
             isinstance(dec_pred, dict)
             and "embed" in dec_pred
@@ -247,7 +248,7 @@ def bind_parakeet_runtime(model: Any) -> dict[str, Any]:
                 enc_dtype: Any,
             ) -> tuple[Any, Any, Any]:
                 embedded = dec_pred["embed"](current_token)
-                blank_mask = mx.expand_dims(current_token == model.blank_id, axis=-1)
+                blank_mask = mx.expand_dims(current_token == blank_id, axis=-1)
                 embedded = mx.where(blank_mask, mx.zeros_like(embedded), embedded)
                 dec_out, (h_out, c_out) = dec_pred["dec_rnn"](embedded, (hidden, cell))
                 dec_out = dec_out.astype(enc_dtype)
@@ -260,8 +261,8 @@ def bind_parakeet_runtime(model: Any) -> dict[str, Any]:
                 x = mx.expand_dims(enc_proj_t, 2) + mx.expand_dims(pred_proj, 1)
                 for layer in joint.joint_net:
                     x = layer(x)
-                pred_token = mx.argmax(x[0, 0, :, : model.blank_id + 1]).astype(mx.int32)
-                decision = mx.argmax(x[0, 0, :, model.blank_id + 1 :]).astype(mx.int32)
+                pred_token = mx.argmax(x[0, 0, :, : blank_id + 1]).astype(mx.int32)
+                decision = mx.argmax(x[0, 0, :, blank_id + 1 :]).astype(mx.int32)
                 return pred_token, decision
 
             compiled_joint = mx.compile(_joint_step)

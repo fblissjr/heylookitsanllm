@@ -453,6 +453,8 @@ def _is_trusted_proxy_peer(scope: dict[str, Any], *, allow_private_default: bool
         ip = ipaddress.ip_address(peer)
     except ValueError:
         return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback:
         return True
     configured = _configured_trusted_proxies(scope)
@@ -979,6 +981,7 @@ class AccessGateMiddleware:
                     extra_headers=[(b"retry-after", str(retry_after).encode("ascii"))],
                 )
 
+        failed_api_cred = False
         # 1. x-api-key: <key> (Anthropic SDK default)
         if api_key_hdr is not None:
             candidate = api_key_hdr.strip()
@@ -988,6 +991,7 @@ class AccessGateMiddleware:
                 return await self.app(scope, receive, send_out)
             if candidate:
                 failure_reason = "invalid_api_key"
+                failed_api_cred = True
 
         # 2. Authorization: Bearer <key> (OpenAI discovery & Anthropic auth_token)
         if auth_hdr is not None:
@@ -999,10 +1003,11 @@ class AccessGateMiddleware:
                         get_api_key_rate_limiter().record_success(throttle_key)
                     return await self.app(scope, receive, send_out)
                 failure_reason = "invalid_bearer_token"
+                failed_api_cred = True
             elif auth_hdr.strip():
                 failure_reason = "unsupported_authorization_scheme"
 
-        if throttle_key is not None and failure_reason in ("invalid_api_key", "invalid_bearer_token"):
+        if throttle_key is not None and failed_api_cred:
             get_api_key_rate_limiter().record_failure(throttle_key)
 
         # 3. Session cookie (web UI)

@@ -1457,16 +1457,22 @@ class PrefixCacheStore:
                 return False
         if self.memory_reserve_bytes > 0:
             headroom = self._headroom_fn()
-            if headroom is not None and headroom - needed_bytes < self.memory_reserve_bytes:
-                deficit = self.memory_reserve_bytes - (headroom - needed_bytes)
-                freed = 0
-                while self._entries and freed < deficit:
-                    before_total = self._total_bytes
+            if headroom is not None:
+                baseline_total = self._total_bytes
+
+                def _net_delta() -> int:
+                    if candidate_entry is not None:
+                        return (
+                            _compute_entries_bytes([*self._entries.values(), candidate_entry])
+                            - baseline_total
+                        )
+                    return (self._total_bytes - baseline_total) + needed_bytes
+
+                while self._entries and headroom - _net_delta() < self.memory_reserve_bytes:
                     oldest_key, _ = next(iter(self._entries.items()))
                     self._evict_key_locked(oldest_key)
                     self.memory_evictions += 1
-                    freed += max(0, before_total - self._total_bytes)
-                if freed < deficit:
+                if headroom - _net_delta() < self.memory_reserve_bytes:
                     return False
         return True
 

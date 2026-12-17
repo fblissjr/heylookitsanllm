@@ -181,14 +181,14 @@ async def lifespan(app: FastAPI):
     try:
         audio_router = getattr(app.state, "audio_router", None)
         if audio_router is not None:
-            audio_router.shutdown()
+            await asyncio.to_thread(audio_router.shutdown)
     except Exception:
         logging.error("Error shutting down audio worker at shutdown", exc_info=True)
 
     try:
         coreai_router = getattr(app.state, "coreai_router", None)
         if coreai_router is not None:
-            coreai_router.shutdown()
+            await asyncio.to_thread(coreai_router.shutdown)
     except Exception:
         logging.error("Error shutting down CoreAI worker at shutdown", exc_info=True)
 

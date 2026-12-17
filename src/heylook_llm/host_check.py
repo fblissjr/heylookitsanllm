@@ -39,7 +39,7 @@ def host_only(value: str) -> str:
         end = v.find("]")
         if end > 1:
             rest = v[end + 1:]
-            if rest == "" or (rest.startswith(":") and rest[1:].isdigit()):
+            if rest == "" or (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
                 return v[1:end]
         return v
     if v.count(":") == 1:

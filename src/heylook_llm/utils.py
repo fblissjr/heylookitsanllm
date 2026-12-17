@@ -4,6 +4,7 @@ import io
 import ipaddress
 import logging
 import socket
+import threading
 import urllib.parse
 import requests
 import requests.adapters
@@ -310,7 +311,33 @@ def inline_remote_media_data_url(
     return f"data:{media_type or default_media_type};base64,{b64}", raw_len
 
 
-def _open_bounded_rgb_image(raw_bytes: bytes) -> Image.Image:
+class PixelBudget:
+    """Thread-safe cumulative decoded pixel budget checked before RGB expansion."""
+
+    def __init__(self, limit: int = MAX_REQUEST_DECODED_PIXELS):
+        self.limit = int(limit)
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def reserve(self, pixels: int) -> None:
+        with self._lock:
+            new_total = self._used + int(pixels)
+            if new_total > self.limit:
+                raise ValueError(
+                    f"Total decoded image pixels ({new_total:,}) exceeds request limit "
+                    f"({self.limit:,})"
+                )
+            self._used = new_total
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+
+def _open_bounded_rgb_image(
+    raw_bytes: bytes, *, pixel_budget: Optional[PixelBudget] = None
+) -> Image.Image:
     """Open image bytes with a pixel-count ceiling before full RGB expansion."""
     img = Image.open(io.BytesIO(raw_bytes))
     pixels = int(img.width) * int(img.height)
@@ -319,10 +346,14 @@ def _open_bounded_rgb_image(raw_bytes: bytes) -> Image.Image:
             f"Image resolution {img.width}x{img.height} ({pixels:,} pixels) "
             f"exceeds maximum limit ({MAX_IMAGE_PIXELS:,} pixels)"
         )
+    if pixel_budget is not None:
+        pixel_budget.reserve(pixels)
     return img.convert("RGB")
 
 
-def load_image(source_str: str) -> Image.Image:
+def load_image(
+    source_str: str, *, pixel_budget: Optional[PixelBudget] = None
+) -> Image.Image:
     """Load an image from a data URL or an http(s) URL.
 
     A local file path is refused (owner decision 2026-09-24): any LAN client
@@ -351,7 +382,7 @@ def load_image(source_str: str) -> Image.Image:
             raise ValueError(
                 f"Base64 image exceeds {MAX_BASE64_IMAGE_BYTES // (1024 * 1024)} MiB limit"
             )
-        image = _open_bounded_rgb_image(raw_bytes)
+        image = _open_bounded_rgb_image(raw_bytes, pixel_budget=pixel_budget)
         logging.info(f"[IMAGE LOAD] Base64 image loaded | Size: {image.size} | "
                      f"Base64: {_format_bytes(len(raw_bytes))} | "
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms")
@@ -359,7 +390,7 @@ def load_image(source_str: str) -> Image.Image:
     if source_str.startswith(("http://", "https://")):
         raw_bytes = _download_remote_image_bytes(source_str)
         content_size = len(raw_bytes)
-        image = _open_bounded_rgb_image(raw_bytes)
+        image = _open_bounded_rgb_image(raw_bytes, pixel_budget=pixel_budget)
         logging.info(f"[IMAGE LOAD] URL image loaded | Size: {image.size} | "
                      f"Download: {_format_bytes(content_size)} | "
                      f"Load time: {(time.time() - start_time)*1000:.1f}ms | "

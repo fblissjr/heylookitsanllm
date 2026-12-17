@@ -1821,8 +1821,11 @@ def selective_safetensors_load_scope(
 
     with _MX_LOAD_PATCH_LOCK:
         orig_mx_load = mx.load
+        owner_tid = threading.get_ident()
 
         def _filtered_mx_load(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if threading.get_ident() != owner_tid:
+                return orig_mx_load(file, *args, **kwargs)
             file_str = str(file)
             if file_str.endswith(".safetensors"):
                 resolved = Path(file_str).expanduser().resolve()

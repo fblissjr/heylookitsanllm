@@ -195,13 +195,35 @@ def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
             self.vision_tower = SimpleNamespace(patch_embedder=_Gemma4PatchEmbedder())
             self.config = SimpleNamespace(model_type="gemma4")
 
-    # 2. Qwen 3.5 verify binder
+    # 2. Qwen 3.5 verify binder (satisfies _qwen3_5_lm_looks_compatible)
+    class _Qwen35SelfAttn:
+        q_proj = staticmethod(lambda x: x)
+        k_proj = staticmethod(lambda x: x)
+        v_proj = staticmethod(lambda x: x)
+        o_proj = staticmethod(lambda x: x)
+        _prepare_projected_qkv = staticmethod(lambda x: x)
+        scale = 1.0
+        rotary_emb = staticmethod(lambda x: x)
+
+    class _Qwen35Layer:
+        is_linear = False
+        input_layernorm = staticmethod(lambda x: x)
+        post_attention_layernorm = staticmethod(lambda x: x)
+        mlp = staticmethod(lambda x: x)
+        self_attn = _Qwen35SelfAttn()
+
     class _Qwen35LM:
         __module__ = "mlx_vlm.models.qwen3_5.language"
 
         def __init__(self):
             self.args = SimpleNamespace(tie_word_embeddings=True)
-            self.model = SimpleNamespace(layers=[], fa_idx=0, norm=lambda x: x)
+            self.model = SimpleNamespace(
+                layers=[_Qwen35Layer()],
+                fa_idx=0,
+                ssm_idx=0,
+                embed_tokens=lambda x: x,
+                norm=lambda x: x,
+            )
 
         def speculative_verify_hidden(self, inputs, cache):
             return inputs, {}, None
@@ -237,12 +259,48 @@ def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
         assert tm_ref() is None, "Gemma4 text_model leaked via reference cycle with gc disabled"
         assert emb_ref() is None, "Gemma4 patch_embedder leaked via reference cycle with gc disabled"
 
-        # Qwen 3.5 (only if mlx_vlm.models.qwen3_5.language has verifier symbols)
+        # Qwen 3.5 verify binder
         qwen_lm = _Qwen35LM()
         qwen_ref = weakref.ref(qwen_lm)
-        qwen3_5_runtime._bind_qwen3_5_verify(qwen_lm)
+        assert qwen3_5_runtime._bind_qwen3_5_verify(qwen_lm) is True
         del qwen_lm
         assert qwen_ref() is None, "Qwen3.5 LM leaked via reference cycle with gc disabled"
+
+        # Parakeet runtime binder (no strong reference to model in _pred_step/_joint_step closures)
+        from heylook_llm import audio_runtime
+
+        class ParakeetTDT:
+            def __init__(self):
+                self.encoder = SimpleNamespace(layers=[])
+                self.decoder = SimpleNamespace(
+                    prediction={
+                        "embed": lambda x: x,
+                        "dec_rnn": lambda e, s: (e, s),
+                    }
+                )
+                self.joint = SimpleNamespace(
+                    enc=lambda x: x,
+                    pred=lambda x: x,
+                    joint_net=[],
+                )
+                self.blank_id = 0
+                self.durations = [0, 1]
+                self.encoder_config = SimpleNamespace(subsampling_factor=1)
+                self.preprocessor_config = SimpleNamespace(sample_rate=16000, hop_length=160)
+                self.vocabulary = []
+
+            def parameters(self):
+                return {}
+
+            def update(self, params):
+                pass
+
+        pk = ParakeetTDT()
+        pk_ref = weakref.ref(pk)
+        pk_res = audio_runtime.bind_parakeet_runtime(pk)
+        assert pk_res.get("tdt_fast_decode") is True or pk_res.get("applied") is False
+        del pk
+        assert pk_ref() is None, "ParakeetTDT leaked via bind_parakeet_runtime cycle with gc disabled"
 
         # PrefixCacheStore + install_rank0_apc_sync
         store = PrefixCacheStore(memory_max_bytes=1024 * 1024, max_entries=4)

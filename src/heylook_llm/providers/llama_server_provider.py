@@ -1885,27 +1885,72 @@ class LlamaServerProvider(BaseProvider):
         content = out.get("content")
         if isinstance(content, list):
             for part in content:
-                if not isinstance(part, dict) or part.get("type") != "image_url":
+                if not isinstance(part, dict):
                     continue
-                img_obj = part.get("image_url")
-                url = img_obj.get("url") if isinstance(img_obj, dict) else None
-                if not isinstance(url, str):
-                    continue
-                if url.startswith(("http://", "https://")):
-                    from ..utils import inline_remote_media_data_url
+                ptype = part.get("type")
+                if ptype == "image_url":
+                    img_obj = part.get("image_url")
+                    url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                    if not isinstance(url, str):
+                        continue
+                    if url.startswith(("http://", "https://")):
+                        from ..utils import inline_remote_media_data_url
 
-                    try:
-                        data_url, _ = inline_remote_media_data_url(url, label="image")
-                    except Exception as exc:
+                        try:
+                            data_url, _ = inline_remote_media_data_url(url, label="image")
+                        except Exception as exc:
+                            raise InvalidGenerationRequest(
+                                f"Failed to fetch remote image URL: {exc}"
+                            ) from exc
+                        img_obj["url"] = data_url
+                    elif not url.startswith("data:"):
                         raise InvalidGenerationRequest(
-                            f"Failed to fetch remote image URL: {exc}"
-                        ) from exc
-                    img_obj["url"] = data_url
-                elif not url.startswith("data:"):
-                    raise InvalidGenerationRequest(
-                        "Local file paths are not accepted for image_url; "
-                        "send a data: URI or http(s) URL"
-                    )
+                            "Local file paths are not accepted for image_url; "
+                            "send a data: URI or http(s) URL"
+                        )
+                elif ptype == "input_audio":
+                    audio_obj = part.get("input_audio")
+                    if not isinstance(audio_obj, dict):
+                        continue
+                    audio_url = audio_obj.get("url")
+                    audio_data = audio_obj.get("data")
+                    if isinstance(audio_url, str) and audio_url.strip():
+                        if audio_url.startswith(("http://", "https://")):
+                            from ..utils import resolve_remote_media_to_base64
+
+                            try:
+                                b64_data, _, _ = resolve_remote_media_to_base64(
+                                    audio_url, label="audio"
+                                )
+                            except Exception as exc:
+                                raise InvalidGenerationRequest(
+                                    f"Failed to fetch remote input_audio URL: {exc}"
+                                ) from exc
+                            audio_obj["data"] = b64_data
+                            audio_obj.pop("url", None)
+                        else:
+                            raise InvalidGenerationRequest(
+                                "Local file paths are not accepted for input_audio; "
+                                "send base64 data or an http(s) URL"
+                            )
+                    elif isinstance(audio_data, str) and audio_data.startswith(("http://", "https://", "file://", "/", "~")):
+                        if audio_data.startswith(("http://", "https://")):
+                            from ..utils import resolve_remote_media_to_base64
+
+                            try:
+                                b64_data, _, _ = resolve_remote_media_to_base64(
+                                    audio_data, label="audio"
+                                )
+                            except Exception as exc:
+                                raise InvalidGenerationRequest(
+                                    f"Failed to fetch remote input_audio URL: {exc}"
+                                ) from exc
+                            audio_obj["data"] = b64_data
+                        else:
+                            raise InvalidGenerationRequest(
+                                "Local file paths are not accepted for input_audio; "
+                                "send base64 data or an http(s) URL"
+                            )
         return out
 
     def _vendor_defaults(self) -> Dict:
@@ -2284,31 +2329,33 @@ class LlamaServerProvider(BaseProvider):
         rung, the same chat_template_kwargs and the same continuation
         resolution). No slot is taken: /apply-template is a template call,
         not a task, so it neither queues behind nor blocks a generation."""
-        if self._base_url is None:
-            raise GenerationFailed(f"Model '{self.model_id}' is not loaded")
-        payload = self._build_payload(request)
-        self._continuation_echo_chars(request, payload)  # validates + normalizes
-        body = {k: payload[k] for k in ("messages", "chat_template_kwargs") if k in payload}
-        http_request = urllib.request.Request(
-            self._base_url + "/apply-template",
-            data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(http_request, timeout=30) as resp:
-                rendered = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            detail = self._error_detail(e)
-            if e.code == 400:
-                raise InvalidGenerationRequest(detail)
-            raise GenerationFailed(detail)
-        except (urllib.error.URLError, OSError) as e:
-            raise GenerationFailed(f"llama-server for '{self.model_id}' unreachable: {e}")
-        prompt = rendered.get("prompt") if isinstance(rendered, dict) else None
-        if not isinstance(prompt, str):
-            raise GenerationFailed("llama-server /apply-template returned no prompt")
-        return prompt
+        with self.acquire_lease():
+            base_url = self._base_url
+            if base_url is None:
+                raise GenerationFailed(f"Model '{self.model_id}' is not loaded")
+            payload = self._build_payload(request)
+            self._continuation_echo_chars(request, payload)  # validates + normalizes
+            body = {k: payload[k] for k in ("messages", "chat_template_kwargs") if k in payload}
+            http_request = urllib.request.Request(
+                base_url + "/apply-template",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(http_request, timeout=30) as resp:
+                    rendered = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                detail = self._error_detail(e)
+                if e.code == 400:
+                    raise InvalidGenerationRequest(detail)
+                raise GenerationFailed(detail)
+            except (urllib.error.URLError, OSError) as e:
+                raise GenerationFailed(f"llama-server for '{self.model_id}' unreachable: {e}")
+            prompt = rendered.get("prompt") if isinstance(rendered, dict) else None
+            if not isinstance(prompt, str):
+                raise GenerationFailed("llama-server /apply-template returned no prompt")
+            return prompt
 
     def _open_cancellable_stream(self, url: str, body: bytes, timeout: float, abort_event):
         """Open a streaming POST to llama-server with cooperative socket abort."""
@@ -2341,23 +2388,30 @@ class LlamaServerProvider(BaseProvider):
 
         # Connect eagerly so conn.sock is non-None before sending request bytes;
         # then re-check cancel_lock so an abort racing with connect() cannot miss.
-        conn.connect()
-        with cancel_lock:
-            if cancelled["flag"] or (abort_event is not None and abort_event.is_set()):
-                close_socket_safely(conn)
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                return None, None
+        try:
+            conn.connect()
+            with cancel_lock:
+                if cancelled["flag"] or (abort_event is not None and abort_event.is_set()):
+                    close_socket_safely(conn)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return None, None
 
-        conn.request(
-            "POST",
-            path,
-            body=body,
-            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
-        )
-        resp = conn.getresponse()
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            )
+            resp = conn.getresponse()
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
         if resp.status >= 400:
             raw = resp.read()
             try:

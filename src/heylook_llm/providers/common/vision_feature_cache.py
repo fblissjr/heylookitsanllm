@@ -23,6 +23,7 @@ Thread-safe via lock for concurrent request handling.
 import hashlib
 import inspect
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -45,7 +46,7 @@ def default_vision_cache_max_bytes(working_set_bytes: Optional[int] = None) -> i
     if raw is not None:
         try:
             gb = float(raw)
-            if gb > 0:
+            if math.isfinite(gb) and gb > 0:
                 return int(gb * (1 << 30))
         except ValueError:
             pass

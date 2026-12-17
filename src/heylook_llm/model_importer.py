@@ -167,7 +167,11 @@ class ModelImporter:
             for key in ("model_path", "id"):
                 if key in data or key in unset:
                     raise ValueError(f"`{key}` is not settable here: the folder is the model")
-            from heylook_llm.config import FILE_ONLY_FIELDS, PROVIDER_CONFIG_CLASSES
+            from heylook_llm.config import (
+                CHAT_TEMPLATE_SOURCE_KEYWORDS,
+                FILE_ONLY_FIELDS,
+                PROVIDER_CONFIG_CLASSES,
+            )
 
             fields = PROVIDER_CONFIG_CLASSES[entry["provider"]].model_fields
             if unknown := sorted(set(unset) - set(fields)):
@@ -182,6 +186,15 @@ class ModelImporter:
                 )
                 for k in stripped_data:
                     data.pop(k, None)
+            cts = data.get("chat_template_source")
+            if isinstance(cts, str) and cts not in CHAT_TEMPLATE_SOURCE_KEYWORDS:
+                logging.warning(
+                    "[scan] %s: ignoring non-keyword chat_template_source %r in model sidecar "
+                    "(configure filesystem paths in heylook.toml instead)",
+                    f,
+                    cts,
+                )
+                data.pop("chat_template_source", None)
             stripped_unset = sorted(FILE_ONLY_FIELDS & set(unset))
             if stripped_unset:
                 logging.warning(

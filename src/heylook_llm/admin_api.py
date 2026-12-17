@@ -649,7 +649,7 @@ def delete_chat_template(model_id: str, request: Request):
     ),
     response_model=PrefixSnapshotExportResponse,
 )
-def export_prefix_snapshot(
+async def export_prefix_snapshot(
     model_id: str,
     request: Request,
     body: PrefixSnapshotExportRequest = Body(default_factory=PrefixSnapshotExportRequest),
@@ -675,6 +675,16 @@ def export_prefix_snapshot(
             status_code=400,
             detail="Prefix snapshots are not supported on diffusion checkpoints",
         )
+    from .busy_response import model_busy_response
+    from .providers.base import GenerationFailed
+    from .providers.common.generation_gate import ModelBusyError
+    from .streaming_utils import run_on_pinned_worker
+
+    try:
+        if hasattr(provider, "check_capacity"):
+            provider.check_capacity()
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
 
     filename = body.filename.strip()
     if (
@@ -712,7 +722,11 @@ def export_prefix_snapshot(
             )
 
     try:
-        exported = provider.export_prefix_snapshot(out_path)
+        exported = await run_on_pinned_worker(lambda: provider.export_prefix_snapshot(out_path))
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
+    except GenerationFailed as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except KeyError:
         raise HTTPException(
             status_code=409,
