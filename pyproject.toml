@@ -21,7 +21,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
 ]
 
-# Current as of 2026-08-18. A floor is the version this repo actually resolves
+# Current as of 2026-12-16. A floor is the version this repo actually resolves
 # and runs its suite against, not the oldest one that might work -- an ancient
 # floor lets a fresh resolve elsewhere pick something never tested here. uv.lock
 # pins the exact versions. The MLX stack is darwin-only -- the sys_platform
@@ -31,9 +31,9 @@ dependencies = [
     "mlx>=0.32.5; sys_platform == 'darwin'",
     "mlx-metal>=0.32.5; sys_platform == 'darwin'",
     "mlx-vlm>=0.8.5; sys_platform == 'darwin'",
-    "mlx-audio>=0.6.9; sys_platform == 'darwin'",
-    "python-multipart>=0.0.20",
-    "transformers>=5.15.0",    # Floor only; the real constraint is the [tool.uv] override below
+    "mlx-audio>=0.6.12; sys_platform == 'darwin'",
+    "python-multipart>=0.0.34",
+    "transformers>=5.27.1",    # Floor only; the real constraint is the [tool.uv] override below
     # REQUIRED, and deliberately NOT derivable from the declared dep graph -- do
     # not "clean this up" because `uv tree` shows nothing depending on it
     # (checked 2026-08-18, ~505MB of venv, tempting to cut for exactly that
@@ -45,35 +45,35 @@ dependencies = [
     # Verify by TRACING the import (a meta_path hook on "torch"), never by
     # reading dependency metadata. Also needed by four mlx-vlm per-model modules
     # (falcon_ocr, lfm2_vl, glm_ocr, sam3d_body).
-    "torch>=2.13.0",
+    "torch>=2.15.0",
     # Web framework + server
-    "fastapi>=0.141.1",
-    "uvicorn>=0.52.3",
+    "fastapi>=0.168.1",
+    "uvicorn>=0.58.0",
     "httptools>=0.9.0",        # Fast C HTTP parser (without uvicorn[standard]'s watchfiles/dotenv/websockets)
-    "pydantic>=2.13.4",
+    "pydantic>=2.14.4",
     # Data + serialization
     "tomli-w>=1.2.0",          # Authoritative for models.toml WRITES (values/layout/order)
-    "tomlkit>=0.15.1",         # STRICTLY read-only: comment extraction for toml_comments
-    "numpy>=2.5.2",
+    "tomlkit>=0.15.3",         # STRICTLY read-only: comment extraction for toml_comments
+    "numpy>=2.5.5",
     # Images / IO / system
-    "Pillow>=12.3.0",
+    "Pillow>=13.0.0",
     "requests>=2.34.2",        # utils.load_image URL fetch
     "psutil>=7.2.2",           # System metrics (RAM, CPU)
     # Performance. Guarded imports, folded into core so `uv sync` gives a fast
     # server. xxhash + PyTurboJPEG were dropped 2026-08-18: both were imported
     # only to flip a status flag (no hash call, no decode call anywhere), and
     # PyTurboJPEG additionally wanted a system libjpeg-turbo it never used.
-    "uvloop>=0.22.1; sys_platform != 'win32'",   # Unix-only; excluded on Windows
+    "uvloop>=0.24.0; sys_platform != 'win32'",   # Unix-only; excluded on Windows
 ]
 
 # Dev tooling. Installed by default on `uv sync` (skip with --no-dev); not
 # part of a PyPI install.
 [dependency-groups]
 dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
-    "httpx>=0.28.1",       # TestClient / API contract tests
-    "pyyaml>=6.0.3",       # scripts/export_openapi.py --yaml
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "httpx>=0.29.0",       # TestClient / API contract tests
+    "pyyaml>=6.0.5",       # scripts/export_openapi.py --yaml
 ]
 # No build/twine: `uv build` and `uv publish` cover both, and this repo is
 # uv-only (dropped 2026-08-18 -- nothing referenced them).
@@ -105,7 +105,7 @@ version = { attr = "heylook_llm.__version__" }
 [tool.uv]
 # Replaces every transformers constraint in the graph (strips the upper bounds
 # mlx-vlm pins). Keep equal to the [project.dependencies] floor.
-override-dependencies = ["transformers>=5.15.0"]
+override-dependencies = ["transformers>=5.27.1"]
 # Packages never installed even when pulled transitively by upstream deps
 # (any future eager import fails loudly at test/import time):
 exclude-dependencies = [
