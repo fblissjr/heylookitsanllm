@@ -24,8 +24,31 @@ Design invariants:
 
 from __future__ import annotations
 
+from enum import Enum
+import logging
 import re
 from typing import Any, List, Optional
+
+
+class ThinkingState(str, Enum):
+    """Explicit terminal state machine for thinking-budget enforcement."""
+
+    BEFORE_THINK = "before_think"
+    AWAITING_CHANNEL = "awaiting_channel"
+    IN_THINK = "in_thinking"
+    CLOSING = "closing"
+    DONE = "done"
+
+
+def _encode_single_token(tokenizer: Any, token_text: str) -> Optional[int]:
+    """Return the single token ID for ``token_text``, or None if it splits into != 1 token."""
+    try:
+        ids = tokenizer.encode(token_text, add_special_tokens=False)
+    except Exception:
+        return None
+    if isinstance(ids, (list, tuple)) and len(ids) == 1:
+        return int(ids[0])
+    return None
 
 GRACEFUL_MIN_BUDGET = 32
 GRACEFUL_START_RATIO = 0.85
@@ -338,33 +361,99 @@ class GracefulThinkingBudgetCriteria:
         self.loop_triggered: bool = False
         self.loop_trigger_token: Optional[int] = None
 
-        self.thinking_end_token_id = tokenizer.encode(
-            thinking_end_token, add_special_tokens=False
-        )[-1]
-        self.thinking_start_token_id = (
-            tokenizer.encode(thinking_start_token, add_special_tokens=False)[-1]
+        self.thinking_end_token_id: Optional[int] = _encode_single_token(
+            tokenizer, thinking_end_token
+        )
+        self.thinking_start_token_id: Optional[int] = (
+            _encode_single_token(tokenizer, thinking_start_token)
             if thinking_start_token is not None
             else None
         )
+        self._requires_thought_channel: bool = thinking_start_token == "<|channel>"
+        self.disabled: bool = False
 
         self._forced_sequence: List[int] = []
-        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
-        self._newline_token_id: Optional[int] = (
-            int(newline_ids[-1]) if newline_ids else None
-        )
-        if self._newline_token_id is not None:
-            self._forced_sequence.append(self._newline_token_id)
-        self._forced_sequence.append(int(self.thinking_end_token_id))
+        self._newline_token_id: Optional[int] = None
         self._forced_index = 0
-
-        self.in_thinking = self.enable_thinking and self.prompt_preopens_thinking
         self.thinking_token_count = 0
-        self.budget_exceeded = False
         self.forced_token_id: Optional[int] = None
 
         decode_fn = getattr(tokenizer, "decode", None)
         self._decode_fn = decode_fn if callable(decode_fn) else None
         self._tail_text = ""
+
+        if self.thinking_end_token_id is None or (
+            thinking_start_token is not None and self.thinking_start_token_id is None
+        ):
+            bad_marker = (
+                thinking_end_token
+                if self.thinking_end_token_id is None
+                else thinking_start_token
+            )
+            logging.warning(
+                "GracefulThinkingBudgetCriteria disabled: marker %r did not encode to a single token",
+                bad_marker,
+            )
+            self.disabled = True
+            self.enable_thinking = False
+            self._state: ThinkingState = ThinkingState.DONE
+            return
+
+        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+        self._newline_token_id = int(newline_ids[-1]) if newline_ids else None
+        if self._newline_token_id is not None:
+            self._forced_sequence.append(self._newline_token_id)
+        self._forced_sequence.append(int(self.thinking_end_token_id))
+
+        self._state = self._initial_state()
+
+    def _initial_state(self) -> ThinkingState:
+        if self.disabled or not self.enable_thinking:
+            return ThinkingState.DONE
+        if self.prompt_preopens_thinking:
+            return ThinkingState.IN_THINK
+        return ThinkingState.BEFORE_THINK
+
+    @property
+    def state(self) -> ThinkingState:
+        return self._state
+
+    @property
+    def in_thinking(self) -> bool:
+        return self._state in (ThinkingState.IN_THINK, ThinkingState.CLOSING)
+
+    @in_thinking.setter
+    def in_thinking(self, value: bool) -> None:
+        if value:
+            if not self.disabled:
+                self._state = ThinkingState.IN_THINK
+        elif self._state in (ThinkingState.IN_THINK, ThinkingState.CLOSING):
+            self._state = ThinkingState.DONE
+
+    @property
+    def budget_exceeded(self) -> bool:
+        return self._state == ThinkingState.CLOSING
+
+    @budget_exceeded.setter
+    def budget_exceeded(self, value: bool) -> None:
+        if value and not self.disabled:
+            self._state = ThinkingState.CLOSING
+        elif not value and self._state == ThinkingState.CLOSING:
+            self._state = ThinkingState.DONE
+
+    def force_close(self) -> Optional[int]:
+        """Immediately transition ``IN_THINK -> CLOSING`` and return the next forced token ID."""
+        if self.disabled or self._state != ThinkingState.IN_THINK:
+            return None
+        self.thinking_budget = 0
+        self._state = ThinkingState.CLOSING
+        if self._forced_index < len(self._forced_sequence):
+            forced = self._forced_sequence[self._forced_index]
+            self._forced_index += 1
+            self.forced_token_id = None
+            return int(forced)
+        self._state = ThinkingState.DONE
+        return None
 
     @property
     def soft_threshold(self) -> Optional[int]:
@@ -379,9 +468,8 @@ class GracefulThinkingBudgetCriteria:
 
     def reset_thinking_state(self) -> None:
         """Reset thinking state between generations."""
-        self.in_thinking = self.enable_thinking and self.prompt_preopens_thinking
+        self._state = self._initial_state()
         self.thinking_token_count = 0
-        self.budget_exceeded = False
         self._forced_index = 0
         self.forced_token_id = None
         self._tail_text = ""
@@ -408,53 +496,83 @@ class GracefulThinkingBudgetCriteria:
         ):
             self._forced_index = 1
 
+    def _enter_done(self) -> None:
+        self._state = ThinkingState.DONE
+        self._forced_index = 0
+        self.forced_token_id = None
+        self._tail_text = ""
+        if self._loop_detector is not None:
+            self._loop_detector.reset()
+
     def __call__(self, token_id: int) -> Optional[int]:
         """Process a token and return a forced token ID if budget/loop triggered, else None."""
-        if (
-            self.enable_thinking
-            and self.thinking_start_token_id is not None
-            and token_id == self.thinking_start_token_id
-        ):
-            self.in_thinking = True
-            self._tail_text = ""
-            if self._loop_detector is not None:
-                self._loop_detector.reset()
-            return None
-
-        if token_id == self.thinking_end_token_id:
-            self.in_thinking = False
-            self.budget_exceeded = False
-            self._forced_index = 0
+        if self.disabled or not self.enable_thinking or self._state == ThinkingState.DONE:
             self.forced_token_id = None
-            self._tail_text = ""
-            if self._loop_detector is not None:
-                self._loop_detector.reset()
             return None
 
-        if self.in_thinking and not self.budget_exceeded:
+        if self._state == ThinkingState.BEFORE_THINK:
+            if (
+                self.thinking_start_token_id is not None
+                and token_id == self.thinking_start_token_id
+            ):
+                if self._requires_thought_channel:
+                    self._state = ThinkingState.AWAITING_CHANNEL
+                else:
+                    self._state = ThinkingState.IN_THINK
+                    self._tail_text = ""
+                    if self._loop_detector is not None:
+                        self._loop_detector.reset()
+                self.forced_token_id = None
+                return None
+            if token_id == self.thinking_end_token_id:
+                self._enter_done()
+                return None
+            self.forced_token_id = None
+            return None
+
+        if self._state == ThinkingState.AWAITING_CHANNEL:
+            piece = self._decode_piece(token_id).strip().lower()
+            if piece == "thought" or piece.startswith("thought"):
+                self._state = ThinkingState.IN_THINK
+                self._tail_text = ""
+                if self._loop_detector is not None:
+                    self._loop_detector.reset()
+            elif token_id == self.thinking_end_token_id:
+                self._enter_done()
+            else:
+                self._state = ThinkingState.BEFORE_THINK
+            self.forced_token_id = None
+            return None
+
+        if self._state == ThinkingState.IN_THINK:
+            if token_id == self.thinking_end_token_id:
+                self._enter_done()
+                return None
+
             self.thinking_token_count += 1
             soft = self.soft_threshold
             piece = ""
             if soft is not None and self.thinking_token_count >= max(1, soft - TAIL_LOOKBACK):
                 piece = self._decode_piece(token_id)
 
+            triggered = False
             if self.thinking_budget is not None and self.thinking_token_count > self.thinking_budget:
-                self.budget_exceeded = True
+                triggered = True
                 if soft is not None and piece.rstrip(" \t").endswith("\n"):
                     self._skip_leading_newline()
             elif soft is not None and self.thinking_token_count >= soft and piece:
                 if _is_clean_newline_boundary(self._tail_text, piece):
-                    self.budget_exceeded = True
+                    triggered = True
                     self._skip_leading_newline()
                 elif _is_clean_sentence_boundary(self._tail_text, piece):
-                    self.budget_exceeded = True
+                    triggered = True
 
             if (
-                not self.budget_exceeded
+                not triggered
                 and self._loop_detector is not None
                 and self._loop_detector.observe(int(token_id))
             ):
-                self.budget_exceeded = True
+                triggered = True
                 self.loop_triggered = True
                 self.loop_trigger_token = self.thinking_token_count
                 trigger_piece = piece or self._decode_piece(token_id)
@@ -469,13 +587,23 @@ class GracefulThinkingBudgetCriteria:
                     else combined
                 )
 
-        if self.budget_exceeded and self._forced_index < len(self._forced_sequence):
+            if triggered:
+                self._state = ThinkingState.CLOSING
+            else:
+                self.forced_token_id = None
+                return None
+
+        # ThinkingState.CLOSING
+        if token_id == self.thinking_end_token_id:
+            self._enter_done()
+            return None
+        if self._forced_index < len(self._forced_sequence):
             forced = self._forced_sequence[self._forced_index]
             self._forced_index += 1
             self.forced_token_id = forced
             return forced
 
-        self.forced_token_id = None
+        self._enter_done()
         return None
 
     def pop_forced_token_id(self) -> Optional[int]:

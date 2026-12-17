@@ -327,6 +327,10 @@ class HarmonyChannelParser:
 
         return [d for d in out if d[1]]
 
+    @property
+    def in_thinking(self) -> bool:
+        return self._state == "in_message" and self._current_channel in _HARMONY_ANALYSIS_CHANNELS
+
     def _find_next_control_token(self) -> tuple[int | None, str | None]:
         m = _HARMONY_CONTROL_PATTERN.search(self._buffer)
         if m is None:
@@ -473,6 +477,10 @@ class RecipientChannelParser:
             self._state = "outside"
         self._header_buf = ""
 
+    @property
+    def in_thinking(self) -> bool:
+        return self._state == "in_message" and self._recipient == _RECIPIENT_THINKING
+
     def _route_text(self, text: str) -> ParserDelta:
         if self._recipient == _RECIPIENT_THINKING:
             return ("thinking", text)
@@ -530,6 +538,10 @@ class MessageFrameParser:
 
     def flush(self) -> list[ParserDelta]:
         return self._drain(final=True)
+
+    @property
+    def in_thinking(self) -> bool:
+        return self._state == "body" and self._kind == _FRAME_THINKING
 
     def reset(self) -> None:
         self._buffer = ""

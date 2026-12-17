@@ -69,6 +69,12 @@ def _engine_build() -> str:
                     tag = f"{ov_ver}+{dec.label}"
             parts.append(f"{dist}@{tag} ({dec.action})")
             continue
+        from ..mlx_overlay import _installed_venv_version
+
+        venv_ver = _installed_venv_version(dist)
+        if venv_ver is not None:
+            parts.append(f"{dist}@{venv_ver}")
+            continue
         try:
             d = metadata.distribution(dist)
         except metadata.PackageNotFoundError:

@@ -1186,6 +1186,10 @@ def generate(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
+    template_info: Any = None,
+    thinking_enabled: Optional[bool] = None,
+    resumes_thinking: bool = False,
+    post_tool_response: bool = False,
 ) -> Generator[GenerationChunk, None, None]:
     """Run one autoregressive MLX request via ``b1_runner.generate_b1``."""
     from . import b1_runner
@@ -1217,4 +1221,8 @@ def generate(
         draft_max_context=draft_max_context,
         loop_contrast=loop_contrast,
         layer_contrast=layer_contrast,
+        template_info=template_info,
+        thinking_enabled=thinking_enabled,
+        resumes_thinking=resumes_thinking,
+        post_tool_response=post_tool_response,
     )

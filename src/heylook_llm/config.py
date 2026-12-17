@@ -643,10 +643,10 @@ class MLXModelConfig(BaseModel):
             "(owner decision 2026-09-24): discovery pairs a neighbouring drafter "
             "folder whose name, less its last `-segment`, begins this model's "
             "name. To keep it off, unset this field in the model's "
-            "model.heylook.toml. On MTP drafters, `presence_penalty`, "
+            "model.heylook.toml. On MTP and DFlash drafters, `presence_penalty`, "
             "`repetition_penalty` and a thinking budget draft, whereas "
-            "structured output, logit bias, penalties on non-MTP drafters or "
-            "prompts past `draft_max_context` run without drafting."),
+            "structured output, logit bias, or prompts past `draft_max_context` "
+            "run without drafting."),
         json_schema_extra={"effect": EFFECT_REQUIRES_RELOAD},
     )
     draft_block_size: Optional[int] = Field(
@@ -846,7 +846,9 @@ class MLXModelConfig(BaseModel):
                 cfg_json = read_model_config_json(model_dir)
                 if cfg_json is not None:
                     detected = detect_modalities(model_dir, cfg_json)
-            except Exception:
+            except Exception as exc:
+                import logging
+                logging.debug("MLX modality auto-detection skipped for %s: %s", self.model_path, exc)
                 detected = None  # detection must never block config load
             if detected is not None:
                 self.modalities = detected
@@ -1697,7 +1699,9 @@ class GGUFModelConfig(BaseModel):
                     self.modalities = ["text", "vision"] if mmproj is not None else ["text"]
             if self.supports_thinking is None and primary.is_file():
                 self.supports_thinking = gguf_metadata.supports_thinking(primary)
-        except Exception:
+        except Exception as exc:
+            import logging
+            logging.debug("GGUF metadata auto-detection skipped for %s: %s", self.model_path, exc)
             if self.modalities is None:
                 self.modalities = ["text", "vision"] if self.mmproj_path else ["text"]
         for derived in ("modalities", "supports_thinking"):

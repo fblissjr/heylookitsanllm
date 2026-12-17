@@ -137,6 +137,8 @@ def template_supports_thinking(model_path: str, source: str | None = None) -> bo
 def template_supports_thinking_budget(model_path: str, source: str | None = None) -> bool:
     """Whether the MLX engine can enforce a thinking budget on this model's
     format (``template_info.thinking_budget_markers``)."""
+    if _is_diffusion_checkpoint(model_path):
+        return False
     try:
         from heylook_llm.providers.common.template_info import (
             cached_template_info, thinking_budget_markers)

@@ -268,12 +268,36 @@ def resolve_effective_sampling_trace(
     # Inherited model-level thinking_budget_tokens is silently dropped when
     # thinking is off or the model lacks thinking_budget capability; an
     # explicit positive request value stays so provider 400 guards still fire.
+    resumes_fn = getattr(request, "resumes_thinking", None)
+    thinking_effective = bool(thinking_active) or (callable(resumes_fn) and bool(resumes_fn()))
+
+    def _probe_budget_capable() -> bool | None:
+        if thinking_budget_capable is not None:
+            return thinking_budget_capable
+        mp = model_config.get('model_path')
+        if mp:
+            p = Path(str(mp)).expanduser()
+            if p.is_dir():
+                try:
+                    from heylook_llm.providers.common.template_info import (
+                        cached_template_info,
+                        thinking_budget_markers,
+                    )
+                    info = cached_template_info(
+                        p, model_config.get('chat_template_source')
+                    )
+                    if info.chat_template:
+                        return thinking_budget_markers(info) is not None
+                except Exception:
+                    pass
+        return None
+
     request_budget = getattr(request, 'thinking_budget_tokens', None)
     if request_budget == 0:
         merged.pop('thinking_budget_tokens', None)
         sources.pop('thinking_budget_tokens', None)
     elif request_budget is None and merged.get('thinking_budget_tokens') is not None:
-        if not thinking_active:
+        if not thinking_effective:
             prev_source = sources.pop('thinking_budget_tokens', 'model')
             merged.pop('thinking_budget_tokens', None)
             dropped.append({
@@ -285,25 +309,7 @@ def resolve_effective_sampling_trace(
             merged.pop('thinking_budget_tokens', None)
             sources.pop('thinking_budget_tokens', None)
         else:
-            budget_ok = thinking_budget_capable
-            if budget_ok is None:
-                mp = model_config.get('model_path')
-                if mp:
-                    p = Path(str(mp)).expanduser()
-                    if p.is_dir():
-                        try:
-                            from heylook_llm.providers.common.template_info import (
-                                cached_template_info,
-                                thinking_budget_markers,
-                            )
-                            info = cached_template_info(
-                                p, model_config.get('chat_template_source')
-                            )
-                            if info.chat_template:
-                                budget_ok = thinking_budget_markers(info) is not None
-                        except Exception:
-                            pass
-            if budget_ok is False:
+            if _probe_budget_capable() is False:
                 import logging
                 logging.warning(
                     "stored thinking_budget_tokens not sent: model does not support thinking_budget"
@@ -321,7 +327,7 @@ def resolve_effective_sampling_trace(
         request_loop_guard is None
         and merged.get('thinking_loop_guard') in ('standard', 'strict')
     ):
-        if not thinking_active:
+        if not thinking_effective:
             prev_source = sources.pop('thinking_loop_guard', 'model')
             merged.pop('thinking_loop_guard', None)
             dropped.append({
@@ -329,7 +335,7 @@ def resolve_effective_sampling_trace(
                 "source": prev_source,
                 "reason": "thinking_disabled",
             })
-        elif thinking_budget_capable is False:
+        elif _probe_budget_capable() is False:
             prev_source = sources.pop('thinking_loop_guard', 'model')
             merged.pop('thinking_loop_guard', None)
             dropped.append({

@@ -589,3 +589,157 @@ class TestMlxVlmAdapterSurface:
         assert callable(mlx_vlm_adapter.process_tool_calls)
         assert callable(mlx_vlm_adapter.start_speculative_cache)
         assert callable(mlx_vlm_adapter.verify_forward)
+
+
+def _ast_collect_mlxvlm_imports(path):
+    """Return ``(required, optional)`` lists of ``(module_name, symbol_name_or_None)`` via AST."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    required: list[tuple[str, str | None]] = []
+    optional: list[tuple[str, str | None]] = []
+
+    def _is_type_checking_if(node: ast.If) -> bool:
+        t = node.test
+        return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+            isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"
+        )
+
+    def _visit(node: ast.AST, in_try: bool) -> None:
+        if isinstance(node, ast.If) and _is_type_checking_if(node):
+            return
+        if isinstance(node, ast.Try):
+            catches_import = any(
+                h.type is None
+                or (
+                    isinstance(h.type, ast.Name)
+                    and h.type.id in ("Exception", "ImportError", "ModuleNotFoundError", "AttributeError")
+                )
+                or (
+                    isinstance(h.type, ast.Tuple)
+                    and any(
+                        isinstance(e, ast.Name)
+                        and e.id in ("Exception", "ImportError", "ModuleNotFoundError", "AttributeError")
+                        for e in h.type.elts
+                    )
+                )
+                for h in node.handlers
+            )
+            for child in node.body:
+                _visit(child, in_try or catches_import)
+            for h in node.handlers:
+                for child in h.body:
+                    _visit(child, in_try)
+            for child in node.orelse + node.finalbody:
+                _visit(child, in_try)
+            return
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "mlx_vlm" or mod.startswith("mlx_vlm."):
+                target = optional if in_try else required
+                for alias in node.names:
+                    target.append((mod, alias.name))
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "mlx_vlm" or alias.name.startswith("mlx_vlm."):
+                    target = optional if in_try else required
+                    target.append((alias.name, None))
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, in_try)
+
+    _visit(tree, False)
+    return required, optional
+
+
+@pytest.mark.contract
+class TestAstGeneratedMlxVlmSurfacePins:
+    """AST-generated surface pins over mlx_vlm_adapter.py, allowlisted runtimes, and mtp helpers."""
+
+    def test_every_mlx_vlm_adapter_import_resolves(self):
+        import importlib
+        from pathlib import Path
+
+        adapter_path = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "heylook_llm"
+            / "providers"
+            / "common"
+            / "mlx_vlm_adapter.py"
+        )
+        required, optional = _ast_collect_mlxvlm_imports(adapter_path)
+        assert len(required) + len(optional) >= 25, (
+            f"Expected >= 25 mlx_vlm import targets in mlx_vlm_adapter.py, got {len(required) + len(optional)}"
+        )
+        for mod_name, sym in required:
+            mod = importlib.import_module(mod_name)
+            if sym is not None:
+                assert hasattr(mod, sym), f"mlx_vlm_adapter required symbol missing: {mod_name}.{sym}"
+
+        # Optional probes (e.g. AttentionSinkKVCache, QSAKVCache) must not raise when called
+        from heylook_llm.providers.common import mlx_vlm_adapter
+
+        for probe_name in ("attention_sink_kv_cache_class", "qsa_kv_cache_class"):
+            val = getattr(mlx_vlm_adapter, probe_name)()
+            assert val is None or isinstance(val, type)
+
+    def test_allowlisted_runtime_required_mlx_vlm_imports_resolve(self):
+        import importlib
+        from pathlib import Path
+
+        common_dir = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "heylook_llm"
+            / "providers"
+            / "common"
+        )
+        runtime_files = (
+            "gemma4_runtime.py",
+            "gemma4_vision.py",
+            "qwen3_5_runtime.py",
+            "qwen4_moe_kernels.py",
+            "dflash_runtime.py",
+            "cartridge.py",
+        )
+        checked = 0
+        for fname in runtime_files:
+            required, _optional = _ast_collect_mlxvlm_imports(common_dir / fname)
+            for mod_name, sym in required:
+                mod = importlib.import_module(mod_name)
+                if sym is not None:
+                    assert hasattr(mod, sym), (
+                        f"{fname} required mlx_vlm symbol missing: {mod_name}.{sym}"
+                    )
+                checked += 1
+        assert checked >= 10
+
+    def test_speculative_mtp_helpers_exist(self):
+        import ast
+        from pathlib import Path
+        from heylook_llm.providers.common import mlx_vlm_adapter
+
+        common_dir = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "heylook_llm"
+            / "providers"
+            / "common"
+        )
+        mtp_mod = mlx_vlm_adapter.mtp_module()
+        attrs: set[str] = set()
+        for fname in ("speculative_session.py", "dflash_runtime.py", "b1_runner.py"):
+            tree = ast.parse((common_dir / fname).read_text(encoding="utf-8"), filename=fname)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in ("_mtp", "mtp")
+                    and node.attr.startswith("_mtp_")
+                ):
+                    attrs.add(node.attr)
+        assert attrs, "Expected AST to discover _mtp_* helper accesses"
+        for attr in sorted(attrs):
+            assert hasattr(mtp_mod, attr), f"mlx_vlm.speculative.mtp missing helper: {attr}"

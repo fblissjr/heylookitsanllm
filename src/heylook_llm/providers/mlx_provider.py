@@ -682,6 +682,10 @@ class UnifiedTextStrategy:
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
+            template_info=self.template_info,
+            thinking_enabled=_resolve_enable_thinking(effective_request),
+            resumes_thinking=request.resumes_thinking(),
+            post_tool_response=bool(request.messages and request.messages[-1].role == "tool"),
         )
 
     def _prepare_messages(self, messages) -> list[dict]:
@@ -1228,6 +1232,10 @@ class VLMVisionStrategy:
             draft_max_context=effective_request.get('draft_max_context'),
             loop_contrast=effective_request.get('loop_contrast'),
             layer_contrast=effective_request.get('layer_contrast'),
+            template_info=self.template_info,
+            thinking_enabled=_resolve_enable_thinking(effective_request),
+            resumes_thinking=request.resumes_thinking(),
+            post_tool_response=bool(request.messages and request.messages[-1].role == "tool"),
         )
 
     def _prepare_vlm_inputs_parallel(self, messages: List, processor, config,
@@ -1577,7 +1585,7 @@ class MLXProvider(BaseProvider):
             where = (f"built-in {kind} head"
                      if draft_path == model_path
                      else f"{kind} drafter {draft_path.name}")
-            if kind == "mtp":
+            if kind in ("mtp", "dflash"):
                 skipped_note = (
                     "structured output, logit bias, loop_contrast/layer_contrast > 0 or prompts "
                     "past draft_max_context run without it (penalties and thinking "
@@ -1922,7 +1930,7 @@ class MLXProvider(BaseProvider):
                         f"unreachable ({exc}), and solo weights + headroom "
                         f"({solo_report.weights_gb + solo_report.headroom_gb:.1f} GiB) "
                         f"exceed this host's {ceiling_gb:.1f} GiB ceiling. "
-                        f"Start `scripts/worker_node.py` on the peer Mac to load this model."
+                        f"Start `scripts/mlx_pipeline_worker.py` on the peer Mac to load this model."
                     ) from exc
                 self._pipeline_fallback_reason = (
                     f"distributed worker unreachable ({exc}); running single-node "
@@ -2083,6 +2091,11 @@ class MLXProvider(BaseProvider):
             sampling_values["max_tokens"] = 0
             sampling_sources["max_tokens"] = "request"
 
+        def _append_dropped_unique(entry: dict) -> None:
+            pair = (entry.get("key"), entry.get("reason"))
+            if not any((d.get("key"), d.get("reason")) == pair for d in dropped):
+                dropped.append(entry)
+
         if self.is_diffusion:
             # Diffusion models only honor temperature/max_tokens when explicitly
             # requested, plus thinking controls from the template trace.
@@ -2104,29 +2117,48 @@ class MLXProvider(BaseProvider):
                 kept_sources["max_tokens"] = sampling_sources.get("max_tokens", "request")
             for key, src in sampling_sources.items():
                 if key not in kept_values and src in ("model", "request"):
-                    dropped.append({
+                    _append_dropped_unique({
                         "key": key,
                         "source": src,
                         "reason": "unsupported_capability",
                     })
             sampling_values = kept_values
             sampling_sources = kept_sources
-        elif "thinking_budget_tokens" in sampling_values:
-            budget_inactive_reason = None
-            if thinking_budget_capable is False:
-                budget_inactive_reason = "unsupported_capability"
-            elif not bool(merged_config.get("enable_thinking")):
-                budget_inactive_reason = "thinking_disabled"
-            if budget_inactive_reason is not None:
-                # Keep merged_config["thinking_budget_tokens"] intact so
-                # channel-hop 400 guards still fire; only remove from receipt.
-                prev_source = sampling_sources.pop("thinking_budget_tokens", "request")
-                sampling_values.pop("thinking_budget_tokens", None)
-                dropped.append({
-                    "key": "thinking_budget_tokens",
-                    "source": prev_source,
-                    "reason": budget_inactive_reason,
-                })
+        else:
+            thinking_on = bool(merged_config.get("enable_thinking")) or request.resumes_thinking()
+            if "thinking_budget_tokens" in sampling_values:
+                budget_inactive_reason = None
+                if thinking_budget_capable is False:
+                    budget_inactive_reason = "unsupported_capability"
+                elif not thinking_on:
+                    budget_inactive_reason = "thinking_disabled"
+                if budget_inactive_reason is not None:
+                    # Keep merged_config["thinking_budget_tokens"] intact so
+                    # channel-hop 400 guards still fire; only remove from receipt.
+                    prev_source = sampling_sources.pop("thinking_budget_tokens", "request")
+                    sampling_values.pop("thinking_budget_tokens", None)
+                    _append_dropped_unique({
+                        "key": "thinking_budget_tokens",
+                        "source": prev_source,
+                        "reason": budget_inactive_reason,
+                    })
+            if (
+                "thinking_loop_guard" in sampling_values
+                and merged_config.get("thinking_loop_guard") in ("standard", "strict")
+            ):
+                guard_inactive_reason = None
+                if thinking_budget_capable is False:
+                    guard_inactive_reason = "unsupported_capability"
+                elif not thinking_on:
+                    guard_inactive_reason = "thinking_disabled"
+                if guard_inactive_reason is not None:
+                    prev_source = sampling_sources.pop("thinking_loop_guard", "request")
+                    sampling_values.pop("thinking_loop_guard", None)
+                    _append_dropped_unique({
+                        "key": "thinking_loop_guard",
+                        "source": prev_source,
+                        "reason": guard_inactive_reason,
+                    })
 
         return merged_config, SamplingReport(
             values=sampling_values,
@@ -2316,6 +2348,22 @@ class MLXProvider(BaseProvider):
                                 f"Model '{self.model_id}' chat template does not support tool calling."
                             )
 
+                    def _drop_receipt_once(rep: SamplingReport, key: str, reason: str) -> SamplingReport:
+                        s_vals = dict(rep.values)
+                        s_srcs = dict(rep.sources)
+                        prev_src = s_srcs.pop(key, "model")
+                        s_vals.pop(key, None)
+                        already = any(
+                            (d.get("key"), d.get("reason")) == (key, reason)
+                            for d in rep.dropped
+                        )
+                        new_dropped = (
+                            rep.dropped
+                            if already
+                            else rep.dropped + ({"key": key, "source": prev_src, "reason": reason},)
+                        )
+                        return SamplingReport(values=s_vals, sources=s_srcs, dropped=new_dropped)
+
                     loop_contrast = effective_request.get("loop_contrast")
                     if loop_contrast is not None and float(loop_contrast) > 0.0:
                         from .common.loop_cd import model_supports_loop_contrast
@@ -2332,18 +2380,8 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("loop_contrast", None)
-                            s_vals = dict(sampling_report.values)
-                            s_srcs = dict(sampling_report.sources)
-                            prev_src = s_srcs.pop("loop_contrast", "model")
-                            s_vals.pop("loop_contrast", None)
-                            sampling_report = SamplingReport(
-                                values=s_vals,
-                                sources=s_srcs,
-                                dropped=sampling_report.dropped + ({
-                                    "key": "loop_contrast",
-                                    "source": prev_src,
-                                    "reason": "unsupported_capability",
-                                },),
+                            sampling_report = _drop_receipt_once(
+                                sampling_report, "loop_contrast", "unsupported_capability"
                             )
 
                     layer_contrast = effective_request.get("layer_contrast")
@@ -2362,18 +2400,8 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("layer_contrast", None)
-                            s_vals = dict(sampling_report.values)
-                            s_srcs = dict(sampling_report.sources)
-                            prev_src = s_srcs.pop("layer_contrast", "model")
-                            s_vals.pop("layer_contrast", None)
-                            sampling_report = SamplingReport(
-                                values=s_vals,
-                                sources=s_srcs,
-                                dropped=sampling_report.dropped + ({
-                                    "key": "layer_contrast",
-                                    "source": prev_src,
-                                    "reason": "unsupported_capability",
-                                },),
+                            sampling_report = _drop_receipt_once(
+                                sampling_report, "layer_contrast", "unsupported_capability"
                             )
 
                     loop_guard = effective_request.get("thinking_loop_guard")
@@ -2391,18 +2419,8 @@ class MLXProvider(BaseProvider):
                                 self.model_id,
                             )
                             effective_request.pop("thinking_loop_guard", None)
-                            s_vals = dict(sampling_report.values)
-                            s_srcs = dict(sampling_report.sources)
-                            prev_src = s_srcs.pop("thinking_loop_guard", "model")
-                            s_vals.pop("thinking_loop_guard", None)
-                            sampling_report = SamplingReport(
-                                values=s_vals,
-                                sources=s_srcs,
-                                dropped=sampling_report.dropped + ({
-                                    "key": "thinking_loop_guard",
-                                    "source": prev_src,
-                                    "reason": "unsupported_capability",
-                                },),
+                            sampling_report = _drop_receipt_once(
+                                sampling_report, "thinking_loop_guard", "unsupported_capability"
                             )
 
                     # Diffusion first: the AR text/vision split does not apply

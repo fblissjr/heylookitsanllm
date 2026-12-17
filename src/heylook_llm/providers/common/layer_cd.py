@@ -546,10 +546,22 @@ class ThinkingPhaseSession:
         starts_inside_thinking: bool,
         think_open_id: int | None,
         think_close_id: int | None,
+        parser: Any = None,
+        decode_fn: Callable[[list[int]], str] | None = None,
+        requires_thought_channel: bool = False,
     ) -> None:
         self.enabled: bool = bool(enabled)
         self.starts_inside_thinking: bool = bool(starts_inside_thinking)
-        self.in_thinking: bool = bool(enabled and starts_inside_thinking)
+        self._parser: Any = parser
+        self._decode_fn: Callable[[list[int]], str] | None = decode_fn
+        self._requires_thought_channel: bool = bool(requires_thought_channel)
+        self._awaiting_channel: bool = False
+        if parser is not None and decode_fn is not None:
+            self.in_thinking: bool = bool(
+                enabled and getattr(parser, "in_thinking", starts_inside_thinking)
+            )
+        else:
+            self.in_thinking = bool(enabled and starts_inside_thinking)
         self.phase: str = "prefill"
         self.think_open_id: int | None = (
             int(think_open_id) if isinstance(think_open_id, int) else None
@@ -569,11 +581,35 @@ class ThinkingPhaseSession:
         if not self.enabled:
             return
         tok_i = int(tok)
+        if self._parser is not None and self._decode_fn is not None:
+            try:
+                piece = self._decode_fn([tok_i])
+            except Exception:
+                piece = ""
+            if isinstance(piece, str) and piece:
+                self._parser.process_chunk(piece, token_id=tok_i)
+            self.in_thinking = bool(getattr(self._parser, "in_thinking", self.in_thinking))
+            return
+        if self._awaiting_channel:
+            self._awaiting_channel = False
+            piece = ""
+            if self._decode_fn is not None:
+                try:
+                    raw = self._decode_fn([tok_i])
+                    piece = raw.strip().lower() if isinstance(raw, str) else ""
+                except Exception:
+                    piece = ""
+            if piece == "thought" or piece.startswith("thought"):
+                self.in_thinking = True
+            return
         if self.in_thinking:
             if self.think_close_id is not None and tok_i == self.think_close_id:
                 self.in_thinking = False
         elif self.think_open_id is not None and tok_i == self.think_open_id:
-            self.in_thinking = True
+            if self._requires_thought_channel:
+                self._awaiting_channel = True
+            else:
+                self.in_thinking = True
 
     def observe_tokens(self, toks: Iterable[int]) -> None:
         """Observe a sequence of committed tokens in emission order."""
@@ -592,9 +628,56 @@ def make_phase_session(criteria: Any) -> ThinkingPhaseSession:
             think_open_id=None,
             think_close_id=None,
         )
+    decode_fn = getattr(criteria, "_decode_fn", None)
     return ThinkingPhaseSession(
         enabled=bool(getattr(criteria, "enable_thinking", True)),
         starts_inside_thinking=bool(getattr(criteria, "in_thinking", False)),
         think_open_id=getattr(criteria, "thinking_start_token_id", None),
         think_close_id=getattr(criteria, "thinking_end_token_id", None),
+        decode_fn=decode_fn if callable(decode_fn) else None,
+        requires_thought_channel=bool(getattr(criteria, "_requires_thought_channel", False)),
+    )
+
+
+def make_phase_session_from_template(
+    template_info: Any,
+    tokenizer: Any,
+    *,
+    thinking_enabled: bool,
+    continuing: bool = False,
+    resumes_thinking: bool = False,
+    post_tool_response: bool = False,
+) -> ThinkingPhaseSession | None:
+    """Build a parser-driven ``ThinkingPhaseSession`` for channel-hop models (Muse, Inkling 2, Harmony)."""
+    if template_info is None or not thinking_enabled or tokenizer is None:
+        return None
+    decode_fn = getattr(tokenizer, "decode", None)
+    if not callable(decode_fn):
+        return None
+    from heylook_llm.reasoning_parser import select_reasoning_parser as build_reasoning_parser, starts_inside_thinking
+
+    parser = build_reasoning_parser(
+        template_info,
+        thinking_enabled=thinking_enabled,
+        continuing=continuing,
+        resumes_thinking=resumes_thinking,
+        post_tool_response=post_tool_response,
+        strip_specials=False,
+    )
+    if not hasattr(parser, "in_thinking"):
+        return None
+    initial = starts_inside_thinking(
+        template_info,
+        thinking_enabled=thinking_enabled,
+        continuing=continuing,
+        resumes_thinking=resumes_thinking,
+        post_tool_response=post_tool_response,
+    )
+    return ThinkingPhaseSession(
+        enabled=True,
+        starts_inside_thinking=initial,
+        think_open_id=None,
+        think_close_id=None,
+        parser=parser,
+        decode_fn=decode_fn,
     )

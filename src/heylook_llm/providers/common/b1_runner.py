@@ -589,6 +589,10 @@ def generate_b1(
     draft_max_context: Optional[int] = None,
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
+    template_info: Any = None,
+    thinking_enabled: Optional[bool] = None,
+    resumes_thinking: bool = False,
+    post_tool_response: bool = False,
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import layer_cd as _layer_cd
@@ -708,12 +712,19 @@ def generate_b1(
     prefill_gen_kwargs: dict[str, Any] = {}
 
     phase_criteria = thinking_budget or end_thinking_criteria
-    if (
-        phase_criteria is not None
-        and layer_contrast is not None
-        and float(layer_contrast) > 0.0
-    ):
-        phase_session = _layer_cd.make_phase_session(phase_criteria)
+    if layer_contrast is not None and float(layer_contrast) > 0.0:
+        if phase_criteria is not None:
+            phase_session = _layer_cd.make_phase_session(phase_criteria)
+        elif template_info is not None:
+            tok = getattr(processor, "tokenizer", processor)
+            phase_session = _layer_cd.make_phase_session_from_template(
+                template_info,
+                tok,
+                thinking_enabled=bool(thinking_enabled or resumes_thinking),
+                continuing=continuing,
+                resumes_thinking=resumes_thinking,
+                post_tool_response=post_tool_response,
+            )
     decoding_rep = _ve.build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
@@ -1420,14 +1431,19 @@ def generate_b1(
                             and getattr(crit, "in_thinking", False)
                             and not getattr(crit, "budget_exceeded", False)
                         ):
-                            crit.thinking_budget = 0
-                            crit.budget_exceeded = True
                             active_budget = crit
-                            seq = getattr(crit, "_forced_sequence", None) or []
-                            idx = int(getattr(crit, "_forced_index", 0) or 0)
-                            if pending_forced is None and idx < len(seq):
-                                pending_forced = int(seq[idx])
-                                crit._forced_index = idx + 1
+                            if hasattr(crit, "force_close"):
+                                forced_tok = crit.force_close()
+                                if pending_forced is None and forced_tok is not None:
+                                    pending_forced = int(forced_tok)
+                            else:
+                                crit.thinking_budget = 0
+                                crit.budget_exceeded = True
+                                seq = getattr(crit, "_forced_sequence", None) or []
+                                idx = int(getattr(crit, "_forced_index", 0) or 0)
+                                if pending_forced is None and idx < len(seq):
+                                    pending_forced = int(seq[idx])
+                                    crit._forced_index = idx + 1
 
                     if has_uncaptured_rotating:
                         has_uncaptured_rotating = capture_rotating_fallbacks_before_evict(

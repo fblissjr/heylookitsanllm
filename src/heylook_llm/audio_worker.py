@@ -1255,8 +1255,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         from heylook_llm.mlx_overlay import activate_all_overlays
 
         activate_all_overlays()
-    except Exception:
-        logging.debug("Audio worker overlay activation skipped", exc_info=True)
+    except RuntimeError as exc:
+        logging.error("[AUDIO-WORKER] Explicit MLX overlay override failed: %s", exc)
+    except Exception as exc:
+        logging.warning("[AUDIO-WORKER] Overlay activation skipped: %s", exc)
 
     sock_path = args[0]
     try:

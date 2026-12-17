@@ -25,6 +25,9 @@ from heylook_llm.monitoring_api import get_metrics_collector
 from heylook_llm.openapi_doc import build_openapi
 from heylook_llm.perf_collector import ResourceSnapshot, get_perf_collector
 from heylook_llm.providers.common.generation_gate import ModelBusyError
+# Import order invariant: api.py (and router.py) must NOT import mlx.core at
+# module import time so direct `uvicorn heylook_llm.api:app` invocations can
+# activate local MLX overlays before Metal initialization (matching server.py).
 from heylook_llm.router import ModelRouter
 
 

@@ -138,3 +138,30 @@ def test_scripts_do_not_import_mlx_vlm_generate_common() -> None:
         "(use heylook_llm.providers.common.mlx_stream instead): "
         + ", ".join(offenders)
     )
+
+
+_STEERING_LAB_SRC = Path(__file__).resolve().parents[2] / "apps" / "steering-lab" / "src"
+_ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS = frozenset({"steering_lab/runtime.py"})
+
+
+@pytest.mark.unit
+def test_steering_lab_only_allowlisted_modules_import_mlx_vlm() -> None:
+    if not _STEERING_LAB_SRC.is_dir():
+        pytest.skip("apps/steering-lab/src not present")
+    actual: dict[str, list[tuple[int, str]]] = {}
+    for py_file in sorted(_STEERING_LAB_SRC.rglob("*.py")):
+        rel = py_file.relative_to(_STEERING_LAB_SRC).as_posix()
+        hits = _imports_mlx_vlm(py_file)
+        if hits:
+            actual[rel] = hits
+
+    unexpected = sorted(set(actual) - _ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS)
+    assert not unexpected, (
+        "Direct mlx_vlm imports found outside steering-lab allowlist: "
+        + ", ".join(f"{rel} (lines {[ln for ln, _ in actual[rel]]})" for rel in unexpected)
+    )
+    stale = sorted(_ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS - set(actual))
+    assert not stale, (
+        "Remove modules that no longer import mlx_vlm from _ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS: "
+        + ", ".join(stale)
+    )

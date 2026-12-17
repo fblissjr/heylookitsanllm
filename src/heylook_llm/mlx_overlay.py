@@ -212,11 +212,69 @@ def _check_abi(
     return False, f"found {names} (expected *{expected or '.so'} or *.abi3.so)"
 
 
-def _installed_venv_mlx_version() -> Optional[str]:
+def _venv_site_packages_paths() -> list[str]:
+    """Return site-packages directories belonging strictly to this Python prefix (.venv)."""
+    import site
+    import sysconfig
+
+    prefix = _safe_resolve(Path(sys.prefix))
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for key in ("purelib", "platlib"):
+        raw = sysconfig.get_paths().get(key)
+        if raw:
+            norm = str(_safe_resolve(Path(raw)))
+            if norm not in seen and Path(norm).is_dir():
+                seen.add(norm)
+                candidates.append(norm)
     try:
-        return importlib.metadata.version("mlx")
+        for sp in site.getsitepackages():
+            resolved = _safe_resolve(Path(sp))
+            if resolved == prefix or prefix in resolved.parents:
+                norm = str(resolved)
+                if norm not in seen and resolved.is_dir():
+                    seen.add(norm)
+                    candidates.append(norm)
+    except Exception:
+        pass
+    return candidates
+
+
+def _installed_venv_version(dist_name: str) -> Optional[str]:
+    """Read ``dist_name`` version strictly from .venv site-packages (ignoring PYTHONPATH/overlays)."""
+    target = re.sub(r"[-_.]+", "-", dist_name).lower()
+    site_paths = _venv_site_packages_paths()
+    if site_paths:
+        for dist in importlib.metadata.distributions(path=site_paths):
+            name = dist.metadata.get("Name") or ""
+            if re.sub(r"[-_.]+", "-", name).lower() == target:
+                return dist.version
+        return None
+    try:
+        return importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _installed_venv_mlx_version() -> Optional[str]:
+    return _installed_venv_version("mlx")
+
+
+def _find_pythonpath_shadow(
+    env: Mapping[str, str], import_name: str, *, is_mlx: bool = False
+) -> Optional[Path]:
+    """Return the first ``$PYTHONPATH`` directory shadowing ``import_name``, or None."""
+    pythonpath = env.get("PYTHONPATH") or ""
+    for entry in pythonpath.split(os.pathsep):
+        if not entry.strip():
+            continue
+        candidate = Path(entry).expanduser()
+        if is_mlx:
+            if (candidate / "mlx").is_dir():
+                return candidate
+        elif _has_package_target(candidate, import_name):
+            return candidate
+    return None
 
 
 def resolve_mlx_overlay(
@@ -247,34 +305,46 @@ def resolve_mlx_overlay(
     if not raw:
         global_raw = (env.get(ENV_OVERLAYS) or "").strip()
         if global_raw and global_raw.lower() in DISABLE_VALUES:
-            warn = (
-                f"${ENV_OVERLAYS}={global_raw} disables canonical MLX overlay at {canonical}; "
-                "using .venv PyPI mlx"
-                if canonical_exists
-                else None
-            )
+            warns: list[str] = []
+            if canonical_exists:
+                warns.append(
+                    f"${ENV_OVERLAYS}={global_raw} disables canonical MLX overlay at {canonical}; "
+                    "using .venv PyPI mlx"
+                )
+            shadow = _find_pythonpath_shadow(env, "mlx", is_mlx=True)
+            if shadow is not None:
+                warns.append(
+                    f"WARNING: $PYTHONPATH entry {shadow} still shadows .venv PyPI mlx "
+                    f"despite ${ENV_OVERLAYS}={global_raw}"
+                )
             return OverlayDecision(
                 action="disabled",
                 path=None,
                 source=f"${ENV_OVERLAYS}",
                 is_override=True,
-                warning=warn,
+                warning="; ".join(warns) if warns else None,
                 package="mlx",
             )
     if raw:
         if raw.lower() in DISABLE_VALUES:
-            warn = (
-                f"${ENV_OVERLAY}={raw} disables canonical MLX overlay at {canonical}; "
-                "using .venv PyPI mlx"
-                if canonical_exists
-                else None
-            )
+            warns = []
+            if canonical_exists:
+                warns.append(
+                    f"${ENV_OVERLAY}={raw} disables canonical MLX overlay at {canonical}; "
+                    "using .venv PyPI mlx"
+                )
+            shadow = _find_pythonpath_shadow(env, "mlx", is_mlx=True)
+            if shadow is not None:
+                warns.append(
+                    f"WARNING: $PYTHONPATH entry {shadow} still shadows .venv PyPI mlx "
+                    f"despite ${ENV_OVERLAY}={raw}"
+                )
             return OverlayDecision(
                 action="disabled",
                 path=None,
                 source=f"${ENV_OVERLAY}",
                 is_override=True,
-                warning=warn,
+                warning="; ".join(warns) if warns else None,
             )
 
         override = Path(raw).expanduser()
@@ -476,13 +546,6 @@ def read_package_overlay_version(overlay: Path, dist_name: str) -> Optional[str]
     return None
 
 
-def _installed_venv_version(dist_name: str) -> Optional[str]:
-    try:
-        return importlib.metadata.version(dist_name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
 def _has_package_target(directory: Path, import_name: str) -> bool:
     return (directory / import_name).is_dir() or (directory / f"{import_name}.py").is_file()
 
@@ -516,35 +579,47 @@ def resolve_python_overlay(
     if not raw:
         global_raw = (env.get(ENV_OVERLAYS) or "").strip()
         if global_raw and global_raw.lower() in DISABLE_VALUES:
-            warn = (
-                f"${ENV_OVERLAYS}={global_raw} disables canonical {pkg} overlay at {canonical}; "
-                f"using .venv PyPI {pkg}"
-                if canonical_exists
-                else None
-            )
+            warns: list[str] = []
+            if canonical_exists:
+                warns.append(
+                    f"${ENV_OVERLAYS}={global_raw} disables canonical {pkg} overlay at {canonical}; "
+                    f"using .venv PyPI {pkg}"
+                )
+            shadow = _find_pythonpath_shadow(env, imp, is_mlx=False)
+            if shadow is not None:
+                warns.append(
+                    f"WARNING: $PYTHONPATH entry {shadow} still shadows .venv PyPI {pkg} "
+                    f"despite ${ENV_OVERLAYS}={global_raw}"
+                )
             return OverlayDecision(
                 action="disabled",
                 path=None,
                 source=f"${ENV_OVERLAYS}",
                 is_override=True,
-                warning=warn,
+                warning="; ".join(warns) if warns else None,
                 package=pkg,
             )
 
     if raw:
         if raw.lower() in DISABLE_VALUES:
-            warn = (
-                f"${env_var}={raw} disables canonical {pkg} overlay at {canonical}; "
-                f"using .venv PyPI {pkg}"
-                if canonical_exists
-                else None
-            )
+            warns = []
+            if canonical_exists:
+                warns.append(
+                    f"${env_var}={raw} disables canonical {pkg} overlay at {canonical}; "
+                    f"using .venv PyPI {pkg}"
+                )
+            shadow = _find_pythonpath_shadow(env, imp, is_mlx=False)
+            if shadow is not None:
+                warns.append(
+                    f"WARNING: $PYTHONPATH entry {shadow} still shadows .venv PyPI {pkg} "
+                    f"despite ${env_var}={raw}"
+                )
             return OverlayDecision(
                 action="disabled",
                 path=None,
                 source=f"${env_var}",
                 is_override=True,
-                warning=warn,
+                warning="; ".join(warns) if warns else None,
                 package=pkg,
             )
         override = Path(raw).expanduser()
