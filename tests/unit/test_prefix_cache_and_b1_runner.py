@@ -1019,11 +1019,11 @@ def test_b1_runner_mtp_natural_eos_caches_postgen_on_bonus_and_draft_stop(monkey
 def test_prefix_cache_enforces_memory_reserve_bytes():
     from mlx_vlm.models.cache import KVCache
 
-    headroom_state = {"bytes": 10_000}
+    headroom_state = {"bytes": 28_000}
     store = PrefixCacheStore(
         memory_max_bytes=10 * 1024 * 1024,
         max_entries=16,
-        memory_reserve_bytes=8_000,
+        memory_reserve_bytes=10_000,
         headroom_fn=lambda: headroom_state["bytes"],
     )
 
@@ -1040,11 +1040,16 @@ def test_prefix_cache_enforces_memory_reserve_bytes():
     assert store.stats_snapshot()["memory_evictions"] == 0
 
     # Drop headroom below reserve -> storing next entry must evict oldest entries.
-    headroom_state["bytes"] = 7_500
+    headroom_state["bytes"] = 9_000
     assert store.store(list(range(201, 233)), _kv_with(32), extra_hash=1)
     snap = store.stats_snapshot()
     assert snap["memory_evictions"] >= 1
     assert snap["entries"] < 3
+
+    # Drop headroom so far that even evicting everything cannot satisfy reserve -> refuse insertion.
+    headroom_state["bytes"] = 1_000
+    assert not store.store(list(range(301, 333)), _kv_with(32), extra_hash=1)
+    assert store.stats_snapshot()["entries"] == 0
 
 
 @pytest.mark.unit
@@ -1556,9 +1561,10 @@ def test_prefix_cache_cow_physical_bytes_and_sibling_compaction():
 
     bytes_per_tok = 2 * 4 * 2  # K + V, 2 dims, float32
     bytes_150 = 150 * bytes_per_tok  # 2400 bytes
+    backing_bytes = int(kv.keys.shape[2]) * bytes_per_tok
 
-    # Budget fits 150 tok (2600B) cleanly, but would evict [prompt] if 100+150 (4000B) double-counted.
-    store = PrefixCacheStore(memory_max_bytes=bytes_150 + 200, max_entries=8)
+    # Budget fits 1x physical slab cleanly, but would evict [prompt] if 2x slabs double-counted.
+    store = PrefixCacheStore(memory_max_bytes=backing_bytes + 200, max_entries=8)
     tokens = list(range(1000, 1150))
 
     assert store.store(
@@ -1569,7 +1575,7 @@ def test_prefix_cache_cow_physical_bytes_and_sibling_compaction():
         trim_tail=50,
         allow_kv_compact=False,
     )
-    assert store.total_bytes() == 100 * bytes_per_tok
+    assert store.total_bytes() == backing_bytes
 
     assert store.store(
         tokens,
@@ -1582,7 +1588,7 @@ def test_prefix_cache_cow_physical_bytes_and_sibling_compaction():
     snap_stats = store.stats_snapshot()
     assert snap_stats["entries"] == 2
     assert snap_stats["memory_evictions"] == 0
-    assert store.total_bytes() == bytes_150
+    assert store.total_bytes() == backing_bytes
 
     entries = list(store._entries.values())
     assert entries[0].layers[0].backing_token is entries[1].layers[0].backing_token

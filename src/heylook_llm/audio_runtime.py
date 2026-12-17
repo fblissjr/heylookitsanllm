@@ -20,7 +20,6 @@ import os
 from pathlib import Path
 import struct
 import time
-import types
 from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
@@ -350,7 +349,9 @@ def bind_parakeet_runtime(model: Any) -> dict[str, Any]:
                     )
                 return results
 
-            model.decode = types.MethodType(_fast_decode, model)
+            from heylook_llm.providers.common.weak_binding import bind_weak_method
+
+            model.decode = bind_weak_method(model, _fast_decode)
             tdt_fast = True
     except Exception as exc:
         logger.warning("[AUDIO-RUNTIME] Parakeet fast TDT decode skipped: %s", exc)

@@ -2865,7 +2865,16 @@ class MLXProvider(BaseProvider):
                 return False
             acquired = True
         try:
-            if self._apc is not None:
+            old_apc = self._apc
+            if old_apc is not None:
+                try:
+                    old_apc.clear()
+                except Exception:
+                    pass
+                if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
+                    from .common.mlx_pipeline import uninstall_rank0_apc_sync
+
+                    uninstall_rank0_apc_sync(old_apc)
                 self._apc = vlm_engine.make_prefix_cache_store()
                 if getattr(self, "_pipeline_group", None) is not None:
                     from .common.mlx_pipeline import install_rank0_apc_sync, send_pipeline_reset_cache
@@ -2876,6 +2885,9 @@ class MLXProvider(BaseProvider):
             vision = self._strategies.get("vision")
             if vision is not None:
                 vision._vision_cache.clear()
+            old_apc = None
+            gc.collect()
+            mx.clear_cache()
             logging.info(f"Cleared prompt cache for {self.model_id}")
             return True
         except Exception as e:
@@ -2975,6 +2987,19 @@ class MLXProvider(BaseProvider):
 
         # Clear caches
         self._strategies.clear()
+        old_apc = self._apc
+        if old_apc is not None:
+            try:
+                old_apc.clear()
+            except Exception:
+                pass
+            if getattr(old_apc, "_heylook_pipeline_sync_wrapped", False):
+                try:
+                    from .common.mlx_pipeline import uninstall_rank0_apc_sync
+
+                    uninstall_rank0_apc_sync(old_apc)
+                except Exception:
+                    pass
         self._apc = None
         if self._draft is not None:
             try:

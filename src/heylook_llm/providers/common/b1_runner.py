@@ -1682,7 +1682,7 @@ def generate_b1(
                             **dflash_prompt_kw,
                         )
                         if will_store_postgen:
-                            b1_cache.store(
+                            stored_postgen = b1_cache.store(
                                 cache_tokens,
                                 prompt_cache,
                                 extra_hash=full_salt,
@@ -1691,6 +1691,11 @@ def generate_b1(
                                 rope_deltas=rope_deltas,
                                 **drafter_post_kw,
                             )
+                            if not stored_postgen:
+                                b1_cache.rearm_compaction(
+                                    prompt_list,
+                                    extra_hash=full_salt,
+                                )
                     pregen_fallbacks.clear()
                 elif (
                     not aborted

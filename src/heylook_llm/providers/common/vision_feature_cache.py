@@ -23,6 +23,7 @@ Thread-safe via lock for concurrent request handling.
 import hashlib
 import inspect
 import logging
+import os
 import threading
 from collections import OrderedDict
 from typing import Any, Optional, Sequence
@@ -30,6 +31,61 @@ from typing import Any, Optional, Sequence
 import mlx.core as mx
 
 from .prefix_cache import detach_for_cache
+
+VISION_CACHE_MAX_ENV = "HEYLOOK_VISION_CACHE_MAX_GB"
+_VISION_CACHE_WORKING_SET_SHARE = 0.05
+_VISION_CACHE_MIN_BYTES = 256 * (1 << 20)  # 256 MiB
+_VISION_CACHE_MAX_BYTES = 4 * (1 << 30)  # 4 GiB
+_VISION_CACHE_FALLBACK_BYTES = 1 * (1 << 30)  # 1 GiB
+
+
+def default_vision_cache_max_bytes(working_set_bytes: Optional[int] = None) -> int:
+    """Derive a RAM-headroom-aware byte ceiling for ``VisionFeatureCache``."""
+    raw = os.environ.get(VISION_CACHE_MAX_ENV)
+    if raw is not None:
+        try:
+            gb = float(raw)
+            if gb > 0:
+                return int(gb * (1 << 30))
+        except ValueError:
+            pass
+    ws = working_set_bytes
+    if ws is None:
+        try:
+            from . import vlm_engine
+
+            ws = vlm_engine._metal_working_set_bytes()
+        except Exception:
+            ws = None
+    if isinstance(ws, int) and ws > 0:
+        return min(
+            _VISION_CACHE_MAX_BYTES,
+            max(_VISION_CACHE_MIN_BYTES, int(ws * _VISION_CACHE_WORKING_SET_SHARE)),
+        )
+    return _VISION_CACHE_FALLBACK_BYTES
+
+
+def _feature_nbytes(obj: Any, *, _seen: Optional[set[int]] = None) -> int:
+    """Recursively sum ``nbytes`` across nested containers holding MLX/NumPy arrays."""
+    if obj is None or isinstance(obj, (str, bytes, bytearray, int, float, bool)):
+        return 0
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        return 0
+    _seen.add(oid)
+    raw_nbytes = getattr(obj, "nbytes", None)
+    if isinstance(raw_nbytes, int) and not isinstance(raw_nbytes, bool):
+        return max(0, int(raw_nbytes))
+    if isinstance(obj, dict):
+        return sum(_feature_nbytes(v, _seen=_seen) for v in obj.values())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return sum(_feature_nbytes(item, _seen=_seen) for item in obj)
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict):
+        return sum(_feature_nbytes(v, _seen=_seen) for v in inst_dict.values())
+    return 0
 
 
 def per_image_content_keys(images) -> tuple[str, ...]:
@@ -71,11 +127,13 @@ class VisionFeatureCache:
             its ``put``).
     """
 
-    def __init__(self, max_entries: int = 20, max_bytes: int = 8_000_000_000):
-        self._cache: OrderedDict[str, mx.array] = OrderedDict()
+    def __init__(self, max_entries: int = 20, max_bytes: Optional[int] = None):
+        self._cache: OrderedDict[str, Any] = OrderedDict()
         self._entry_bytes: dict[str, int] = {}
         self._max_entries = max_entries
-        self._max_bytes = max_bytes
+        self._max_bytes = (
+            default_vision_cache_max_bytes() if max_bytes is None else max(0, int(max_bytes))
+        )
         self._n_bytes = 0
         self._lock = threading.Lock()
         self._hits = 0
@@ -100,16 +158,23 @@ class VisionFeatureCache:
         if not key:
             return
 
-        # A model may store one array or a list of per-image arrays
-        # (deepseek_v4); both count against the byte cap.
+        # A model may store one array, a list/tuple of arrays, or a nested
+        # dict/ModelOutput container; detach lazy graphs and recursively sum bytes.
         try:
             detach_for_cache(features)
-            parts = features if isinstance(features, (list, tuple)) else [features]
-            new_bytes = sum(int(f.nbytes) for f in parts)
-        except Exception:
-            new_bytes = 0
+        except (RuntimeError, TypeError, ValueError) as exc:
+            logging.warning(f"Vision feature cache detach failed for key {key[:16]}: {exc}")
+        new_bytes = _feature_nbytes(features)
 
         with self._lock:
+            if self._max_bytes > 0 and new_bytes > self._max_bytes:
+                if key in self._cache:
+                    self._n_bytes -= self._entry_bytes.pop(key, 0)
+                    self._cache.pop(key, None)
+                logging.debug(
+                    f"Vision feature cache: skipping entry ({new_bytes} bytes > cap {self._max_bytes})"
+                )
+                return
             if key in self._cache:
                 # Replace: subtract the old entry's bytes, then overwrite.
                 self._n_bytes -= self._entry_bytes.get(key, 0)

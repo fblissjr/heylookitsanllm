@@ -151,12 +151,22 @@ def _speculative_walk(
     return accepted, new_tokens[:budget]
 
 
+MAX_SPECULATIVE_HISTORY = 2048
+
+
 def _record_speculative_round(
     draft_model: Any, accepted: float, draft_count: int
 ) -> None:
-    draft_model.accept_lens.append(accepted)
-    if hasattr(draft_model, "draft_lens"):
-        draft_model.draft_lens.append(int(draft_count))
+    accept_lens = getattr(draft_model, "accept_lens", None)
+    if accept_lens is not None:
+        accept_lens.append(accepted)
+        if isinstance(accept_lens, list) and len(accept_lens) > MAX_SPECULATIVE_HISTORY:
+            del accept_lens[:-MAX_SPECULATIVE_HISTORY]
+    draft_lens = getattr(draft_model, "draft_lens", None)
+    if draft_lens is not None:
+        draft_lens.append(int(draft_count))
+        if isinstance(draft_lens, list) and len(draft_lens) > MAX_SPECULATIVE_HISTORY:
+            del draft_lens[:-MAX_SPECULATIVE_HISTORY]
     draft_model.speculative_total_rounds = (
         getattr(draft_model, "speculative_total_rounds", 0) + 1
     )

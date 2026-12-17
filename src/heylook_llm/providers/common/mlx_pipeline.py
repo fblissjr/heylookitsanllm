@@ -2210,11 +2210,16 @@ def install_rank0_apc_sync(
         return
 
     from .prefix_cache import CacheLookupResult
+    from .weak_binding import bind_weak_method, unwrap_upstream
+
+    orig_store_fn, store_needs_self = unwrap_upstream(store, orig_store)
+    orig_lookup_fn, lookup_needs_self = unwrap_upstream(store, orig_lookup)
 
     resident: OrderedDict[tuple[tuple[int, ...], int], int] = OrderedDict()
     cap = max(1, int(max_entries))
 
     def _synced_store(
+        self_store: Any,
         token_ids: Sequence[int],
         prompt_cache: Sequence[Any],
         *,
@@ -2223,7 +2228,16 @@ def install_rank0_apc_sync(
         **kwargs: Any,
     ) -> bool:
         stored = bool(
-            orig_store(
+            orig_store_fn(
+                self_store,
+                token_ids,
+                prompt_cache,
+                extra_hash=extra_hash,
+                trim_tail=trim_tail,
+                **kwargs,
+            )
+            if store_needs_self
+            else orig_store_fn(
                 token_ids,
                 prompt_cache,
                 extra_hash=extra_hash,
@@ -2248,17 +2262,28 @@ def install_rank0_apc_sync(
         return stored
 
     def _synced_lookup_full(
+        self_store: Any,
         token_ids: Sequence[int],
         *,
         extra_hash: int = 0,
         extra_hash_fn: Any = None,
         **kwargs: Any,
     ) -> CacheLookupResult:
-        res = orig_lookup(
-            token_ids,
-            extra_hash=extra_hash,
-            extra_hash_fn=extra_hash_fn,
-            **kwargs,
+        res = (
+            orig_lookup_fn(
+                self_store,
+                token_ids,
+                extra_hash=extra_hash,
+                extra_hash_fn=extra_hash_fn,
+                **kwargs,
+            )
+            if lookup_needs_self
+            else orig_lookup_fn(
+                token_ids,
+                extra_hash=extra_hash,
+                extra_hash_fn=extra_hash_fn,
+                **kwargs,
+            )
         )
         if res is None or res.layers is None or int(res.matched_tokens) <= 0:
             return res
@@ -2291,9 +2316,20 @@ def install_rank0_apc_sync(
         mx.eval(mx.distributed.send(header, 1, group=group))
         return res
 
-    store.store = _synced_store
-    store.lookup_full = _synced_lookup_full
+    store.store = bind_weak_method(store, _synced_store)
+    store.lookup_full = bind_weak_method(store, _synced_lookup_full)
     setattr(store, "_heylook_pipeline_sync_wrapped", True)
+
+
+def uninstall_rank0_apc_sync(store: Any) -> None:
+    """Remove pipeline sync instance wrappers from a ``PrefixCacheStore``."""
+    if store is None:
+        return
+    inst_dict = getattr(store, "__dict__", None)
+    if isinstance(inst_dict, dict):
+        inst_dict.pop("store", None)
+        inst_dict.pop("lookup_full", None)
+        inst_dict.pop("_heylook_pipeline_sync_wrapped", None)
 
 
 def send_pipeline_reset_cache(group: Any = None) -> None:

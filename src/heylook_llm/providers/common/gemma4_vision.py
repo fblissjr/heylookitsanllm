@@ -2,7 +2,6 @@
 
 import inspect
 import logging
-import types
 
 VISUAL_PATCH_KEYS = (
     ("pixel_values", "image_position_ids"),
@@ -321,7 +320,9 @@ def bind_text_masks(model) -> bool:
             "gemma4 text mask fast path stood down: text model is not the shape it was written for"
         )
         return False
-    text_model._make_masks = types.MethodType(gemma4_make_masks, text_model)
+    from .weak_binding import bind_weak_method
+
+    text_model._make_masks = bind_weak_method(text_model, gemma4_make_masks)
     return True
 
 
@@ -385,7 +386,9 @@ def bind_position_gather(model) -> bool:
             "vision position gather stood down: patch embedder is not the shape it was written for"
         )
         return False
-    embedder._position_embeddings = types.MethodType(gathered_position_embeddings, embedder)
+    from .weak_binding import bind_weak_method
+
+    embedder._position_embeddings = bind_weak_method(embedder, gathered_position_embeddings)
     return True
 
 

@@ -257,17 +257,36 @@ def list_preset_snapshots(preset_id: Optional[str] = None) -> list[dict[str, Any
 def delete_preset_snapshots(
     preset_id: str, *, model_id: Optional[str] = None
 ) -> int:
-    """Delete managed snapshot files belonging to ``preset_id`` (optionally one model)."""
+    """Delete managed snapshot files belonging to ``preset_id`` (optionally one model).
+
+    Removes both valid snapshots whose manifest matches ``preset_id`` (and optional
+    ``model_id``) and corrupt/truncated ``.safetensors`` files whose filename matches
+    the deterministic slug prefix for ``preset_id`` (or exact ``(preset_id, model_id)``
+    slug when ``model_id`` is specified).
+    """
     root = preset_snapshot_dir()
     if not root.is_dir():
         return 0
+    preset_prefix = f"{_slug(preset_id)}__"
+    exact_name = (
+        f"{_slug(preset_id)}__{_slug(model_id)}.safetensors"
+        if model_id is not None
+        else None
+    )
     removed = 0
     for path in list(root.glob("*.safetensors")):
         info = inspect_preset_snapshot(path)
-        if info is None or info["preset_id"] != preset_id:
-            continue
-        if model_id is not None and info["model_id"] != model_id:
-            continue
+        if info is not None:
+            if info["preset_id"] != preset_id:
+                continue
+            if model_id is not None and info["model_id"] != model_id:
+                continue
+        else:
+            if exact_name is not None:
+                if path.name != exact_name:
+                    continue
+            elif not path.name.startswith(preset_prefix):
+                continue
         try:
             path.unlink()
             removed += 1

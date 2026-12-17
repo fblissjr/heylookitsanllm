@@ -214,20 +214,47 @@ class _SQLitePresetStore:
             extra["system_media"] = list(rec.system_media)
         if rec.external_key is not None:
             extra["external_key"] = rec.external_key
-        return self._run(
-            lambda db, conn: db.update_preset(
+
+        async def _op(db, conn):
+            prev = await db.get_preset(conn, preset_id)
+            updated = await db.update_preset(
                 conn,
                 preset_id,
                 system_prompt=rec.system_prompt,
                 params=rec.params,
                 **extra,
             )
-        )
+            return prev, updated
+
+        prev, updated = self._run(_op)
+        if updated is not None:
+            prev_params = (prev or {}).get("params") or {}
+            new_params = updated.get("params") or {}
+            thinking_changed = any(
+                prev_params.get(k) != new_params.get(k)
+                for k in ("enable_thinking", "reasoning_effort")
+            )
+            if (
+                prev is None
+                or prev.get("system_prompt") != updated.get("system_prompt")
+                or prev.get("system_media") != updated.get("system_media")
+                or prev.get("composition") != updated.get("composition")
+                or thinking_changed
+            ):
+                from heylook_llm import preset_snapshots
+
+                preset_snapshots.delete_preset_snapshots(updated["id"])
+        return updated
 
     def update_preset_prompt(self, preset_id: str, system_prompt: str | None) -> dict[str, Any]:
-        return self._run(
+        updated = self._run(
             lambda db, conn: db.update_preset(conn, preset_id, system_prompt=system_prompt)
         )
+        if updated is not None:
+            from heylook_llm import preset_snapshots
+
+            preset_snapshots.delete_preset_snapshots(updated["id"])
+        return updated
 
 
 def _open_store(

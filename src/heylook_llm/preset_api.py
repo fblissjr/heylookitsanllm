@@ -51,6 +51,11 @@ assert frozenset(PresetKind.__args__) == db.VALID_PRESET_KINDS
 MAX_COMPOSITION_DEPTH = 4
 MAX_EXPANDED_PRESETS = 64
 _SNAPSHOT_THINKING_KEYS = frozenset({"enable_thinking", "reasoning_effort"})
+_PRESET_SNAPSHOT_EPOCH: dict[str, int] = {}
+
+
+def _bump_snapshot_epoch(preset_id: str) -> None:
+    _PRESET_SNAPSHOT_EPOCH[preset_id] = _PRESET_SNAPSHOT_EPOCH.get(preset_id, 0) + 1
 
 
 # `params` uses the INTERNAL sampler spellings, the same ones the conversation
@@ -1228,6 +1233,7 @@ async def _run_preset_sync(
 
         # Unlink invalidated disk snapshots only AFTER the SQLite transaction commits.
         for pid in dict.fromkeys(snapshots_to_delete):
+            _bump_snapshot_epoch(pid)
             await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, pid)
 
     return PresetSyncResponse(
@@ -1776,6 +1782,7 @@ async def create_preset_snapshot(
     canonical_id = preset["id"]
     out_path = preset_snapshots.snapshot_path_for(canonical_id, body.model_id)
     p_hash = preset_snapshots.prompt_sha256(sys_prompt)
+    start_epoch = _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0)
     params = preset.get("params") or {}
     request_id = resolve_request_id(request.headers.get("X-Request-ID"), prefix="snap")
     abort_event = AbortEvent()
@@ -1816,6 +1823,20 @@ async def create_preset_snapshot(
     except KeyError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
+    # Guard warm-vs-delete/update TOCTOU: if the preset or its snapshots were
+    # modified or deleted while warming, unlink the stale artifact and report 409.
+    latest = await db.get_preset(conn, canonical_id)
+    if (
+        latest is None
+        or _PRESET_SNAPSHOT_EPOCH.get(canonical_id, 0) != start_epoch
+        or preset_snapshots.prompt_sha256(latest.get("system_prompt") or "") != p_hash
+    ):
+        await asyncio.to_thread(out_path.unlink, missing_ok=True)
+        raise HTTPException(
+            status_code=409,
+            detail="Preset or snapshot was modified or deleted during warmup",
+        )
+
     return PresetSnapshotInfo(
         preset_id=canonical_id,
         model_id=body.model_id,
@@ -1840,6 +1861,7 @@ async def delete_preset_snapshot(
     conn = _get_db(request)
     preset = await db.get_preset(conn, preset_id)
     canonical_id = preset["id"] if preset is not None else preset_id
+    _bump_snapshot_epoch(canonical_id)
     removed = await asyncio.to_thread(
         preset_snapshots.delete_preset_snapshots, canonical_id, model_id=model_id
     )
@@ -1877,6 +1899,7 @@ async def update_preset(preset_id: str, request: Request, body: PresetUpdate):
         prev_params.get(k) != new_params.get(k) for k in _SNAPSHOT_THINKING_KEYS
     )
     if "system_prompt" in kwargs or "system_media" in kwargs or "composition" in kwargs or thinking_changed:
+        _bump_snapshot_epoch(preset["id"])
         await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, preset["id"])
     return preset
 
@@ -1895,5 +1918,6 @@ async def delete_preset(preset_id: str, request: Request):
     deleted = await db.delete_preset(conn, canonical_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Preset not found")
+    _bump_snapshot_epoch(canonical_id)
     await asyncio.to_thread(preset_snapshots.delete_preset_snapshots, canonical_id)
     return {"status": "deleted", "id": canonical_id}

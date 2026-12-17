@@ -1014,8 +1014,6 @@ def bind_gemma4_text_layers(
 def _bind_logits_from_hidden(
     lm, *, min_out_rows: int, skip_8bit_qmv: bool = False
 ) -> bool:
-    import types
-
     text_model = getattr(lm, "model", None)
     embed = getattr(text_model, "embed_tokens", None)
     if embed is None:
@@ -1045,8 +1043,10 @@ def _bind_logits_from_hidden(
             logits = logit_softcap(self.final_logit_softcapping, logits)
         return logits
 
+    from .weak_binding import bind_weak_method
+
     setattr(logits_from_hidden, "_heylook_patch", _PATCH_LOGITS)
-    lm.logits_from_hidden = types.MethodType(logits_from_hidden, lm)
+    lm.logits_from_hidden = bind_weak_method(lm, logits_from_hidden)
     return True
 
 
@@ -1101,8 +1101,6 @@ def slice_gemma4_maskless_swa(
 
 
 def _bind_shared_kv_from_cache(lm) -> bool:
-    import types
-
     current = getattr(lm, "shared_kv_from_cache", None)
     if getattr(getattr(current, "__func__", None), "_heylook_patch", None) == _PATCH_SHARED_KV:
         return True
@@ -1117,7 +1115,12 @@ def _bind_shared_kv_from_cache(lm) -> bool:
         RotatingKVCache,
     )
 
-    upstream = current
+    from .weak_binding import bind_weak_method, unwrap_upstream
+
+    upstream_fn, upstream_needs_self = unwrap_upstream(lm, current)
+
+    def _call_upstream(lm_self, caches):
+        return upstream_fn(lm_self, caches) if upstream_needs_self else upstream_fn(caches)
 
     def shared_kv_from_cache(self, caches):
         selected = {
@@ -1131,18 +1134,18 @@ def _bind_shared_kv_from_cache(lm) -> bool:
                 if cache.keys is None or cache.values is None:
                     continue
                 if not _is_unpadded_single_row_batch_cache(cache):
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 kv = _extract_unpadded_single_row_kv(cache)
                 if kv is None:
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 shared[layer_type] = kv
             elif isinstance(cache, BufferedRotatingKVCache):
                 if int(getattr(cache, "keep", 0) or 0) != 0:
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 if cache.keys is None or cache.values is None:
                     continue
                 if isinstance(cache.keys, tuple) or isinstance(cache.values, tuple):
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 end = int(cache._idx)
                 start = max(0, end - int(cache.max_size))
                 shared[layer_type] = (
@@ -1153,7 +1156,7 @@ def _bind_shared_kv_from_cache(lm) -> bool:
                 if cache.keys is None or cache.values is None:
                     continue
                 if isinstance(cache.keys, tuple) or isinstance(cache.values, tuple):
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 keys, values = cache.state[:2]
                 if keys is None or values is None:
                     continue
@@ -1168,18 +1171,18 @@ def _bind_shared_kv_from_cache(lm) -> bool:
                 if cache.keys is None or cache.values is None:
                     continue
                 if isinstance(cache.keys, tuple) or isinstance(cache.values, tuple):
-                    return upstream(caches)
+                    return _call_upstream(self, caches)
                 keys, values = cache.state[:2]
                 if keys is None or values is None:
                     continue
                 shared[layer_type] = (keys, values)
             else:
-                return upstream(caches)
+                return _call_upstream(self, caches)
         return shared
 
     setattr(shared_kv_from_cache, "_heylook_patch", _PATCH_SHARED_KV)
-    setattr(shared_kv_from_cache, "_heylook_upstream", upstream)
-    lm.shared_kv_from_cache = types.MethodType(shared_kv_from_cache, lm)
+    setattr(shared_kv_from_cache, "_heylook_upstream", upstream_fn)
+    lm.shared_kv_from_cache = bind_weak_method(lm, shared_kv_from_cache)
     return True
 
 
@@ -1267,8 +1270,6 @@ class _FastB1RotatingTransaction:
 
 
 def _bind_speculative_verify_hidden(lm) -> bool:
-    import types
-
     current = getattr(lm, "speculative_verify_hidden", None)
     if getattr(getattr(current, "__func__", None), "_heylook_patch", None) == _PATCH_VERIFY_HIDDEN:
         return True
@@ -1283,7 +1284,9 @@ def _bind_speculative_verify_hidden(lm) -> bool:
     except ImportError:
         return False
 
-    upstream = current
+    from .weak_binding import bind_weak_method, unwrap_upstream
+
+    upstream_fn, upstream_needs_self = unwrap_upstream(lm, current)
 
     def speculative_verify_hidden(self, inputs, cache):
         length = int(inputs.shape[1]) if getattr(inputs, "ndim", 0) == 2 else 0
@@ -1333,11 +1336,11 @@ def _bind_speculative_verify_hidden(lm) -> bool:
                 except BaseException:
                     tx.abort()
                     raise
-        return upstream(inputs, cache)
+        return upstream_fn(self, inputs, cache) if upstream_needs_self else upstream_fn(inputs, cache)
 
     setattr(speculative_verify_hidden, "_heylook_patch", _PATCH_VERIFY_HIDDEN)
-    setattr(speculative_verify_hidden, "_heylook_upstream", upstream)
-    lm.speculative_verify_hidden = types.MethodType(speculative_verify_hidden, lm)
+    setattr(speculative_verify_hidden, "_heylook_upstream", upstream_fn)
+    lm.speculative_verify_hidden = bind_weak_method(lm, speculative_verify_hidden)
     return True
 
 

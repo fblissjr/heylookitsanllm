@@ -229,8 +229,6 @@ def _qwen3_5_lm_looks_compatible(lm) -> bool:
 
 
 def _bind_qwen3_5_verify(lm) -> bool:
-    import types
-
     if not _qwen3_5_lm_looks_compatible(lm):
         return False
 
@@ -261,9 +259,11 @@ def _bind_qwen3_5_verify(lm) -> bool:
     if verifier is None or not callable(advance_lengths_info) or not callable(gdn_update):
         return False
 
-    upstream_verify = cur_verify
-    upstream_logits = lm.speculative_logits_from_hidden
-    upstream_argmax = lm.speculative_argmax_from_hidden
+    from .weak_binding import bind_weak_method, unwrap_upstream
+
+    upstream_verify_fn, verify_needs_self = unwrap_upstream(lm, cur_verify)
+    upstream_logits_fn, logits_needs_self = unwrap_upstream(lm, lm.speculative_logits_from_hidden)
+    upstream_argmax_fn, argmax_needs_self = unwrap_upstream(lm, lm.speculative_argmax_from_hidden)
 
     def _can_run_fast_b1(lm_self, inputs, cache) -> bool:
         if (
@@ -321,7 +321,11 @@ def _bind_qwen3_5_verify(lm) -> bool:
 
     def speculative_verify_hidden(self, inputs, cache):
         if not _can_run_fast_b1(self, inputs, cache):
-            return upstream_verify(inputs, cache)
+            return (
+                upstream_verify_fn(self, inputs, cache)
+                if verify_needs_self
+                else upstream_verify_fn(inputs, cache)
+            )
 
         seq_len = int(inputs.shape[1])
         fa_cache = cache[self.model.fa_idx]
@@ -478,24 +482,24 @@ def _bind_qwen3_5_verify(lm) -> bool:
         logits = _head_logits_b1_8bit(self, hidden)
         if logits is not None:
             return logits
-        return upstream_logits(hidden)
+        return upstream_logits_fn(self, hidden) if logits_needs_self else upstream_logits_fn(hidden)
 
     def speculative_argmax_from_hidden(self, hidden):
         logits = _head_logits_b1_8bit(self, hidden)
         if logits is not None:
             return mx.argmax(logits, axis=-1).astype(mx.int32)
-        return upstream_argmax(hidden)
+        return upstream_argmax_fn(self, hidden) if argmax_needs_self else upstream_argmax_fn(hidden)
 
     setattr(speculative_verify_hidden, "_heylook_patch", _PATCH_VERIFY)
-    setattr(speculative_verify_hidden, "_heylook_upstream", upstream_verify)
+    setattr(speculative_verify_hidden, "_heylook_upstream", upstream_verify_fn)
     setattr(speculative_logits_from_hidden, "_heylook_patch", _PATCH_LOGITS)
-    setattr(speculative_logits_from_hidden, "_heylook_upstream", upstream_logits)
+    setattr(speculative_logits_from_hidden, "_heylook_upstream", upstream_logits_fn)
     setattr(speculative_argmax_from_hidden, "_heylook_patch", _PATCH_ARGMAX)
-    setattr(speculative_argmax_from_hidden, "_heylook_upstream", upstream_argmax)
+    setattr(speculative_argmax_from_hidden, "_heylook_upstream", upstream_argmax_fn)
 
-    lm.speculative_verify_hidden = types.MethodType(speculative_verify_hidden, lm)
-    lm.speculative_logits_from_hidden = types.MethodType(speculative_logits_from_hidden, lm)
-    lm.speculative_argmax_from_hidden = types.MethodType(speculative_argmax_from_hidden, lm)
+    lm.speculative_verify_hidden = bind_weak_method(lm, speculative_verify_hidden)
+    lm.speculative_logits_from_hidden = bind_weak_method(lm, speculative_logits_from_hidden)
+    lm.speculative_argmax_from_hidden = bind_weak_method(lm, speculative_argmax_from_hidden)
     return True
 
 

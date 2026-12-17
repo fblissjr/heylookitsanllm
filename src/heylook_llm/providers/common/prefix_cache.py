@@ -180,7 +180,10 @@ class _BackingTracker:
             weakref.WeakKeyDictionary()
         )
 
-    def token_for(
+    def clear(self) -> None:
+        self._by_cache.clear()
+
+    def peek_token(
         self,
         cache_obj: Any,
         keys: Optional[mx.array],
@@ -195,7 +198,7 @@ class _BackingTracker:
         try:
             prev = self._by_cache.get(cache_obj)
         except TypeError:
-            return object()
+            return None
         if (
             prev is not None
             and prev[0] is keys
@@ -205,11 +208,83 @@ class _BackingTracker:
             and prev[4] == offset
         ):
             return prev[5]
+        return None
+
+    def commit(
+        self,
+        entries: Sequence[tuple[Any, Any, Any, int, object]],
+    ) -> None:
+        for cache_obj, keys, values, offset, tok in entries:
+            if keys is None or values is None:
+                continue
+            k_shape = tuple(getattr(keys, "shape", ()))
+            v_shape = tuple(getattr(values, "shape", ()))
+            try:
+                self._by_cache[cache_obj] = (keys, values, k_shape, v_shape, offset, tok)
+            except TypeError:
+                pass
+
+    def token_for(
+        self,
+        cache_obj: Any,
+        keys: Optional[mx.array],
+        values: Optional[mx.array],
+        *,
+        offset: int,
+    ) -> Optional[object]:
+        if keys is None or values is None:
+            return None
+        existing = self.peek_token(cache_obj, keys, values, offset=offset)
+        if existing is not None:
+            return existing
         tok = object()
-        try:
-            self._by_cache[cache_obj] = (keys, values, k_shape, v_shape, offset, tok)
-        except TypeError:
-            pass
+        self.commit([(cache_obj, keys, values, offset, tok)])
+        return tok
+
+
+class _StagedBackingTracker:
+    """Read-only proxy over ``_BackingTracker`` that defers writes until store acceptance."""
+
+    def __init__(self, tracker: _BackingTracker, lock: threading.RLock) -> None:
+        self._tracker = tracker
+        self._lock = lock
+        self.pending: list[tuple[Any, Any, Any, int, object]] = []
+        self.existing_tokens: set[object] = set()
+        self._local: dict[int, tuple[Any, Any, Any, tuple, tuple, int, object]] = {}
+
+    def token_for(
+        self,
+        cache_obj: Any,
+        keys: Optional[mx.array],
+        values: Optional[mx.array],
+        *,
+        offset: int,
+    ) -> Optional[object]:
+        if keys is None or values is None:
+            return None
+        k_shape = tuple(getattr(keys, "shape", ()))
+        v_shape = tuple(getattr(values, "shape", ()))
+        cid = id(cache_obj)
+        local = self._local.get(cid)
+        if (
+            local is not None
+            and local[0] is cache_obj
+            and local[1] is keys
+            and local[2] is values
+            and local[3] == k_shape
+            and local[4] == v_shape
+            and local[5] == offset
+        ):
+            return local[6]
+        with self._lock:
+            existing = self._tracker.peek_token(cache_obj, keys, values, offset=offset)
+        if existing is not None:
+            self.existing_tokens.add(existing)
+            self._local[cid] = (cache_obj, keys, values, k_shape, v_shape, offset, existing)
+            return existing
+        tok = object()
+        self._local[cid] = (cache_obj, keys, values, k_shape, v_shape, offset, tok)
+        self.pending.append((cache_obj, keys, values, offset, tok))
         return tok
 
 
@@ -1125,9 +1200,45 @@ class _CacheEntry:
         return self.min_match_len == 0
 
 
+def _leaf_kv_physical_bytes(leaf: _LayerSnapshot) -> int:
+    """Physical bytes of a KV/rotating slab, scaling slice views by ``backing_len``."""
+    if leaf.keys is None or leaf.values is None:
+        return 0
+    kv_bytes = _nbytes(leaf.keys) + _nbytes(leaf.values)
+    slice_len = int(leaf.keys.shape[2]) if getattr(leaf.keys, "ndim", 0) >= 3 else 0
+    if leaf.backing_len > slice_len > 0:
+        return (kv_bytes * int(leaf.backing_len)) // slice_len
+    return kv_bytes
+
+
+def _leaf_qsa_index_physical_bytes(leaf: _LayerSnapshot) -> int:
+    """Physical bytes of QSA index tensors, scaling slice views by backing lengths."""
+    total = 0
+    if leaf.index_keys is not None:
+        ik_bytes = _nbytes(leaf.index_keys) + _nbytes(leaf.index_position_ids)
+        ik_len = int(leaf.index_keys.shape[1]) if getattr(leaf.index_keys, "ndim", 0) >= 2 else 0
+        if leaf.index_backing_len > ik_len > 0:
+            total += (ik_bytes * int(leaf.index_backing_len)) // ik_len
+        else:
+            total += ik_bytes
+    if leaf.index_block_keys is not None:
+        blk_bytes = _nbytes(leaf.index_block_keys)
+        blk_len = (
+            int(leaf.index_block_keys.shape[2])
+            if getattr(leaf.index_block_keys, "ndim", 0) >= 3
+            else 0
+        )
+        if leaf.index_block_backing_len > blk_len > 0:
+            total += (blk_bytes * int(leaf.index_block_backing_len)) // blk_len
+        else:
+            total += blk_bytes
+    return total
+
+
 def _compute_entries_bytes(entries: Sequence[_CacheEntry]) -> int:
     """Compute physical memory across ``entries``, deduplicating CoW backing slabs."""
-    max_by_token: dict[object, int] = {}
+    max_kv_by_token: dict[object, int] = {}
+    max_qsa_idx_by_token: dict[object, int] = {}
     unshared = 0
     for entry in entries:
         unshared += _nbytes(entry.rope_deltas)
@@ -1136,24 +1247,29 @@ def _compute_entries_bytes(entries: Sequence[_CacheEntry]) -> int:
         if entry.drafter_layers:
             all_snaps.extend(entry.drafter_layers)
         for leaf in _iter_leaf_snapshots(all_snaps):
-            if leaf.kind == "qsa_kv" and leaf.backing_token is not None:
-                kv_bytes = _nbytes(leaf.keys) + _nbytes(leaf.values)
-                prev = max_by_token.get(leaf.backing_token, 0)
-                if kv_bytes > prev:
-                    max_by_token[leaf.backing_token] = kv_bytes
-                unshared += (
-                    _nbytes(leaf.index_keys)
-                    + _nbytes(leaf.index_position_ids)
-                    + _nbytes(leaf.index_block_keys)
-                )
-            elif leaf.kind in ("kv", "rotating") and leaf.backing_token is not None:
-                lbytes = leaf.logical_bytes
-                prev = max_by_token.get(leaf.backing_token, 0)
-                if lbytes > prev:
-                    max_by_token[leaf.backing_token] = lbytes
+            if leaf.kind == "qsa_kv":
+                kv_phys = _leaf_kv_physical_bytes(leaf)
+                idx_phys = _leaf_qsa_index_physical_bytes(leaf)
+                if leaf.backing_token is not None:
+                    prev = max_kv_by_token.get(leaf.backing_token, 0)
+                    if kv_phys > prev:
+                        max_kv_by_token[leaf.backing_token] = kv_phys
+                    prev_idx = max_qsa_idx_by_token.get(leaf.backing_token, 0)
+                    if idx_phys > prev_idx:
+                        max_qsa_idx_by_token[leaf.backing_token] = idx_phys
+                else:
+                    unshared += kv_phys + idx_phys
+            elif leaf.kind in ("kv", "rotating"):
+                kv_phys = _leaf_kv_physical_bytes(leaf)
+                if leaf.backing_token is not None:
+                    prev = max_kv_by_token.get(leaf.backing_token, 0)
+                    if kv_phys > prev:
+                        max_kv_by_token[leaf.backing_token] = kv_phys
+                else:
+                    unshared += kv_phys
             else:
                 unshared += leaf.logical_bytes
-    return unshared + sum(max_by_token.values())
+    return unshared + sum(max_kv_by_token.values()) + sum(max_qsa_idx_by_token.values())
 
 
 def _longest_common_prefix(a: tuple[int, ...], b: tuple[int, ...], limit: int) -> int:
@@ -1215,6 +1331,7 @@ class PrefixCacheStore:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._backing_tracker.clear()
             self._total_bytes = 0
 
     def memory_headroom_bytes(self) -> Optional[int]:
@@ -1254,15 +1371,68 @@ class PrefixCacheStore:
     def _recompute_total_bytes_locked(self) -> None:
         self._total_bytes = _compute_entries_bytes(list(self._entries.values()))
 
+    def _rearm_compaction_for_tokens_locked(self, tokens: set[object]) -> None:
+        """Re-arm ``needs_compact`` on surviving siblings when a backing slab loses its widest owner."""
+        if not tokens:
+            return
+        groups: dict[object, list[tuple[_CacheEntry, _LayerSnapshot]]] = {}
+        for entry in self._entries.values():
+            snaps = list(entry.layers)
+            if entry.drafter_layers:
+                snaps.extend(entry.drafter_layers)
+            for leaf in _iter_leaf_snapshots(snaps):
+                if leaf.kind in ("kv", "qsa_kv", "rotating") and leaf.backing_token in tokens:
+                    groups.setdefault(leaf.backing_token, []).append((entry, leaf))
+        for pairs in groups.values():
+            _, widest = max(
+                pairs,
+                key=lambda pair: pair[1].idx if pair[1].kind == "rotating" else pair[1].offset,
+            )
+            widest_len = widest.idx if widest.kind == "rotating" else widest.offset
+            if (
+                widest.keys is not None
+                and widest.values is not None
+                and widest.backing_len > widest_len + 256
+            ):
+                for entry, leaf in pairs:
+                    leaf.needs_compact = True
+                    entry.needs_compact = True
+
+    def rearm_compaction(self, token_ids: Sequence[int], *, extra_hash: int = 0) -> None:
+        """Re-arm compaction for an existing entry's shared backing slabs (e.g. when post-gen store failed)."""
+        key = (extra_hash, tuple(int(t) for t in token_ids))
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            snaps = list(entry.layers)
+            if entry.drafter_layers:
+                snaps.extend(entry.drafter_layers)
+            tokens = {
+                leaf.backing_token
+                for leaf in _iter_leaf_snapshots(snaps)
+                if leaf.backing_token is not None
+            }
+            self._rearm_compaction_for_tokens_locked(tokens)
+
     def _evict_key_locked(self, key: tuple[int, tuple[int, ...]]) -> Optional[_CacheEntry]:
         removed = self._entries.pop(key, None)
         if removed is not None:
+            snaps = list(removed.layers)
+            if removed.drafter_layers:
+                snaps.extend(removed.drafter_layers)
+            removed_tokens = {
+                leaf.backing_token
+                for leaf in _iter_leaf_snapshots(snaps)
+                if leaf.backing_token is not None
+            }
+            self._rearm_compaction_for_tokens_locked(removed_tokens)
             self._recompute_total_bytes_locked()
         return removed
 
     def _make_room_locked(
         self, needed_bytes: int, candidate_entry: Optional[_CacheEntry] = None
-    ) -> None:
+    ) -> bool:
         while len(self._entries) > self.max_entries:
             oldest_key, _ = next(iter(self._entries.items()))
             self._evict_key_locked(oldest_key)
@@ -1278,7 +1448,14 @@ class PrefixCacheStore:
                 oldest_key, _ = next(iter(self._entries.items()))
                 self._evict_key_locked(oldest_key)
                 self.memory_evictions += 1
-        if self.memory_reserve_bytes > 0 and self._entries:
+            projected_after = (
+                _compute_entries_bytes([*self._entries.values(), candidate_entry])
+                if candidate_entry is not None
+                else self._total_bytes + needed_bytes
+            )
+            if projected_after > self.memory_max_bytes:
+                return False
+        if self.memory_reserve_bytes > 0:
             headroom = self._headroom_fn()
             if headroom is not None and headroom - needed_bytes < self.memory_reserve_bytes:
                 deficit = self.memory_reserve_bytes - (headroom - needed_bytes)
@@ -1289,6 +1466,9 @@ class PrefixCacheStore:
                     self._evict_key_locked(oldest_key)
                     self.memory_evictions += 1
                     freed += max(0, before_total - self._total_bytes)
+                if freed < deficit:
+                    return False
+        return True
 
     def lookup_full(
         self,
@@ -1515,6 +1695,7 @@ class PrefixCacheStore:
         if target_len <= 0 or kv_trim < 0 or not prompt_cache:
             return False
 
+        staged_tracker = _StagedBackingTracker(self._backing_tracker, self._lock)
         layers: list[_LayerSnapshot] = []
         for idx, c in enumerate(prompt_cache):
             snap = _snapshot_layer(
@@ -1522,7 +1703,7 @@ class PrefixCacheStore:
                 trim_tail=kv_trim,
                 target_len=target_len,
                 allow_kv_compact=allow_kv_compact,
-                backing_tracker=self._backing_tracker,
+                backing_tracker=staged_tracker,
             )
             if snap is None and layer_fallbacks is not None:
                 fb = layer_fallbacks.get(idx)
@@ -1547,7 +1728,7 @@ class PrefixCacheStore:
                         trim_tail=int(drafter_trim_tail),
                         target_len=d_raw_target,
                         allow_kv_compact=allow_kv_compact,
-                        backing_tracker=self._backing_tracker,
+                        backing_tracker=staged_tracker,
                     )
                     if d_snap is None:
                         d_ok = False
@@ -1593,18 +1774,22 @@ class PrefixCacheStore:
             drafter_last_hidden=dh_view,
         )
         entry.nbytes = _compute_entries_bytes([entry])
-        if self.memory_max_bytes > 0 and entry.nbytes > self.memory_max_bytes:
-            return False
 
         with self._lock:
+            if self.memory_max_bytes > 0 and entry.nbytes > self.memory_max_bytes:
+                self._rearm_compaction_for_tokens_locked(staged_tracker.existing_tokens)
+                return False
             self._evict_key_locked(key)
             projected = _compute_entries_bytes([*self._entries.values(), entry])
             needed_bytes = max(0, projected - self._total_bytes)
-            self._make_room_locked(needed_bytes, candidate_entry=entry)
+            if not self._make_room_locked(needed_bytes, candidate_entry=entry):
+                self._rearm_compaction_for_tokens_locked(staged_tracker.existing_tokens)
+                return False
             if len(self._entries) >= self.max_entries:
                 oldest_key, _ = next(iter(self._entries.items()))
                 self._evict_key_locked(oldest_key)
             self._entries[key] = entry
+            self._backing_tracker.commit(staged_tracker.pending)
             self._recompute_total_bytes_locked()
             self.stored += 1
             return True
@@ -2123,7 +2308,16 @@ class PrefixCacheStore:
             self._evict_key_locked(key)
             projected = _compute_entries_bytes([*self._entries.values(), entry])
             needed_bytes = max(0, projected - self._total_bytes)
-            self._make_room_locked(needed_bytes, candidate_entry=entry)
+            if not self._make_room_locked(needed_bytes, candidate_entry=entry):
+                return {
+                    "filename": in_path.name,
+                    "tokens": len(token_ids),
+                    "layers": len(layers),
+                    "has_drafter": drafter_layers is not None,
+                    "nbytes": entry.nbytes,
+                    "stored": False,
+                    "backend": "cow_prefix",
+                }
             if len(self._entries) >= self.max_entries:
                 oldest_key, _ = next(iter(self._entries.items()))
                 self._evict_key_locked(oldest_key)
