@@ -21,7 +21,6 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **Intermittent Metal fault cascade under heavy load-unload churn:** Investigate `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` cascade observed under repeated load/unload churn; candidate mitigation is detecting the fault signature and surfacing a restart hint.
 - [ ] **List-form `chat_template` handling:** Decide whether `_read_embedded_template` picks the `"default"` entry from HF's `[{"name", "template"}]` list format or logs the list case explicitly.
 - [ ] **Coordinated removal of `config.vision` mirror:** Migrate remaining readers (`capabilities.py`, `model_importer.py`, `loader_routing.py`) to `modalities`, then remove the derived `vision` bool mirror in one coordinated change.
-- [ ] **Distributed MLX pipeline ring deadlocks & 2-rank mock-ring harness (deferred Track 7 from `v2.0.481` audit):** Audit `mlx_pipeline.py` collective `all_sum`/`all_gather` mismatch and exception-recovery paths across asymmetric multi-Mac ranks, and add a deterministic 2-rank mock-ring test harness before expanding multi-Mac MLX pipeline features.
 
 ### Observability, Presets & Tooling
 - [ ] **Observability signals:** Thread `modalities` dimension into `request_complete`, and add a never-stops health signal for models consistently hitting `stop_reason=length`/`abort`.

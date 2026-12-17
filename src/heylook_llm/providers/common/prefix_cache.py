@@ -312,7 +312,6 @@ class _LayerSnapshot:
     index_block_backing_len: int = 0
     arrays: Optional[list[Optional[mx.array]]] = None
     children: Optional[tuple["_LayerSnapshot", ...]] = None
-    spec_notify_group: Any = None
 
     @property
     def trimmable(self) -> bool:
@@ -774,7 +773,6 @@ def _snapshot_offset_stub(
         needs_compact=False,
         backing_token=None,
         backing_len=0,
-        spec_notify_group=getattr(c, "_spec_notify_group", None),
     )
 
 
@@ -1115,10 +1113,7 @@ def _restore_offset_stub(
     del use_buffered_rotating, buffer_size
     from .mlx_pipeline import _OffsetStubCache
 
-    return _OffsetStubCache(
-        offset=int(match_len),
-        spec_notify_group=snap.spec_notify_group,
-    )
+    return _OffsetStubCache(offset=int(match_len))
 
 
 _RESTORE_HANDLERS: dict[str, Callable[..., Any]] = {

@@ -282,7 +282,7 @@ def test_can_use_b1_runner_gating():
 
     # AttentionSinkKVCache and _OffsetStubCache are natively supported by PrefixCacheStore.
     assert cache_layout_supported([AttentionSinkKVCache(max_size=8)]) is True
-    stub = _OffsetStubCache(offset=4, spec_notify_group="grp0")
+    stub = _OffsetStubCache(offset=4)
     assert cache_layout_supported([stub]) is True
     store = PrefixCacheStore(max_entries=4)
     assert store.store([1, 2, 3, 4], [stub]) is True
@@ -291,7 +291,6 @@ def test_can_use_b1_runner_gating():
     assert hit.layers is not None and len(hit.layers) == 1
     assert isinstance(hit.layers[0], _OffsetStubCache)
     assert hit.layers[0].offset == 4
-    assert hit.layers[0]._spec_notify_group == "grp0"
 
 
 @pytest.mark.unit

@@ -272,8 +272,7 @@ def test_offset_stub_cache_prefix_cache_store_contract() -> None:
     kv = KVCache()
     kv.update_and_fetch(mx.zeros((1, 2, 8, 4)), mx.zeros((1, 2, 8, 4)))
     mx.eval(kv.state)
-    sentinel_group = object()
-    stub = _OffsetStubCache(offset=8, spec_notify_group=sentinel_group)
+    stub = _OffsetStubCache(offset=8)
     caches = [kv, stub]
     assert cache_layout_supported(caches) is True
 
@@ -288,7 +287,6 @@ def test_offset_stub_cache_prefix_cache_store_contract() -> None:
     assert hit6.layers[0].offset == 6
     assert isinstance(hit6.layers[1], _OffsetStubCache)
     assert hit6.layers[1].offset == 6
-    assert hit6.layers[1]._spec_notify_group is sentinel_group
 
     # Partial 4-token prefix trims both KV and _OffsetStubCache to 4
     hit4 = store.lookup_full(tokens[:4] + [999, 998])
@@ -296,7 +294,6 @@ def test_offset_stub_cache_prefix_cache_store_contract() -> None:
     assert hit4.layers is not None
     assert hit4.layers[0].offset == 4
     assert hit4.layers[1].offset == 4
-    assert hit4.layers[1]._spec_notify_group is sentinel_group
 
 
 def test_repoint_model_probe_indices_moves_fa_and_ssm_idx_to_owned_slice() -> None:
@@ -800,120 +797,148 @@ def test_worker_loop_handles_apc_snapshot_restore_and_unload(
     assert seen_r1 == [0, 5, 5]
 
 
-def test_rank0_and_rank1_speculative_cache_transaction_sync(
+def test_final_stage_recv_anchored_to_boundary_cache_on_chunked_prefill_and_apc_restore(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mlx_vlm.models.cache import ArraysCache, KVCache
-    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    """Evaluating only [c.state for c in cache] (chunked prefill) keeps both
+    Rank 0's boundary Send and final-stage Recv anchored on c[end_layer - 1]
+    for both fresh make_cache() lists and PrefixCacheStore-restored caches."""
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+    from mlx_vlm.models.cache import KVCache
 
-    headers: list[Any] = []
+    recv_tokens: list[int] = []
+    dep_edges: list[tuple[Any, Any]] = []
+    orig_depends = mp.mx.depends
+
+    def _fake_send(x, dst, group=None):
+        return x
+
+    def _fake_recv_like(x, src, group=None):
+        tok = len(recv_tokens) + 1
+        recv_tokens.append(tok)
+        return x
+
+    def _spy_depends(a, b):
+        dep_edges.append((a, b))
+        return orig_depends(a, b)
+
+    monkeypatch.setattr(mp.mx.distributed, "send", _fake_send)
+    monkeypatch.setattr(mp.mx.distributed, "recv_like", _fake_recv_like)
+    monkeypatch.setattr(mp.mx, "depends", _spy_depends)
+
+    class _KVLayer(nn.Module):
+        def __call__(self, x, cache=None, **_kw):
+            b, s = int(x.shape[0]), int(x.shape[1])
+            if isinstance(cache, KVCache):
+                cache.update_and_fetch(
+                    mx.zeros((b, 1, s, 4), dtype=mx.float32),
+                    mx.zeros((b, 1, s, 4), dtype=mx.float32),
+                )
+            return x
+
+    class _ChunkLM:
+        def __init__(self) -> None:
+            self.layers = [_KVLayer(), _KVLayer(), _KVLayer(), _KVLayer()]
+
+        def make_cache(self):
+            return [KVCache() for _ in range(4)]
+
+        def __call__(self, inputs, cache=None, **_kw):
+            h = mx.zeros((int(inputs.shape[0]), int(inputs.shape[1]), 4), dtype=mx.float32)
+            for idx, layer in enumerate(self.layers):
+                h = layer(h, cache=cache[idx] if cache is not None else None)
+            return h
+
+    g0 = _FakeGroup(0, 2)
+    lm = _ChunkLM()
+    mp.apply_asymmetric_pipeline(lm, group=g0, ratios=(0.5, 0.5))
+    mp.install_rank0_step_coordinator(lm, group=g0)
+
+    # 1. Fresh cache from make_cache(): layer 3 stub is weakref-anchored to layer 1 KVCache
+    c0 = lm.make_cache()
+    assert isinstance(c0[1], KVCache)
+    assert isinstance(c0[3], _OffsetStubCache)
+    assert c0[3]._anchor_cache_ref is not None and c0[3]._anchor_cache_ref() is c0[1]
+
+    dep_edges.clear()
+    _discarded_logits = lm(mx.zeros((1, 4), dtype=mx.int32), cache=c0)
+    # Two attaches on c0[1].keys (Send + Recv) plus one mx.depends(h, x) inside _FinalStageRecvWrapper
+    assert len(dep_edges) >= 3
+    assert c0[3]._pending_recv is None
+    mx.eval([c.state for c in c0])
+    assert len(recv_tokens) == 1
+
+    # 2. Restored cache from PrefixCacheStore.lookup_full(): fresh stub has no weakref yet;
+    #    _coordinated_call pops _pending_recv, anchors it to restored c[1], and re-links weakref.
+    store = PrefixCacheStore(max_entries=4, memory_max_bytes=1 << 24)
+    assert store.store([1, 2, 3, 4], c0) is True
+    hit = store.lookup_full([1, 2, 3, 4, 5, 6])
+    assert hit.matched_tokens == 4 and hit.layers is not None
+    restored = hit.layers
+    assert isinstance(restored[3], _OffsetStubCache)
+    assert restored[3]._anchor_cache_ref is None
+
+    dep_edges.clear()
+    _discarded_logits2 = lm(mx.zeros((1, 2), dtype=mx.int32), cache=restored)
+    assert len(dep_edges) >= 3
+    assert restored[3]._pending_recv is None
+    assert restored[3]._anchor_cache_ref is not None and restored[3]._anchor_cache_ref() is restored[1]
+    mx.eval([c.state for c in restored])
+    assert len(recv_tokens) == 2
+
+
+def test_pipeline_mode_skips_drafter_and_blocks_drafting() -> None:
+    from heylook_llm.providers.common.vlm_engine import drafting_blocker, drafting_blocker_info
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    p = MLXProvider("pipe-model", {"draft_model_path": "/tmp/fake-drafter"}, verbose=False)
+    p.model = object()
+    p.drafter_skipped = None
+    p._pipeline_group = _FakeGroup(0, 2)
+    assert p._load_drafter() is None
+    assert p.drafter_skipped and "undrafted" in p.drafter_skipped
+
+    info = drafting_blocker_info([], draft_kind="mtp", pipeline_parallel=True)
+    assert info is not None and info[0] == "pipeline_parallel"
+    assert drafting_blocker([], draft_kind="dflash", pipeline_parallel=True) is not None
+    assert drafting_blocker_info([], draft_kind="mtp", pipeline_parallel=False) is None
+
+
+def test_post_pipeline_load_failure_sends_unload_to_rank1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    sent_headers: list[list[int]] = []
     monkeypatch.setattr(
         mp.mx.distributed,
         "send",
-        lambda x, dst, group=None: headers.append(x) or x,
-    )
-    monkeypatch.setattr(
-        mp.mx.distributed,
-        "recv_like",
-        lambda x, src, group=None: headers.pop(0),
+        lambda x, dst, group=None: sent_headers.append(x.tolist()) or x,
     )
 
-    mx = mp.mx
-
-    class _SpecPipelineLM:
-        def __init__(self, *, is_worker: bool = False) -> None:
-            self.layers = [_FakeLayer(0, 1), _FakeLayer(1, 2)]
-            self._is_worker = is_worker
-            self.last_worker_cache: Any = None
-
-        def make_cache(self):
-            kv = KVCache()
-            arr = ArraysCache(size=2)
-            return [kv, arr]
-
-        def __call__(self, inputs, cache=None, **kwargs):
-            b, s = int(inputs.shape[0]), int(inputs.shape[1])
-            if cache is not None:
-                if self._is_worker:
-                    self.last_worker_cache = cache
-                for c in cache:
-                    if isinstance(c, KVCache):
-                        k = mx.zeros((b, 1, s, 4), dtype=mx.float32)
-                        v = mx.zeros((b, 1, s, 4), dtype=mx.float32)
-                        c.update_and_fetch(k, v)
-                    elif isinstance(c, ArraysCache):
-                        if c[0] is None:
-                            c[0] = mx.zeros((b, 2, 4), dtype=mx.float32)
-                        if c[1] is None:
-                            c[1] = mx.zeros((b, 1, 4, 4), dtype=mx.float32)
-                        if c.is_speculating:
-                            # Slot 0: causal window of width 2 over s tokens -> source shape (b, s + 2, 4)
-                            win_src = mx.arange(s + 2, dtype=mx.float32).reshape(1, s + 2, 1) * mx.ones((b, s + 2, 4), dtype=mx.float32)
-                            c.record_speculative_window(0, win_src, 2)
-                            c[0] = win_src[:, -2:]
-                            # Slot 1: recurrent states over s tokens
-                            inter = (
-                                mx.arange(1, s, dtype=mx.float32).reshape(1, s - 1, 1, 1, 1)
-                                * mx.ones((b, s - 1, 1, 4, 4), dtype=mx.float32)
-                                if s > 1
-                                else None
-                            )
-                            final = mx.full((b, 1, 4, 4), float(s), dtype=mx.float32)
-                            c.record_speculative_states(1, inter, final)
-                            c[1] = final
-                            c.advance(s)
-                        else:
-                            c[0] = c[0] + float(s)
-                            c[1] = c[1] + float(s)
-                            c.advance(s)
-                    else:
-                        c.advance(s)
-            return inputs
-
+    p = MLXProvider(
+        "pipe-fail-model",
+        {"model_path": "/tmp/nonexistent-pipe", "pipeline_ratios": [0.5, 0.5]},
+        verbose=False,
+    )
     g0 = _FakeGroup(0, 2)
-    g1 = _FakeGroup(1, 2)
-    r0_lm = _SpecPipelineLM(is_worker=False)
-    r1_lm = _SpecPipelineLM(is_worker=True)
 
-    # Apply asymmetric pipeline on Rank 0 so layer 1's cache is an _OffsetStubCache with spec_notify_group=g0
-    mp.apply_asymmetric_pipeline(r0_lm, group=g0, ratios=(0.5, 0.5))
-    mp.install_rank0_step_coordinator(r0_lm, group=g0)
+    def _fake_load(_path: str):
+        p._pipeline_group = g0
+        return SimpleNamespace(config=SimpleNamespace()), SimpleNamespace()
 
-    c0 = r0_lm.make_cache()
-    assert isinstance(c0[0], KVCache)
-    assert isinstance(c0[1], _OffsetStubCache)
+    monkeypatch.setattr(p, "_load_vlm_with_fallback", _fake_load)
+    monkeypatch.setattr(
+        "heylook_llm.providers.mlx_provider.bind_position_gather",
+        lambda _m: (_ for _ in ()).throw(RuntimeError("boom after pipeline init")),
+    )
 
-    # 1. Prefill 4 tokens
-    r0_lm(mx.zeros((1, 4), dtype=mx.int32), cache=c0)
-    assert c0[0].offset == 4
-    assert c0[1].offset == 4
+    with pytest.raises(RuntimeError, match="boom after pipeline init"):
+        p.load_model()
 
-    # 2. Speculative round: verify 4 draft tokens, accept 2 (keep 2 of 4)
-    txn = start_speculative_cache(c0, 4)
-    r0_lm(mx.zeros((1, 4), dtype=mx.int32), cache=c0)
-    assert c0[0].offset == 8
-    assert c0[1].offset == 8
-    txn.commit(2)
-    assert c0[0].offset == 6
-    assert c0[1].offset == 6
-
-    # 3. Speculative round that aborts completely (rolls back to 6)
-    txn2 = start_speculative_cache(c0, 3)
-    r0_lm(mx.zeros((1, 3), dtype=mx.int32), cache=c0)
-    assert c0[0].offset == 9
-    txn2.abort()
-    assert c0[0].offset == 6
-    assert c0[1].offset == 6
-
-    mp.send_pipeline_unload(group=g0)
-
-    steps = mp.run_pipeline_worker_loop(r1_lm, group=g1)
-    assert steps == 3
-    w_cache = r1_lm.last_worker_cache
-    assert w_cache is not None
-    # Both KVCache and ArraysCache on Rank 1 rolled back in lockstep with Rank 0 to 2 retained tokens (offset 6 on KV, state 2.0 on ArraysCache)!
-    assert w_cache[0].offset == 6
-    assert float(w_cache[1][1][0, 0, 0, 0].item()) == 2.0
+    assert p._pipeline_group is None
+    assert any(hdr[0] == mp.CMD_UNLOAD_MODEL for hdr in sent_headers)
 
 
 

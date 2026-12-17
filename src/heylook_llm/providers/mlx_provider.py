@@ -1824,6 +1824,23 @@ class MLXProvider(BaseProvider):
                 logging.debug("===========================")
 
         except Exception as e:
+            pipe_grp = getattr(self, "_pipeline_group", None)
+            if pipe_grp is not None:
+                apc = getattr(self, "_apc", None)
+                if apc is not None and getattr(apc, "_heylook_pipeline_sync_wrapped", False):
+                    try:
+                        from .common.mlx_pipeline import uninstall_rank0_apc_sync
+
+                        uninstall_rank0_apc_sync(apc)
+                    except Exception:
+                        pass
+                try:
+                    from .common.mlx_pipeline import send_pipeline_unload
+
+                    send_pipeline_unload(group=pipe_grp)
+                except Exception as unwind_exc:
+                    logging.debug("Pipeline unload after load failure skipped: %s", unwind_exc)
+                self._pipeline_group = None
             logging.error(f"Failed to load model: {e}")
             raise e
 
@@ -1841,6 +1858,13 @@ class MLXProvider(BaseProvider):
         if not path:
             return None
         name = Path(str(path)).name
+        pipe_grp = getattr(self, "_pipeline_group", None)
+        if pipe_grp is not None and int(pipe_grp.size()) > 1:
+            self.drafter_skipped = (
+                f"drafter {name} not used: distributed pipeline mode runs undrafted (B=1)"
+            )
+            logging.info(f"{self.model_id}: speculative decoding off: {self.drafter_skipped}")
+            return None
         try:
             from .common import dflash_runtime
             dflash_runtime.install_dflash2_compat()

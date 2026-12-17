@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -69,14 +70,12 @@ CMD_RESET_CACHE = 2
 CMD_UNLOAD_MODEL = 4
 CMD_SAVE_SNAPSHOT = 6
 CMD_RESTORE_SNAPSHOT = 7
-CMD_START_SPEC = 8
-CMD_COMMIT_SPEC = 9
-CMD_ABORT_SPEC = 10
 CMD_SHUTDOWN = 99
 
 DEFAULT_RING_BASE_PORT = 32323
 DEFAULT_CONTROL_PORT = 32423
 DEFAULT_SNAPSHOT_MAX_ENTRIES = 8
+CONTROL_STREAM_TIMEOUT_S = 300.0
 
 _HOST_SESSION_ID = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 _CACHED_RING_GROUP: Any = None
@@ -667,7 +666,7 @@ def prepare_worker_via_control_port(
         ) from exc
 
     with sock:
-        sock.settimeout(None)
+        sock.settimeout(max(float(timeout_s), CONTROL_STREAM_TIMEOUT_S))
         _send_json_msg(
             sock,
             {
@@ -922,7 +921,7 @@ def sync_scan_folders_with_peer(
 
     # 1. Fetch peer's scan tree
     with socket.create_connection((host_only, int(control_port)), timeout=timeout_s) as sock:
-        sock.settimeout(None)
+        sock.settimeout(max(float(timeout_s), CONTROL_STREAM_TIMEOUT_S))
         _send_json_msg(
             sock,
             {
@@ -960,7 +959,7 @@ def sync_scan_folders_with_peer(
     pulled: list[str] = []
     if to_pull:
         with socket.create_connection((host_only, int(control_port)), timeout=timeout_s) as sock:
-            sock.settimeout(None)
+            sock.settimeout(max(float(timeout_s), CONTROL_STREAM_TIMEOUT_S))
             _send_json_msg(sock, {"op": "pull_scan_files", "paths": to_pull})
             hdr = _recv_json_msg(sock)
             count = int(hdr.get("count") or 0)
@@ -971,7 +970,7 @@ def sync_scan_folders_with_peer(
     pushed: list[str] = []
     if to_push:
         with socket.create_connection((host_only, int(control_port)), timeout=timeout_s) as sock:
-            sock.settimeout(None)
+            sock.settimeout(max(float(timeout_s), CONTROL_STREAM_TIMEOUT_S))
             _send_json_msg(sock, {"op": "push_scan_files", "count": len(to_push)})
             hdr = _recv_json_msg(sock)
             if hdr.get("status") != "ready_to_receive":
@@ -1056,102 +1055,21 @@ def _extract_seq_len(x: Any) -> int:
 
 
 class _OffsetStubCache:
-    """Zero-byte cache placeholder for off-rank layers that satisfies both
-    `BatchGenerator._make_cache` (`to_batch`, `extract`, `filter`, `extend`,
-    `merge`) and `mlx_vlm.apc_adapters` (`prefix_cache_snapshot`,
-    `prefix_cache_restore`, `prefix_cache_merge`, `nbytes = 0`).
+    """Zero-byte single-row (B=1) cache placeholder for off-rank layers.
 
-    Tracks `.offset` (and `._idx` / `.left_padding` when batched) so `mlx-vlm`
-    mask builders (`create_attention_mask`, `fa_idx`, `swa_idx`) see the exact
-    same sequence offset across all layers while allocating 0 bytes of GPU memory.
+    Tracks ``.offset`` and ``._idx`` so ``mlx-vlm`` mask builders
+    (``create_attention_mask``, ``fa_idx``, ``swa_idx``) see the exact same
+    sequence offset across all layers while allocating 0 bytes of GPU memory,
+    and integrates cleanly with ``PrefixCacheStore``.
     """
 
-    def __init__(
-        self,
-        left_padding: Optional[Sequence[int]] = None,
-        offset: int = 0,
-        spec_notify_group: Any = None,
-    ) -> None:
+    def __init__(self, offset: int = 0) -> None:
         self._idx: int = int(offset)
+        self.offset: int = int(offset)
         self.keys: Any = None
         self.values: Any = None
-        self._right_padding: Optional[mx.array] = None
-        self._spec_notify_group: Any = spec_notify_group
-        self._spec_generation: int = 0
-        self._spec_active: bool = False
-        self._spec_length: int = 0
-        if left_padding is not None:
-            pads = [int(p) for p in left_padding]
-            self.left_padding: Optional[mx.array] = mx.array(pads, dtype=mx.int32)
-            self.offset: Any = mx.array([self._idx - p for p in pads], dtype=mx.int32)
-        else:
-            self.left_padding = None
-            self.offset = int(offset)
-
-    @property
-    def is_speculating(self) -> bool:
-        return self._spec_active
-
-    def start_speculation(self, length: int) -> int:
-        if self._spec_active:
-            raise RuntimeError("Speculative cache transaction already active.")
-        self._spec_generation += 1
-        self._spec_active = True
-        self._spec_length = int(length)
-        if self._spec_notify_group is not None:
-            hdr = mx.array(
-                [CMD_START_SPEC, int(length), 0, 0, 0, 0, 0, 0],
-                dtype=mx.int32,
-            )
-            mx.eval(mx.distributed.send(hdr, 1, group=self._spec_notify_group))
-        return self._spec_generation
-
-    def validate_speculation(
-        self, lengths: Sequence[int], generation: Optional[int] = None
-    ) -> list[int]:
-        if not self._spec_active or (
-            generation is not None and generation != self._spec_generation
-        ):
-            raise RuntimeError("No active speculative cache transaction.")
-        parsed = [int(x) for x in lengths]
-        if any(x < 0 or x > self._spec_length for x in parsed):
-            raise ValueError(
-                f"Retained speculative length must be in [0, {self._spec_length}]."
-            )
-        return parsed
-
-    def commit_speculation(
-        self, lengths: Sequence[int], generation: Optional[int] = None
-    ) -> None:
-        parsed = self.validate_speculation(lengths, generation)
-        max_retained = max(parsed) if parsed else 0
-        rejected = max(0, self._spec_length - max_retained)
-        if rejected > 0:
-            self.trim(rejected)
-        self._spec_active = False
-        self._spec_length = 0
-        if self._spec_notify_group is not None:
-            hdr = mx.array(
-                [CMD_COMMIT_SPEC, max_retained, 0, 0, 0, 0, 0, 0],
-                dtype=mx.int32,
-            )
-            mx.eval(mx.distributed.send(hdr, 1, group=self._spec_notify_group))
-
-    def abort_speculation(self, generation: Optional[int] = None) -> None:
-        if not self._spec_active:
-            return
-        if generation is not None and generation != self._spec_generation:
-            raise RuntimeError("Stale speculative cache transaction.")
-        if self._spec_length > 0:
-            self.trim(self._spec_length)
-        self._spec_active = False
-        self._spec_length = 0
-        if self._spec_notify_group is not None:
-            hdr = mx.array(
-                [CMD_ABORT_SPEC, 0, 0, 0, 0, 0, 0, 0],
-                dtype=mx.int32,
-            )
-            mx.eval(mx.distributed.send(hdr, 1, group=self._spec_notify_group))
+        self._anchor_cache_ref: Any = None
+        self._pending_recv: Any = None
 
     @property
     def nbytes(self) -> int:
@@ -1163,7 +1081,7 @@ class _OffsetStubCache:
     def advance(self, n_tokens: int) -> None:
         step = int(n_tokens)
         self._idx += step
-        self.offset = self.offset + step
+        self.offset += step
 
     def empty(self) -> bool:
         return self._idx == 0
@@ -1174,14 +1092,10 @@ class _OffsetStubCache:
     def trim(self, n: int) -> int:
         trimmed = min(self._idx, int(n))
         self._idx -= trimmed
-        self.offset = self.offset - trimmed
+        self.offset -= trimmed
         return trimmed
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs: Any) -> Any:
-        if self.left_padding is not None:
-            return mlx_vlm_adapter.create_causal_mask(
-                N, offset=self._idx, left_padding=self.left_padding, **kwargs
-            )
         window_size = kwargs.get("window_size")
         return mlx_vlm_adapter.create_attention_mask(N, self._idx, return_array, window_size)
 
@@ -1200,142 +1114,19 @@ class _OffsetStubCache:
     @meta_state.setter
     def meta_state(self, v: Any) -> None:
         self._idx = int(v) if v else 0
-        if self.left_padding is None:
-            self.offset = self._idx
+        self.offset = self._idx
 
     def prefix_cache_snapshot(self) -> dict[str, Any]:
         return {
             "state": [],
             "meta_state": str(self._idx),
-            "offset": (
-                int(self.offset.item())
-                if isinstance(self.offset, mx.array) and self.offset.size == 1
-                else (int(self._idx) if isinstance(self.offset, int) else self._idx)
-            ),
+            "offset": int(self._idx),
         }
 
     def prefix_cache_restore(self, snapshot: dict[str, Any]) -> None:
         restored = int(snapshot.get("offset", snapshot.get("meta_state", 0)) or 0)
         self._idx = restored
-        if self.left_padding is not None:
-            self.offset = mx.array([restored], dtype=mx.int32) - self.left_padding
-        else:
-            self.offset = restored
-
-    def prefix_cache_merge(
-        self, rows: Sequence["_OffsetStubCache"], prefix_lens: Sequence[int]
-    ) -> Optional["_OffsetStubCache"]:
-        if not rows or not all(isinstance(r, _OffsetStubCache) for r in rows):
-            return None
-        return self.merge(rows)
-
-    def to_batch(self, left_padding: Sequence[int]) -> "_OffsetStubCache":
-        batched = _OffsetStubCache(
-            left_padding=left_padding,
-            spec_notify_group=self._spec_notify_group,
-        )
-        if self._idx > 0:
-            batched.advance(self._idx)
-        return batched
-
-    @property
-    def batch_size(self) -> int:
-        if self.left_padding is not None:
-            return int(self.left_padding.shape[0])
-        return 1
-
-    def is_single_row(self) -> bool:
-        return self.batch_size == 1
-
-    def prepare(
-        self,
-        *,
-        left_padding: Optional[Sequence[int]] = None,
-        lengths: Any = None,
-        right_padding: Optional[Sequence[int]] = None,
-    ) -> None:
-        del lengths
-        if left_padding is not None:
-            lp = mx.array([int(p) for p in left_padding], dtype=mx.int32)
-            if self.left_padding is None:
-                self.left_padding = lp
-                self.offset = mx.array([self._idx] * int(lp.shape[0]), dtype=mx.int32) - lp
-            else:
-                self.left_padding = self.left_padding + lp
-                self.offset = self.offset - lp
-        if right_padding is not None and max(right_padding) > 0:
-            self._right_padding = mx.array([int(p) for p in right_padding], dtype=mx.int32)
-
-    def finalize(self) -> None:
-        if self._right_padding is not None:
-            self.offset = self.offset - self._right_padding
-            if self.left_padding is not None:
-                self.left_padding = self.left_padding + self._right_padding
-            self._right_padding = None
-
-    def filter(self, batch_indices: Any) -> None:
-        if isinstance(self.offset, mx.array) and self.offset.ndim > 0:
-            self.offset = self.offset[batch_indices]
-        if self.left_padding is not None:
-            self.left_padding = self.left_padding[batch_indices]
-            min_left_pad = int(self.left_padding.min().item())
-            if min_left_pad > 0:
-                self._idx = max(0, self._idx - min_left_pad)
-                self.left_padding = self.left_padding - min_left_pad
-        if self._right_padding is not None:
-            self._right_padding = self._right_padding[batch_indices]
-
-    def extend(self, other: "_OffsetStubCache") -> None:
-        max_idx = max(self._idx, other._idx)
-        self_lp = (
-            self.left_padding
-            if self.left_padding is not None
-            else mx.zeros((1,), dtype=mx.int32)
-        )
-        other_lp = (
-            other.left_padding
-            if other.left_padding is not None
-            else mx.zeros((1,), dtype=mx.int32)
-        )
-        self_off = (
-            self.offset
-            if isinstance(self.offset, mx.array) and self.offset.ndim > 0
-            else mx.array([int(self.offset)], dtype=mx.int32)
-        )
-        other_off = (
-            other.offset
-            if isinstance(other.offset, mx.array) and other.offset.ndim > 0
-            else mx.array([int(other.offset)], dtype=mx.int32)
-        )
-        self.left_padding = mx.concatenate(
-            [self_lp + (max_idx - self._idx), other_lp + (max_idx - other._idx)]
-        )
-        self.offset = mx.concatenate([self_off, other_off])
-        self._idx = max_idx
-
-    def extract(self, idx: int) -> "_OffsetStubCache":
-        single = _OffsetStubCache(spec_notify_group=self._spec_notify_group)
-        if self.left_padding is not None:
-            pad = int(self.left_padding[idx].item())
-            single._idx = max(0, self._idx - pad)
-        else:
-            single._idx = self._idx
-        single.offset = single._idx
-        return single
-
-    @classmethod
-    def merge(cls, caches: Sequence["_OffsetStubCache"]) -> "_OffsetStubCache":
-        lengths = [c.size() for c in caches]
-        max_length = max(lengths) if lengths else 0
-        padding = [max_length - length for length in lengths]
-        notify_group = next(
-            (c._spec_notify_group for c in caches if c._spec_notify_group is not None),
-            None,
-        )
-        merged = cls(left_padding=padding, spec_notify_group=notify_group)
-        merged._idx = max_length
-        merged.offset = merged.offset + max_length
-        return merged
+        self.offset = restored
 
 
 class _StubSelfAttn:
@@ -1405,6 +1196,14 @@ def attach_send_dependency(cache_entry: Any, sent_tensor: Any) -> None:
     cannot dead-code-eliminate the network send (`muse_spark.py` idiom).
     """
     if cache_entry is None:
+        return
+    if isinstance(cache_entry, _OffsetStubCache):
+        anchor_ref = getattr(cache_entry, "_anchor_cache_ref", None)
+        anchor = anchor_ref() if anchor_ref is not None else None
+        if anchor is not None:
+            attach_send_dependency(anchor, sent_tensor)
+        else:
+            cache_entry._pending_recv = sent_tensor
         return
     if getattr(cache_entry, "keys", None) is not None:
         cache_entry.keys = mx.depends(cache_entry.keys, sent_tensor)
@@ -1670,76 +1469,6 @@ def apply_asymmetric_pipeline(
     lm = getattr(model, "language_model", model)
     if hasattr(lm, "_supports_batch_invariant_decode"):
         setattr(lm, "_supports_batch_invariant_decode", lambda: False)
-    if rank == 0 and world_size > 1:
-        if hasattr(lm, "speculative_verify_hidden"):
-
-            def _pipeline_speculative_verify_hidden(
-                inputs: mx.array,
-                cache: Any = None,
-                *,
-                return_shared_kv: bool = False,
-                _lm: Any = lm,
-            ) -> tuple[Any, Any, Any]:
-                out, tx = mlx_vlm_adapter.verify_forward(
-                    _lm,
-                    inputs,
-                    cache,
-                    return_hidden=True,
-                    return_shared_kv=return_shared_kv,
-                    skip_logits=True,
-                )
-                hidden = out.hidden_states[-1] if out.hidden_states else out.logits
-                return hidden, out.shared_kv_states, tx
-
-            setattr(lm, "speculative_verify_hidden", _pipeline_speculative_verify_hidden)
-
-        if hasattr(lm, "speculative_verify_logits"):
-
-            def _pipeline_speculative_verify_logits(
-                inputs: mx.array,
-                cache: Any = None,
-                *,
-                return_shared_kv: bool = False,
-                _lm: Any = lm,
-            ) -> Any:
-                out, tx = mlx_vlm_adapter.verify_forward(
-                    _lm,
-                    inputs,
-                    cache,
-                    return_hidden=True,
-                    return_shared_kv=return_shared_kv,
-                )
-                out.gdn_states = tx
-                return out
-
-            setattr(lm, "speculative_verify_logits", _pipeline_speculative_verify_logits)
-
-        if hasattr(lm, "speculative_verify_dflash_hidden"):
-
-            def _pipeline_speculative_verify_dflash_hidden(
-                inputs: mx.array,
-                cache: Any = None,
-                target_layer_ids: Optional[list[int]] = None,
-                _lm: Any = lm,
-            ) -> tuple[Any, Any, Any]:
-                out, tx = mlx_vlm_adapter.verify_forward(
-                    _lm,
-                    inputs,
-                    cache,
-                    capture_layer_ids=list(target_layer_ids or []),
-                    return_hidden=True,
-                    skip_logits=True,
-                )
-                hs = list(out.hidden_states or [])
-                captured = hs[:-1] if hs else []
-                final_hidden = hs[-1] if hs else None
-                return captured, final_hidden, tx
-
-            setattr(
-                lm,
-                "speculative_verify_dflash_hidden",
-                _pipeline_speculative_verify_dflash_hidden,
-            )
 
     # Worker ranks do not run the vision tower, embedding table, or final LM
     # head when Rank 0 owns early layers + post-vision embedding merge + final
@@ -1770,17 +1499,19 @@ def apply_asymmetric_pipeline(
 
             def _make_pipeline_cache(_orig=orig_make_cache) -> list[Any]:
                 caches = list(_orig())
-                notified = False
                 for idx in range(len(caches)):
                     if not assignment.owns_layer(idx):
-                        notify_grp = (
-                            group
-                            if (rank == 0 and world_size > 1 and not notified)
-                            else None
-                        )
-                        if notify_grp is not None:
-                            notified = True
-                        caches[idx] = _OffsetStubCache(spec_notify_group=notify_grp)
+                        caches[idx] = _OffsetStubCache()
+                if (
+                    rank == 0
+                    and world_size > 1
+                    and assignment.end_layer > 0
+                    and len(caches) == total_layers
+                    and isinstance(caches[total_layers - 1], _OffsetStubCache)
+                ):
+                    caches[total_layers - 1]._anchor_cache_ref = weakref.ref(
+                        caches[assignment.end_layer - 1]
+                    )
                 return caches
 
             setattr(_make_pipeline_cache, "_heylook_pipeline_wrapped", True)
@@ -2092,19 +1823,23 @@ def install_rank0_step_coordinator(
                 )
             )
 
-        if kwargs.get("speculative_verify"):
-            call_kw = dict(kwargs)
-            call_kw.pop("speculative_verify", None)
-            tx = mlx_vlm_adapter.start_speculative_cache(cache or [], L)
-            try:
-                out = orig_call(inputs, *args, **call_kw)
-                out.gdn_states = tx
-                return out
-            except BaseException:
-                tx.abort()
-                raise
-
-        return orig_call(inputs, *args, **kwargs)
+        out = orig_call(inputs, *args, **kwargs)
+        if isinstance(cache, (list, tuple)) and cache:
+            last_c = cache[-1]
+            if isinstance(last_c, _OffsetStubCache) and last_c._pending_recv is not None:
+                recv_h = last_c._pending_recv
+                last_c._pending_recv = None
+                owned = next(
+                    (c for c in reversed(cache) if c is not None and not isinstance(c, _OffsetStubCache)),
+                    None,
+                )
+                if owned is not None:
+                    attach_send_dependency(owned, recv_h)
+                    try:
+                        last_c._anchor_cache_ref = weakref.ref(owned)
+                    except TypeError:
+                        pass
+        return out
 
     setattr(_coordinated_call, "_heylook_coordinator_wrapped", True)
     setattr(lm, "_heylook_coordinated_call", _coordinated_call)
@@ -2384,7 +2119,6 @@ def run_pipeline_worker_loop(
     hidden_size = int(getattr(args, "hidden_size", 4096))
 
     worker_cache = lm.make_cache()
-    worker_spec_tx: Any = None
     snapshot_store = _WorkerSnapshotStore()
     header_template = mx.zeros((8,), dtype=mx.int32)
     steps = 0
@@ -2426,24 +2160,8 @@ def run_pipeline_worker_loop(
             break
         if cmd == CMD_RESET_CACHE:
             worker_cache = lm.make_cache()
-            worker_spec_tx = None
             snapshot_store.clear()
             req_decode_steps = 0
-            continue
-        if cmd == CMD_START_SPEC:
-            if worker_spec_tx is not None:
-                worker_spec_tx.abort()
-            worker_spec_tx = mlx_vlm_adapter.start_speculative_cache(worker_cache, B)
-            continue
-        if cmd == CMD_COMMIT_SPEC:
-            if worker_spec_tx is not None:
-                worker_spec_tx.commit([B])
-                worker_spec_tx = None
-            continue
-        if cmd == CMD_ABORT_SPEC:
-            if worker_spec_tx is not None:
-                worker_spec_tx.abort()
-                worker_spec_tx = None
             continue
         if cmd == CMD_SAVE_SNAPSHOT:
             snapshot_store.save(B, worker_cache, prefix_len=L)

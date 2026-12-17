@@ -1028,6 +1028,7 @@ def drafting_blocker_info(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     b1_dflash_penalties: bool = True,
+    pipeline_parallel: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Return ``(code, reason)`` for why this request cannot draft, or ``None`` when it can.
 
@@ -1039,6 +1040,11 @@ def drafting_blocker_info(
     overruns, and ``loop_contrast > 0`` / ``layer_contrast > 0`` disable
     drafting for the request.
     """
+    if pipeline_parallel:
+        return (
+            "pipeline_parallel",
+            "distributed pipeline mode runs undrafted (B=1)",
+        )
     if loop_contrast is not None and float(loop_contrast) > 0.0:
         return (
             "loop_contrast",
@@ -1076,6 +1082,7 @@ def drafting_blocker(
     loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     b1_dflash_penalties: bool = True,
+    pipeline_parallel: bool = False,
 ) -> Optional[str]:
     """Why this request cannot draft, as a sentence, or None when it can."""
     info = drafting_blocker_info(
@@ -1086,6 +1093,7 @@ def drafting_blocker(
         loop_contrast=loop_contrast,
         layer_contrast=layer_contrast,
         b1_dflash_penalties=b1_dflash_penalties,
+        pipeline_parallel=pipeline_parallel,
     )
     return info[1] if info is not None else None
 

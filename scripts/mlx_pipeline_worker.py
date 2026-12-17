@@ -45,6 +45,7 @@ _MLX_OVERLAY_DECISION = _OVERLAY_DECISIONS.get("mlx")
 import mlx.core as mx
 
 from heylook_llm.providers.common.mlx_pipeline import (
+    CONTROL_STREAM_TIMEOUT_S,
     DEFAULT_CONTROL_PORT,
     _recv_json_msg,
     _send_json_msg,
@@ -147,6 +148,7 @@ def _start_oneshot_control_responder(
             except OSError:
                 break
             with conn:
+                conn.settimeout(CONTROL_STREAM_TIMEOUT_S)
                 try:
                     req = _recv_json_msg(conn)
                     op = req.get("op")
@@ -247,6 +249,7 @@ def run_daemon(
             except OSError:
                 break
             with conn:
+                conn.settimeout(CONTROL_STREAM_TIMEOUT_S)
                 try:
                     req = _recv_json_msg(conn)
                     op = req.get("op")

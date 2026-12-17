@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-16, v2.0.493, `main`.
+Last updated: 2026-12-17, v2.0.497, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
@@ -8,7 +8,7 @@ Session-start dashboard: active multi-day mini-projects, live operational caveat
 
 | Workstream | Plan Doc | Owned Scope | Status |
 | :--- | :--- | :--- | :--- |
-| *(None)* | — | All active multi-day tracks closed (`v2.0.481` audit Tracks 1–6 landed; Track 7 deferred to [BACKLOG.md](./BACKLOG.md)) | Idle |
+| *(None)* | — | All active multi-day tracks closed (`v2.0.481` audit Tracks 1–7 landed; Track 7 simplified in `v2.0.497`) | Idle |
 
 Parallel sessions add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above, then `git rm` both when done.
 
@@ -24,7 +24,7 @@ Only what was actually run, and when. Keep only the latest 3–4 releases here; 
 
 | Suite | Result | As of |
 |---|---|---|
-| v2.0.493 Docs sync, Track 7 deferral to `BACKLOG.md`, and closing `docs/project/active/open-issues.md` (`CHANGELOG.md`) | `HEYLOOK_OVERLAYS=0` Metal pytest **2,540/2,540 passed, 0 skipped** (2 subtests); `syntax_check.py`, `vendor_frontend.py --check`, `check_version_sync.py`, `test_docs_hygiene.py`, `test_status_doc_size.py` clean. | v2.0.493 |
-| v2.0.492 Live verification gates + 5-reviewer follow-up triage fixes (`CHANGELOG.md`) | Chrome CDP E2E **53/53** (`0` page errors); 4-arm smoke **108/108** unique checks (`94/94` `mlx-text`/`mlx-vision`/`gguf` + `25/25` `audio`, 5 skipped); live eval **12/12** (`Qwen3.5-0.8B-MLX-8bit`); `chain_probe` (`5/5` restored, exit `0`); `vlm_parity_probe` **3/3 MATCH**; Metal pytest **2,540/2,540**. | v2.0.492 |
-| v2.0.491 Post-Track-6 4-agent review polish: P0 auth throttle, off-loop shutdown, CoreAI cancel atomicity, P1/P2 hardening (`CHANGELOG.md`) | `HEYLOOK_OVERLAYS=0` Metal pytest **2,536/2,536 passed, 0 skipped** (2 subtests); `syntax_check.py` (`135/135`) clean. | v2.0.491 |
-| v2.0.490 Track 6: `ThinkingState` FSM, parser-driven `layer_cd`, receipt truth, `.venv` overlay guards & AST `mlx_vlm` pins (`CHANGELOG.md`) | `HEYLOOK_OVERLAYS=0` Metal pytest **2,528/2,528 passed, 0 skipped** (2 subtests); `syntax_check.py` (`135/135`) clean. | v2.0.490 |
+| v2.0.497 Simplified `B=1` undrafted distributed MLX pipeline, chunked-prefill `Recv` anchoring, post-load unwind & bounded control timeouts (`CHANGELOG.md`) | Default-overlay Metal pytest **2,550/2,550 passed, 0 skipped** (2 subtests); `HEYLOOK_OVERLAYS=0` pipeline+surface subset **39/39**; `steering-lab` **31/31**; `batch-labeler` **67/67**; JS E2E **71/71**; `syntax_check.py`, `ruff` (`0`), `vendor_frontend.py --check`, `check_version_sync.py`, `guard_stable_channel.sh` clean. | v2.0.497 |
+| v2.0.496 Post-sprint stabilization: discovered-model `prefix_snapshot_path`, `chat_template_source` enum, hardened DFlash gate, `D1Model` refusal, embedding template quietness, lint (`CHANGELOG.md`) | Default-overlay Metal pytest **2,548/2,548 passed, 0 skipped** (2 subtests); `syntax_check.py` (`135/135`), `ruff` `F401/F821/F841` (`0`), `check_version_sync.py`, `guard_stable_channel.sh` clean. | v2.0.496 |
+| v2.0.495 `/manifest.json` `use-credentials`, `BaseProvider.__del__` shutdown guard, aborted-run `speculative` telemetry (`CHANGELOG.md`) | `HEYLOOK_OVERLAYS=0` Metal pytest **2,542/2,542 passed, 0 skipped** (2 subtests); `syntax_check.py` (`135/135`), `check_version_sync.py` clean. | v2.0.495 |
+| v2.0.494 Sync `docs/api_contract.md` with Track 5 security wire details (`CHANGELOG.md`) | Docs-only + version sync clean. | v2.0.494 |
