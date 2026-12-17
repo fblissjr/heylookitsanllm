@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.494] - 2026-12-16
+
+Sync `docs/api_contract.md` with Track 5 (`v2.0.489`/`v2.0.491`) security wire details: document `_CSP_APP` (with `/docs`/`/redoc` exemption), `[settings].trusted_proxies` rightmost forwarded-header defaults, `429` throttling on invalid `x-api-key` / `Authorization: Bearer` credentials alongside `POST /login`, GGUF `host`/`port` in `FILE_ONLY_FIELDS`, and `MLXModelConfig.chat_template_source` HTTP keyword-only `422` validation (`docs/api_contract.md`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
+
 ## [2.0.493] - 2026-12-16
 
 Close the `v2.0.481` audit remediation track (`git rm docs/project/active/open-issues.md`) after landing Tracks 1–6 and both review-polish passes, defer Track 7 (distributed MLX ring `mlx_pipeline.py` deadlocks + 2-rank mock-ring harness) to `docs/project/BACKLOG.md` per owner confirmation, and sync engineering wiki and sharp-edges documentation (`src/heylook_llm/__init__.py`, `docs/project/{CURRENT,BACKLOG}.md`, `docs/wiki/{backend_core,providers_architecture,performance_optimizations}.md`, `docs/architecture/sharp_edges.md`, `CHANGELOG.md`).
