@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import logging
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any, Generator, Dict, List, Optional, Tuple
@@ -2936,11 +2937,19 @@ class MLXProvider(BaseProvider):
         also waits out OTHER models' traffic: accepted conservatism,
         bounded by the same 30s force-unload cap as before.
         """
+        if not drain and getattr(sys, "meta_path", None) is None:
+            self._keep_alive_registered = False
+            return
+
         if getattr(self, "_keep_alive_registered", False):
             self._keep_alive_registered = False
-            from .common.metal_keep_alive import get_process_metal_keep_alive
+            try:
+                from .common.metal_keep_alive import get_process_metal_keep_alive
 
-            get_process_metal_keep_alive().unregister_model(wait=bool(drain))
+                get_process_metal_keep_alive().unregister_model(wait=bool(drain))
+            except ImportError:
+                if drain:
+                    raise
 
         if not drain:
             # Called from __del__, which must not block: the loop below polls

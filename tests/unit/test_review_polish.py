@@ -454,3 +454,44 @@ def test_thinking_budget_and_layer_cd_fsm_edge_cases():
     assert muse_sess is not None
     assert muse_sess.enabled is True
 
+
+# ---------------------------------------------------------------------------
+# v2.0.495: __del__ shutdown ImportError guard & abort SpecReport telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_mlx_provider_unload_drain_false_during_python_shutdown(monkeypatch):
+    import sys
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    p = MLXProvider.__new__(MLXProvider)
+    p.model_id = "shutdown-mlx"
+    p._keep_alive_registered = True
+    p._strategies = {}
+    p._ensure_lifecycle()
+
+    monkeypatch.setattr(sys, "meta_path", None)
+    # Must return cleanly without ImportError during interpreter finalization
+    p.unload(drain=False)
+    assert p._keep_alive_registered is False
+    # Avoid real unload in __del__ after meta_path is restored by monkeypatch
+    p.unload = lambda *, drain=True: None  # type: ignore[method-assign]
+
+
+def test_chunk_telemetry_retains_spec_report_on_midstream_abort():
+    from heylook_llm.perf_collector import ChunkTelemetry
+    from heylook_llm.providers.base import GenerationChunk, SpecReport
+
+    telemetry = ChunkTelemetry()
+    spec_r1 = SpecReport(accepted=2, drafted=2, emitted=3, rounds=1, accept_hist=((2, 1),))
+    telemetry.absorb(
+        GenerationChunk(text="hello", token=1, generation_tokens=3, generation_tps=65.0, spec=spec_r1)
+    )
+    # Simulated abort before any final chunk arrives
+    assert telemetry.spec is spec_r1
+    wire = telemetry.spec.to_wire()
+    assert wire["accepted"] == 2
+    assert wire["drafted"] == 2
+    assert wire["emitted"] == 3
+
+

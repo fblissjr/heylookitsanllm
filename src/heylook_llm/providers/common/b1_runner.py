@@ -1347,7 +1347,14 @@ def generate_b1(
                     vision_total_images=vision_total_images,
                 )
 
-            def _emit_chunk(tok: Optional[int], *, is_last: bool, is_first: bool, fin: Optional[str]) -> GenerationChunk:
+            def _emit_chunk(
+                tok: Optional[int],
+                *,
+                is_last: bool,
+                is_first: bool,
+                fin: Optional[str],
+                include_spec: bool = False,
+            ) -> GenerationChunk:
                 nonlocal generated
                 text = ""
                 if tok is not None:
@@ -1370,7 +1377,7 @@ def generate_b1(
                     ),
                     peak_memory=mx.get_peak_memory() / 1e9,
                 )
-                if drafting and is_last and fin is not None:
+                if drafting and ((is_last and fin is not None) or include_spec):
                     chunk.spec = SpecReport(
                         accepted=accepted,
                         drafted=drafted or None,
@@ -1615,6 +1622,7 @@ def generate_b1(
                             is_last=is_final,
                             is_first=False,
                             fin=round_finish if is_final else None,
+                            include_spec=is_last_in_round,
                         )
                         if is_final:
                             return

@@ -220,7 +220,7 @@ def test_home_screen_app_files_are_served_and_linked(client):
     must be fetchable; its colours must be hex, which is what a manifest takes.
     """
     html = client.get("/").text
-    assert 'rel="manifest" href="manifest.json"' in html
+    assert 'rel="manifest" href="manifest.json" crossorigin="use-credentials"' in html
     assert 'rel="apple-touch-icon" href="apple-touch-icon.png"' in html
     r = client.get("/manifest.json")
     assert r.status_code == 200

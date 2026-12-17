@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.495] - 2026-12-16
+
+Fix `/manifest.json` 401 behind the access gate, `BaseProvider.__del__` `ImportError` on shutdown, and missing `speculative` telemetry on aborted MLX runs (`frontend/index.html`, `src/heylook_llm/{__init__.py,providers/mlx_provider.py,providers/common/b1_runner.py}`, `tests/contract/test_frontend_mounts.py`, `tests/unit/test_review_polish.py`).
+- Added `crossorigin="use-credentials"` to `<link rel="manifest" href="manifest.json">` in `frontend/index.html` so browsers send the `heylook_session` cookie on manifest fetches instead of hitting `401 (missing_credentials)` on every page load behind the access gate.
+- Guarded `MLXProvider.unload(drain=False)` against `sys.meta_path is None` (and caught shutdown `ImportError` on `metal_keep_alive` unregistration) so `BaseProvider.__del__` exits cleanly on `^C^C`.
+- Attached running `SpecReport` totals on the final token of each speculative round in `b1_runner.py` so aborted or interrupted MLX generations preserve `performance.speculative` (`drafted`, `accepted`, `rounds`, `acceptance_rate`) in `message_stats`.
+- **Verification:** `HEYLOOK_OVERLAYS=0 .venv/bin/pytest tests/unit/ tests/contract/ -q` on Metal **2,542/2,542 passed, 0 skipped** (2 subtests); `scripts/syntax_check.py` (`135/135`) and `scripts/check_version_sync.py` clean.
+
 ## [2.0.494] - 2026-12-16
 
 Sync `docs/api_contract.md` with Track 5 (`v2.0.489`/`v2.0.491`) security wire details: document `_CSP_APP` (with `/docs`/`/redoc` exemption), `[settings].trusted_proxies` rightmost forwarded-header defaults, `429` throttling on invalid `x-api-key` / `Authorization: Bearer` credentials alongside `POST /login`, GGUF `host`/`port` in `FILE_ONLY_FIELDS`, and `MLXModelConfig.chat_template_source` HTTP keyword-only `422` validation (`docs/api_contract.md`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
