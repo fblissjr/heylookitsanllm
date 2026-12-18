@@ -1076,3 +1076,143 @@ def test_mistral5_flash_4way_partition_and_logit_router_bias(tmp_path: Path) -> 
     assert out.logits.dtype == mx.float32
     del processor
 
+
+@pytest.mark.unit
+def test_pack_mistral5_nano_and_flash_bit_exact_parity(tmp_path: Path) -> None:
+    mx = _require_metal()
+    import importlib.util
+
+    from heylook_llm.models.mistral5.mtp import (
+        _find_mtp_index_shards,
+        has_bundled_mistral5_mtp,
+    )
+    from heylook_llm.models.registry import load_drafter, load_model_and_processor
+    from heylook_llm.providers.common.loader_routing import has_bundled_mlx_mtp
+    from heylook_llm.providers.common.mlx_pipeline import (
+        PipelineAssignment,
+        filter_safetensors_for_rank,
+    )
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "pack_mistral5.py"
+    spec = importlib.util.spec_from_file_location("pack_mistral5", script_path)
+    assert spec is not None and spec.loader is not None
+    packer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packer)
+
+    # 1. Nano-style (fc2_parts=1) VLM + bundled MTP
+    nano_params = _tiny_mistral5_params(include_vision=True, include_mtp=True)
+    raw_nano = tmp_path / "raw_nano"
+    packed_nano = tmp_path / "packed_nano"
+    _build_synthetic_consolidated_snapshot(raw_nano, nano_params)
+
+    summary = packer.pack_mistral5_checkpoint(
+        raw_nano,
+        packed_nano,
+        max_shard_gb=0.0005,
+        include_mtp=True,
+        verify=True,
+        verbose=False,
+    )
+    assert summary["verified_lazy"] is True
+    assert summary["verified_mtp"] is True
+    assert summary["packed_keys"] < summary["raw_keys"]
+    assert (packed_nano / "model-mtp.safetensors").is_file()
+    assert (packed_nano / "model-vision.safetensors").is_file()
+    assert (packed_nano / "model-root.safetensors").is_file()
+    assert _find_mtp_index_shards(packed_nano) == [packed_nano / "model-mtp.safetensors"]
+    assert has_bundled_mistral5_mtp(packed_nano) is True
+    assert has_bundled_mlx_mtp(packed_nano) is True
+
+    # Pipeline worker rank owning only the last block skips vision, root, and MTP shards.
+    n_blocks = len(load_model_and_processor(packed_nano, lazy=True)[0].layers)
+    rank1 = PipelineAssignment(
+        rank=1,
+        world_size=2,
+        start_layer=n_blocks - 1,
+        end_layer=n_blocks,
+        total_layers=n_blocks,
+    )
+    rank1_files = {p.name for p in filter_safetensors_for_rank(packed_nano, rank1)}
+    assert "model-mtp.safetensors" not in rank1_files
+    assert "model-vision.safetensors" not in rank1_files
+    assert "model-root.safetensors" not in rank1_files
+    assert len(rank1_files) >= 1
+
+    # Bit-exact trunk (text + vision) & bundled MTP parity: raw vs packed
+    raw_model, raw_proc = load_model_and_processor(raw_nano)
+    packed_model, packed_proc = load_model_and_processor(packed_nano)
+    raw_drafter, raw_kind = load_drafter(raw_nano)
+    packed_drafter, packed_kind = load_drafter(packed_nano)
+    assert raw_kind == packed_kind == "mtp"
+
+    ids = mx.array([[1, 1005, 1010, 1015]], dtype=mx.int32)
+    pix = mx.random.normal((1, 3, 64, 64), dtype=mx.float32).astype(mx.bfloat16)
+    img_ids = mx.array([[1, 10, 10, 10, 10, 1005]], dtype=mx.int32)
+
+    out_raw = raw_model(img_ids, pixel_values=pix, cache=raw_model.make_cache(), return_hidden=True)
+    out_packed = packed_model(
+        img_ids, pixel_values=pix, cache=packed_model.make_cache(), return_hidden=True
+    )
+    mx.eval(out_raw.logits, out_packed.logits, out_raw.hidden_states[-1], out_packed.hidden_states[-1])
+    diff_logits = float(mx.max(mx.abs(out_raw.logits - out_packed.logits)).item())
+    assert diff_logits == 0.0, f"Packed Nano trunk diverged from raw: {diff_logits}"
+
+    raw_drafter.reset(raw_model)
+    packed_drafter.reset(packed_model)
+    raw_drafter.prefill_from_target_hidden(
+        ids,
+        out_raw.hidden_states[-1][:, :4, :],
+        1020,
+        sampler=lambda lg: mx.argmax(lg, axis=-1),
+        greedy=True,
+    )
+    packed_drafter.prefill_from_target_hidden(
+        ids,
+        out_packed.hidden_states[-1][:, :4, :],
+        1020,
+        sampler=lambda lg: mx.argmax(lg, axis=-1),
+        greedy=True,
+    )
+    mx.eval(raw_drafter._seed_hidden, packed_drafter._seed_hidden)
+    diff_mtp = float(
+        mx.max(
+            mx.abs(
+                raw_drafter._seed_hidden.astype(mx.float32)
+                - packed_drafter._seed_hidden.astype(mx.float32)
+            )
+        ).item()
+    )
+    assert diff_mtp == 0.0, f"Packed Nano MTP diverged from raw: {diff_mtp}"
+    del raw_proc, packed_proc
+
+    # 2. Flash-style (fc2_parts=4) direct partition-major packing parity
+    flash_params = _tiny_mistral5_params(
+        include_vision=False,
+        include_mtp=True,
+        router_bias_space="logit",
+        expert_hidden_dim=7168,
+    )
+    flash_params["hybrid_layer_pattern"] = "ME*E"
+    flash_params["n_layers"] = 4
+    flash_params["moe"]["num_experts"] = 2
+    flash_params["moe"]["num_experts_per_tok"] = 2
+    flash_params["moe"]["expert_latent_dim"] = 128
+    flash_params["vision_encoder"] = _tiny_mistral5_params()["vision_encoder"]
+    raw_flash = tmp_path / "raw_flash"
+    packed_flash = tmp_path / "packed_flash"
+    _build_synthetic_consolidated_snapshot(raw_flash, flash_params)
+
+    flash_sum = packer.pack_mistral5_checkpoint(
+        raw_flash, packed_flash, max_shard_gb=0.05, include_mtp=True, verify=True, verbose=False
+    )
+    assert flash_sum["verified_lazy"] is True
+    assert flash_sum["verified_mtp"] is True
+    rf_model, _ = load_model_and_processor(raw_flash)
+    pf_model, _ = load_model_and_processor(packed_flash)
+    assert pf_model.layers[0].ffn.experts.fc2.weight.shape[0] == 4 * 2
+    f_raw = rf_model.language_model(ids, cache=rf_model.make_cache())
+    f_packed = pf_model.language_model(ids, cache=pf_model.make_cache())
+    mx.eval(f_raw.logits, f_packed.logits)
+    assert float(mx.max(mx.abs(f_raw.logits - f_packed.logits)).item()) == 0.0
+
+

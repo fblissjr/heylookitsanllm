@@ -42,6 +42,11 @@ _RAW_MTP_ROOT_MAP = {
     "mtp_linear": "fc",
     "mtp_norm": "norm",
 }
+_MTP_KEY_PREFIXES = ("mtp_", "mtp.")
+
+
+def _is_mtp_key(key: str) -> bool:
+    return key.startswith(_MTP_KEY_PREFIXES)
 
 
 @dataclass
@@ -111,6 +116,13 @@ def sanitize_mistral5_mtp_weights(
 
     has_raw_prefix = any(k.startswith("mtp_") for k in weights)
     if not has_raw_prefix:
+        if any(k.startswith("mtp.") for k in weights):
+            stripped = {
+                k.removeprefix("mtp."): v
+                for k, v in weights.items()
+                if k.startswith("mtp.")
+            }
+            return partition_mxfp4_experts(stripped, num_experts, parts)
         return partition_mxfp4_experts(dict(weights), num_experts, parts)
 
     raw = {k: v for k, v in weights.items() if k.startswith("mtp_")}
@@ -225,7 +237,7 @@ def _find_mtp_index_shards(path: Path) -> Optional[list[Path]]:
             {
                 shard
                 for key, shard in weight_map.items()
-                if isinstance(key, str) and key.startswith("mtp_")
+                if isinstance(key, str) and _is_mtp_key(key)
             }
         )
         return [path / shard for shard in shards if (path / shard).is_file()]
@@ -233,7 +245,7 @@ def _find_mtp_index_shards(path: Path) -> Optional[list[Path]]:
 
 
 def has_bundled_mistral5_mtp(model_path: str | Path) -> bool:
-    """Return True when ``model_path`` contains bundled Mistral 5 ``mtp_*`` tensors."""
+    """Return True when ``model_path`` contains bundled Mistral 5 ``mtp_*`` or ``mtp.*`` tensors."""
     path = Path(model_path)
     if not path.is_dir():
         return False
@@ -245,7 +257,7 @@ def has_bundled_mistral5_mtp(model_path: str | Path) -> bool:
             with shard.open("rb") as fh:
                 hlen = struct.unpack("<Q", fh.read(8))[0]
                 header = json.loads(fh.read(hlen))
-            if isinstance(header, dict) and any(k.startswith("mtp_") for k in header):
+            if isinstance(header, dict) and any(_is_mtp_key(k) for k in header):
                 return True
         except Exception:
             continue
@@ -259,13 +271,13 @@ def _load_only_mtp_weights(path: Path) -> dict[str, mx.array]:
         for shard in indexed_shards:
             shard_weights = mx.load(str(shard))
             for key, value in shard_weights.items():
-                if key.startswith("mtp_"):
+                if _is_mtp_key(key):
                     selected[key] = value
             del shard_weights
         return selected
 
     all_weights, _ = load_checkpoint_weights(path)
-    return {k: v for k, v in all_weights.items() if k.startswith("mtp_")}
+    return {k: v for k, v in all_weights.items() if _is_mtp_key(k)}
 
 
 def load_bundled_mistral5_mtp(
@@ -279,7 +291,9 @@ def load_bundled_mistral5_mtp(
         raise ValueError(f"Checkpoint {path} has no 'mtp' metadata block.")
     mtp_weights = _load_only_mtp_weights(path)
     if not mtp_weights:
-        raise ValueError(f"No bundled Mistral 5 MTP weights ('mtp_*') found in {path}")
+        raise ValueError(
+            f"No bundled Mistral 5 MTP weights ('mtp_*' or 'mtp.*') found in {path}"
+        )
     cfg = Mistral5MTPConfig(
         text_config=text_cfg,
         block_size=int(text_cfg.mtp.get("depth", 3)) + 1,
@@ -288,6 +302,11 @@ def load_bundled_mistral5_mtp(
     drafter = Mistral5MTPDraftModel(cfg)
     sanitized = drafter.sanitize(mtp_weights)
     install_model_weights(drafter, {}, sanitized, path, lazy=lazy, strict=True)
+    mtp_weights.clear()
+    sanitized.clear()
+    del mtp_weights, sanitized
+    if not lazy:
+        mx.clear_cache()
     return drafter
 
 
