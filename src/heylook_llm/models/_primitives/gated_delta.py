@@ -9,12 +9,25 @@ kernels otherwise. Zero ``mlx_vlm`` or ``providers/`` imports.
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import os
 from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .capabilities import native_gdn_caps, native_gdn_enabled
+
+ENV_GDN_FUSED_CONV = "HEYLOOK_GDN_FUSED_CONV"
+_GDN_FUSED_CONV_MAX_T = 8
+_GDN_FUSED_CONV_MAX_K = 8
+
+
+def gdn_fused_conv_enabled() -> bool:
+    """Whether the fused small-T GDN Conv1d+SiLU+state kernel is enabled (default True)."""
+    raw = os.environ.get(ENV_GDN_FUSED_CONV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
 
 
 @partial(mx.compile, shapeless=True)
@@ -423,6 +436,113 @@ def decode_depthwise_conv(conv_input: mx.array, weight: mx.array) -> mx.array:
     return out.astype(conv_input.dtype)[:, None, :]
 
 
+@lru_cache(maxsize=64)
+def _make_gdn_conv1d_silu_kernel(kernel_size: int, seq_len: int):
+    if not mx.metal.is_available():
+        return None
+    k_minus_1 = int(kernel_size) - 1
+    hist_len = k_minus_1 + int(seq_len)
+    source = f"""
+        uint c = thread_position_in_grid.x;
+        if (c >= uint(C)) {{
+          return;
+        }}
+        InT raw_hist[{hist_len}];
+        float hist[{hist_len}];
+        for (int i = 0; i < {k_minus_1}; ++i) {{
+          InT v = conv_state[size_t(i) * size_t(C) + c];
+          raw_hist[i] = v;
+          hist[i] = static_cast<float>(v);
+        }}
+        for (int t = 0; t < {seq_len}; ++t) {{
+          InT v = mixed_qkv[size_t(t) * size_t(C) + c];
+          raw_hist[{k_minus_1} + t] = v;
+          hist[{k_minus_1} + t] = static_cast<float>(v);
+        }}
+        float w[{kernel_size}];
+        for (int k = 0; k < {kernel_size}; ++k) {{
+          w[k] = weight[size_t(k) * size_t(C) + c];
+        }}
+        for (int t = 0; t < {seq_len}; ++t) {{
+          float acc = 0.0f;
+          for (int k = 0; k < {kernel_size}; ++k) {{
+            acc += hist[t + k] * w[k];
+          }}
+          InT x = static_cast<InT>(acc);
+          InT y = static_cast<InT>(1.0f) / (static_cast<InT>(1.0f) + static_cast<InT>(metal::precise::exp(metal::abs(static_cast<float>(x)))));
+          InT sig = (x < static_cast<InT>(0.0f)) ? y : (static_cast<InT>(1.0f) - y);
+          conv_out[size_t(t) * size_t(C) + c] = x * sig;
+        }}
+        for (int s = 0; s < {k_minus_1}; ++s) {{
+          new_state[size_t(s) * size_t(C) + c] = raw_hist[{seq_len} + s];
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"heylook_gdn_conv1d_silu_k{kernel_size}_t{seq_len}",
+        input_names=["conv_state", "mixed_qkv", "weight"],
+        output_names=["conv_out", "new_state"],
+        source=source,
+    )
+
+
+def run_fused_gdn_conv1d_silu(
+    conv_state: mx.array,
+    mixed_qkv: mx.array,
+    weight_kc: mx.array,
+) -> Optional[tuple[mx.array, mx.array]]:
+    """Run fused causal depthwise ``conv1d + SiLU + next conv_state`` for ``B=1, 1<=T<=8``.
+
+    ``weight_kc`` has shape ``[K, C]`` in ``float32`` (unit-stride coalesced across ``C``).
+    Returns ``(conv_out [1, T, C], new_conv_state [1, K-1, C])`` or ``None`` to fall back.
+    """
+    if (
+        not gdn_fused_conv_enabled()
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    if (
+        conv_state.ndim != 3
+        or mixed_qkv.ndim != 3
+        or weight_kc.ndim != 2
+        or conv_state.shape[0] != 1
+        or mixed_qkv.shape[0] != 1
+    ):
+        return None
+    dtype = mixed_qkv.dtype
+    if dtype not in (mx.bfloat16, mx.float16) or conv_state.dtype != dtype:
+        return None
+    seq_len = int(mixed_qkv.shape[1])
+    kernel_size = int(weight_kc.shape[0])
+    channels = int(mixed_qkv.shape[2])
+    if (
+        not (1 <= seq_len <= _GDN_FUSED_CONV_MAX_T)
+        or not (2 <= kernel_size <= _GDN_FUSED_CONV_MAX_K)
+        or int(conv_state.shape[1]) != kernel_size - 1
+        or int(conv_state.shape[2]) != channels
+        or int(weight_kc.shape[1]) != channels
+        or channels <= 0
+    ):
+        return None
+    kernel = _make_gdn_conv1d_silu_kernel(kernel_size, seq_len)
+    if kernel is None:
+        return None
+    tg = min(256, channels)
+    conv_out, new_state = kernel(
+        inputs=[
+            mx.contiguous(conv_state),
+            mx.contiguous(mixed_qkv),
+            weight_kc if weight_kc.dtype == mx.float32 else weight_kc.astype(mx.float32),
+        ],
+        template=[("InT", dtype), ("C", channels)],
+        grid=(channels, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(1, seq_len, channels), (1, kernel_size - 1, channels)],
+        output_dtypes=[dtype, dtype],
+    )
+    return conv_out, new_state
+
+
 class RMSNormGated(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -473,15 +593,18 @@ class GatedDeltaNetBase(nn.Module):
         self.norm = RMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
-    def _causal_conv1d_decode(self, conv_input: mx.array) -> mx.array:
+    def _cached_conv_weight(self) -> mx.array:
         cached = getattr(self, "_heylook_decode_conv_weight", None)
         cache_key = id(self.conv1d.weight)
         if cached is None or cached[0] != cache_key:
-            weight = self.conv1d.weight[:, :, 0].T.astype(mx.float32)
+            weight = mx.contiguous(self.conv1d.weight[:, :, 0].T.astype(mx.float32))
             mx.eval(weight)
             cached = (cache_key, weight)
             self._heylook_decode_conv_weight = cached
-        return decode_depthwise_conv(conv_input, cached[1])
+        return cached[1]
+
+    def _causal_conv1d_decode(self, conv_input: mx.array) -> mx.array:
+        return decode_depthwise_conv(conv_input, self._cached_conv_weight())
 
     def _normalize_qk(self, q: mx.array, k: mx.array) -> tuple[mx.array, mx.array]:
         inv_scale = k.shape[-1] ** -0.5
@@ -493,6 +616,14 @@ class GatedDeltaNetBase(nn.Module):
     def _project_gates(self, inputs: mx.array) -> tuple[mx.array, mx.array]:
         return self.in_proj_b(inputs), self.in_proj_a(inputs)
 
+    def _project_inputs(
+        self, inputs: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        mixed_qkv = self.in_proj_qkv(inputs)
+        z = self.in_proj_z(inputs)
+        b, a = self._project_gates(inputs)
+        return mixed_qkv, z, b, a
+
     def __call__(
         self,
         inputs: mx.array,
@@ -500,9 +631,8 @@ class GatedDeltaNetBase(nn.Module):
         cache: Any = None,
     ) -> mx.array:
         batch, seq_len, _ = inputs.shape
-        mixed_qkv = self.in_proj_qkv(inputs)
-        z = self.in_proj_z(inputs).reshape(batch, seq_len, -1, self.head_v_dim)
-        b, a = self._project_gates(inputs)
+        mixed_qkv, z_raw, b, a = self._project_inputs(inputs)
+        z = z_raw.reshape(batch, seq_len, -1, self.head_v_dim)
 
         if cache is not None and cache[0] is not None and cache[0].shape[0] == batch:
             conv_state = cache[0]
@@ -515,19 +645,49 @@ class GatedDeltaNetBase(nn.Module):
         else:
             mask = None
 
-        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-        if cache is not None:
-            cache.update_window(
-                0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
-            )
+        conv_out: Optional[mx.array] = None
         if (
-            seq_len == 1
-            and conv_input.shape[1] == self.conv_kernel_size
+            mask is None
+            and batch == 1
+            and 1 <= seq_len <= _GDN_FUSED_CONV_MAX_T
+            and not self.training
             and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
+            and conv_state.dtype == mixed_qkv.dtype
+            and conv_state.dtype in (mx.bfloat16, mx.float16)
         ):
-            conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
-        else:
-            conv_out = nn.silu(self.conv1d(conv_input))
+            fused = run_fused_gdn_conv1d_silu(
+                conv_state, mixed_qkv, self._cached_conv_weight()
+            )
+            if fused is not None:
+                conv_out, new_conv_state = fused
+                if cache is not None:
+                    if getattr(cache, "history_capacity", 0) or (
+                        getattr(cache, "lengths", None) is not None
+                    ):
+                        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+                        cache.update_window(
+                            0,
+                            conv_input,
+                            self.conv_kernel_size - 1,
+                            lengths=cache.lengths,
+                        )
+                    else:
+                        cache[0] = new_conv_state
+
+        if conv_out is None:
+            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+            if cache is not None:
+                cache.update_window(
+                    0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
+                )
+            if (
+                seq_len == 1
+                and conv_input.shape[1] == self.conv_kernel_size
+                and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
+            ):
+                conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
+            else:
+                conv_out = nn.silu(self.conv1d(conv_input))
 
         q_raw, k_raw, v_raw = mx.split(
             conv_out, [self.key_dim, 2 * self.key_dim], axis=-1

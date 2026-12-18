@@ -22,10 +22,17 @@ NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {
     "mistral_large5_text": "mistral5_text",
 }
 NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen4_moe", "qwen4_exp", "qwen4", "mistral5", "gemma4"}
+    {"qwen4_moe", "qwen4_exp", "qwen4", "qwen3_5", "qwen3_5_moe", "mistral5", "gemma4"}
 )
 NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen4_moe_text", "qwen4_text", "mistral5_text", "gemma4_text"}
+    {
+        "qwen4_moe_text",
+        "qwen4_text",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "mistral5_text",
+        "gemma4_text",
+    }
 )
 _CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
     NATIVE_VLM_MODEL_TYPES | NATIVE_TEXT_MODEL_TYPES
@@ -35,6 +42,7 @@ NATIVE_MODEL_TYPES: frozenset[str] = _CANONICAL_NATIVE_MODEL_TYPES | frozenset(
 )
 NATIVE_DRAFTER_KIND_BY_MODEL_TYPE: dict[str, str] = {
     "qwen4_exp_mtp": "mtp",
+    "qwen3_5_mtp": "mtp",
     "mistral5_mtp": "mtp",
     "nemochonk_mtp": "mtp",
     "gemma4_assistant": "mtp",
@@ -214,6 +222,32 @@ def load_model_and_processor(
             cfg = Gemma4TextConfig.from_dict(text_raw)
             cfg.model_path = str(resolved_dir)
             model = Gemma4TextModelWrapper(cfg)
+    elif canon_mt in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
+        from .qwen3_5 import (
+            Qwen3_5ModelConfig,
+            Qwen3_5ModelWrapper,
+            Qwen3_5TextConfig,
+            Qwen3_5TextModelWrapper,
+        )
+
+        if canon_mt in ("qwen3_5", "qwen3_5_moe"):
+            cfg = Qwen3_5ModelConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model = Qwen3_5ModelWrapper(cfg)
+        else:
+            nested_text = raw_cfg.get("text_config")
+            text_raw = (
+                dict(nested_text)
+                if isinstance(nested_text, dict) and nested_text
+                else dict(raw_cfg)
+            )
+            text_raw.setdefault("model_type", canon_mt)
+            for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
+                if text_raw.get(key) is None and raw_cfg.get(key) is not None:
+                    text_raw[key] = raw_cfg[key]
+            cfg = Qwen3_5TextConfig.from_dict(text_raw)
+            cfg.model_path = str(resolved_dir)
+            model = Qwen3_5TextModelWrapper(cfg)
     elif canon_mt in ("mistral5", "mistral5_text"):
         from .mistral5 import (
             Mistral5ModelConfig,
@@ -379,6 +413,21 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             drafter._heylook_native_drafter = True
             return drafter, "dflash"
 
+        if mt == "qwen3_5_mtp":
+            from .qwen3_5.mtp import Qwen3_5MTPConfig, Qwen3_5MTPDraftModel
+
+            cfg = Qwen3_5MTPConfig.from_dict(raw_cfg)
+            drafter = Qwen3_5MTPDraftModel(cfg)
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = drafter.sanitize(weights)
+            install_model_weights(
+                drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
+            )
+            if not lazy:
+                drafter.bind_runtime_optimizations()
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
+
         if mt == "qwen4_exp_mtp":
             cfg = Qwen4ExpMTPConfig.from_dict(raw_cfg)
             drafter = Qwen4ExpMTPDraftModel(cfg)
@@ -416,7 +465,18 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
                 drafter._heylook_native_drafter = True
                 return drafter, "mtp"
 
-        if canon_mt is not None and has_bundled_qwen4_mtp(resolved_dir):
+        if canon_mt in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
+            from .qwen3_5.mtp import (
+                has_bundled_qwen3_5_mtp,
+                load_bundled_qwen3_5_mtp,
+            )
+
+            if has_bundled_qwen3_5_mtp(resolved_dir):
+                drafter = load_bundled_qwen3_5_mtp(resolved_dir, lazy=lazy)
+                drafter._heylook_native_drafter = True
+                return drafter, "mtp"
+
+        if canon_mt in ("qwen4_moe", "qwen4_exp", "qwen4", "qwen4_moe_text", "qwen4_text") and has_bundled_qwen4_mtp(resolved_dir):
             drafter = load_bundled_qwen4_mtp(resolved_dir, lazy=lazy)
             drafter._heylook_native_drafter = True
             return drafter, "mtp"

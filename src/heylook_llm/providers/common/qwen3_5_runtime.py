@@ -561,6 +561,8 @@ def _vision_looks_compatible(vt) -> bool:
 
 def bind_qwen3_5_vision(model) -> bool:
     """Bind sync-free GPU grid interpolation and hoisted vision trig onto ``vision_tower``."""
+    if getattr(model, "_heylook_native_model", False):
+        return True
     vt = getattr(model, "vision_tower", None)
     if vt is None or _is_mock(vt):
         return False
