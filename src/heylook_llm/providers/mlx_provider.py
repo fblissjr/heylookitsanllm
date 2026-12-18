@@ -1601,6 +1601,16 @@ class MLXProvider(BaseProvider):
             mlx_sdpa_supports_window_size,
         )
         from heylook_llm.models._primitives.gated_delta import gdn_fused_conv_enabled
+        from heylook_llm.models._primitives.gdp import (
+            GatedDeltaProduct,
+            gdp_inverse_kernel_enabled,
+        )
+        from heylook_llm.models._primitives.mxfp4 import (
+            FP32OutputProjection,
+            bf16_fp32_logits_kernel_enabled,
+            expert_partition_reduce_kernel_enabled,
+            mxfp4_sorted_kernel_enabled,
+        )
 
         _is_native = bool(getattr(self.model, "_heylook_native_model", False))
         _native_mt = getattr(self.model, "_heylook_native_model_type", None)
@@ -1648,11 +1658,48 @@ class MLXProvider(BaseProvider):
                 active_kernels.append("fused_qkv")
             if any(getattr(getattr(l, "mlp", None), "_fused_gate_up", None) is not None for l in layers):
                 active_kernels.append("fused_mlp")
-            if any(getattr(l, "is_linear", False) for l in layers):
+            if any(
+                getattr(l, "is_linear", False) and hasattr(l, "linear_attn")
+                for l in layers
+            ):
                 if gdn_fused_conv_enabled():
                     active_kernels.append("gdn_fused_conv")
                 if mlx_has_native_gdn():
                     active_kernels.append("native_gdn")
+            if (
+                gdp_inverse_kernel_enabled()
+                and any(
+                    isinstance(getattr(l, "attention", None), GatedDeltaProduct)
+                    for l in layers
+                )
+            ):
+                active_kernels.append("gdp_inverse")
+            if (
+                mxfp4_sorted_kernel_enabled()
+                and any(
+                    hasattr(getattr(l, "ffn", None), "experts")
+                    for l in layers
+                )
+            ):
+                active_kernels.append("mxfp4_sorted")
+            if (
+                expert_partition_reduce_kernel_enabled()
+                and any(
+                    getattr(
+                        getattr(getattr(getattr(l, "ffn", None), "experts", None), "fc2", None),
+                        "parts",
+                        1,
+                    )
+                    > 1
+                    for l in layers
+                )
+            ):
+                active_kernels.append("expert_partition_reduce")
+        if (
+            bf16_fp32_logits_kernel_enabled()
+            and isinstance(getattr(lm, "lm_head", None), FP32OutputProjection)
+        ):
+            active_kernels.append("bf16_fp32_logits")
         if _sdpa_win and any(getattr(l, "is_sliding", False) for l in layers):
             active_kernels.append("sdpa_window_size")
         decoding["kernels"] = Fact(

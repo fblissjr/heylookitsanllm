@@ -71,9 +71,15 @@ def checkpoint_health_warnings(
     warnings_out: list[dict[str, str]] = []
     mt = str(cfg.get("model_type") or "").lower()
     quant = cfg.get("quantization") or cfg.get("quantization_config")
+    # Native Mistral 5 checkpoints store MXFP4 experts + optional FP8 block scales
+    # under ``params.json`` (normalized to ``source_quantization`` / ``text_config.moe``).
+    has_native_mistral5_quant = mt in ("mistral5", "mistral5_text") and (
+        bool(cfg.get("source_quantization"))
+        or isinstance((cfg.get("text_config") or cfg).get("moe"), dict)
+    )
 
     # 1. Unquantized large BF16/FP16 checkpoint (> 35 GiB)
-    if not isinstance(quant, dict) or not quant:
+    if (not isinstance(quant, dict) or not quant) and not has_native_mistral5_quant:
         total_bytes = 0
         idx_file = path / "model.safetensors.index.json"
         if idx_file.is_file():
@@ -103,7 +109,7 @@ def checkpoint_health_warnings(
                     ),
                 }
             )
-    else:
+    elif isinstance(quant, dict) and quant:
         default_bits = quant.get("bits")
         # 2. Gemma 4 tied embed_tokens/lm_head quantized <= 4-bit (high final-norm scale sensitivity)
         if mt in ("gemma4", "gemma4_text") and isinstance(default_bits, int) and default_bits <= 4:

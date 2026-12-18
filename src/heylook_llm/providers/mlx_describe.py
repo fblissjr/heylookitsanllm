@@ -153,6 +153,8 @@ def static_inputs(model_id: str, cfg: dict, written: bool,
         str(d / name)
         for name in TEMPLATE_INPUT_FILES + (
             "config.json",
+            "params.json",
+            "tekken.json",
             "preprocessor_config.json",
             "processor_config.json",
             "video_preprocessor_config.json",
@@ -324,6 +326,7 @@ _NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE: dict[str, int] = {
     "qwen3_5_mtp": 4,
     "qwen4_exp_mtp": 4,
     "gemma4_assistant": 5,
+    "mistral5_mtp": 4,
 }
 
 
@@ -407,11 +410,19 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
                     derived_bs = raw_bs
                     bs_source = "drafter config block_size"
                 else:
-                    gen_cfg = dcfg.get("generation_config")
-                    nat_tok = _pos_int(gen_cfg.get("num_assistant_tokens")) if isinstance(gen_cfg, dict) else None
-                    if nat_tok is not None:
-                        derived_bs = nat_tok + 1
-                        bs_source = "drafter generation_config.num_assistant_tokens + 1"
+                    mtp_meta = dcfg.get("mtp")
+                    if not isinstance(mtp_meta, dict) and isinstance(dcfg.get("text_config"), dict):
+                        mtp_meta = dcfg["text_config"].get("mtp")
+                    mtp_depth = _pos_int(mtp_meta.get("depth")) if isinstance(mtp_meta, dict) else None
+                    if mtp_depth is not None:
+                        derived_bs = mtp_depth + 1
+                        bs_source = "bundled mtp.depth + 1"
+                    else:
+                        gen_cfg = dcfg.get("generation_config")
+                        nat_tok = _pos_int(gen_cfg.get("num_assistant_tokens")) if isinstance(gen_cfg, dict) else None
+                        if nat_tok is not None:
+                            derived_bs = nat_tok + 1
+                            bs_source = "drafter generation_config.num_assistant_tokens + 1"
             block_size = Fact(
                 value=derived_bs,
                 provenance="derived" if derived_bs is not None else "unknown",
@@ -469,8 +480,10 @@ def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
     if not serves_vision_for_config("mlx", resolved):
         return None
 
+    from heylook_llm.modality_detect import read_model_config_json
+
     d = _model_dir(cfg)
-    model_cfg = _read_json_dict(d / "config.json")
+    model_cfg = read_model_config_json(d) or {}
     vision_cfg = model_cfg.get("vision_config") if isinstance(model_cfg.get("vision_config"), dict) else {}
     preproc = _read_json_dict(d / "preprocessor_config.json")
     proc_cfg = _read_json_dict(d / "processor_config.json")
@@ -500,6 +513,7 @@ def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
         (vision_cfg, "spatial_merge_size"),
         (vision_cfg, "merge_size"),
         (vision_cfg, "pooling_kernel_size"),
+        (model_cfg, "spatial_merge_size"),
     )
     patch_align_px = (patch_size * (merge_factor or 1)) if patch_size is not None else None
 

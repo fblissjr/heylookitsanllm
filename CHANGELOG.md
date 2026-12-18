@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.514] - 2026-12-18
+
+Align Mistral 5 `EngineDescription` telemetry, observed Metal kernel reporting, and checkpoint health checks with `v2.0.510`/`v2.0.511` (`src/heylook_llm/{__init__.py,model_importer.py,providers/{mlx_describe,mlx_provider}.py}`, `tests/unit/test_native_mistral5.py`, `CHANGELOG.md`).
+- **Static `EngineDescription` for `params.json` checkpoints (`providers/mlx_describe.py`):** Watched `params.json` and `tekken.json` in `static_inputs`, read normalized config via `read_model_config_json` in `_vision` (plus top-level `spatial_merge_size`) so Pixtral vision derives exact `patch_align_px` (`28` on NemoChonk), and derived `speculative.block_size` (`4`) from `mistral5_mtp` defaults and bundled `mtp.depth + 1` (populating `settings.draft_block_size.auto`).
+- **Truthful observed kernels & MXFP4 health checks (`providers/mlx_provider.py`, `model_importer.py`):** Scoped `gdn_fused_conv`/`native_gdn` reporting in `describe_observed` to actual GDN layers (`hasattr(l, "linear_attn")`) so Mistral 5 GDP layers no longer emit false GDN labels, surfaced `gdp_inverse`, `mxfp4_sorted`, `expert_partition_reduce`, and `bf16_fp32_logits` when active, and recognized native Mistral 5 MXFP4/FP8 checkpoints in `checkpoint_health_warnings` to eliminate false `unquantized_large_checkpoint` warnings while preserving truthful `high_default_reasoning_effort` info notices. Verified with `scripts/syntax_check.py` (188/188) and `tests/unit/{test_native_mistral5,test_stage1_cache_and_spec_telemetry,test_mlx_decoupling_boundary}.py` + `tests/contract/test_engine_contract.py` (28/28).
+
 ## [2.0.513] - 2026-12-18
 
 Add lossless Mistral 5 checkpoint pre-packer (`scripts/pack_mistral5.py`) and pre-packed `mtp.*` bundled drafter support (`scripts/pack_mistral5.py`, `src/heylook_llm/{__init__.py,models/mistral5/mtp.py}`, `tests/unit/test_native_mistral5.py`, `CHANGELOG.md`).

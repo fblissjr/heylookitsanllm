@@ -1216,3 +1216,76 @@ def test_pack_mistral5_nano_and_flash_bit_exact_parity(tmp_path: Path) -> None:
     assert float(mx.max(mx.abs(f_raw.logits - f_packed.logits)).item()) == 0.0
 
 
+@pytest.mark.unit
+def test_mistral5_engine_description_health_and_observed_kernels(tmp_path: Path) -> None:
+    _require_metal()
+    from heylook_llm.config import MLXModelConfig
+    from heylook_llm.model_importer import checkpoint_health_warnings
+    from heylook_llm.models.registry import load_model_and_processor
+    from heylook_llm.providers import mlx_describe
+    from heylook_llm.providers.mlx_provider import MLXProvider
+
+    params = _tiny_mistral5_params(include_vision=True, include_mtp=True)
+    params["vision_encoder"]["patch_size"] = 14
+    params["vision_encoder"]["spatial_merge_size"] = 2
+    snap = tmp_path / "mistral5_desc"
+    _build_synthetic_consolidated_snapshot(snap, params)
+    # Simulate a 60 GiB total_size in model.safetensors.index.json to ensure no
+    # false "unquantized_large_checkpoint" warning fires on MXFP4 Mistral 5.
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 60 * (1 << 30)},
+                "weight_map": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert checkpoint_health_warnings(snap) == []
+
+    cfg = {
+        "model_path": str(snap),
+        "modalities": ["text", "vision"],
+        "draft_model_path": str(snap),
+    }
+    cfg_obj = MLXModelConfig(**cfg)
+    desc = mlx_describe.describe_static(
+        "mistral5-desc",
+        cfg,
+        cfg_obj,
+        written=False,
+        derived={"draft_model_path": str(snap), "modalities": ["text", "vision"]},
+    )
+    warning_codes = [w["code"] for w in (desc.health_warnings or [])]
+    assert "unquantized_large_checkpoint" not in warning_codes
+    assert "high_default_reasoning_effort" in warning_codes
+    assert desc.decoding["model_backend"].value == "native"
+    assert desc.vision is not None
+    assert desc.vision["patch_align_px"] == 28
+    assert desc.speculative["drafter_backend"].value == "native"
+    assert desc.speculative["block_size"].value == 4
+    assert desc.settings["draft_block_size"].auto == 4
+
+    # Check static_inputs watches params.json and tekken.json
+    si = mlx_describe.static_inputs("mistral5-desc", cfg, False, {})
+    assert any(f.endswith("params.json") for f in si.files)
+    assert any(f.endswith("tekken.json") for f in si.files)
+
+    # Verify describe_observed reports Mistral 5 kernels (not false GDN kernels)
+    model, proc = load_model_and_processor(snap)
+    provider = MLXProvider("mistral5-desc", cfg, verbose=False)
+    provider.model = model
+    provider.processor = proc
+    provider.is_vlm = True
+    observed = provider.describe_observed()
+    kernels = observed.decoding["kernels"].value
+    assert "gdp_inverse" in kernels
+    assert "mxfp4_sorted" in kernels
+    assert "bf16_fp32_logits" in kernels
+    assert "expert_partition_reduce" not in kernels
+    assert "gdn_fused_conv" not in kernels
+    assert "native_gdn" not in kernels
+
+
+
