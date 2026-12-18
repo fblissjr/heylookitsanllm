@@ -208,6 +208,17 @@ class TestSizing:
         assert size_gb == pytest.approx(700 / ram_fit.GB)
         assert any("mmproj" in n for n in notes)
 
+    def test_bundled_drafter_same_dir_is_not_double_counted(self, tmp_path):
+        d = tmp_path / "bundled_mtp"
+        d.mkdir()
+        (d / "model-00001-of-00001.safetensors").write_bytes(b"\0" * 500)
+        (d / "model-mtp.safetensors").write_bytes(b"\0" * 100)
+        size_gb, notes = size_config_gb(
+            {"model_path": str(d), "draft_model_path": str(d)}
+        )
+        assert size_gb == pytest.approx(600 / ram_fit.GB)
+        assert any("bundled" in n and "included in primary" in n for n in notes)
+
     def test_rpc_tensor_split_scales_primary_gguf_weights_only(self, tmp_path):
         from heylook_llm.ram_fit import local_weight_fraction
 

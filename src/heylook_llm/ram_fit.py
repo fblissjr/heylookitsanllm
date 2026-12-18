@@ -396,11 +396,23 @@ def size_config_gb(config: dict) -> tuple[float, list[str]]:
     else:
         total += primary_bytes
 
+    primary_resolved = primary.expanduser().resolve()
     for key, label in (("mmproj_path", "mmproj"), ("draft_model_path", "drafter")):
-        sidecar = Path(config.get(key) or "")
+        raw_sidecar = config.get(key)
+        if not raw_sidecar:
+            continue
+        sidecar = Path(raw_sidecar)
+        # Bundled sidecars (e.g. built-in MTP heads where draft_model_path == model_path)
+        # live inside the primary directory and are already counted in primary_bytes.
+        try:
+            if sidecar.expanduser().resolve() == primary_resolved:
+                notes.append(f"+{label} bundled in {sidecar.name} (included in primary)")
+                continue
+        except OSError:
+            pass
         if sidecar.is_file():
             size = _shard_set_bytes(sidecar)
-        elif config.get(key) and sidecar.is_dir():  # an MLX drafter folder; Path("") is "."
+        elif sidecar.is_dir():  # an MLX drafter folder
             size = sum(_safe_stat_size(f) for f in sidecar.rglob("*.safetensors"))
         else:
             continue

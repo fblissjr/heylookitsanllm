@@ -1288,4 +1288,80 @@ def test_mistral5_engine_description_health_and_observed_kernels(tmp_path: Path)
     assert "native_gdn" not in kernels
 
 
+@pytest.mark.unit
+def test_pixtral_vision_cross_thread_stream_and_feature_cache() -> None:
+    mx = _require_metal()
+    import threading
+    from heylook_llm.models.mistral5 import Mistral5ModelConfig, Mistral5ModelWrapper
+    from heylook_llm.providers.common.vision_feature_cache import (
+        VisionFeatureCache,
+        prepare_per_image_vision_features,
+    )
+
+    cfg = Mistral5ModelConfig.from_dict(_tiny_mistral5_params(include_vision=True))
+    holder: dict[str, Any] = {}
+
+    def _build_on_load_thread() -> None:
+        stream = (
+            mx.new_thread_local_stream(mx.default_device())
+            if hasattr(mx, "new_thread_local_stream")
+            else mx.default_stream(mx.default_device())
+        )
+        with mx.stream(stream):
+            m = Mistral5ModelWrapper(cfg)
+            mx.eval(m.parameters())
+            holder["model"] = m
+
+    t_load = threading.Thread(target=_build_on_load_thread)
+    t_load.start()
+    t_load.join()
+    model = holder["model"]
+
+    err: list[BaseException] = []
+    out: dict[str, Any] = {}
+
+    def _encode_on_worker_thread() -> None:
+        try:
+            stream = (
+                mx.new_thread_local_stream(mx.default_device())
+                if hasattr(mx, "new_thread_local_stream")
+                else mx.default_stream(mx.default_device())
+            )
+            with mx.stream(stream):
+                pv = [mx.random.normal((3, 64, 64), dtype=mx.float32).astype(mx.bfloat16)]
+                vc = VisionFeatureCache(max_entries=8)
+                bd1: dict[str, int] = {}
+                feat1, hits1, tot1 = prepare_per_image_vision_features(
+                    model,
+                    {"pixel_values": pv},
+                    vision_cache=vc,
+                    per_image_keys=("img-key-1",),
+                    breakdown=bd1,
+                )
+                bd2: dict[str, int] = {}
+                feat2, hits2, tot2 = prepare_per_image_vision_features(
+                    model,
+                    {"pixel_values": pv},
+                    vision_cache=vc,
+                    per_image_keys=("img-key-1",),
+                    breakdown=bd2,
+                )
+                mx.eval(feat1, feat2)
+                out["shapes"] = (feat1.shape, feat2.shape)
+                out["hits"] = (hits1, tot1, hits2, tot2, bd2)
+                out["diff"] = float(mx.max(mx.abs(feat1 - feat2)).item())
+        except BaseException as exc:  # noqa: BLE001
+            err.append(exc)
+
+    t_work = threading.Thread(target=_encode_on_worker_thread)
+    t_work.start()
+    t_work.join()
+    assert not err, f"Cross-thread Pixtral vision failed: {err[0]!r}"
+    assert out["shapes"][0] == (1, 4, cfg.text_config.hidden_size)
+    assert out["hits"][:4] == (0, 1, 1, 1)
+    assert out["hits"][4]["feature_hits"] == 1
+    assert out["diff"] == 0.0
+
+
+
 

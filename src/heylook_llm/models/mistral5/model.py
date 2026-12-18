@@ -205,7 +205,7 @@ class Mistral5ModelWrapper(nn.Module):
             pixel_values.transpose(0, 2, 3, 1), image_sizes=image_sizes
         )
         merged = self.patch_merger(self.pre_mm_projector_norm(features), image_sizes)
-        return self.vision_language_adapter(merged)
+        return self.vision_language_adapter(merged)[None]
 
     def get_input_embeddings(
         self,

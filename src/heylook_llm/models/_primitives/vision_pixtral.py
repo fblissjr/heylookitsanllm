@@ -182,6 +182,9 @@ class PixtralRotaryEmbedding:
             axis=-1,
         ).reshape(-1, self.dim // 2)
         self.inv_freq = mx.concatenate((inv_freq, inv_freq), axis=-1)
+        # Materialize the static RoPE table eagerly so it never stays bound to
+        # the model-loading thread's MLX stream when vision runs on another thread.
+        mx.eval(self.inv_freq)
 
     def __call__(self, x: mx.array, position_ids: mx.array) -> tuple[mx.array, mx.array]:
         freqs = self.inv_freq[position_ids]
