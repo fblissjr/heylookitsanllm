@@ -463,8 +463,10 @@ def _plan_chunk_stops(
                 step_pos = pos
                 if adjust_fn is not None:
                     adj = adjust_fn(pos)
-                    if cached < adj < total_len:
-                        step_pos = adj
+                    if not (cached < adj < total_len):
+                        pos += step_size
+                        continue
+                    step_pos = adj
                 stops.add(step_pos)
                 if step_pos == total_len - 1 and (
                     adjust_fn is None or adjust_fn(step_pos) == step_pos
@@ -489,8 +491,10 @@ def _plan_chunk_stops(
         step_pos = pos
         if adjust_fn is not None:
             adj = adjust_fn(pos)
-            if cached < adj < total_len:
-                step_pos = adj
+            if not (cached < adj < total_len):
+                pos += step_size
+                continue
+            step_pos = adj
         stops.add(step_pos)
         pos = max(pos, step_pos) + step_size
 
@@ -1149,12 +1153,60 @@ def generate_b1(
                         restored_last_hidden=restored_drafter_last_hidden,
                     )
 
+            adjust_fn = None
+            span_safe_chunking = False
+            mm_types_arr = rem_kwargs.get("mm_token_type_ids")
+            if mm_types_arr is None:
+                mm_types_arr = rem_kwargs.get("token_type_ids")
+            mm_visual_spans: tuple[tuple[int, int], ...] = ()
+            if (
+                isinstance(mm_types_arr, mx.array)
+                and mm_types_arr.ndim == 2
+                and int(mm_types_arr.shape[1]) == rem_len
+            ):
+                mm_list = [int(v) for v in mm_types_arr[0].tolist()]
+                raw_spans = _ve.find_media_spans(mm_list, (1, 2))
+                if raw_spans:
+                    mm_visual_spans = tuple((cached + s, cached + e) for s, e in raw_spans)
+
+            if (
+                salt_plan is not None
+                and salt_plan.allows_media_suffix
+                and salt_plan.spans
+            ):
+                combined_spans = (
+                    tuple(sorted(set(salt_plan.spans) | set(mm_visual_spans)))
+                    if mm_visual_spans
+                    else salt_plan.spans
+                )
+                adjust_fn = lambda m, _sp=combined_spans: _ve.adjust_prefix_outside_media_spans(
+                    m, _sp, max_prefix_tokens=n - 1
+                )
+                span_safe_chunking = True
+            elif mm_visual_spans:
+                if b1_cache is not None and media_ids:
+                    adjust_fn = lambda m: _ve.adjust_prefix_to_text_suffix_boundary(
+                        prompt_list, m, media_ids, max_prefix_tokens=n - 1
+                    )
+                else:
+                    adjust_fn = lambda m, _sp=mm_visual_spans: _ve.adjust_prefix_outside_media_spans(
+                        m, _sp, max_prefix_tokens=n - 1
+                    )
+                span_safe_chunking = True
+            elif media_ids:
+                adjust_fn = lambda m: _ve.adjust_prefix_to_text_suffix_boundary(
+                    prompt_list, m, media_ids, max_prefix_tokens=n - 1
+                )
+                span_safe_chunking = True
+
             chunk_policy = getattr(lm, "chunked_prefill_policy", None)
             allow_chunk = True
             if callable(chunk_policy):
                 policy_kw = (
-                    {**rem_kwargs, **spec_prefill_kw} if drafting else rem_kwargs
+                    {**rem_kwargs, **spec_prefill_kw} if drafting else dict(rem_kwargs)
                 )
+                if span_safe_chunking:
+                    policy_kw["_heylook_span_safe_chunking"] = True
                 allow_chunk = bool(
                     chunk_policy(
                         input_ids=suffix_ids,
@@ -1170,20 +1222,6 @@ def generate_b1(
                 if allow_chunk
                 else None
             )
-
-            adjust_fn = None
-            if (
-                salt_plan is not None
-                and salt_plan.allows_media_suffix
-                and salt_plan.spans
-            ):
-                adjust_fn = lambda m: _ve.adjust_prefix_outside_media_spans(
-                    m, salt_plan.spans, max_prefix_tokens=n - 1
-                )
-            elif media_ids:
-                adjust_fn = lambda m: _ve.adjust_prefix_to_text_suffix_boundary(
-                    prompt_list, m, media_ids, max_prefix_tokens=n - 1
-                )
 
             chunk_stops, snap_stops = _plan_chunk_stops(
                 cached=cached,

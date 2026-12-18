@@ -205,7 +205,10 @@ def dflash_b1_supported(model: Any, drafter: Any) -> bool:
         for attr in ("is_sliding", "is_causal", "scale", "n_heads", "n_kv_heads", "head_dim"):
             if not hasattr(attn, attr):
                 return False
-        if needs_fused_kv and not (hasattr(attn, "k_proj") and hasattr(attn, "v_proj")):
+        if needs_fused_kv and not (
+            hasattr(attn, "k_proj")
+            and (hasattr(attn, "v_proj") or bool(getattr(attn, "use_k_eq_v", False)))
+        ):
             return False
         if bool(getattr(attn, "is_sliding", False)):
             window = getattr(attn, "sliding_window", None)
@@ -308,7 +311,16 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
         return False
     # Pre-materialize fused context KV projection on the loading thread so
     # worker threads never share a lazily-bound stream across requests.
-    if hasattr(drafter, "layers") and hasattr(drafter, "_fused_context_kv_weight"):
+    if (
+        hasattr(drafter, "layers")
+        and hasattr(drafter, "_fused_context_kv_weight")
+        and all(
+            hasattr(layer.self_attn, "k_proj")
+            and hasattr(layer.self_attn, "v_proj")
+            and not getattr(layer.self_attn, "use_k_eq_v", False)
+            for layer in drafter.layers
+        )
+    ):
         projs = [
             p
             for layer in drafter.layers
@@ -926,6 +938,20 @@ def _dflash_draft_hidden(
             h = residual + _dflash2_conv_finish(
                 mlp_conv, layer.mlp(x), kernel, use_kernel=conv_fast
             )
+        elif getattr(layer, "pre_feedforward_layernorm", None) is not None:
+            # Gemma 4 DSpark sandwich-norm block with layer_scalar.
+            residual = h
+            attended = _dflash_layer_attend(layer, layer.input_layernorm(h), draft.rope, c)
+            h = residual + layer.post_attention_layernorm(attended)
+            residual = h
+            ffw = layer.mlp(layer.pre_feedforward_layernorm(h))
+            post_ffw = getattr(layer, "post_feedforward_layernorm", None)
+            if post_ffw is not None:
+                ffw = post_ffw(ffw)
+            h = residual + ffw
+            layer_scalar = getattr(layer, "layer_scalar", None)
+            if layer_scalar is not None:
+                h = h * layer_scalar
         else:
             h = h + _dflash_layer_attend(layer, layer.input_layernorm(h), draft.rope, c)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
@@ -1043,8 +1069,15 @@ class DFlashSession:
             return mx.zeros((1, 0), dtype=self.dtype), None
 
         anchor = mx.array([int(anchor_tok)], dtype=self.dtype)
+        markov_head = getattr(self.draft, "markov_head", None)
+        sample_from_anchor = bool(
+            getattr(self.draft.config, "sample_from_anchor", False)
+            if markov_head is not None
+            else False
+        )
+        mask_count = proposal_len - int(sample_from_anchor)
         masks = mx.full(
-            (1, proposal_len),
+            (1, mask_count),
             int(self.draft.config.mask_token_id),
             dtype=self.dtype,
         )
@@ -1054,7 +1087,43 @@ class DFlashSession:
             inputs,
             self.draft_cache,
             use_conv_kernel=self._use_conv_kernel,
-        )[:, 1:]
+        )
+        if not sample_from_anchor:
+            draft_hidden = draft_hidden[:, 1:]
+
+        if markov_head is not None:
+            base_logits = self.draft._logits(draft_hidden)
+            prev_tok = anchor.reshape(-1)
+            sampled_toks: list[mx.array] = []
+            q_rows: list[Any] = []
+            for step in range(proposal_len):
+                step_logits = markov_head.apply_step_logits(
+                    base_logits[:, step], prev_tok
+                )
+                if self.greedy or self.positioned:
+                    next_tok = mx.argmax(step_logits, axis=-1).reshape(-1)
+                else:
+                    tok_s, q_entry = sample_draft_from_logits(
+                        step_logits,
+                        sampler=self.proxy_sampler,
+                        token_dtype=self.dtype,
+                    )
+                    if tok_s is not None:
+                        next_tok = tok_s.reshape(-1)
+                        if q_entry is not None:
+                            q_rows.append(q_entry)
+                    else:
+                        next_tok = mx.argmax(step_logits, axis=-1).reshape(-1)
+                prev_tok = next_tok
+                sampled_toks.append(next_tok[:, None])
+            out_toks = mx.concatenate(sampled_toks, axis=1).astype(self.dtype)
+            q_stacked = None
+            if q_rows:
+                from .samplers import stack_captured_q
+
+                q_stacked = stack_captured_q(q_rows)
+            return out_toks, q_stacked
+
         selector = getattr(self.draft, "candidate_selector", None)
         if selector is not None:
             logits = self.draft._logits(draft_hidden)

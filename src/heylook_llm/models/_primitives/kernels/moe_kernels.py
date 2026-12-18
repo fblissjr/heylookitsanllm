@@ -21,7 +21,10 @@ from .linear_kernels import verified_one_expert_view
 logger = logging.getLogger(__name__)
 
 PATCH_QWEN4_MOE_FUSED = "heylook#qwen4-moe-fused"
+PATCH_GEMMA4_MOE_FUSED = "heylook#gemma4-moe-fused"
 _TOP_KS = (8, 10)
+_GEMMA4_MAX_TOPK = 16
+_GEMMA4_WINDOW_MAX_ROWS = 8
 _BITS = (4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
 _GATE_UP_ROWS = 2
@@ -32,6 +35,10 @@ WINDOW_MAX_ROWS = 16
 
 def qwen4_moe_fused_enabled() -> bool:
     return env_enabled("HEYLOOK_QWEN4_MOE_FUSED", default=True)
+
+
+def gemma4_moe_fused_enabled() -> bool:
+    return env_enabled("HEYLOOK_GEMMA4_MOE_FUSED", default=True)
 
 
 class _AffineFormat(NamedTuple):
@@ -285,6 +292,21 @@ METAL_FUNC void swiglu_store(thread const float* result, device T* yp, uint simd
       T u = static_cast<T>(result[row + RPS]);
       T t = g * hl_mlx_sigmoid<T>(g);
       yp[row] = t * u;
+    }
+  }
+}
+
+template <typename T, int RPS>
+METAL_FUNC void geglu_store(thread const float* result, device T* yp, uint simd_lid) {
+  if (simd_lid == 0) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    for (int row = 0; row < RPS; row++) {
+      float g = float(static_cast<T>(result[row]));
+      float u = float(static_cast<T>(result[row + RPS]));
+      float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
+      float th = (inner > 10.0f) ? 1.0f : ((inner < -10.0f) ? -1.0f : metal::precise::tanh(inner));
+      float gelu = 0.5f * g * (1.0f + th);
+      yp[row] = static_cast<T>(gelu * u);
     }
   }
 }
@@ -1075,12 +1097,301 @@ def bind_native_qwen4_moe_fused(lm: Any) -> bool:
     return True
 
 
+_GEMMA4_GATE_UP_SOURCE = r"""
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    const int b = int(threadgroup_position_in_grid.y) / M;
+    const int slot = b / (NI / ROWS);
+    const int out_row = (b % (NI / ROWS)) * ROWS + int(simd_gid) * RPS;
+    const auto x_row = x + size_t(window_row) * size_t(K);
+    const auto rhs_row = rhs + size_t(window_row) * size_t(TOPK);
+    const auto y_row = y + size_t(window_row) * size_t(TOPK * NI);
+    const size_t expert = size_t(rhs_row[slot]);
+    float result[2 * RPS];
+    rt::qmv_rows<T, K, RPS, RPS>(
+        (const device uint8_t*)rg_w, rg_s, rg_b, expert * size_t(NI) + size_t(out_row),
+        (const device uint8_t*)ru_w, ru_s, ru_b, expert * size_t(NI) + size_t(out_row),
+        x_row, simd_lid, result);
+    geglu_store<T, RPS>(result, y_row + size_t(slot) * size_t(NI) + size_t(out_row), simd_lid);
+"""
+
+_GEMMA4_DOWN_SOURCE = r"""
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int window_row = int(tid.y) % M;
+    const int out_row = (int(tid.y) / M) * RPS;
+    const int slot = int(simd_gid);
+    threadgroup T part[TOPK * RPS];
+    float result[RPS];
+    const auto x = x_in + size_t(window_row) * size_t(TOPK * K);
+    const auto rhs = rhs_in + size_t(window_row) * size_t(TOPK);
+    const auto scores = scores_in + size_t(window_row) * size_t(TOPK);
+    const auto y = y_out + size_t(window_row) * size_t(N);
+    const size_t expert = size_t(rhs[slot]);
+    rd::qmv_rows<T, K, RPS, 0>(
+        (const device uint8_t*)w, scales, biases, expert * size_t(N) + size_t(out_row),
+        (const device uint8_t*)w, scales, biases, expert * size_t(N) + size_t(out_row),
+        x + size_t(slot * K), simd_lid, result);
+    if (simd_lid == 0) {
+      for (int row = 0; row < RPS; row++) {
+        part[slot * RPS + row] = static_cast<T>(result[row]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_gid == 0 && int(simd_lid) < RPS) {
+      const int h = out_row + int(simd_lid);
+      float acc = 0.0f;
+      for (int j = 0; j < TOPK; ++j) {
+        acc += float(T(float(part[j * RPS + int(simd_lid)]) * float(scores[j])));
+      }
+      y[h] = static_cast<T>(acc);
+    }
+"""
+
+
+@lru_cache(maxsize=None)
+def _gemma4_gate_up_kernel(routed: _AffineFormat):
+    header = _COMMON + _fmt_header("rt", routed)
+    return mx.fast.metal_kernel(
+        name=f"heylook_gemma4_moe_gu_{_fmt_tag(routed)}",
+        input_names=[
+            "x",
+            "rg_w", "rg_s", "rg_b",
+            "ru_w", "ru_s", "ru_b",
+            "rhs",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_GEMMA4_GATE_UP_SOURCE,
+    )
+
+
+@lru_cache(maxsize=None)
+def _gemma4_down_kernel(routed: _AffineFormat):
+    header = _COMMON + _fmt_header("rd", routed)
+    return mx.fast.metal_kernel(
+        name=f"heylook_gemma4_moe_down_{_fmt_tag(routed)}",
+        input_names=[
+            "x_in",
+            "w", "scales", "biases",
+            "rhs_in", "scores_in",
+        ],
+        output_names=["y_out"],
+        header=header,
+        source=_GEMMA4_DOWN_SOURCE,
+    )
+
+
+class _Gemma4MoEPlan(NamedTuple):
+    hidden: int
+    inter: int
+    num_experts: int
+    dtype: mx.Dtype
+    gate_up_kernel: Any
+    down_kernel: Any
+    routed_gu_operands: tuple
+    routed_down_operands: tuple
+
+
+def _gemma4_weight_key(experts_block: Any) -> Optional[tuple[int, ...]]:
+    sglu = getattr(experts_block, "switch_glu", None)
+    if sglu is None:
+        return None
+    try:
+        return (
+            id(sglu.gate_proj.weight),
+            id(sglu.up_proj.weight),
+            id(sglu.down_proj.weight),
+        )
+    except AttributeError:
+        return None
+
+
+def _is_geglu_activation(act: Any) -> bool:
+    name = type(act).__name__
+    return name in ("GeGLU", "Gemma4GeGLU")
+
+
+def _build_gemma4_plan(experts_block: Any) -> Optional[_Gemma4MoEPlan]:
+    if getattr(experts_block, "training", False):
+        return None
+    sglu = getattr(experts_block, "switch_glu", None)
+    if sglu is None or not _is_geglu_activation(getattr(sglu, "activation", None)):
+        return None
+    r_gate = getattr(sglu, "gate_proj", None)
+    r_up = getattr(sglu, "up_proj", None)
+    r_down = getattr(sglu, "down_proj", None)
+    if not all(_quantized_ok(m, switch=True) for m in (r_gate, r_up, r_down)):
+        return None
+
+    dtype = r_gate["scales"].dtype
+    if r_up["scales"].dtype != dtype or r_down["scales"].dtype != dtype:
+        return None
+    if r_gate["weight"].shape != r_up["weight"].shape:
+        return None
+
+    num_experts = int(r_gate["weight"].shape[0])
+    if int(r_down["weight"].shape[0]) != num_experts or num_experts <= 0:
+        return None
+
+    hidden = int(r_down["weight"].shape[1])
+    inter = int(r_down["weight"].shape[-1]) * 32 // int(r_down.bits)
+    rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
+    if (inter % rows) != 0 or (hidden % 4) != 0:
+        return None
+
+    r_gu_fmt = _affine_format(r_gate, hidden, inter)
+    r_up_fmt = _affine_format(r_up, hidden, inter)
+    r_d_fmt = _affine_format(r_down, inter, hidden)
+    if r_gu_fmt is None or r_up_fmt != r_gu_fmt or r_d_fmt is None:
+        return None
+
+    routed_gu_ops = tuple(
+        verified_one_expert_view(t)
+        for m in (r_gate, r_up)
+        for t in (m["weight"], m["scales"], m["biases"])
+    )
+    routed_down_ops = tuple(
+        verified_one_expert_view(r_down[k]) for k in ("weight", "scales", "biases")
+    )
+    return _Gemma4MoEPlan(
+        hidden=hidden,
+        inter=inter,
+        num_experts=num_experts,
+        dtype=dtype,
+        gate_up_kernel=_gemma4_gate_up_kernel(r_gu_fmt),
+        down_kernel=_gemma4_down_kernel(r_d_fmt),
+        routed_gu_operands=routed_gu_ops,
+        routed_down_operands=routed_down_ops,
+    )
+
+
+def get_gemma4_moe_plan(experts_block: Any) -> Optional[_Gemma4MoEPlan]:
+    key = _gemma4_weight_key(experts_block)
+    if key is None:
+        return None
+    cached = getattr(experts_block, "_heylook_gemma4_moe_plan", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    plan = _build_gemma4_plan(experts_block)
+    experts_block._heylook_gemma4_moe_plan = (key, plan)
+    return plan
+
+
+def run_fused_gemma4_moe(
+    experts_block: Any,
+    x: mx.array,
+    top_k_indices: mx.array,
+    top_k_weights: mx.array,
+) -> Optional[mx.array]:
+    """Execute one Gemma 4 MoE Experts block for ``1..8`` rows in 2 Metal launches."""
+    if (
+        not gemma4_moe_fused_enabled()
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or getattr(x, "ndim", 0) != 3
+        or x.dtype not in (mx.bfloat16, mx.float16)
+    ):
+        return None
+    hidden = int(x.shape[-1])
+    rows = int(x.size) // hidden
+    if not (1 <= rows <= _GEMMA4_WINDOW_MAX_ROWS):
+        return None
+    top_k = int(top_k_indices.shape[-1])
+    if not (1 <= top_k <= _GEMMA4_MAX_TOPK):
+        return None
+
+    plan = get_gemma4_moe_plan(experts_block)
+    if plan is None or plan.hidden != hidden or plan.dtype != x.dtype:
+        return None
+
+    x_2d = mx.contiguous(x.reshape(rows, hidden))
+    idx_2d = mx.contiguous(top_k_indices.reshape(rows, top_k).astype(mx.uint32))
+    scores_2d = mx.contiguous(top_k_weights.reshape(rows, top_k).astype(plan.dtype))
+
+    block_rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
+    blocks_per_row = top_k * (plan.inter // block_rows)
+    h = plan.gate_up_kernel(
+        inputs=[x_2d, *plan.routed_gu_operands, idx_2d],
+        template=[
+            ("T", plan.dtype),
+            ("K", plan.hidden),
+            ("NI", plan.inter),
+            ("RPS", _GATE_UP_ROWS),
+            ("NSG", _GATE_UP_SIMDGROUPS),
+            ("TOPK", top_k),
+            ("M", rows),
+        ],
+        grid=(32, _GATE_UP_SIMDGROUPS * blocks_per_row * rows, 1),
+        threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+        output_shapes=[(rows, top_k * plan.inter)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+    rps = 2 if rows == 1 else 4
+    out = plan.down_kernel(
+        inputs=[h, *plan.routed_down_operands, idx_2d, scores_2d],
+        template=[
+            ("T", plan.dtype),
+            ("K", plan.inter),
+            ("N", plan.hidden),
+            ("TOPK", top_k),
+            ("RPS", rps),
+            ("M", rows),
+        ],
+        grid=(32, top_k * (plan.hidden // rps) * rows, 1),
+        threadgroup=(32, top_k, 1),
+        output_shapes=[(rows, plan.hidden)],
+        output_dtypes=[plan.dtype],
+    )[0]
+    return out.reshape(x.shape)
+
+
+def bind_native_gemma4_moe_fused(lm: Any) -> bool:
+    """Eagerly prebuild fused Gemma 4 MoE plans on the load worker."""
+    if not mx.metal.is_available():
+        return False
+    inner = getattr(lm, "model", None)
+    layers = getattr(inner, "layers", None) or getattr(lm, "layers", None) or ()
+    experts_blocks = [
+        experts
+        for layer in layers
+        if (experts := getattr(layer, "experts", None)) is not None
+        and getattr(experts, "switch_glu", None) is not None
+    ]
+    if not experts_blocks:
+        return False
+    built = 0
+    for block in experts_blocks:
+        if get_gemma4_moe_plan(block) is not None:
+            block._heylook_moe_fused_bound = True
+            built += 1
+    if built == 0:
+        return False
+    logger.info(
+        "%s bound: fused Gemma 4 MoE decode+verify active on %d/%d blocks",
+        PATCH_GEMMA4_MOE_FUSED,
+        built,
+        len(experts_blocks),
+    )
+    return True
+
+
 __all__ = [
+    "PATCH_GEMMA4_MOE_FUSED",
     "PATCH_QWEN4_MOE_FUSED",
     "WINDOW_MAX_ROWS",
+    "_Gemma4MoEPlan",
     "_Qwen4MoEPlan",
+    "bind_native_gemma4_moe_fused",
     "bind_native_qwen4_moe_fused",
+    "gemma4_moe_fused_enabled",
+    "get_gemma4_moe_plan",
     "get_qwen4_moe_plan",
     "qwen4_moe_fused_enabled",
+    "run_fused_gemma4_moe",
     "run_fused_qwen4_moe",
 ]

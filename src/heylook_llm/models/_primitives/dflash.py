@@ -514,6 +514,12 @@ class DFlashDraftModel(nn.Module):
         return self.make_cache()
 
     def _project_context_kv(self, hidden: mx.array) -> Any:
+        if any(
+            getattr(layer.self_attn, "use_k_eq_v", False)
+            or not hasattr(layer.self_attn, "v_proj")
+            for layer in self.layers
+        ):
+            return None
         projections = [
             proj
             for layer in self.layers

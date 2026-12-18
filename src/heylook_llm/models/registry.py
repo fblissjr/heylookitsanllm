@@ -15,8 +15,12 @@ import struct
 from typing import Any, Optional
 
 NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {"qwen4_exp_text": "qwen4_moe_text"}
-NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe", "qwen4_exp", "qwen4"})
-NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_moe_text", "qwen4_text"})
+NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset(
+    {"qwen4_moe", "qwen4_exp", "qwen4", "gemma4"}
+)
+NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
+    {"qwen4_moe_text", "qwen4_text", "gemma4_text"}
+)
 _CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
     NATIVE_VLM_MODEL_TYPES | NATIVE_TEXT_MODEL_TYPES
 )
@@ -25,6 +29,8 @@ NATIVE_MODEL_TYPES: frozenset[str] = _CANONICAL_NATIVE_MODEL_TYPES | frozenset(
 )
 NATIVE_DRAFTER_KIND_BY_MODEL_TYPE: dict[str, str] = {
     "qwen4_exp_mtp": "mtp",
+    "gemma4_assistant": "mtp",
+    "gemma4_dspark": "dflash",
     "dflash2": "dflash",
     "qwen3_dflash": "dflash",
 }
@@ -166,34 +172,61 @@ def load_model_and_processor(
         load_checkpoint_config,
         load_checkpoint_weights,
     )
-    from .qwen4 import (
-        Qwen4ModelConfig,
-        Qwen4ModelWrapper,
-        Qwen4TextConfig,
-        Qwen4TextModelWrapper,
-    )
-
     raw_cfg = load_checkpoint_config(resolved_dir)
     weights, declared_keys = load_checkpoint_weights(resolved_dir)
 
-    if canon_mt in NATIVE_VLM_MODEL_TYPES:
-        cfg: Any = Qwen4ModelConfig.from_dict(raw_cfg)
-        cfg.model_path = str(resolved_dir)
-        model: Any = Qwen4ModelWrapper(cfg)
-    else:
-        nested_text = raw_cfg.get("text_config")
-        text_raw = (
-            dict(nested_text)
-            if isinstance(nested_text, dict) and nested_text
-            else dict(raw_cfg)
+    if canon_mt in ("gemma4", "gemma4_text"):
+        from .gemma4 import (
+            Gemma4ModelConfig,
+            Gemma4ModelWrapper,
+            Gemma4TextConfig,
+            Gemma4TextModelWrapper,
         )
-        text_raw.setdefault("model_type", canon_mt)
-        for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
-            if text_raw.get(key) is None and raw_cfg.get(key) is not None:
-                text_raw[key] = raw_cfg[key]
-        cfg = Qwen4TextConfig.from_dict(text_raw)
-        cfg.model_path = str(resolved_dir)
-        model = Qwen4TextModelWrapper(cfg)
+
+        if canon_mt == "gemma4":
+            cfg: Any = Gemma4ModelConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model: Any = Gemma4ModelWrapper(cfg, skip_audio=skip_audio)
+        else:
+            nested_text = raw_cfg.get("text_config")
+            text_raw = (
+                dict(nested_text)
+                if isinstance(nested_text, dict) and nested_text
+                else dict(raw_cfg)
+            )
+            text_raw.setdefault("model_type", canon_mt)
+            for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
+                if text_raw.get(key) is None and raw_cfg.get(key) is not None:
+                    text_raw[key] = raw_cfg[key]
+            cfg = Gemma4TextConfig.from_dict(text_raw)
+            cfg.model_path = str(resolved_dir)
+            model = Gemma4TextModelWrapper(cfg)
+    else:
+        from .qwen4 import (
+            Qwen4ModelConfig,
+            Qwen4ModelWrapper,
+            Qwen4TextConfig,
+            Qwen4TextModelWrapper,
+        )
+
+        if canon_mt in NATIVE_VLM_MODEL_TYPES:
+            cfg = Qwen4ModelConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model = Qwen4ModelWrapper(cfg)
+        else:
+            nested_text = raw_cfg.get("text_config")
+            text_raw = (
+                dict(nested_text)
+                if isinstance(nested_text, dict) and nested_text
+                else dict(raw_cfg)
+            )
+            text_raw.setdefault("model_type", canon_mt)
+            for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
+                if text_raw.get(key) is None and raw_cfg.get(key) is not None:
+                    text_raw[key] = raw_cfg[key]
+            cfg = Qwen4TextConfig.from_dict(text_raw)
+            cfg.model_path = str(resolved_dir)
+            model = Qwen4TextModelWrapper(cfg)
 
     weights = model.sanitize(weights)
     install_model_weights(
@@ -253,7 +286,41 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
 
         raw_cfg = load_checkpoint_config(resolved_dir)
         mt = str(raw_cfg.get("model_type") or "")
+        architectures = raw_cfg.get("architectures") or ()
         dflash_cfg = raw_cfg.get("dflash_config")
+
+        if mt == "gemma4_assistant":
+            from .gemma4.assistant import (
+                Gemma4AssistantConfig,
+                Gemma4AssistantDraftModel,
+            )
+
+            cfg = Gemma4AssistantConfig.from_dict(raw_cfg)
+            drafter = Gemma4AssistantDraftModel(cfg)
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = drafter.sanitize(weights)
+            install_model_weights(
+                drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
+            )
+            if not lazy:
+                drafter.bind_runtime_optimizations()
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
+
+        if mt == "gemma4_dspark" or "Gemma4DSparkModel" in architectures:
+            from .gemma4.dspark import Gemma4DSparkConfig, Gemma4DSparkDraftModel
+
+            cfg = Gemma4DSparkConfig.from_dict(raw_cfg)
+            drafter = Gemma4DSparkDraftModel(cfg)
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = drafter.sanitize(weights)
+            install_model_weights(
+                drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
+            )
+            if not lazy:
+                drafter.bind_runtime_optimizations()
+            drafter._heylook_native_drafter = True
+            return drafter, "dflash"
 
         if isinstance(dflash_cfg, dict) or mt in ("dflash2", "qwen3_dflash"):
             is_dflash2 = mt == "dflash2" or (

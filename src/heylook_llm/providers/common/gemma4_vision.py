@@ -264,6 +264,8 @@ def bind_text_masks(model) -> bool:
     multimodal Gemma 4 text model changes the signature or attributes this
     helper expects.
     """
+    if getattr(model, "_heylook_native_model", False):
+        return True
     import mlx.core as mx
 
     if not isinstance(getattr(mx, "array", None), type):
@@ -328,6 +330,8 @@ def bind_position_gather(model) -> bool:
     was written against: a 3-D two-axis ``mx.array`` table and a
     ``_position_embeddings(patch_positions, padding_positions)`` method.
     """
+    if getattr(model, "_heylook_native_model", False):
+        return True
     import mlx.core as mx
 
     if not isinstance(getattr(mx, "array", None), type):
@@ -380,6 +384,8 @@ def bind_vision_pooler_fp32(model) -> bool:
     values up to +/-53,760 (where BF16 ULP is 256), so upstream ``mlx-vlm``'s
     BF16 round-trip before subtraction suffers severe cancellation.
     """
+    if getattr(model, "_heylook_native_model", False):
+        return True
     import mlx.core as mx
 
     if not isinstance(getattr(mx, "array", None), type):

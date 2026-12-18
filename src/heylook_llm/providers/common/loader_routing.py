@@ -85,6 +85,8 @@ def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
     cfg = config_data or {}
     if isinstance(cfg.get("dflash_config"), dict):
         return "dflash"
+    if "Gemma4DSparkModel" in (cfg.get("architectures") or ()):
+        return "dflash"
     mt = cfg.get("model_type")
     if not isinstance(mt, str):
         return None
