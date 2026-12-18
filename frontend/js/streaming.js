@@ -206,6 +206,7 @@ export async function streamGenerate(convId, body, {
   let content = '';
   let thinking = '';
   let usage = null;
+  let performance = null;
   let saved = null;
 
   try {
@@ -225,6 +226,8 @@ export async function streamGenerate(convId, body, {
         } else if (eventType === 'message_delta') {
           // usage: {input_tokens, output_tokens, ...} -- keep the wire names
           usage = data.usage ?? usage;
+        } else if (eventType === 'message_stop') {
+          performance = data.performance ?? null;
         } else if (eventType === 'heylook_saved') {
           saved = data;
           onSaved?.(data);
@@ -243,7 +246,7 @@ export async function streamGenerate(convId, body, {
         }
       },
     });
-    onComplete?.({ content, thinking, usage, aborted, saved });
+    onComplete?.({ content, thinking, usage, performance, aborted, saved });
   } catch (err) {
     onError?.(err);
   }

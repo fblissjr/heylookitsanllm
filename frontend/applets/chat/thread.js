@@ -208,26 +208,48 @@ export function buildThinkingEl(thinking, open = false, onEndThinking = null, { 
   ]);
 }
 
-function formatStats(stats) {
+function fmtDuration(ms) {
+  if (ms == null || !Number.isFinite(ms)) return null;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.round(ms)} ms`;
+}
+
+function formatVisionSplit(cache) {
+  const split = [];
+  if (cache?.vision_feature_hits) split.push(`feat ${cache.vision_feature_hits}`);
+  if (cache?.vision_prefix_skipped) split.push(`prefix ${cache.vision_prefix_skipped}`);
+  return split.length ? ` (${split.join(', ')})` : '';
+}
+
+export function formatStats(stats) {
   const parts = [];
   if (stats.output_tokens != null) parts.push(`${stats.output_tokens} tokens`);
   if (stats.generation_tps != null) parts.push(`${stats.generation_tps.toFixed(1)} tok/s`);
+  if (stats.prompt_tps != null && stats.prompt_tps > 0) {
+    parts.push(`prefill ${Math.round(stats.prompt_tps)} t/s`);
+  }
   const cache = stats.cache;
   if (cache) {
     const why = cache.cause ? causeWords(cache.cause) : '';
     if (cache.outcome === 'reused') {
-      parts.push(`cache ${formatTokens(cache.cached_tokens)}/${formatTokens(cache.prompt_tokens)}${why ? ` (${why})` : ''}`);
+      const pct = cache.prompt_tokens > 0
+        ? `${Math.round((cache.cached_tokens / cache.prompt_tokens) * 100)}%`
+        : null;
+      const meta = [pct, why || null].filter(Boolean).join(', ');
+      parts.push(`cache ${formatTokens(cache.cached_tokens)}/${formatTokens(cache.prompt_tokens)}${meta ? ` (${meta})` : ''}`);
     } else {
       const label = cache.outcome === 'miss' ? 'cache miss' : 'cache not used';
       parts.push(`${label}${why ? `: ${why}` : ''}`);
     }
     if (cache.vision_total_images != null && cache.vision_total_images > 0) {
-      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}`);
+      parts.push(`v-hit ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}${formatVisionSplit(cache)}`);
     }
   }
   const spec = stats.speculative;
   if (spec?.acceptance_rate != null) {
-    parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}% (${spec.accepted}/${spec.drafted})`);
+    const detail = [`${spec.accepted}/${spec.drafted}`];
+    if (spec.tokens_per_round != null) detail.push(`${spec.tokens_per_round.toFixed(2)} t/r`);
+    parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}% (${detail.join(', ')})`);
   } else if (spec?.draft_share != null) {
     parts.push(`${(spec.draft_share * 100).toFixed(0)}% from draft (${spec.accepted}/${spec.emitted})`);
   }
@@ -236,7 +258,56 @@ function formatStats(stats) {
   return parts.join(' · ');
 }
 
-function buildSamplingReceiptEl(sampling) {
+export function buildTelemetryDetailsEl(stats) {
+  if (!stats || typeof stats !== 'object') return null;
+  const rows = [];
+
+  const telemetryItems = [];
+  if (stats.ttft_ms != null) telemetryItems.push(`TTFT ${fmtDuration(stats.ttft_ms)}`);
+  if (stats.request_duration_ms != null) telemetryItems.push(`total ${fmtDuration(stats.request_duration_ms)}`);
+  if (stats.generation_duration_ms != null) telemetryItems.push(`gen ${fmtDuration(stats.generation_duration_ms)}`);
+  if (stats.thinking_duration_ms != null) telemetryItems.push(`think ${fmtDuration(stats.thinking_duration_ms)}`);
+  if (stats.content_duration_ms != null) telemetryItems.push(`content ${fmtDuration(stats.content_duration_ms)}`);
+  if (stats.prompt_tps != null && stats.prompt_tps > 0) {
+    telemetryItems.push(`prefill ${stats.prompt_tps.toFixed(1)} tok/s`);
+  }
+  const cache = stats.cache;
+  if (cache) {
+    if (cache.prompt_tokens != null) {
+      telemetryItems.push(
+        `cache ${cache.outcome}: ${cache.cached_tokens ?? 0}/${cache.prompt_tokens} tok`
+        + (cache.cause ? ` (${causeWords(cache.cause)})` : ''),
+      );
+    }
+    if (cache.vision_total_images != null && cache.vision_total_images > 0) {
+      telemetryItems.push(
+        `vision ${cache.vision_cached_images ?? 0}/${cache.vision_total_images}${formatVisionSplit(cache)}`,
+      );
+    }
+  }
+  const spec = stats.speculative;
+  if (spec) {
+    if (spec.block_size != null) telemetryItems.push(`draft block ${spec.block_size}`);
+    if (spec.rounds != null) telemetryItems.push(`${spec.rounds} rounds`);
+    if (spec.tokens_per_round != null) telemetryItems.push(`${spec.tokens_per_round.toFixed(2)} tok/round`);
+    if (spec.rounds_per_second != null) telemetryItems.push(`${spec.rounds_per_second.toFixed(1)} rounds/s`);
+    if (spec.hit_cap_rate != null) telemetryItems.push(`hit cap ${(spec.hit_cap_rate * 100).toFixed(0)}%`);
+  }
+  if (telemetryItems.length) {
+    rows.push(createEl('div', { class: 'message-sampling-list' },
+      telemetryItems.map((item) => createEl('span', { class: 'message-sampling-item' }, [item]))));
+  }
+
+  const sampling = stats.sampling;
+  if (sampling?.values && Object.keys(sampling.values).length > 0) {
+    rows.push(...buildSamplingReceiptChildren(sampling));
+  }
+
+  if (!rows.length) return null;
+  return createEl('div', { class: 'message-sampling-receipt muted small' }, rows);
+}
+
+function buildSamplingReceiptChildren(sampling) {
   const values = sampling?.values;
   const sources = sampling?.sources ?? {};
   const dropped = Array.isArray(sampling?.dropped) ? sampling.dropped : [];
@@ -262,7 +333,7 @@ function buildSamplingReceiptEl(sampling) {
       `Skipped: ${dropText}`,
     ]));
   }
-  return createEl('div', { class: 'message-sampling-receipt muted small' }, body);
+  return body;
 }
 
 function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {}) {
@@ -342,11 +413,11 @@ function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {
   }
   const statsLine = msg.role === 'assistant' && msg.stats ? formatStats(msg.stats) : '';
   if (statsLine) {
-    const sampling = msg.stats?.sampling;
-    if (sampling?.values && Object.keys(sampling.values).length > 0) {
+    const detailsEl = buildTelemetryDetailsEl(msg.stats);
+    if (detailsEl) {
       children.push(createEl('details', { class: 'message-stats-details' }, [
         createEl('summary', { class: 'message-stats muted small' }, [statsLine]),
-        buildSamplingReceiptEl(sampling),
+        detailsEl,
       ]));
     } else {
       children.push(createEl('div', { class: 'message-stats muted small' }, [statsLine]));

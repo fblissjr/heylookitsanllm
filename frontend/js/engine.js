@@ -38,6 +38,8 @@ const PROVENANCE_LABEL = {
   observed_cached: 'cached',
   unknown: 'unknown',
   not_applicable: 'n/a',
+  warn: 'warn',
+  info: 'info',
 };
 
 // Group order for settings, by when a change takes effect
@@ -52,7 +54,7 @@ const EFFECT_GROUPS = [
 ];
 
 // Slots with their own renderer; every other slot goes through slotRows.
-const TOP_FACTS = new Set(['runtime', 'context', 'template', 'settings', 'thinking']);
+const TOP_FACTS = new Set(['runtime', 'context', 'template', 'settings', 'thinking', 'health_warnings']);
 
 function formatValue(value) {
   if (value === null || value === undefined) return '—';
@@ -170,6 +172,18 @@ function thinkingRows(thinking) {
   return rows;
 }
 
+function healthWarningRows(warnings) {
+  if (!Array.isArray(warnings) || !warnings.length) return [];
+  return warnings.map((w) => {
+    const severity = w?.severity === 'warn' ? 'warn' : 'info';
+    const label = String(w?.code || 'warning').replace(/_/g, ' ');
+    const reason = severity === 'warn'
+      ? 'Checkpoint health warning detected while inspecting model files.'
+      : 'Checkpoint diagnostic note.';
+    return factRow(label, w?.message || '', severity, reason);
+  });
+}
+
 // Speculative decoding in a word, or null when the model has no drafter (no
 // noise on models that cannot draft). `in_force` is the running process's
 // answer: true drafting, false found but not in use (the fit check dropped
@@ -179,9 +193,17 @@ function specState(engine) {
   const drafter = readFact(spec?.drafter);
   if (!drafter) return null;
   const inForce = readFact(spec?.in_force);
-  const word = inForce === true ? 'on' : inForce === false ? 'not in use' : 'ready';
+  const blockSize = readFact(spec?.block_size);
+  const drafterBackend = readFact(spec?.drafter_backend);
+  const base = inForce === true ? 'on' : inForce === false ? 'not in use' : 'ready';
+  const tags = [];
+  if (blockSize != null) tags.push(`b=${blockSize}`);
+  if (drafterBackend === 'native') tags.push('native');
+  const word = tags.length ? `${base} (${tags.join(', ')})` : base;
   const reason = [spec.drafter?.source ? `${drafter}: ${spec.drafter.source}` : drafter,
     readFact(spec.type) ? `type ${readFact(spec.type)}` : null,
+    drafterBackend ? `backend ${drafterBackend}` : null,
+    blockSize != null ? `block size ${blockSize}` : null,
     spec.in_force?.source].filter(Boolean).join('. ');
   return { word, provenance: spec.in_force?.provenance, reason };
 }
@@ -208,7 +230,9 @@ function distributedState(engine) {
 // A one-line summary for a collapsed panel or a chip.
 export function engineSummary(engine) {
   if (!engine) return '';
-  const parts = [readFact(engine.runtime)];
+  const runtime = readFact(engine.runtime);
+  const backend = readFact(engine.decoding?.model_backend);
+  const parts = [runtime && backend === 'native' ? `${runtime} (native)` : runtime];
   const ceiling = readFact(engine.context?.length);
   const running = readFact(engine.context?.running);
   if (running) parts.push(`ctx ${formatTokens(running)} of ${ceiling ? formatTokens(ceiling) : '?'}`);
@@ -219,6 +243,12 @@ export function engineSummary(engine) {
   if (spec) parts.push(`spec decode ${spec.word}`);
   const dist = distributedState(engine);
   if (dist) parts.push(`${dist.label} ${dist.word}`);
+  const warnings = Array.isArray(engine.health_warnings) ? engine.health_warnings : [];
+  if (warnings.length) {
+    const warnCount = warnings.filter((w) => w?.severity === 'warn').length;
+    if (warnCount > 0) parts.push(`${warnCount} warning${warnCount === 1 ? '' : 's'}`);
+    else parts.push(`${warnings.length} note${warnings.length === 1 ? '' : 's'}`);
+  }
   return parts.filter(Boolean).join(' · ');
 }
 
@@ -240,6 +270,7 @@ export function renderEngine(engine, { fields = null } = {}) {
     factRow('runtime', engine.runtime?.value, engine.runtime?.provenance, engine.runtime?.source),
     ...slotRows({ context: engine.context || {} }),
   ]));
+  sections.push(factSection('Health warnings', healthWarningRows(engine.health_warnings)));
   const templateRows = slotRows(engine.template || {});
   // The file on disk against what the running process loaded: two hashes
   // side by side say nothing until someone compares them.
@@ -304,11 +335,28 @@ export function renderEngineCompact(engine) {
     factRow('template', engine.template?.origin?.value, engine.template?.origin?.provenance,
       engine.template?.origin?.source),
   ];
+  const backendFact = engine.decoding?.model_backend;
+  if (readFact(backendFact) != null) {
+    rows.push(factRow('model backend', backendFact.value, backendFact.provenance, backendFact.source));
+  }
   if (reuse) rows.push(factRow('cache reuse', reuse.value, reuse.provenance, reuse.source));
   const spec = specState(engine);
   if (spec) rows.push(factRow('spec decode', spec.word, spec.provenance, spec.reason));
   const dist = distributedState(engine);
   if (dist) rows.push(factRow(dist.label, dist.word, dist.provenance, dist.reason));
+  const warnings = Array.isArray(engine.health_warnings) ? engine.health_warnings : [];
+  if (warnings.length) {
+    const warnCount = warnings.filter((w) => w?.severity === 'warn').length;
+    const summaryLabel = warnCount > 0
+      ? `${warnCount} warning${warnCount === 1 ? '' : 's'}`
+      : `${warnings.length} note${warnings.length === 1 ? '' : 's'}`;
+    rows.push(factRow(
+      'health',
+      summaryLabel,
+      warnCount > 0 ? 'warn' : 'info',
+      warnings.map((w) => w?.message).filter(Boolean).join(' '),
+    ));
+  }
   return createEl('div', { class: 'engine-panel__body engine-panel__body--compact' }, [
     ...rows,
     createEl('a', { href: '#/models', class: 'small' }, ['Every setting and why: Models page']),
@@ -345,6 +393,8 @@ export function formatDecodingStats(decoding) {
       parts.push('draft off (context cap)');
     } else if (decoding.draft_blocked === 'logits_processor') {
       parts.push('draft off (processor)');
+    } else if (decoding.draft_blocked === 'pipeline_parallel') {
+      parts.push('draft off (pipeline)');
     } else if (decoding.draft_blocked === 'layer_contrast' && !lcActive) {
       parts.push('draft off (DoLa)');
     } else if (decoding.draft_blocked === 'loop_contrast' && !loopActive) {

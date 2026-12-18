@@ -353,6 +353,7 @@ function buildModelRow(id) {
   const fillEl = createEl('div', { class: 'perf-bar__fill' });
   const ctxEl = createEl('span', {}, ['--']);
   const reqsEl = createEl('span', {}, ['--']);
+  const cacheEl = createEl('span', { hidden: true }, ['']);
 
   const root = createEl('div', { class: 'perf-model' }, [
     createEl('div', { class: 'perf-model__head' }, [
@@ -362,10 +363,23 @@ function buildModelRow(id) {
     createEl('div', { class: 'perf-model__bar-row' }, [
       createEl('div', { class: 'perf-bar' }, [fillEl]),
     ]),
-    createEl('div', { class: 'perf-model__meta small muted' }, [ctxEl, reqsEl]),
+    createEl('div', { class: 'perf-model__meta small muted' }, [ctxEl, reqsEl, cacheEl]),
   ]);
 
-  return { root, memEl, fillEl, ctxEl, reqsEl };
+  return { root, memEl, fillEl, ctxEl, reqsEl, cacheEl };
+}
+
+export function formatModelCacheOccupancy(m) {
+  const parts = [];
+  if (m?.prefix_cache_mb != null) {
+    const entries = m.prefix_cache_entries != null ? ` (${fmtInt(m.prefix_cache_entries)})` : '';
+    parts.push(`prefix ${formatBytes(m.prefix_cache_mb * 1024 * 1024)}${entries}`);
+  }
+  if (m?.vision_cache_mb != null) {
+    const entries = m.vision_cache_entries != null ? ` (${fmtInt(m.vision_cache_entries)})` : '';
+    parts.push(`vision ${formatBytes(m.vision_cache_mb * 1024 * 1024)}${entries}`);
+  }
+  return parts.join(' · ');
 }
 
 // Null means unknown (the server says so rather than sending 0): memory it
@@ -381,6 +395,9 @@ function applyModelData(row, m) {
   row.ctxEl.textContent = `ctx ${fmtInt(m.context_used)} / ${fmtInt(m.context_capacity)}`
     + (pct != null ? ` (${pct.toFixed(1)}%)` : '');
   row.reqsEl.textContent = `${fmtInt(m.requests_active)} active · ${fmtInt(m.requests_queued)} queued`;
+  const cacheText = formatModelCacheOccupancy(m);
+  row.cacheEl.textContent = cacheText;
+  row.cacheEl.hidden = !cacheText;
 }
 
 // ---------------------------------------------------------------------------
@@ -410,9 +427,13 @@ async function loadProfile(ctx, range) {
 function renderProfile(ctx, data) {
   const breakdown = data?.timing_breakdown ?? [];
   const hasTiming = breakdown.some((r) => (r.count ?? 0) > 0);
+  const bottlenecks = data?.bottlenecks ?? [];
   const trends = data?.trends ?? [];
   const cache = data?.cache ?? [];
-  if (!hasTiming && !trends.length && !cache.length) {
+  const speculative = data?.speculative ?? [];
+  const audio = data?.audio ?? null;
+  const hasAudio = Boolean((audio?.stt?.requests ?? 0) > 0 || (audio?.tts?.requests ?? 0) > 0);
+  if (!hasTiming && !bottlenecks.length && !trends.length && !cache.length && !speculative.length && !hasAudio) {
     renderProfileEmpty(ctx);
     return;
   }
@@ -422,9 +443,21 @@ function renderProfile(ctx, data) {
     children.push(createEl('h3', {}, ['Timing breakdown']));
     children.push(buildTimingTable(breakdown));
   }
+  if (bottlenecks.length) {
+    children.push(createEl('h3', {}, ['Per-model summary']));
+    children.push(buildBottlenecksTable(bottlenecks));
+  }
   if (cache.length) {
     children.push(createEl('h3', {}, ['Cache']));
     children.push(buildCacheTable(cache));
+  }
+  if (speculative.length) {
+    children.push(createEl('h3', {}, ['Speculative decoding']));
+    children.push(buildSpeculativeTable(speculative));
+  }
+  if (hasAudio) {
+    children.push(createEl('h3', {}, ['Audio']));
+    children.push(buildAudioTable(audio));
   }
   if (trends.length) {
     children.push(createEl('h3', {}, ['Recent trends']));
@@ -468,16 +501,57 @@ function buildPctCell(fraction) {
   ]);
 }
 
+export function formatCacheVision(r) {
+  if (!r || !(r.vision_total_images > 0)) return '--';
+  const split = [];
+  if (r.vision_feature_hits) split.push(`feat ${r.vision_feature_hits}`);
+  if (r.vision_prefix_skipped) split.push(`prefix ${r.vision_prefix_skipped}`);
+  const suffix = split.length ? ` (${split.join(', ')})` : '';
+  return `${r.vision_cached_images ?? 0}/${r.vision_total_images}${suffix}`;
+}
+
+function buildBottlenecksTable(rows) {
+  const showImages = rows.some((r) => (r.image_requests ?? 0) > 0);
+  const showErrors = rows.some((r) => (r.errors ?? 0) > 0);
+  const body = rows.map((r) => createEl('tr', {}, [
+    createEl('td', {}, [r.model ?? '--']),
+    createEl('td', { class: 'perf-table__num' }, [fmtInt(r.request_count)]),
+    createEl('td', { class: 'perf-table__num' }, [formatMs(r.avg_total_ms)]),
+    createEl('td', { class: 'perf-table__num' }, [r.avg_prompt_tps != null ? r.avg_prompt_tps.toFixed(1) : '--']),
+    createEl('td', { class: 'perf-table__num' }, [r.avg_tokens_per_second != null ? r.avg_tokens_per_second.toFixed(1) : '--']),
+    ...(showImages ? [createEl('td', { class: 'perf-table__num' }, [fmtInt(r.image_requests)])] : []),
+    ...(showErrors ? [createEl('td', { class: 'perf-table__num' }, [fmtInt(r.errors)])] : []),
+  ]));
+  return createEl('div', { class: 'perf-table-wrap' }, [
+    createEl('table', { class: 'perf-table' }, [
+      createEl('thead', {}, [createEl('tr', {}, [
+        createEl('th', { scope: 'col' }, ['Model']),
+        createEl('th', { scope: 'col' }, ['Reqs']),
+        createEl('th', { scope: 'col' }, ['Avg ms']),
+        createEl('th', { scope: 'col' }, ['Prefill t/s']),
+        createEl('th', { scope: 'col' }, ['Gen t/s']),
+        ...(showImages ? [createEl('th', { scope: 'col' }, ['Img reqs'])] : []),
+        ...(showErrors ? [createEl('th', { scope: 'col' }, ['Errors'])] : []),
+      ])]),
+      createEl('tbody', {}, body),
+    ]),
+  ]);
+}
+
 // Per model over the range (plan W5): how much of its prompts was reused,
 // token-weighted, and how many requests had each outcome and cause.
 function buildCacheTable(rows) {
   const counts = (bag, label = (k) => k) => Object.entries(bag ?? {})
     .map(([k, n]) => `${label(k)} ${n}`).join(' · ') || '--';
+  const showPrefill = rows.some((r) => r.avg_prompt_tps != null);
+  const showVision = rows.some((r) => (r.vision_total_images ?? 0) > 0);
   const body = rows.map((r) => createEl('tr', {}, [
     createEl('td', {}, [r.model ?? '--']),
     createEl('td', { class: 'perf-table__num' }, [fmtInt(r.requests)]),
     createEl('td', { class: 'perf-table__num' },
       [`${fmtPct(r.cache_share)} of ${formatTokens(r.prompt_tokens)}`]),
+    ...(showPrefill ? [createEl('td', { class: 'perf-table__num' }, [r.avg_prompt_tps != null ? r.avg_prompt_tps.toFixed(1) : '--'])] : []),
+    ...(showVision ? [createEl('td', { class: 'perf-table__mono' }, [formatCacheVision(r)])] : []),
     createEl('td', {}, [counts(r.outcomes)]),
     createEl('td', {}, [counts(r.causes, causeWords)]),
   ]));
@@ -487,8 +561,68 @@ function buildCacheTable(rows) {
         createEl('th', { scope: 'col' }, ['Model']),
         createEl('th', { scope: 'col' }, ['Requests']),
         createEl('th', { scope: 'col' }, ['Prompt reused']),
+        ...(showPrefill ? [createEl('th', { scope: 'col' }, ['Prefill t/s'])] : []),
+        ...(showVision ? [createEl('th', { scope: 'col' }, ['Vision'])] : []),
         createEl('th', { scope: 'col' }, ['Outcomes']),
         createEl('th', { scope: 'col' }, ['Why']),
+      ])]),
+      createEl('tbody', {}, body),
+    ]),
+  ]);
+}
+
+function buildSpeculativeTable(rows) {
+  const body = rows.map((r) => createEl('tr', {}, [
+    createEl('td', {}, [r.model ?? '--']),
+    createEl('td', { class: 'perf-table__num' }, [r.block_size != null ? String(r.block_size) : '--']),
+    createEl('td', { class: 'perf-table__num' }, [fmtInt(r.rounds)]),
+    createEl('td', { class: 'perf-table__num' }, [fmtPct(r.acceptance_rate)]),
+    createEl('td', { class: 'perf-table__num' }, [fmtPct(r.draft_share)]),
+    createEl('td', { class: 'perf-table__num' }, [r.tokens_per_round != null ? r.tokens_per_round.toFixed(2) : '--']),
+    createEl('td', { class: 'perf-table__num' }, [r.avg_rounds_per_second != null ? r.avg_rounds_per_second.toFixed(1) : '--']),
+    createEl('td', { class: 'perf-table__num' }, [fmtPct(r.hit_cap_rate)]),
+  ]));
+  return createEl('div', { class: 'perf-table-wrap' }, [
+    createEl('table', { class: 'perf-table' }, [
+      createEl('thead', {}, [createEl('tr', {}, [
+        createEl('th', { scope: 'col' }, ['Model']),
+        createEl('th', { scope: 'col' }, ['Block']),
+        createEl('th', { scope: 'col' }, ['Rounds']),
+        createEl('th', { scope: 'col' }, ['Acc']),
+        createEl('th', { scope: 'col' }, ['Draft %']),
+        createEl('th', { scope: 'col' }, ['Tok/r']),
+        createEl('th', { scope: 'col' }, ['R/s']),
+        createEl('th', { scope: 'col' }, ['Hit cap']),
+      ])]),
+      createEl('tbody', {}, body),
+    ]),
+  ]);
+}
+
+function buildAudioTable(audio) {
+  const entries = [
+    ['STT', audio?.stt],
+    ['TTS', audio?.tts],
+  ].filter(([, info]) => (info?.requests ?? 0) > 0);
+  const body = entries.map(([kind, info]) => createEl('tr', {}, [
+    createEl('td', {}, [kind]),
+    createEl('td', { class: 'perf-table__num' }, [fmtInt(info.requests)]),
+    createEl('td', { class: 'perf-table__num' }, [fmtInt(info.errors)]),
+    createEl('td', { class: 'perf-table__num' }, [formatMs(info.avg_latency_ms)]),
+    createEl('td', { class: 'perf-table__num' }, [formatMs(info.avg_ttfa_ms)]),
+    createEl('td', { class: 'perf-table__num' }, [info.avg_rtf != null ? info.avg_rtf.toFixed(3) : '--']),
+    createEl('td', { class: 'perf-table__num' }, [info.peak_memory_mb != null ? formatBytes(info.peak_memory_mb * 1024 * 1024) : '--']),
+  ]));
+  return createEl('div', { class: 'perf-table-wrap' }, [
+    createEl('table', { class: 'perf-table' }, [
+      createEl('thead', {}, [createEl('tr', {}, [
+        createEl('th', { scope: 'col' }, ['Kind']),
+        createEl('th', { scope: 'col' }, ['Reqs']),
+        createEl('th', { scope: 'col' }, ['Errors']),
+        createEl('th', { scope: 'col' }, ['Avg ms']),
+        createEl('th', { scope: 'col' }, ['Avg TTFA ms']),
+        createEl('th', { scope: 'col' }, ['Avg RTF']),
+        createEl('th', { scope: 'col' }, ['Peak mem']),
       ])]),
       createEl('tbody', {}, body),
     ]),
@@ -614,13 +748,32 @@ async function loadLogs(ctx, stream) {
   }
 }
 
-function summarizeRecord(rec) {
+export function summarizeRecord(rec) {
   const parts = [];
   if (rec.model_id || rec.model) parts.push(rec.model_id ?? rec.model);
   if (rec.endpoint) parts.push(rec.endpoint);
   if (rec.status_code != null) parts.push(`HTTP ${rec.status_code}`);
-  if (rec.tokens_per_second != null) parts.push(`${Number(rec.tokens_per_second).toFixed(1)} tok/s`);
+  if (rec.tokens_per_second != null && Number(rec.tokens_per_second) > 0) {
+    parts.push(`${Number(rec.tokens_per_second).toFixed(1)} tok/s`);
+  }
+  if (rec.prompt_tps != null && Number(rec.prompt_tps) > 0) {
+    parts.push(`prefill ${Math.round(Number(rec.prompt_tps))} t/s`);
+  }
   if (rec.total_ms != null) parts.push(`${Number(rec.total_ms).toFixed(0)} ms`);
+  if (rec.cache_outcome) {
+    const tokens = rec.cache_prompt_tokens > 0
+      ? ` ${formatTokens(rec.cache_cached_tokens ?? 0)}/${formatTokens(rec.cache_prompt_tokens)}`
+      : '';
+    const why = rec.cache_cause ? ` (${causeWords(rec.cache_cause)})` : '';
+    parts.push(`cache ${rec.cache_outcome}${tokens}${why}`);
+  }
+  if (rec.vision_total_images > 0) {
+    parts.push(`v-hit ${rec.vision_cached_images ?? 0}/${rec.vision_total_images}`);
+  }
+  if (rec.spec_drafted > 0 || rec.spec_rounds > 0) {
+    const r = rec.spec_rounds > 0 ? ` (${rec.spec_rounds}r)` : '';
+    parts.push(`draft ${rec.spec_accepted ?? 0}/${rec.spec_drafted ?? 0}${r}`);
+  }
   if (rec.system_ram_used_gb != null) parts.push(`RAM ${Number(rec.system_ram_used_gb).toFixed(1)} GB`);
   if (rec.error_type || rec.error) parts.push(rec.error_type ?? rec.error);
   return parts.join(' · ') || JSON.stringify(rec);

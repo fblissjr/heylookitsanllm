@@ -99,6 +99,8 @@ const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-confi
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
 const { ATTACH_KINDS, buildContentBlocks, editedContentBlocks } = await import('../../frontend/applets/chat/attachments.js');
+const { formatStats, buildTelemetryDetailsEl } = await import('../../frontend/applets/chat/thread.js');
+const { formatModelCacheOccupancy, formatCacheVision, summarizeRecord } = await import('../../frontend/applets/perf/index.js');
 
 test('ctxStepsFor includes power-of-two steps, non-pow2 ceiling, and off-grid stored ctx_size', () => {
   const row = {
@@ -259,4 +261,109 @@ test('attachments audio funnel encodes base64 blocks, preserves kept audio on ed
     [{ kept: keptAudio }],
   );
   assert.deepEqual(edited, [keptAudio, { type: 'text', text: 'new' }]);
+});
+
+test('chat formatStats & buildTelemetryDetailsEl surface prefill, vision split, speculative efficiency, and durations', () => {
+  const stats = {
+    output_tokens: 120,
+    generation_tps: 48.5,
+    prompt_tps: 960.4,
+    ttft_ms: 145,
+    request_duration_ms: 2640,
+    generation_duration_ms: 2495,
+    thinking_duration_ms: 1100,
+    content_duration_ms: 1395,
+    peak_memory_gb: 24.3,
+    cache: {
+      outcome: 'reused',
+      cached_tokens: 2048,
+      prompt_tokens: 3072,
+      vision_total_images: 2,
+      vision_cached_images: 2,
+      vision_feature_hits: 1,
+      vision_prefix_skipped: 1,
+    },
+    speculative: {
+      accepted: 72,
+      drafted: 100,
+      emitted: 120,
+      acceptance_rate: 0.72,
+      draft_share: 0.6,
+      rounds: 30,
+      block_size: 4,
+      tokens_per_round: 3.4,
+      rounds_per_second: 14.2,
+      hit_cap_rate: 0.5,
+    },
+    decoding: {
+      draft_blocked: 'pipeline_parallel',
+    },
+  };
+
+  const summary = formatStats(stats);
+  assert.match(summary, /120 tokens/);
+  assert.match(summary, /48\.5 tok\/s/);
+  assert.match(summary, /prefill 960 t\/s/);
+  assert.match(summary, /cache 2k\/3k \(67%\)/);
+  assert.match(summary, /v-hit 2\/2 \(feat 1, prefix 1\)/);
+  assert.match(summary, /draft 72% \(72\/100, 3\.40 t\/r\)/);
+  assert.match(summary, /draft off \(pipeline\)/);
+  assert.match(summary, /24\.3 GB peak/);
+
+  const details = buildTelemetryDetailsEl(stats);
+  assert.ok(details, 'expected telemetry details receipt even without sampling values');
+  const text = details.text();
+  assert.match(text, /TTFT 145 ms/);
+  assert.match(text, /total 2\.64s/);
+  assert.match(text, /think 1\.10s/);
+  assert.match(text, /content 1\.40s/);
+  assert.match(text, /draft block 4/);
+  assert.match(text, /30 rounds/);
+  assert.match(text, /3\.40 tok\/round/);
+  assert.match(text, /14\.2 rounds\/s/);
+  assert.match(text, /hit cap 50%/);
+});
+
+test('perf helpers format cache occupancy, vision split, and metrics JSONL records', () => {
+  assert.equal(formatModelCacheOccupancy({}), '');
+  const occ = formatModelCacheOccupancy({
+    prefix_cache_mb: 512,
+    prefix_cache_entries: 3,
+    vision_cache_mb: 128,
+    vision_cache_entries: 4,
+  });
+  assert.match(occ, /prefix 512 MB \(3\)/);
+  assert.match(occ, /vision 128 MB \(4\)/);
+
+  assert.equal(formatCacheVision({ vision_total_images: 0 }), '--');
+  assert.equal(
+    formatCacheVision({
+      vision_total_images: 3,
+      vision_cached_images: 2,
+      vision_feature_hits: 1,
+      vision_prefix_skipped: 1,
+    }),
+    '2/3 (feat 1, prefix 1)',
+  );
+
+  const line = summarizeRecord({
+    model: 'gemma-4-31B-it-8bit',
+    tokens_per_second: 32.5,
+    prompt_tps: 840.2,
+    total_ms: 1500,
+    cache_outcome: 'reused',
+    cache_cached_tokens: 1024,
+    cache_prompt_tokens: 2048,
+    vision_total_images: 2,
+    vision_cached_images: 2,
+    spec_accepted: 40,
+    spec_drafted: 60,
+    spec_rounds: 15,
+  });
+  assert.match(line, /gemma-4-31B-it-8bit/);
+  assert.match(line, /32\.5 tok\/s/);
+  assert.match(line, /prefill 840 t\/s/);
+  assert.match(line, /cache reused 1k\/2k/);
+  assert.match(line, /v-hit 2\/2/);
+  assert.match(line, /draft 40\/60 \(15r\)/);
 });

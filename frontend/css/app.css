@@ -620,6 +620,7 @@ dialog::backdrop {
   white-space: nowrap;
 }
 .engine-prov--configured { border-color: var(--accent); color: var(--accent); font-weight: 550; }
+.engine-prov--warn { border-color: var(--warn); color: var(--warn); font-weight: 550; }
 .engine-prov--observed { border-style: dashed; }
 .engine-row--unknown .engine-row__value,
 .engine-row--not_applicable .engine-row__value,

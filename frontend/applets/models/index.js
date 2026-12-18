@@ -350,8 +350,21 @@ function buildModelRow(ctx, model) {
     class: `model-badge${model.loaded ? ' model-badge--loaded' : ''}`,
   }, [model.loaded ? 'Loaded' : 'Idle']);
 
+  const titleChildren = [createEl('strong', {}, [model.id]), badge];
+  const healthWarnings = Array.isArray(model.engine?.health_warnings) ? model.engine.health_warnings : [];
+  if (healthWarnings.length) {
+    const warnCount = healthWarnings.filter((w) => w?.severity === 'warn').length;
+    const label = warnCount > 0
+      ? `${warnCount} warning${warnCount === 1 ? '' : 's'}`
+      : `${healthWarnings.length} note${healthWarnings.length === 1 ? '' : 's'}`;
+    titleChildren.push(createEl('span', {
+      class: `model-badge${warnCount > 0 ? ' model-badge--warn' : ''}`,
+      title: healthWarnings.map((w) => w?.message).filter(Boolean).join('\n'),
+    }, [label]));
+  }
+
   const main = [
-    createEl('div', { class: 'model-row__title' }, [createEl('strong', {}, [model.id]), badge]),
+    createEl('div', { class: 'model-row__title' }, titleChildren),
     createEl('div', { class: 'model-row__meta muted small' }, [modelMetaLine(model)]),
   ];
   if (model.description) {

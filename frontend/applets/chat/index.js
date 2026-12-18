@@ -953,7 +953,8 @@ function paintReadoutNow(ctx) {
   const parts = [];
 
   const runtime = readFact(engine?.runtime);
-  if (runtime) parts.push(runtime);
+  const backend = readFact(engine?.decoding?.model_backend);
+  if (runtime) parts.push(backend === 'native' ? `${runtime} (native)` : runtime);
 
   if (!s.ctxSelectEl || !s.ctxSelectEl.isConnected) {
     s.ctxSelectEl = s.barEl?.querySelector('.chat__ctx-select') ?? null;
@@ -994,6 +995,12 @@ function paintReadoutNow(ctx) {
 
   if (lastAssistant?.stats?.generation_tps != null) {
     parts.push(`${lastAssistant.stats.generation_tps.toFixed(1)} tok/s`);
+  }
+  const spec = lastAssistant?.stats?.speculative;
+  if (spec?.acceptance_rate != null) {
+    parts.push(`draft ${(spec.acceptance_rate * 100).toFixed(0)}%`);
+  } else if (spec?.draft_share != null) {
+    parts.push(`draft ${(spec.draft_share * 100).toFixed(0)}%`);
   }
 
   if (s.presetChip && !s.presetChip.hidden && s.presetChip.textContent) {

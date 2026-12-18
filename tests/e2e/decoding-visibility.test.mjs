@@ -31,6 +31,9 @@ globalThis.document = {
 };
 
 const {
+  engineSummary,
+  renderEngine,
+  renderEngineCompact,
   formatDecodingStats,
   activeDecodingSummary,
 } = await import('../../frontend/js/engine.js');
@@ -67,6 +70,11 @@ test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () =>
   );
 
   assert.deepEqual(
+    formatDecodingStats({ draft_blocked: 'pipeline_parallel' }),
+    ['draft off (pipeline)'],
+  );
+
+  assert.deepEqual(
     formatDecodingStats({
       thinking_loop_guard: 'strict',
       thinking_loop_broken_at: 412,
@@ -100,4 +108,44 @@ test('activeDecodingSummary gates modifiers on capabilities and thinkingActive',
   });
   assert.deepEqual(noCap.labels, []);
   assert.equal(noCap.focusSelector, null);
+});
+
+test('engineSummary, renderEngine, and renderEngineCompact surface native backend, block size, and health warnings', () => {
+  const engine = {
+    runtime: { value: 'mlx-vlm', provenance: 'observed', source: 'native pure-MLX' },
+    context: { length: { value: 131072, provenance: 'derived', source: 'config.json' } },
+    template: { origin: { value: 'tokenizer_config.json', provenance: 'derived', source: '' } },
+    decoding: {
+      model_backend: { value: 'native', provenance: 'observed', source: 'gemma4' },
+    },
+    speculative: {
+      drafter: { value: 'gemma-4-31B-it-mtp', provenance: 'derived', source: 'mtp' },
+      type: { value: 'mtp', provenance: 'derived', source: '' },
+      in_force: { value: true, provenance: 'observed', source: 'active' },
+      drafter_backend: { value: 'native', provenance: 'observed', source: 'gemma4_mtp' },
+      block_size: { value: 4, provenance: 'observed', source: 'auto' },
+    },
+    health_warnings: [
+      { code: 'uncalibrated_qat', severity: 'warn', message: 'QAT checkpoint lacks per-channel scales.' },
+    ],
+  };
+
+  const summary = engineSummary(engine);
+  assert.match(summary, /mlx-vlm \(native\)/);
+  assert.match(summary, /spec decode on \(b=4, native\)/);
+  assert.match(summary, /1 warning/);
+
+  const full = renderEngine(engine);
+  const fullText = full.text();
+  assert.match(fullText, /Health warnings/);
+  assert.match(fullText, /uncalibrated qat/);
+  assert.match(fullText, /QAT checkpoint lacks per-channel scales/);
+  assert.ok(!fullText.includes('{"code"'), `health_warnings should not render raw JSON: ${fullText}`);
+
+  const compact = renderEngineCompact(engine);
+  const compactText = compact.text();
+  assert.match(compactText, /model backend/);
+  assert.match(compactText, /native/);
+  assert.match(compactText, /health/);
+  assert.match(compactText, /1 warning/);
 });

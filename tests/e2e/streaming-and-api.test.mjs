@@ -133,10 +133,11 @@ test('streamMessages throws on in-band error while streamGenerate tags err.inBan
     assert.equal(msgErr.message, 'bad image');
     assert.equal(msgErr.code, 'invalid_request_error');
 
-    // streamGenerate: in-band error sets err.inBand = true AND still delivers heylook_saved + onComplete
+    // streamGenerate: in-band error sets err.inBand = true AND still delivers message_stop.performance + heylook_saved + onComplete
     globalThis.fetch = async () => makeStreamResponse([
       'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"Partial"}}\n\n',
       'event: error\ndata: {"error":{"type":"api_error","message":"decode fail"}}\n\n',
+      'event: message_stop\ndata: {"performance":{"prompt_tps":912.4,"generation_tps":44.1}}\n\n',
       'event: heylook_saved\ndata: {"end_reason":"error","messages":[{"id":"m1","content":"Partial"}]}\n\n',
     ]);
     let genErr = null;
@@ -152,6 +153,7 @@ test('streamMessages throws on in-band error while streamGenerate tags err.inBan
     assert.equal(genErr.message, 'decode fail');
     assert.equal(genSaved?.end_reason, 'error');
     assert.equal(genDone?.content, 'Partial');
+    assert.equal(genDone?.performance?.prompt_tps, 912.4);
     assert.equal(genDone?.saved?.end_reason, 'error');
   } finally {
     globalThis.fetch = origFetch;
