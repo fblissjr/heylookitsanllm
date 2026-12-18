@@ -106,26 +106,38 @@ function simctl(...args) {
   return execFileSync('xcrun', ['simctl', ...args], { encoding: 'utf8' });
 }
 
-// Pick the device: exact name match, newest iOS runtime. `simctl list -j`
-// keys devices by runtime identifier (com.apple.CoreSimulator.SimRuntime.iOS-26-0).
+// Pick the device: exact name match on newest iOS runtime, falling back to the
+// newest available iPhone Pro (or any iPhone) if IOS_SIM_DEVICE is unset and
+// the default model name moved on in a newer Xcode runtime (e.g. iPhone 18 Pro).
 function findDeviceUdid() {
   if (process.env.IOS_SIM_UDID) return process.env.IOS_SIM_UDID;
   const list = JSON.parse(simctl('list', 'devices', 'available', '-j'));
-  const candidates = [];
+  const exact = [];
+  const fallback = [];
   for (const [runtime, devices] of Object.entries(list.devices)) {
     const m = runtime.match(/iOS-(\d+)-(\d+)/);
     if (!m) continue;
     const version = Number(m[1]) * 1000 + Number(m[2]);
     for (const d of devices) {
-      if (d.name === DEVICE && d.isAvailable !== false) candidates.push({ udid: d.udid, version, runtime });
+      if (d.isAvailable === false) continue;
+      if (d.name === DEVICE) exact.push({ udid: d.udid, name: d.name, version, runtime });
+      else if (!process.env.IOS_SIM_DEVICE && /^iPhone\b/.test(d.name)) {
+        const proRank = /\bPro$/.test(d.name) ? 2 : (/\bPro Max$/.test(d.name) ? 1 : 0);
+        fallback.push({ udid: d.udid, name: d.name, version, runtime, proRank });
+      }
     }
   }
-  candidates.sort((a, b) => b.version - a.version);
-  if (!candidates.length) {
+  exact.sort((a, b) => b.version - a.version);
+  if (exact.length) {
+    console.log(`[ios] device ${exact[0].name} ${exact[0].udid} (${exact[0].runtime})`);
+    return exact[0].udid;
+  }
+  fallback.sort((a, b) => (b.version - a.version) || (b.proRank - a.proRank));
+  if (!fallback.length) {
     throw new Error(`no available simulator named "${DEVICE}" -- xcrun simctl list devices available; or set IOS_SIM_UDID`);
   }
-  console.log(`[ios] device ${DEVICE} ${candidates[0].udid} (${candidates[0].runtime})`);
-  return candidates[0].udid;
+  console.log(`[ios] device ${fallback[0].name} ${fallback[0].udid} (${fallback[0].runtime}, fallback for "${DEVICE}")`);
+  return fallback[0].udid;
 }
 
 function bootSimulator(udid) {
@@ -192,6 +204,7 @@ class Driver {
   s(route) { return `/session/${this.sid}${route}`; }
   navigate(url) { return this.call('POST', this.s('/url'), { url }); }
   exec(script, args = []) { return this.call('POST', this.s('/execute/sync'), { script, args }); }
+  execAsync(script, args = []) { return this.call('POST', this.s('/execute/async'), { script, args }); }
   async find(css) {
     const v = await this.call('POST', this.s('/element'), { using: 'css selector', value: css });
     return Object.values(v)[0]; // { "element-6066-11e4-a52e-4f735466cecf": id }
@@ -279,6 +292,126 @@ async function main() {
       describe('before keyboard', before);
       console.log(`[ios] screenshot ${await d.screenshot(path.join(SHOTS, 'before-keyboard.png'))}`);
       assert(before.textarea && before.send, 'composer field or Send missing');
+    });
+
+    await suite.check('WebKit CSS & touch invariants: 16px floor, 44px touch targets, overscroll, and idle view-transition-name', async () => {
+      const css = await d.exec(`
+        const ta = document.querySelector('.chat__composer textarea');
+        const send = document.querySelector('.chat__composer .btn--primary');
+        const swBtn = document.querySelector('#shell-switcher-btn');
+        const gearBtn = document.querySelector('#shell-gear-btn');
+        const msgs = document.querySelector('.chat__messages');
+        const main = document.getElementById('main');
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          taFontPx: ta ? parseFloat(getComputedStyle(ta).fontSize) : 0,
+          sendH: send ? Math.round(send.getBoundingClientRect().height) : 0,
+          swH: swBtn ? Math.round(swBtn.getBoundingClientRect().height) : 0,
+          gearH: gearBtn ? Math.round(gearBtn.getBoundingClientRect().height) : 0,
+          htmlOverscrollY: getComputedStyle(document.documentElement).overscrollBehaviorY,
+          msgsOverscroll: msgs ? getComputedStyle(msgs).overscrollBehavior : '',
+          rootVtn: getComputedStyle(document.documentElement).viewTransitionName,
+          mainVtn: main ? getComputedStyle(main).viewTransitionName : '',
+        };
+      `);
+      assert(!css.overflowX, `initial chat overflows horizontally: ${JSON.stringify(css)}`);
+      assert(css.taFontPx >= 16, `composer textarea fontSize ${css.taFontPx}px < 16px (triggers iOS auto-zoom)`);
+      assert(css.sendH >= 44, `Send button height ${css.sendH}px < 44px touch target`);
+      assert(css.swH >= 44 && css.gearH >= 44, `shell controls < 44px: ${JSON.stringify(css)}`);
+      assert(css.htmlOverscrollY === 'none', `expected html overscroll-behavior-y: none, got ${css.htmlOverscrollY}`);
+      assert(css.msgsOverscroll.includes('contain'), `expected .chat__messages overscroll-behavior: contain, got ${css.msgsOverscroll}`);
+      assert(css.rootVtn === 'none', `expected :root view-transition-name: none, got ${css.rootVtn}`);
+      assert(css.mainVtn === 'none', `expected idle #main view-transition-name: none, got ${css.mainVtn}`);
+    });
+
+    await suite.check('WebKit native dialogs: switcher backdrop visible and drawer onClose cleans promptSection', async () => {
+      const res = await d.execAsync(`
+        const done = arguments[arguments.length - 1];
+        (async () => {
+          document.querySelector('#shell-switcher-btn')?.click();
+          await new Promise((r) => setTimeout(r, 200));
+          const sw = document.querySelector('#applet-switcher');
+          const swOpen = Boolean(sw?.open);
+          const swBackdropOpacity = sw ? parseFloat(getComputedStyle(sw, '::backdrop').opacity) : 0;
+          sw?.close();
+          await new Promise((r) => setTimeout(r, 120));
+
+          document.querySelector('#shell-gear-btn')?.click();
+          await new Promise((r) => setTimeout(r, 200));
+          const drawerOpen = Boolean(document.querySelector('.drawer--open'));
+          const hasPromptCard = Boolean(document.querySelector('.drawer .sysprompt-card'));
+          document.querySelector('.drawer__close')?.click();
+          await new Promise((r) => setTimeout(r, 150));
+          const drawerClosed = !document.querySelector('.drawer--open');
+          const drawerBodyEmpty = document.querySelector('.drawer__body')?.childElementCount === 0;
+          const lingeringSheets = document.querySelectorAll('dialog.sysprompt-sheet').length;
+          done({ swOpen, swBackdropOpacity, drawerOpen, hasPromptCard, drawerClosed, drawerBodyEmpty, lingeringSheets });
+        })().catch((e) => done({ error: String(e?.message || e) }));
+      `);
+      assert(!res.error, `dialog check threw: ${res.error}`);
+      assert(res.swOpen && res.swBackdropOpacity >= 0.9, `switcher backdrop not visible in WebKit: ${JSON.stringify(res)}`);
+      assert(res.drawerOpen && res.hasPromptCard, `drawer did not render prompt card: ${JSON.stringify(res)}`);
+      assert(res.drawerClosed && res.drawerBodyEmpty && res.lingeringSheets === 0,
+        `drawer onClose did not clean up cleanly: ${JSON.stringify(res)}`);
+    });
+
+    await suite.check('WebKit CSP + AudioWorklet (/js/mic-worklet.js) and immutable vendor cache headers', async () => {
+      const res = await d.execAsync(`
+        const done = arguments[arguments.length - 1];
+        (async () => {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          let workletOk = false;
+          let workletErr = null;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            try {
+              await ctx.audioWorklet.addModule('/js/mic-worklet.js');
+              const node = new AudioWorkletNode(ctx, 'heylook-mic-capture');
+              node.disconnect();
+              workletOk = true;
+            } catch (e) {
+              workletErr = String(e?.message || e);
+            } finally {
+              try { await ctx.close(); } catch {}
+            }
+          }
+          const link = document.querySelector('link[rel="modulepreload"][href*="marked.esm.js"]');
+          const pinnedHref = link?.getAttribute('href') || 'js/vendor/marked.esm.js';
+          const rPinned = await fetch('/' + pinnedHref.replace(/^\\//, ''));
+          const rRaw = await fetch('/js/vendor/marked.esm.js');
+          done({
+            workletOk,
+            workletErr,
+            pinnedCache: rPinned.headers.get('cache-control'),
+            rawCache: rRaw.headers.get('cache-control'),
+          });
+        })().catch((e) => done({ error: String(e?.message || e) }));
+      `);
+      assert(!res.error, `WebKit CSP/cache check threw: ${res.error}`);
+      assert(res.workletOk, `AudioWorklet /js/mic-worklet.js failed in WebKit: ${res.workletErr}`);
+      assert(res.pinnedCache === 'public, max-age=31536000, immutable',
+        `expected immutable cache-control on pinned vendor bundle, got ${res.pinnedCache}`);
+      assert(res.rawCache === 'no-cache', `expected no-cache on unpinned vendor bundle, got ${res.rawCache}`);
+    });
+
+    await suite.check('WebKit v4 applets (loom, presets, models, perf) mount with no horizontal overflow', async () => {
+      for (const name of ['loom', 'presets', 'models', 'perf']) {
+        await d.exec(`location.hash = ${JSON.stringify(`#/${name}`)};`);
+        await waitFor(
+          () => d.exec(`return document.getElementById('main')?.dataset.mounted === ${JSON.stringify(name)};`),
+          { timeout: 15000, message: `applet ${name} never mounted in WebKit` },
+        );
+        const overflow = await d.exec(`return {
+          sw: document.documentElement.scrollWidth,
+          iw: window.innerWidth,
+        };`);
+        assert(overflow.sw <= overflow.iw + 1, `applet ${name} overflows horizontally in WebKit: ${JSON.stringify(overflow)}`);
+      }
+      await d.exec(`location.hash = '#/chat';`);
+      await waitFor(
+        () => d.exec(`return document.getElementById('main')?.dataset.mounted === 'chat';`),
+        { timeout: 15000, message: 'chat did not remount after applet tour' },
+      );
     });
 
     await suite.check('tapping the field raises the keyboard (visual viewport shrinks)', async () => {

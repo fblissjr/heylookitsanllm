@@ -186,10 +186,13 @@ export function createPresetBar(ctx, {
   }
 
   function onDrawerOpen() {
-    refresh({ force: false }).then((changed) => {
+    // Explicit user open: force-refresh so presets created via CLI, API, or
+    // another tab within the 5 s cache TTL appear immediately.
+    refresh({ force: true }).then((changed) => {
       if (!ctx.alive || !changed) return;
       drawer.requestRebuild();
       updateProvenance();
+      if (pickerDialog?.open) renderRolePickerList();
     });
   }
 

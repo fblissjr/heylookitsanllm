@@ -3334,6 +3334,86 @@ async function main() {
       assert(embedResult.labPressed === 'true', `expected Send to Embedding Lab to switch tab, got ${JSON.stringify(embedResult)}`);
     });
 
+    await suite.check('iOS/WebKit hardening: CSP AudioWorklet, immutable vendor pins, drawer onClose cleanup, and iPhone portrait/landscape layout', async () => {
+      await route(page, 'chat');
+      const liveChecks = await page.js(async () => {
+        let workletOk = false;
+        let workletErr = null;
+        const ctx = new AudioContext();
+        try {
+          await ctx.audioWorklet.addModule('/js/mic-worklet.js');
+          const node = new AudioWorkletNode(ctx, 'heylook-mic-capture');
+          node.disconnect();
+          workletOk = true;
+        } catch (e) {
+          workletErr = String(e?.message || e);
+        } finally {
+          await ctx.close();
+        }
+
+        const link = document.querySelector('link[rel="modulepreload"][href*="marked.esm.js"]');
+        const pinnedHref = link?.getAttribute('href') || 'js/vendor/marked.esm.js';
+        const rPinned = await fetch('/' + pinnedHref.replace(/^\//, ''));
+        const rRaw = await fetch('/js/vendor/marked.esm.js');
+
+        // Verify drawer onClose cleans up promptSection & leaves 0 lingering dialogs.
+        document.querySelector('#shell-gear-btn')?.click();
+        await new Promise((r) => setTimeout(r, 80));
+        const hasPromptOpen = Boolean(document.querySelector('.drawer .sysprompt-card'));
+        document.querySelector('.drawer__close')?.click();
+        await new Promise((r) => setTimeout(r, 80));
+        const drawerBodyEmpty = document.querySelector('.drawer__body')?.childElementCount === 0;
+        const lingeringSheets = document.querySelectorAll('dialog.sysprompt-sheet').length;
+
+        return {
+          workletOk,
+          workletErr,
+          pinnedCache: rPinned.headers.get('cache-control'),
+          rawCache: rRaw.headers.get('cache-control'),
+          hasPromptOpen,
+          drawerBodyEmpty,
+          lingeringSheets,
+          rootVtn: getComputedStyle(document.documentElement).viewTransitionName,
+          mainVtn: getComputedStyle(document.getElementById('main')).viewTransitionName,
+        };
+      });
+      assert(liveChecks.workletOk, `AudioWorklet /js/mic-worklet.js failed under live CSP: ${liveChecks.workletErr}`);
+      assert(liveChecks.pinnedCache === 'public, max-age=31536000, immutable',
+        `expected immutable cache-control on pinned vendor asset, got ${liveChecks.pinnedCache}`);
+      assert(liveChecks.rawCache === 'no-cache', `expected no-cache on unpinned vendor asset, got ${liveChecks.rawCache}`);
+      assert(liveChecks.hasPromptOpen && liveChecks.drawerBodyEmpty && liveChecks.lingeringSheets === 0,
+        `drawer onClose cleanup failed: ${JSON.stringify(liveChecks)}`);
+      assert(liveChecks.rootVtn === 'none' && liveChecks.mainVtn === 'none',
+        `expected idle view-transition-name: none on :root and #main, got ${JSON.stringify(liveChecks)}`);
+
+      // iPhone 17 Pro portrait (402x874) and landscape (874x402) touch layout check
+      await page.emulate({ width: 402, height: 874, touch: true });
+      const portrait = await page.js(() => {
+        const ta = document.querySelector('.chat__composer textarea');
+        const send = document.querySelector('.chat__composer .btn--primary');
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          taFontPx: ta ? parseFloat(getComputedStyle(ta).fontSize) : 0,
+          sendH: send ? Math.round(send.getBoundingClientRect().height) : 0,
+        };
+      });
+      assert(!portrait.overflowX, `portrait 402x874 overflowed: ${JSON.stringify(portrait)}`);
+      assert(portrait.taFontPx >= 16, `portrait textarea fontSize ${portrait.taFontPx} < 16`);
+      assert(portrait.sendH >= 44, `portrait Send height ${portrait.sendH} < 44`);
+
+      await page.emulate({ width: 874, height: 402, touch: true });
+      const landscape = await page.js(() => {
+        const ta = document.querySelector('.chat__composer textarea');
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          taFontPx: ta ? parseFloat(getComputedStyle(ta).fontSize) : 0,
+        };
+      });
+      assert(!landscape.overflowX, `landscape 874x402 overflowed: ${JSON.stringify(landscape)}`);
+      assert(landscape.taFontPx >= 16, `landscape textarea fontSize ${landscape.taFontPx} < 16`);
+      await page.emulate({ width: 1280, height: 800, touch: false });
+    });
+
     await suite.check('no page error across the whole run', async () => {
       assert(page.errors.length === 0, page.errors.join(' | '));
     });

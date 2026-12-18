@@ -851,7 +851,11 @@ export function bindScrollIntent(ctx) {
       s.pinnedTop = null;
     }
   };
-  const onScroll = ctx.throttle(() => {
+  // Modern WebKit/Chrome already vsync-coalesce scroll events to one per frame;
+  // running directly (rather than deferring another frame via rAF) ensures
+  // scrollUserDetached and the jump-to-bottom button react before the next
+  // streaming pinToTail() tick can fight a user's upward scroll.
+  const onScroll = () => {
     const top = el.scrollTop;
     const dist = el.scrollHeight - top - el.clientHeight;
     if (!s.scrollUserDetached && s.pinnedTop != null && top < s.pinnedTop - SCROLL_UP_DETACH_PX) {
@@ -862,7 +866,7 @@ export function bindScrollIntent(ctx) {
       s.pinnedTop = top;
     }
     syncJumpBottomBtn(ctx, dist);
-  });
+  };
 
   const passive = { passive: true };
   el.addEventListener('touchstart', onTouchStart, passive);
