@@ -22,7 +22,11 @@ from ..samplers import load_vendor_sampling, resolve_effective_sampling_trace
 from ..thinking_controls import detect as detect_thinking
 from .common.samplers import build as build_sampler
 from .common.gemma4_runtime import bind_gemma4_drafter, bind_gemma4_runtime
-from .common.gemma4_vision import bind_position_gather, trim_visual_padding
+from .common.gemma4_vision import (
+    bind_position_gather,
+    bind_vision_pooler_fp32,
+    trim_visual_padding,
+)
 from .common.qwen3_5_runtime import bind_qwen3_5_runtime
 from .common.vlm_inputs import (
     carry_message_extras, continue_from_generation_prompt, thinking_for_template)
@@ -1694,6 +1698,7 @@ class MLXProvider(BaseProvider):
             # engine (plan W10, outcome A2).
             self.model, self.processor = self._load_vlm_with_fallback(model_path)
             bind_position_gather(self.model)
+            bind_vision_pooler_fp32(self.model)
             bind_gemma4_runtime(self.model)
             bind_qwen3_5_runtime(self.model)
 

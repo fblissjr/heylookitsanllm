@@ -29,46 +29,47 @@ _logged_degradations: set[str] = set()
 
 
 @lru_cache(maxsize=None)
+def _mlx_vlm_upstream_supports(model_type_lower: str) -> bool:
+    try:
+        from . import mlx_vlm_adapter
+
+        mt = mlx_vlm_adapter.model_remapping().get(model_type_lower, model_type_lower)
+        mlx_vlm_adapter.import_model_module(mt)
+        return True
+    except Exception:
+        return False
+
+
 def mlx_vlm_supports(model_type: str) -> bool:
-    """Whether mlx-vlm registers a dedicated model class for ``model_type`` (i.e.
-    can load it as a real VLM): lower-case, apply MODEL_REMAPPING, then try to
-    import the module. Any failure (mlx-vlm absent, unknown type) is a clean False.
+    """Whether the active MLX stack (native registry when enabled, else mlx-vlm)
+    registers a dedicated model class for ``model_type`` (i.e. can load it as a
+    real VLM). Any failure (mlx-vlm absent, unknown type) is a clean False.
 
     We intentionally do NOT call ``mlx_vlm.utils.get_model_and_args`` here: it
     falls back to a ``text_only`` module (and resolves speculator/dflash aliases)
     rather than raising, so "it resolved" does not mean "loadable as a VLM" -- the
     direct module-import probe is the honest gate signal this router needs.
 
-    Cached: what mlx-vlm registers cannot change inside one process, and this is
-    now called per ROW by ``GET /v1/admin/models`` (not just once per load), where
-    an uncached miss re-pays a failed import -- a filesystem search -- on every
-    request. A hit is already free via ``sys.modules``; the cache is for the
-    misses.
-
-    It assumes mlx-vlm's AVAILABILITY is fixed for the process, which is true in
-    production and not in a test that mocks the mlx tree partway through: one
-    early probe under a mock would pin ``False`` for the session. Related scar,
-    same shape: mocking ``mlx_vlm.generate.diffusion`` made ``_detect_diffusion``'s
-    absent-dependency branch untestable. Nothing hits it today -- on Apple
-    hardware ``mlx_mocks`` skips the patch entirely -- but clear the cache rather
-    than debug it cold."""
+    Upstream module probes are ``lru_cache``-d while ``native_models_enabled()`` is
+    checked dynamically so toggling ``HEYLOOK_NATIVE_MODELS`` takes effect
+    immediately without poisoning the cache."""
     if not model_type:
         return False
+    mt_low = model_type.lower()
     try:
-        from heylook_llm.models.registry import NATIVE_VLM_MODEL_TYPES
+        from heylook_llm.models.registry import (
+            NATIVE_VLM_MODEL_TYPES,
+            native_models_enabled,
+        )
 
-        if model_type.lower() in NATIVE_VLM_MODEL_TYPES:
+        if native_models_enabled() and mt_low in NATIVE_VLM_MODEL_TYPES:
             return True
     except Exception:
         pass
-    try:
-        from . import mlx_vlm_adapter
+    return _mlx_vlm_upstream_supports(mt_low)
 
-        mt = mlx_vlm_adapter.model_remapping().get(model_type.lower(), model_type.lower())
-        mlx_vlm_adapter.import_model_module(mt)
-        return True
-    except Exception:
-        return False
+
+mlx_vlm_supports.cache_clear = _mlx_vlm_upstream_supports.cache_clear  # type: ignore[attr-defined]
 
 
 def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
@@ -91,11 +92,13 @@ def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
         from heylook_llm.models.registry import (
             NATIVE_DRAFTER_KIND_BY_MODEL_TYPE,
             NATIVE_MODEL_TYPES,
+            native_models_enabled,
         )
 
-        native_kind = NATIVE_DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
-        if native_kind is not None and mt not in NATIVE_MODEL_TYPES:
-            return native_kind
+        if native_models_enabled():
+            native_kind = NATIVE_DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
+            if native_kind is not None and mt not in NATIVE_MODEL_TYPES:
+                return native_kind
     except Exception:
         pass
     try:
@@ -147,9 +150,12 @@ def has_bundled_mlx_mtp(path: Path, config_data: Optional[dict] = None) -> bool:
     if not isinstance(config_data, dict) or not config_data:
         return False
     try:
-        from heylook_llm.models.registry import has_bundled_native_mtp
+        from heylook_llm.models.registry import (
+            has_bundled_native_mtp,
+            native_models_enabled,
+        )
 
-        if has_bundled_native_mtp(path, config_data):
+        if native_models_enabled() and has_bundled_native_mtp(path, config_data):
             return True
     except Exception:
         pass

@@ -514,8 +514,11 @@ class TestOwnedGemma4TextMasks:
             mm_types = mx.array([[0, 1, 1, 1, 0, 0]])
             masks_up = upstream.model._make_masks(h_vis, self._batch_cache(mx), mm_types)
             masks_bd = bound.model._make_masks(h_vis, self._batch_cache(mx), mm_types)
-            for a, b in zip(masks_up, masks_bd):
-                assert mx.array_equal(a, b).item()
+            # Layer 0 (sliding_attention): bidirectional vision within sliding window
+            # matches when span < window_size; Layer 1 (full_attention): strictly causal
+            # per HF modeling_gemma4.py & llama.cpp gemma4.cpp (fixes upstream bug).
+            assert mx.array_equal(masks_up[0], masks_bd[0]).item()
+            assert masks_bd[1] == "causal"
 
             # Padded single row and B=2 fall back to exact upstream array masks.
             for pad in ([2], [0, 2]):

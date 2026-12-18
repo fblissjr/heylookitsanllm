@@ -143,17 +143,17 @@ def gemma4_make_masks(self, h, cache, mm_token_type_ids=None):
         lt = layer.layer_type
         if lt not in mask:
             if lt == "full_attention":
-                if not use_bidirectional_vision and (
+                # HF modeling_gemma4.py & llama.cpp gemma4.cpp: bidirectional vision
+                # attention applies ONLY to sliding_attention layers; full_attention
+                # stays strictly causal (also preserving fused d=512 SDPA on vision prefill).
+                if (
                     c is None
                     or type(c) is KVCache
                     or (type(c) is BatchKVCache and _is_unpadded_single_row_batch_cache(c))
                 ):
                     m = None if n == 1 else "causal"
                 else:
-                    return_array = (
-                        use_bidirectional_vision
-                        or getattr(c, "left_padding", None) is not None
-                    )
+                    return_array = getattr(c, "left_padding", None) is not None
                     m = create_attention_mask(h, c, return_array=return_array)
             elif lt == "sliding_attention":
                 is_batch_rot = (
@@ -232,25 +232,30 @@ def gemma4_make_masks(self, h, cache, mm_token_type_ids=None):
             else:
                 m = create_attention_mask(h, c, return_array=use_bidirectional_vision)
 
-            if use_bidirectional_vision and isinstance(m, str) and m == "causal":
-                window = self.window_size if lt == "sliding_attention" else None
-                m = create_causal_mask(n, window_size=window)
-            if use_bidirectional_vision and isinstance(m, mx.array):
-                m = _apply_bidirectional_vision_overlay(self, m, mm_token_type_ids)
+            if lt == "sliding_attention" and use_bidirectional_vision:
+                if isinstance(m, str) and m == "causal":
+                    m = create_causal_mask(n, window_size=self.window_size)
+                if isinstance(m, mx.array):
+                    m = _apply_bidirectional_vision_overlay(
+                        self, m, mm_token_type_ids, window_size=self.window_size
+                    )
             mask[lt] = m
         masks.append(mask[lt])
     return masks
 
 
-def _apply_bidirectional_vision_overlay(text_model, base_mask, mm_token_type_ids):
-    """Apply Gemma 4's blockwise bidirectional vision overlay, including when
-    ``cache.offset > 0`` (prefix-restored or chunked image-suffix prefill).
+def _apply_bidirectional_vision_overlay(
+    text_model, base_mask, mm_token_type_ids, *, window_size=None
+):
+    """Apply Gemma 4's SWA-only blockwise bidirectional vision overlay.
 
-    Upstream ``_apply_blockwise_bidirectional_overlay`` returns ``base_mask``
-    unchanged whenever ``k_len != q_len``; for non-splitting chunks the new
-    chunk's ``q_len`` tokens occupy the trailing ``q_len`` key columns, so
-    left-padding the ``(q_len, q_len)`` block mask with ``k_len - q_len`` false
-    columns preserves exact intra-image bidirectional attention.
+    Matches HF ``modeling_gemma4.py`` ``create_masks_for_vision_model``:
+    ``AND(sliding_window, OR(causal, blockwise))`` on sliding-window layers only.
+    Because ``base_mask`` is ``(causal & swa & pad)`` and ``same_block`` is
+    intersected with ``(q_idx - k_idx < window_size)`` before ORing, the
+    distributive identity ``(C & W) | (B & W) == W & (C | B)`` holds for both
+    cold prefill (``k_len == q_len``) and prefix-restored/chunked suffix prefill
+    (``k_len > q_len``, where the chunk occupies the trailing ``q_len`` columns).
     """
     import mlx.core as mx
 
@@ -260,20 +265,23 @@ def _apply_bidirectional_vision_overlay(text_model, base_mask, mm_token_type_ids
     if int(base_mask.shape[-2]) != q_len:
         return base_mask
     k_len = int(base_mask.shape[-1])
-    if k_len == q_len:
-        return text_model._apply_blockwise_bidirectional_overlay(
-            base_mask, mm_token_type_ids
-        )
     if k_len < q_len or not hasattr(text_model, "_block_sequence_ids_for_mask"):
         return base_mask
     block_ids = text_model._block_sequence_ids_for_mask(mm_token_type_ids)
     q_blocks = mx.expand_dims(block_ids, -1)
     k_blocks = mx.expand_dims(block_ids, -2)
     same_block = (q_blocks != -1) & (q_blocks == k_blocks)
-    pad_cols = mx.zeros(
-        (int(same_block.shape[0]), q_len, k_len - q_len), dtype=mx.bool_
-    )
-    full_overlay = mx.concatenate([pad_cols, same_block], axis=-1)
+    if window_size is not None and int(window_size) > 0:
+        q_idx = mx.arange(q_len)[:, None]
+        k_idx = mx.arange(q_len)[None, :]
+        same_block = same_block & ((q_idx - k_idx) < int(window_size))
+    if k_len > q_len:
+        pad_cols = mx.zeros(
+            (int(same_block.shape[0]), q_len, k_len - q_len), dtype=mx.bool_
+        )
+        full_overlay = mx.concatenate([pad_cols, same_block], axis=-1)
+    else:
+        full_overlay = same_block
     if base_mask.ndim == 4:
         full_overlay = mx.expand_dims(full_overlay, 1)
     elif base_mask.ndim == 2:
@@ -389,6 +397,114 @@ def bind_position_gather(model) -> bool:
     from .weak_binding import bind_weak_method
 
     embedder._position_embeddings = bind_weak_method(embedder, gathered_position_embeddings)
+    return True
+
+
+_POOLER_FP32_CLASSES: dict[type, type] = {}
+_VISION_TOWER_FP32_CLASSES: dict[type, type] = {}
+
+
+def bind_vision_pooler_fp32(model) -> bool:
+    """Keep Gemma 4 ``VisionPooler`` scaling (``* sqrt(hidden_size)``) and
+    ``VisionModel`` standardization (``(x - std_bias) * std_scale``) in float32.
+
+    Matches HF ``transformers`` ``Gemma4VisionPooler.forward`` and
+    ``Gemma4VisionModel.forward``: real Gemma 4 checkpoints carry ``std_bias``
+    values up to +/-53,760 (where BF16 ULP is 256), so upstream ``mlx-vlm``'s
+    BF16 round-trip before subtraction suffers severe cancellation.
+    """
+    import mlx.core as mx
+
+    if not isinstance(getattr(mx, "array", None), type):
+        return False
+    vision_tower = getattr(model, "vision_tower", None)
+    if vision_tower is None or "unittest.mock" in type(vision_tower).__module__:
+        return False
+    mod = type(vision_tower).__module__
+    if ".gemma4." not in mod:
+        return False
+    if getattr(vision_tower, "_heylook_fp32_pooler", False):
+        return True
+
+    pooler = getattr(vision_tower, "pooler", None)
+    if (
+        pooler is None
+        or "unittest.mock" in type(pooler).__module__
+        or not hasattr(pooler, "root_hidden_size")
+        or not hasattr(pooler, "default_output_length")
+    ):
+        return False
+
+    pooler_base = type(pooler)
+    pooler_sub = _POOLER_FP32_CLASSES.get(pooler_base)
+    if pooler_sub is None:
+
+        class _HeylookFP32VisionPooler(pooler_base):
+            def __call__(
+                self,
+                hidden_states,
+                patch_positions,
+                padding_positions,
+                output_length=None,
+            ):
+                hidden_states = mx.where(
+                    mx.expand_dims(padding_positions, -1), 0.0, hidden_states
+                )
+                length = output_length or self.default_output_length
+                if hidden_states.shape[1] == length:
+                    pooled = hidden_states.astype(mx.float32)
+                    mask = padding_positions
+                else:
+                    input_seq_len = int(hidden_states.shape[1])
+                    k = int((input_seq_len // length) ** 0.5)
+                    k_squared = float(k * k)
+                    clamped = mx.clip(patch_positions, 0, None)
+                    max_x = mx.max(clamped[..., 0], axis=-1, keepdims=True) + 1
+                    kernel_idxs = mx.floor(clamped.astype(mx.float32) / k).astype(mx.int32)
+                    kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
+                    weights = (
+                        mx.expand_dims(kernel_idxs, -1)
+                        == mx.arange(length, dtype=mx.int32)
+                    ).astype(mx.float32) / k_squared
+                    pooled = mx.einsum(
+                        "bLl,bLd->bld", weights, hidden_states.astype(mx.float32)
+                    )
+                    mask = mx.logical_not(mx.all(weights == 0, axis=1))
+                pooled = pooled * float(self.root_hidden_size)
+                return pooled, mask
+
+        _HeylookFP32VisionPooler.__name__ = pooler_base.__name__
+        _HeylookFP32VisionPooler.__qualname__ = pooler_base.__qualname__
+        _HeylookFP32VisionPooler.__module__ = pooler_base.__module__
+        _POOLER_FP32_CLASSES[pooler_base] = _HeylookFP32VisionPooler
+        pooler_sub = _HeylookFP32VisionPooler
+
+    tower_base = type(vision_tower)
+    tower_sub = _VISION_TOWER_FP32_CLASSES.get(tower_base)
+    if tower_sub is None:
+        from .vision_feature_cache import module_compute_dtype
+
+        class _HeylookFP32VisionTower(tower_base):
+            def __call__(self, pixel_values, pixel_position_ids=None):
+                out = tower_base.__call__(self, pixel_values, pixel_position_ids)
+                if isinstance(out, mx.array) and out.dtype == mx.float32:
+                    patch_proj = getattr(
+                        getattr(self, "patch_embedder", None), "input_proj", None
+                    )
+                    target_dtype = module_compute_dtype(patch_proj, fallback=mx.bfloat16)
+                    if target_dtype != mx.float32:
+                        out = out.astype(target_dtype)
+                return out
+
+        _HeylookFP32VisionTower.__name__ = tower_base.__name__
+        _HeylookFP32VisionTower.__qualname__ = tower_base.__qualname__
+        _HeylookFP32VisionTower.__module__ = tower_base.__module__
+        _VISION_TOWER_FP32_CLASSES[tower_base] = _HeylookFP32VisionTower
+        tower_sub = _HeylookFP32VisionTower
+
+    pooler.__class__ = pooler_sub
+    vision_tower.__class__ = tower_sub
+    vision_tower._heylook_fp32_pooler = True
     return True
 
 

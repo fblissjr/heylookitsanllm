@@ -30,7 +30,7 @@ from heylook_llm.providers.common.loader_routing import (
     mlx_drafter_kind,
 )
 
-__all__ = ["ModelImporter"]
+__all__ = ["ModelImporter", "checkpoint_health_warnings"]
 
 # A model's own settings, in its own folder (plan_registry_sidecars Phase 2).
 # The `<what>.heylook.<ext>` shape of chat_template.heylook.jinja: no vendor
@@ -38,9 +38,148 @@ __all__ = ["ModelImporter"]
 SIDECAR_FILENAME = "model.heylook.toml"
 
 _MLX_DRAFTER_SUFFIX_RE = re.compile(
-    r"-(?:mtp|dspark|dflash|eagle3|assistant)(?:-[^-]+)?$",
+    r"-(?:mtp|dspark|dflash2?|eagle3|assistant)(?:-[^-]+)?$",
     re.IGNORECASE,
 )
+
+_UNQUANTIZED_LARGE_BYTES = 35 * (1 << 30)  # 35 GiB
+_HIGH_EFFORT_RE = re.compile(
+    r"""reasoning_effort\s*\|\s*default\(\s*['"](xhigh|high)['"]\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def checkpoint_health_warnings(
+    model_path: str | Path,
+    config_data: Optional[dict] = None,
+    *,
+    chat_template: Optional[str] = None,
+) -> list[dict[str, str]]:
+    """Lightweight metadata-only health warnings for an MLX checkpoint directory.
+
+    Reads only ``config.json``, optional ``model.safetensors.index.json`` / file
+    sizes, and optional chat template text (never loads model weights).
+    Returns a list of ``{"code", "severity", "message"}`` dicts.
+    """
+    path = Path(model_path).expanduser()
+    if not path.is_dir():
+        return []
+    cfg = config_data if isinstance(config_data, dict) else (read_model_config_json(path) or {})
+    if not isinstance(cfg, dict):
+        return []
+
+    warnings_out: list[dict[str, str]] = []
+    mt = str(cfg.get("model_type") or "").lower()
+    quant = cfg.get("quantization") or cfg.get("quantization_config")
+
+    # 1. Unquantized large BF16/FP16 checkpoint (> 35 GiB)
+    if not isinstance(quant, dict) or not quant:
+        total_bytes = 0
+        idx_file = path / "model.safetensors.index.json"
+        if idx_file.is_file():
+            try:
+                import json
+
+                idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+                total_bytes = int((idx_data.get("metadata") or {}).get("total_size") or 0)
+            except (OSError, ValueError, TypeError):
+                total_bytes = 0
+        if total_bytes <= 0:
+            try:
+                total_bytes = sum(
+                    p.stat().st_size for p in path.glob("*.safetensors") if p.is_file()
+                )
+            except OSError:
+                total_bytes = 0
+        if total_bytes >= _UNQUANTIZED_LARGE_BYTES:
+            gb = total_bytes / (1 << 30)
+            warnings_out.append(
+                {
+                    "code": "unquantized_large_checkpoint",
+                    "severity": "warn",
+                    "message": (
+                        f"unquantized checkpoint ({gb:.1f} GiB on disk): bandwidth-bound "
+                        "at ~2x the memory footprint of an 8-bit build"
+                    ),
+                }
+            )
+    else:
+        default_bits = quant.get("bits")
+        # 2. Gemma 4 tied embed_tokens/lm_head quantized <= 4-bit (high final-norm scale sensitivity)
+        if mt in ("gemma4", "gemma4_text") and isinstance(default_bits, int) and default_bits <= 4:
+            embed_override = None
+            for k, v in quant.items():
+                if (
+                    isinstance(v, dict)
+                    and ("embed_tokens" in k or "lm_head" in k)
+                    and isinstance(v.get("bits"), int)
+                ):
+                    embed_override = v["bits"]
+                    break
+            if embed_override is None or embed_override <= 4:
+                warnings_out.append(
+                    {
+                        "code": "quantized_4bit_tied_embeddings",
+                        "severity": "warn",
+                        "message": (
+                            f"tied embed_tokens/lm_head quantized at {default_bits}-bit "
+                            "(Gemma 4 high output-norm weights lose accuracy below 8-bit)"
+                        ),
+                    }
+                )
+        # 3. Vision tower quantized <= 4-bit
+        if (
+            isinstance(default_bits, int)
+            and default_bits <= 4
+            and isinstance(cfg.get("vision_config"), dict)
+        ):
+            vision_override = None
+            for k, v in quant.items():
+                if "vision_tower" in k and isinstance(v, dict) and isinstance(v.get("bits"), int):
+                    vision_override = v["bits"]
+                    break
+                if "vision_tower" in k and v is False:
+                    vision_override = 16
+                    break
+            if vision_override is None or vision_override <= 4:
+                warnings_out.append(
+                    {
+                        "code": "quantized_vision_tower",
+                        "severity": "info",
+                        "message": (
+                            f"vision_tower inherits {default_bits}-bit quantization "
+                            "(8-bit or bf16 vision weights preserve OCR/detail fidelity)"
+                        ),
+                    }
+                )
+
+    # 4. Template defaulting reasoning_effort to high / xhigh (2-3x extra thinking tokens)
+    tpl_text = chat_template
+    if tpl_text is None:
+        for name in ("chat_template.heylook.jinja", "chat_template.jinja"):
+            p = path / name
+            if p.is_file():
+                try:
+                    tpl_text = p.read_text(encoding="utf-8")
+                    break
+                except OSError:
+                    pass
+    if isinstance(tpl_text, str) and tpl_text:
+        m = _HIGH_EFFORT_RE.search(tpl_text)
+        if m:
+            level = m.group(1)
+            warnings_out.append(
+                {
+                    "code": "high_default_reasoning_effort",
+                    "severity": "info",
+                    "message": (
+                        f"chat template defaults reasoning_effort to '{level}' "
+                        "(produces 2-3x longer thinking traces unless overridden)"
+                    ),
+                }
+            )
+
+    return warnings_out
 
 
 class ModelImporter:

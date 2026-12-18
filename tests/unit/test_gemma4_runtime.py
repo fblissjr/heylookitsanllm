@@ -963,12 +963,14 @@ class TestOwnedGemma4Runtime:
             mx.eval(out_up, out_bd)
             assert mx.allclose(out_up, out_bd, atol=1e-5).item()
 
-        # Vision bidirectional overlay and padded B=2 always fall back to 4D array masks.
+        # Vision bidirectional overlay applies to sliding_attention only (full_attention stays
+        # strictly causal per HF modeling_gemma4.py); padded B=2 always uses 4D array masks.
         mm_vis = mx.array([[0, 1, 1, 0, 0]], dtype=mx.int32)
         h_vis = mx.random.normal((1, 5, 128))
         c_vis = [BatchRotatingKVCache(8, [0]), BatchKVCache([0])]
-        for m in lm_bd.model._make_masks(h_vis, c_vis, mm_vis):
-            assert isinstance(m, mx.array) and m.ndim == 4
+        masks_vis = lm_bd.model._make_masks(h_vis, c_vis, mm_vis)
+        assert isinstance(masks_vis[0], mx.array) and masks_vis[0].ndim == 4
+        assert masks_vis[1] == "causal"
         h_pad = mx.random.normal((2, 4, 128))
         c_pad = [BatchRotatingKVCache(8, [0, 2]), BatchKVCache([0, 2])]
         for m in lm_bd.model._make_masks(h_pad, c_pad, None):
