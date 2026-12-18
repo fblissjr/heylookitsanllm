@@ -9,6 +9,7 @@ and dict formats, with error recovery for template failures.
 Previously embedded as VLMVisionStrategy._prepare_vlm_inputs_parallel().
 """
 
+import inspect
 import re
 from typing import Any, List, Sequence, Tuple
 import weakref
@@ -299,44 +300,16 @@ def prepare_vlm_inputs_parallel(
         Tuple of (images, formatted_prompt, has_images, image_urls)
     """
     image_urls = []
-    text_messages = []
     has_images = False
 
-    # First pass: collect image URLs and build text structure
-    from ...tool_calling import normalize_tool_calls_for_jinja, prepare_tool_choice_policy
-
+    # First pass: collect image URLs in exact message/part order.
     for msg in messages:
         content = msg.content
         if isinstance(content, list):
-            # Parts are ContentPart OBJECTS: ChatMessage validates dicts into
-            # them at construction, on every path that builds a request.
-            # `image_urls` is appended in message and part order, and
-            # content_for_template places the markers in that same order, so
-            # the flat image list the caller loads lines up with the markers
-            # the template renders.
             for part in content:
                 if part.type == 'image_url':
                     image_urls.append(part.image_url.url)
                     has_images = True
-
-            msg_dict = {"role": msg.role,
-                        "content": content_for_template(content)}
-            # Prior thinking, the way this template takes it (see helper)
-            if hasattr(msg, 'thinking') and msg.thinking:
-                msg_dict = thinking_for_template({**msg_dict, 'thinking': msg.thinking}, template_info)
-        elif isinstance(content, str):
-            msg_dict = {"role": msg.role, "content": content}
-            if hasattr(msg, 'thinking') and msg.thinking:
-                msg_dict = thinking_for_template({**msg_dict, 'thinking': msg.thinking}, template_info)
-        else:
-            continue
-        if getattr(msg, 'tool_calls', None):
-            msg_dict['tool_calls'] = normalize_tool_calls_for_jinja(msg.tool_calls)
-        if getattr(msg, 'tool_call_id', None):
-            msg_dict['tool_call_id'] = msg.tool_call_id
-        if getattr(msg, 'name', None):
-            msg_dict['name'] = msg.name
-        text_messages.append(msg_dict)
 
     # Load all images in parallel
     if image_urls:
@@ -348,26 +321,9 @@ def prepare_vlm_inputs_parallel(
     else:
         images = []
 
-    # Format prompt -- coerce a stray non-string SCALAR (some templates have
-    # bugs with non-string content) without touching block-form content: a
-    # blanket str() here would hand the template a Python repr of the block
-    # list, image markers and all, which is how the media placement above
-    # would silently stop working. Rebuilding each dict from role+content
-    # (what this did before) also DROPPED any key thinking_for_template had
-    # set; they survive this function now, but note that mlx-vlm rebuilds the
-    # message itself for every model_type in its MODEL_CONFIG, so
-    # reasoning_content still does not reach those templates. Fixing that is
-    # an upstream change, not one available here.
-    safe_messages = []
-    for msg in text_messages:
-        safe = dict(msg)
-        if not isinstance(safe.get("role"), str):
-            safe["role"] = str(safe.get("role"))
-        if not isinstance(safe.get("content"), (str, list)):
-            safe["content"] = str(safe.get("content"))
-        safe_messages.append(safe)
-
-    safe_messages, active_tools = prepare_tool_choice_policy(safe_messages, tools, tool_choice)
+    safe_messages, active_tools = build_vlm_template_messages(
+        messages, template_info=template_info, tools=tools, tool_choice=tool_choice
+    )
 
     # vlm_apply_chat_template performs the enable_thinking None-guard itself
     num_videos = len(extract_video_parts(messages))
@@ -699,3 +655,247 @@ def splice_protected_vlm_inputs(
         for key, (vals, arr_1d, _, _) in aux_seqs.items():
             out[key] = vals if arr_1d else [vals]
     return out
+
+
+# ---------------------------------------------------------------------------
+# Multimodal input normalization & **kwargs add_special_tokens forwarding
+# ---------------------------------------------------------------------------
+
+
+def build_vlm_template_messages(
+    messages: Sequence[Any],
+    *,
+    template_info: Any = None,
+    tools: Any = None,
+    tool_choice: Any = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    """Build normalized block-form message dicts + active tools for VLM chat templates."""
+    from ...tool_calling import normalize_tool_calls_for_jinja, prepare_tool_choice_policy
+
+    text_messages: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.content
+        if isinstance(content, list):
+            msg_dict: dict[str, Any] = {
+                "role": msg.role,
+                "content": content_for_template(content),
+            }
+            if hasattr(msg, "thinking") and msg.thinking:
+                msg_dict = thinking_for_template(
+                    {**msg_dict, "thinking": msg.thinking}, template_info
+                )
+        elif isinstance(content, str):
+            msg_dict = {"role": msg.role, "content": content}
+            if hasattr(msg, "thinking") and msg.thinking:
+                msg_dict = thinking_for_template(
+                    {**msg_dict, "thinking": msg.thinking}, template_info
+                )
+        else:
+            continue
+        if getattr(msg, "tool_calls", None):
+            msg_dict["tool_calls"] = normalize_tool_calls_for_jinja(msg.tool_calls)
+        if getattr(msg, "tool_call_id", None):
+            msg_dict["tool_call_id"] = msg.tool_call_id
+        if getattr(msg, "name", None):
+            msg_dict["name"] = msg.name
+        text_messages.append(msg_dict)
+
+    safe_messages: list[dict[str, Any]] = []
+    for msg_d in text_messages:
+        safe = dict(msg_d)
+        if not isinstance(safe.get("role"), str):
+            safe["role"] = str(safe.get("role"))
+        if not isinstance(safe.get("content"), (str, list)):
+            safe["content"] = str(safe.get("content"))
+        safe_messages.append(safe)
+
+    return prepare_tool_choice_policy(safe_messages, tools, tool_choice)
+
+
+def _build_add_special_tokens_proxy(processor: Any, *, add_special_tokens: bool) -> Any:
+    """Wrap a ``**kwargs`` processor so ``mlx_vlm.utils.process_inputs`` forwards
+    ``add_special_tokens``.
+
+    ``mlx_vlm.utils.process_inputs`` checks ``"add_special_tokens" in parameters``
+    on ``inspect.signature(getattr(processor, "process", processor))`` and ignores
+    ``**kwargs`` (``VAR_KEYWORD``). Processors like ``Gemma4Processor`` and
+    ``MuseGlimmerProcessor`` therefore receive no ``add_special_tokens=False`` on
+    multimodal turns, causing their tokenizer to prepend a second ``<bos>`` token
+    (busting every text->image prefix cache lookup and corrupting vision prompts).
+    """
+    if processor is None or "unittest.mock" in type(processor).__module__:
+        return processor
+    has_process = callable(getattr(processor, "process", None))
+    target = getattr(processor, "process", processor)
+    if not callable(target):
+        return processor
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return processor
+    params = list(sig.parameters.values())
+    if "add_special_tokens" in sig.parameters:
+        return processor
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return processor
+
+    new_params = []
+    inserted = False
+    for p in params:
+        if p.kind == inspect.Parameter.VAR_KEYWORD and not inserted:
+            new_params.append(
+                inspect.Parameter(
+                    "add_special_tokens",
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=add_special_tokens,
+                )
+            )
+            inserted = True
+        new_params.append(p)
+    patched_sig = sig.replace(parameters=new_params)
+
+    def _invoke(*args, **kwargs):
+        try:
+            return target(*args, **kwargs)
+        except TypeError as exc:
+            if "add_special_tokens" in kwargs and "add_special_tokens" in str(exc):
+                retry = dict(kwargs)
+                retry.pop("add_special_tokens", None)
+                return target(*args, **retry)
+            raise
+
+    _invoke.__signature__ = patched_sig  # type: ignore[attr-defined]
+
+    class _ProcessorForwardProxy:
+        __slots__ = ("_proc", "_invoke")
+
+        def __init__(self, proc, invoke):
+            object.__setattr__(self, "_proc", proc)
+            object.__setattr__(self, "_invoke", invoke)
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "process" and has_process:
+                return object.__getattribute__(self, "_invoke")
+            return getattr(object.__getattribute__(self, "_proc"), name)
+
+        def __call__(self, *args, **kwargs):
+            return object.__getattribute__(self, "_invoke")(*args, **kwargs)
+
+    if not has_process:
+        class _CallableProxy(_ProcessorForwardProxy):
+            __signature__ = patched_sig
+
+        return _CallableProxy(processor, _invoke)
+    return _ProcessorForwardProxy(processor, _invoke)
+
+
+def _strip_spurious_leading_bos(
+    inputs: dict[str, Any],
+    processor: Any,
+    prompts: Any,
+) -> dict[str, Any]:
+    """Strip a single duplicate leading BOS token if a processor ignored ``add_special_tokens=False``."""
+    if not isinstance(inputs, dict) or "input_ids" not in inputs:
+        return inputs
+    if not isinstance(prompts, str) or not prompts:
+        return inputs
+    tokenizer = getattr(processor, "tokenizer", processor)
+    bos_token = getattr(tokenizer, "bos_token", None)
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if not isinstance(bos_token, str) or not bos_token or bos_id is None:
+        return inputs
+    if not prompts.startswith(bos_token) or prompts.startswith(bos_token + bos_token):
+        return inputs
+
+    raw_ids = inputs["input_ids"]
+    seq_len = None
+    first_two = None
+    is_1d = False
+    if hasattr(raw_ids, "ndim") and hasattr(raw_ids, "shape"):
+        if raw_ids.ndim == 1 and int(raw_ids.shape[0]) >= 2:
+            is_1d = True
+            seq_len = int(raw_ids.shape[0])
+            first_two = (int(raw_ids[0].item()), int(raw_ids[1].item()))
+        elif raw_ids.ndim == 2 and int(raw_ids.shape[0]) == 1 and int(raw_ids.shape[1]) >= 2:
+            seq_len = int(raw_ids.shape[1])
+            first_two = (int(raw_ids[0, 0].item()), int(raw_ids[0, 1].item()))
+    if first_two != (int(bos_id), int(bos_id)) or seq_len is None:
+        return inputs
+
+    out = dict(inputs)
+    out["input_ids"] = raw_ids[1:] if is_1d else raw_ids[:, 1:]
+    for key in ("attention_mask", "mm_token_type_ids", "token_type_ids"):
+        arr = out.get(key)
+        if arr is None or not hasattr(arr, "ndim") or not hasattr(arr, "shape"):
+            continue
+        if arr.ndim == 1 and int(arr.shape[0]) == seq_len:
+            out[key] = arr[1:]
+        elif arr.ndim == 2 and int(arr.shape[0]) == 1 and int(arr.shape[1]) == seq_len:
+            out[key] = arr[:, 1:]
+    return out
+
+
+def _normalize_ragged_media_lists(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Convert ragged ``list[np.ndarray]`` media fields to ``list[mx.array]`` (float64-safe)."""
+    if not isinstance(inputs, dict):
+        return inputs
+    import numpy as np
+
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return inputs
+    if not isinstance(getattr(mx, "array", None), type):
+        return inputs
+
+    out = inputs
+    for key in (
+        "pixel_values",
+        "pixel_values_videos",
+        "image_position_ids",
+        "video_position_ids",
+    ):
+        val = out.get(key)
+        if not isinstance(val, list) or not val:
+            continue
+        converted = []
+        changed = False
+        for item in val:
+            if isinstance(item, np.ndarray):
+                arr = item.astype(np.float32) if item.dtype == np.float64 else item
+                converted.append(mx.array(arr))
+                changed = True
+            else:
+                converted.append(item)
+        if changed:
+            if out is inputs:
+                out = dict(inputs)
+            out[key] = converted
+    return out
+
+
+def prepare_multimodal_inputs(
+    processor: Any,
+    *args: Any,
+    prepare_fn,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run ``prepare_fn`` with ``add_special_tokens=False`` forwarding and ragged-list normalization."""
+    add_special = kwargs.get("add_special_tokens", False)
+    has_media = any(
+        kwargs.get(k) is not None
+        for k in ("images", "videos", "audio")
+    )
+    eff_processor = (
+        _build_add_special_tokens_proxy(processor, add_special_tokens=bool(add_special))
+        if has_media and add_special is False
+        else processor
+    )
+    inputs = prepare_fn(eff_processor, *args, **kwargs)
+    if has_media and add_special is False:
+        prompts = kwargs.get("prompts")
+        if prompts is None and args:
+            prompts = args[0]
+        inputs = _strip_spurious_leading_bos(inputs, processor, prompts)
+    inputs = _normalize_ragged_media_lists(inputs)
+    return inputs

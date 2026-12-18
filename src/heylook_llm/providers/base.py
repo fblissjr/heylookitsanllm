@@ -38,6 +38,8 @@ class CacheReport:
     cause: Optional[str] = None
     vision_cached_images: Optional[int] = None
     vision_total_images: Optional[int] = None
+    vision_feature_hits: Optional[int] = None
+    vision_prefix_skipped: Optional[int] = None
 
     @property
     def processed_tokens(self) -> int:
@@ -67,8 +69,9 @@ class SpecReport:
     on both. ``acceptance_rate`` = accepted / drafted and ``draft_share`` =
     accepted / emitted are therefore separate fields -- one
     ``draft_acceptance`` name used to carry either, depending on the engine.
-    ``rounds`` and ``accept_hist`` are internal in-process telemetry fields
-    omitted from ``to_wire()`` to keep the HTTP wire schema unchanged.
+    ``rounds``, ``accept_hist``, ``block_size``, ``round_emitted``,
+    ``full_rounds``, ``hit_cap_rounds``, and ``rounds_per_second`` are
+    in-process telemetry fields (wire exposure lands in Stage 6).
     """
 
     accepted: int
@@ -76,6 +79,31 @@ class SpecReport:
     emitted: Optional[int] = None
     rounds: Optional[int] = None
     accept_hist: Optional[tuple[tuple[int, int], ...]] = None
+    block_size: Optional[int] = None
+    round_emitted: Optional[int] = None
+    full_rounds: Optional[int] = None
+    hit_cap_rounds: Optional[int] = None
+    rounds_per_second: Optional[float] = None
+
+    @property
+    def tokens_per_round(self) -> Optional[float]:
+        """Average tokens emitted per speculative round (excludes prefill bonus token)."""
+        if not self.rounds or self.rounds <= 0:
+            return None
+        if self.round_emitted is not None:
+            return self.round_emitted / self.rounds
+        return (self.accepted + self.rounds) / self.rounds
+
+    @property
+    def hit_cap_rate(self) -> Optional[float]:
+        """Fraction of full-width speculative rounds that accepted every drafted token."""
+        if (
+            self.full_rounds
+            and self.full_rounds > 0
+            and self.hit_cap_rounds is not None
+        ):
+            return self.hit_cap_rounds / self.full_rounds
+        return None
 
     def to_wire(self) -> dict:
         return {

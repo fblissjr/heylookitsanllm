@@ -1194,6 +1194,9 @@ class CacheLookupResult:
     rope_deltas: Optional[mx.array]
     drafter_layers: Optional[list[Any]] = None
     drafter_last_hidden: Optional[mx.array] = None
+    miss_reason: Optional[str] = None
+    best_rejected_len: int = 0
+    best_rejected_reason: Optional[str] = None
 
 
 @dataclass
@@ -1333,6 +1336,7 @@ class PrefixCacheStore:
         self.misses = 0
         self.stored = 0
         self.memory_evictions = 0
+        self.lru_evictions = 0
 
     def is_empty(self) -> bool:
         with self._lock:
@@ -1361,6 +1365,7 @@ class PrefixCacheStore:
                 "misses": self.misses,
                 "stored": self.stored,
                 "memory_evictions": self.memory_evictions,
+                "lru_evictions": self.lru_evictions,
             }
 
     def touch(
@@ -1447,9 +1452,13 @@ class PrefixCacheStore:
     def _make_room_locked(
         self, needed_bytes: int, candidate_entry: Optional[_CacheEntry] = None
     ) -> bool:
-        while len(self._entries) > self.max_entries:
+        entry_limit = (
+            max(0, self.max_entries - 1) if candidate_entry is not None else self.max_entries
+        )
+        while len(self._entries) > entry_limit:
             oldest_key, _ = next(iter(self._entries.items()))
             self._evict_key_locked(oldest_key)
+            self.lru_evictions += 1
         if self.memory_max_bytes > 0:
             while self._entries:
                 projected = (
@@ -1473,20 +1482,24 @@ class PrefixCacheStore:
             headroom = self._headroom_fn()
             if headroom is not None:
                 baseline_total = self._total_bytes
+                # CoW views of prompt_cache are already live in active Metal memory;
+                # only non-view copies (e.g. contiguous drafter_last_hidden) add new
+                # active bytes, while evicting older entries frees their slabs.
+                new_alloc_bytes = (
+                    _nbytes(candidate_entry.drafter_last_hidden)
+                    if candidate_entry is not None
+                    else max(0, needed_bytes)
+                )
 
-                def _net_delta() -> int:
-                    if candidate_entry is not None:
-                        return (
-                            _compute_entries_bytes([*self._entries.values(), candidate_entry])
-                            - baseline_total
-                        )
-                    return (self._total_bytes - baseline_total) + needed_bytes
+                def _effective_headroom() -> int:
+                    freed = max(0, baseline_total - self._total_bytes)
+                    return int(headroom) + freed - new_alloc_bytes
 
-                while self._entries and headroom - _net_delta() < self.memory_reserve_bytes:
+                while self._entries and _effective_headroom() < self.memory_reserve_bytes:
                     oldest_key, _ = next(iter(self._entries.items()))
                     self._evict_key_locked(oldest_key)
                     self.memory_evictions += 1
-                if headroom - _net_delta() < self.memory_reserve_bytes:
+                if _effective_headroom() < self.memory_reserve_bytes:
                     return False
         return True
 
@@ -1509,7 +1522,9 @@ class PrefixCacheStore:
         if max_prefix_tokens is not None and max_prefix_tokens > 0:
             max_len = min(max_len, int(max_prefix_tokens))
         if max_len <= max(0, int(min_prefix_tokens)):
-            return CacheLookupResult(None, 0, None, None)
+            return CacheLookupResult(
+                None, 0, None, None, miss_reason="prompt_too_short"
+            )
 
         valid_hashes = (
             getattr(extra_hash_fn, "valid_hashes", None)
@@ -1529,10 +1544,45 @@ class PrefixCacheStore:
                 return False
             return True
 
+        def _is_bos_shifted(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+            if len(a) < 2 or len(b) < 2:
+                return False
+            cmp_len = min(4, len(a) - 1, len(b) - 1)
+            if cmp_len > 0 and (
+                a[1 : 1 + cmp_len] == b[:cmp_len]
+                or b[1 : 1 + cmp_len] == a[:cmp_len]
+            ):
+                return True
+            if a[0] == b[0] and len(a) >= 3 and len(b) >= 3:
+                cmp2 = min(4, len(a) - 2, len(b) - 2)
+                if cmp2 > 0 and (
+                    (a[1] == a[0] and a[2 : 2 + cmp2] == b[1 : 1 + cmp2])
+                    or (b[1] == b[0] and b[2 : 2 + cmp2] == a[1 : 1 + cmp2])
+                ):
+                    return True
+            return False
+
         with self._lock:
+            if not self._entries:
+                self.misses += 1
+                return CacheLookupResult(None, 0, None, None, miss_reason="empty")
+
             best_key: Optional[tuple[int, tuple[int, ...]]] = None
             best_entry: Optional[_CacheEntry] = None
             best_len = max(0, int(min_prefix_tokens))
+            any_salt_matched = False
+            best_rej_len = 0
+            best_rej_reason: Optional[str] = None
+
+            def _record_rejection(cand_len: int, reason: str) -> None:
+                nonlocal best_rej_len, best_rej_reason
+                if best_rej_reason is None or cand_len > best_rej_len or (
+                    cand_len == best_rej_len
+                    and best_rej_reason == "no_common_prefix"
+                    and reason != "no_common_prefix"
+                ):
+                    best_rej_len = cand_len
+                    best_rej_reason = reason
 
             for key, entry in self._entries.items():
                 if extra_hash_fn is None:
@@ -1554,33 +1604,84 @@ class PrefixCacheStore:
                             entry_max = min(entry_max, int(hi))
                         entry_min = max(entry_min, int(lo))
                         if entry_max <= best_len or entry_max < entry_min:
+                            if entry_max < entry_min:
+                                _record_rejection(0, "salt_mismatch")
                             continue
 
+                any_salt_matched = True
                 stored = entry.token_ids
                 if entry.min_match_len < len(stored):
-                    cand = _longest_common_prefix(token_tuple, stored, entry_max)
-                    if cand < entry_min or cand <= best_len:
+                    raw_lcp = _longest_common_prefix(token_tuple, stored, entry_max)
+                    if raw_lcp <= 0:
+                        _record_rejection(
+                            0,
+                            "bos_mismatch"
+                            if _is_bos_shifted(token_tuple, stored)
+                            else "no_common_prefix",
+                        )
                         continue
+                    if raw_lcp < entry_min:
+                        _record_rejection(
+                            raw_lcp,
+                            "rotating_min_match_len"
+                            if entry.min_match_len > 0
+                            else "salt_mismatch",
+                        )
+                        continue
+                    if raw_lcp <= best_len:
+                        if best_entry is None and _is_bos_shifted(token_tuple, stored):
+                            _record_rejection(raw_lcp, "bos_mismatch")
+                        continue
+                    cand = raw_lcp
+                    last_step_reason = "boundary_rejected"
                     while cand >= entry_min and cand > best_len:
-                        if _boundary_ok(cand) and (
+                        b_ok = _boundary_ok(cand)
+                        s_ok = (
                             extra_hash_fn is None
                             or entry.extra_hash == int(extra_hash_fn(cand))
-                        ):
+                        )
+                        if b_ok and s_ok:
                             break
+                        last_step_reason = (
+                            "boundary_rejected" if not b_ok else "salt_mismatch"
+                        )
                         cand -= 1
                     if cand < entry_min or cand <= best_len:
+                        _record_rejection(raw_lcp, last_step_reason)
                         continue
                 else:
                     cand = len(stored)
-                    if cand <= best_len or cand > entry_max or cand < entry_min:
+                    raw_lcp = _longest_common_prefix(
+                        token_tuple, stored, min(cand, entry_max)
+                    )
+                    if cand <= best_len:
+                        continue
+                    if cand > entry_max:
+                        if raw_lcp > 0:
+                            _record_rejection(raw_lcp, "recurrent_no_exact_match")
+                        elif _is_bos_shifted(token_tuple, stored):
+                            _record_rejection(0, "bos_mismatch")
+                        else:
+                            _record_rejection(0, "no_common_prefix")
+                        continue
+                    if cand < entry_min:
+                        _record_rejection(raw_lcp, "salt_mismatch")
                         continue
                     if extra_hash_fn is not None and entry.extra_hash != int(
                         extra_hash_fn(cand)
                     ):
+                        _record_rejection(raw_lcp, "salt_mismatch")
                         continue
                     if not _boundary_ok(cand):
+                        _record_rejection(cand, "boundary_rejected")
                         continue
                     if token_tuple[:cand] != stored:
+                        if raw_lcp > 0:
+                            _record_rejection(raw_lcp, "recurrent_no_exact_match")
+                        elif _is_bos_shifted(token_tuple, stored):
+                            _record_rejection(0, "bos_mismatch")
+                        else:
+                            _record_rejection(0, "no_common_prefix")
                         continue
                 best_key = key
                 best_entry = entry
@@ -1588,7 +1689,20 @@ class PrefixCacheStore:
 
             if best_entry is None or best_key is None or best_len <= 0:
                 self.misses += 1
-                return CacheLookupResult(None, 0, None, None)
+                miss_reason = (
+                    "salt_mismatch"
+                    if not any_salt_matched
+                    else (best_rej_reason or "no_common_prefix")
+                )
+                return CacheLookupResult(
+                    None,
+                    0,
+                    None,
+                    None,
+                    miss_reason=miss_reason,
+                    best_rejected_len=best_rej_len,
+                    best_rejected_reason=best_rej_reason,
+                )
 
             self._entries.move_to_end(best_key)
             self.hits += 1
@@ -1638,6 +1752,10 @@ class PrefixCacheStore:
                 rd,
                 drafter_restored,
                 drafter_last_hidden=drafter_last_hidden,
+                best_rejected_len=best_rej_len if best_rej_len > best_len else 0,
+                best_rejected_reason=(
+                    best_rej_reason if best_rej_len > best_len else None
+                ),
             )
 
     def has_exact(
@@ -1805,9 +1923,6 @@ class PrefixCacheStore:
             if not self._make_room_locked(needed_bytes, candidate_entry=entry):
                 self._rearm_compaction_for_tokens_locked(staged_tracker.existing_tokens)
                 return False
-            if len(self._entries) >= self.max_entries:
-                oldest_key, _ = next(iter(self._entries.items()))
-                self._evict_key_locked(oldest_key)
             self._entries[key] = entry
             self._backing_tracker.commit(staged_tracker.pending)
             self._recompute_total_bytes_locked()

@@ -1045,8 +1045,9 @@ def test_prefix_cache_enforces_memory_reserve_bytes():
     assert snap["memory_evictions"] >= 1
     assert snap["entries"] < 3
 
-    # Drop headroom so far that even evicting everything cannot satisfy reserve -> refuse insertion.
-    headroom_state["bytes"] = 1_000
+    # Drop headroom so far that even evicting every resident slab (2 x 8,192 B) cannot
+    # reach the 10,000 B reserve -> refuse insertion cleanly.
+    headroom_state["bytes"] = -10_000
     assert not store.store(list(range(301, 333)), _kv_with(32), extra_hash=1)
     assert store.stats_snapshot()["entries"] == 0
 

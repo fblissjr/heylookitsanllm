@@ -2051,7 +2051,12 @@ def install_rank0_apc_sync(
                     key = (stored_toks, stored_extra)
                     break
         if snap_id is None:
-            return CacheLookupResult(layers=None, matched_tokens=0, rope_deltas=None)
+            return CacheLookupResult(
+                layers=None,
+                matched_tokens=0,
+                rope_deltas=None,
+                miss_reason="rank_evicted",
+            )
         resident.move_to_end(key)
         header = mx.array(
             [CMD_RESTORE_SNAPSHOT, snap_id, matched_len, 0, 0, 0, 0, 0],

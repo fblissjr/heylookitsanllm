@@ -68,6 +68,19 @@ _log = logging.getLogger(__name__)
 
 
 def vlm_prepare_inputs(*args, **kwargs):
+    from .common.vlm_inputs import prepare_multimodal_inputs
+
+    if args:
+        proc, rest = args[0], args[1:]
+        return trim_visual_padding(
+            prepare_multimodal_inputs(proc, *rest, prepare_fn=_vlm_prepare_inputs, **kwargs)
+        )
+    if "processor" in kwargs:
+        kw = dict(kwargs)
+        proc = kw.pop("processor")
+        return trim_visual_padding(
+            prepare_multimodal_inputs(proc, prepare_fn=_vlm_prepare_inputs, **kw)
+        )
     return trim_visual_padding(_vlm_prepare_inputs(*args, **kwargs))
 
 
@@ -1204,6 +1217,58 @@ class VLMVisionStrategy:
                 image_token_index=image_token_index,
                 protected_spans=protected_spans,
             )
+        if (
+            not request.warm_only
+            and not request.is_continuation()
+            and isinstance(formatted_prompt, str)
+            and formatted_prompt
+        ):
+            from .common.turn_checkpoints import next_turn_checkpoint_positions_from_suffix
+            from .common.vlm_inputs import build_vlm_template_messages
+
+            prompt_list = input_ids.reshape(-1).tolist()
+            prepared_msgs, active_tools = build_vlm_template_messages(
+                source_messages,
+                template_info=self.template_info,
+                tools=request.tools,
+                tool_choice=request.tool_choice,
+            )
+            media_ids = vlm_engine.multimodal_token_ids(model, processor)
+            media_spans = (
+                vlm_engine.find_media_spans(prompt_list, media_ids)
+                if media_ids
+                else ()
+            )
+            last_media_end = max((e for _, e in media_spans), default=0)
+            turn_extra = {"tools": active_tools} if active_tools else {}
+            if num_videos > 0:
+                turn_extra["num_videos"] = num_videos
+
+            def _tokenize_suffix(text_slice: str) -> list[int]:
+                if protected_spans:
+                    return tokenize_protected_prompt(text_slice, protected_spans, tokenizer)
+                return [int(t) for t in tokenizer.encode(text_slice, add_special_tokens=False)]
+
+            turn_positions = next_turn_checkpoint_positions_from_suffix(
+                prepared_msgs,
+                formatted_prompt,
+                prompt_list,
+                lambda msgs: vlm_apply_chat_template(
+                    processor,
+                    model.config,
+                    msgs,
+                    num_images=num_images,
+                    enable_thinking=enable_thinking,
+                    depth=depth,
+                    continue_final_message=False,
+                    model_id=self.model_id,
+                    **turn_extra,
+                ),
+                _tokenize_suffix,
+                min_pos=last_media_end,
+            )
+            if turn_positions:
+                shared = [*shared, *(prompt_list[:p] for p in turn_positions)]
         yield from vlm_engine.generate(
             model=model, processor=processor,
             apc_manager=getattr(self.owner, "_apc", None),

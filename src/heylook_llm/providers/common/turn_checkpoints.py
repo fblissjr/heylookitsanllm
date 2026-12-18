@@ -96,3 +96,87 @@ def next_turn_checkpoint_positions(
             positions.add(pos)
 
     return sorted(positions)
+
+
+def next_turn_checkpoint_positions_from_suffix(
+    messages: Sequence[dict[str, Any]],
+    formatted_prompt: str,
+    tokens: Sequence[int],
+    render_history: Callable[[list[dict[str, Any]]], Any],
+    tokenize_text: Callable[[str], Sequence[int]],
+    *,
+    min_pos: int = 0,
+) -> list[int]:
+    """Find next-turn checkpoint positions for multimodal prompts without re-running vision.
+
+    ``tokens`` holds the expanded multimodal ``input_ids`` (where each image
+    marker has expanded to dozens/hundreds of placeholder tokens), while
+    ``formatted_prompt`` is the pre-expansion template string. Because the next
+    turn diverges only inside the pure-text trailing generation header after
+    the last media marker, comparing ``formatted_prompt`` against synthetic
+    next-turn renders isolates the exact pure-text tail drop ``tail_drop`` in
+    microseconds with zero image/video reprocessing.
+    """
+    n = len(tokens)
+    if n < 2 or not messages or not isinstance(formatted_prompt, str) or not formatted_prompt:
+        return []
+    last_role = messages[-1].get("role") if isinstance(messages[-1], dict) else None
+    if last_role not in ("user", "tool"):
+        return []
+
+    candidates: list[list[dict[str, Any]]] = [
+        [*messages, _PLACEHOLDER_ASSISTANT, _PLACEHOLDER_USER],
+    ]
+    if last_role == "tool":
+        assistant_indices = [
+            i
+            for i, msg in enumerate(messages)
+            if isinstance(msg, dict) and msg.get("role") == "assistant"
+        ]
+        if assistant_indices:
+            last_step = list(messages[assistant_indices[-1] :])
+            candidates.append([*messages, *last_step])
+
+    tok_list = [int(t) for t in tokens]
+    floor = max(0, int(min_pos))
+    positions: set[int] = set()
+
+    for turn_messages in candidates:
+        try:
+            rendered = render_history(turn_messages)
+            if not isinstance(rendered, str) or not rendered:
+                continue
+            char_lcp = common_prefix_length(rendered, formatted_prompt)
+            if char_lcp <= 0:
+                continue
+            # Anchor window immediately before the string divergence point so
+            # BPE merges across the boundary match the actual prompt suffix.
+            anchor_start = max(0, char_lcp - 64)
+            curr_window = formatted_prompt[anchor_start:]
+            next_window = rendered[anchor_start : min(len(rendered), char_lcp + 64)]
+            curr_toks = [int(t) for t in tokenize_text(curr_window)]
+            next_toks = [int(t) for t in tokenize_text(next_window)]
+            if not curr_toks or not next_toks:
+                continue
+            div = common_prefix_length(next_toks, curr_toks)
+            tail_drop = len(curr_toks) - div
+            if tail_drop <= 0:
+                continue
+            # Walk backward from the end of tok_list and curr_toks to verify alignment
+            # without failing if anchor_start crossed an expanded media placeholder.
+            suffix_match = 0
+            max_cmp = min(len(curr_toks), n)
+            while suffix_match < max_cmp and (
+                tok_list[n - 1 - suffix_match] == curr_toks[len(curr_toks) - 1 - suffix_match]
+            ):
+                suffix_match += 1
+            if suffix_match < tail_drop + 1:
+                continue
+            pos = n - tail_drop - 1
+            if floor < pos < n - 1:
+                positions.add(pos)
+        except Exception as exc:  # noqa: BLE001 - cache hint must never fail requests
+            logger.debug("next-turn multimodal checkpoint probe skipped: %s", exc)
+            continue
+
+    return sorted(positions)

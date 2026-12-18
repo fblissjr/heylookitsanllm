@@ -411,6 +411,32 @@ def trim_visual_padding(inputs):
         ids = inputs.get(positions)
         val = inputs.get(values)
         if (
+            isinstance(ids, list)
+            and isinstance(val, list)
+            and len(ids) == len(val)
+            and ids
+        ):
+            new_vals = list(val)
+            new_ids = list(ids)
+            changed = False
+            for idx, (v_i, p_i) in enumerate(zip(val, ids)):
+                if (
+                    isinstance(p_i, mx.array)
+                    and isinstance(v_i, mx.array)
+                    and p_i.ndim in (2, 3)
+                    and v_i.ndim == p_i.ndim
+                    and v_i.shape[-2] == p_i.shape[-2]
+                ):
+                    n_i = int(mx.sum(mx.all(p_i != -1, axis=-1), axis=-1).max().item())
+                    if 0 < n_i < p_i.shape[-2]:
+                        new_vals[idx] = v_i[..., :n_i, :]
+                        new_ids[idx] = p_i[..., :n_i, :]
+                        changed = True
+            if changed:
+                inputs[values] = new_vals
+                inputs[positions] = new_ids
+            continue
+        if (
             not isinstance(ids, mx.array)
             or not isinstance(val, mx.array)
             or ids.ndim not in (3, 4)

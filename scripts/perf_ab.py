@@ -117,6 +117,13 @@ WORKLOADS = {
     "vision": {"words": 40, "gen": 64, "image": "fresh"},
     "vision_repeat": {"words": 40, "gen": 64, "image": "repeat"},
     "vision_followup": {"words": 40, "gen": 64, "image": "fresh", "followup": 60},
+    "vision_multi_aspect": {
+        "words": 40,
+        "gen": 64,
+        "image": "fresh",
+        "followup": 60,
+        "followup_image": "portrait",
+    },
 }
 
 # metric -> True when higher is better. Per-request metrics are read off each
@@ -142,6 +149,10 @@ SPEC_INFO_METRICS = (
     "followup_spec_draft_accept_rate",
     "spec_tokens_per_round",
     "followup_spec_tokens_per_round",
+    "spec_rounds_per_s",
+    "followup_spec_rounds_per_s",
+    "spec_hit_cap_rate",
+    "followup_spec_hit_cap_rate",
 )
 
 
@@ -335,7 +346,7 @@ def _resolve_config(model_id: str, overrides: dict) -> tuple[str, dict]:
     sys.exit(f"{model_id}: not served (heylook.toml + discovery)")
 
 
-def _image_url(variant: int = 0) -> str:
+def _image_url(variant: int = 0, *, size: tuple[int, int] = (768, 768)) -> str:
     """A synthetic picture; each ``variant`` differs in its pixels, so a
     content-keyed vision feature cache never matches two variants."""
     import base64
@@ -343,9 +354,12 @@ def _image_url(variant: int = 0) -> str:
 
     from PIL import Image, ImageDraw
 
+    w, h = size
     bg = (30, 120, 200) if variant == 0 else (variant % 251, variant // 251 % 251, 77)
-    im = Image.new("RGB", (768, 768), bg)
-    ImageDraw.Draw(im).ellipse((200, 200, 560, 560), fill=(240, 60, 40))
+    im = Image.new("RGB", (w, h), bg)
+    ImageDraw.Draw(im).ellipse(
+        (w // 4, h // 4, (3 * w) // 4, (3 * h) // 4), fill=(240, 60, 40)
+    )
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -379,9 +393,12 @@ def _timed(provider, request) -> dict:
     t0 = time.perf_counter()
     first = last = None
     n, prompt_tokens, cached, text = 0, None, None, ""
+    cache_outcome = cache_cause = None
+    vision_cached_images = vision_total_images = None
     thinking_chars = 0
     finish_reason = None
     spec_accepted = spec_drafted = spec_emitted = spec_rounds = None
+    spec_block_size = spec_tpr_reported = spec_rps_reported = spec_hit_cap = None
     spec_accept_hist = None
     for chunk in provider.create_chat_completion(request):
         now = time.perf_counter()
@@ -407,12 +424,20 @@ def _timed(provider, request) -> dict:
         prompt_tokens = chunk.prompt_tokens or prompt_tokens
         if getattr(chunk, "cache", None) is not None:
             cached = chunk.cache.cached_tokens
+            cache_outcome = getattr(chunk.cache, "outcome", None)
+            cache_cause = getattr(chunk.cache, "cause", None)
+            vision_cached_images = getattr(chunk.cache, "vision_cached_images", None)
+            vision_total_images = getattr(chunk.cache, "vision_total_images", None)
         spec = getattr(chunk, "spec", None)
         if spec is not None:
             spec_accepted = getattr(spec, "accepted", None)
             spec_drafted = getattr(spec, "drafted", None)
             spec_emitted = getattr(spec, "emitted", None)
             spec_rounds = getattr(spec, "rounds", None)
+            spec_block_size = getattr(spec, "block_size", None)
+            spec_tpr_reported = getattr(spec, "tokens_per_round", None)
+            spec_rps_reported = getattr(spec, "rounds_per_second", None)
+            spec_hit_cap = getattr(spec, "hit_cap_rate", None)
             raw_hist = getattr(spec, "accept_hist", None)
             if raw_hist:
                 pairs = raw_hist.items() if isinstance(raw_hist, dict) else raw_hist
@@ -427,19 +452,37 @@ def _timed(provider, request) -> dict:
         if spec_drafted and spec_accepted is not None
         else None
     )
-    spec_tpr = (
-        round(spec_emitted / spec_rounds, 3)
-        if spec_rounds and spec_emitted is not None
-        else None
+    if spec_tpr_reported is not None:
+        spec_tpr = round(float(spec_tpr_reported), 3)
+    elif spec_rounds and spec_accepted is not None:
+        spec_tpr = round((spec_accepted + spec_rounds) / spec_rounds, 3)
+    elif spec_rounds and spec_emitted is not None:
+        spec_tpr = round(spec_emitted / spec_rounds, 3)
+    else:
+        spec_tpr = None
+    if spec_rps_reported is not None:
+        spec_rps = round(float(spec_rps_reported), 2)
+    elif spec_rounds and first is not None and last is not None and last > first:
+        spec_rps = round(spec_rounds / (last - first), 2)
+    else:
+        spec_rps = None
+    spec_hit_cap_rate = (
+        round(float(spec_hit_cap), 4) if spec_hit_cap is not None else None
     )
     return {"ttft_s": round(first - t0, 4) if first else None,
             "decode_tps": round((n - 1) / (last - first), 2) if n > 1 and last > first else None,
             "gen_tokens": n, "prompt_tokens": prompt_tokens, "cached_tokens": cached,
+            "cache_outcome": cache_outcome, "cache_cause": cache_cause,
+            "vision_cached_images": vision_cached_images,
+            "vision_total_images": vision_total_images,
             "spec_accepted": spec_accepted, "spec_drafted": spec_drafted,
             "spec_emitted": spec_emitted, "spec_rounds": spec_rounds,
+            "spec_block_size": spec_block_size,
             "spec_accept_rate": spec_rate,
             "spec_draft_accept_rate": spec_draft_rate,
             "spec_tokens_per_round": spec_tpr,
+            "spec_rounds_per_s": spec_rps,
+            "spec_hit_cap_rate": spec_hit_cap_rate,
             "spec_accept_hist": spec_accept_hist,
             "thinking_chars": thinking_chars,
             "reply_chars": len(text),
@@ -460,6 +503,10 @@ def _format_progress_line(row: dict) -> str:
         parts.append(f"finish={row['finish_reason']}")
     if row.get("spec_tokens_per_round") is not None:
         parts.append(f"tpr={row['spec_tokens_per_round']}")
+    if row.get("spec_rounds_per_s") is not None:
+        parts.append(f"rps={row['spec_rounds_per_s']}")
+    if row.get("spec_hit_cap_rate") is not None:
+        parts.append(f"cap={row['spec_hit_cap_rate']:.0%}")
     if row.get("followup_ttft_s") is not None or row.get("followup_decode_tps") is not None:
         parts.append(
             f"fu={row.get('followup_ttft_s')}s/{row.get('followup_decode_tps')}tok/s"
@@ -549,8 +596,14 @@ def worker(args) -> None:
                 lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
             )
             if spec.get("followup"):
+                fu_content: object = _prompt(0, spec["followup"])
+                if spec.get("followup_image") == "portrait":
+                    fu_content = [
+                        {"type": "image_url", "image_url": {"url": _image_url(nonce + 997, size=(448, 672))}},
+                        {"type": "text", "text": fu_content},
+                    ]
                 messages += [{"role": "assistant", "content": row["reply"]},
-                             {"role": "user", "content": _prompt(0, spec["followup"])}]
+                             {"role": "user", "content": fu_content}]
                 sampler.phase = f"{name}:{rep}:followup"
                 fu = on_worker(
                     lambda: _timed(provider, _request(args.model, messages, gen_cap, nonce, sampling))
@@ -558,13 +611,20 @@ def worker(args) -> None:
                 row.update(followup_ttft_s=fu["ttft_s"], followup_decode_tps=fu["decode_tps"],
                            followup_cached=fu["cached_tokens"],
                            followup_prompt_tokens=fu["prompt_tokens"],
+                           followup_cache_outcome=fu["cache_outcome"],
+                           followup_cache_cause=fu["cache_cause"],
+                           followup_vision_cached_images=fu["vision_cached_images"],
+                           followup_vision_total_images=fu["vision_total_images"],
                            followup_spec_accepted=fu["spec_accepted"],
                            followup_spec_drafted=fu["spec_drafted"],
                            followup_spec_emitted=fu["spec_emitted"],
                            followup_spec_rounds=fu["spec_rounds"],
+                           followup_spec_block_size=fu["spec_block_size"],
                            followup_spec_accept_rate=fu["spec_accept_rate"],
                            followup_spec_draft_accept_rate=fu["spec_draft_accept_rate"],
                            followup_spec_tokens_per_round=fu["spec_tokens_per_round"],
+                           followup_spec_rounds_per_s=fu["spec_rounds_per_s"],
+                           followup_spec_hit_cap_rate=fu["spec_hit_cap_rate"],
                            followup_spec_accept_hist=fu["spec_accept_hist"],
                            followup_thinking_chars=fu["thinking_chars"],
                            followup_reply_chars=fu["reply_chars"],

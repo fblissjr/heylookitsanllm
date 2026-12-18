@@ -58,20 +58,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _inproc import NEAR_TIE_MARGIN, resolve_config  # noqa: E402  (one bf16 quantum; see there)
 
 
-def _image(variant: int) -> str:
+def _image(variant: int, *, size: tuple[int, int] = (448, 448)) -> str:
     """A small synthetic picture as a data URI. Two variants that differ enough
     that any model reading the pixels must describe them differently."""
     from PIL import Image, ImageDraw
 
+    w, h = size
     if variant == 0:
-        im = Image.new("RGB", (448, 448), (30, 120, 200))
+        im = Image.new("RGB", (w, h), (30, 120, 200))
         d = ImageDraw.Draw(im)
-        d.ellipse((120, 120, 330, 330), fill=(240, 60, 40))
-        d.rectangle((20, 380, 430, 430), fill=(40, 180, 70))
+        d.ellipse((w // 4, h // 4, (3 * w) // 4, (3 * h) // 4), fill=(240, 60, 40))
+        d.rectangle((w // 20, int(h * 0.85), w - w // 20, int(h * 0.96)), fill=(40, 180, 70))
     else:
-        im = Image.new("RGB", (448, 448), (250, 220, 40))
+        im = Image.new("RGB", (w, h), (250, 220, 40))
         d = ImageDraw.Draw(im)
-        d.polygon([(224, 60), (400, 380), (48, 380)], fill=(20, 20, 20))
+        d.polygon([(w // 2, h // 8), (int(w * 0.9), int(h * 0.85)), (int(w * 0.1), int(h * 0.85))], fill=(20, 20, 20))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -104,6 +105,14 @@ def _request(model_id: str, content, max_tokens: int):
 def _vision_content(variant: int):
     return [{"type": "image_url", "image_url": {"url": _image(variant)}},
             {"type": "text", "text": "Describe this picture in detail: every shape, its colour, its position, and the background. Write at least six sentences."}]
+
+
+def _multi_aspect_vision_content():
+    return [
+        {"type": "image_url", "image_url": {"url": _image(0, size=(384, 256))}},
+        {"type": "image_url", "image_url": {"url": _image(1, size=(320, 512))}},
+        {"type": "text", "text": "Compare these two pictures: name the dominant colour and shape in the first image and in the second image."},
+    ]
 
 
 def _top1_and_margin(logits) -> tuple[int, float]:
@@ -215,8 +224,9 @@ def _run(args) -> dict:
         and this probe said MATCH."""
         from mlx_vlm.prompt_utils import apply_chat_template
         text = next(p["text"] for p in content if p["type"] == "text")
+        n_imgs = sum(1 for p in content if p.get("type") == "image_url")
         return apply_chat_template(provider.processor, provider.model.config, text,
-                                   num_images=1, enable_thinking=False)
+                                   num_images=n_imgs, enable_thinking=False)
 
     mp.vlm_prepare_inputs = recording_prepare
     install_margin_recorder(lm, heylook_calls, recording_active)
@@ -315,8 +325,24 @@ def _run(args) -> dict:
         row["equals_cold_run"] = ours_c == ours_b
         rows.append(row)
 
+        # Mixed aspect-ratio multi-image request (exercises ragged Gemma 4 lists,
+        # per-image hashing, and non-uniform visual grid handling).
+        multi_content = _multi_aspect_vision_content()
+        ours_m, margins_m = heylook(multi_content)
+        theirs_m, lps_m = upstream()
+        rows.append(
+            compare(
+                "multi-image mixed aspect ratios",
+                ours_m,
+                theirs_m,
+                lps_m,
+                multi_content,
+                our_margins=margins_m,
+            )
+        )
+
     control_ok = ours_a != ours_b
-    warm = rows[-1]
+    warm = rows[2]
     return {"model": args.model, "tokens": args.tokens, "prefill_step_size": args.step,
             "negative_control_images_differ": control_ok, "cases": rows,
             "ok": control_ok and warm["feature_cache_hit"] and warm["equals_cold_run"]

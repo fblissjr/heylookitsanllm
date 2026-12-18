@@ -55,6 +55,8 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--max-tokens", type=int, default=48)
 ap.add_argument("--config", default="{}",
                 help="in-process only: JSON merged into the model's config (a variant, or a moved model_path)")
+ap.add_argument("--vision", action="store_true",
+                help="run a multi-turn text->image->followup->second-aspect-image cache chain")
 ap.add_argument("--out", default="data/chain_probe",
                 help="directory for the JSON record (gitignored by default)")
 a = ap.parse_args()
@@ -167,8 +169,49 @@ def run_hop(label, msgs, prime):
     return hop, reply
 
 
-questions = ["Name one planet.", "How far is it from the sun, roughly?",
-             "What is its largest moon?", "Is that moon larger than ours?"]
+def _synthetic_image_url(variant: int, size: tuple[int, int]) -> str:
+    import base64
+    import io
+    from PIL import Image, ImageDraw
+
+    w, h = size
+    bg = (30, 120, 200) if variant == 0 else (240, 210, 40)
+    im = Image.new("RGB", (w, h), bg)
+    draw = ImageDraw.Draw(im)
+    if variant == 0:
+        draw.ellipse((w // 4, h // 4, (3 * w) // 4, (3 * h) // 4), fill=(240, 60, 40))
+    else:
+        draw.rectangle((w // 5, h // 5, (4 * w) // 5, (4 * h) // 5), fill=(20, 20, 20))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _build_turns():
+    if not a.vision:
+        return [
+            "Name one planet.",
+            "How far is it from the sun, roughly?",
+            "What is its largest moon?",
+            "Is that moon larger than ours?",
+        ], "Name its closest neighbour planet."
+    img_landscape = _synthetic_image_url(0, (384, 256))
+    img_portrait = _synthetic_image_url(1, (320, 512))
+    return [
+        "We are going to inspect two images. Reply with READY.",
+        [
+            {"type": "image_url", "image_url": {"url": img_landscape}},
+            {"type": "text", "text": "Name the shape and colours in this first image."},
+        ],
+        "What colour is the background of that first image?",
+        [
+            {"type": "image_url", "image_url": {"url": img_portrait}},
+            {"type": "text", "text": "Compare this second image with the first one."},
+        ],
+    ], "Summarize the first image in five words."
+
+
+questions, edit_question = _build_turns()
 hops, convo, prev = [], [], None
 try:
     for i, q in enumerate(questions):
@@ -178,8 +221,9 @@ try:
         prev = msgs
         convo = msgs + [{"role": "assistant", "content": fresh}]
 
-    # edit hop: rewrite the second user turn, keep the first exchange
-    edited = convo[:2] + [{"role": "user", "content": "Name its closest neighbour planet."}]
+    # edit hop: rewrite the third user turn (or second in text mode), keep earlier history
+    cut = 4 if a.vision and len(convo) >= 4 else 2
+    edited = convo[:cut] + [{"role": "user", "content": edit_question}]
     hop, _ = run_hop("edit", edited, prev)
     hops.append(hop)
 finally:

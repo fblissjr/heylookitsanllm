@@ -42,10 +42,10 @@ APC_CHECKPOINT_CAPTURES = 3
 # number on both (its checkpoint_entries), so at the spike's setting every
 # request evicted the last conversation's states and a new chat never found
 # its system prompt. The store's byte budget (APC_MEMORY_SHARE) also bounds
-# it. Under APC_MEMORY_SHARE = 0.25 on 31B, 16 entries bound at roughly half
-# the byte budget (~4 conversations); 32 keeps ~8+ conversations and multiple
-# system prompts warm while still bounded by APC_MEMORY_SHARE and live headroom.
-APC_CHECKPOINT_ENTRIES = 32
+# it. 64 entries keep multi-image conversations (4-10 checkpoints/turn) and
+# pinned system/reference-image prefixes warm while still bounded by
+# APC_MEMORY_SHARE and live Metal headroom.
+APC_CHECKPOINT_ENTRIES = 64
 # Coarse interior checkpoints so long user_only prompts or shared user-side
 # preambles (without a system boundary) hit on the second request instead of
 # waiting for the third. Power-of-2 stride doubling keeps interior points
@@ -405,22 +405,25 @@ def _tenant_scoped_hash(tenant: Optional[str], payload_hash: int = 0) -> int:
 
 
 def _tensor_content_hash(t: Any) -> int:
-    """Lossless content hash of a tensor: shape + dtype + exact bytes."""
+    """Lossless content hash of a tensor: canonical shape + NumPy dtype + exact bytes.
+
+    Normalizes ``mx.array`` and ``np.ndarray`` identically (via ``raw.dtype.str``)
+    so a single stacked image tensor and an item inside a ragged list of NumPy
+    arrays hash to the exact same 64-bit digest.
+    """
     import numpy as np
 
-    dtype = str(getattr(t, "dtype", ""))
-    shape = tuple(getattr(t, "shape", ()))
     if isinstance(t, mx.array):
         mx.eval(t)
         try:
-            raw = np.asarray(t)
+            raw = np.ascontiguousarray(np.asarray(t))
         except Exception:
-            raw = np.asarray(t.astype(mx.float32))
+            raw = np.ascontiguousarray(np.asarray(t.astype(mx.float32)))
     else:
-        raw = np.ascontiguousarray(t)
+        raw = np.ascontiguousarray(np.asarray(t))
     h = hashlib.sha256()
-    h.update(repr(shape).encode("utf-8"))
-    h.update(dtype.encode("utf-8"))
+    h.update(repr(tuple(raw.shape)).encode("utf-8"))
+    h.update(raw.dtype.str.encode("utf-8"))
     h.update(raw.tobytes())
     return int.from_bytes(h.digest()[:8], "little", signed=True)
 
@@ -675,9 +678,37 @@ def _extract_per_image_hashes(
         )
         hashes = []
         for idx, pv_i in enumerate(pixel_values):
+            pos_i = pos_list[idx] if pos_list is not None else None
+            # Squeeze redundant leading batch-1 axis so Layout 2 matches Layout 3 slices.
+            if getattr(pv_i, "ndim", 0) == 4 and int(pv_i.shape[0]) == 1:
+                pv_i = pv_i[0]
+            if pos_i is not None:
+                if getattr(pv_i, "ndim", 0) == 3 and int(pv_i.shape[0]) == 1:
+                    pv_i = pv_i[0]
+                if getattr(pos_i, "ndim", 0) == 3 and int(pos_i.shape[0]) == 1:
+                    pos_i = pos_i[0]
+                if (
+                    getattr(pv_i, "ndim", 0) == 2
+                    and getattr(pos_i, "ndim", 0) == 2
+                    and int(pos_i.shape[0]) == int(pv_i.shape[0])
+                ):
+                    import numpy as np
+
+                    pos_arr = (
+                        np.asarray(pos_i)
+                        if not isinstance(pos_i, mx.array)
+                        else None
+                    )
+                    if pos_arr is not None:
+                        valid = int(np.sum(np.all(pos_arr != -1, axis=-1)))
+                    else:
+                        valid = int(mx.sum(mx.all(pos_i != -1, axis=-1)).item())
+                    if 0 < valid < int(pos_i.shape[0]):
+                        pv_i = pv_i[:valid, :]
+                        pos_i = pos_i[:valid, :]
             h_i = hash_image_payload(pixel_values=pv_i)
-            if pos_list is not None and pos_list[idx] is not None:
-                h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_list[idx]))
+            if pos_i is not None:
+                h_i = _fold_media_salt(h_i, hash_image_payload(pixel_values=pos_i))
             hashes.append(h_i)
         return tuple(hashes)
 
@@ -947,11 +978,12 @@ def build_prefix_media_salt(
     )
 
 
-def apc_memory_pressure(apc_manager) -> Optional[str]:
+def apc_memory_pressure(apc_manager, *, consume: bool = True) -> Optional[str]:
     """Why this model's prefix cache is holding back for memory, or None.
 
     Reads ``memory_evictions`` since the last request plus current Metal
-    headroom against ``memory_reserve_bytes``. Never raises.
+    headroom against ``memory_reserve_bytes``. Pass ``consume=False`` on a
+    cache hit so prior evictions stay visible to the next miss. Never raises.
     """
     try:
         count = int(apc_manager.stats_snapshot().get("memory_evictions") or 0)
@@ -961,7 +993,8 @@ def apc_memory_pressure(apc_manager) -> Optional[str]:
         seen = int(getattr(apc_manager, "_heylook_evictions_seen", 0) or 0)
         if seen > count:
             seen = 0
-        setattr(apc_manager, "_heylook_evictions_seen", count)
+        if consume:
+            setattr(apc_manager, "_heylook_evictions_seen", count)
         headroom_fn = getattr(apc_manager, "memory_headroom_bytes", None)
         if not callable(headroom_fn):
             headroom_fn = getattr(apc_manager, "_memory_headroom", None)
@@ -978,45 +1011,188 @@ def apc_memory_pressure(apc_manager) -> Optional[str]:
     return None
 
 
-def cache_report(prompt_tokens: int, cached_tokens: Optional[int], *,
-                 cold: bool = False, has_media: bool = False,
-                 memory: Optional[str] = None,
-                 vision_cached_images: Optional[int] = None,
-                 vision_total_images: Optional[int] = None) -> Optional[CacheReport]:
+def cache_report(
+    prompt_tokens: int,
+    cached_tokens: Optional[int],
+    *,
+    cold: bool = False,
+    has_media: bool = False,
+    memory: Optional[str] = None,
+    vision_cached_images: Optional[int] = None,
+    vision_total_images: Optional[int] = None,
+    vision_feature_hits: Optional[int] = None,
+    vision_prefix_skipped: Optional[int] = None,
+    miss_reason: Optional[str] = None,
+    best_rejected_len: int = 0,
+    best_rejected_reason: Optional[str] = None,
+) -> Optional[CacheReport]:
     """The request's CacheReport from APC's cached count (whole-prompt
     normalized like every engine). None when APC reported nothing.
 
     A miss says why when the engine can know: ``memory`` (APC is holding
     back for lack of memory headroom, :func:`apc_memory_pressure`; it wins,
     because it is also why the cache is cold or has lost the matching
-    prefix), ``cold`` (the model's prefix
-    cache held nothing when the request started), or ``new_image_set`` (the
-    request carries images and no stored prefix matched before or including
-    those images)."""
+    prefix), ``cold`` (the model's prefix cache held nothing when the request
+    started), granular store diagnostics (``bos_mismatch``, ``rank_evicted``,
+    ``rotating_min_match_len``, ``recurrent_no_exact_match``,
+    ``boundary_rejected``, ``prompt_too_short``, ``salt_mismatch``,
+    ``no_common_prefix``), or ``new_image_set`` (media salt mismatch or
+    legacy media miss with no store diagnostic)."""
     if cached_tokens is None:
         return None
     cached = max(0, min(int(cached_tokens), prompt_tokens))
-    vis_kw = (
-        {"vision_cached_images": vision_cached_images, "vision_total_images": vision_total_images}
-        if vision_total_images is not None
-        else {}
-    )
+    vis_kw: dict[str, Any] = {}
+    if vision_total_images is not None:
+        vis_kw["vision_cached_images"] = vision_cached_images
+        vis_kw["vision_total_images"] = vision_total_images
+        if vision_feature_hits is not None:
+            vis_kw["vision_feature_hits"] = vision_feature_hits
+        if vision_prefix_skipped is not None:
+            vis_kw["vision_prefix_skipped"] = vision_prefix_skipped
     if cached:
-        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=cached, outcome="reused", **vis_kw)
+        reason = None
+        if best_rejected_len > cached and best_rejected_reason:
+            reason = (
+                f"stopped at {cached} tokens (longer {best_rejected_len}-token prefix "
+                f"skipped: {best_rejected_reason})"
+            )
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached,
+            outcome="reused",
+            reason=reason,
+            **vis_kw,
+        )
     if memory:
-        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                           cause="memory", reason=memory, **vis_kw)
-    if cold:
-        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                           cause="cold", reason="this model's prefix cache was empty", **vis_kw)
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="memory",
+            reason=memory,
+            **vis_kw,
+        )
+    if cold or miss_reason == "empty":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="cold",
+            reason="this model's prefix cache was empty",
+            **vis_kw,
+        )
+    if miss_reason == "rank_evicted":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="rank_evicted",
+            reason="pipeline worker rank evicted the matching prefix snapshot",
+            **vis_kw,
+        )
+    if miss_reason == "bos_mismatch":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="bos_mismatch",
+            reason="leading BOS token differed from stored prefix entries",
+            **vis_kw,
+        )
+    if miss_reason == "prompt_too_short":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="prompt_too_short",
+            reason="prompt is too short for prefix reuse",
+            **vis_kw,
+        )
+    if miss_reason == "rotating_min_match_len":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="rotating_min_match_len",
+            reason=(
+                f"shared prefix ({best_rejected_len} tokens) is shorter than "
+                "the rotating window reuse floor"
+            ),
+            **vis_kw,
+        )
+    if miss_reason == "recurrent_no_exact_match":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="recurrent_no_exact_match",
+            reason=(
+                "recurrent cache layers require an exact checkpoint match "
+                f"(longest shared prefix was {best_rejected_len} tokens)"
+            ),
+            **vis_kw,
+        )
+    if miss_reason == "boundary_rejected":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="boundary_rejected",
+            reason=(
+                f"shared prefix ({best_rejected_len} tokens) fell inside a media "
+                "span or disallowed suffix boundary"
+            ),
+            **vis_kw,
+        )
+    if miss_reason == "salt_mismatch":
+        if has_media:
+            return CacheReport(
+                prompt_tokens=prompt_tokens,
+                cached_tokens=0,
+                outcome="miss",
+                cause="new_image_set",
+                reason=(
+                    "no stored prefix matched before or including this "
+                    "request's media salt"
+                ),
+                **vis_kw,
+            )
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="salt_mismatch",
+            reason="stored prefix cache salt did not match this request",
+            **vis_kw,
+        )
+    if miss_reason == "no_common_prefix":
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="no_common_prefix",
+            reason="no stored prefix shared leading tokens with this prompt",
+            **vis_kw,
+        )
     if has_media:
-        return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                           cause="new_image_set",
-                           reason=("no stored prefix matched before or including this "
-                                   "request's images"),
-                           **vis_kw)
-    return CacheReport(prompt_tokens=prompt_tokens, cached_tokens=0, outcome="miss",
-                       reason="no stored prefix matched this prompt", **vis_kw)
+        return CacheReport(
+            prompt_tokens=prompt_tokens,
+            cached_tokens=0,
+            outcome="miss",
+            cause="new_image_set",
+            reason=(
+                "no stored prefix matched before or including this "
+                "request's images"
+            ),
+            **vis_kw,
+        )
+    return CacheReport(
+        prompt_tokens=prompt_tokens,
+        cached_tokens=0,
+        outcome="miss",
+        reason="no stored prefix matched this prompt",
+        **vis_kw,
+    )
 
 
 def drafting_blocker_info(

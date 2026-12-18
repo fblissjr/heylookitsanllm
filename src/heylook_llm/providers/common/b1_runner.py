@@ -28,7 +28,6 @@ from .speculative_session import (
 )
 
 _DEFAULT_PREFILL_STEP_SIZE = 1024
-_DEFAULT_CHECKPOINT_ENTRIES = 32
 _INTERIOR_STRIDE_TOKENS = 1024
 _INTERIOR_MAX_CAPTURES = 4
 
@@ -147,8 +146,10 @@ def get_or_create_b1_cache(apc_manager: Any) -> Optional[PrefixCacheStore]:
         return apc_manager
     store = getattr(apc_manager, "_heylook_b1_cache", None)
     if store is None:
+        from . import vlm_engine as _ve
+
         max_entries = int(
-            getattr(apc_manager, "checkpoint_entries", 0) or _DEFAULT_CHECKPOINT_ENTRIES
+            getattr(apc_manager, "checkpoint_entries", 0) or _ve.APC_CHECKPOINT_ENTRIES
         )
         store = PrefixCacheStore(
             memory_max_bytes=int(getattr(apc_manager, "memory_max_bytes", 0) or 0),
@@ -694,13 +695,22 @@ def generate_b1(
     per_video_keys = clean_embed_extras.pop("_per_video_keys", None)
     vision_cached_images: Optional[int] = None
     vision_total_images: Optional[int] = None
+    vision_feature_hits: Optional[int] = None
+    vision_prefix_skipped: Optional[int] = None
     aborted = False
     finish = None
     generated = 0
     accepted = 0
     drafted = 0
     spec_rounds = 0
+    spec_block_size: Optional[int] = None
+    spec_round_emitted = 0
+    spec_full_rounds = 0
+    spec_hit_cap_rounds = 0
     accept_hist: dict[int, int] = {}
+    lookup_miss_reason: Optional[str] = None
+    lookup_best_rej_len = 0
+    lookup_best_rej_reason: Optional[str] = None
     prompt_cache: list[Any] = []
     cache_tokens = list(prompt_list)
     cache_aligned = True
@@ -801,19 +811,16 @@ def generate_b1(
                         if (has_media and salt_plan.spans)
                         else (raw_media_count if (has_media and raw_media_count > 0) else None)
                     )
-                    memory = (
-                        _ve.apc_memory_pressure(apc_manager)
-                        if apc_manager is not None
-                        else None
-                    )
                     cache_rep = _ve.cache_report(
                         n,
                         n,
                         cold=False,
                         has_media=has_media,
-                        memory=memory,
+                        memory=None,
                         vision_cached_images=vis_total,
                         vision_total_images=vis_total,
+                        vision_feature_hits=0 if vis_total is not None else None,
+                        vision_prefix_skipped=vis_total,
                     )
                     yield GenerationChunk(
                         text="",
@@ -848,8 +855,21 @@ def generate_b1(
                     restored_rd = lookup_res.rope_deltas
                     restored_drafter_layers = lookup_res.drafter_layers
                     restored_drafter_last_hidden = lookup_res.drafter_last_hidden
+                    lookup_best_rej_len = int(
+                        getattr(lookup_res, "best_rejected_len", 0) or 0
+                    )
+                    lookup_best_rej_reason = getattr(
+                        lookup_res, "best_rejected_reason", None
+                    )
                 else:
                     cached = 0
+                    lookup_miss_reason = getattr(lookup_res, "miss_reason", None)
+                    lookup_best_rej_len = int(
+                        getattr(lookup_res, "best_rejected_len", 0) or 0
+                    )
+                    lookup_best_rej_reason = getattr(
+                        lookup_res, "best_rejected_reason", None
+                    )
             if not prompt_cache:
                 prompt_cache = _make_model_cache(lm)
                 if use_buf_rot:
@@ -898,6 +918,9 @@ def generate_b1(
                     "video_position_ids",
                     "pixel_values_videos",
                     "mm_token_type_ids",
+                    "token_type_ids",
+                    "num_soft_tokens_per_image",
+                    "num_frames_per_video",
                 }
                 and set(clean_embed_extras) <= {"vision_cache", "_image_key", "_video_key"}
             )
@@ -912,7 +935,7 @@ def generate_b1(
                     "mm_token_type_ids",
                     "second_per_grid_ts",
                 }
-                and set(clean_embed_extras) <= {"vision_cache", "_image_key"}
+                and set(clean_embed_extras) <= {"vision_cache", "_image_key", "_video_key"}
             )
             used_media_suffix_only = False
             if can_suffix_embed or non_rope_media_suffix_only:
@@ -959,11 +982,14 @@ def generate_b1(
                 if vis_total > 0:
                     vision_cached_images = vis_total
                     vision_total_images = vis_total
+                    vision_feature_hits = 0
+                    vision_prefix_skipped = vis_total
 
             if suffix_embeds is None:
                 vis_cache = clean_embed_extras.get("vision_cache")
                 has_pv_img = raw_inputs.get("pixel_values") is not None
                 has_pv_vid = raw_inputs.get("pixel_values_videos") is not None
+                vis_hits_before: Optional[int] = None
                 if (
                     (has_pv_img or has_pv_vid)
                     and vis_cache is not None
@@ -1010,6 +1036,7 @@ def generate_b1(
                                 for h in vid_hashes
                             )
                     if resolved_img_keys or resolved_vid_keys:
+                        vis_breakdown: dict[str, int] = {}
                         assembled_vis, vis_hits, vis_total = (
                             prepare_per_image_vision_features(
                                 model,
@@ -1020,11 +1047,18 @@ def generate_b1(
                                 cached_prefix_len=cached,
                                 image_spans=img_spans,
                                 video_spans=vid_spans,
+                                breakdown=vis_breakdown,
                             )
                         )
                         if assembled_vis is not None:
                             clean_embed_extras["cached_image_features"] = assembled_vis
                             vision_cached_images = vis_hits
+                            vision_total_images = vis_total
+                            vision_feature_hits = vis_breakdown.get("feature_hits", vis_hits)
+                            vision_prefix_skipped = vis_breakdown.get("prefix_skipped", 0)
+                        elif vis_total > 0 and callable(getattr(vis_cache, "stats", None)):
+                            # Fallback VLM where model.get_input_embeddings queries vision_cache itself.
+                            vis_hits_before = int(vis_cache.stats().get("hits", 0))
                             vision_total_images = vis_total
 
                 embed = model.get_input_embeddings(
@@ -1034,6 +1068,20 @@ def generate_b1(
                     **data,
                     **clean_embed_extras,
                 )
+                if (
+                    vis_hits_before is not None
+                    and vis_cache is not None
+                    and vision_total_images is not None
+                ):
+                    delta = int(vis_cache.stats().get("hits", 0)) - vis_hits_before
+                    if delta > 0:
+                        vision_cached_images = vision_total_images
+                        vision_feature_hits = vision_total_images
+                        vision_prefix_skipped = 0
+                    else:
+                        vision_cached_images = 0
+                        vision_feature_hits = 0
+                        vision_prefix_skipped = 0
                 gen_kwargs = {
                     **data,
                     **{k: v for k, v in embed.to_dict().items() if v is not None},
@@ -1202,7 +1250,7 @@ def generate_b1(
                     )
                     snapped_stops.add(stop_pos)
                 else:
-                    mx.async_eval([c.state for c in prompt_cache])
+                    mx.async_eval([c.state for c in prompt_cache], *_prefiller_eval_extras())
                 pos = stop_pos
                 prefill_pos = pos
                 if report_progress is not None:
@@ -1341,13 +1389,14 @@ def generate_b1(
                 cache_rep = CacheReport(
                     prompt_tokens=n,
                     cached_tokens=0,
-                    outcome="miss",
+                    outcome="ineligible",
+                    cause="layout_unsupported",
                     reason=cache_unsupported_reason,
                 )
             else:
                 memory = (
                     _ve.apc_memory_pressure(apc_manager)
-                    if apc_manager is not None
+                    if (apc_manager is not None and cached == 0)
                     else None
                 )
                 cache_rep = _ve.cache_report(
@@ -1358,6 +1407,11 @@ def generate_b1(
                     memory=memory,
                     vision_cached_images=vision_cached_images,
                     vision_total_images=vision_total_images,
+                    vision_feature_hits=vision_feature_hits,
+                    vision_prefix_skipped=vision_prefix_skipped,
+                    miss_reason=lookup_miss_reason,
+                    best_rejected_len=lookup_best_rej_len,
+                    best_rejected_reason=lookup_best_rej_reason,
                 )
 
             def _emit_chunk(
@@ -1391,6 +1445,7 @@ def generate_b1(
                     peak_memory=mx.get_peak_memory() / 1e9,
                 )
                 if drafting and ((is_last and fin is not None) or include_spec):
+                    decode_elapsed = max(now - prefill_done_at, 1e-9)
                     chunk.spec = SpecReport(
                         accepted=accepted,
                         drafted=drafted or None,
@@ -1398,6 +1453,13 @@ def generate_b1(
                         rounds=spec_rounds or None,
                         accept_hist=(
                             tuple(sorted(accept_hist.items())) if accept_hist else None
+                        ),
+                        block_size=spec_block_size,
+                        round_emitted=spec_round_emitted if spec_rounds else None,
+                        full_rounds=spec_full_rounds if spec_rounds else None,
+                        hit_cap_rounds=spec_hit_cap_rounds if spec_rounds else None,
+                        rounds_per_second=(
+                            spec_rounds / decode_elapsed if spec_rounds else None
                         ),
                     )
                 if is_first:
@@ -1535,6 +1597,7 @@ def generate_b1(
                 block_size = _resolve_draft_block_size(
                     draft[0], draft_block_size, default=5
                 )
+                spec_block_size = block_size
                 if draft[1] == "dflash":
                     assert dflash_prefiller is not None
                     spec_session = DFlashSession(
@@ -1600,8 +1663,14 @@ def generate_b1(
                         thinking_budget_criteria=active_crit,
                     )
                     accepted += step_res.accepted_count
-                    drafted += int(getattr(step_res, "drafted_count", 0) or 0)
+                    step_drafted = int(getattr(step_res, "drafted_count", 0) or 0)
+                    drafted += step_drafted
                     spec_rounds += 1
+                    spec_round_emitted += len(step_res.emitted_tokens)
+                    if block_size > 1 and step_drafted == block_size - 1:
+                        spec_full_rounds += 1
+                        if step_res.accepted_count == step_drafted:
+                            spec_hit_cap_rounds += 1
                     accept_hist[step_res.accepted_count] = (
                         accept_hist.get(step_res.accepted_count, 0) + 1
                     )

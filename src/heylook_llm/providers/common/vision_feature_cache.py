@@ -253,6 +253,29 @@ def _model_accepts_cached_image_features(model: Any) -> bool:
     return supported
 
 
+def module_compute_dtype(mod: Any, fallback: mx.Dtype = mx.bfloat16) -> mx.Dtype:
+    """Return the floating compute dtype of a (possibly quantized) MLX module.
+
+    ``QuantizedLinear`` and ``QuantizedEmbedding`` pack weights into ``mx.uint32``
+    while keeping their dequantized compute dtype on ``scales.dtype`` (usually
+    ``mx.bfloat16`` or ``mx.float16``). Reading ``weight.dtype`` directly yields
+    ``mx.uint32`` and corrupts zero-filled skipped vision slots.
+    """
+    if mod is None:
+        return fallback
+    scales = getattr(mod, "scales", None)
+    if isinstance(scales, mx.array):
+        return scales.dtype
+    weight = getattr(mod, "weight", None)
+    if isinstance(weight, mx.array) and weight.dtype in (
+        mx.float16,
+        mx.bfloat16,
+        mx.float32,
+    ):
+        return weight.dtype
+    return fallback
+
+
 def _infer_lm_hidden_size(model: Any) -> Optional[int]:
     cfg = getattr(model, "config", None)
     vision_cfg = getattr(cfg, "vision_config", None)
@@ -301,6 +324,7 @@ def prepare_per_image_vision_features(
     cached_prefix_len: int = 0,
     image_spans: Sequence[tuple[int, int]] = (),
     video_spans: Sequence[tuple[int, int]] = (),
+    breakdown: Optional[dict[str, int]] = None,
 ) -> tuple[Optional[mx.array], int, int]:
     """Assemble ``cached_image_features`` per image/video, skipping cached/prefix ViT work.
 
@@ -355,6 +379,7 @@ def prepare_per_image_vision_features(
             cached_prefix_len=cached_prefix_len,
             image_spans=image_spans if (has_qwen_img and len(image_spans) == total_images) else (),
             video_spans=video_spans if (has_qwen_vid and len(video_spans) == total_videos) else (),
+            breakdown=breakdown,
         )
 
     # Path B: Gemma 4 (per-image encode_image with optional image_position_ids; images only).
@@ -367,6 +392,7 @@ def prepare_per_image_vision_features(
             per_image_keys=per_image_keys,
             cached_prefix_len=cached_prefix_len,
             image_spans=image_spans if len(image_spans) == total_images else (),
+            breakdown=breakdown,
         )
 
     return None, 0, total
@@ -385,6 +411,7 @@ def _prepare_qwen_per_media_features(
     cached_prefix_len: int,
     image_spans: Sequence[tuple[int, int]],
     video_spans: Sequence[tuple[int, int]],
+    breakdown: Optional[dict[str, int]] = None,
 ) -> tuple[Optional[mx.array], int, int]:
     n_images = len(per_image_keys) if pixel_values is not None else 0
     n_videos = len(per_video_keys) if pixel_values_videos is not None else 0
@@ -402,14 +429,11 @@ def _prepare_qwen_per_media_features(
     if getattr(vision_cfg, "deepstack_visual_indexes", None):
         return None, 0, total
 
-    proj_weight = getattr(
-        getattr(getattr(vision_tower, "patch_embed", None), "proj", None),
-        "weight",
-        None,
-    )
-    proj_dtype = getattr(proj_weight, "dtype", None)
-    if proj_dtype is None:
+    proj_mod = getattr(getattr(vision_tower, "patch_embed", None), "proj", None)
+    proj_weight = getattr(proj_mod, "weight", None)
+    if proj_weight is None:
         return None, 0, total
+    proj_dtype = module_compute_dtype(proj_mod, fallback=mx.bfloat16)
 
     merge_size = int(
         getattr(vision_cfg, "spatial_merge_size", None)
@@ -505,7 +529,7 @@ def _prepare_qwen_per_media_features(
     results: list[Optional[mx.array]] = [None] * total
     miss_indices: list[int] = []
     skipped_indices: list[int] = []
-    hits = 0
+    feature_hits = 0
 
     for idx, (_pos, entry_key, _pv, _thw, tok_cnt, sp) in enumerate(items):
         cached_feat = vision_cache.get(entry_key)
@@ -515,7 +539,7 @@ def _prepare_qwen_per_media_features(
             and int(cached_feat.shape[0]) == tok_cnt
         ):
             results[idx] = cached_feat
-            hits += 1
+            feature_hits += 1
         elif (
             cached_prefix_len > 0
             and sp is not None
@@ -525,7 +549,6 @@ def _prepare_qwen_per_media_features(
             # Tokens for this image/video fall entirely inside the restored KV
             # prefix and are sliced off before prefill; skip the vision tower.
             skipped_indices.append(idx)
-            hits += 1
         else:
             miss_indices.append(idx)
 
@@ -553,6 +576,12 @@ def _prepare_qwen_per_media_features(
         for i in skipped_indices:
             results[i] = mx.zeros((items[i][4], hidden_dim), dtype=feat_dtype)
 
+    prefix_skipped = len(skipped_indices)
+    hits = feature_hits + prefix_skipped
+    if breakdown is not None:
+        breakdown["feature_hits"] = feature_hits
+        breakdown["prefix_skipped"] = prefix_skipped
+
     assembled = (
         results[0] if len(results) == 1 else mx.concatenate(results, axis=0)
     )
@@ -568,6 +597,7 @@ def _prepare_gemma4_per_image_features(
     per_image_keys: Sequence[str],
     cached_prefix_len: int,
     image_spans: Sequence[tuple[int, int]],
+    breakdown: Optional[dict[str, int]] = None,
 ) -> tuple[Optional[mx.array], int, int]:
     total = len(per_image_keys)
     is_list = isinstance(pixel_values, (list, tuple))
@@ -591,12 +621,12 @@ def _prepare_gemma4_per_image_features(
 
     hidden_dim_hint = _infer_lm_hidden_size(model)
     lm = getattr(model, "language_model", None)
-    emb_weight = getattr(getattr(getattr(lm, "model", None), "embed_tokens", None), "weight", None)
-    default_dtype = getattr(emb_weight, "dtype", mx.bfloat16)
+    emb_mod = getattr(getattr(lm, "model", None), "embed_tokens", None)
+    default_dtype = module_compute_dtype(emb_mod, fallback=mx.bfloat16)
 
     results: list[Optional[mx.array]] = [None] * total
     skipped_indices: list[int] = []
-    hits = 0
+    feature_hits = 0
 
     for idx in range(total):
         expected_tokens = (
@@ -611,7 +641,7 @@ def _prepare_gemma4_per_image_features(
             and (expected_tokens is None or int(cached_feat.shape[0]) == expected_tokens)
         ):
             results[idx] = cached_feat
-            hits += 1
+            feature_hits += 1
             continue
 
         if (
@@ -622,7 +652,6 @@ def _prepare_gemma4_per_image_features(
             and hidden_dim_hint is not None
         ):
             skipped_indices.append(idx)
-            hits += 1
             continue
 
         if is_list:
@@ -668,6 +697,12 @@ def _prepare_gemma4_per_image_features(
         for i in skipped_indices:
             tok_cnt = image_spans[i][1] - image_spans[i][0]
             results[i] = mx.zeros((tok_cnt, hidden_dim), dtype=feat_dtype)
+
+    prefix_skipped = len(skipped_indices)
+    hits = feature_hits + prefix_skipped
+    if breakdown is not None:
+        breakdown["feature_hits"] = feature_hits
+        breakdown["prefix_skipped"] = prefix_skipped
 
     assembled = (
         results[0][None]
