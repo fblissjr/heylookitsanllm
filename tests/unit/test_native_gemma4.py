@@ -622,3 +622,33 @@ def test_gemma4_speculative_verify_rollback_clean():
     # Commit 1 accepted draft (+ 1 bonus = 2 tokens kept -> offset 6).
     commit_speculative_round(lm, cache, tx, [1], block_size=4)
     assert all(c.offset == 6 for c in cache)
+
+
+def test_gemma4_ignores_2d_padding_attention_mask():
+    """2D (B, L) processor padding attention_mask must not bypass causal _make_masks()."""
+    mx.random.seed(71)
+    raw = _dense_text_cfg(num_layers=2)
+    wrapper = Gemma4ModelWrapper(
+        Gemma4ModelConfig.from_dict({"model_type": "gemma4", "text_config": raw})
+    )
+    mx.eval(wrapper.parameters())
+
+    input_ids = mx.array([[1, 5, 9, 13, 17, 21, 25, 29]], dtype=mx.int32)
+    padding_mask = mx.ones_like(input_ids)
+
+    out_none = wrapper(input_ids, pixel_values=None, cache=wrapper.make_cache()).logits
+    out_2d = wrapper(
+        input_ids, pixel_values=None, mask=padding_mask, cache=wrapper.make_cache()
+    ).logits
+    lm_none = wrapper.language_model(
+        input_ids, cache=wrapper.language_model.make_cache()
+    ).logits
+    lm_2d = wrapper.language_model(
+        input_ids, mask=padding_mask, cache=wrapper.language_model.make_cache()
+    ).logits
+    mx.eval(out_none, out_2d, lm_none, lm_2d)
+
+    assert mx.array_equal(out_none, out_2d)
+    assert mx.array_equal(lm_none, lm_2d)
+    assert mx.array_equal(out_none, lm_none)
+

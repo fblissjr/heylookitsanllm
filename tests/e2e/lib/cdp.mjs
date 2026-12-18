@@ -35,7 +35,7 @@ const DEFAULT_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Ch
 // virtual key code for Chrome to run the default action (Escape closing a
 // dialog, Enter submitting), not only to dispatch the DOM event.
 const MODIFIER = { alt: 1, ctrl: 2, meta: 4, shift: 8 };
-const JS_TIMEOUT_MS = 60000;
+const JS_TIMEOUT_MS = Number(process.env.E2E_JS_TIMEOUT_MS || 60000);
 const KEYS = {
   Escape: { code: 'Escape', windowsVirtualKeyCode: 27 },
   Enter: { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
@@ -126,7 +126,10 @@ class Page {
         expression, awaitPromise: true, returnByValue: true, userGesture: true,
       }),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`a page-side call did not settle in ${timeoutMs}ms`)), timeoutMs);
+        timer = setTimeout(
+          () => reject(new Error(`a page-side call did not settle in ${timeoutMs}ms: ${String(expression).replace(/\s+/g, ' ').slice(0, 140)}`)),
+          timeoutMs,
+        );
       }),
     ]).finally(() => clearTimeout(timer));
     if (r.exceptionDetails) {
@@ -208,6 +211,9 @@ export async function launchChrome({ width = 1280, height = 900 } = {}) {
     // the profile. A fixed port collides with any other run on the machine.
     '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--disable-gpu',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling',
     `--window-size=${width},${height}`, 'about:blank',
   ], { stdio: 'ignore' });
 
@@ -252,6 +258,7 @@ export async function launchChrome({ width = 1280, height = 900 } = {}) {
       await page.cdp('Runtime.enable');
       await page.cdp('Network.enable');
       await page.cdp('Page.enable');
+      await page.cdp('Page.bringToFront');
       await page.emulate({ width, height });
       return page;
     },

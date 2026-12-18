@@ -739,3 +739,37 @@ def test_bundled_qwen3_5_mtp_detection_and_load(tmp_path: Path) -> None:
     loaded = load_bundled_qwen3_5_mtp(tmp_path)
     assert isinstance(loaded, Qwen3_5MTPDraftModel)
     assert loaded.default_runtime_block_size == 4
+
+
+def test_fused_quantized_linears_project_raw_and_adaptive_qmv_dispatch() -> None:
+    from heylook_llm.models._primitives.kernels import (
+        fuse_quantized_linears,
+        native_8bit_qmv_beats_hoisted_for_t,
+    )
+
+    mx.random.seed(93)
+    a = nn.Linear(128, 64, bias=False)
+    b = nn.Linear(128, 96, bias=False)
+    a8, b8 = nn.QuantizedLinear.from_linear(a, group_size=64, bits=8), nn.QuantizedLinear.from_linear(
+        b, group_size=64, bits=8
+    )
+    a4, b4 = nn.QuantizedLinear.from_linear(a, group_size=64, bits=4), nn.QuantizedLinear.from_linear(
+        b, group_size=64, bits=4
+    )
+    mx.eval(a8.parameters(), b8.parameters(), a4.parameters(), b4.parameters())
+
+    fused8 = fuse_quantized_linears([a8, b8])
+    fused4 = fuse_quantized_linears([a4, b4])
+    assert fused8 is not None and fused4 is not None
+
+    x = mx.random.normal((1, 4, 128), dtype=mx.bfloat16)
+    raw = fused8.project_raw(x)
+    split_cat = mx.concatenate(fused8.project(x), axis=-1)
+    mx.eval(raw, split_cat)
+    assert mx.array_equal(raw, split_cat).item()
+
+    # 4-bit is never an 8-bit QMV candidate; 8-bit FusedQuantizedLinears is accepted by the probe.
+    assert native_8bit_qmv_beats_hoisted_for_t(fused4, verify_t=4) is False
+    res8 = native_8bit_qmv_beats_hoisted_for_t(fused8, verify_t=4)
+    assert isinstance(res8, bool)
+

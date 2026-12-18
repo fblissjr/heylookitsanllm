@@ -631,7 +631,8 @@ slot, was removed with LLM activation steering in v2.0.403.)
   `checkpoint_captures` (near-end, coarse interior, and system-prompt snapshots one request
   takes), `checkpoint_entries` (snapshots kept across requests,
   under the byte budget), `memory_budget_bytes` (`vlm_engine.APC_MEMORY_SHARE` of the
-  Metal working set, v2.0.252; `APC_MEMORY_MAX_GB` in the server's environment overrides it), `disk`
+  Metal working set, v2.0.252; `APC_MEMORY_MAX_GB` in the server's environment overrides it),
+  `vision_cache_budget_bytes` (per-image `VisionFeatureCache` byte ceiling on served vision models, `not_applicable` on text-only), `disk`
   (false); `reuse_mode`, `image_reuse` and `memory_budget_bytes` are `unknown` until
   load, then `observed`. What a request actually reused is `usage` and
   `performance.cache`, not this.
@@ -639,22 +640,23 @@ slot, was removed with LLM activation steering in v2.0.403.)
   reason: none found, or turned off in the model's own file), `type` (pinned or inferred from
   the drafter's header), `in_force` (`unknown` until load; then `observed`: true, or false with
   why -- the fit check dropped the drafter, llama-server could not load it, or none is set).
-  MLX (v2.0.187): `drafter` (the drafter folder's basename, or null with the reason), `type`
-  (the drafter's config.json `model_type`), `in_force` (`unknown` until load; then `observed`:
+  MLX (v2.0.187, extended v2.0.510): `drafter` (the drafter folder's basename, `"built-in MTP head"`, or null with the reason), `type`
+  (the drafter's config.json `model_type`), `drafter_backend` (`native` or `mlx-vlm`), `block_size` (derived or observed effective block total), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
   `kind == "mtp"` (since v2.0.250) and `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
-  thinking budget drafts (since v2.0.223); `layer_contrast`, `loop_contrast`, and prompts exceeding `draft_max_context` run undrafted and carry no
+  thinking budget drafts (since v2.0.223); `layer_contrast`, `loop_contrast`, `pipeline_parallel`, and prompts exceeding `draft_max_context` run undrafted and carry no
   `performance.speculative`. Unsupported drafters fail closed at model load (`drafter_skipped`).
 - `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
   masked-diffusion checkpoint), `request_fields` (the request fields that engine path
-  reads; null = every sampler field), and on loaded autoregressive MLX models
-  `runner` (`b1_runner` for heylook's single-row runner), plus optional observed `pipeline` (asymmetric distributed
+  reads; null = every sampler field), and on autoregressive MLX models
+  `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native` or `mlx-vlm`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed `pipeline` (asymmetric distributed
   pipeline rank summary) and
   `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
   until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
   diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and
   `reasoning_effort` only (`mlx_provider.DIFFUSION_REQUEST_FIELDS`), and the sampler panel
   hides every other control for it.
+- `health_warnings` (v2.0.510): optional list of lightweight metadata-only checkpoint warnings (`[{code, severity, message}]`, e.g. unquantized >35 GiB checkpoint, `<= 4-bit` tied embeddings or vision tower, or high default `reasoning_effort`). Null when none apply.
 - `thinking.budget` (v2.0.147): `{enforced, reason}` for a model with a thinking switch,
   else null. MLX `enforced` is heylook's own marker check (the same one behind the
   `thinking_budget` capability). gguf is `null` = unknown: llama-server finds the thinking

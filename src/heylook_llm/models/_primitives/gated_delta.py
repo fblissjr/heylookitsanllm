@@ -616,6 +616,9 @@ class GatedDeltaNetBase(nn.Module):
     def _project_gates(self, inputs: mx.array) -> tuple[mx.array, mx.array]:
         return self.in_proj_b(inputs), self.in_proj_a(inputs)
 
+    def _project_output(self, x: mx.array) -> mx.array:
+        return self.out_proj(x)
+
     def _project_inputs(
         self, inputs: mx.array
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
@@ -711,4 +714,4 @@ class GatedDeltaNetBase(nn.Module):
         )
         if cache is not None and hasattr(cache, "advance"):
             cache.advance(seq_len)
-        return self.out_proj(self.norm(out, z).reshape(batch, seq_len, -1))
+        return self._project_output(self.norm(out, z).reshape(batch, seq_len, -1))

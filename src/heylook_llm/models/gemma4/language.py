@@ -738,6 +738,15 @@ class Gemma4TextModel(nn.Module):
         elif len(cache) < len(self.layers):
             cache = list(cache) + [None] * (len(self.layers) - len(cache))
 
+        if (
+            isinstance(mask, mx.array)
+            and mask.ndim == 2
+            and int(mask.shape[0]) == int(h.shape[0])
+            and int(mask.shape[1]) == int(h.shape[1])
+            and int(h.shape[1]) > 1
+            and int(h.shape[0]) != int(h.shape[1])
+        ):
+            mask = None
         if mask is None:
             if mm_token_type_ids is None:
                 mm_token_type_ids = token_type_ids
@@ -948,16 +957,23 @@ class Gemma4LanguageModel(nn.Module):
     def bind_runtime_optimizations(self) -> bool:
         """Fuse QKV/QK + dense MLP ``gate+up``, prebuild MoE plans, and cache router norm."""
         bound = False
-        for layer in self.model.layers:
+        for idx, layer in enumerate(self.model.layers):
+            layer_fused = False
             if layer.self_attn.try_fuse_qkv():
                 bound = True
+                layer_fused = True
             if layer.mlp.try_fuse_gate_up():
                 bound = True
+                layer_fused = True
             if layer.enable_moe:
                 layer.router.precompute_scaled_norm()
                 bound = True
+            if layer_fused and (idx + 1) % 4 == 0:
+                mx.clear_cache()
         if bind_native_gemma4_moe_fused(self):
             bound = True
+        if bound:
+            mx.clear_cache()
         return bound
 
     def logits_from_hidden(self, hidden: mx.array) -> mx.array:

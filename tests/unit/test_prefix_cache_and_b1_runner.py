@@ -3235,3 +3235,124 @@ def test_b1_runner_uncached_fallback_and_plain_model_make_cache_synthesis():
     rep2 = next(c.cache for c in c2 if c.cache is not None)
     assert rep2.outcome == "reused"
     assert rep2.cached_tokens >= 4
+
+
+@pytest.mark.unit
+def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monkeypatch):
+    from mlx_vlm.models.cache import BufferedRotatingKVCache, CacheList, KVCache
+
+    assert b1_runner._min_rotating_window([KVCache(), KVCache()]) is None
+    assert (
+        b1_runner._min_rotating_window(
+            [
+                KVCache(),
+                BufferedRotatingKVCache(max_size=1024, keep=0, buffer_size=64),
+                CacheList(KVCache(), BufferedRotatingKVCache(max_size=512, keep=0, buffer_size=64)),
+            ]
+        )
+        == 512
+    )
+
+    class _FakeSaltPlan:
+        def __init__(self, split_at: int) -> None:
+            self._split_at = split_at
+
+        def salt_for_len(self, n: int) -> int:
+            return 10 if n < self._split_at else 20
+
+    apc_stub = SimpleNamespace(exact_cache_min_tokens=16)
+    salt = _FakeSaltPlan(split_at=200)
+
+    # Below min_rotating_window (296 <= 1024): drop tiny stub (4 < 16) and same-salt
+    # trailing boundaries (262, 291), while keeping salt-changing boundary (120).
+    stops, snaps = b1_runner._plan_chunk_stops(
+        cached=0,
+        total_len=296,
+        step_size=1024,
+        boundaries=(4, 120, 262, 291),
+        adjust_fn=None,
+        has_recurrent=False,
+        apc_manager=apc_stub,
+        salt_plan=salt,
+        min_rotating_window=1024,
+        trimmable_at_end=True,
+    )
+    assert stops == [120] and snaps == {120}
+
+    # Same-salt short prompt with only boundary=4 and 262, 291 -> zero splits!
+    same_salt = _FakeSaltPlan(split_at=9999)
+    stops_zero, snaps_zero = b1_runner._plan_chunk_stops(
+        cached=0,
+        total_len=296,
+        step_size=1024,
+        boundaries=(4, 262, 291),
+        adjust_fn=None,
+        has_recurrent=False,
+        apc_manager=apc_stub,
+        salt_plan=same_salt,
+        min_rotating_window=1024,
+        trimmable_at_end=True,
+    )
+    assert stops_zero == [] and snaps_zero == set()
+
+    # Past min_rotating_window (1200 > 1024): rotating layers cannot trim back to 0,
+    # so boundaries >= min_tokens stay as checkpoints (still dropping tiny 4 < 16).
+    stops_long, snaps_long = b1_runner._plan_chunk_stops(
+        cached=0,
+        total_len=1200,
+        step_size=2048,
+        boundaries=(4, 262, 900),
+        adjust_fn=None,
+        has_recurrent=False,
+        apc_manager=apc_stub,
+        salt_plan=same_salt,
+        min_rotating_window=1024,
+        trimmable_at_end=True,
+    )
+    assert stops_long == [262, 900] and snaps_long == {262, 900}
+
+    # Lookup floor: unrelated prompts sharing only a 4-token BOS/header must miss when
+    # exact_cache_min_tokens=16 rather than restoring 4 tokens.
+    monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
+    monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 77)
+    model, _ = _make_toy_vlm(vocab_size=64, window_size=64)
+    apc = _make_fake_apc()
+    apc.exact_cache_min_tokens = 16
+
+    p1 = mx.array([[1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]], dtype=mx.int32)
+    list(
+        vlm_engine.generate(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=p1,
+            raw_inputs={"input_ids": p1},
+            sampler=None,
+            processors=[],
+            stop_tokens=[99],
+            max_tokens=1,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+
+    p2 = mx.array([[1, 2, 3, 4, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53]], dtype=mx.int32)
+    c2 = list(
+        vlm_engine.generate(
+            model=model,
+            processor=None,
+            apc_manager=apc,
+            input_ids=p2,
+            raw_inputs={"input_ids": p2},
+            sampler=None,
+            processors=[],
+            stop_tokens=[99],
+            max_tokens=1,
+            greedy=True,
+            detokenizer=_DummyDetok(),
+        )
+    )
+    rep_miss = next(c.cache for c in c2 if c.cache is not None)
+    assert rep_miss.outcome == "miss"
+    assert rep_miss.cached_tokens == 0
+

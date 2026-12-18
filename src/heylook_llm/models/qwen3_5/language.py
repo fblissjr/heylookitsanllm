@@ -91,6 +91,30 @@ def _should_use_hoisted_qmv(mod: Any, seq_len: int) -> bool:
     return False
 
 
+def _project_linear(mod: Any, x: mx.array) -> mx.array:
+    seq_len = int(x.shape[1]) if x.ndim == 3 else 0
+    if (
+        MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T
+        and isinstance(mod, nn.QuantizedLinear)
+        and _should_use_hoisted_qmv(mod, seq_len)
+    ):
+        qmv = qmv_multi(mod, x, min_out_rows=1)
+        if qmv is not None:
+            return qmv
+    return mod(x)
+
+
+def _project_fused(fused: FusedQuantizedLinears, x: mx.array) -> list[mx.array]:
+    seq_len = int(x.shape[1]) if x.ndim == 3 else 0
+    if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T and _should_use_hoisted_qmv(
+        fused, seq_len
+    ):
+        qmv = qmv_multi(fused, x, min_out_rows=1)
+        if qmv is not None:
+            return list(mx.split(qmv, fused.splits, axis=-1))
+    return list(fused.project(x))
+
+
 class Qwen3_5MLP(nn.Module):
     def __init__(self, dim: int, hidden_dim: int) -> None:
         super().__init__()
@@ -107,37 +131,25 @@ class Qwen3_5MLP(nn.Module):
         return fused is not None
 
     def __call__(self, x: mx.array) -> mx.array:
-        seq_len = int(x.shape[1]) if x.ndim == 3 else 0
-        if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T and isinstance(
-            self.gate_proj, nn.QuantizedLinear
-        ):
-            total_n = int(self.gate_proj.weight.shape[0]) + int(
-                self.up_proj.weight.shape[0]
-            )
-            if total_n >= MIN_QMV_OUT_ROWS and _should_use_hoisted_qmv(
-                self.gate_proj, seq_len
-            ):
-                if self._fused_gate_up is not None:
-                    out = qmv_multi(
-                        self._fused_gate_up, x, min_out_rows=MIN_QMV_OUT_ROWS
-                    )
-                    if out is not None:
-                        gate, up = mx.split(out, self._fused_gate_up.splits, axis=-1)
-                        return self.down_proj(swiglu(gate, up))
-                else:
-                    fused_qmv = qmv_fused(
-                        (self.gate_proj, self.up_proj),
-                        x,
-                        min_out_rows=MIN_QMV_OUT_ROWS,
-                    )
-                    if fused_qmv is not None:
-                        return self.down_proj(swiglu(fused_qmv[0], fused_qmv[1]))
-
         if self._fused_gate_up is not None:
-            gate, up = self._fused_gate_up.project(x)
-            return self.down_proj(swiglu(gate, up))
+            gate, up = _project_fused(self._fused_gate_up, x)
+            return _project_linear(self.down_proj, swiglu(gate, up))
 
-        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+        seq_len = int(x.shape[1]) if x.ndim == 3 else 0
+        if (
+            MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T
+            and isinstance(self.gate_proj, nn.QuantizedLinear)
+            and _should_use_hoisted_qmv(self.gate_proj, seq_len)
+        ):
+            fused_qmv = qmv_fused((self.gate_proj, self.up_proj), x, min_out_rows=1)
+            if fused_qmv is not None:
+                return _project_linear(
+                    self.down_proj, swiglu(fused_qmv[0], fused_qmv[1])
+                )
+
+        return _project_linear(
+            self.down_proj, swiglu(self.gate_proj(x), self.up_proj(x))
+        )
 
 
 class Qwen3_5SparseMoeBlock(nn.Module):
@@ -207,21 +219,25 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetBase):
         )
         return self._fused_qkv_z is not None or self._fused_b_a is not None
 
+    def _project_output(self, x: mx.array) -> mx.array:
+        return _project_linear(self.out_proj, x)
+
     def _project_inputs(
         self, inputs: mx.array
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         if self._fused_in_proj_4 is not None:
-            qkv, z, b, a = self._fused_in_proj_4.project(inputs)
+            qkv, z, b, a = _project_fused(self._fused_in_proj_4, inputs)
             return qkv, z, b, a
         if self._fused_qkv_z is not None:
-            qkv, z = self._fused_qkv_z.project(inputs)
+            qkv, z = _project_fused(self._fused_qkv_z, inputs)
         else:
-            qkv = self.in_proj_qkv(inputs)
-            z = self.in_proj_z(inputs)
+            qkv = _project_linear(self.in_proj_qkv, inputs)
+            z = _project_linear(self.in_proj_z, inputs)
         if self._fused_b_a is not None:
-            b, a = self._fused_b_a.project(inputs)
+            b, a = _project_fused(self._fused_b_a, inputs)
         else:
-            b, a = self.in_proj_b(inputs), self.in_proj_a(inputs)
+            b = _project_linear(self.in_proj_b, inputs)
+            a = _project_linear(self.in_proj_a, inputs)
         return qkv, z, b, a
 
 
@@ -285,11 +301,11 @@ class Qwen3_5Attention(nn.Module):
     ) -> mx.array:
         batch, seq_len, _ = x.shape
         if self._fused_qkv is not None:
-            q_proj_output, keys, values = self._fused_qkv.project(x)
+            q_proj_output, keys, values = _project_fused(self._fused_qkv, x)
         else:
-            q_proj_output = self.q_proj(x)
-            keys = self.k_proj(x)
-            values = self.v_proj(x)
+            q_proj_output = _project_linear(self.q_proj, x)
+            keys = _project_linear(self.k_proj, x)
+            values = _project_linear(self.v_proj, x)
 
         queries, gate = mx.split(
             q_proj_output.reshape(batch, seq_len, self.num_attention_heads, -1),
@@ -335,7 +351,7 @@ class Qwen3_5Attention(nn.Module):
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, seq_len, -1)
-        return self.o_proj(_apply_attn_gate(output, gate))
+        return _project_linear(self.o_proj, _apply_attn_gate(output, gate))
 
 
 class Qwen3_5DecoderLayer(nn.Module):
@@ -474,20 +490,29 @@ class Qwen3_5LanguageModel(nn.Module):
         moe_bound = bool(self.args.is_moe and bind_native_qwen4_moe_fused(self))
         if moe_bound:
             bound = True
-        for layer in self.model.layers:
+        for idx, layer in enumerate(self.model.layers):
+            layer_fused = False
             if layer.is_linear:
                 if layer.linear_attn.try_fuse_projections():
                     bound = True
+                    layer_fused = True
             else:
                 if layer.self_attn.try_fuse_qkv():
                     bound = True
+                    layer_fused = True
             if isinstance(layer.mlp, Qwen3_5MLP):
                 if layer.mlp.try_fuse_gate_up():
                     bound = True
+                    layer_fused = True
             elif isinstance(layer.mlp, Qwen3_5SparseMoeBlock):
                 if not getattr(layer.mlp, "_heylook_moe_fused_bound", False):
                     if layer.mlp.shared_expert.try_fuse_gate_up():
                         bound = True
+                        layer_fused = True
+            if layer_fused and (idx + 1) % 4 == 0:
+                mx.clear_cache()
+        if bound:
+            mx.clear_cache()
         return bound
 
     def chunked_prefill_policy(

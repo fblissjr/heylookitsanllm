@@ -296,10 +296,22 @@ class Gemma4ModelWrapper(nn.Module):
         feats = self.get_input_embeddings(input_ids, pixel_values, mask=mask, **kwargs)
         if feats.per_layer_inputs is not None:
             kwargs.setdefault("per_layer_inputs", feats.per_layer_inputs)
+        # Never forward a 2D (B, L) processor padding mask as an explicit
+        # causal attention mask; Gemma4Model builds per-layer causal + SWA
+        # bidirectional vision masks when mask is None.
+        lm_mask = mask
+        if (
+            isinstance(lm_mask, mx.array)
+            and lm_mask.ndim == 2
+            and int(lm_mask.shape[0]) == int(input_ids.shape[0])
+            and int(lm_mask.shape[1]) == int(input_ids.shape[1])
+            and int(input_ids.shape[1]) > 1
+        ):
+            lm_mask = None
         return self.language_model(
             input_ids,
             inputs_embeds=feats.inputs_embeds,
-            mask=mask,
+            mask=lm_mask,
             cache=cache,
             **kwargs,
         )

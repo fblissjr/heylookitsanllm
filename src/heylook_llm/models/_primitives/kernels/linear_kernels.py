@@ -449,7 +449,9 @@ def native_8bit_qmv_beats_hoisted_for_t(mod: Any, verify_t: int) -> bool:
         return False
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return False
-    if not isinstance(mod, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+    if not isinstance(
+        mod, (nn.QuantizedLinear, nn.QuantizedEmbedding, FusedQuantizedLinears)
+    ):
         return False
     if getattr(mod, "bits", None) != 8 or getattr(mod, "mode", None) != "affine":
         return False
@@ -475,7 +477,12 @@ def native_8bit_qmv_beats_hoisted_for_t(mod: Any, verify_t: int) -> bool:
     if cached is not None:
         return cached
 
-    native_fn = mod.as_linear if callable(getattr(mod, "as_linear", None)) else mod
+    if isinstance(mod, FusedQuantizedLinears):
+        native_fn = mod.project_raw
+    elif callable(getattr(mod, "as_linear", None)):
+        native_fn = mod.as_linear
+    else:
+        native_fn = mod
     timings = _probe_8bit_qmv_min_ms(
         mod, native_fn, verify_t=verify_t, in_dim=in_dim, dtype=dtype
     )
@@ -524,8 +531,8 @@ class FusedQuantizedLinears:
     bits: int
     mode: str
 
-    def project(self, x: mx.array) -> tuple[mx.array, ...]:
-        out = mx.quantized_matmul(
+    def project_raw(self, x: mx.array) -> mx.array:
+        return mx.quantized_matmul(
             x,
             self.weight,
             scales=self.scales,
@@ -535,7 +542,9 @@ class FusedQuantizedLinears:
             bits=self.bits,
             mode=self.mode,
         )
-        return tuple(mx.split(out, list(self.splits), axis=-1))
+
+    def project(self, x: mx.array) -> tuple[mx.array, ...]:
+        return tuple(mx.split(self.project_raw(x), list(self.splits), axis=-1))
 
     __call__ = project
 

@@ -301,6 +301,13 @@ def load_model_and_processor(
         strict=strict,
         declared_keys=declared_keys,
     )
+    # Release the load-time weight dictionary before projection fusion so old
+    # pre-fusion slabs can be freed immediately as each layer rebinds slices.
+    weights.clear()
+    del weights
+    import mlx.core as mx
+
+    mx.clear_cache()
 
     if adapter_path:
         model = mlx_vlm_adapter.apply_lora_layers(model, adapter_path)
@@ -356,6 +363,7 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             has_bundled_qwen4_mtp,
             load_bundled_qwen4_mtp,
         )
+        import mlx.core as mx
 
         raw_cfg = load_checkpoint_config(resolved_dir)
         mt = str(raw_cfg.get("model_type") or "")
@@ -375,8 +383,11 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             install_model_weights(
                 drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
             )
+            weights.clear()
+            del weights
             if not lazy:
                 drafter.bind_runtime_optimizations()
+                mx.clear_cache()
             drafter._heylook_native_drafter = True
             return drafter, "mtp"
 
@@ -390,8 +401,11 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             install_model_weights(
                 drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
             )
+            weights.clear()
+            del weights
             if not lazy:
                 drafter.bind_runtime_optimizations()
+                mx.clear_cache()
             drafter._heylook_native_drafter = True
             return drafter, "dflash"
 
@@ -410,6 +424,8 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             weights, _ = load_checkpoint_weights(resolved_dir)
             weights = drafter.sanitize(weights)
             install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
+            weights.clear()
+            del weights
             drafter._heylook_native_drafter = True
             return drafter, "dflash"
 
@@ -423,8 +439,11 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             install_model_weights(
                 drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
             )
+            weights.clear()
+            del weights
             if not lazy:
                 drafter.bind_runtime_optimizations()
+                mx.clear_cache()
             drafter._heylook_native_drafter = True
             return drafter, "mtp"
 
@@ -435,8 +454,11 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             weights = convert_qwen4_fp8_weights(weights)
             weights = drafter.sanitize(weights)
             install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
+            weights.clear()
+            del weights
             if not lazy:
                 drafter.bind_runtime_optimizations()
+                mx.clear_cache()
             drafter._heylook_native_drafter = True
             return drafter, "mtp"
 

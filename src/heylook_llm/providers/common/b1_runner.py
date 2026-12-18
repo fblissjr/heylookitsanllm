@@ -403,6 +403,21 @@ def _rope_deltas_for_prefix(
     return _extract_rope_deltas(lm, prompt_kwargs)
 
 
+def _min_rotating_window(prompt_cache: Any) -> Optional[int]:
+    """Smallest ``max_size`` across any rotating KV layer, or ``None`` if all layers are unbounded."""
+    if not prompt_cache:
+        return None
+    smallest: Optional[int] = None
+    for layer in prompt_cache:
+        sublayers = getattr(layer, "caches", None)
+        leaves = sublayers if isinstance(sublayers, (list, tuple)) else (layer,)
+        for leaf in leaves:
+            ms = getattr(leaf, "max_size", None)
+            if isinstance(ms, int) and ms > 0:
+                smallest = ms if smallest is None else min(smallest, ms)
+    return smallest
+
+
 def _plan_chunk_stops(
     *,
     cached: int,
@@ -412,8 +427,16 @@ def _plan_chunk_stops(
     adjust_fn,
     has_recurrent: bool = False,
     apc_manager: Any = None,
+    salt_plan: Any = None,
+    min_rotating_window: Optional[int] = None,
+    trimmable_at_end: bool = False,
 ) -> tuple[list[int], set[int]]:
     """Return sorted chunk end positions strictly in ``(cached, total_len)`` and snapshot stops."""
+    min_tokens = (
+        int(getattr(apc_manager, "exact_cache_min_tokens", 16) or 16)
+        if apc_manager is not None
+        else 0
+    )
     if has_recurrent:
         if total_len <= cached + 1:
             return [], set()
@@ -439,7 +462,7 @@ def _plan_chunk_stops(
             for b in boundaries:
                 if cached < b < total_len - 1:
                     adj = adjust_fn(int(b)) if adjust_fn is not None else int(b)
-                    if cached < adj < total_len - 1:
+                    if cached < adj < total_len - 1 and adj >= min_tokens:
                         snap_stops.add(adj)
             return sorted(snap_stops), snap_stops
         block_size = int(getattr(apc_manager, "block_size", 16) or 16)
@@ -475,12 +498,29 @@ def _plan_chunk_stops(
                 pos = max(pos, step_pos) + step_size
         return sorted(stops), snap_stops
 
+    # When every layer remains trimmable back to 0 at ``total_len`` (pure KVCache
+    # or rotating KV cache that has not yet evicted past its window), the end-of-
+    # prefill store already trims in O(1) to any boundary with the same media salt.
+    # Splitting short prompts into tiny sub-chunks only adds extra forward passes,
+    # blocking eval syncs, and BF16 tiling drift.
+    end_salt = (
+        salt_plan.salt_for_len(total_len)
+        if salt_plan is not None and hasattr(salt_plan, "salt_for_len")
+        else None
+    )
+    can_trim_all = trimmable_at_end and (
+        min_rotating_window is None or total_len <= min_rotating_window
+    )
     snap_stops: set[int] = set()
     for b in boundaries:
         if cached < b < total_len:
             adj = adjust_fn(int(b)) if adjust_fn is not None else int(b)
-            if cached < adj < total_len:
-                snap_stops.add(adj)
+            if not (cached < adj < total_len) or adj < min_tokens:
+                continue
+            if can_trim_all:
+                if end_salt is None or salt_plan.salt_for_len(adj) == end_salt:
+                    continue
+            snap_stops.add(adj)
 
     if step_size is None or step_size <= 0 or (total_len - cached) <= step_size:
         return sorted(snap_stops), snap_stops
@@ -858,10 +898,12 @@ def generate_b1(
                     )
                     return
 
+                min_reuse = int(getattr(apc_manager, "exact_cache_min_tokens", 0) or 0)
                 lookup_res = b1_cache.lookup_full(
                     prompt_list,
                     extra_hash=salt_plan.full_salt,
                     extra_hash_fn=salt_plan if salt_plan.allows_media_suffix else None,
+                    min_prefix_tokens=max(0, min_reuse - 1),
                     suffix_is_text_only=(
                         None if salt_plan.allows_media_suffix else suffix_is_text
                     ),
@@ -1231,6 +1273,9 @@ def generate_b1(
                 adjust_fn=adjust_fn,
                 has_recurrent=has_recurrent,
                 apc_manager=apc_manager,
+                salt_plan=salt_plan,
+                min_rotating_window=_min_rotating_window(prompt_cache),
+                trimmable_at_end=(not has_recurrent),
             )
 
             report_progress = getattr(abort_event, "set_prefill_progress", None)
