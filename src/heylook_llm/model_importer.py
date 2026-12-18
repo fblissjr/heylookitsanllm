@@ -44,7 +44,7 @@ _MLX_DRAFTER_SUFFIX_RE = re.compile(
 
 _UNQUANTIZED_LARGE_BYTES = 35 * (1 << 30)  # 35 GiB
 _HIGH_EFFORT_RE = re.compile(
-    r"""reasoning_effort\s*\|\s*default\(\s*['"](xhigh|high)['"]\s*\)""",
+    r"""reasoning_effort\s*(?:\|\s*default\(\s*['"](xhigh|high|max)['"]\s*\)|or\s+['"](xhigh|high|max)['"])""",
     re.IGNORECASE,
 )
 
@@ -167,7 +167,7 @@ def checkpoint_health_warnings(
     if isinstance(tpl_text, str) and tpl_text:
         m = _HIGH_EFFORT_RE.search(tpl_text)
         if m:
-            level = m.group(1)
+            level = m.group(1) or m.group(2)
             warnings_out.append(
                 {
                     "code": "high_default_reasoning_effort",
@@ -403,11 +403,13 @@ class ModelImporter:
         """Check if a directory contains an MLX model."""
         mlx_indicators = [
             "mlx_config.json", "model.safetensors.index.json",
-            "weights.00.safetensors", "model.00.safetensors", "config.json"
+            "consolidated.safetensors.index.json",
+            "weights.00.safetensors", "model.00.safetensors", "config.json",
+            "params.json",
         ]
         for indicator in mlx_indicators:
             if (path / indicator).exists():
-                if indicator == "config.json":
+                if indicator in ("config.json", "params.json"):
                     if any(path.glob("*.safetensors")):
                         return True
                 else:

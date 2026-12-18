@@ -64,6 +64,7 @@ SOURCE_FILES = {
     JINJA: "chat_template.jinja",
     TOKENIZER_CONFIG: "tokenizer_config.json",
     CHAT_TEMPLATE_JSON: "chat_template.json",
+    "mistral5_tekken": "tekken.json",
 }
 
 # EVERY file `read_template_info()` opens. Exported because `capabilities.py`
@@ -87,8 +88,10 @@ TEMPLATE_INPUT_FILES = (
     "tokenizer_config.json",
     "chat_template.json",
     "tokenizer.json",
+    "tekken.json",
     "generation_config.json",
     "config.json",
+    "params.json",
 )
 
 def _template_can_stop(body: str, eos_tokens: "frozenset[str]") -> bool:
@@ -105,7 +108,9 @@ def _template_can_stop(body: str, eos_tokens: "frozenset[str]") -> bool:
     """
     if not body or not eos_tokens:
         return True
-    return any(tok and tok in body for tok in eos_tokens)
+    if any(tok and tok in body for tok in eos_tokens):
+        return True
+    return bool(re.search(r"\{\{[-+]?\s*eos_token\b", body))
 
 
 @dataclass(frozen=True)
@@ -124,6 +129,8 @@ class ModelTemplateInfo:
     template_source: str = AUTO
     has_harmony_structure: bool = False
     has_thinking_markers: bool = False
+    thinking_open_tag: str = "<think>"
+    thinking_close_tag: str = "</think>"
     has_gemma_channel_structure: bool = False
     # Recipient channels (Muse): every assistant message is addressed,
     # ``to=self`` for reasoning and ``to=user`` for the reply.
@@ -158,6 +165,8 @@ _HARMONY_CHANNEL_PATTERN = re.compile(r"<\|channel\|>")
 _HARMONY_MESSAGE_PATTERN = re.compile(r"<\|message\|>")
 _THINK_OPEN_PATTERN = re.compile(r"<think>")
 _THINK_CLOSE_PATTERN = re.compile(r"</think>")
+_BRACKET_THINK_OPEN_PATTERN = re.compile(r"\[THINK\]")
+_BRACKET_THINK_CLOSE_PATTERN = re.compile(r"\[/THINK\]")
 # Gemma-4 canonical channel format: single-token delimiters, no <|message|>.
 # `<\|channel>` requires a literal `>` after "channel", so harmony's
 # `<|channel|>` does NOT match it.
@@ -233,8 +242,11 @@ def thinking_budget_markers(info: Optional["ModelTemplateInfo"]) -> Optional[tup
         return None
     if info.has_gemma_channel_structure:
         return ("<|channel>", "<channel|>")
-    if info.has_thinking_markers:
-        return ("<think>", "</think>")
+    if getattr(info, "has_thinking_markers", False):
+        return (
+            getattr(info, "thinking_open_tag", None) or "<think>",
+            getattr(info, "thinking_close_tag", None) or "</think>",
+        )
     return None
 
 
@@ -322,10 +334,17 @@ def read_template_info(
         _HARMONY_CHANNEL_PATTERN.search(template)
         and _HARMONY_MESSAGE_PATTERN.search(template)
     )
-    has_thinking = bool(
+    has_angle_thinking = bool(
         _THINK_OPEN_PATTERN.search(template)
         and _THINK_CLOSE_PATTERN.search(template)
     )
+    has_bracket_thinking = bool(
+        _BRACKET_THINK_OPEN_PATTERN.search(template)
+        and _BRACKET_THINK_CLOSE_PATTERN.search(template)
+    )
+    has_thinking = has_angle_thinking or has_bracket_thinking
+    thinking_open_tag = "[THINK]" if (has_bracket_thinking and not has_angle_thinking) else "<think>"
+    thinking_close_tag = "[/THINK]" if (has_bracket_thinking and not has_angle_thinking) else "</think>"
     has_gemma_channel = bool(
         _GEMMA_CHANNEL_OPEN_PATTERN.search(template)
         and _GEMMA_CHANNEL_CLOSE_PATTERN.search(template)
@@ -337,7 +356,7 @@ def read_template_info(
     )
     supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(template))
     prefills_thinking = bool(
-        has_thinking and _PREFILL_THINK_PATTERN.search(template)
+        has_angle_thinking and _PREFILL_THINK_PATTERN.search(template)
     )
     reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(template))
 
@@ -362,6 +381,8 @@ def read_template_info(
         template_source=template_source,
         has_harmony_structure=has_harmony,
         has_thinking_markers=has_thinking,
+        thinking_open_tag=thinking_open_tag,
+        thinking_close_tag=thinking_close_tag,
         has_gemma_channel_structure=has_gemma_channel,
         has_recipient_channel_structure=has_recipient_channel,
         has_message_frame_structure=has_message_frame,
@@ -452,6 +473,17 @@ def _read_template(model_dir: Path, source: Optional[str]) -> tuple[str, str]:
     body = _read_embedded_template(model_dir / "chat_template.json")
     if body is not None:
         return body, CHAT_TEMPLATE_JSON
+
+    # Native Mistral 5 (Tekken v15) snapshots ship params.json + tekken.json
+    # without a separate chat_template.jinja.
+    if (model_dir / "tekken.json").is_file() and (model_dir / "params.json").is_file():
+        from heylook_llm.modality_detect import is_mistral5_params
+
+        params_data = _read_json(model_dir / "params.json")
+        if is_mistral5_params(params_data):
+            from heylook_llm.models.mistral5.template import MISTRAL5_CHAT_TEMPLATE
+
+            return MISTRAL5_CHAT_TEMPLATE, "mistral5_tekken"
     return "", AUTO
 
 
@@ -672,6 +704,14 @@ def _read_eos_tokens(model_dir: Path, tokenizer_json=None, tokenizer_config=None
             if s:
                 out.add(s)
 
+    if not out and (model_dir / "tekken.json").is_file():
+        tekken = _read_json(model_dir / "tekken.json")
+        if isinstance(tekken, dict):
+            for entry in tekken.get("special_tokens") or ():
+                if isinstance(entry, dict) and entry.get("token_str") == "</s>":
+                    out.add("</s>")
+                    break
+
     return frozenset(out)
 
 
@@ -718,5 +758,16 @@ def _read_special_tokens(model_dir: Path, tokenizer_json=None, tokenizer_config=
                 content = entry.get("content")
                 if isinstance(content, str) and content:
                     specials.add(content)
+
+    # tekken.json (native Mistral Tekken v11/v15 special tokens)
+    if not specials and (model_dir / "tekken.json").is_file():
+        tekken = _read_json(model_dir / "tekken.json")
+        if isinstance(tekken, dict):
+            for entry in tekken.get("special_tokens") or ():
+                if not isinstance(entry, dict):
+                    continue
+                token_str = entry.get("token_str")
+                if isinstance(token_str, str) and token_str:
+                    specials.add(token_str)
 
     return frozenset(specials)

@@ -192,6 +192,25 @@ def drop_modules_without_weights(
         )
 
 
+def materialize_model_parameters(model: nn.Module) -> None:
+    """Materialize model parameters layer-by-layer to bound peak unified memory.
+
+    Evaluating each decoder layer sequentially prevents lazy ``mx.stack`` /
+    weight-repack graphs across all layers (e.g. 400B+ MoE checkpoints) from
+    coexisting simultaneously in Metal memory before intermediates are freed.
+    """
+    lm = getattr(model, "language_model", model)
+    inner = getattr(lm, "model", lm)
+    layers = getattr(inner, "layers", None)
+    if isinstance(layers, list) and len(layers) > 1:
+        for layer in layers:
+            params = layer.parameters()
+            if params:
+                mx.eval(params)
+        mx.clear_cache()
+    mx.eval(model.parameters())
+
+
 def install_model_weights(
     model: nn.Module,
     config: dict[str, Any],
@@ -241,7 +260,7 @@ def install_model_weights(
     if not lazy:
         # Materialize on the loading worker so mmap views never stay bound to a
         # transient thread-local stream when served across request workers.
-        mx.eval(model.parameters())
+        materialize_model_parameters(model)
 
     model.model_path = model_path
     model.eval()

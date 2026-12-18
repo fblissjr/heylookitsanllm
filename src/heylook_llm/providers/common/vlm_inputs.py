@@ -40,25 +40,33 @@ def thinking_for_template(msg_dict: dict, template_info=None) -> dict:
         return msg_dict
     if template_info is None or getattr(template_info, 'has_thinking_markers', False) \
             and not getattr(template_info, 'reads_reasoning_content', False):
-        return _reconstruct_thinking(msg_dict)
+        open_tag = getattr(template_info, 'thinking_open_tag', '<think>') or '<think>'
+        close_tag = getattr(template_info, 'thinking_close_tag', '</think>') or '</think>'
+        return _reconstruct_thinking(msg_dict, open_tag=open_tag, close_tag=close_tag)
     msg_dict.pop('thinking', None)
     if getattr(template_info, 'reads_reasoning_content', False):
         msg_dict['reasoning_content'] = thinking
     return msg_dict
 
 
-def _reconstruct_thinking(msg_dict: dict) -> dict:
+def _reconstruct_thinking(
+    msg_dict: dict, *, open_tag: str = "<think>", close_tag: str = "</think>"
+) -> dict:
     """Reconstruct model-specific thinking tags in assistant message content.
 
-    If an assistant message carries a 'thinking' field, prepend <think>...</think>
-    tags so the tokenizer sees the full thinking block as part of the content.
+    If an assistant message carries a 'thinking' field, prepend the model's
+    thinking markers (e.g. ``<think>...</think>`` or ``[THINK]...[/THINK]``)
+    so the tokenizer sees the full thinking block as part of the content.
     The 'thinking' key is removed from the dict so it does not leak into the
     chat template.
     """
     thinking = msg_dict.pop('thinking', None)
     if thinking and msg_dict.get('role') == 'assistant':
         content = msg_dict.get('content', '')
-        msg_dict['content'] = f"<think>\n{thinking}\n</think>\n{content}"
+        if open_tag == "[THINK]":
+            msg_dict['content'] = f"{open_tag}{thinking}{close_tag}{content}"
+        else:
+            msg_dict['content'] = f"{open_tag}\n{thinking}\n{close_tag}\n{content}"
     return msg_dict
 
 

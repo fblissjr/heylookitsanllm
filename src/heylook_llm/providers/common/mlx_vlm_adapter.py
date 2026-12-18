@@ -42,9 +42,12 @@ def prepare_inputs(*args: Any, **kwargs: Any) -> Any:
 
 
 def apply_chat_template(*args: Any, **kwargs: Any) -> Any:
-    from mlx_vlm.prompt_utils import apply_chat_template as _apply_chat_template
+    from mlx_vlm import prompt_utils
+    from mlx_vlm.prompt_utils import MessageFormat
 
-    return _apply_chat_template(*args, **kwargs)
+    prompt_utils.MODEL_CONFIG.setdefault("mistral5", MessageFormat.LIST_WITH_IMAGE_FIRST)
+    prompt_utils.MODEL_CONFIG.setdefault("mistral5_text", MessageFormat.TEXT_ONLY)
+    return prompt_utils.apply_chat_template(*args, **kwargs)
 
 
 def model_remapping() -> dict[str, str]:
@@ -313,6 +316,70 @@ def load_processor_for_checkpoint(
     processor = load_processor(model_path, True, eos_token_ids=eos_token_ids, **kwargs)
     if image_processor is not None:
         processor.image_processor = image_processor
+    return processor
+
+
+def attach_processor_detokenizer(
+    processor: Any,
+    model_path: Any,
+    *,
+    eos_token_ids: Any = None,
+) -> Any:
+    """Attach streaming ``detokenizer`` and ``StoppingCriteria`` to a native processor."""
+    import json
+    from pathlib import Path
+    from mlx_vlm.tokenizer_utils import (
+        BPEStreamingDetokenizer,
+        NaiveStreamingDetokenizer,
+        SPMStreamingDetokenizer,
+        _is_bpe_decoder,
+        _is_spm_decoder,
+        _is_spm_decoder_no_space,
+        load_tokenizer,
+    )
+    from mlx_vlm.utils import StoppingCriteria
+
+    path = Path(model_path)
+    tokenizer_obj = (
+        processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    )
+    detokenizer_class: Any = None
+    if (path / "tokenizer.json").is_file():
+        detokenizer_class = load_tokenizer(path, return_tokenizer=False)
+    else:
+        backend = getattr(tokenizer_obj, "backend_tokenizer", None)
+        if backend is not None and callable(getattr(backend, "to_str", None)):
+            try:
+                decoder = json.loads(backend.to_str()).get("decoder")
+                if _is_bpe_decoder(decoder):
+                    detokenizer_class = BPEStreamingDetokenizer
+                elif _is_spm_decoder(decoder):
+                    detokenizer_class = SPMStreamingDetokenizer
+                elif _is_spm_decoder_no_space(decoder):
+                    from functools import partial
+
+                    detokenizer_class = partial(
+                        SPMStreamingDetokenizer, trim_space=False
+                    )
+            except Exception:
+                detokenizer_class = None
+    if detokenizer_class is None:
+        detokenizer_class = NaiveStreamingDetokenizer
+
+    try:
+        processor.detokenizer = detokenizer_class(tokenizer_obj)
+    except AttributeError:
+        return processor
+
+    criteria = StoppingCriteria(
+        eos_token_ids,
+        tokenizer_obj,
+        additional_eos_token_ids=getattr(processor, "additional_eos_token_ids", ()),
+    )
+    if hasattr(processor, "tokenizer"):
+        processor.tokenizer.stopping_criteria = criteria
+    else:
+        processor.stopping_criteria = criteria
     return processor
 
 

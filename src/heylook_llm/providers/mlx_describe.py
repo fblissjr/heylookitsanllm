@@ -106,17 +106,14 @@ _CONTEXT_LENGTH_KEYS = (
 
 @lru_cache(maxsize=64)
 def _config_json_context_length(model_path: str) -> int | None:
-    """The context window an MLX checkpoint declares in its config.json:
+    """The context window an MLX checkpoint declares in its config.json or params.json:
     a top-level key first, then the nested ``text_config`` /
     ``language_config`` block VLM wrappers and Qwen-style MoE configs put
     the language head in. Cached per path: one file read per model per
     listing adds up, and checkpoints change only with a restart in practice."""
-    import json
-    try:
-        with open(Path(model_path) / "config.json", encoding="utf-8") as f:
-            config = json.load(f)
-    except (OSError, ValueError):
-        return None
+    from heylook_llm.modality_detect import read_model_config_json
+
+    config = read_model_config_json(Path(model_path))
     if not isinstance(config, dict):
         return None
     blocks = [config] + [config.get(k) for k in ("text_config", "language_config")]

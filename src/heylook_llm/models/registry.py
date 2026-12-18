@@ -14,12 +14,18 @@ from pathlib import Path
 import struct
 from typing import Any, Optional
 
-NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {"qwen4_exp_text": "qwen4_moe_text"}
+NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {
+    "qwen4_exp_text": "qwen4_moe_text",
+    "nemochonk": "mistral5",
+    "mistral_large5": "mistral5",
+    "nemochonk_text": "mistral5_text",
+    "mistral_large5_text": "mistral5_text",
+}
 NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen4_moe", "qwen4_exp", "qwen4", "gemma4"}
+    {"qwen4_moe", "qwen4_exp", "qwen4", "mistral5", "gemma4"}
 )
 NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen4_moe_text", "qwen4_text", "gemma4_text"}
+    {"qwen4_moe_text", "qwen4_text", "mistral5_text", "gemma4_text"}
 )
 _CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
     NATIVE_VLM_MODEL_TYPES | NATIVE_TEXT_MODEL_TYPES
@@ -29,12 +35,14 @@ NATIVE_MODEL_TYPES: frozenset[str] = _CANONICAL_NATIVE_MODEL_TYPES | frozenset(
 )
 NATIVE_DRAFTER_KIND_BY_MODEL_TYPE: dict[str, str] = {
     "qwen4_exp_mtp": "mtp",
+    "mistral5_mtp": "mtp",
+    "nemochonk_mtp": "mtp",
     "gemma4_assistant": "mtp",
     "gemma4_dspark": "dflash",
     "dflash2": "dflash",
     "qwen3_dflash": "dflash",
 }
-_MTP_WEIGHT_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
+_MTP_WEIGHT_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.", "mtp_")
 
 
 def native_models_enabled() -> bool:
@@ -102,19 +110,23 @@ def has_bundled_native_mtp(
         mt = read_checkpoint_model_type(path)
     if canonical_native_model_type(mt) is None:
         return False
-    index_file = path / "model.safetensors.index.json"
-    if index_file.is_file():
-        try:
-            weight_map = json.loads(index_file.read_text(encoding="utf-8")).get(
-                "weight_map", {}
-            )
-            if isinstance(weight_map, dict):
-                return any(
-                    isinstance(k, str) and k.startswith(_MTP_WEIGHT_PREFIXES)
-                    for k in weight_map
+    for index_name in (
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    ):
+        index_file = path / index_name
+        if index_file.is_file():
+            try:
+                weight_map = json.loads(index_file.read_text(encoding="utf-8")).get(
+                    "weight_map", {}
                 )
-        except (OSError, ValueError):
-            pass
+                if isinstance(weight_map, dict):
+                    return any(
+                        isinstance(k, str) and k.startswith(_MTP_WEIGHT_PREFIXES)
+                        for k in weight_map
+                    )
+            except (OSError, ValueError):
+                pass
     for shard in sorted(path.glob("*.safetensors")):
         try:
             with shard.open("rb") as fh:
@@ -172,6 +184,7 @@ def load_model_and_processor(
         load_checkpoint_config,
         load_checkpoint_weights,
     )
+
     raw_cfg = load_checkpoint_config(resolved_dir)
     weights, declared_keys = load_checkpoint_weights(resolved_dir)
 
@@ -184,9 +197,9 @@ def load_model_and_processor(
         )
 
         if canon_mt == "gemma4":
-            cfg: Any = Gemma4ModelConfig.from_dict(raw_cfg)
+            cfg = Gemma4ModelConfig.from_dict(raw_cfg)
             cfg.model_path = str(resolved_dir)
-            model: Any = Gemma4ModelWrapper(cfg, skip_audio=skip_audio)
+            model = Gemma4ModelWrapper(cfg, skip_audio=skip_audio)
         else:
             nested_text = raw_cfg.get("text_config")
             text_raw = (
@@ -201,6 +214,22 @@ def load_model_and_processor(
             cfg = Gemma4TextConfig.from_dict(text_raw)
             cfg.model_path = str(resolved_dir)
             model = Gemma4TextModelWrapper(cfg)
+    elif canon_mt in ("mistral5", "mistral5_text"):
+        from .mistral5 import (
+            Mistral5ModelConfig,
+            Mistral5ModelWrapper,
+            Mistral5TextConfig,
+            Mistral5TextModelWrapper,
+        )
+
+        if canon_mt == "mistral5" and raw_cfg.get("vision_config"):
+            cfg: Any = Mistral5ModelConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model: Any = Mistral5ModelWrapper(cfg)
+        else:
+            cfg = Mistral5TextConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model = Mistral5TextModelWrapper(cfg)
     else:
         from .qwen4 import (
             Qwen4ModelConfig,
@@ -251,11 +280,21 @@ def load_model_and_processor(
     if not lazy and callable(getattr(model.language_model, "bind_runtime_optimizations", None)):
         model.language_model.bind_runtime_optimizations()
 
-    processor = mlx_vlm_adapter.load_processor_for_checkpoint(
-        resolved_dir,
-        model_type=canon_mt,
-        eos_token_ids=getattr(cfg, "eos_token_id", None),
-    )
+    if canon_mt in ("mistral5", "mistral5_text") and (resolved_dir / "tekken.json").is_file():
+        from .mistral5.processor import load_mistral5_processor
+
+        processor = load_mistral5_processor(resolved_dir)
+        processor = mlx_vlm_adapter.attach_processor_detokenizer(
+            processor,
+            resolved_dir,
+            eos_token_ids=getattr(cfg, "eos_token_id", None),
+        )
+    else:
+        processor = mlx_vlm_adapter.load_processor_for_checkpoint(
+            resolved_dir,
+            model_type=canon_mt,
+            eos_token_ids=getattr(cfg, "eos_token_id", None),
+        )
     return model, processor
 
 
@@ -352,7 +391,32 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             drafter._heylook_native_drafter = True
             return drafter, "mtp"
 
-        if canonical_native_model_type(mt) is not None and has_bundled_qwen4_mtp(resolved_dir):
+        if mt in ("mistral5_mtp", "nemochonk_mtp"):
+            from .mistral5.mtp import Mistral5MTPConfig, Mistral5MTPDraftModel
+
+            cfg = Mistral5MTPConfig.from_dict(raw_cfg)
+            drafter = Mistral5MTPDraftModel(cfg)
+            weights, _ = load_checkpoint_weights(resolved_dir)
+            weights = drafter.sanitize(weights)
+            install_model_weights(
+                drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True
+            )
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
+
+        canon_mt = canonical_native_model_type(mt)
+        if canon_mt in ("mistral5", "mistral5_text"):
+            from .mistral5.mtp import (
+                has_bundled_mistral5_mtp,
+                load_bundled_mistral5_mtp,
+            )
+
+            if has_bundled_mistral5_mtp(resolved_dir):
+                drafter = load_bundled_mistral5_mtp(resolved_dir, lazy=lazy)
+                drafter._heylook_native_drafter = True
+                return drafter, "mtp"
+
+        if canon_mt is not None and has_bundled_qwen4_mtp(resolved_dir):
             drafter = load_bundled_qwen4_mtp(resolved_dir, lazy=lazy)
             drafter._heylook_native_drafter = True
             return drafter, "mtp"

@@ -277,7 +277,8 @@ def _thinking_resume_opener(template_info) -> str | None:
     if getattr(template_info, "has_message_frame_structure", False):
         return "<|message_model|><|content_thinking|>"
     if getattr(template_info, "has_thinking_markers", False):
-        return "<think>\n"
+        open_tag = getattr(template_info, "thinking_open_tag", "<think>") or "<think>"
+        return open_tag if open_tag == "[THINK]" else f"{open_tag}\n"
     return None
 
 

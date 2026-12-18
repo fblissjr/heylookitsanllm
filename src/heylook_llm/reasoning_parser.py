@@ -913,6 +913,8 @@ def select_reasoning_parser(
             allow_open=not prefilled_closed,
             strip_leading_open=bool(initial and prefills and not resumes_thinking),
             tool_exit_spec=tool_exit_spec,
+            open_tag=getattr(template_info, "thinking_open_tag", "<think>") or "<think>",
+            close_tag=getattr(template_info, "thinking_close_tag", "</think>") or "</think>",
         )
     else:
         parser = PassThroughParser()

@@ -80,7 +80,7 @@ _TOOL_PRESERVE_TOKENS: dict[str, frozenset[str]] = {
         "<|tool_calls_section_begin|>", "<|tool_calls_section_end|>",
         "<|tool_call_begin|>", "<|tool_call_argument_begin|>", "<|tool_call_end|>",
     }),
-    "mistral": frozenset({"[TOOL_CALLS]"}),
+    "mistral": frozenset({"[TOOL_CALLS]", "[ARGS]"}),
     # The whole message frame: mlx-vlm's inkling module starts a call at
     # <|message_model|> and ends it at <|end_message|>, and
     # reasoning_parser.MessageFrameParser hands a tool message on verbatim.

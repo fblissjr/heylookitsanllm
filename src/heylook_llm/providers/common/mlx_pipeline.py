@@ -332,16 +332,60 @@ def compute_asymmetric_layer_split(
     return spans
 
 
-def should_keep_weight_key(tensor_name: str, assignment: PipelineAssignment) -> bool:
+def _raw_mistral5_slot_to_block_map(model_path: Path) -> Optional[dict[int, int]]:
+    """Map raw Mistral 5 sublayer slots ``layers.<slot>.*`` to logical decoder block indices."""
+    model_dir = Path(model_path).expanduser()
+    if (model_dir / "config.json").is_file():
+        return None
+    params_path = model_dir / "params.json"
+    if not params_path.is_file():
+        return None
+    try:
+        raw = json.loads(params_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    from heylook_llm.modality_detect import is_mistral5_params
+
+    if not is_mistral5_params(raw):
+        return None
+    pattern = str(raw.get("hybrid_layer_pattern") or "")
+    slots: dict[int, int] = {}
+    i = 0
+    block_idx = 0
+    while i < len(pattern):
+        if pattern[i] not in "M*":
+            return None
+        slots[i] = block_idx
+        has_ffn = i + 1 < len(pattern) and pattern[i + 1] in "-E"
+        if has_ffn:
+            slots[i + 1] = block_idx
+        i += 1 + int(has_ffn)
+        block_idx += 1
+    return slots
+
+
+def should_keep_weight_key(
+    tensor_name: str,
+    assignment: PipelineAssignment,
+    *,
+    raw_slot_to_block: Optional[dict[int, int]] = None,
+) -> bool:
     """Return True if `tensor_name` belongs to `assignment.rank`.
 
-    - Any key matching `layers.<idx>.*` is kept iff `assignment.owns_layer(idx)`.
+    - Any key matching `layers.<idx>.*` is kept iff `assignment.owns_layer(idx)`
+      (mapping raw Mistral 5 sublayer slots through `raw_slot_to_block` when present).
     - Non-layer keys (`vision_tower`, `embed_tokens`, `norm`, `lm_head`) are kept
       on Rank 0 (`assignment.rank == 0`) and dropped on worker ranks (`rank > 0`).
     """
     m = _LAYER_KEY_RE.search(tensor_name)
     if m is not None:
-        return assignment.owns_layer(int(m.group(1)))
+        raw_idx = int(m.group(1))
+        if raw_slot_to_block is not None and tensor_name.startswith("layers."):
+            mapped = raw_slot_to_block.get(raw_idx)
+            if mapped is None:
+                return assignment.rank == 0
+            return assignment.owns_layer(mapped)
+        return assignment.owns_layer(raw_idx)
     return assignment.rank == 0
 
 
@@ -352,14 +396,13 @@ def filter_safetensors_for_rank(
     """Return the subset of `.safetensors` files in `model_path` needed by
     `assignment.rank`.
 
-    When `model.safetensors.index.json` is present:
-    - Rank 0 loads non-layer weights (`embed_tokens`, `vision_tower`, `norm`,
-      `lm_head`) plus shards holding `layers.{start_layer..end_layer-1}`.
-    - Worker ranks (`rank > 0`) load ONLY shards holding
-      `layers.{start_layer..end_layer-1}`.
+    Supports both HF `model.safetensors.index.json` and native Mistral
+    `consolidated.safetensors.index.json` shard maps.
     """
     model_dir = Path(model_path).expanduser()
     index_file = model_dir / "model.safetensors.index.json"
+    if not index_file.is_file():
+        index_file = model_dir / "consolidated.safetensors.index.json"
     if not index_file.is_file():
         return sorted(model_dir.glob("*.safetensors"))
 
@@ -373,9 +416,10 @@ def filter_safetensors_for_rank(
     if not weight_map:
         return sorted(model_dir.glob("*.safetensors"))
 
+    slot_map = _raw_mistral5_slot_to_block_map(model_dir)
     needed_files: set[str] = set()
     for tensor_name, filename in weight_map.items():
-        if should_keep_weight_key(tensor_name, assignment):
+        if should_keep_weight_key(tensor_name, assignment, raw_slot_to_block=slot_map):
             needed_files.add(filename)
 
     return [model_dir / fname for fname in sorted(needed_files)]
@@ -653,7 +697,7 @@ def prepare_worker_via_control_port(
 
     # If config.json exists locally, compute worker manifest now; otherwise
     # let the worker offer config.json + any files it has first!
-    if (resolved_dir / "config.json").is_file():
+    if (resolved_dir / "config.json").is_file() or (resolved_dir / "params.json").is_file():
         file_manifest, files_by_name = _build_worker_manifest()
     else:
         file_manifest, files_by_name = [], {}
@@ -1476,11 +1520,19 @@ def apply_asymmetric_pipeline(
     # _IdentityEmbed drops their uninitialized parameters before mx.eval and
     # ensures lm(...) on Rank 1 returns the exact sent tensor from layer L-1.
     if rank > 0:
-        for attr in ("vision_tower", "visual", "multi_modal_projector", "audio_tower"):
+        for attr in (
+            "vision_tower",
+            "visual",
+            "multi_modal_projector",
+            "audio_tower",
+            "patch_merger",
+            "vision_language_adapter",
+            "pre_mm_projector_norm",
+        ):
             if hasattr(model, attr):
                 setattr(model, attr, None)
         for target_obj in (inner, lm, model):
-            for attr in ("embed_tokens", "norm", "lm_head"):
+            for attr in ("embed_tokens", "norm", "lm_head", "wide_residual_readout"):
                 if hasattr(target_obj, attr) and getattr(target_obj, attr) is not None:
                     setattr(target_obj, attr, _IdentityEmbed())
     if not hasattr(lm, "make_cache"):
@@ -1522,13 +1574,31 @@ def apply_asymmetric_pipeline(
 
 
 def read_total_layers_from_config(model_path: Path) -> int:
-    """Read `num_hidden_layers` from `<model_path>/config.json`."""
-    cfg_path = Path(model_path).expanduser() / "config.json"
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    """Read logical decoder layer count from ``config.json`` or Mistral ``params.json``."""
+    from heylook_llm.modality_detect import read_model_config_json
+
+    model_dir = Path(model_path).expanduser()
+    cfg = read_model_config_json(model_dir)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Could not read config.json or params.json in {model_dir}")
     text_cfg = cfg.get("text_config") or cfg.get("llm_config") or cfg
     num_layers = text_cfg.get("num_hidden_layers") or cfg.get("num_hidden_layers")
     if not num_layers:
-        raise ValueError(f"Could not determine num_hidden_layers in {cfg_path}")
+        pattern = text_cfg.get("hybrid_layer_pattern") or cfg.get("hybrid_layer_pattern")
+        if isinstance(pattern, str) and pattern:
+            slot_map = _raw_mistral5_slot_to_block_map(model_dir)
+            if slot_map:
+                num_layers = max(slot_map.values()) + 1
+            else:
+                i = 0
+                count = 0
+                while i < len(pattern):
+                    has_ffn = i + 1 < len(pattern) and pattern[i + 1] in "-E"
+                    count += 1
+                    i += 1 + int(has_ffn)
+                num_layers = count
+    if not num_layers:
+        raise ValueError(f"Could not determine num_hidden_layers in {model_dir}")
     return int(num_layers)
 
 
@@ -1549,6 +1619,7 @@ def selective_safetensors_load_scope(
         return
 
     needed_paths = {p.resolve() for p in filter_safetensors_for_rank(model_path, assignment)}
+    slot_map = _raw_mistral5_slot_to_block_map(model_path)
 
     with _MX_LOAD_PATCH_LOCK:
         orig_mx_load = mx.load
@@ -1567,7 +1638,9 @@ def selective_safetensors_load_scope(
                     return {
                         k: v
                         for k, v in raw.items()
-                        if should_keep_weight_key(k, assignment)
+                        if should_keep_weight_key(
+                            k, assignment, raw_slot_to_block=slot_map
+                        )
                     }
                 return raw
             return orig_mx_load(file, *args, **kwargs)
@@ -1674,7 +1747,9 @@ def selective_pipeline_load(
 
     apply_asymmetric_pipeline(model, group=group, ratios=ratios)
     setattr(model, "_pipeline_group", group)
-    mx.eval(model.parameters())
+    from heylook_llm.models._primitives.loader import materialize_model_parameters
+
+    materialize_model_parameters(model)
     model.eval()
     if getattr(model, "_heylook_native_model", False):
         _bind_native = getattr(
