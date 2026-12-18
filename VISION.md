@@ -42,13 +42,16 @@ driver and a workbench at the same time.
    mean lowest common denominator: a control one engine cannot honor is
    refused on that engine, and the report says so.
 6. **Build on upstream; own what you specialize.** mlx-vlm and llama.cpp are
-   the default home for models and kernels. heylook pins exact versions,
+   the default home for day-0 models and kernels. heylook pins exact versions,
    sends fixes back, and carries a fix only until upstream has it; each
    carried fix has a test that says when to delete it. heylook owns outright
-   any piece it chooses to specialize and tune for the models in daily use on
-   this machine: on MLX that starts with the runtime around mlx-vlm's models
-   (scheduling, cache policy, sampling and drafting policy) and can reach
-   loading, quantization and model code. The owner chooses when to
+   the pieces it chooses to specialize and tune for the models in daily use on
+   this machine: on MLX that includes the `B=1` runtime (scheduling, cache
+   policy, sampling and drafting policy), shared primitives and Metal kernels
+   (`src/heylook_llm/models/_primitives/`), and the four native model families
+   (`qwen4`, `gemma4`, `qwen3_5`, and `mistral5`, plus their drafters), while
+   keeping `mlx-vlm` behind `mlx_vlm_adapter.py` as the day-0 fallback zoo and
+   `HEYLOOK_NATIVE_MODELS=0` reference. The owner chooses when to
    specialize, knowing the cost of owning it. Owned code is measured against
    the upstream reference before it replaces it, and it is kept only while it
    earns its place. heylook takes the best tool or artifact for a job from any
@@ -72,10 +75,11 @@ reporting whether a model runs on MLX or llama.cpp, with less code on each
 side of that line, not more. Toward models that are fast in real use, which
 means reusing what was already computed (multi-turn context, long system
 prompts, images) rather than chasing raw throughput. On MLX that means a thin
-runtime of heylook's own over mlx-vlm's models, tuned model by model for the
-ones in daily use, rather than waiting for upstream to schedule, cache or
-draft the way this machine needs. And toward a codebase small and legible
-enough that one person, helped by agents, can keep it honest.
+`B=1` runtime and owned native implementations for the daily-driver families
+(`qwen4`, `gemma4`, `qwen3_5`, `mistral5`) over shared primitives, with
+`mlx-vlm` serving everything else on day 0, rather than waiting for upstream to
+schedule, cache or draft the way this machine needs. And toward a codebase small
+and legible enough that one person, helped by agents, can keep it honest.
 
 ## Changing this document
 
