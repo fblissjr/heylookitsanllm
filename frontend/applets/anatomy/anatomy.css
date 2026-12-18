@@ -317,6 +317,7 @@
       color: var(--ink);
     }
     .token-band__stream {
+      contain: layout style;
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
@@ -578,6 +579,7 @@
     .tablist {
       display: flex;
       overflow-x: auto;
+      overscroll-behavior-x: contain;
       gap: var(--space-1);
       border-bottom: 1px solid var(--line);
       margin-bottom: var(--space-2);
@@ -606,6 +608,7 @@
 
     .table-wrapper {
       overflow: auto;
+      overscroll-behavior: contain;
       max-inline-size: 100%;
       max-block-size: min(28rem, 60dvh);
       border: 1px solid var(--line);

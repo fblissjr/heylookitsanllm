@@ -594,6 +594,10 @@ export default createApplet({
       return parts.join(' · ');
     }
 
+    const paintTtsProgress = ctx.throttleTime((info) => {
+      if (ctx.alive) setStatus(ttsTelemetry, `Playing · ${fmtTtsMeta(info)}`);
+    }, 250);
+
     ttsSpeakBtn.addEventListener('click', async () => {
       s.player.unlock();
       let payload;
@@ -617,9 +621,10 @@ export default createApplet({
             if (ctx.alive) setStatus(ttsTelemetry, `Playing · ${fmtTtsMeta(info)}`);
           },
           onProgress: (info) => {
-            if (ctx.alive) setStatus(ttsTelemetry, `Playing · ${fmtTtsMeta(info)}`);
+            if (ctx.alive) paintTtsProgress(info);
           },
         });
+        paintTtsProgress.cancel();
         if (!ctx.alive) return;
         setStatus(ttsTelemetry, res.aborted ? 'Stopped.' : `Done · ${fmtTtsMeta(res)}`);
       } catch (err) {
@@ -714,18 +719,21 @@ export default createApplet({
       try {
         s.recordedVoiceBlob = null;
         const rec = await startMicRecorder({ targetSampleRate: 16000 });
-        // Suspended (keepAlive) while the permission prompt was up: cancelActiveRecorders already ran.
-        if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+        // Suspended (keepAlive) or tab hidden while the permission prompt was up.
+        if (!rec || !ctx.alive || !ctx.active || document.visibilityState === 'hidden') {
+          await rec?.cancel?.();
+          return;
+        }
         s.voiceRecorder = rec;
         voiceRecBtn.setAttribute('aria-pressed', 'true');
         voiceRecBtn.classList.add('btn--recording');
         voiceRecBtn.textContent = 'Stop recording';
         voiceRecInfo.textContent = '0.0s…';
         s.voiceRecTimer = setInterval(() => {
-          if (ctx.alive && s.voiceRecorder) {
+          if (ctx.alive && ctx.active && s.voiceRecorder) {
             voiceRecInfo.textContent = `${s.voiceRecorder.elapsedSeconds().toFixed(1)}s…`;
           }
-        }, 150);
+        }, 500);
       } catch (err) {
         if (ctx.alive) setStatus(voiceFormStatus, err.message, true);
       } finally {
@@ -890,18 +898,21 @@ export default createApplet({
       sttRecBtn.disabled = true;
       try {
         const rec = await startMicRecorder({ targetSampleRate: 16000 });
-        // Suspended (keepAlive) while the permission prompt was up: cancelActiveRecorders already ran.
-        if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+        // Suspended (keepAlive) or tab hidden while the permission prompt was up.
+        if (!rec || !ctx.alive || !ctx.active || document.visibilityState === 'hidden') {
+          await rec?.cancel?.();
+          return;
+        }
         s.recorder = rec;
         sttRecBtn.setAttribute('aria-pressed', 'true');
         sttRecBtn.classList.add('btn--recording');
         sttRecBtn.textContent = 'Stop & transcribe';
         setStatus(sttTelemetry, 'Recording 0.0s…');
         s.recTimer = setInterval(() => {
-          if (ctx.alive && s.recorder) {
+          if (ctx.alive && ctx.active && s.recorder) {
             setStatus(sttTelemetry, `Recording ${s.recorder.elapsedSeconds().toFixed(1)}s…`);
           }
-        }, 150);
+        }, 500);
       } catch (err) {
         if (ctx.alive) setStatus(sttTelemetry, err.message, true);
       } finally {
@@ -938,17 +949,34 @@ export default createApplet({
 
     // ---- Model discovery ---------------------------------------------------
 
+    let voicesLoadedAt = 0;
+    let lastModelsSig = '';
     async function refreshModels({ preserveSelection = false, force = preserveSelection } = {}) {
       const prevTts = ttsModelSelect.value;
       const prevStt = sttModelSelect.value;
+      const voicesFresh = !force && voicesLoadedAt > 0 && (Date.now() - voicesLoadedAt) < 5000;
       const [all, voicesPayload] = await Promise.all([
         ctx.server.getModels({ force, signal: ctx.signal }),
-        listNamedVoices({ signal: ctx.signal }).catch(() => null),
+        voicesFresh
+          ? Promise.resolve({ voices: s.managedVoices })
+          : listNamedVoices({ signal: ctx.signal }).catch(() => null),
       ]);
       if (!ctx.alive) return;
+      if (!voicesFresh && Array.isArray(voicesPayload?.voices)) {
+        voicesLoadedAt = Date.now();
+      }
       s.managedVoices = Array.isArray(voicesPayload?.voices) ? voicesPayload.voices : null;
-      s.ttsModels = all.filter(isTtsModel);
-      s.sttModels = all.filter(isSttModel);
+      const nextTts = all.filter(isTtsModel);
+      const nextStt = all.filter(isSttModel);
+      const nextSig = JSON.stringify([
+        nextTts.map((m) => m.id),
+        nextStt.map((m) => m.id),
+        (s.managedVoices ?? []).map((v) => v?.name ?? v),
+      ]);
+      if (preserveSelection && nextSig === lastModelsSig) return;
+      lastModelsSig = nextSig;
+      s.ttsModels = nextTts;
+      s.sttModels = nextStt;
 
       ttsModelSelect.replaceChildren(
         ...s.ttsModels.map((m) => el('option', { value: m.id }, [m.id])),
@@ -1038,6 +1066,8 @@ export default createApplet({
 
     ctx.onSuspend(() => {
       cancelActiveRecorders();
+      try { ttsAudioPlayer.pause(); } catch { /* ignore */ }
+      if (!s.player.isPlaying()) s.player.suspend();
     });
     ctx.onHide(() => {
       cancelActiveRecorders();

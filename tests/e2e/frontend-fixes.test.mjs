@@ -5,6 +5,9 @@ import { createDocumentWriter } from '../../frontend/js/document-writer.js';
 import { isOffDepth, createSettingsBag } from '../../frontend/js/settings.js';
 import { onBeforeLogout, logoutSession } from '../../frontend/js/api.js';
 import { diagnoseLoadError } from '../../frontend/core/shell.js';
+import { createServerStore } from '../../frontend/core/server.js';
+import { createApplet } from '../../frontend/core/applet.js';
+import { releaseCanvas } from '../../frontend/js/utils.js';
 import { paintPromptPreview } from '../../frontend/js/prompt-preview.js';
 
 test('FB-35: keepalive putSystemPrompt aborts an in-flight non-keepalive PUT without firing onError', async () => {
@@ -212,4 +215,85 @@ test('FB-57: paintPromptPreview discloses staged composer attachments', () => {
     globalThis.document = origDoc;
     globalThis.Node = origNode;
   }
+});
+
+test('iOS opt: createServerStore.getPresets deduplicates concurrent calls, caches within TTL, and invalidates cleanly', async () => {
+  let fetches = 0;
+  const store = createServerStore({
+    async listPresets() {
+      fetches += 1;
+      await new Promise((r) => setTimeout(r, 5));
+      return { presets: [{ id: `p${fetches}`, name: `Preset ${fetches}` }] };
+    },
+  });
+
+  const [a, b] = await Promise.all([store.getPresets(), store.getPresets()]);
+  assert.equal(fetches, 1, 'concurrent getPresets must share one in-flight request');
+  assert.equal(a[0].id, 'p1');
+  assert.equal(b[0].id, 'p1');
+
+  const cached = await store.getPresets();
+  assert.equal(fetches, 1, 'warm getPresets must hit cache within FRESH_MS');
+  assert.equal(cached[0].id, 'p1');
+
+  store.invalidatePresets();
+  const refreshed = await store.getPresets();
+  assert.equal(fetches, 2, 'invalidatePresets must force next read to refetch');
+  assert.equal(refreshed[0].id, 'p2');
+});
+
+test('iOS opt: createApplet coalesces duplicate hide/resume edges and gates suspended keepAlive panes', async () => {
+  const docTarget = new EventTarget();
+  const winTarget = new EventTarget();
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  let visState = 'visible';
+  Object.defineProperty(docTarget, 'visibilityState', { get: () => visState });
+  globalThis.document = docTarget;
+  globalThis.window = winTarget;
+
+  try {
+    let hides = 0;
+    let resumes = 0;
+    const applet = createApplet({
+      setup(ctx) {
+        ctx.onHide(() => { hides += 1; });
+        ctx.onResume(() => { resumes += 1; });
+      },
+    });
+    const dispose = await applet.mount({});
+
+    // Back-to-back visibilitychange(hidden) + pagehide must coalesce to 1 hide.
+    visState = 'hidden';
+    docTarget.dispatchEvent(new Event('visibilitychange'));
+    winTarget.dispatchEvent(new Event('pagehide'));
+    assert.equal(hides, 1);
+
+    // Back-to-back visibilitychange(visible) + pageshow(persisted) must coalesce to 1 resume.
+    visState = 'visible';
+    docTarget.dispatchEvent(new Event('visibilitychange'));
+    const ps = new Event('pageshow');
+    ps.persisted = true;
+    winTarget.dispatchEvent(ps);
+    assert.equal(resumes, 1);
+
+    // Suspended keepAlive pane must ignore onResume while hidden behind another applet.
+    applet.suspend();
+    await new Promise((r) => setTimeout(r, 260));
+    docTarget.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(resumes, 1, 'suspended keepAlive pane must not fire onResume');
+
+    await dispose();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});
+
+test('iOS opt: releaseCanvas zeroes canvas dimensions safely to release WebKit IOSurfaces', () => {
+  const c = { width: 2048, height: 1536 };
+  releaseCanvas(c);
+  assert.equal(c.width, 0);
+  assert.equal(c.height, 0);
+  releaseCanvas(null);
 });

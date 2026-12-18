@@ -13,6 +13,7 @@ export const LS_PREFIX = 'heylook.';
 export const STORAGE_KEYS = Object.freeze({
   CHAT_DRAFT_PROMPT: 'chat.draft-prompt',
   CHAT_LAST_CONVERSATION: 'chat.last-conversation',
+  RETIRED_SWEEP: 'storage.retired-sweep',
 });
 
 // Single registry of every browser-stored key.
@@ -30,6 +31,13 @@ export const STORAGE_REGISTRY = Object.freeze([
     fullKey: `${LS_PREFIX}${STORAGE_KEYS.CHAT_LAST_CONVERSATION}`,
     feature: 'chat',
     holds: 'ID of the conversation last viewed in this browser',
+  }),
+  Object.freeze({
+    kind: 'localStorage',
+    key: STORAGE_KEYS.RETIRED_SWEEP,
+    fullKey: `${LS_PREFIX}${STORAGE_KEYS.RETIRED_SWEEP}`,
+    feature: 'storage',
+    holds: 'Fingerprint of the last completed retired-key and IndexedDB cleanup sweep',
   }),
 ]);
 
@@ -80,7 +88,21 @@ export const RETIRED_DATABASES = Object.freeze([
   'heylook',
 ]);
 
+const RETIRED_SWEEP_SIG = [
+  ...MOVED_KEYS.map(([from, to]) => `${from}>${to}`),
+  ...RETIRED_KEYS,
+  ...RETIRED_DATABASES.map((d) => `idb:${d}`),
+].join('|');
+
 export function sweepRetiredStorage() {
+  // Skip waking WebKit's IndexedDB SQLite IPC on every cold reload once this
+  // exact retired-key/DB set has already been swept on this origin.
+  try {
+    if (localStorage.getItem(LS_PREFIX + STORAGE_KEYS.RETIRED_SWEEP) === RETIRED_SWEEP_SIG) {
+      return;
+    }
+  } catch { /* storage unavailable */ }
+
   for (const [from, to] of MOVED_KEYS) {
     try {
       const held = localStorage.getItem(from);
@@ -96,4 +118,7 @@ export function sweepRetiredStorage() {
       if (typeof indexedDB !== 'undefined') indexedDB.deleteDatabase(dbName);
     } catch { /* indexedDB unavailable */ }
   }
+  try {
+    localStorage.setItem(LS_PREFIX + STORAGE_KEYS.RETIRED_SWEEP, RETIRED_SWEEP_SIG);
+  } catch { /* storage unavailable */ }
 }

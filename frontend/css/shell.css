@@ -1,12 +1,10 @@
 /* heylook v4 -- unified mobile-first applet shell, swipeable switcher, and native dialog drawer. */
 
-@property --switcher-backdrop {
-  syntax: '<number>';
-  inherits: true;
-  initial-value: 0;
-}
-
 @layer shell {
+  /* Suppress the default :root view-transition snapshot so applet switches only
+     capture #main (2 textures instead of 4 @3x full-screen GPU snapshots). */
+  :root { view-transition-name: none; }
+
   /* Single-world layout across iPhone Safari and desktop Chrome:
      minimal top bar + 100% width applet stage. */
   #app {
@@ -14,7 +12,6 @@
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     height: 100dvh;
-    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
     background: var(--bg);
   }
 
@@ -25,7 +22,10 @@
     align-items: center;
     gap: var(--space-2);
     min-height: calc(var(--shell-bar-h) + env(safe-area-inset-top, 0px));
-    padding: calc(var(--space-1) + env(safe-area-inset-top, 0px)) var(--space-3) var(--space-1);
+    padding-top: calc(var(--space-1) + env(safe-area-inset-top, 0px));
+    padding-bottom: var(--space-1);
+    padding-inline-start: calc(var(--space-3) + env(safe-area-inset-left, 0px));
+    padding-inline-end: calc(var(--space-3) + env(safe-area-inset-right, 0px));
     background: var(--surface);
     border-bottom: 1px solid var(--line);
     z-index: var(--z-raised);
@@ -293,6 +293,7 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     view-transition-name: applet-stage;
   }
@@ -321,7 +322,6 @@
 
   .switcher-dialog {
     --switcher-width: min(21rem, 84dvw, calc(100dvw - 24px));
-    --switcher-backdrop: 0;
 
     inset: 0;
     width: auto;
@@ -338,9 +338,7 @@
   .switcher-dialog:not([open]) { display: none; }
   .switcher-dialog::backdrop {
     background: var(--scrim);
-    opacity: var(--switcher-backdrop);
-    overflow: hidden;
-    overscroll-behavior: contain;
+    opacity: 0;
   }
 
   .switcher-scroller {
@@ -365,34 +363,36 @@
   @supports (animation-timeline: scroll()) {
     .switcher-dialog {
       timeline-scope: --switcher-fade;
-      animation: switcher-fade-backdrop linear both;
-      animation-timeline: --switcher-fade;
     }
     .switcher-scroller {
       scroll-timeline: --switcher-fade x;
     }
+    .switcher-dialog::backdrop {
+      animation: switcher-fade-backdrop linear both;
+      animation-timeline: --switcher-fade;
+    }
     @keyframes switcher-fade-backdrop {
-      0%   { --switcher-backdrop: 1; }
-      100% { --switcher-backdrop: 0; }
+      0%   { opacity: 1; }
+      100% { opacity: 0; }
     }
   }
   @supports not (animation-timeline: scroll()) {
-    .switcher-dialog[open] {
-      --switcher-backdrop: 1;
+    .switcher-dialog[open]::backdrop {
+      opacity: 1;
     }
   }
 
   .switcher-sheet {
     display: flex;
     flex-direction: column;
-    height: 100svh;
+    height: 100dvh;
+    contain: layout style;
     background: var(--surface);
     border-inline-end: 1px solid var(--line-strong);
-    box-shadow: 4px 0 24px var(--shadow-ink);
+    box-shadow: 4px 0 18px var(--shadow-ink);
     overflow-y: auto;
     overscroll-behavior: contain;
     scroll-snap-align: start;
-    padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: max(var(--space-4), env(safe-area-inset-bottom, 0px));
     padding-inline-start: env(safe-area-inset-left, 0px);
   }
@@ -404,7 +404,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
-    padding: var(--space-3) var(--space-4);
+    padding: calc(var(--space-3) + env(safe-area-inset-top, 0px)) var(--space-4) var(--space-3);
     background: var(--surface);
     border-bottom: 1px solid var(--line);
     z-index: 1;
@@ -590,12 +590,13 @@
   dialog.drawer::backdrop {
     background: var(--scrim);
     opacity: 1;
-    overflow: hidden;
-    overscroll-behavior: contain;
     transition: opacity var(--t-fast) var(--ease),
                 overlay var(--t-fast),
                 display var(--t-fast);
     transition-behavior: allow-discrete;
+  }
+  @media (max-width: 26rem) {
+    dialog.drawer { box-shadow: none; }
   }
   @starting-style {
     dialog.drawer[open] { transform: translateX(100%); }

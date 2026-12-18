@@ -1,6 +1,6 @@
 // Embeddings studio applet (#/embeddings): Compare workbench and Embedding Lab (retrieval benchmark).
 import { createApplet } from "../../core/applet.js";
-import { createEl as el, wireDialogLightDismiss } from "../../js/utils.js";
+import { createEl as el, downloadBlob, wireDialogLightDismiss } from "../../js/utils.js";
 import { requestId, httpError } from "../../js/api.js";
 import {
   buildPlan, buildSampleDataset, embedWithRetry,
@@ -15,10 +15,7 @@ function field(label, control) {
   return el("label", { class: "embeddings__field" }, [el("span", {}, [label]), control]);
 }
 function download(value, filename = "embeddings.json") {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
-  const a = el("a", { href: url, download: filename });
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }), filename);
 }
 
 const signed = (n) => (n == null ? "–" : `${n < 0 ? "−" : "+"}${Math.abs(n).toFixed(3)}`);
@@ -71,7 +68,12 @@ export default createApplet({
     // Video window preview dialog
     let previewUrl = null;
     const previewTitle = el("strong", {});
-    const previewVideo = el("video", { class: "embeddings__preview-media", controls: true, preload: "auto" });
+    const previewVideo = el("video", {
+      class: "embeddings__preview-media",
+      controls: true,
+      playsInline: true,
+      preload: "metadata",
+    });
     const previewFrames = el("div", { class: "embeddings__win-frames" });
     const previewDialog = el("dialog", { class: "embeddings__dialog", closedby: "any", "aria-label": "Video window preview" }, [
       el("div", { class: "embeddings__dialog-head" }, [
@@ -83,8 +85,10 @@ export default createApplet({
     ]);
     wireDialogLightDismiss(previewDialog);
     function cleanupPreview() {
+      previewVideo.onloadedmetadata = null;
       previewVideo.pause?.();
       previewVideo.removeAttribute("src");
+      try { previewVideo.load?.(); } catch { /* ignore */ }
       previewFrames.replaceChildren();
       if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
     }
@@ -299,7 +303,19 @@ export default createApplet({
           if (e.item.file) {
             const win = e.item.windows && info.video_windows ? { sampling: e.item.windows } : null;
             const cacheKey = `${e.item.file}|${e.item.windows || ""}`;
-            if (!labBlocks.has(cacheKey)) labBlocks.set(cacheKey, mediaBlock(s.labFiles.get(e.item.file), win));
+            if (!labBlocks.has(cacheKey)) {
+              // Cap retained base64 blocks to bound Jetsam memory on iOS Safari and
+              // evict rejected promises so transient failures can be retried.
+              if (labBlocks.size >= 8) {
+                const oldestKey = labBlocks.keys().next().value;
+                labBlocks.delete(oldestKey);
+              }
+              const pending = mediaBlock(s.labFiles.get(e.item.file), win).catch((err) => {
+                if (labBlocks.get(cacheKey) === pending) labBlocks.delete(cacheKey);
+                throw err;
+              });
+              labBlocks.set(cacheKey, pending);
+            }
             content.push(await labBlocks.get(cacheKey));
           }
           input.push({ content, ...(prompt ? { prompt_name: prompt } : {}) });
@@ -676,7 +692,17 @@ export default createApplet({
           ] : []),
           el("div", { class: "embeddings__table-scroll", tabIndex: 0, "aria-label": "Similarity table" }, [table]),
           button("Download vectors", () => download({ labels, ...result })),
-          el("details", {}, [el("summary", {}, ["Inspect vectors"]), el("pre", {}, [JSON.stringify(result.data, null, 2)])]));
+          (() => {
+            const pre = el("pre", {});
+            let rendered = false;
+            const details = el("details", {}, [el("summary", {}, ["Inspect vectors"]), pre]);
+            details.addEventListener("toggle", () => {
+              if (!details.open || rendered) return;
+              rendered = true;
+              pre.textContent = JSON.stringify(result.data, null, 2);
+            });
+            return details;
+          })());
         status.textContent = `Complete${result.elapsed_ms != null ? ` in ${(result.elapsed_ms / 1000).toFixed(2)}s` : ""}. ${result.input_tokens == null ? "Token usage unavailable." : `${result.input_tokens} input tokens.`}`;
       } catch (error) {
         if (ctx.alive) status.textContent = error.name === "AbortError" ? "Stopped." : error.message;

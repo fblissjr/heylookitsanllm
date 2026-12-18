@@ -69,7 +69,7 @@ The frontend UI acts as an **in-memory mirror of the SQLite database**:
 ### 2.2. Mobile Safari Backgrounding & Teardown Flushes
 iOS Safari brings a backgrounded tab back with the heap it had, and every write the page makes is **whole-value from that mirror** (prompt keystroke PUT, params PUT, preset Save snapshot) -- so a stale mirror re-plays old state over newer edits. That is why resume is an invalidation point at all.
 
-- The lifecycle edges are `createApplet`'s `ctx.onHide` / `ctx.onResume`, each of which binds **both** event spellings. Never hand-wire `visibilitychange` / `pagehide` / `pageshow` in an applet.
+- The lifecycle edges are `createApplet`'s `ctx.onHide` / `ctx.onResume`, each of which binds **both** event spellings and coalesces back-to-back Safari `visibilitychange` + `pagehide`/`pageshow` edges within a 250 ms window. `ctx.onResume` also gates on `ctx.active` by default so suspended `keepAlive` applets do not wake up and hit the network while hidden behind another applet. Never hand-wire `visibilitychange` / `pagehide` / `pageshow` in an applet.
 - **Every debounced writer owns its hide flush** the way it owns its teardown flush (`prompt-section`, `settingsBag.bindDocument(...)` via its `onHide` argument). Leaving it to the consumer to remember is how one shipped without.
 - **A debounced write carries its target and its payload from the moment it was scheduled.** `settingsBag.bindDocument(...)` records the document id and the settings bag when a setting changes and writes exactly those when its timer fires; a change on a different document flushes the write still owed first. Reading the open document and the panel at fire time sent a change to whichever document had become active inside the debounce window. The panel's typed fields commit on every `input` event (`commitAsTyped`), because `change` waits for a blur that WebKit does not produce when a button is tapped.
 - Hide flushes send with `keepalive` **and are dispatched ahead of the PUT chain** -- a request queued behind an in-flight PUT is never sent if the page unloads.
@@ -77,8 +77,8 @@ iOS Safari brings a backgrounded tab back with the heap it had, and every write 
 
 ### 2.3. Unified Browser Storage (`storage.js`)
 All browser-local persistence in `frontend/js/` goes through [`storage.js`](../../frontend/js/storage.js) (enforced by `tests/unit/test_frontend_storage_guard.py`):
-- **One registry (`STORAGE_REGISTRY`):** declares every `localStorage` key (`heylook.chat.draft-prompt`, `heylook.chat.last-conversation`), along with which feature owns it and what it holds (`heylook.notebook.draft-prompt` sits in `RETIRED_KEYS` and is swept on startup).
-- **Startup sweep (`sweepRetiredStorage`):** moves renamed `localStorage` keys (`MOVED_KEYS`), removes retired `localStorage` keys (`RETIRED_KEYS`), and deletes retired `IndexedDB` databases (`RETIRED_DATABASES`: `embed-kit:media-finder` and `heylook`).
+- **One registry (`STORAGE_REGISTRY`):** declares every `localStorage` key (`heylook.chat.draft-prompt`, `heylook.chat.last-conversation`, `heylook.storage.retired-sweep`), along with which feature owns it and what it holds (`heylook.notebook.draft-prompt` sits in `RETIRED_KEYS` and is swept on startup).
+- **Startup sweep (`sweepRetiredStorage`):** moves renamed `localStorage` keys (`MOVED_KEYS`), removes retired `localStorage` keys (`RETIRED_KEYS`), deletes retired `IndexedDB` databases (`RETIRED_DATABASES`: `embed-kit:media-finder` and `heylook`), and stamps `heylook.storage.retired-sweep` with a signature derived from those lists so repeat cold reloads on the same origin skip waking WebKit's IndexedDB IPC.
 
 ---
 

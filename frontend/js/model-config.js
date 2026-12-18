@@ -494,13 +494,15 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
     }));
   }
 
+  const tmplCtl = new AbortController();
   async function load() {
     if (loaded) return;
     loaded = true;
     say('Loading…');
     try {
-      render(await api.adminChatTemplate(model.id));
+      render(await api.adminChatTemplate(model.id, { signal: tmplCtl.signal }));
     } catch (e) {
+      if (e?.name === 'AbortError') return;
       loaded = false; // let the next open retry
       say(`Could not read the template: ${e.message}`, 'error');
       // Show the draft and let it be edited. `render()` never ran, so without
@@ -558,7 +560,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
     () => commit(() => api.adminDelChatTemplate(model.id), 'Reverting…'),
     'Discard your override?');
 
-  return { el };
+  return { el, dispose: () => tmplCtl.abort() };
 }
 
 function buildFitMeter({ model, overrides, onGate }) {
@@ -576,13 +578,16 @@ function buildFitMeter({ model, overrides, onGate }) {
     rowsEl, observedEl, verdictEl,
   ]);
 
+  let observedCtl = null;
   async function refreshObserved() {
     if (!model.loaded) return;
+    observedCtl?.abort();
+    observedCtl = new AbortController();
     try {
       // force_refresh: the metrics snapshot is 30s-cached, and right after a
       // (re)load the cached entry predates it -- the one moment this line
       // exists for is exactly when the cache is wrong.
-      const metrics = await api.systemMetrics(true);
+      const metrics = await api.systemMetrics(true, { signal: observedCtl.signal });
       const reading = metrics?.models?.[model.id];
       const mb = reading?.memory_mb;
       // Null is unknown (gguf: the process footprint was unreadable); an
@@ -735,6 +740,8 @@ function buildFitMeter({ model, overrides, onGate }) {
     scheduleRefresh.cancel();
     ctl?.abort();
     ctl = null;
+    observedCtl?.abort();
+    observedCtl = null;
   };
   return { el, refresh, refreshObserved, scheduleRefresh, dispose };
 }
@@ -778,6 +785,8 @@ export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
     if (offBtn) offBtn.disabled = next;
   };
 
+  let panelEl = null;
+
   saveSnapBtn.addEventListener('click', async () => {
     if (busy || !model.loaded) return;
     setBusy(true);
@@ -786,11 +795,13 @@ export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
         filename: pinnedName || 'prefix_snapshot.safetensors',
         pin: true,
       });
+      if (panelEl && !panelEl.isConnected) return;
       const note = `Saved ${res.filename} (${res.tokens} tok, ${formatBytes(res.file_bytes)})`
         + (res.pinned ? ' — will preload on next load.' : '.');
       if (res.model) onSaved(res.model, note);
       else statusEl.textContent = note;
     } catch (err) {
+      if (panelEl && !panelEl.isConnected) return;
       onError(`Prefix snapshot failed: ${err.message}`);
     } finally {
       setBusy(false);
@@ -805,8 +816,10 @@ export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
         const res = await api.adminUpdateModel(model.id, {
           config: { prefix_snapshot_path: null },
         });
+        if (panelEl && !panelEl.isConnected) return;
         onSaved(res.model, 'Prefix snapshot turned off — cache will start empty on next load.');
       } catch (err) {
+        if (panelEl && !panelEl.isConnected) return;
         onError(`Could not turn off prefix snapshot: ${err.message}`);
       } finally {
         setBusy(false);
@@ -814,13 +827,14 @@ export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
     });
   }
 
-  return createEl('details', { class: 'cfg-section', open: Boolean(pinnedName) }, [
+  panelEl = createEl('details', { class: 'cfg-section', open: Boolean(pinnedName) }, [
     createEl('summary', { class: 'cfg-section__title' }, [
       pinnedName ? `Prefix snapshot · on (${pinnedName})` : 'Prefix snapshot · off',
     ]),
     statusEl,
     createEl('div', { class: 'cfg-actions' }, [saveSnapBtn, offBtn, hintEl]),
   ]);
+  return panelEl;
 }
 
 // createModelConfigEditor({ model, fields, draft, initialNote, onError,
@@ -1060,6 +1074,9 @@ export function createModelConfigEditor({ model, fields: allFields, draft, initi
   return {
     el: createEl('div', { class: 'model-config' }, children),
     announce: () => { if (mountNote && !noteEl.textContent) setNote(mountNote); },
-    dispose: () => fitMeter.dispose(),
+    dispose: () => {
+      fitMeter.dispose();
+      chatTemplate.dispose();
+    },
   };
 }

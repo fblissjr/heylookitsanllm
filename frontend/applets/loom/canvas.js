@@ -83,9 +83,24 @@ export function createCanvasController({
     lastWeave: null,
   };
 
+  let lastZoomText = '';
+  let transformRaf = null;
+
   function applyTransform() {
     world.style.transform = `translate3d(${view.tx}px, ${view.ty}px, 0) scale(${view.scale})`;
-    zoomLabel.textContent = `${Math.round(view.scale * 100)}%`;
+    const nextZoomText = `${Math.round(view.scale * 100)}%`;
+    if (nextZoomText !== lastZoomText) {
+      lastZoomText = nextZoomText;
+      zoomLabel.textContent = nextZoomText;
+    }
+  }
+
+  function scheduleTransform() {
+    if (transformRaf !== null) return;
+    transformRaf = requestAnimationFrame(() => {
+      transformRaf = null;
+      applyTransform();
+    });
   }
 
   function zoomAround(nextScale, pivotX, pivotY) {
@@ -141,10 +156,12 @@ export function createCanvasController({
   fitBtn.addEventListener('click', fit);
   centerBtn.addEventListener('click', centerOnActive);
 
-  // 1-pointer drag-to-pan on empty canvas background + 2-pointer pinch-to-zoom & midpoint pan
+  // 1-pointer drag-to-pan (including over cards past a 6px slop) + 2-pointer pinch-to-zoom & midpoint pan
   const activePointers = new Map();
   let panState = null;
   let pinchState = null;
+  let suppressNextClick = false;
+  const PAN_SLOP_PX = 6;
 
   function beginPinch() {
     const pts = [...activePointers.values()];
@@ -155,14 +172,25 @@ export function createCanvasController({
     const startMidX = (p1.x + p2.x) / 2 - rect.left;
     const startMidY = (p1.y + p2.y) / 2 - rect.top;
     pinchState = {
+      rectLeft: rect.left,
+      rectTop: rect.top,
       startDist,
       startScale: view.scale,
       worldX: (startMidX - view.tx) / view.scale,
       worldY: (startMidY - view.ty) / view.scale,
     };
     panState = null;
+    suppressNextClick = true;
     wrap.classList.add('loom-canvas-wrap--panning');
   }
+
+  wrap.addEventListener('click', (e) => {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   wrap.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -176,16 +204,20 @@ export function createCanvasController({
     });
 
     if (activePointers.size === 1) {
-      if (startedOnNode) return;
+      suppressNextClick = false;
       panState = {
         pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
         origTx: view.tx,
         origTy: view.ty,
+        startedOnNode,
+        engaged: !startedOnNode,
       };
-      wrap.classList.add('loom-canvas-wrap--panning');
-      try { wrap.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+      if (!startedOnNode) {
+        wrap.classList.add('loom-canvas-wrap--panning');
+        try { wrap.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+      }
     } else if (activePointers.size === 2) {
       for (const pid of activePointers.keys()) {
         try { wrap.setPointerCapture?.(pid); } catch { /* ignore */ }
@@ -202,10 +234,9 @@ export function createCanvasController({
 
     if (activePointers.size >= 2 && pinchState) {
       const [p1, p2] = activePointers.values();
-      const rect = wrap.getBoundingClientRect();
       const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-      const midX = (p1.x + p2.x) / 2 - rect.left;
-      const midY = (p1.y + p2.y) / 2 - rect.top;
+      const midX = (p1.x + p2.x) / 2 - pinchState.rectLeft;
+      const midY = (p1.y + p2.y) / 2 - pinchState.rectTop;
       const nextScale = clamp(
         pinchState.startScale * (dist / pinchState.startDist),
         MIN_SCALE,
@@ -214,14 +245,23 @@ export function createCanvasController({
       view.scale = nextScale;
       view.tx = midX - pinchState.worldX * nextScale;
       view.ty = midY - pinchState.worldY * nextScale;
-      applyTransform();
+      scheduleTransform();
       return;
     }
 
     if (activePointers.size === 1 && panState && e.pointerId === panState.pointerId) {
-      view.tx = panState.origTx + (e.clientX - panState.startX);
-      view.ty = panState.origTy + (e.clientY - panState.startY);
-      applyTransform();
+      const dx = e.clientX - panState.startX;
+      const dy = e.clientY - panState.startY;
+      if (!panState.engaged) {
+        if (Math.hypot(dx, dy) < PAN_SLOP_PX) return;
+        panState.engaged = true;
+        suppressNextClick = true;
+        wrap.classList.add('loom-canvas-wrap--panning');
+        try { wrap.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+      }
+      view.tx = panState.origTx + dx;
+      view.ty = panState.origTy + dy;
+      scheduleTransform();
     }
   });
 
@@ -238,19 +278,17 @@ export function createCanvasController({
     pinchState = null;
     if (activePointers.size === 1) {
       const [remId, rem] = activePointers.entries().next().value;
-      if (!rem.startedOnNode) {
-        panState = {
-          pointerId: remId,
-          startX: rem.x,
-          startY: rem.y,
-          origTx: view.tx,
-          origTy: view.ty,
-        };
-        wrap.classList.add('loom-canvas-wrap--panning');
-      } else {
-        panState = null;
-        wrap.classList.remove('loom-canvas-wrap--panning');
-      }
+      panState = {
+        pointerId: remId,
+        startX: rem.x,
+        startY: rem.y,
+        origTx: view.tx,
+        origTy: view.ty,
+        startedOnNode: rem.startedOnNode,
+        engaged: !rem.startedOnNode,
+      };
+      if (!rem.startedOnNode) wrap.classList.add('loom-canvas-wrap--panning');
+      else wrap.classList.remove('loom-canvas-wrap--panning');
       return;
     }
 
@@ -380,11 +418,26 @@ export function createCanvasController({
     }
   }
 
+  function dispose() {
+    if (transformRaf !== null) {
+      cancelAnimationFrame(transformRaf);
+      transformRaf = null;
+    }
+    window.removeEventListener('pointerup', endPointer);
+    window.removeEventListener('pointercancel', endPointer);
+    activePointers.clear();
+    panState = null;
+    pinchState = null;
+    view.lastLayout = null;
+    view.lastWeave = null;
+  }
+
   return {
     element: wrap,
     render,
     fit,
     centerOnActive,
     resetFit() { view.hasFitted = false; },
+    dispose,
   };
 }

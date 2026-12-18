@@ -53,6 +53,10 @@ export function createServerStore(client = api) {
   let adminLoadedAt = 0;
   let adminInFlight = null;
 
+  let presets = [];
+  let presetsLoadedAt = 0;
+  let presetsInFlight = null;
+
   const busyApplets = new Map(); // appletId -> label
   const warnings = new Map(); // id -> { id, message, at }
   let session = hasActiveSession();
@@ -106,6 +110,30 @@ export function createServerStore(client = api) {
         .finally(() => { adminInFlight = null; });
     }
     return raceAbort(adminInFlight, signal);
+  }
+
+  function applyPresets(rows) {
+    presets = Array.isArray(rows) ? rows : [];
+    presetsLoadedAt = Date.now();
+    emit('presets', { presets });
+  }
+
+  function invalidatePresets() {
+    presetsLoadedAt = 0;
+  }
+
+  async function getPresets({ force = false, signal } = {}) {
+    const fresh = presetsLoadedAt > 0 && (Date.now() - presetsLoadedAt) < FRESH_MS;
+    if (!force && fresh) return presets;
+    if (!presetsInFlight) {
+      presetsInFlight = Promise.resolve(client.listPresets())
+        .then((res) => {
+          applyPresets(res?.presets ?? []);
+          return presets;
+        })
+        .finally(() => { presetsInFlight = null; });
+    }
+    return raceAbort(presetsInFlight, signal);
   }
 
   async function refresh({ force = true, models: wantModels = true, admin: wantAdmin = true, signal } = {}) {
@@ -172,7 +200,11 @@ export function createServerStore(client = api) {
       session = Boolean(active);
       emit('session', { hasSession: session });
     });
+    let lastResumeAt = 0;
     const onResume = () => {
+      const now = Date.now();
+      if (now - lastResumeAt < 250) return;
+      lastResumeAt = now;
       refresh({ force: true, models: true, admin: true }).catch(() => {});
     };
     document.addEventListener('visibilitychange', () => {
@@ -191,6 +223,8 @@ export function createServerStore(client = api) {
     get adminById() { return adminById; },
     get loadedIds() { return loadedIds; },
     get adminLoadedAt() { return adminLoadedAt; },
+    get presets() { return presets; },
+    get presetsLoadedAt() { return presetsLoadedAt; },
     get hasSession() { return session; },
     get busyApplets() { return busyApplets; },
     get warnings() { return [...warnings.values()]; },
@@ -206,6 +240,9 @@ export function createServerStore(client = api) {
     supportsApplet,
     getModels,
     getAdminModels,
+    getPresets,
+    applyPresets,
+    invalidatePresets,
     refresh,
     updateAdminRow,
     setAppletBusy,

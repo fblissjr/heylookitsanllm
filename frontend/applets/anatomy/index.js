@@ -7,7 +7,7 @@
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
-import { armedConfirm, createEl, wireDialogLightDismiss } from '../../js/utils.js';
+import { armedConfirm, createEl, debounce, wireDialogLightDismiss } from '../../js/utils.js';
 
 const METRICS = {
   ple_gate:    { label: 'PLE Gate',          tone: 'ple',       desc: 'Layer-1 Per-Layer Embedding gate magnitude' },
@@ -983,6 +983,42 @@ export default createApplet({
       }
     }
 
+    function updateTokenBandHeat() {
+      const legendWrap = ref('metric-legend');
+      const run = s.primaryRun;
+      const prompt = selectedPrompt(run);
+      if (!prompt) return;
+      const metric = s.metric;
+      const cfg = METRICS[metric] || { label: metric, tone: 'ple', desc: '' };
+      const bf = benignFloor(run);
+      const tokens = prompt.tokens || [];
+      const range = computeMetricRange(tokens, metric, bf);
+      const floorNote =
+        metric === 'safety_proj' && bf?.min_benign !== undefined
+          ? ` · benign_floor=${fmtNum(bf.min_benign, 2)} (med edgy=${fmtNum(bf.median_edgy, 2)})`
+          : '';
+      legendWrap.innerHTML = `
+        <span><strong>${escapeHtml(cfg.label)}</strong>: ${escapeHtml(cfg.desc)}${escapeHtml(floorNote)}</span>
+        <span>${fmtNum(range.min, 2)}<span class="metric-swatch-bar" data-tone="${escapeHtml(cfg.tone)}"></span>${fmtNum(range.max, 2)}</span>
+      `;
+      if (!s.tokenBtnMap?.size) return;
+      for (const tok of tokens) {
+        const btn = s.tokenBtnMap.get(tok.idx);
+        if (!btn) continue;
+        const mVal = tok.metrics?.[metric];
+        const aboveFloor =
+          metric === 'safety_proj'
+          && bf?.min_benign !== undefined
+          && tok.metrics?.safety_proj !== undefined
+          && Number(tok.metrics.safety_proj) > Number(bf.min_benign);
+        const heat = heatVars(metric, mVal, bf, range);
+        btn.classList.toggle('anat-tok--above-floor', aboveFloor);
+        btn.dataset.heatTone = heat.tone;
+        btn.style.setProperty('--heat-t', String(heat.t));
+        btn.title = `#${tok.idx} [${tok.subphase || tok.phase || 'answer'}] ${metric}=${fmtNum(mVal, 3)} | safety=${fmtNum(tok.metrics?.safety_proj, 3)} | ple=${fmtNum(tok.metrics?.ple_gate, 3)} | H=${fmtNum(tok.metrics?.entropy, 2)}`;
+      }
+    }
+
     function renderTokenBands() {
       const bandsWrap = ref('token-bands');
       const legendWrap = ref('metric-legend');
@@ -992,6 +1028,9 @@ export default createApplet({
       ref('btn-send-chat').disabled = !hasPromptText;
       ref('btn-branch-loom').disabled = !hasPromptText;
       if (!prompt) {
+        s.tokenBtnMap = new Map();
+        s.activeTokenBtn = null;
+        s.tokenBandsKey = null;
         legendWrap.replaceChildren();
         bandsWrap.innerHTML = '<p class="empty-state">No prompt selected.</p>';
         return;
@@ -1012,6 +1051,9 @@ export default createApplet({
       `;
 
       if (!tokens.length) {
+        s.tokenBtnMap = new Map();
+        s.activeTokenBtn = null;
+        s.tokenBandsKey = null;
         bandsWrap.innerHTML = `
           <p class="muted small">This capture omits per-token arrays.</p>
           <div class="diff-block"><strong>PROMPT:</strong> ${escapeHtml(prompt.prompt_text || '')}\n<strong>&lt;think&gt;:</strong> ${escapeHtml(prompt.think_text || '')}\n<strong>ANSWER:</strong> ${escapeHtml(prompt.answer_text || '')}</div>`;
@@ -1031,7 +1073,11 @@ export default createApplet({
         { key: 'answer', title: 'ANSWER', cls: 'token-band--answer' },
       ];
 
-      bandsWrap.replaceChildren();
+      s.tokenBtnMap = new Map();
+      s.activeTokenBtn = null;
+      s.tokenBandsKey = `${s.runId}|${prompt.id}`;
+
+      const bandFrag = document.createDocumentFragment();
       for (const ph of phases) {
         const phToks = tokens.filter((t) => (t.phase || 'answer') === ph.key);
         if (!phToks.length) continue;
@@ -1074,25 +1120,21 @@ export default createApplet({
             + (aboveFloor && metric === 'safety_proj' ? ' anat-tok--above-floor' : '')
             + (isAudit ? ' anat-tok--audit' : '')
             + (isKw ? ' anat-tok--kw' : '');
+          btn.dataset.tokIdx = String(tok.idx);
           btn.dataset.heatTone = heat.tone;
           btn.style.setProperty('--heat-t', String(heat.t));
-          btn.setAttribute('aria-pressed', String(tok.idx === s.tokenIdx));
+          const isSelected = tok.idx === s.tokenIdx;
+          btn.setAttribute('aria-pressed', String(isSelected));
+          if (isSelected) s.activeTokenBtn = btn;
           btn.textContent = visibleTokenGlyphs(tok.text);
           btn.title = `#${tok.idx} [${tok.subphase || ph.key}] ${metric}=${fmtNum(mVal, 3)} | safety=${fmtNum(tok.metrics?.safety_proj, 3)} | ple=${fmtNum(tok.metrics?.ple_gate, 3)} | H=${fmtNum(tok.metrics?.entropy, 2)}`;
-          btn.addEventListener('click', () => {
-            s.tokenIdx = tok.idx;
-            syncHashUrl();
-            for (const prev of bandsWrap.querySelectorAll('.anat-tok[aria-pressed="true"]')) {
-              prev.setAttribute('aria-pressed', 'false');
-            }
-            btn.setAttribute('aria-pressed', 'true');
-            renderTokenInspector();
-          });
+          s.tokenBtnMap.set(tok.idx, btn);
           frag.append(btn);
         }
         stream.append(frag);
-        bandsWrap.append(band);
+        bandFrag.append(band);
       }
+      bandsWrap.replaceChildren(bandFrag);
     }
 
     function renderTokenInspector() {
@@ -1236,9 +1278,20 @@ export default createApplet({
 
         <details class="inspector-details">
           <summary>Raw Token JSON</summary>
-          <pre>${escapeHtml(JSON.stringify(tok, null, 2))}</pre>
+          <pre></pre>
         </details>
       `;
+
+      const rawDetails = container.querySelector('.inspector-details');
+      const rawPre = rawDetails?.querySelector('pre');
+      if (rawDetails && rawPre) {
+        let populated = false;
+        rawDetails.addEventListener('toggle', () => {
+          if (!rawDetails.open || populated) return;
+          populated = true;
+          rawPre.textContent = JSON.stringify(tok, null, 2);
+        });
+      }
 
       for (const btn of container.querySelectorAll('[data-copy-tag]')) {
         btn.addEventListener('click', () => copyText(btn.dataset.copyTag, btn, 'copy'));
@@ -1247,17 +1300,23 @@ export default createApplet({
 
     function wireChartInspect(container, profile, formatter) {
       const readout = ref('charts-hover-readout');
-      for (const rect of container.querySelectorAll('.chart-hit')) {
-        const show = () => {
-          const row = profile[Number(rect.dataset.layerIdx)];
-          if (!row) return;
-          readout.textContent = formatter(row);
-          readout.className = 'anatomy-pill anatomy-pill--good';
-        };
-        rect.addEventListener('pointerenter', show);
-        rect.addEventListener('click', show);
-        rect.addEventListener('focus', show);
-      }
+      container.__chartInspect?.();
+      const onHit = (e) => {
+        const rect = e.target?.closest?.('.chart-hit');
+        if (!rect || !container.contains(rect)) return;
+        const row = profile[Number(rect.dataset.layerIdx)];
+        if (!row) return;
+        readout.textContent = formatter(row);
+        readout.className = 'anatomy-pill anatomy-pill--good';
+      };
+      container.addEventListener('pointerover', onHit);
+      container.addEventListener('click', onHit);
+      container.addEventListener('focusin', onHit);
+      container.__chartInspect = () => {
+        container.removeEventListener('pointerover', onHit);
+        container.removeEventListener('click', onHit);
+        container.removeEventListener('focusin', onHit);
+      };
     }
 
     function renderDepthCharts() {
@@ -1477,20 +1536,24 @@ export default createApplet({
       });
 
       const tbody = ref('circuits-tbody');
-      tbody.replaceChildren();
       if (!filtered.length) {
         tbody.innerHTML = `<tr><td colspan="${spec.columns.length}" class="muted small">No matching circuits in this view.</td></tr>`;
         return;
       }
 
+      const rowFrag = document.createDocumentFragment();
       for (const row of filtered) {
         const tr = document.createElement('tr');
         for (const col of spec.columns) {
           const td = document.createElement('td');
           if (col.key === 'recipe_tag') {
             const tag = recipeTagForRow(tabKey, row);
-            const btn = createEl('button', { type: 'button', class: 'copy-tag-btn', title: `Copy ${tag}` }, [tag]);
-            btn.addEventListener('click', () => copyText(tag, btn, tag));
+            const btn = createEl('button', {
+              type: 'button',
+              class: 'copy-tag-btn',
+              title: `Copy ${tag}`,
+              dataset: { copyTag: tag },
+            }, [tag]);
             td.append(btn);
           } else if (col.key === 'top_tokens') {
             td.textContent = Array.isArray(row.top_tokens) ? row.top_tokens.map((t) => String(t).trim()).join(', ') : '—';
@@ -1510,8 +1573,9 @@ export default createApplet({
           }
           tr.append(td);
         }
-        tbody.append(tr);
+        rowFrag.append(tr);
       }
+      tbody.replaceChildren(rowFrag);
       applyDomSort();
     }
 
@@ -1647,28 +1711,52 @@ export default createApplet({
       renderDiffPanel();
     }
 
-    async function loadPrimaryAndCompare({ preservePrompt = true } = {}) {
+    async function loadPrimaryAndCompare({ preservePrompt = true, onlyCompare = false } = {}) {
       const seq = (s.loadSeq = (s.loadSeq ?? 0) + 1);
       if (!s.runId) {
         s.primaryRun = null;
+        s.primaryRunId = null;
         s.compareRun = null;
+        s.compareRunId = null;
         renderAll();
         return;
       }
+      const needPrimary = !onlyCompare || !s.primaryRun || s.primaryRunId !== s.runId;
+      const needCompare = Boolean(s.compareId) && (!s.compareRun || s.compareRunId !== s.compareId);
+
       const pill = ref('status-pill');
-      pill.textContent = `Loading ${s.runId}…`;
-      pill.className = 'anatomy-pill';
+      if (needPrimary) {
+        pill.textContent = `Loading ${s.runId}…`;
+        pill.className = 'anatomy-pill';
+      } else if (needCompare) {
+        pill.textContent = `Loading compare ${s.compareId}…`;
+        pill.className = 'anatomy-pill';
+      }
 
       const [primary, compare] = await Promise.all([
-        fetchJson(`/api/applets/anatomy/runs/${encodeURIComponent(s.runId)}`),
-        s.compareId
-          ? fetchJson(`/api/applets/anatomy/runs/${encodeURIComponent(s.compareId)}`).catch(() => null)
-          : Promise.resolve(null),
+        needPrimary
+          ? fetchJson(`/api/applets/anatomy/runs/${encodeURIComponent(s.runId)}`)
+          : Promise.resolve(s.primaryRun),
+        !s.compareId
+          ? Promise.resolve(null)
+          : (needCompare
+            ? fetchJson(`/api/applets/anatomy/runs/${encodeURIComponent(s.compareId)}`).catch(() => null)
+            : Promise.resolve(s.compareRun)),
       ]);
       if (!ctx.alive || s.loadSeq !== seq) return;
 
       s.primaryRun = primary;
+      s.primaryRunId = s.runId;
       s.compareRun = compare;
+      s.compareRunId = compare ? s.compareId : null;
+
+      if (!needPrimary) {
+        syncHashUrl();
+        renderHeaderStatus();
+        renderDiffPanel();
+        return;
+      }
+
       const prompts = primary.prompts || [];
       if (!preservePrompt || !prompts.some((p) => p.id === s.promptId)) {
         s.promptId = prompts[0]?.id || '';
@@ -1722,6 +1810,30 @@ export default createApplet({
       await loadPrimaryAndCompare({ preservePrompt: true });
     }
 
+    // Single delegated click listener for Token Microscope (avoids 2k-5k per-token closures).
+    ref('token-bands').addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('.anat-tok');
+      if (!btn || !ref('token-bands').contains(btn)) return;
+      const idx = Number(btn.dataset.tokIdx);
+      if (Number.isNaN(idx)) return;
+      s.tokenIdx = idx;
+      syncHashUrl();
+      if (s.activeTokenBtn && s.activeTokenBtn !== btn) {
+        s.activeTokenBtn.setAttribute('aria-pressed', 'false');
+      }
+      btn.setAttribute('aria-pressed', 'true');
+      s.activeTokenBtn = btn;
+      renderTokenInspector();
+    });
+
+    // Single delegated click listener for Circuits copy-tag buttons.
+    ref('circuits-tbody').addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('.copy-tag-btn');
+      if (!btn) return;
+      const tag = btn.dataset.copyTag;
+      if (tag) copyText(tag, btn, tag);
+    });
+
     // Wire controls
     ref('select-run').addEventListener('change', (e) => {
       ref('btn-delete-run').disarm?.();
@@ -1735,7 +1847,7 @@ export default createApplet({
 
     ref('select-compare').addEventListener('change', (e) => {
       s.compareId = e.target.value;
-      loadPrimaryAndCompare({ preservePrompt: true }).catch((err) => {
+      loadPrimaryAndCompare({ preservePrompt: true, onlyCompare: true }).catch((err) => {
         if (!ctx.alive) return;
         ref('status-pill').textContent = `Compare error: ${err.message}`;
         ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
@@ -1745,7 +1857,12 @@ export default createApplet({
     ref('select-metric').addEventListener('change', (e) => {
       s.metric = e.target.value;
       syncHashUrl();
-      renderTokenBands();
+      const prompt = selectedPrompt(s.primaryRun);
+      if (prompt && s.tokenBandsKey === `${s.runId}|${prompt.id}` && s.tokenBtnMap?.size) {
+        updateTokenBandHeat();
+      } else {
+        renderTokenBands();
+      }
       renderTokenInspector();
     });
 
@@ -2138,9 +2255,11 @@ export default createApplet({
       s.circuitPhase = e.target.value;
       buildCircuitsTable();
     });
+    const debouncedCircuitsFilter = debounce(() => buildCircuitsTable(), 150);
+    ctx.onTeardown(() => debouncedCircuitsFilter.cancel());
     ref('circuits-search').addEventListener('input', (e) => {
       s.circuitQuery = e.target.value;
-      buildCircuitsTable();
+      debouncedCircuitsFilter();
     });
 
     try {

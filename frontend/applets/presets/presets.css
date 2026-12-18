@@ -9,6 +9,7 @@
       height: 100%;
       overflow-y: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
       max-width: 44rem;
       margin: 0 auto;
       padding: var(--space-6) var(--space-4) var(--space-12);
@@ -138,7 +139,7 @@
       background: var(--surface);
       color: var(--ink);
       box-shadow: 0 8px 28px var(--shadow-ink);
-      width: min(42rem, calc(100vw - 2 * var(--space-4)));
+      width: min(42rem, calc(100dvw - 2 * var(--space-4)));
       max-height: calc(100dvh - 2 * var(--space-6));
     }
     .preset-import-dialog::backdrop,

@@ -3,6 +3,7 @@
 // and retrieval benchmark metrics.
 
 import { httpError, requestId } from './api.js';
+import { releaseCanvas } from './utils.js';
 
 export const KINDS = ['image', 'audio', 'video'];
 
@@ -122,25 +123,35 @@ const THUMB = 192;
 function toThumb(source, width, height) {
   const scale = Math.min(1, THUMB / Math.max(width, height));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
-  canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.7);
+  try {
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.7);
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
 export async function thumbnail(file, kind) {
   try {
     if (kind === 'image') {
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-      const url = toThumb(bitmap, bitmap.width, bitmap.height);
-      bitmap.close();
-      return url;
+      try {
+        return toThumb(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close();
+      }
     }
     if (kind === 'video') {
       const url = URL.createObjectURL(file);
+      const video = document.createElement('video');
       try {
-        const video = document.createElement('video');
-        video.muted = true; video.preload = 'auto'; video.src = url;
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        video.src = url;
+        video.load?.();
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('timeout')), 5000);
           video.onloadeddata = () => { video.currentTime = Math.min(0.1, (video.duration || 1) / 2); };
@@ -148,7 +159,16 @@ export async function thumbnail(file, kind) {
           video.onerror = () => { clearTimeout(timer); reject(new Error('decode')); };
         });
         return toThumb(video, video.videoWidth, video.videoHeight);
-      } finally { URL.revokeObjectURL(url); }
+      } finally {
+        // Release iOS WebKit VideoToolbox decoder slots explicitly before GC.
+        video.onloadeddata = null;
+        video.onseeked = null;
+        video.onerror = null;
+        try { video.pause(); } catch { /* ignore */ }
+        video.removeAttribute('src');
+        try { video.load?.(); } catch { /* ignore */ }
+        URL.revokeObjectURL(url);
+      }
     }
   } catch { /* fall through */ }
   return null;
@@ -307,14 +327,18 @@ const SAMPLE_SET = {
 
 async function drawShapePng(name, drawFn) {
   const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'white';
-  ctx.fillRect(0, 0, 128, 128);
-  drawFn(ctx);
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-  return new File([blob], name, { type: 'image/png' });
+  try {
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, 128, 128);
+    drawFn(ctx);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    return new File([blob], name, { type: 'image/png' });
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
 export async function buildSampleDataset() {

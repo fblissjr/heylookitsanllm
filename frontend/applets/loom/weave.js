@@ -347,12 +347,32 @@ export function getWeaveStats(weave) {
   };
 }
 
+// Build an O(N) parentId -> sorted children[] index once per render/layout pass
+// instead of scanning Object.values(weave.nodes) for every node (O(N^2)).
+export function buildChildrenMap(weave) {
+  const map = new Map();
+  for (const n of Object.values(weave.nodes || {})) {
+    if (!n || !n.parentId) continue;
+    let list = map.get(n.parentId);
+    if (!list) {
+      list = [];
+      map.set(n.parentId, list);
+    }
+    list.push(n);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id));
+  }
+  return map;
+}
+
 // Pure tidy left-to-right 2D tree layout for the interactive Canvas view.
 export function computeCanvasLayout(
   weave,
   { colGap = 272, rowGap = 118, padX = 36, padY = 36, cardW = 224, cardH = 88 } = {},
 ) {
   const activeSet = new Set(getPath(weave, weave.activeId).map((n) => n.id));
+  const childrenMap = buildChildrenMap(weave);
   const positions = new Map();
   const nodes = [];
   const edges = [];
@@ -366,7 +386,7 @@ export function computeCanvasLayout(
     visited.add(id);
     if (depth > maxDepth) maxDepth = depth;
 
-    const children = getChildren(weave, id);
+    const children = childrenMap.get(id) ?? [];
     const childYs = [];
     for (const child of children) {
       const cy = place(child.id, depth + 1);

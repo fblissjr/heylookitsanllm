@@ -33,11 +33,21 @@ export default createApplet({
     // No sampler/page settings here -- register so the drawer hides the sampler panel.
     ctx.onTeardown(ctx.shell.registerDrawer({ samplers: 'hidden' }));
 
-    s.refreshBtn.addEventListener('click', () => {
-      loadMetrics(ctx, true);
-      loadProfile(ctx, s.activeRange);
-      loadStorage(ctx);
-      loadObservability(ctx);
+    s.refreshBtn.addEventListener('click', async () => {
+      if (s.refreshing) return;
+      s.refreshing = true;
+      s.refreshBtn.disabled = true;
+      try {
+        await Promise.all([
+          loadMetrics(ctx, true),
+          loadProfile(ctx, s.activeRange),
+          loadStorage(ctx),
+          loadObservability(ctx),
+        ]);
+      } finally {
+        s.refreshing = false;
+        if (ctx.alive) s.refreshBtn.disabled = false;
+      }
     });
     for (const btn of s.rangeButtons) {
       btn.addEventListener('click', () => {
@@ -54,11 +64,11 @@ export default createApplet({
     s.obsLevelSelect.addEventListener('change', () => updateObsSetting(ctx, {
       observability_level: s.obsLevelSelect.value,
     }));
-    let lastRetentionDays = null;
+    s.lastRetentionDays = null;
     const commitRetention = (raw) => {
       const days = Number.parseInt(raw, 10);
-      if (Number.isNaN(days) || days < 0 || days === lastRetentionDays) return;
-      lastRetentionDays = days;
+      if (Number.isNaN(days) || days < 0 || days === s.lastRetentionDays) return;
+      s.lastRetentionDays = days;
       updateObsSetting(ctx, { observability_retention_days: days });
     };
     const scheduleRetention = debounce((raw) => commitRetention(raw), 350);
@@ -531,7 +541,7 @@ async function loadObservability(ctx) {
   const errors = [];
   const [cfg, logs] = await Promise.all([
     api.adminGetConfig({ signal: ctx.signal }).catch((err) => { errors.push(`config: ${err.message}`); return null; }),
-    api.adminGetLogs(s.activeStream, 50, { signal: ctx.signal }).catch((err) => { errors.push(`logs: ${err.message}`); return null; }),
+    api.adminGetLogs(s.activeStream, 25, { signal: ctx.signal }).catch((err) => { errors.push(`logs: ${err.message}`); return null; }),
   ]);
   if (!ctx.alive) return;
   if (cfg?.effective) applyObsConfig(ctx, cfg);
@@ -549,6 +559,7 @@ function applyObsConfig(ctx, cfg) {
   if (eff.observability_level) s.obsLevelSelect.value = eff.observability_level;
   if (eff.observability_retention_days != null) {
     s.obsRetentionInput.value = String(eff.observability_retention_days);
+    s.lastRetentionDays = Number.parseInt(eff.observability_retention_days, 10);
   }
   const acc = cfg.access;
   if (acc && typeof acc === 'object') {
@@ -595,7 +606,7 @@ async function loadLogs(ctx, stream) {
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
   try {
-    const data = await api.adminGetLogs(stream, 50, { signal: ctx.signal });
+    const data = await api.adminGetLogs(stream, 25, { signal: ctx.signal });
     if (!ctx.alive || s.activeStream !== stream) return;
     renderObsLogs(ctx, data);
   } catch {

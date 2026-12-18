@@ -907,20 +907,22 @@
     @media (prefers-reduced-motion: no-preference) {
       .loom-edge--streaming {
         stroke-dasharray: 6 5;
-        animation: loom-edge-flow 750ms linear infinite;
+        /* Composited opacity pulse instead of non-composited stroke-dashoffset
+           so iPhone 17 Pro 120Hz ProMotion doesn't re-rasterize SVG edges every frame. */
+        animation: loom-edge-pulse 1.3s ease-in-out infinite alternate;
       }
     }
 
-    @keyframes loom-edge-flow {
-      to {
-        stroke-dashoffset: -22;
-      }
+    @keyframes loom-edge-pulse {
+      from { opacity: 0.42; }
+      to { opacity: 1; }
     }
 
     .loom-cnode {
       position: absolute;
       inline-size: 224px;
       block-size: 88px;
+      contain: layout paint style;
       padding: var(--space-2) var(--space-3);
       border-radius: var(--r-card);
       border: 1px solid var(--line-strong);
@@ -1210,7 +1212,6 @@
       scrollbar-gutter: stable;
       overscroll-behavior: contain;
       overflow-anchor: none;
-      -webkit-overflow-scrolling: touch;
       padding: var(--space-6) clamp(var(--space-4), 5cqi, var(--space-10));
     }
 
@@ -1352,18 +1353,19 @@
 
     .loom-tail--streaming::after {
       content: '▍';
+      display: inline-block;
       color: var(--accent);
       margin-inline-start: 1px;
     }
 
     @media (prefers-reduced-motion: no-preference) {
       .loom-tail--streaming::after {
-        animation: loom-blink 900ms steps(2, start) infinite;
+        animation: loom-blink 900ms steps(1) infinite;
       }
     }
 
     @keyframes loom-blink {
-      to {
+      50% {
         opacity: 0;
       }
     }
@@ -1667,9 +1669,14 @@
       .loom-weave-trigger,
       .loom-arm-pill,
       .loom-actionbar .btn,
-      .loom-starter-btn {
+      .loom-starter-btn,
+      .loom-canvas-hud .btn,
+      .loom-lens-chip,
+      .loom-voice-chip,
+      .loom-star-filter {
         min-block-size: var(--ctrl-h-touch);
       }
+      .loom-trow { touch-action: manipulation; }
     }
 
     /* Last in file on purpose (mirrors app.css): keep every input/select/editable
@@ -1683,10 +1690,13 @@
       .loom-lens-row input,
       .loom-anc-editor textarea,
       .loom-prose,
+      .loom-right--mono .loom-prose,
       .loom-tail {
         font-size: max(16px, 1rem);
       }
+      .loom-title-input,
       .loom-model-select,
+      .loom-slot__input,
       .loom-voice-input,
       .loom-lens-row select,
       .loom-lens-row input {

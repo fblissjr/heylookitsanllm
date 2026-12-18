@@ -4,7 +4,15 @@ const state = {
   scales: {},
   geometry: null,
   lastSweep: null,
+  aborts: {},
 };
+
+function nextAbort(slot) {
+  state.aborts[slot]?.abort();
+  const ac = new AbortController();
+  state.aborts[slot] = ac;
+  return ac;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -195,9 +203,11 @@ function renderCosineTable() {
 
 async function analyzeBlend() {
   const layer = Number($("opt-compose-layer").value || 47);
+  const ac = nextAbort("compose");
   try {
     const res = await api("/api/compose", {
       method: "POST",
+      signal: ac.signal,
       body: JSON.stringify({
         layer,
         scales: state.scales,
@@ -208,6 +218,7 @@ async function analyzeBlend() {
         use_s3_random: $("opt-s3-random").checked,
       }),
     });
+    if (ac.signal.aborted) return;
     if (!res.active) {
       $("compose-readout").textContent = "All Regime-A sliders at L" + layer + " are 0 (exact identity).";
       return;
@@ -221,6 +232,7 @@ async function analyzeBlend() {
         ? `[${res.xray.advisory ? "Advisory" : "Terminal"} X-Ray]\n  Adds:   ${adds}\n  Erases: ${erases}`
         : "No lm_head available for X-Ray.");
   } catch (err) {
+    if (err.name === "AbortError") return;
     $("compose-readout").textContent = `Error: ${err.message}`;
   }
 }
@@ -230,11 +242,15 @@ async function runXray() {
   const conceptId = src === "__blend__" ? state.vectors[0]?.id : src;
   if (!conceptId) return;
   const layer = Number($("geom-layer").value || 47);
+  const ac = nextAbort("xray");
+  $("btn-xray").disabled = true;
   try {
     const res = await api("/api/xray", {
       method: "POST",
+      signal: ac.signal,
       body: JSON.stringify({ concept_id: conceptId, layer, component: "mu_d", top_k: 8 }),
     });
+    if (ac.signal.aborted) return;
     const adds = res.adds.map((a) => `<li><span>${escapeHtml(a.token)}</span><span>+${a.score.toFixed(2)}</span></li>`).join("");
     const erases = res.erases.map((a) => `<li><span>${escapeHtml(a.token)}</span><span>${a.score.toFixed(2)}</span></li>`).join("");
     $("xray-out").innerHTML = `
@@ -244,7 +260,10 @@ async function runXray() {
         <div><strong>Erases (−)</strong><ul class="xray-list">${erases}</ul></div>
       </div>`;
   } catch (err) {
+    if (err.name === "AbortError") return;
     $("xray-out").innerHTML = `<p class="note-line">X-Ray error: ${escapeHtml(err.message)}</p>`;
+  } finally {
+    if (state.aborts.xray === ac) $("btn-xray").disabled = false;
   }
 }
 
@@ -264,8 +283,15 @@ async function runChainLens() {
     steps: Number($("cl-steps").value),
     beam_width: Number($("cl-beams").value),
   };
+  const ac = nextAbort("chainLens");
+  $("btn-chain-lens").disabled = true;
   try {
-    const res = await api("/api/chain-lens", { method: "POST", body: JSON.stringify(payload) });
+    const res = await api("/api/chain-lens", {
+      method: "POST",
+      signal: ac.signal,
+      body: JSON.stringify(payload),
+    });
+    if (ac.signal.aborted) return;
     const rows = res.chains
       .map(
         (c) => `
@@ -284,7 +310,21 @@ async function runChainLens() {
       `<p class="note-line"><code>${escapeHtml(res.mode)}</code> · ${escapeHtml(res.source)} @ L${res.layer} (${escapeHtml(res.layer_kind || "")})${jlensTag} · α=${res.alpha}</p>` +
       rows;
   } catch (err) {
+    if (err.name === "AbortError") return;
     $("chain-lens-out").innerHTML = `<p class="note-line">Chain Lens error: ${escapeHtml(err.message)}</p>`;
+  } finally {
+    if (state.aborts.chainLens === ac) $("btn-chain-lens").disabled = false;
+  }
+}
+
+function updateSweepHeatmap() {
+  const data = state.lastSweep;
+  if (!data) return;
+  const metric = $("heatmap-metric").value;
+  for (const btn of $("sweep-grid").querySelectorAll(".tok-chip")) {
+    const arm = data.arms[Number(btn.dataset.armIdx)];
+    const tok = arm?.tokens?.[Number(btn.dataset.tokPos)];
+    if (tok) btn.style.background = heatBg(metric, tok);
   }
 }
 
@@ -300,7 +340,7 @@ function renderSweep() {
       : "Demo synthetic sweep (0% GPU — load an MLX checkpoint via Model… for live generation).";
 
   const grid = $("sweep-grid");
-  grid.innerHTML = "";
+  const gridFrag = document.createDocumentFragment();
   data.arms.forEach((arm, armIdx) => {
     const s = arm.summary;
     const mStatus = s.manifold?.status || "nominal";
@@ -332,26 +372,30 @@ function renderSweep() {
     `;
 
     const stream = card.querySelector(".token-stream");
+    const frag = document.createDocumentFragment();
     let lastPhase = null;
-    arm.tokens.forEach((tok) => {
+    arm.tokens.forEach((tok, tokPos) => {
       if (tok.phase !== lastPhase) {
         const tag = document.createElement("span");
         tag.className = "token-section-tag";
         tag.textContent = tok.phase;
-        stream.appendChild(tag);
+        frag.appendChild(tag);
         lastPhase = tok.phase;
       }
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "tok-chip";
+      btn.dataset.armIdx = String(armIdx);
+      btn.dataset.tokPos = String(tokPos);
       btn.textContent = tok.text;
       btn.style.background = heatBg(metric, tok);
       btn.title = `g_t=${tok.g_t} cos=${tok.ray_cos} relΔ=${tok.rel_delta} H=${tok.entropy}`;
-      btn.addEventListener("click", () => inspectToken(arm, tok));
-      stream.appendChild(btn);
+      frag.appendChild(btn);
     });
-    grid.appendChild(card);
+    stream.appendChild(frag);
+    gridFrag.appendChild(card);
   });
+  grid.replaceChildren(gridFrag);
 }
 
 async function runSweep() {
@@ -397,9 +441,11 @@ async function inspectToken(arm, tok) {
   if (typeof panel.showPopover === "function") panel.showPopover();
   else panel.setAttribute("open", "");
 
+  const ac = nextAbort("tokenDelta");
   try {
     const res = await api("/api/token-delta", {
       method: "POST",
+      signal: ac.signal,
       body: JSON.stringify({
         prompt: arm.prompt,
         token_ids: arm.tokens.map((t) => t.token_id),
@@ -407,6 +453,7 @@ async function inspectToken(arm, tok) {
         arm: arm.plan,
       }),
     });
+    if (ac.signal.aborted) return;
     const adds = res.adds.map((a) => `<li><span>${escapeHtml(a.token)}</span><span>+${a.delta_logprob.toFixed(3)}</span></li>`).join("");
     const erases = res.erases.map((a) => `<li><span>${escapeHtml(a.token)}</span><span>${a.delta_logprob.toFixed(3)}</span></li>`).join("");
     $("inspector-body").innerHTML = `
@@ -419,14 +466,15 @@ async function inspectToken(arm, tok) {
         <div><strong>Causal Δ logprob (−)</strong><ul class="xray-list">${erases}</ul></div>
       </div>`;
   } catch (err) {
+    if (err.name === "AbortError") return;
     $("inspector-body").innerHTML += `<p class="note-line">Error: ${escapeHtml(err.message)}</p>`;
   }
 }
 
 async function refreshAll() {
-  state.status = await api("/api/status");
+  const [status, vecRes] = await Promise.all([api("/api/status"), api("/api/vectors")]);
+  state.status = status;
   renderStatus();
-  const vecRes = await api("/api/vectors");
   state.vectors = vecRes.vectors || [];
   renderSliders();
   if (state.status.bank_loaded) {
@@ -461,8 +509,17 @@ $("btn-compose").addEventListener("click", analyzeBlend);
 $("btn-run-sweep").addEventListener("click", runSweep);
 $("btn-chain-lens").addEventListener("click", runChainLens);
 $("btn-xray").addEventListener("click", runXray);
+// Single delegated click listener for sweep token chips (avoids up to 1,536 per-token closures).
+$("sweep-grid").addEventListener("click", (e) => {
+  const btn = e.target?.closest?.(".tok-chip");
+  if (!btn || !state.lastSweep) return;
+  const arm = state.lastSweep.arms?.[Number(btn.dataset.armIdx)];
+  const tok = arm?.tokens?.[Number(btn.dataset.tokPos)];
+  if (arm && tok) inspectToken(arm, tok);
+});
+
 $("geom-layer").addEventListener("change", renderCosineTable);
-$("heatmap-metric").addEventListener("change", renderSweep);
+$("heatmap-metric").addEventListener("change", updateSweepHeatmap);
 
 const loadDlg = $("load-dialog");
 $("btn-open-load").addEventListener("click", () => loadDlg.showModal());
@@ -483,8 +540,18 @@ loadDlg.addEventListener("close", async () => {
 });
 
 $("btn-unload").addEventListener("click", async () => {
-  await api("/api/model/unload", { method: "POST" });
-  await refreshAll();
+  const btn = $("btn-unload");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await api("/api/model/unload", { method: "POST" });
+    await refreshAll();
+  } catch (err) {
+    $("status-pill").textContent = `Unload failed: ${err.message}`;
+    $("status-pill").className = "pill pill--bad";
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 const logoutBtn = $("btn-logout");

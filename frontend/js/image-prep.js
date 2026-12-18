@@ -18,8 +18,12 @@
 // below is therefore a deliberate default, not a derived one -- it is the knob
 // to turn if image detail matters more to you than upload size and prefill.
 
+import { releaseCanvas } from './utils.js';
+
 // Longest edge, in pixels, that a staged image is reduced to in 'auto' mode.
 export const MAX_EDGE_PX = 2048;
+// iOS Safari / WebKit hard canvas pixel ceiling (4096 x 4096 = 16,777,216 px).
+const MAX_CANVAS_PIXELS = 16_777_216;
 
 // Token-budget presets shared across Chat composer and system-media staging.
 // Mirror Python's solve_aligned_size_for_budget (providers/common/vision_resize.py)
@@ -136,7 +140,20 @@ const keepsPng = (type) => type === 'image/png';
 // HEIC/HEIF off iOS Photos/Clipboard must always transcode to JPEG even when
 // already <= MAX_EDGE_PX: desktop Chrome/Firefox cannot render `image/heic`
 // thumbnails, and stdlib/Pillow on the server does not decode raw HEIC bytes.
-const requiresJpegTranscode = (type) => /^image\/hei[cf]/i.test(String(type || ''));
+// Check both MIME type and filename extension (iOS Files/drag can leave type empty).
+const requiresJpegTranscode = (type, name = '') => (
+  /^image\/hei[cf]/i.test(String(type || ''))
+  || /\.hei[cf]$/i.test(String(name || ''))
+);
+
+function releaseDecoded(bitmap) {
+  if (!bitmap) return;
+  if (typeof bitmap.close === 'function') {
+    bitmap.close();
+  } else if ('src' in bitmap) {
+    try { bitmap.src = ''; } catch { /* ignore */ }
+  }
+}
 
 // Decode a file to something drawable, honouring EXIF orientation.
 //
@@ -191,6 +208,7 @@ function toBlob(canvas, type, quality) {
 // path cannot read may still be one the model can.
 export async function prepareImage(file, { budgetTokens = null, vision = null } = {}) {
   let bitmap = null;
+  let canvas = null;
   try {
     bitmap = await decode(file);
     const w = bitmapWidth(bitmap);
@@ -200,7 +218,7 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
     let outW = w;
     let outH = h;
     let explicitBudget = false;
-    const forceTranscode = requiresJpegTranscode(file.type);
+    const forceTranscode = requiresJpegTranscode(file.type, file.name);
     if (Number.isInteger(budgetTokens) && budgetTokens > 0) {
       explicitBudget = true;
       const geom = readVisionGeometry(vision);
@@ -220,7 +238,7 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
       }
     }
 
-    const canvas = typeof OffscreenCanvas === 'function'
+    canvas = typeof OffscreenCanvas === 'function'
       ? new OffscreenCanvas(outW, outH)
       : Object.assign(document.createElement('canvas'), { width: outW, height: outH });
     const cx = canvas.getContext('2d');
@@ -240,7 +258,8 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
   } catch {
     return { blob: file, mediaType: file.type, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, resized: false };
   } finally {
-    bitmap?.close?.();
+    releaseDecoded(bitmap);
+    releaseCanvas(canvas);
   }
 }
 
@@ -252,22 +271,31 @@ export async function prepareImage(file, { budgetTokens = null, vision = null } 
 // when the image cannot be decoded or encoded here.
 export async function resizeImageTo(file, w, h) {
   let bitmap = null;
+  let canvas = null;
   try {
+    let targetW = Math.max(1, Math.round(w));
+    let targetH = Math.max(1, Math.round(h));
+    if (targetW * targetH > MAX_CANVAS_PIXELS) {
+      const s = Math.sqrt(MAX_CANVAS_PIXELS / (targetW * targetH));
+      targetW = Math.max(1, Math.floor(targetW * s));
+      targetH = Math.max(1, Math.floor(targetH * s));
+    }
     bitmap = await decode(file);
-    const canvas = typeof OffscreenCanvas === 'function'
-      ? new OffscreenCanvas(w, h)
-      : Object.assign(document.createElement('canvas'), { width: w, height: h });
+    canvas = typeof OffscreenCanvas === 'function'
+      ? new OffscreenCanvas(targetW, targetH)
+      : Object.assign(document.createElement('canvas'), { width: targetW, height: targetH });
     const cx = canvas.getContext('2d');
     if (!cx) return null;
     cx.imageSmoothingQuality = 'high';
-    cx.drawImage(bitmap, 0, 0, w, h);
+    cx.drawImage(bitmap, 0, 0, targetW, targetH);
     const type = keepsPng(file.type) ? 'image/png' : 'image/jpeg';
     const blob = await toBlob(canvas, type, JPEG_QUALITY);
-    return blob ? { blob, mediaType: type, width: w, height: h } : null;
+    return blob ? { blob, mediaType: type, width: targetW, height: targetH } : null;
   } catch {
     return null;
   } finally {
-    bitmap?.close?.();
+    releaseDecoded(bitmap);
+    releaseCanvas(canvas);
   }
 }
 

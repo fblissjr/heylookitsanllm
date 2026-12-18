@@ -108,6 +108,7 @@ export function createSystemMediaStrip({
           src: systemMediaPreviewSrc(block),
           alt: `${altPrefix} ${idx + 1}`,
           decoding: 'async',
+          loading: 'lazy',
         }),
         rmBtn,
       ]);
@@ -233,14 +234,25 @@ export function createPromptSection(ctx, adapter) {
     if (sheetClearBtn) sheetClearBtn.disabled = !normalize(rawText);
   }
 
+  const schedulePreviewAndEdit = debounce(() => {
+    adapter.onEdit?.();
+    paintPreview();
+  }, 120);
+
   function commitRaw(nextRaw, { flushNow = false } = {}) {
     rawText = nextRaw ?? '';
     const value = currentValue();
     if (adapter.owner() === builtFor) adapter.set(value, builtFor);
-    if (flushNow) schedulePersist.flush(value);
-    else schedulePersist(value);
-    adapter.onEdit?.();
-    paintPreview();
+    if (flushNow) {
+      schedulePersist.flush(value);
+      schedulePreviewAndEdit.cancel();
+      adapter.onEdit?.();
+      paintPreview();
+    } else {
+      schedulePersist(value);
+      if (sheetClearBtn) sheetClearBtn.disabled = !value;
+      schedulePreviewAndEdit();
+    }
   }
 
   // ---- Optional system-prompt image strip ----
@@ -305,6 +317,7 @@ export function createPromptSection(ctx, adapter) {
           src: systemMediaPreviewSrc(block),
           alt: `System prompt image ${idx + 1}`,
           decoding: 'async',
+          loading: 'lazy',
         }),
         rmBtn,
       ]);
@@ -450,6 +463,7 @@ export function createPromptSection(ctx, adapter) {
         if (reason === 'cancel' && openSnapshot !== null) {
           commitRaw(openSnapshot, { flushNow: true });
         } else {
+          schedulePreviewAndEdit.flush();
           schedulePersist.flush(currentValue());
         }
         openSnapshot = null;
@@ -459,15 +473,26 @@ export function createPromptSection(ctx, adapter) {
 
     sheetArea.value = rawText;
     sheetClearBtn.disabled = !normalize(rawText);
+    let vvRaf = null;
     const syncVv = () => {
       const h = Math.round(window.visualViewport?.height || window.innerHeight || 640);
       sheetDialog?.style.setProperty('--sheet-vh', `${h}px`);
     };
+    const scheduleVv = () => {
+      if (vvRaf !== null) return;
+      vvRaf = requestAnimationFrame(() => {
+        vvRaf = null;
+        syncVv();
+      });
+    };
     syncVv();
     detachSheetVv?.();
     if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', syncVv);
-      detachSheetVv = () => window.visualViewport?.removeEventListener('resize', syncVv);
+      window.visualViewport.addEventListener('resize', scheduleVv);
+      detachSheetVv = () => {
+        if (vvRaf !== null) { cancelAnimationFrame(vvRaf); vvRaf = null; }
+        window.visualViewport?.removeEventListener('resize', scheduleVv);
+      };
     }
     if (!sheetDialog.open && typeof sheetDialog.showModal === 'function') {
       sheetDialog.showModal();
@@ -540,10 +565,12 @@ export function createPromptSection(ctx, adapter) {
   }
 
   function cancel() {
+    schedulePreviewAndEdit.cancel();
     schedulePersist.cancel();
   }
 
   function flush(opts) {
+    schedulePreviewAndEdit.flush();
     return schedulePersist.flush(currentValue(), opts);
   }
 

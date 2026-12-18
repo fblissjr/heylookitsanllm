@@ -281,6 +281,7 @@ export function startStream(ctx, opts = {}) {
 
   const modelId = s.modelSelect.value;
   const cold = isCold(ctx, modelId);
+  let coldRefreshed = false;
   stream.waitStatus = cold
     ? `Loading ${modelId}… (the first token follows the load — this can take a while)`
     : 'Waiting for the first token…';
@@ -291,7 +292,10 @@ export function startStream(ctx, opts = {}) {
     if (!stream.waiting) return;
     stream.waiting = false;
     if (ctx.alive && isCurrent()) ctx.chat.showStatus('');
-    if (cold && ctx.alive) ctx.chat.refreshLoadedIds();
+    if (cold && !coldRefreshed && ctx.alive) {
+      coldRefreshed = true;
+      ctx.chat.refreshLoadedIds({ force: true });
+    }
   };
 
   const overrides = { model: s.modelSelect.value, ...s.settingsBag.samplerParams(ctx.chat.currentModel()) };
@@ -312,8 +316,11 @@ export function startStream(ctx, opts = {}) {
     onComplete: (result) => {
       finishGenerate(ctx, stream, result);
       // Battery cut: warm turns already know the resident model; only refetch
-      // /v1/admin/models when this reply loaded a cold model or residency was unknown.
-      if (ctx.alive && (cold || !s.loadedKnown)) ctx.chat.refreshLoadedIds();
+      // /v1/admin/models when this reply loaded a cold model (and firstDelta
+      // didn't already refresh it) or residency was unknown.
+      if (ctx.alive && ((cold && !coldRefreshed) || !s.loadedKnown)) {
+        ctx.chat.refreshLoadedIds({ force: true });
+      }
     },
     onError: (err) => {
       if (err.inBand) {
@@ -339,14 +346,17 @@ export function startStream(ctx, opts = {}) {
 export function paintStream(ctx) {
   const s = ctx.state;
   const stream = s.stream;
-  if (!stream || s.activeId !== stream.targetConvId) return;
+  if (!stream || s.activeId !== stream.targetConvId || !ctx.active) return;
   const following = followingTail(ctx);
   if (stream.contentDirty) {
     stream.contentDirty = false;
-    if (stream.content && stream.els.endThinkingBtn) {
+    if (stream.content && stream.els.endThinkingBtn && !stream.els.endThinkingBtn.hidden) {
       stream.els.endThinkingBtn.hidden = true;
     }
-    if (stream.content && stream.els.thinkingLabel) {
+    if (stream.content && stream.els.thinkingLabel && !stream.thinkingSummarySet) {
+      // Thinking is immutable once visible answer tokens start; compute its
+      // word count once instead of splitting the entire CoT 15x/sec.
+      stream.thinkingSummarySet = true;
       stream.els.thinkingLabel.textContent = formatThinkingSummary(stream.baseThinking + stream.thinking);
     }
     stream.md.render(stream.baseContent + stream.content);
@@ -499,21 +509,25 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
 
   if (!saved && !aborted && serverState !== 'generating' && (content || thinking) && !stream.inBandError) {
     ctx.chat.showStatus('The stream ended without a save confirmation — recovering…', true);
-    const retry = (delay, attemptsLeft) => setTimeout(async () => {
-      if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
-      const state = await ctx.chat.resyncMessages(stream.targetConvId);
-      if (!ctx.alive || s.activeId !== stream.targetConvId) return;
-      if (state === 'generating') return;
-      if (state === 'unknown') {
-        if (attemptsLeft > 0) retry(delay * 2.5, attemptsLeft - 1);
-        return;
-      }
-      if (attemptsLeft > 0) {
-        retry(delay * 2.5, attemptsLeft - 1);
-      } else if (s.statusEl.textContent.includes('recovering')) {
-        ctx.chat.showStatus('Recovered what the server saved.');
-      }
-    }, delay);
+    clearTimeout(s.recoveryTimer);
+    const retry = (delay, attemptsLeft) => {
+      s.recoveryTimer = setTimeout(async () => {
+        s.recoveryTimer = null;
+        if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+        const state = await ctx.chat.resyncMessages(stream.targetConvId);
+        if (!ctx.alive || s.activeId !== stream.targetConvId) return;
+        if (state === 'generating') return;
+        if (state === 'unknown') {
+          if (attemptsLeft > 0) retry(delay * 2.5, attemptsLeft - 1);
+          return;
+        }
+        if (attemptsLeft > 0) {
+          retry(delay * 2.5, attemptsLeft - 1);
+        } else if (s.statusEl.textContent.includes('recovering')) {
+          ctx.chat.showStatus('Recovered what the server saved.');
+        }
+      }, delay);
+    };
     retry(1000, 2);
   }
 }

@@ -111,21 +111,41 @@ export function createApplet(spec) {
           const ac = ctx.linkedController();
           const offLogout = onBeforeLogout(fn);
           ac.signal.addEventListener('abort', offLogout, { once: true });
+          // iOS Safari can fire visibilitychange(hidden) and pagehide back-to-back
+          // on the same navigation/background edge; coalesce within one edge window.
+          let lastHideAt = 0;
+          const fireHide = () => {
+            const now = Date.now();
+            if (now - lastHideAt < 250) return;
+            lastHideAt = now;
+            fn();
+          };
           document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') fn();
+            if (document.visibilityState === 'hidden') fireHide();
           }, { signal: ac.signal });
-          window.addEventListener('pagehide', () => fn(), { signal: ac.signal });
+          window.addEventListener('pagehide', fireHide, { signal: ac.signal });
           return () => {
             ac.abort();
             offLogout();
           };
         },
-        onResume(fn) {
+        onResume(fn, { whenSuspended = false } = {}) {
           const ac = ctx.linkedController();
+          // iOS Safari bfcache restores can emit both pageshow(persisted) and
+          // visibilitychange(visible). Coalesce back-to-back edges and skip
+          // hidden keepAlive applets unless the caller explicitly opts in.
+          let lastResumeAt = 0;
+          const fireResume = () => {
+            if (!ctx.alive || (!whenSuspended && !ctx.active)) return;
+            const now = Date.now();
+            if (now - lastResumeAt < 250) return;
+            lastResumeAt = now;
+            fn();
+          };
           document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') fn();
+            if (document.visibilityState === 'visible') fireResume();
           }, { signal: ac.signal });
-          window.addEventListener('pageshow', (e) => { if (e.persisted) fn(); }, { signal: ac.signal });
+          window.addEventListener('pageshow', (e) => { if (e.persisted) fireResume(); }, { signal: ac.signal });
           return () => ac.abort();
         },
       };

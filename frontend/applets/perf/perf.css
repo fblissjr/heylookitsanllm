@@ -10,6 +10,8 @@
     .perf {
       height: 100%;
       overflow-y: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
       padding: var(--space-5) var(--space-5) var(--space-10);
       width: 100%;
       max-width: 46rem;
@@ -126,6 +128,7 @@
 
     .perf-table-wrap {
       overflow-x: auto;
+      overscroll-behavior-x: contain;
       border: 1px solid var(--line);
       border-radius: var(--r-card);
     }
@@ -182,6 +185,14 @@
 
     @container applet (max-width: 767px) {
       .perf { padding: var(--space-4) var(--space-4) var(--space-10); }
+    }
+    @media (pointer: coarse), (hover: none) {
+      .perf__range-buttons .btn,
+      .perf__header-actions .btn,
+      .perf__obs-select,
+      .perf__obs-retention {
+        min-height: var(--ctrl-h-touch);
+      }
     }
 
     @container applet (max-width: 480px) {

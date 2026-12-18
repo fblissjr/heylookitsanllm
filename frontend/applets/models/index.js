@@ -57,28 +57,32 @@ export default createApplet({
         if (s.configOpenId && !hasUnsavedTemplate(s.configDrafts.get(s.configOpenId))) {
           clearFitGate(ctx, s.configOpenId);
           s.configOpenId = null;
-          renderModelList(ctx);
+          syncConfigPanelInPlace(ctx);
           return true;
         }
         return false;
       },
     });
-    // The option schema also feeds the per-row summary chip, so fetch it
-    // eagerly but NON-fatally -- the page must work without it (Configure
-    // retries the fetch and reports failure itself).
-    s.optionsPromise = api.adminModelOptions({ signal: ctx.signal });
-    s.optionsPromise
+    // Fetch option schema and admin models in parallel, waiting for both before
+    // the initial list paint so rows are built once (never torn down + rebuilt
+    // moments later when the schema lands).
+    s.optionsPromise = api.adminModelOptions({ signal: ctx.signal })
       .then((schema) => {
-        if (!ctx.alive) return;
-        s.optionsSchema = schema;
-        // Don't paint "No models yet" while the initial model fetch is still in flight (FB-77).
-        if (s.modelsLoaded) renderModelList(ctx);
+        if (ctx.alive) s.optionsSchema = schema;
+        return schema;
       })
-      .catch(() => { s.optionsPromise = null; });
+      .catch(() => {
+        s.optionsPromise = null;
+        return null;
+      });
     // Non-fatal, like the option schema: the watch-folder editor is a
     // convenience over heylook.toml's [scan], and the model list must render without it.
     loadWatchFolders(ctx);
-    await fetchModels(ctx);
+    await Promise.all([
+      s.optionsPromise,
+      fetchModels(ctx, { force: false, skipRender: true }),
+    ]);
+    if (ctx.alive) renderModelList(ctx);
   },
 });
 
@@ -222,10 +226,10 @@ function clearError(ctx) {
 // this page can raise was painted and then wiped ~200ms later: the models
 // page has in fact never shown a load failure. A refetch still reports its
 // OWN failure either way, since that is news.
-async function fetchModels(ctx, { keepStatus = false } = {}) {
+async function fetchModels(ctx, { keepStatus = false, force = true, skipRender = false } = {}) {
   const s = ctx.state;
   try {
-    const rows = await ctx.server.getAdminModels({ force: true, signal: ctx.signal });
+    const rows = await ctx.server.getAdminModels({ force, signal: ctx.signal });
     if (!ctx.alive) return;
     s.models = rows ?? [];
     s.modelsLoaded = true;
@@ -237,13 +241,62 @@ async function fetchModels(ctx, { keepStatus = false } = {}) {
     s.modelsLoaded = true;
     showError(ctx, `Could not load models: ${err.message}`);
   }
-  renderModelList(ctx);
+  if (!skipRender) renderModelList(ctx);
+}
+
+function buildOpenConfigNodes(ctx, model) {
+  const s = ctx.state;
+  const nodes = [];
+  if (model.source === 'discovered') {
+    nodes.push(createEl('div', { class: 'config-panel__note muted small' }, [
+      'Found by a watch folder, with every setting detected at load. '
+      + 'Saving a setting here writes it to model.heylook.toml in the '
+      + "model's folder; everything else keeps being detected.",
+    ]));
+  }
+  const panel = buildConfigPanel(ctx, model);
+  nodes.push(panel.el);
+  s.disposePanel = panel.dispose;
+  return { nodes, announce: panel.announce };
+}
+
+function unmountOpenConfigPanel(ctx) {
+  const s = ctx.state;
+  clearTimeout(s.announceTimer);
+  s.announceTimer = null;
+  s.disposePanel?.();
+  s.disposePanel = null;
+  if (s.openConfigNodes) {
+    for (const node of s.openConfigNodes) node.remove();
+    s.openConfigNodes = null;
+  }
+}
+
+function syncConfigPanelInPlace(ctx) {
+  const s = ctx.state;
+  unmountOpenConfigPanel(ctx);
+  if (!s.configOpenId) return;
+  const model = s.models.find((m) => m.id === s.configOpenId);
+  if (!model) return;
+  const rowEl = s.rowEls?.get(model.id);
+  if (!rowEl || !rowEl.isConnected) {
+    renderModelList(ctx);
+    return;
+  }
+  const { nodes, announce } = buildOpenConfigNodes(ctx, model);
+  s.openConfigNodes = nodes;
+  let anchor = rowEl;
+  for (const node of nodes) {
+    anchor.after(node);
+    anchor = node;
+  }
+  if (announce) s.announceTimer = setTimeout(() => { if (ctx.alive) announce(); }, 0);
 }
 
 function renderModelList(ctx) {
   const s = ctx.state;
-  s.disposePanel?.();
-  s.disposePanel = null;
+  unmountOpenConfigPanel(ctx);
+  s.rowEls = new Map();
   if (!s.models.length) {
     s.listEl.replaceChildren(
       createEl('div', { class: 'empty-state' }, [
@@ -256,36 +309,18 @@ function renderModelList(ctx) {
   const children = [];
   let panelAnnounce = null;
   for (const m of s.models) {
-    children.push(buildModelRow(ctx, m));
+    const rowEl = buildModelRow(ctx, m);
+    s.rowEls.set(m.id, rowEl);
+    children.push(rowEl);
     if (s.configOpenId === m.id) {
-      // Disclosure, not a confirm: saving a discovered model's first setting
-      // creates model.heylook.toml in its folder. Nothing is lost by that --
-      // it is how an override comes into existence -- so it gets stated, not
-      // gated.
-      if (m.source === 'discovered') {
-        children.push(createEl('div', { class: 'config-panel__note muted small' }, [
-          'Found by a watch folder, with every setting detected at load. '
-          + 'Saving a setting here writes it to model.heylook.toml in the '
-          + "model's folder; everything else keeps being detected.",
-        ]));
-      }
-      const panel = buildConfigPanel(ctx, m);
-      children.push(panel.el);
-      panelAnnounce = panel.announce;
-      s.disposePanel = panel.dispose;
+      const { nodes, announce } = buildOpenConfigNodes(ctx, m);
+      s.openConfigNodes = nodes;
+      children.push(...nodes);
+      panelAnnounce = announce;
     }
   }
-  // An open panel whose model vanished (removed entry) just doesn't render;
-  // its draft stays in configDrafts. Not quite harmless since v2.0.35: an
-  // unsaved template body in such a draft keeps the unload guard armed with
-  // no panel left to save or clear it from. Kept anyway -- a vanished model
-  // is usually one rescan from coming back, and dropping the text to quiet a
-  // dialog would be the loss the dialog exists to prevent.
   s.listEl.replaceChildren(...children);
-  // After mounting: a live region only announces text written into a node
-  // already in the document, so the panel's status note is written here, not
-  // baked into the DOM it mounted with.
-  if (panelAnnounce) setTimeout(panelAnnounce, 0);
+  if (panelAnnounce) s.announceTimer = setTimeout(() => { if (ctx.alive) panelAnnounce(); }, 0);
 }
 
 function modelMetaLine(model) {
@@ -497,7 +532,7 @@ async function toggleConfig(ctx, model) {
   if (s.configOpenId === model.id) {
     clearFitGate(ctx, model.id);
     s.configOpenId = null;
-    renderModelList(ctx);
+    syncConfigPanelInPlace(ctx);
     return;
   }
   // The option schema is one static payload for all models; fetch once per
@@ -517,7 +552,7 @@ async function toggleConfig(ctx, model) {
   }
   if (s.configOpenId && s.configOpenId !== model.id) clearFitGate(ctx, s.configOpenId);
   s.configOpenId = model.id;
-  renderModelList(ctx);
+  syncConfigPanelInPlace(ctx);
 }
 
 // Asks every draft on the page, never just the open panel's: the answer has

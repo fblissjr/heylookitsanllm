@@ -3,7 +3,7 @@
 // /core/drawer.js, /js/preset-bar.js, /js/prompt-section.js, and /js/storage.js.
 
 import { createApplet } from '../../core/applet.js';
-import { armedConfirm, createEl, fillOptions, setStatus } from '../../js/utils.js';
+import { armedConfirm, createEl, downloadBlob, fillOptions, setStatus } from '../../js/utils.js';
 import { api } from '../../js/api.js';
 import {
   createSettingsBag, rowModel, rowThinking, droppedNote,
@@ -15,7 +15,7 @@ import { mountHotkeysModal } from '../../js/hotkeys.js';
 
 import {
   createWeave, nodeText, setNodeText, nodeImages, getPath, getChildren, getSiblings,
-  addImageBlock, removeImageBlock, setImageRole, addReticle, removeReticle,
+  buildChildrenMap, addImageBlock, removeImageBlock, setImageRole, addReticle, removeReticle,
   appendNode, splitNodeAt, toggleStar, getWeaveStats, deleteSubtree,
   serializeWeave, deserializeWeave,
 } from './weave.js';
@@ -99,7 +99,6 @@ export default createApplet({
       setStack: (ids) => { s.appliedPresetIds = Array.isArray(ids) ? ids.filter(Boolean) : []; },
       model: () => selectedRowModel(ctx),
     });
-    s.presetBar.refresh().catch(() => {});
 
     s.promptSection = createPromptSection(ctx, {
       owner: () => s.weave.id,
@@ -128,13 +127,19 @@ export default createApplet({
     ctx.onTeardown(unregister);
 
     s.paint = ctx.throttleTime(() => {
+      if (!ctx.active) return;
       syncStreamingTail(ctx);
       renderLeftPane(ctx);
       renderFooter(ctx);
     }, PAINT_INTERVAL_MS);
 
     s.syncEditMirrors = ctx.throttleTime(() => {
-      renderLeftPane(ctx);
+      if (!ctx.active) return;
+      // On narrow iPhone screens in Write mode, the Explore pane is hidden:
+      // skip rebuilding the entire Tree/Canvas on every keystroke burst.
+      if (!(isPhoneViewport(ctx) && s.phonePane === 'write')) {
+        renderLeftPane(ctx);
+      }
       renderFooter(ctx);
       renderPhoneSwitch(ctx);
     }, 120);
@@ -147,17 +152,18 @@ export default createApplet({
     document.addEventListener('paste', onPaste);
     ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
 
-    const [modelsList, presetsRes] = await Promise.all([
+    const [modelsList, presetsList] = await Promise.all([
       ctx.server.getModels({ signal: ctx.signal }).catch((err) => {
         if (ctx.alive) showStatus(ctx, `Could not load models: ${err.message}`, true);
         return [];
       }),
-      api.listPresets({ signal: ctx.signal }).catch(() => ({ presets: [] })),
+      ctx.server.getPresets({ signal: ctx.signal }).catch(() => []),
     ]);
     if (!ctx.alive) return;
 
     s.models = (modelsList ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
-    s.presets = presetsRes.presets ?? [];
+    s.presets = [...(presetsList ?? [])];
+    s.presetBar.refresh({ force: false }).catch(() => {});
     fillOptions(s.modelSelect, s.models.map((m) => m.id));
     s.modelId = s.modelSelect.value || '';
     reconcileArmLensesForModel(ctx);
@@ -167,6 +173,11 @@ export default createApplet({
     }
     renderAll(ctx);
     s.mainEl.dataset.mounted = 'loom';
+  },
+  suspend(ctx) {
+    const s = ctx.state;
+    s.paint?.cancel?.();
+    s.syncEditMirrors?.cancel?.();
   },
   async activate(ctx, intent, { wasActive = false } = {}) {
     if (!wasActive) {
@@ -183,7 +194,7 @@ export default createApplet({
         s.modelId = s.modelSelect.value || '';
         reconcileArmLensesForModel(ctx);
         reconcileForModel(ctx);
-        ctx.shell.requestDrawerRebuild();
+        renderAll(ctx);
       } catch {
         // Keep the existing model list if the refresh fails transiently.
       }
@@ -677,6 +688,7 @@ function buildShell(ctx) {
     isStreaming: (id) => s.streamingNodeIds.has(id),
   });
   s.canvasCtrl.element.hidden = true;
+  ctx.onTeardown(() => s.canvasCtrl?.dispose?.());
 
   s.leftBodyEl = createEl('div', { class: 'loom-left-body' }, [
     s.treeViewEl,
@@ -801,16 +813,16 @@ function wireVerticalSplitter(ctx) {
 
   s.splitterEl.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
-    dragging = { pointerId: e.pointerId };
+    const rect = s.splitEl.getBoundingClientRect();
+    if (!rect.width) return;
+    dragging = { pointerId: e.pointerId, left: rect.left, width: rect.width };
     s.splitEl.classList.add('loom-split--dragging');
     s.splitterEl.setPointerCapture?.(e.pointerId);
   });
 
   s.splitterEl.addEventListener('pointermove', (e) => {
     if (!dragging || e.pointerId !== dragging.pointerId) return;
-    const rect = s.splitEl.getBoundingClientRect();
-    if (!rect.width) return;
-    apply(((e.clientX - rect.left) / rect.width) * 100);
+    apply(((e.clientX - dragging.left) / dragging.width) * 100);
   });
 
   const end = (e) => {
@@ -839,14 +851,14 @@ function wireStageSplitter(ctx) {
 
   s.stageSplitterEl.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
-    dragging = { pointerId: e.pointerId };
+    const rect = s.leftEl.getBoundingClientRect();
+    if (!rect.height) return;
+    dragging = { pointerId: e.pointerId, top: rect.top, height: rect.height };
     s.stageSplitterEl.setPointerCapture?.(e.pointerId);
   });
   s.stageSplitterEl.addEventListener('pointermove', (e) => {
     if (!dragging || e.pointerId !== dragging.pointerId) return;
-    const rect = s.leftEl.getBoundingClientRect();
-    if (!rect.height) return;
-    apply(((e.clientY - rect.top) / rect.height) * 100);
+    apply(((e.clientY - dragging.top) / dragging.height) * 100);
   });
   const end = (e) => {
     if (!dragging || e.pointerId !== dragging.pointerId) return;
@@ -1046,13 +1058,15 @@ function renderTreeView(ctx) {
     }
   }
 
+  const childrenMap = buildChildrenMap(s.weave);
   const rows = [];
   const walk = (id, depth) => {
     const node = s.weave.nodes[id];
     if (!node) return;
     if (keepIds && !keepIds.has(id)) return;
 
-    const children = getChildren(s.weave, id).filter((c) => !keepIds || keepIds.has(c.id));
+    const rawKids = childrenMap.get(id) ?? [];
+    const children = keepIds ? rawKids.filter((c) => keepIds.has(c.id)) : rawKids;
     const hasKids = children.length > 0;
     const isCollapsed = hasKids && s.collapsedIds.has(id);
     const isActive = id === s.weave.activeId;
@@ -2205,7 +2219,7 @@ async function startFork(ctx, {
             ...(s.systemPrompt ? { system: s.systemPrompt } : {}),
             inline_media: false,
           }, { signal: ctx.signal });
-          if (!ctx.alive) return;
+          if (!ctx.alive) { s.startingFork = false; return; }
         } catch (err) {
           allWarnings.push(`Arm ${i + 1} preset resolve failed (${err.message}); using raw preset fields.`);
         }
@@ -2403,15 +2417,8 @@ function exportWeaveJson(ctx) {
   const s = ctx.state;
   const payload = JSON.stringify(serializeWeave(s.weave, { includeMedia: true }), null, 2);
   const blob = new Blob([payload], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = createEl('a', {
-    href: url,
-    download: `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json`,
-  });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  const filename = `${(s.weave.title || 'weave').replace(/[^a-z0-9_-]+/gi, '_')}.loom.json`;
+  downloadBlob(blob, filename);
 }
 
 async function refreshSavedWeaves(ctx) {

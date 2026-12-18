@@ -166,6 +166,7 @@ export function renderVisualStage(containerEl, splitterEl, {
     const imgEl = createEl('img', {
       src: selected.entry.dataUrl,
       alt: selected.entry.name || 'Attached visual anchor',
+      decoding: 'async',
     });
     const canvas = createEl('div', {
       class: 'loom-stage-canvas',
@@ -204,7 +205,7 @@ export function renderVisualStage(containerEl, splitterEl, {
         type: 'button',
         class: `loom-stage-thumb${selected?.key === it.key ? ' loom-stage-thumb--active' : ''}`,
       }, [
-        createEl('img', { src: it.entry.dataUrl, alt: it.entry.name || 'Image' }),
+        createEl('img', { src: it.entry.dataUrl, alt: it.entry.name || 'Image', decoding: 'async', loading: 'lazy' }),
         createEl('span', {}, [
           `${it.block.role === 'prior' ? 'Vibe' : 'Scene'}${it.block.reticles?.length ? ` · ${it.block.reticles.length} pin` : ''}`,
         ]),

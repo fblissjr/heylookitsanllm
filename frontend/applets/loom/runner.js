@@ -4,6 +4,7 @@
 import { request, requestId } from '../../js/api.js';
 import { streamMessages } from '../../js/streaming.js';
 import { prepareImage, blobToBase64 } from '../../js/image-prep.js';
+import { releaseCanvas } from '../../js/utils.js';
 
 function loadImageElement(src) {
   return new Promise((resolve, reject) => {
@@ -57,37 +58,42 @@ export async function buildReticleCrop(mediaEntry, reticle) {
   const outSide = Math.min(512, side);
 
   const canvas = document.createElement('canvas');
-  canvas.width = outSide;
-  canvas.height = outSide;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, sx, sy, side, side, 0, 0, outSide, outSide);
+  try {
+    canvas.width = outSide;
+    canvas.height = outSide;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, outSide, outSide);
 
-  // Mark exact reticle point inside the crop so the VLM sees the anchor.
-  const px = ((cx - sx) / side) * outSide;
-  const py = ((cy - sy) / side) * outSide;
-  const r = Math.max(10, Math.round(outSide * 0.032));
-  ctx.beginPath();
-  ctx.arc(px, py, r, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(20, 18, 15, 0.78)';
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = '#ffffff';
-  ctx.stroke();
-  ctx.fillStyle = '#ffffff';
-  ctx.font = `600 ${Math.round(r * 1.15)}px -apple-system, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(String(reticle.n), px, py + 0.5);
+    // Mark exact reticle point inside the crop so the VLM sees the anchor.
+    const px = ((cx - sx) / side) * outSide;
+    const py = ((cy - sy) / side) * outSide;
+    const r = Math.max(10, Math.round(outSide * 0.032));
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(20, 18, 15, 0.78)';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `600 ${Math.round(r * 1.15)}px -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(reticle.n), px, py + 0.5);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-  return {
-    dataUrl,
-    mediaType: 'image/jpeg',
-    w: outSide,
-    h: outSide,
-    name: `crop-${reticle.n}.jpg`,
-    label: `Tight crop around pinned region #${reticle.n} (${Math.round(reticle.x * 100)}%, ${Math.round(reticle.y * 100)}%)`,
-  };
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    return {
+      dataUrl,
+      mediaType: 'image/jpeg',
+      w: outSide,
+      h: outSide,
+      name: `crop-${reticle.n}.jpg`,
+      label: `Tight crop around pinned region #${reticle.n} (${Math.round(reticle.x * 100)}%, ${Math.round(reticle.y * 100)}%)`,
+    };
+  } finally {
+    releaseCanvas(canvas);
+    try { img.src = ''; } catch { /* ignore */ }
+  }
 }
 
 function cancelServerRequest(reqId) {

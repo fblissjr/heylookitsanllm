@@ -158,6 +158,9 @@
 
     .message {
       margin-bottom: 1.1rem;
+      /* Layout+style containment bounds streaming reflows to the active row
+         without altering scrollHeight (unlike content-visibility: auto). */
+      contain: layout style;
     }
     /* No content-visibility here, deliberately, and it is not an oversight.
        `content-visibility: auto` was in the original v3 scaffold as a generic
@@ -415,7 +418,7 @@
       border-radius: 999px;
       background: var(--surface);
       border: 1px solid var(--line-strong);
-      box-shadow: 0 2px 8px color-mix(in oklch, var(--ink) 12%, transparent);
+      box-shadow: 0 2px 8px var(--shadow-ink);
     }
     @media (pointer: coarse), (hover: none) {
       .chat__jump-btn {
@@ -500,6 +503,7 @@
       gap: var(--space-2);
       padding: 0.35rem var(--space-4);
       overflow-x: auto;
+      overscroll-behavior-x: contain;
     }
     .attach-thumb {
       position: relative;
@@ -884,7 +888,6 @@
         display: flex;
         flex-wrap: nowrap;
         overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
         scrollbar-width: none;
         overscroll-behavior-x: contain;
         align-items: center;
@@ -995,7 +998,42 @@
         padding: 0.15rem 0.6rem 0.2rem;
       }
       .chat__bar-spacer { display: none; }
-      .chat__readout { display: block; flex: 1 0 100%; width: 100%; }
+      .chat__bar select { min-height: var(--ctrl-h-touch); }
+      .chat__readout {
+        position: relative;
+        display: block;
+        flex: 1 0 100%;
+        width: 100%;
+        min-width: 0;
+        min-height: var(--ctrl-h-sm);
+        padding: 4px var(--space-1);
+        margin: 0;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: var(--r-ctl);
+        font-family: var(--mono);
+        font-size: var(--text-sm);
+        line-height: 1.35;
+        color: var(--ink-muted);
+        text-align: left;
+        cursor: pointer;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chat__readout[aria-expanded="true"] {
+        background: var(--surface-2);
+        color: var(--ink);
+        border-color: var(--line);
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .chat__readout::after {
+        content: '';
+        position: absolute;
+        inset-inline: 0;
+        inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
+      }
       .chat__bar:not(.chat__bar--panel-open):not(.chat__bar--load-offered) .chat__bar-detail {
         display: none;
       }
@@ -1004,8 +1042,62 @@
         display: flex;
         flex-wrap: nowrap;
         overflow-x: auto;
+        scrollbar-width: none;
+        overscroll-behavior-x: contain;
+        align-items: center;
+        gap: 0.35rem;
         flex: 1 0 100%;
+        min-width: 0;
         order: 1;
+        padding: var(--space-1) 0 0.05rem;
+        border-top: 1px solid var(--line);
+      }
+      .chat__bar-detail::-webkit-scrollbar { display: none; }
+      .chat__bar-load {
+        display: flex;
+        align-items: center;
+        gap: 0.35rem;
+        flex: 0 0 auto;
+        max-width: 100%;
+        min-width: 0;
+      }
+      .chat__load,
+      .chat__load-extras,
+      .chat__ctx { display: contents; }
+      .chat__load-select,
+      .chat__ctx-select,
+      .chat__ctx-custom,
+      .chat__load-btn,
+      .chat__switch-actions .btn,
+      .chat__preset-chip,
+      .chat__sysprompt-chip,
+      .chat__decoding-chip,
+      .chat__engine-chip {
+        min-height: var(--ctrl-h-touch);
+      }
+      .chat__preset-chip,
+      .chat__sysprompt-chip,
+      .chat__decoding-chip,
+      .chat__engine-chip {
+        flex: 0 0 auto;
+        padding: var(--space-1) 0.65rem;
+        font-size: var(--text-sm);
+        border-radius: 999px;
+        max-width: 14rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chat__messages { padding: var(--space-2) var(--space-3); }
+      .chat__composer {
+        width: calc(100% - 2 * var(--space-3));
+        margin: 0 auto var(--space-1);
+        padding: 2px var(--space-2);
+        gap: 2px var(--space-2);
+      }
+      .chat__composer textarea {
+        min-height: var(--ctrl-h-touch);
+        padding: var(--space-1);
       }
     }
 

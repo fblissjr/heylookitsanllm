@@ -152,6 +152,10 @@ test('storage registry enforces registered keys and sweeps retired databases', a
     assert.equal(bag.has('heylook.notebook.draft-prompt'), false);
     assert.equal('NOTEBOOK_DRAFT_PROMPT' in STORAGE_KEYS, false);
     assert.deepEqual(deletedDbs, ['embed-kit:media-finder', 'heylook']);
+    // Repeat cold load on the same origin must skip waking IndexedDB IPC again.
+    deletedDbs.length = 0;
+    sweepRetiredStorage();
+    assert.deepEqual(deletedDbs, [], 'repeat sweepRetiredStorage must not re-wake indexedDB');
     lsWrite(STORAGE_KEYS.CHAT_LAST_CONVERSATION, 'conv-1');
     assert.equal(lsRead(STORAGE_KEYS.CHAT_LAST_CONVERSATION), 'conv-1');
     lsWrite(STORAGE_KEYS.CHAT_LAST_CONVERSATION, '');

@@ -173,8 +173,13 @@ async function addPendingFiles(ctx, files, kind, target = composerTarget(ctx)) {
     }
   }
   const pendingAtStart = target.list(kind);
-  const reads = await Promise.all(accepted
-    .map((f) => kind.prepare(f, ctx).catch(() => null)));
+  // Process files sequentially so staging multiple 12-48 MP iPhone camera photos
+  // never decodes all full-resolution ImageBitmaps simultaneously against iOS Jetsam.
+  const reads = [];
+  for (const f of accepted) {
+    if (!ctx.alive || target.list(kind) !== pendingAtStart) break;
+    reads.push(await kind.prepare(f, ctx).catch(() => null));
+  }
   if (!ctx.alive) {
     for (const r of reads) {
       if (r?.previewUrl) URL.revokeObjectURL(r.previewUrl);
@@ -340,7 +345,7 @@ export function renderMediaStrip(host, media, onChange, onFit = null) {
   const videos = media.video ?? [];
   host.hidden = !media.image.length && !media.audio.length && !videos.length;
   const imageThumbs = media.image.map((img, i) => createEl('div', { class: 'attach-thumb' }, [
-    createEl('img', { src: src(img), alt: '', decoding: 'async' }),
+    createEl('img', { src: src(img), alt: '', decoding: 'async', loading: 'lazy' }),
     removeBtn(`Remove image ${i + 1}`, () => drop(media.image, i)),
     thumbCost(img),
     thumbFit(img, onFit),
@@ -469,11 +474,12 @@ const encodeMediaEntry = (entry, type) => (entry.kept
   })));
 
 export async function buildContentBlocks(text, images, audio, video = []) {
-  const blocks = await Promise.all([
-    ...images.map((img) => encodeMediaEntry(img, 'image')),
-    ...audio.map((clip) => encodeMediaEntry(clip, 'audio')),
-    ...video.map((clip) => encodeMediaEntry(clip, 'video')),
-  ]);
+  // Encode sequentially (one blob at a time) so sending multiple images or
+  // multi-MB video clips never spikes simultaneous base64 copies in iOS WebKit.
+  const blocks = [];
+  for (const img of images) blocks.push(await encodeMediaEntry(img, 'image'));
+  for (const clip of audio) blocks.push(await encodeMediaEntry(clip, 'audio'));
+  for (const clip of video) blocks.push(await encodeMediaEntry(clip, 'video'));
   if (text) blocks.push({ type: 'text', text });
   return blocks;
 }
@@ -506,7 +512,9 @@ export async function editedContentBlocks(original, text, images, audio, video =
       keptLeft.set(key, left - 1);
     }
   }
-  blocks.push(...await Promise.all(fresh.map(([e, type]) => encodeMediaEntry(e, type))));
+  for (const [e, type] of fresh) {
+    blocks.push(await encodeMediaEntry(e, type));
+  }
   if (!textPlaced && text) blocks.push({ type: 'text', text });
   return blocks;
 }

@@ -16,7 +16,7 @@
 //     offer "Save stack as recipe" (`composition`) and never ambiguous Overwrite;
 //     single-preset modified docs offer armed "Overwrite X" below create.
 
-import { createEl, armedConfirm, wireDialogLightDismiss } from './utils.js';
+import { createEl, armedConfirm, debounce, wireDialogLightDismiss } from './utils.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
 import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
@@ -165,15 +165,20 @@ export function createPresetBar(ctx, {
 
   const presetForNewDoc = () => (docId?.() ? (stamped() ?? null) : null);
 
-  async function load() {
+  async function load({ force = false } = {}) {
+    if (ctx.server?.getPresets) {
+      const rows = await ctx.server.getPresets({ force, signal: ctx.signal });
+      presets = [...(rows ?? [])];
+      return;
+    }
     const res = await api.listPresets({ signal: ctx.signal });
     presets = res.presets ?? [];
   }
 
-  async function refresh() {
+  async function refresh({ force = false } = {}) {
     const before = fingerprint();
     try {
-      await load();
+      await load({ force });
     } catch (err) {
       if (ctx.alive) reportStatus(`Could not load presets: ${err.message}`, true);
     }
@@ -181,7 +186,7 @@ export function createPresetBar(ctx, {
   }
 
   function onDrawerOpen() {
-    refresh().then((changed) => {
+    refresh({ force: false }).then((changed) => {
       if (!ctx.alive || !changed) return;
       drawer.requestRebuild();
       updateProvenance();
@@ -613,7 +618,7 @@ export function createPresetBar(ctx, {
     const startDocId = docId?.() ?? null;
     savingNew = true;
     try {
-      await refresh();
+      await refresh({ force: true });
       if (!ctx.alive || (docId?.() ?? null) !== startDocId) return false;
       if (presets.some((p) => p.name === name)) {
         reportStatus(nameTakenNote(name), true);
@@ -691,6 +696,7 @@ export function createPresetBar(ctx, {
       const saved = await api.createPreset(payload);
       if (!ctx.alive) return false;
       presets.unshift(saved);
+      ctx.server?.applyPresets?.(presets);
       if ((docId?.() ?? null) === startDocId) {
         // Only replace the document's active stack on full/recipe saves; partial-role
         // saves (Base/Add-on/Media/Knobs) leave the user's current stack intact.
@@ -718,7 +724,7 @@ export function createPresetBar(ctx, {
     const now = provenance();
     if (!now || now.composed || now.id !== built.id || !now.modified) return;
     try {
-      await load();
+      await load({ force: true });
       if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
       const target = presets.find((p) => p.id === built.id);
       if (!target) {
@@ -742,6 +748,7 @@ export function createPresetBar(ctx, {
       });
       if (!ctx.alive) return;
       presets[presets.indexOf(target)] = saved;
+      ctx.server?.applyPresets?.(presets);
       if ((docId?.() ?? null) === startDocId) {
         reportStatus(prompt
           ? `Preset "${saved.name}" updated from this one.`
@@ -907,9 +914,10 @@ export function createPresetBar(ctx, {
       'aria-label': 'Search presets',
       autofocus: true,
     });
+    const debouncedPickerFilter = debounce(() => renderRolePickerList(), 120);
     pickerSearchEl.addEventListener('input', () => {
       pickerState.query = pickerSearchEl.value;
-      renderRolePickerList();
+      debouncedPickerFilter();
     });
 
     pickerNsEl = createEl('select', {
@@ -941,6 +949,7 @@ export function createPresetBar(ctx, {
     wireDialogLightDismiss(pickerDialog);
     pickerDialog.addEventListener('close', () => {
       if (pickerDialog) pickerDialog.returnValue = '';
+      pickerListEl?.replaceChildren();
     });
     document.body.append(pickerDialog);
     return pickerDialog;
@@ -968,7 +977,7 @@ export function createPresetBar(ctx, {
     if (!dlg.open && typeof dlg.showModal === 'function') {
       dlg.showModal();
     }
-    refresh().then((changed) => {
+    refresh({ force: false }).then((changed) => {
       if (ctx.alive && changed && dlg.open) {
         syncPickerNamespaces();
         renderRolePickerList();

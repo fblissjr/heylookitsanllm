@@ -400,6 +400,20 @@ export async function synthesizeWav({ payload, signal, reqId = requestId() }) {
 // Browser microphone capture (16 kHz mono WAV, zero MediaRecorder codec issues)
 // ---------------------------------------------------------------------------
 
+const MAX_MIC_RECORDING_SECONDS = 180;
+const PCM_BATCH_MIN_SAMPLES = 4096; // ~170 ms at 24 kHz after first chunk
+
+function needsAudioResume(ctx) {
+  // iOS Safari transitions AudioContext to 'interrupted' (not 'suspended') on
+  // phone calls, Siri, alarms, screen lock, or audio route changes.
+  return Boolean(ctx && (ctx.state === 'suspended' || ctx.state === 'interrupted'));
+}
+
+async function ensureAudioRunning(ctx) {
+  if (!needsAudioResume(ctx)) return;
+  try { await ctx.resume?.(); } catch { /* ignore */ }
+}
+
 export function micSupported() {
   return Boolean(
     typeof navigator !== 'undefined'
@@ -408,7 +422,10 @@ export function micSupported() {
   );
 }
 
-export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
+export async function startMicRecorder({
+  targetSampleRate = 16000,
+  maxDurationS = MAX_MIC_RECORDING_SECONDS,
+} = {}) {
   if (!micSupported()) {
     throw new Error('Microphone capture requires a secure context (HTTPS or localhost) and browser Web Audio support.');
   }
@@ -421,12 +438,25 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
   let processor = null;
   const chunks = [];
   let totalSamples = 0;
+  let maxSamples = Infinity;
   let closed = false;
+
+  const pushChunk = (samples) => {
+    if (closed || !samples?.length || totalSamples >= maxSamples) return;
+    const room = maxSamples - totalSamples;
+    const slice = samples.length > room ? samples.subarray(0, room) : samples;
+    chunks.push(slice);
+    totalSamples += slice.length;
+  };
 
   const teardown = async () => {
     if (closed) return;
     closed = true;
-    try { processor?.disconnect(); } catch { /* ignore */ }
+    try {
+      if (processor?.port) processor.port.onmessage = null;
+      if (processor && 'onaudioprocess' in processor) processor.onaudioprocess = null;
+      processor?.disconnect();
+    } catch { /* ignore */ }
     try { source?.disconnect(); } catch { /* ignore */ }
     try { silentGain?.disconnect(); } catch { /* ignore */ }
     for (const track of stream.getTracks()) {
@@ -440,23 +470,47 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AudioCtx();
-    if (audioCtx.state === 'suspended') {
-      try { await audioCtx.resume(); } catch { /* ignore */ }
+    await ensureAudioRunning(audioCtx);
+    const rate = audioCtx.sampleRate || 48000;
+    if (Number.isFinite(maxDurationS) && maxDurationS > 0) {
+      maxSamples = Math.round(rate * maxDurationS);
     }
     source = audioCtx.createMediaStreamSource(stream);
-    // Zero-gain sink keeps WebKit's ScriptProcessorNode ticking without audible feedback.
+    // Zero-gain sink keeps WebKit's audio graph pulling without audible feedback.
     silentGain = audioCtx.createGain();
     silentGain.gain.value = 0;
-    processor = audioCtx.createScriptProcessor(4096, 1, 1);
 
-    processor.onaudioprocess = (ev) => {
-      if (closed) return;
-      const ch = ev.inputBuffer.getChannelData(0);
-      const copy = new Float32Array(ch.length);
-      copy.set(ch);
-      chunks.push(copy);
-      totalSamples += copy.length;
-    };
+    let usedWorklet = false;
+    if (audioCtx.audioWorklet && typeof AudioWorkletNode === 'function') {
+      try {
+        await audioCtx.audioWorklet.addModule('/js/mic-worklet.js');
+        if (closed) return null;
+        const worklet = new AudioWorkletNode(audioCtx, 'heylook-mic-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        worklet.port.onmessage = (ev) => {
+          const data = ev.data;
+          if (data instanceof Float32Array) pushChunk(data);
+        };
+        processor = worklet;
+        usedWorklet = true;
+      } catch {
+        // Fallback to ScriptProcessorNode below if AudioWorklet cannot load.
+      }
+    }
+
+    if (!usedWorklet) {
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (ev) => {
+        if (closed || totalSamples >= maxSamples) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(ch.length);
+        copy.set(ch);
+        pushChunk(copy);
+      };
+    }
 
     source.connect(processor);
     processor.connect(silentGain);
@@ -474,6 +528,7 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
     },
     async cancel() {
       chunks.length = 0;
+      totalSamples = 0;
       await teardown();
     },
     async stop() {
@@ -485,6 +540,10 @@ export async function startMicRecorder({ targetSampleRate = 16000 } = {}) {
         merged.set(c, off);
         off += c.length;
       }
+      // Drop raw chunk references immediately before resampling/WAV allocation
+      // to cut peak Jetsam memory on iOS Safari.
+      chunks.length = 0;
+      totalSamples = 0;
       const wavBytes = encodeMonoWav(merged, rate, targetSampleRate);
       const blob = new Blob([wavBytes], { type: 'audio/wav' });
       return {
@@ -518,17 +577,18 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
     try { sharedCtx.suspend?.().catch?.(() => {}); } catch { /* ignore */ }
   }
 
-  function scheduleIdleSuspend() {
+  function scheduleIdleSuspend(delayOverrideMs = null) {
     cancelIdleSuspend();
     if (active || !sharedCtx || sharedCtx.state !== 'running') return;
-    if (!(idleSuspendMs > 0)) {
+    const delay = delayOverrideMs ?? idleSuspendMs;
+    if (!(delay > 0)) {
       suspend();
       return;
     }
     idleTimer = setTimeout(() => {
       idleTimer = null;
       suspend();
-    }, idleSuspendMs);
+    }, delay);
   }
 
   function ensureAudioContext() {
@@ -538,6 +598,16 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       return AudioCtx ? new AudioCtx() : null;
     });
     sharedCtx = make();
+    if (sharedCtx && typeof sharedCtx.addEventListener === 'function') {
+      sharedCtx.addEventListener('statechange', () => {
+        if (!sharedCtx || sharedCtx.state === 'closed') return;
+        // If iOS interrupts mid-playback (phone call, Siri, route change),
+        // cancel the active run cleanly instead of hanging on frozen currentTime.
+        if (sharedCtx.state === 'interrupted' && active) {
+          stop({ sendCancel: true });
+        }
+      });
+    }
     return sharedCtx;
   }
 
@@ -551,7 +621,7 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       cancelIdleSuspend();
       const ctx = ensureAudioContext();
       if (!ctx) return false;
-      if (ctx.state === 'suspended') {
+      if (needsAudioResume(ctx)) {
         ctx.resume?.().catch?.(() => {});
       }
       if (typeof ctx.createBuffer === 'function' && typeof ctx.createBufferSource === 'function') {
@@ -559,7 +629,14 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
         const src = ctx.createBufferSource();
         src.buffer = silent;
         src.connect(ctx.destination);
+        src.onended = () => { try { src.disconnect?.(); } catch { /* ignore */ } };
         src.start(0);
+      }
+      // Schedule an idle suspend so an unlock that is not followed by speak()
+      // (e.g. toggling Auto-speak or an aborted generation) releases CoreAudio
+      // hardware instead of leaving AURemoteIO hot indefinitely.
+      if (!active && idleSuspendMs > 0) {
+        scheduleIdleSuspend(Math.max(idleSuspendMs, 4000));
       }
       return true;
     } catch {
@@ -575,6 +652,7 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
     try { cur.abort.abort(); } catch { /* ignore */ }
     for (const src of cur.sources) {
       try { src.stop(); } catch { /* ignore */ }
+      try { src.disconnect?.(); } catch { /* ignore */ }
     }
     cur.sources.clear();
     if (sendCancel && cur.reqId) {
@@ -629,9 +707,7 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
 
     try {
       const audioCtx = ensureAudioContext();
-      if (audioCtx?.state === 'suspended') {
-        try { await audioCtx.resume(); } catch { /* ignore */ }
-      }
+      await ensureAudioRunning(audioCtx);
       if (run.stopped || active !== run || abort.signal.aborted) {
         return {
           aborted: true,
@@ -673,11 +749,57 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
           src.connect(audioCtx.destination);
           run.sources.add(src);
           await new Promise((resolve) => {
-            src.onended = () => { run.sources.delete(src); resolve(); };
+            const done = () => {
+              run.sources.delete(src);
+              try { src.disconnect?.(); } catch { /* ignore */ }
+              resolve();
+            };
+            src.onended = done;
+            abort.signal.addEventListener('abort', done, { once: true });
             src.start();
           });
         }
       } else {
+        const pendingChunks = [];
+        let pendingSamples = 0;
+
+        const flushPending = () => {
+          if (!pendingSamples || !audioCtx || run.stopped) {
+            pendingChunks.length = 0;
+            pendingSamples = 0;
+            return;
+          }
+          let merged;
+          if (pendingChunks.length === 1) {
+            merged = pendingChunks[0];
+          } else {
+            merged = new Float32Array(pendingSamples);
+            let off = 0;
+            for (const c of pendingChunks) {
+              merged.set(c, off);
+              off += c.length;
+            }
+          }
+          pendingChunks.length = 0;
+          pendingSamples = 0;
+
+          const buf = audioCtx.createBuffer(1, merged.length, sampleRate);
+          buf.copyToChannel(merged, 0);
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          const now = audioCtx.currentTime;
+          if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
+          const startAt = nextPlayTime;
+          nextPlayTime += buf.duration;
+          run.sources.add(src);
+          src.onended = () => {
+            run.sources.delete(src);
+            try { src.disconnect?.(); } catch { /* ignore */ }
+          };
+          src.start(startAt);
+        };
+
         try {
           for (;;) {
             const { done, value } = await reader.read();
@@ -688,25 +810,22 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
             leftover = decoded.leftover;
             if (!decoded.samples.length) continue;
 
-            if (firstChunkMs === null) {
+            const isFirst = firstChunkMs === null;
+            if (isFirst) {
               firstChunkMs = performance.now() - startedAt;
               onFirstChunk?.({ firstChunkMs, sampleRate, voiceCache });
             }
             totalSamples += decoded.samples.length;
 
             if (audioCtx && !run.stopped) {
-              const buf = audioCtx.createBuffer(1, decoded.samples.length, sampleRate);
-              buf.copyToChannel(decoded.samples, 0);
-              const src = audioCtx.createBufferSource();
-              src.buffer = buf;
-              src.connect(audioCtx.destination);
-              const now = audioCtx.currentTime;
-              if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
-              const startAt = nextPlayTime;
-              nextPlayTime += buf.duration;
-              run.sources.add(src);
-              src.onended = () => run.sources.delete(src);
-              src.start(startAt);
+              pendingChunks.push(decoded.samples);
+              pendingSamples += decoded.samples.length;
+              // Flush the first chunk immediately for lowest TTFA, then batch
+              // subsequent chunks to ~170 ms so fast local TTS doesn't create
+              // hundreds of tiny AudioBufferSourceNodes in WebKit's audio graph.
+              if (isFirst || pendingSamples >= PCM_BATCH_MIN_SAMPLES) {
+                flushPending();
+              }
             }
             onProgress?.({
               firstChunkMs,
@@ -715,7 +834,10 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
               voiceCache,
             });
           }
+          flushPending();
         } finally {
+          pendingChunks.length = 0;
+          pendingSamples = 0;
           reader.cancel().catch(() => {});
         }
 

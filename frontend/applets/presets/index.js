@@ -31,7 +31,7 @@
 
 import { createApplet } from '../../core/applet.js';
 import { api } from '../../js/api.js';
-import { createEl, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
+import { createEl, debounce, downloadBlob, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes, wireDialogLightDismiss } from '../../js/utils.js';
 import { readFact } from '../../js/engine.js';
 import { PARAM_META } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
@@ -277,7 +277,11 @@ function updateToolbar(ctx) {
   s.exportAllMdBtn.disabled = empty;
 }
 
-async function fetchPresets(ctx) {
+async function fetchPresets(ctx, { force = true } = {}) {
+  if (ctx.server?.getPresets) {
+    const rows = await ctx.server.getPresets({ force, signal: ctx.signal });
+    return [...(rows ?? [])];
+  }
   const res = await api.listPresets({ signal: ctx.signal });
   return res.presets ?? [];
 }
@@ -286,9 +290,9 @@ async function load(ctx) {
   const s = ctx.state;
   try {
     const [presets, snapRes, adminRows, modelRows] = await Promise.all([
-      fetchPresets(ctx),
+      fetchPresets(ctx, { force: true }),
       api.listPresetSnapshots({ signal: ctx.signal }).catch(() => ({ snapshots: [] })),
-      ctx.server.getAdminModels({ force: true, signal: ctx.signal }).catch(() => []),
+      ctx.server.getAdminModels({ force: false, signal: ctx.signal }).catch(() => []),
       ctx.server.getModels({ signal: ctx.signal }).catch(() => []),
     ]);
     s.presets = presets;
@@ -339,17 +343,24 @@ function renderFilterBar(ctx) {
   }
   s.filterEl.hidden = false;
 
-  const searchInput = createEl('input', {
-    type: 'search',
-    class: 'input presets__search',
-    placeholder: 'Filter by name, key, tag, or prompt…',
-    'aria-label': 'Filter presets',
-    value: s.filter.query,
-  });
-  searchInput.addEventListener('input', () => {
-    s.filter.query = searchInput.value;
-    applyFilter(ctx);
-  });
+  if (!s.filterSearchEl) {
+    const scheduleFilter = debounce(() => applyFilter(ctx), 150);
+    ctx.onTeardown(() => scheduleFilter.cancel());
+    s.filterSearchEl = createEl('input', {
+      type: 'search',
+      class: 'input presets__search',
+      placeholder: 'Filter by name, key, tag, or prompt…',
+      'aria-label': 'Filter presets',
+      value: s.filter.query,
+    });
+    s.filterSearchEl.addEventListener('input', () => {
+      s.filter.query = s.filterSearchEl.value;
+      scheduleFilter();
+    });
+  } else if (s.filterSearchEl.value !== s.filter.query) {
+    s.filterSearchEl.value = s.filter.query;
+  }
+  const searchInput = s.filterSearchEl;
 
   const namespaces = [...new Set(s.presets.map((p) => p.namespace).filter(Boolean))].sort();
   if (s.filter.namespace !== '__all__' && s.filter.namespace !== '__personal__'
@@ -1098,7 +1109,7 @@ function buildReadout(ctx, preset) {
       media.length
         ? createEl('div', { class: 'sysprompt__thumbs preset-card__media' }, media.map((b, i) => (
           createEl('div', { class: 'sysprompt__thumb' }, [
-            createEl('img', { src: systemMediaPreviewSrc(b), alt: `Preset system image ${i + 1}`, decoding: 'async' }),
+            createEl('img', { src: systemMediaPreviewSrc(b), alt: `Preset system image ${i + 1}`, decoding: 'async', loading: 'lazy' }),
           ])
         )))
         : null,
@@ -1555,12 +1566,7 @@ async function remove(ctx, preset) {
 
 function triggerDownload(filename, content, mimeType) {
   const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = createEl('a', { href: url, download: filename });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(blob, filename);
 }
 
 async function downloadPresetExport(ctx, { format, preset = null }) {
@@ -1632,7 +1638,7 @@ async function openAssistDialog(ctx) {
   try {
     const [modelRows, pRes] = await Promise.all([
       ctx.server.getModels({ signal: ctx.signal }),
-      fetchPresets(ctx),
+      fetchPresets(ctx, { force: false }),
     ]);
     if (!ctx.alive) return;
     models = toolCapableModels(modelRows);
@@ -1750,6 +1756,10 @@ async function openAssistDialog(ctx) {
     runBtn.textContent = 'Working…';
     progressEl.textContent = 'Contacting model…';
 
+    const paintAssistProgress = ctx.throttleTime((text) => {
+      if (ctx.alive) progressEl.textContent = text;
+    }, 250);
+
     try {
       const result = await runPresetAssist({
         streamMessage: (body, opts) => streamAnthropicMessage(body, opts),
@@ -1762,20 +1772,23 @@ async function openAssistDialog(ctx) {
           if (!ctx.alive) return;
           const stagedNote = ev.stagedCount ? ` (${ev.stagedCount} staged)` : '';
           if (ev.phase === 'thinking') {
+            paintAssistProgress.cancel();
             progressEl.textContent = `Turn ${ev.turn}: waiting for model${stagedNote}…`;
           } else if (ev.phase === 'stream') {
             if (ev.deltaKind === 'thinking') {
-              progressEl.textContent = `Turn ${ev.turn}: thinking (${ev.chars} chars)${stagedNote}…`;
+              paintAssistProgress(`Turn ${ev.turn}: thinking (${ev.chars} chars)${stagedNote}…`);
             } else if (ev.deltaKind === 'tool_start' || ev.deltaKind === 'tool_json') {
-              progressEl.textContent = `Turn ${ev.turn}: drafting ${ev.toolName || 'tool'}${ev.chars ? ` (${ev.chars} chars)` : ''}${stagedNote}…`;
+              paintAssistProgress(`Turn ${ev.turn}: drafting ${ev.toolName || 'tool'}${ev.chars ? ` (${ev.chars} chars)` : ''}${stagedNote}…`);
             } else if (ev.deltaKind === 'text') {
-              progressEl.textContent = `Turn ${ev.turn}: writing summary (${ev.chars} chars)${stagedNote}…`;
+              paintAssistProgress(`Turn ${ev.turn}: writing summary (${ev.chars} chars)${stagedNote}…`);
             }
           } else if (ev.phase === 'tool') {
+            paintAssistProgress.cancel();
             progressEl.textContent = `Turn ${ev.turn}: ${ev.summary} (${ev.stagedCount} staged)…`;
           }
         },
       });
+      paintAssistProgress.cancel();
       if (!ctx.alive) return;
       s.assistAbort = null;
       if (!result.proposals.length) {
@@ -1789,7 +1802,7 @@ async function openAssistDialog(ctx) {
         return;
       }
       if (dialog.open) dialog.close();
-      const latestPresets = await fetchPresets(ctx).catch(() => freshPresets);
+      const latestPresets = await fetchPresets(ctx, { force: false }).catch(() => freshPresets);
       if (!ctx.alive) return;
       const plan = planImport(result.proposals, latestPresets);
       openImportDialog(ctx, plan, { source: 'assist', assistantText: result.assistantText });
@@ -2189,8 +2202,9 @@ function openImportDialog(ctx, plan, { source = 'import', assistantText = '' } =
           'Uncheck any preset you want to skip, inspect all diffs below, or apply now.',
         ]),
       );
+      let diffsRendered = isAssist;
       diffsWrap = createEl('div', { class: 'preset-import__diffs', hidden: !isAssist },
-        plan.existingItems.map((it) => buildDiffBlock(it)));
+        isAssist ? plan.existingItems.map((it) => buildDiffBlock(it)) : []);
       bodyChildren.push(diffsWrap);
 
       const toggleDiffsBtn = createEl('button', {
@@ -2198,6 +2212,10 @@ function openImportDialog(ctx, plan, { source = 'import', assistantText = '' } =
       }, [isAssist ? 'Hide combined diffs' : 'View combined diffs']);
       toggleDiffsBtn.addEventListener('click', () => {
         const show = diffsWrap.hidden;
+        if (show && !diffsRendered) {
+          diffsRendered = true;
+          diffsWrap.replaceChildren(...plan.existingItems.map((it) => buildDiffBlock(it)));
+        }
         diffsWrap.hidden = !show;
         toggleDiffsBtn.setAttribute('aria-expanded', String(show));
         toggleDiffsBtn.textContent = show ? 'Hide combined diffs' : 'View combined diffs';

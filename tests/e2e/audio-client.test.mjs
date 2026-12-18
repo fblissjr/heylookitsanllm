@@ -380,3 +380,88 @@ test('createPcmStreamPlayer reuses a single unlocked AudioContext across stop/sp
     globalThis.fetch = origFetch;
   }
 });
+
+test('createPcmStreamPlayer handles iOS interrupted state, coalesces PCM chunks, disconnects sources, and suspends after idle unlock', async () => {
+  let resumed = 0;
+  let suspended = 0;
+  let disconnected = 0;
+  let createdBuffers = 0;
+  const listeners = new Map();
+  const mockCtx = {
+    state: 'interrupted',
+    currentTime: 0,
+    destination: {},
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    async resume() { resumed += 1; this.state = 'running'; },
+    async suspend() { suspended += 1; this.state = 'suspended'; },
+    close() { this.state = 'closed'; },
+    createBuffer(ch, len, sr) {
+      createdBuffers += 1;
+      return {
+        duration: len / sr,
+        copyToChannel() {},
+      };
+    },
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() { disconnected += 1; },
+        start() {
+          queueMicrotask(() => this.onended?.());
+        },
+        stop() {},
+      };
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('/v1/requests/')) return new Response(null, { status: 200 });
+    // Emit 10 tiny 200-sample (400-byte) chunks: 1st flushes immediately for TTFA,
+    // remaining 9 (1800 samples < 4096) batch into 1 trailing buffer instead of 9.
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 10; i++) controller.enqueue(new Uint8Array(400));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'audio/pcm',
+        'X-Audio-Sample-Rate': '24000',
+        'X-Audio-Voice-Cache': 'miss',
+      },
+    });
+  };
+
+  try {
+    const player = createPcmStreamPlayer({
+      audioContextFactory: () => mockCtx,
+      idleSuspendMs: 10,
+    });
+    // unlock() must resume from iOS WebKit's 'interrupted' state
+    assert.equal(player.unlock(), true);
+    assert.equal(resumed, 1);
+    assert.equal(mockCtx.state, 'running');
+
+    // Simulate iOS interruption right before speak()
+    mockCtx.state = 'interrupted';
+    createdBuffers = 0;
+    disconnected = 0;
+    await player.speak({ payload: { model: 'tts', input: 'hello' } });
+    assert.equal(resumed, 2, 'speak() must resume from iOS interrupted state');
+    assert.equal(createdBuffers, 2, '10 tiny chunks should coalesce into first-chunk + 1 batched buffer');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(disconnected >= 2, 'ended AudioBufferSourceNodes must disconnect');
+    assert.equal(suspended, 1, 'idleSuspendMs must suspend context after speak finishes');
+
+    player.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

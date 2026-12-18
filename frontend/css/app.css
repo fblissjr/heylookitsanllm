@@ -426,7 +426,7 @@ dialog::backdrop {
   .sysprompt__thumb-rm::after {
     content: '';
     position: absolute;
-    inset: -6px;
+    inset: -10px;
   }
 }
 .sysprompt__media-note { margin-top: var(--space-1); }
@@ -528,8 +528,10 @@ dialog::backdrop {
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 8px 28px var(--shadow-ink);
-  width: min(28rem, calc(100vw - 2 * var(--space-4)));
-  max-height: calc(100vh - 2 * var(--space-6));
+  width: min(28rem, calc(100dvw - 2 * var(--space-4)));
+  max-height: calc(100dvh - 2 * var(--space-6));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .hotkeys-dialog::backdrop {
   background: var(--scrim);
@@ -584,8 +586,8 @@ dialog::backdrop {
 }
 
 
-/* Scroll anchoring opt-out for document, applet stage, and textareas. */
-html, #main, textarea { overflow-anchor: none; }
+/* Scroll anchoring opt-out for applet stage and textareas (html is in primitives.css). */
+#main, textarea { overflow-anchor: none; }
 
 /* ================= shared engine contract & drawer sections =================
    Engine contract (js/engine.js): one renderer for Models rows and Chat's

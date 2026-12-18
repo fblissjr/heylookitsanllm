@@ -4,7 +4,7 @@
 
 import { createApplet } from '../../core/applet.js';
 import * as drawer from '../../core/drawer.js';
-import { createEl, autoGrow, armedConfirm, createUnloadGuard, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../../js/utils.js';
+import { createEl, autoGrow, armedConfirm, createUnloadGuard, debounce, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../../js/utils.js';
 import { STORAGE_KEYS, lsRead, lsWrite } from '../../js/storage.js';
 import { api } from '../../js/api.js';
 import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-client.js';
@@ -62,8 +62,13 @@ function restoreComposerDraft(ctx) {
   autoGrow(s.textarea);
 }
 
+const COMPACT_BAR_MQ = typeof matchMedia === 'function'
+  ? matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))')
+  : { matches: false };
+
 function readDraftPrompt() { return lsRead(DRAFT_PROMPT_KEY); }
 function writeDraftPrompt(value) { lsWrite(DRAFT_PROMPT_KEY, value); }
+const scheduleDraftPromptWrite = debounce((value) => writeDraftPrompt(value), 250);
 
 function notifyChatActivity(ctx) {
   const s = ctx.state;
@@ -138,7 +143,7 @@ export default createApplet({
       notifyChatActivity: () => notifyChatActivity(ctx),
       paintSendBtn,
       setSendButton: (remoteGenerating) => setSendButton(s, remoteGenerating),
-      refreshLoadedIds: () => refreshLoadedIds(ctx),
+      refreshLoadedIds: (opts) => refreshLoadedIds(ctx, opts),
       adoptSavedRows: (rows) => adoptSavedRows(ctx, rows),
       adoptPresetIds: (conv) => setLocalPresetStack(ctx, extractPresetIds(conv)),
     };
@@ -223,8 +228,14 @@ export default createApplet({
       onHide: ctx.onHide,
     });
     ctx.onTeardown(s.paramsBinder);
-    ctx.onTeardown(() => clearPendingAttachments(ctx));
-    ctx.onTeardown(() => cleanupChatAudio(ctx));
+    ctx.onTeardown(() => {
+      scheduleDraftPromptWrite.flush();
+      clearTimeout(s.recoveryTimer);
+      clearTimeout(s.resyncTimer);
+      cleanupActiveEditor(ctx);
+      clearPendingAttachments(ctx);
+      cleanupChatAudio(ctx);
+    });
 
     registerPageHotkeys(ctx, {
       onSubmit: () => {
@@ -244,6 +255,8 @@ export default createApplet({
     });
 
     ctx.onHide(() => {
+      scheduleDraftPromptWrite.flush();
+      stopRemoteWatch(ctx);
       if (ctx.state.micRecorder) cancelChatRecording(ctx);
       if (ctx.state.ttsPlayer && !ctx.state.ttsPlayer.isPlaying()) {
         ctx.state.ttsPlayer.suspend();
@@ -251,6 +264,18 @@ export default createApplet({
     });
     ctx.onResume(ctx.guard(() => refreshAfterResume(ctx)));
     ctx.onTeardown(() => stopRemoteWatch(ctx));
+    const offAdmin = ctx.server.on('admin', ({ adminModels }) => {
+      if (!ctx.alive) return;
+      s.loadedIds = new Set((adminModels ?? []).filter((m) => m.loaded).map((m) => m.id));
+      s.adminRows = new Map((adminModels ?? []).map((m) => [m.id, m]));
+      s.loadedKnown = true;
+      if (ctx.active && s.models.length) {
+        fillModelSelect(ctx);
+        refreshLoadBtn(ctx);
+        refreshThinkBtn(ctx);
+      }
+    });
+    ctx.onTeardown(offAdmin);
 
     const [modelsList, convList] = await Promise.all([
       ctx.server.getModels({ signal: ctx.signal }).catch((err) => {
@@ -298,7 +323,13 @@ export default createApplet({
   },
 
   suspend(ctx) {
-    if (ctx.state.micRecorder) cancelChatRecording(ctx);
+    const s = ctx.state;
+    scheduleDraftPromptWrite.flush();
+    stopRemoteWatch(ctx);
+    s.paint?.cancel?.();
+    if (s.micRecorder) cancelChatRecording(ctx);
+    if (s.ttsPlayer && !s.ttsPlayer.isPlaying()) s.ttsPlayer.suspend();
+    closePromptPreview(ctx);
   },
 
   async activate(ctx, intent, { wasActive = false } = {}) {
@@ -306,9 +337,12 @@ export default createApplet({
       await Promise.all([
         refreshAfterResume(ctx),
         refreshServedModels(ctx),
-        refreshLoadedIds(ctx),
+        refreshLoadedIds(ctx, { force: false }),
       ]);
       if (!ctx.alive) return;
+      if (ctx.state.stream && ctx.state.activeId === ctx.state.stream.targetConvId) {
+        ctx.state.paint?.();
+      }
     }
     if (intent?.draftText || intent?.draftFiles?.length) {
       applyChatHandoff(ctx, intent);
@@ -784,10 +818,10 @@ async function refreshLoadFields(ctx) {
   refreshLoadBtn(ctx);
 }
 
-async function refreshLoadedIds(ctx) {
+async function refreshLoadedIds(ctx, { force = false } = {}) {
   const s = ctx.state;
   try {
-    const rows = await ctx.server.getAdminModels({ force: true, signal: ctx.signal });
+    const rows = await ctx.server.getAdminModels({ force, signal: ctx.signal });
     if (!ctx.alive) return;
     s.loadedIds = new Set((rows ?? []).filter((m) => m.loaded).map((m) => m.id));
     s.adminRows = new Map((rows ?? []).map((m) => [m.id, m]));
@@ -836,7 +870,7 @@ function paintEngineChip(ctx) {
   s.engineChip.hidden = !runtime;
   if (runtime) {
     s.engineChip.textContent = runtime;
-  } else if (!matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))').matches) {
+  } else if (!COMPACT_BAR_MQ.matches) {
     setBarPanelOpen(ctx, false);
   }
   if (!s.enginePanelEl.hidden) paintEnginePanel(ctx);
@@ -910,8 +944,11 @@ function paintReadout(ctx) {
 
   if (id && isCold(ctx, id)) parts.push('cold');
 
-  const lastAssistant = [...(s.messages ?? [])].reverse()
-    .find((m) => m.role === 'assistant' && m.stats);
+  let lastAssistant = null;
+  for (let i = (s.messages?.length ?? 0) - 1; i >= 0; i--) {
+    const m = s.messages[i];
+    if (m.role === 'assistant' && m.stats) { lastAssistant = m; break; }
+  }
   const cache = lastAssistant?.stats?.cache;
   if (cache) {
     if (cache.outcome === 'reused') {
@@ -1005,7 +1042,7 @@ async function loadModelNow(ctx) {
     s.loadPanel.setEnabled(true);
   }
   if (!ctx.alive) return;
-  await refreshLoadedIds(ctx);
+  await refreshLoadedIds(ctx, { force: true });
   const running = contextRunning(s.adminRows.get(id));
   if (summary && running && ctx.alive) showStatus(ctx, `${summary} Context ${formatTokens(running)}.`);
 }
@@ -1300,7 +1337,7 @@ function buildPromptSection(ctx) {
     get: () => s.systemPrompt,
     set: (v) => {
       s.systemPrompt = v;
-      if (!s.activeId) writeDraftPrompt(v);
+      if (!s.activeId) scheduleDraftPromptWrite(v);
     },
     persist: (v, id, opts) => putSystemPrompt(ctx, id, v, opts),
     getMedia: () => s.systemMedia,
@@ -1592,10 +1629,24 @@ async function selectConversation(ctx, convId, { preserveAttachments = false } =
   closePromptPreview(ctx);
   clearSwitchWarning(ctx);
   showStatus(ctx, '');
-  renderConvList(ctx);
+  clearTimeout(s.recoveryTimer);
+  clearTimeout(s.resyncTimer);
+  s.recoveryTimer = null;
+  s.resyncTimer = null;
+  // Move active highlight in place when the conversation list is already rendered,
+  // avoiding full sidebar teardown + SVG re-parsing on every switch.
+  const existingActive = s.convListEl?.querySelector('.conv-item--active');
+  const nextRow = s.convListEl?.querySelector(`.conv-item[data-id="${CSS.escape(convId)}"]`);
+  if (nextRow) {
+    if (existingActive && existingActive !== nextRow) existingActive.classList.remove('conv-item--active');
+    nextRow.classList.add('conv-item--active');
+  } else {
+    renderConvList(ctx);
+  }
   try {
     const conv = await api.getConversation(convId, { signal: ctx.signal });
     if (!ctx.alive || s.activeId !== convId) return;
+    scheduleDraftPromptWrite.cancel();
     writeDraftPrompt(null);
     s.messages = conv.messages ?? [];
     adoptConversationMeta(ctx, conv);
@@ -1695,7 +1746,7 @@ function watchRemoteRun(ctx) {
   const watch = { convId, timer: null, delay: REMOTE_WATCH_MIN_MS };
   s.remoteWatch = watch;
   const mine = () => ctx.alive && s.remoteWatch === watch;
-  const stillTheQuestion = () => s.activeId === convId && s.remoteGenerating && !s.stream;
+  const stillTheQuestion = () => ctx.active && s.activeId === convId && s.remoteGenerating && !s.stream;
   const wait = () => {
     watch.timer = setTimeout(tick, watch.delay);
     watch.delay = Math.min(watch.delay * 2, REMOTE_WATCH_MAX_MS);
@@ -1743,7 +1794,9 @@ function setRemoteGenerating(ctx, on) {
 }
 
 function resyncUntilSettled(ctx, convId, delay = 250, attemptsLeft = 4) {
-  setTimeout(async () => {
+  clearTimeout(ctx.state.resyncTimer);
+  ctx.state.resyncTimer = setTimeout(async () => {
+    ctx.state.resyncTimer = null;
     if (!ctx.alive || ctx.state.activeId !== convId || ctx.state.stream) return;
     const state = await resyncMessages(ctx, convId);
     if (!ctx.alive || ctx.state.activeId !== convId) return;
@@ -1758,9 +1811,11 @@ function resyncUntilSettled(ctx, convId, delay = 250, attemptsLeft = 4) {
 function stopRemote(ctx) {
   const s = ctx.state;
   const convId = s.activeId;
-  if (!convId) return;
+  if (!convId || s.stopRemoteInFlight) return;
+  s.stopRemoteInFlight = true;
   showStatus(ctx, 'Stopping…');
   stopGenerate(convId).then((status) => {
+    s.stopRemoteInFlight = false;
     if (!ctx.alive || s.activeId !== convId) return;
     if (status === null) {
       showStatus(ctx, 'Could not reach the server to stop it — still generating.', true);

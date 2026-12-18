@@ -8,6 +8,8 @@
     .models {
       height: 100%;
       overflow-y: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
       max-width: 44rem;
       margin: 0 auto;
       padding: var(--space-6) var(--space-4) var(--space-12);
@@ -259,21 +261,28 @@
     @container applet (max-width: 767px) {
       .models { padding: var(--space-4) var(--space-4) var(--space-10); }
       .model-row { padding: 0.85rem 0; }
-      .model-row__actions .btn,
-      .models__section-head .btn,
-      .models__danger .btn {
-        min-height: var(--ctrl-h-touch);
-        padding: 0.55rem 0.9rem;
-      }
-      .scan-controls .input { min-height: var(--ctrl-h-touch); }
-      /* Config editor stacks label-over-control on the phone; §7 touch targets. */
+      /* Config editor stacks label-over-control on narrow viewports. */
       .cfg-field {
         grid-template-columns: 1fr;
         grid-template-areas: "label" "control" "hint";
         align-items: stretch;
       }
-      .cfg-field > .input, .cfg-field > select { min-height: var(--ctrl-h-touch); }
-      .cfg-actions .btn { min-height: var(--ctrl-h-touch); padding: 0.55rem 0.9rem; }
+    }
+    /* Keep 44px touch targets in both portrait AND iPhone landscape (>767px). */
+    @media (pointer: coarse), (hover: none) {
+      .model-row__actions .btn,
+      .models__section-head .btn,
+      .models__danger .btn,
+      .cfg-actions .btn,
+      .cfg-tmpl__source .btn {
+        min-height: var(--ctrl-h-touch);
+        padding: 0.55rem 0.9rem;
+      }
+      .scan-controls .input,
+      .cfg-field > .input,
+      .cfg-field > select {
+        min-height: var(--ctrl-h-touch);
+      }
     }
   }
 }

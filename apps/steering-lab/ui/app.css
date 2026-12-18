@@ -532,10 +532,11 @@ textarea {
 /* Non-modal top-layer inspector panel (<dialog popover="manual">) */
 .inspector-panel {
   position: fixed;
-  inset: auto 16px 16px auto;
-  width: min(440px, calc(100vw - 32px));
-  max-height: 70vh;
+  inset: auto max(16px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) auto;
+  width: min(440px, calc(100dvw - 32px));
+  max-height: 70dvh;
   overflow: auto;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 12px;
   border: 1px solid var(--accent);
@@ -545,16 +546,6 @@ textarea {
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
 }
 
-[popover]:is(:popover-open, .\:popover-open) {
-  display: block;
-}
-
-@supports not selector(:popover-open) {
-  [popover]:not(.\:popover-open) {
-    display: none;
-  }
-}
-
 /* Native modal dialog */
 .modal-dialog {
   border: 1px solid var(--border);
@@ -562,7 +553,7 @@ textarea {
   background: var(--surface);
   color: var(--text);
   padding: 16px;
-  width: min(460px, calc(100vw - 32px));
+  width: min(460px, calc(100dvw - 32px));
 }
 
 .modal-dialog h1 {
@@ -597,4 +588,48 @@ textarea {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* iOS Safari / WebKit mobile ergonomics */
+html {
+  overscroll-behavior-y: none;
+  overflow-anchor: none;
+}
+
+button, summary, a, label, select, input, textarea {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.topbar {
+  flex-wrap: wrap;
+  padding-top: max(10px, env(safe-area-inset-top, 0px));
+  padding-inline-start: max(16px, env(safe-area-inset-left, 0px));
+  padding-inline-end: max(16px, env(safe-area-inset-right, 0px));
+}
+
+.workspace {
+  padding-inline-start: max(12px, env(safe-area-inset-left, 0px));
+  padding-inline-end: max(12px, env(safe-area-inset-right, 0px));
+  padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 640px) {
+  .field-grid--compact,
+  .xray-cols {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (pointer: coarse) {
+  select,
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  textarea {
+    font-size: max(16px, 1rem);
+    min-height: 44px;
+  }
+  .btn,
+  .toggle {
+    min-height: 44px;
+  }
 }

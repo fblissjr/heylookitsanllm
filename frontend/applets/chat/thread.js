@@ -35,12 +35,11 @@ export function msgKey(msg) {
   return msg.id;
 }
 
-function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false, compactActions = false }) {
+function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = false }) {
   return [
     msg.role,
     msg.position,
     editing ? `edit:${provider}` : 'view',
-    compactActions ? 'compact' : 'full',
     hasMediaBlocks(msg) ? capsKey : '',
     msg.role === 'assistant' && ttsAvail ? 'tts' : '',
     modelNote,
@@ -118,9 +117,15 @@ export function renderMessages(ctx) {
       ? msg.model_id
       : '';
     const ttsAvail = Boolean(s.ttsModels?.length);
-    const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail, compactActions });
+    const sig = msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail });
     const cached = prev.get(key);
     let node = cached?.sig === sig ? cached.node : null;
+    if (node && !editing && cached.compactActions !== compactActions) {
+      // Update only the action bar when a message ages past the tail window,
+      // avoiding full markdown re-parse + DOMPurify + <img> recreation.
+      const actionsEl = node.querySelector(':scope > .message__actions');
+      if (actionsEl) actionsEl.replaceWith(buildActions(ctx, msg, { compact: compactActions }));
+    }
     if (!node) {
       node = editing
         ? buildEditEl(ctx, msg)
@@ -146,7 +151,7 @@ export function renderMessages(ctx) {
         if (!editing) cached.node.__revokeStaged?.();
       }
     }
-    next.set(key, { node, sig, savedContent: msg.content });
+    next.set(key, { node, sig, compactActions, savedContent: msg.content });
     return node;
   });
   for (const [key, entry] of prev) {
@@ -263,6 +268,7 @@ function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {
           src: blockSourceUrl(b),
           alt: 'attached image',
           decoding: 'async',
+          loading: 'lazy',
         }))));
   }
   if (hasBlocks(msg, 'audio')) {
@@ -272,6 +278,7 @@ function buildMessageEl(ctx, msg, modelNote = '', { compactActions = false } = {
         .map((b) => createEl('audio', {
           class: 'message-audio',
           controls: true,
+          preload: 'metadata',
           src: blockSourceUrl(b),
           'aria-label': 'attached audio',
         }))));
@@ -375,6 +382,9 @@ function buildActions(ctx, msg, { compact = false } = {}) {
     }
     ctx.state.editingId = msg.id;
     renderMessages(ctx);
+    // Focus synchronously inside the tap gesture so iOS Safari preserves
+    // transient user activation and raises the software keyboard.
+    ctx.state.msgNodes?.get(msgKey(msg))?.node?.querySelector('textarea:not(.message-edit__thinking)')?.focus?.();
   }));
   if (msg.role === 'assistant') {
     if (msg.content && ctx.state.ttsModels?.length) {
@@ -461,15 +471,27 @@ function buildEditEl(ctx, msg) {
     thinkArea.addEventListener('input', () => autoGrow(thinkArea, thinkCap()));
   }
   const vv = window.visualViewport;
-  vv?.addEventListener('resize', syncEditCaps);
-  window.addEventListener('resize', syncEditCaps);
+  let editCapsRaf = null;
+  const scheduleEditCaps = () => {
+    if (editCapsRaf !== null) return;
+    editCapsRaf = requestAnimationFrame(() => {
+      editCapsRaf = null;
+      syncEditCaps();
+    });
+  };
+  vv?.addEventListener('resize', scheduleEditCaps);
+  window.addEventListener('resize', scheduleEditCaps);
   let offTeardown = () => {};
   const cleanupEdit = () => {
-    vv?.removeEventListener('resize', syncEditCaps);
-    window.removeEventListener('resize', syncEditCaps);
+    if (editCapsRaf !== null) { cancelAnimationFrame(editCapsRaf); editCapsRaf = null; }
+    vv?.removeEventListener('resize', scheduleEditCaps);
+    window.removeEventListener('resize', scheduleEditCaps);
     offTeardown();
   };
-  offTeardown = ctx.onTeardown(cleanupEdit);
+  offTeardown = ctx.onTeardown(() => {
+    cleanupEdit();
+    revokeStagedMedia();
+  });
   const keptOf = (type) => (msg.content_blocks ?? [])
     .filter((b) => b.type === type).map((b) => ({ kept: b }));
   const editMedia = { image: keptOf('image'), audio: keptOf('audio'), video: keptOf('video') };
@@ -576,7 +598,11 @@ function buildEditEl(ctx, msg) {
       if (thinkArea && thinkArea.value !== msg.thinking) changes.thinking = thinkArea.value || null;
       if (Object.keys(changes).length) {
         const updated = await api.updateMessage(convId, msg.id, changes);
-        if (!ctx.alive) return;
+        if (!ctx.alive) {
+          cleanupEdit();
+          revokeStagedMedia();
+          return;
+        }
         const live = s.messages.find((m) => m.id === msg.id);
         for (const target of live && live !== msg ? [msg, live] : [msg]) {
           target.content = updated.content;
@@ -729,7 +755,7 @@ function buildEditEl(ctx, msg) {
   };
   requestAnimationFrame(() => {
     syncEditCaps();
-    textarea.focus();
+    if (document.activeElement !== textarea) textarea.focus();
   });
   return el;
 }
@@ -737,13 +763,16 @@ function buildEditEl(ctx, msg) {
 const JUMP_BTN_THRESHOLD_PX = 180;
 const _codeCopyTimers = new WeakMap();
 
-export function syncJumpBottomBtn(ctx) {
+export function syncJumpBottomBtn(ctx, knownDistance = null) {
   const s = ctx.state;
   const btn = s.jumpBottomBtn;
   const el = s.messagesEl;
   if (!btn || !el) return;
-  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-  btn.hidden = !(distanceFromBottom > JUMP_BTN_THRESHOLD_PX);
+  const distanceFromBottom = knownDistance !== null
+    ? knownDistance
+    : (el.scrollHeight - el.scrollTop - el.clientHeight);
+  const nextHidden = !(distanceFromBottom > JUMP_BTN_THRESHOLD_PX);
+  if (btn.hidden !== nextHidden) btn.hidden = nextHidden;
 }
 
 export function bindCodeBlockCopy(ctx) {
@@ -797,11 +826,12 @@ export function bindScrollIntent(ctx) {
     if (e.touches && e.touches.length > 0) return;
     s.scrollTouchActive = false;
     s.scrollTouchStartY = null;
-    if (s.scrollUserDetached && (el.scrollHeight - el.scrollTop - el.clientHeight) <= REENGAGE_SLACK_PX) {
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (s.scrollUserDetached && dist <= REENGAGE_SLACK_PX) {
       s.scrollUserDetached = false;
       s.pinnedTop = el.scrollTop;
     }
-    syncJumpBottomBtn(ctx);
+    syncJumpBottomBtn(ctx, dist);
   };
   const onWheel = (e) => {
     if (e.deltaY < 0) {
@@ -809,17 +839,18 @@ export function bindScrollIntent(ctx) {
       s.pinnedTop = null;
     }
   };
-  const onScroll = () => {
-    if (!s.scrollUserDetached && s.pinnedTop != null && el.scrollTop < s.pinnedTop - SCROLL_UP_DETACH_PX) {
+  const onScroll = ctx.throttle(() => {
+    const top = el.scrollTop;
+    const dist = el.scrollHeight - top - el.clientHeight;
+    if (!s.scrollUserDetached && s.pinnedTop != null && top < s.pinnedTop - SCROLL_UP_DETACH_PX) {
       s.scrollUserDetached = true;
       s.pinnedTop = null;
-    } else if (s.scrollUserDetached && !s.scrollTouchActive
-        && (el.scrollHeight - el.scrollTop - el.clientHeight) <= REENGAGE_SLACK_PX) {
+    } else if (s.scrollUserDetached && !s.scrollTouchActive && dist <= REENGAGE_SLACK_PX) {
       s.scrollUserDetached = false;
-      s.pinnedTop = el.scrollTop;
+      s.pinnedTop = top;
     }
-    syncJumpBottomBtn(ctx);
-  };
+    syncJumpBottomBtn(ctx, dist);
+  });
 
   const passive = { passive: true };
   el.addEventListener('touchstart', onTouchStart, passive);
@@ -856,7 +887,7 @@ export function scrollMessages(ctx, force = false) {
   } else if (!followingTail(ctx)) return;
   el.scrollTop = el.scrollHeight;
   s.pinnedTop = el.scrollTop;
-  syncJumpBottomBtn(ctx);
+  syncJumpBottomBtn(ctx, 0);
 }
 
 export function followingTail(ctx) {
@@ -876,7 +907,7 @@ export function pinToTail(ctx) {
   const el = s.messagesEl;
   el.scrollTop = el.scrollHeight;
   s.pinnedTop = el.scrollTop;
-  syncJumpBottomBtn(ctx);
+  syncJumpBottomBtn(ctx, 0);
 }
 
 function keepRowInView(ctx, msg) {

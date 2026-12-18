@@ -163,24 +163,33 @@ export async function toggleChatMic(ctx) {
     return;
   }
 
+  if (s.micStarting) return;
+  s.micStarting = true;
+  if (s.micBtn) s.micBtn.disabled = true;
   try {
     const rec = await startMicRecorder({ targetSampleRate: 16000 });
-    // The permission prompt can outlast the pane: a suspended keepAlive pane
-    // is still alive, and its suspend hook has already run, so nothing would
-    // stop a recorder started now.
-    if (!ctx.alive || !ctx.active) { await rec.cancel(); return; }
+    // The permission prompt can outlast the pane or the tab: a suspended
+    // keepAlive pane is still alive, and backgrounding Safari leaves ctx.active
+    // true, so guard all three before keeping mic hardware running.
+    if (!rec || !ctx.alive || !ctx.active || document.visibilityState === 'hidden') {
+      await rec?.cancel?.();
+      return;
+    }
     s.micRecorder = rec;
     s.micBtn.setAttribute('aria-pressed', 'true');
     s.micBtn.classList.add('btn--recording');
     refreshMicBtn(ctx);
     ctx.chat.showStatus('Recording 0.0s… (press Mic again to transcribe, Esc to cancel)');
     s.micTimer = setInterval(() => {
-      if (ctx.alive && s.micRecorder) {
+      if (ctx.alive && ctx.active && s.micRecorder) {
         ctx.chat.showStatus(`Recording ${s.micRecorder.elapsedSeconds().toFixed(1)}s… (press Mic to transcribe)`);
       }
-    }, 150);
+    }, 500);
   } catch (err) {
     if (ctx.alive) ctx.chat.showStatus(`Microphone error: ${err.message}`, true);
+  } finally {
+    s.micStarting = false;
+    if (ctx.alive) refreshMicBtn(ctx);
   }
 }
 

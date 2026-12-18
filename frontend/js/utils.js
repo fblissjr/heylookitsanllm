@@ -314,5 +314,31 @@ export function wireDialogLightDismiss(dialog) {
   });
 }
 
+// Eagerly release a canvas's GPU IOSurface backing store on iOS WebKit instead
+// of waiting for GC against Safari's tight per-process canvas memory ceiling.
+export function releaseCanvas(canvas) {
+  if (!canvas) return;
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch { /* detached/transferred OffscreenCanvas */ }
+}
+
+// Download a Blob cleanly on iOS Safari and desktop Chrome: attaches the <a>
+// to document.body before clicking and keeps the Object URL alive long enough
+// for iOS Safari's native "Do you want to download?" confirmation sheet.
+export function downloadBlob(blob, filename, { revokeAfterMs = 60000 } = {}) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), revokeAfterMs);
+}
+
 // Browser-local storage lives in `./storage.js` (re-exported here for callers).
 export { lsRead, lsWrite, sweepRetiredStorage } from './storage.js';
