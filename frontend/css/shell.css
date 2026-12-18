@@ -4,6 +4,8 @@
   /* Suppress the default :root view-transition snapshot so applet switches only
      capture #main (2 textures instead of 4 @3x full-screen GPU snapshots). */
   :root { view-transition-name: none; }
+  /* Never swallow quick taps/clicks during the brief #main crossfade. */
+  ::view-transition { pointer-events: none; }
 
   /* Single-world layout across iPhone Safari and desktop Chrome:
      minimal top bar + 100% width applet stage. */

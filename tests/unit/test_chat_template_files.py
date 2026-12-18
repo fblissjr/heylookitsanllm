@@ -104,3 +104,15 @@ def test_block_system_content_warning_flags_string_only_system_branch(tmp_path):
     v = view("test-vlm", "mlx", {"model_path": str(tmp_path)})
     assert any("{'type':" in n for n in v.notes)
 
+
+def test_template_handles_media_matches_in_membership_list():
+    """Templates using ``item['type'] in ['image', 'image_url']`` (e.g. DeepSeek-V4)
+    must pass ``template_handles_media`` so operator overrides are not silently skipped."""
+    from heylook_llm.chat_template_files import template_handles_media
+
+    assert template_handles_media("item['type'] == 'image'")
+    assert template_handles_media("item['type'] in ['image', 'image_url']")
+    assert template_handles_media('p.type in ("audio", "text")')
+    assert not template_handles_media("message['role'] == 'user'")
+    assert not template_handles_media("item['type'] in ['text', 'reasoning']")
+

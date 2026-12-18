@@ -259,6 +259,7 @@ export async function launchChrome({ width = 1280, height = 900 } = {}) {
       await page.cdp('Network.enable');
       await page.cdp('Page.enable');
       await page.cdp('Page.bringToFront');
+      await page.cdp('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
       await page.emulate({ width, height });
       return page;
     },

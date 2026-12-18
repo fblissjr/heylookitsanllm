@@ -836,9 +836,14 @@ function buildEditEl(ctx, msg) {
     mediaDirty = true;
     repaintEditStrip();
   };
+  const opener = document.activeElement;
   requestAnimationFrame(() => {
     syncEditCaps();
-    if (document.activeElement !== textarea) textarea.focus();
+    if (!textarea.isConnected) return;
+    // Never steal focus if the user already moved into another control (e.g. sidebar rename).
+    if (document.activeElement === opener || document.activeElement === document.body) {
+      textarea.focus();
+    }
   });
   return el;
 }

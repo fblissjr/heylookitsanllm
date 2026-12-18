@@ -383,13 +383,22 @@ export function createPresetBar(ctx, {
     ));
 
     resolving = true;
+    let res;
     try {
-      const res = await api.resolvePresets({
+      res = await api.resolvePresets({
         presets: effectiveResolveIds,
         ...(activeModelId ? { model: activeModelId } : {}),
         ...(baseSystem ? { system: baseSystem } : {}),
         inline_media: false,
       }, { signal: ctx.signal });
+    } catch (err) {
+      if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
+      reportStatus(`Preset resolve failed: ${err.message}`, true);
+      return;
+    } finally {
+      resolving = false;
+    }
+    try {
       if (!ctx.alive || (docId?.() ?? null) !== startDocId || (model()?.id ?? null) !== activeModelId) {
         return;
       }
@@ -452,8 +461,6 @@ export function createPresetBar(ctx, {
     } catch (err) {
       if (!ctx.alive || (docId?.() ?? null) !== startDocId) return;
       reportStatus(`Preset resolve failed: ${err.message}`, true);
-    } finally {
-      resolving = false;
     }
   }
 

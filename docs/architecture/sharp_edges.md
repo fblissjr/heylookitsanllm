@@ -142,6 +142,22 @@ folders. The first fix took it for vendor content and wrote an operator
 override, which would have silently shadowed every later edit to the owner's
 file. Ask whose a sidecar is before routing a fix around it.
 
+The same `common/jinja` engine also tracks part-level taint bits
+(`COMMON_CHAT_MARK_INPUT`, `COMMON_CHAT_MARK_MEDIA`), and one-to-many string
+operations such as `.split()` bitwise-AND the marks of every input part
+(`common/jinja/README.md`). On `DeepSeek-V4-Flash-Vision-Exp` (2026-12-18),
+Unsloth's `chat_template.heylook.jinja` called `c.split('<__media_')` inside
+`dsv4_media(c)` to wrap markers in blank lines; mixing unmarked/input text with
+a marked `<__media_...__>` token wiped `COMMON_CHAT_MARK_MEDIA` (and also
+corrupted `<__media__>` into `<__media__>__>`), so `llama-server` rejected
+every image request with HTTP 400 (`number of media markers in the prompt (0)
+does not match number of media files (1)`). String content carrying llama.cpp
+media markers must pass through untouched (`{{- c -}}`). The same investigation
+also exposed that `chat_template_files._MEDIA_BRANCH` only matched `== 'image'`
+and missed `in ['image', 'image_url']`, causing `resolve_chat_template()` to
+refuse the fixed `chat_template.heylook.jinja` as media-blind and silently fall
+back to the broken embedded template until `_MEDIA_BRANCH` was widened.
+
 ### gguf context allocation
 
 (v1.79.61) `ctx_size` absent means llama-server's `-c 0`, i.e. the model's

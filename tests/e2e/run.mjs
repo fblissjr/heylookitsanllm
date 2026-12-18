@@ -65,9 +65,11 @@ const clickText = (page, selector, text) => page.js((sel, t) => {
 // setup that fails later, and the next navigation would cut that failure off.
 async function route(page, name) {
   await page.js((n) => { location.hash = `#/${n}`; }, name);
-  await page.waitFor((n) => document.getElementById('main').dataset.mounted === n
-    || Boolean(document.querySelector('#main > .error-note')),
-  `the ${name} page to finish mounting`, { args: [name] });
+  await page.waitFor((n) => {
+    const main = document.getElementById('main');
+    return (main.dataset.mounted === n && !main.classList.contains('shell-main--transitioning'))
+      || Boolean(document.querySelector('#main > .error-note'));
+  }, `the ${name} page to finish mounting`, { args: [name] });
 }
 
 // Open a conversation and wait until its BODY has been adopted, not only until
@@ -100,7 +102,11 @@ async function selectConv(page, conv) {
     }
   }
   // one turn of the page's own loop, so the adoption that follows the response has run
-  await page.js(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
+  // (fall back to a timer if headless Chrome pauses BeginMainFrame on macOS)
+  await page.js(() => new Promise((resolve) => {
+    const t = setTimeout(resolve, 100);
+    requestAnimationFrame(() => { clearTimeout(t); setTimeout(resolve, 0); });
+  }));
 }
 
 // Hold the next message POST until the check decides its fate. Installed once
@@ -3101,7 +3107,21 @@ async function main() {
         await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs One"] button')?.click());
         await page.waitFor(() => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 1, 'K1 chip');
         await page.js(() => document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs Two"] button')?.click());
-        await page.waitFor(() => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 2, 'K1+K2 stacked chips');
+        try {
+          await page.waitFor(
+            () => document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip').length === 2,
+            'K1+K2 stacked chips',
+            { timeout: 6000 },
+          );
+        } catch (err) {
+          const diag = await page.js(() => JSON.stringify({
+            chips: [...document.querySelectorAll('.preset-slot[data-slot="sampler"] .preset-stack__chip')].map((c) => c.textContent.trim()),
+            status: document.querySelector('.preset-status')?.textContent ?? '',
+            open: Boolean(document.querySelector('.preset-picker-dialog[open]')),
+            k2: document.querySelector('.preset-picker-dialog .preset-option[data-name="E2E Knobs Two"] button')?.textContent ?? null,
+          }));
+          throw new Error(`${err.message} | diag=${diag}`);
+        }
         await page.js(() => document.querySelector('.preset-picker-dialog__done')?.click());
         await page.waitFor(() => !document.querySelector('.preset-picker-dialog[open]'), 'Knobs picker closed');
         const statusText = await page.js(() => document.querySelector('.preset-status')?.textContent ?? '');
@@ -3266,13 +3286,15 @@ async function main() {
             draft: ta?.value ?? null,
             receiptStillOpen: Boolean(det?.open),
             renameStillOpen: Boolean(document.querySelector('.conv-item__rename')),
+            activeTag: document.activeElement?.className || document.activeElement?.tagName || null,
+            convItems: [...document.querySelectorAll('.conv-item')].map((el) => el.dataset.id).length,
           };
         });
         assert(after.tags[0] === 0 && after.tags[1] === 1, `expected keyed DOM node reuse, got tags=${JSON.stringify(after.tags)}`);
         assert(after.draft === 'Draft surviving refresh', `expected inline editor draft to survive, got ${JSON.stringify(after.draft)}`);
         assert(after.receiptStillOpen, 'expected open <details.message-stats-details> to survive refresh');
         if (renameStarted) {
-          assert(after.renameStillOpen, 'expected .conv-item__rename input to survive background list refresh');
+          assert(after.renameStillOpen, `expected .conv-item__rename input to survive background list refresh (active=${after.activeTag}, items=${after.convItems})`);
         }
       } finally {
         await api('DELETE', `/v1/conversations/${conv.id}`).catch(() => {});

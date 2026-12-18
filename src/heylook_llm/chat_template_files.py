@@ -913,7 +913,8 @@ def validate(body: str, *, provider: str, config: dict) -> list[str]:
 # branch `part['type'] == 'image'`. A token allowlist scores the second one
 # as media-blind, which is the exact false refusal this shape avoids.
 _MEDIA_BRANCH = re.compile(
-    r"""==\s*['"](image|image_url|video|audio|input_audio)['"]""", re.I
+    r"""(?:==\s*|\bin\s*[\[\(][^\]\)]*?)['"](?:image|image_url|video|audio|input_audio)['"]""",
+    re.I,
 )
 
 # Secondary: templates that emit a media token unconditionally rather than

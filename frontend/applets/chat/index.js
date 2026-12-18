@@ -1344,6 +1344,7 @@ function setLocalPresetStack(ctx, ids) {
 
 function setAppliedPresetStack(ctx, ids) {
   const s = ctx.state;
+  s.presetStackVersion = (s.presetStackVersion || 0) + 1;
   setLocalPresetStack(ctx, ids);
   if (!s.activeId) return;
   s.docWriter.setAppliedPreset(s.activeId, s.appliedPresetIds);
@@ -1746,13 +1747,15 @@ function mergeServerRows(ctx, serverRows) {
   renderMessages(ctx);
 }
 
-function adoptConversationMeta(ctx, conv, { keepPrompt = false } = {}) {
+function adoptConversationMeta(ctx, conv, { keepPrompt = false, keepPresetStack = false } = {}) {
   const s = ctx.state;
   if (!keepPrompt) {
     s.systemPrompt = conv.system_prompt ?? null;
     s.systemMedia = conv.system_media ?? [];
   }
-  setLocalPresetStack(ctx, extractPresetIds(conv));
+  if (!keepPresetStack) {
+    setLocalPresetStack(ctx, extractPresetIds(conv));
+  }
   const lostParams = unrepresentableNote(s.settingsBag.hydrate(conv), 'conversation');
   if (lostParams) showStatus(ctx, lostParams, true);
   setRemoteGenerating(ctx, Boolean(conv.generating));
@@ -1899,18 +1902,20 @@ async function refreshAfterResume(ctx) {
       const unchanged = Boolean(held && fresh && held === fresh);
       let adopted = unchanged;
       if (convId && activeRow && !unchanged) {
+        const stackVerBefore = s.presetStackVersion || 0;
         const conv = await api.getConversation(convId, { signal: ctx.signal }).catch(() => null);
         if (!ctx.alive) return;
         if (conv && s.activeId === convId) {
           docChanged = true;
           const typingPrompt = document.activeElement?.classList.contains('sysprompt-input') ?? false;
-          adoptConversationMeta(ctx, conv, { keepPrompt: typingPrompt });
+          const stackEditedInFlight = (s.presetStackVersion || 0) !== stackVerBefore;
+          adoptConversationMeta(ctx, conv, { keepPrompt: typingPrompt, keepPresetStack: stackEditedInFlight });
           const removed = droppedNote(s.settingsBag.reconcile(currentModel(ctx)));
           if (removed) showStatus(ctx, removed);
           refreshThinkBtn(ctx);
           const rowsMerged = !s.stream;
           if (rowsMerged) mergeServerRows(ctx, conv.messages ?? []);
-          adopted = !typingPrompt && rowsMerged;
+          adopted = !typingPrompt && !stackEditedInFlight && rowsMerged;
         }
       }
       if (activeRow && 'generating' in activeRow && s.activeId === convId) {
