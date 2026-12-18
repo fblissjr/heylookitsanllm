@@ -1150,6 +1150,7 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
     provider = MLXProvider.__new__(MLXProvider)
     provider.unload = lambda **_k: None
     provider.is_diffusion = False
+    provider.is_vlm = True
     provider.model = model
     provider._apc = apc
     provider._draft = None
@@ -1161,6 +1162,14 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
     assert obs.decoding["runner"].value == "b1_runner"
     assert obs.cache["reuse_mode"].value == "cow_prefix"
     assert obs.cache["image_reuse"].value is True
+    assert obs.cache["vision_cache_budget_bytes"].provenance == "observed"
+
+    provider.is_vlm = False
+    obs_text = provider.describe_observed()
+    assert obs_text.cache["image_reuse"].provenance == "not_applicable"
+    assert obs_text.cache["image_reuse"].value is None
+    assert obs_text.cache["vision_cache_budget_bytes"].provenance == "not_applicable"
+    provider.is_vlm = True
 
     provider.model = rec_model
     obs_rec = provider.describe_observed()
@@ -2758,11 +2767,23 @@ def test_b1_runner_populates_spec_report_drafted_rounds_and_hist_wire_neutral(mo
     assert spec.emitted == 6
     assert spec.rounds == 3
     assert spec.accept_hist == ((0, 1), (1, 2))
-    # Wire schema stays strictly on the 5 documented keys.
+    # Wire schema exposes additive Stage 6 speculative counters alongside core 5 keys.
     wire = spec.to_wire()
-    assert set(wire) == {"drafted", "accepted", "emitted", "acceptance_rate", "draft_share"}
+    assert set(wire) == {
+        "drafted",
+        "accepted",
+        "emitted",
+        "acceptance_rate",
+        "draft_share",
+        "rounds",
+        "block_size",
+        "tokens_per_round",
+        "rounds_per_second",
+        "hit_cap_rate",
+    }
     assert wire["acceptance_rate"] == pytest.approx(2 / 8)
     assert wire["draft_share"] == pytest.approx(2 / 6)
+    assert wire["rounds"] == 3
 
 
 @pytest.mark.unit

@@ -57,6 +57,10 @@ class CacheReport:
         if self.vision_total_images is not None:
             out["vision_cached_images"] = self.vision_cached_images
             out["vision_total_images"] = self.vision_total_images
+            if self.vision_feature_hits is not None:
+                out["vision_feature_hits"] = self.vision_feature_hits
+            if self.vision_prefix_skipped is not None:
+                out["vision_prefix_skipped"] = self.vision_prefix_skipped
         return out
 
 
@@ -106,13 +110,26 @@ class SpecReport:
         return None
 
     def to_wire(self) -> dict:
-        return {
+        out: dict[str, Any] = {
             "drafted": self.drafted,
             "accepted": self.accepted,
             "emitted": self.emitted,
             "acceptance_rate": (self.accepted / self.drafted) if self.drafted else None,
             "draft_share": (self.accepted / self.emitted) if self.emitted else None,
         }
+        if self.rounds is not None:
+            out["rounds"] = self.rounds
+        if self.block_size is not None:
+            out["block_size"] = self.block_size
+        tpr = self.tokens_per_round
+        if tpr is not None:
+            out["tokens_per_round"] = round(tpr, 3)
+        if self.rounds_per_second is not None:
+            out["rounds_per_second"] = round(self.rounds_per_second, 2)
+        hcr = self.hit_cap_rate
+        if hcr is not None:
+            out["hit_cap_rate"] = round(hcr, 3)
+        return out
 
 
 @dataclass(slots=True, frozen=True)

@@ -27,7 +27,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Generic, Literal, Optional, TypeVar
+from typing import Any, Dict, Generic, List, Literal, Optional, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -170,9 +170,15 @@ class EngineDescription(BaseModel):
         default=None,
         description="Speculative decoding: `drafter` (the file, the built-in "
                     "MTP head, or none, and where discovery found it), `type` "
-                    "(the draft type llama.cpp runs), and `in_force` (whether "
-                    "the running process drafts, and why not when it does not: "
-                    "the drafter did not fit, did not load, or is unset).")
+                    "(the draft type llama.cpp runs), `drafter_backend` "
+                    "(`native` or `mlx-vlm`), `block_size`, and `in_force` "
+                    "(whether the running process drafts, and why not when it does not).")
+    health_warnings: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description="Lightweight metadata-only checkpoint health warnings "
+                    "(`[{code, severity, message}]`), e.g. unquantized >35 GiB "
+                    "checkpoint, <=4-bit tied embeddings or vision tower, or "
+                    "high default reasoning_effort. Null when none apply.")
 
 
 @dataclass

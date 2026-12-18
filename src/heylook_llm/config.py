@@ -2001,6 +2001,14 @@ class ModelMetrics(BaseModel):
     requests_queued: int = Field(
         default=0, description="Requests waiting at the generation gate, which is process-wide: "
                                "they may be for another resident model")
+    prefix_cache_mb: Optional[float] = Field(
+        default=None, description="Resident CoW prefix cache memory in MiB (MLX only)")
+    prefix_cache_entries: Optional[int] = Field(
+        default=None, description="Number of cached prefix snapshots held for this model (MLX only)")
+    vision_cache_mb: Optional[float] = Field(
+        default=None, description="Resident per-image VisionFeatureCache memory in MiB (MLX vision models)")
+    vision_cache_entries: Optional[int] = Field(
+        default=None, description="Number of cached projected image feature entries (MLX vision models)")
 
 
 class SystemMetricsResponse(BaseModel):

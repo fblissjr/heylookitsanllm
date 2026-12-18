@@ -53,9 +53,19 @@ class RequestEvent:
     cache_cause: str = ""
     cache_prompt_tokens: int = 0
     cache_cached_tokens: int = 0
+    vision_cached_images: int = 0
+    vision_total_images: int = 0
+    vision_feature_hits: int = 0
+    vision_prefix_skipped: int = 0
     spec_accepted: int = 0
     spec_drafted: int = 0
     spec_emitted: int = 0
+    spec_rounds: int = 0
+    spec_block_size: int = 0
+    spec_round_emitted: int = 0
+    spec_full_rounds: int = 0
+    spec_hit_cap_rounds: int = 0
+    spec_rounds_per_second: float = 0.0
 
     @staticmethod
     def report_fields(telemetry: "ChunkTelemetry") -> dict:
@@ -63,12 +73,28 @@ class RequestEvent:
         out: dict = {}
         cache, spec = telemetry.cache, telemetry.spec
         if cache is not None:
-            out.update(cache_outcome=cache.outcome, cache_cause=cache.cause or "",
-                       cache_prompt_tokens=cache.prompt_tokens,
-                       cache_cached_tokens=cache.cached_tokens)
+            out.update(
+                cache_outcome=cache.outcome,
+                cache_cause=cache.cause or "",
+                cache_prompt_tokens=cache.prompt_tokens,
+                cache_cached_tokens=cache.cached_tokens,
+                vision_cached_images=int(cache.vision_cached_images or 0),
+                vision_total_images=int(cache.vision_total_images or 0),
+                vision_feature_hits=int(cache.vision_feature_hits or 0),
+                vision_prefix_skipped=int(cache.vision_prefix_skipped or 0),
+            )
         if spec is not None:
-            out.update(spec_accepted=spec.accepted, spec_drafted=spec.drafted or 0,
-                       spec_emitted=spec.emitted or 0)
+            out.update(
+                spec_accepted=spec.accepted,
+                spec_drafted=spec.drafted or 0,
+                spec_emitted=spec.emitted or 0,
+                spec_rounds=int(spec.rounds or 0),
+                spec_block_size=int(spec.block_size or 0),
+                spec_round_emitted=int(spec.round_emitted or 0),
+                spec_full_rounds=int(spec.full_rounds or 0),
+                spec_hit_cap_rounds=int(spec.hit_cap_rounds or 0),
+                spec_rounds_per_second=float(spec.rounds_per_second or 0.0),
+            )
         return out
 
 
@@ -283,12 +309,25 @@ def build_performance(
     return perf
 
 
-def message_stats(telemetry: "ChunkTelemetry") -> dict:
+def message_stats(
+    telemetry: "ChunkTelemetry",
+    *,
+    request_duration_ms: Optional[int] = None,
+    generation_duration_ms: Optional[int] = None,
+    thinking_duration_ms: Optional[int] = None,
+    content_duration_ms: Optional[int] = None,
+) -> dict:
     """What the store keeps per assistant message (plan W5, db.message_stats):
     heylook_saved.timing's own fields plus the output count, content-free --
     counts, rates and enum tokens. The cache report's ``reason`` sentence is
     the one prose field and is dropped; its ``cause`` token says the same."""
-    stats = build_performance(telemetry)
+    stats = build_performance(
+        telemetry,
+        request_duration_ms=request_duration_ms,
+        generation_duration_ms=generation_duration_ms,
+        thinking_duration_ms=thinking_duration_ms,
+        content_duration_ms=content_duration_ms,
+    )
     if isinstance(stats.get("cache"), dict):
         stats["cache"] = {k: v for k, v in stats["cache"].items() if k != "reason"}
     if telemetry.completion_tokens:
@@ -392,9 +431,54 @@ class PerfCollector:
     # -- Recording ----------------------------------------------------------
 
     def record_request(self, event: RequestEvent) -> None:
-        """Append a completed-request event. O(1)."""
+        """Append a completed-request event. O(1). Also emits metrics-tier JSONL when enabled."""
         with self._lock:
             self._events.append(event)
+        try:
+            from heylook_llm import observability
+
+            fields: dict[str, Any] = {
+                "model": event.model,
+                "success": event.success,
+                "total_ms": round(event.total_ms, 1),
+                "model_load_ms": round(event.model_load_ms, 1),
+                "token_generation_ms": round(event.token_generation_ms, 1),
+                "queue_wait_ms": round(event.queue_wait_ms, 1),
+                "prompt_tokens": event.prompt_tokens,
+                "completion_tokens": event.completion_tokens,
+                "prompt_tps": round(event.prompt_tps, 2),
+                "tokens_per_second": round(event.tokens_per_second, 2),
+                "had_images": event.had_images,
+                "was_streaming": event.was_streaming,
+            }
+            if event.cache_outcome:
+                fields["cache_outcome"] = event.cache_outcome
+                if event.cache_cause:
+                    fields["cache_cause"] = event.cache_cause
+                fields["cache_prompt_tokens"] = event.cache_prompt_tokens
+                fields["cache_cached_tokens"] = event.cache_cached_tokens
+            if event.vision_total_images > 0:
+                fields["vision_total_images"] = event.vision_total_images
+                fields["vision_cached_images"] = event.vision_cached_images
+                fields["vision_feature_hits"] = event.vision_feature_hits
+                fields["vision_prefix_skipped"] = event.vision_prefix_skipped
+            if event.spec_drafted > 0 or event.spec_rounds > 0:
+                fields["spec_accepted"] = event.spec_accepted
+                fields["spec_drafted"] = event.spec_drafted
+                fields["spec_emitted"] = event.spec_emitted
+                fields["spec_rounds"] = event.spec_rounds
+                if event.spec_block_size:
+                    fields["spec_block_size"] = event.spec_block_size
+                if event.spec_rounds_per_second > 0:
+                    fields["spec_rounds_per_second"] = round(event.spec_rounds_per_second, 2)
+            observability.record_event(
+                "request_complete",
+                tier="metrics",
+                min_level="standard",
+                fields=fields,
+            )
+        except Exception:
+            pass
 
     def record_audio_event(self, event: AudioEvent) -> None:
         """Append a completed STT/TTS request event. O(1)."""
@@ -434,6 +518,7 @@ class PerfCollector:
             "bottlenecks": self._bottlenecks(events),
             "trends": self._trends(events),
             "cache": self._cache_by_model(events),
+            "speculative": self._speculative_by_model(events),
             "audio": self._audio_summary(audio_events),
         }
 
@@ -493,6 +578,9 @@ class PerfCollector:
         result = []
         for model_id, model_events in by_model.items():
             n = len(model_events)
+            ok = [e for e in model_events if e.success]
+            ptps_vals = [e.prompt_tps for e in ok if e.prompt_tps > 0]
+            gtps_vals = [e.tokens_per_second for e in ok if e.tokens_per_second > 0]
             result.append({
                 "model": model_id,
                 "avg_total_ms": round(sum(e.total_ms for e in model_events) / n, 1),
@@ -502,6 +590,10 @@ class PerfCollector:
                     "token_generation": round(sum(e.token_generation_ms for e in model_events) / n, 1),
                 },
                 "request_count": n,
+                "errors": n - len(ok),
+                "image_requests": sum(1 for e in model_events if e.had_images),
+                "avg_prompt_tps": round(sum(ptps_vals) / len(ptps_vals), 1) if ptps_vals else None,
+                "avg_tokens_per_second": round(sum(gtps_vals) / len(gtps_vals), 1) if gtps_vals else None,
             })
 
         result.sort(key=lambda b: b["avg_total_ms"], reverse=True)
@@ -510,8 +602,8 @@ class PerfCollector:
     @staticmethod
     def _cache_by_model(events: list[RequestEvent]) -> list[dict]:
         """Per model, what its requests in the range reused (plan W5): the
-        token-weighted share, and how many requests had each outcome and
-        each cause. Only requests whose engine sent a cache report count."""
+        token-weighted share, vision reuse breakdown, prefill rate, and how
+        many requests had each outcome and each cause."""
         by_model: dict[str, list[RequestEvent]] = {}
         for e in events:
             if e.success and e.cache_outcome:
@@ -520,6 +612,11 @@ class PerfCollector:
         for model_id, reports in by_model.items():
             prompt = sum(r.cache_prompt_tokens for r in reports)
             cached = sum(r.cache_cached_tokens for r in reports)
+            vis_total = sum(r.vision_total_images for r in reports)
+            vis_cached = sum(r.vision_cached_images for r in reports)
+            vis_feat = sum(r.vision_feature_hits for r in reports)
+            vis_prefix = sum(r.vision_prefix_skipped for r in reports)
+            ptps_vals = [r.prompt_tps for r in reports if r.prompt_tps > 0]
             outcomes: dict[str, int] = {}
             causes: dict[str, int] = {}
             for r in reports:
@@ -532,10 +629,59 @@ class PerfCollector:
                 "prompt_tokens": prompt,
                 "cached_tokens": cached,
                 "cache_share": round(cached / prompt, 3) if prompt else None,
+                "avg_prompt_tps": round(sum(ptps_vals) / len(ptps_vals), 1) if ptps_vals else None,
+                "vision_total_images": vis_total,
+                "vision_cached_images": vis_cached,
+                "vision_feature_hits": vis_feat,
+                "vision_prefix_skipped": vis_prefix,
+                "vision_hit_rate": round(vis_cached / vis_total, 3) if vis_total else None,
                 "outcomes": outcomes,
                 "causes": causes,
             })
         result.sort(key=lambda r: r["prompt_tokens"], reverse=True)
+        return result
+
+    @staticmethod
+    def _speculative_by_model(events: list[RequestEvent]) -> list[dict]:
+        """Per-model speculative decoding rollups over successful drafting requests."""
+        by_model: dict[str, list[RequestEvent]] = {}
+        for e in events:
+            if e.success and (e.spec_drafted > 0 or e.spec_rounds > 0 or e.spec_emitted > 0):
+                by_model.setdefault(e.model, []).append(e)
+        result = []
+        for model_id, reports in by_model.items():
+            drafted = sum(r.spec_drafted for r in reports)
+            accepted = sum(r.spec_accepted for r in reports)
+            emitted = sum(r.spec_emitted for r in reports)
+            rounds = sum(r.spec_rounds for r in reports)
+            round_emitted = sum(r.spec_round_emitted for r in reports)
+            full_rounds = sum(r.spec_full_rounds for r in reports)
+            hit_cap_rounds = sum(r.spec_hit_cap_rounds for r in reports)
+            rps_vals = [r.spec_rounds_per_second for r in reports if r.spec_rounds_per_second > 0]
+            block_sizes = [r.spec_block_size for r in reports if r.spec_block_size > 0]
+            tpr: Optional[float] = None
+            if rounds > 0:
+                tpr = round(
+                    (round_emitted / rounds)
+                    if round_emitted > 0
+                    else ((accepted + rounds) / rounds),
+                    3,
+                )
+            result.append({
+                "model": model_id,
+                "requests": len(reports),
+                "rounds": rounds,
+                "block_size": block_sizes[-1] if block_sizes else None,
+                "drafted": drafted,
+                "accepted": accepted,
+                "emitted": emitted,
+                "acceptance_rate": round(accepted / drafted, 3) if drafted else None,
+                "draft_share": round(accepted / emitted, 3) if emitted else None,
+                "tokens_per_round": tpr,
+                "avg_rounds_per_second": round(sum(rps_vals) / len(rps_vals), 2) if rps_vals else None,
+                "hit_cap_rate": round(hit_cap_rounds / full_rounds, 3) if full_rounds else None,
+            })
+        result.sort(key=lambda r: r["emitted"] or r["drafted"], reverse=True)
         return result
 
     @staticmethod

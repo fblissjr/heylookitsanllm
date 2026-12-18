@@ -358,14 +358,23 @@ def test_spec_report_tokens_per_round_excludes_prefill_bonus_and_tracks_hit_cap(
     )
     assert rep.tokens_per_round == pytest.approx(3.0)
     assert rep.hit_cap_rate == pytest.approx(6 / 9)
-    # Still wire-neutral in Stage 1
-    assert set(rep.to_wire()) == {
+    # Stage 6 exposes the additive speculative counters on the wire.
+    wire = rep.to_wire()
+    assert set(wire) == {
         "drafted",
         "accepted",
         "emitted",
         "acceptance_rate",
         "draft_share",
+        "rounds",
+        "block_size",
+        "tokens_per_round",
+        "rounds_per_second",
+        "hit_cap_rate",
     }
+    assert wire["tokens_per_round"] == pytest.approx(3.0)
+    assert wire["hit_cap_rate"] == pytest.approx(0.667, abs=1e-3)
+    assert wire["rounds_per_second"] == pytest.approx(25.0)
     # Derive check: b1_runner uses vlm_engine.APC_CHECKPOINT_ENTRIES (64)
     assert vlm_engine.APC_CHECKPOINT_ENTRIES == 64
     stub_apc = SimpleNamespace(memory_max_bytes=0, memory_reserve_bytes=0)

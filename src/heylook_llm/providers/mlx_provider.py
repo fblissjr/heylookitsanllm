@@ -1594,9 +1594,74 @@ class MLXProvider(BaseProvider):
             )
 
         from .common import b1_runner
+        from .mlx_describe import _engine_build
+        from heylook_llm.models._primitives.capabilities import (
+            mlx_d512_sdpa_min_kl,
+            mlx_has_native_gdn,
+            mlx_sdpa_supports_window_size,
+        )
+        from heylook_llm.models._primitives.gated_delta import gdn_fused_conv_enabled
+
+        _is_native = bool(getattr(self.model, "_heylook_native_model", False))
+        _native_mt = getattr(self.model, "_heylook_native_model_type", None)
+        _sdpa_win = bool(mlx_sdpa_supports_window_size())
+        _d512_kl = mlx_d512_sdpa_min_kl()
+        decoding["model_backend"] = Fact(
+            value="native" if _is_native else "mlx-vlm",
+            provenance="observed",
+            source=(
+                f"heylook native pure-MLX model family ({_native_mt})"
+                if _is_native and _native_mt
+                else ("heylook native pure-MLX model family" if _is_native else "mlx-vlm model loader")
+            ),
+        )
+        decoding["mlx_build"] = Fact(
+            value=_engine_build(),
+            provenance="observed",
+            source="active mlx and mlx-vlm distributions in this server process",
+        )
+        decoding["sdpa_window_size"] = Fact(
+            value=_sdpa_win,
+            provenance="observed",
+            source="mx.fast.scaled_dot_product_attention native Metal window_size support",
+        )
+        decoding["sdpa_d512"] = Fact(
+            value=(f"min_kl={_d512_kl}" if _d512_kl is not None else "default"),
+            provenance="observed",
+            source="MLX head_dim=512 SDPA kernel threshold (MLX_SDPA_D512_MIN_KL)",
+        )
+
+        # Summarize active fused Metal kernels and load-time projection fusions on the loaded model.
+        active_kernels: list[str] = []
+        lm = getattr(self.model, "language_model", self.model)
+        layers = getattr(getattr(lm, "model", lm), "layers", None) or ()
+        if layers:
+            if any(getattr(getattr(l, "experts", None), "_heylook_moe_fused_bound", False) for l in layers):
+                active_kernels.append("gemma4_moe_fused")
+            if any(getattr(getattr(l, "mlp", None), "_heylook_moe_fused_bound", False) for l in layers):
+                active_kernels.append("qwen4_moe_fused")
+            if any(getattr(getattr(l, "linear_attn", None), "_fused_in_proj_4", None) is not None for l in layers):
+                active_kernels.append("fused_gdn_in_proj_4")
+            elif any(getattr(getattr(l, "linear_attn", None), "_fused_qkv_z", None) is not None for l in layers):
+                active_kernels.append("fused_gdn_in_proj_2x2")
+            if any(getattr(getattr(l, "self_attn", None), "_fused_qkv", None) is not None for l in layers):
+                active_kernels.append("fused_qkv")
+            if any(getattr(getattr(l, "mlp", None), "_fused_gate_up", None) is not None for l in layers):
+                active_kernels.append("fused_mlp")
+            if any(getattr(l, "is_linear", False) for l in layers):
+                if gdn_fused_conv_enabled():
+                    active_kernels.append("gdn_fused_conv")
+                if mlx_has_native_gdn():
+                    active_kernels.append("native_gdn")
+        if _sdpa_win and any(getattr(l, "is_sliding", False) for l in layers):
+            active_kernels.append("sdpa_window_size")
+        decoding["kernels"] = Fact(
+            value=active_kernels,
+            provenance="observed",
+            source="active load-time projection fusions and Metal fast paths on this loaded model",
+        )
 
         if not self.is_diffusion:
-            _is_native = bool(getattr(self.model, "_heylook_native_model", False))
             decoding["runner"] = Fact(
                 value="b1_runner",
                 provenance="observed",
@@ -1618,6 +1683,8 @@ class MLXProvider(BaseProvider):
             )
 
         cache = {}
+        vision_strategy = self._strategies.get("vision") if hasattr(self, "_strategies") else None
+        vc = getattr(vision_strategy, "_vision_cache", None)
         if self._apc is not None:
             if b1_runner.model_prefix_cache_supported(self.model):
                 has_rec = b1_runner.model_has_recurrent_cache(self.model)
@@ -1630,10 +1697,18 @@ class MLXProvider(BaseProvider):
                         else "heylook zero-copy CoW prefix cache (deferred post-gen storage + lazy rotating fallback)"
                     ),
                 )
-                cache["image_reuse"] = Fact(
-                    value=True,
-                    provenance="observed",
-                    source="heylook CoW prefix cache reuses image turns via semantic hash salt",
+                cache["image_reuse"] = (
+                    Fact(
+                        value=True,
+                        provenance="observed",
+                        source="heylook CoW prefix cache reuses image turns via semantic hash salt",
+                    )
+                    if self.is_vlm
+                    else Fact(
+                        value=None,
+                        provenance="not_applicable",
+                        source="text-only model (no vision tower)",
+                    )
                 )
             else:
                 cache["reuse_mode"] = Fact(
@@ -1641,16 +1716,65 @@ class MLXProvider(BaseProvider):
                     provenance="observed",
                     source="model cache layout is not snapshottable by CoW PrefixCacheStore",
                 )
-                cache["image_reuse"] = Fact(
-                    value=False,
-                    provenance="observed",
-                    source="prefix cache snapshots are inactive for this cache layout",
+                cache["image_reuse"] = (
+                    Fact(
+                        value=False,
+                        provenance="observed",
+                        source="prefix cache snapshots are inactive for this cache layout",
+                    )
+                    if self.is_vlm
+                    else Fact(
+                        value=None,
+                        provenance="not_applicable",
+                        source="text-only model (no vision tower)",
+                    )
                 )
             cache["memory_budget_bytes"] = Fact(
                 value=int(self._apc.memory_max_bytes), provenance="observed",
                 source=vlm_engine.APC_MEMORY_SOURCE)
+            if self.is_vlm:
+                from .common.vision_feature_cache import default_vision_cache_max_bytes
+
+                vc_budget = int(vc._max_bytes) if vc is not None else int(default_vision_cache_max_bytes())
+                cache["vision_cache_budget_bytes"] = Fact(
+                    value=vc_budget,
+                    provenance="observed",
+                    source="per-image VisionFeatureCache byte ceiling on this loaded VLM",
+                )
+            else:
+                cache["vision_cache_budget_bytes"] = Fact(
+                    value=None,
+                    provenance="not_applicable",
+                    source="text-only model (no vision tower)",
+                )
+
+        spec_observed: dict[str, Any] = {"in_force": self._spec_in_force()}
+        if self._draft is not None:
+            drafter, _kind = self._draft
+            native_draft = bool(getattr(drafter, "_heylook_native_drafter", False))
+            spec_observed["drafter_backend"] = Fact(
+                value="native" if native_draft else "mlx-vlm",
+                provenance="observed",
+                source="heylook native pure-MLX drafter" if native_draft else "mlx-vlm drafter",
+            )
+            eff_bs = b1_runner._resolve_draft_block_size(
+                drafter, self.config.get("draft_block_size")
+            )
+            spec_observed["block_size"] = Fact(
+                value=int(eff_bs),
+                provenance="observed",
+                source="resolved runtime draft block size (1 bonus + proposed draft tokens per round)",
+            )
+        else:
+            spec_observed["drafter_backend"] = Fact(
+                value=None, provenance="not_applicable", source="loaded without a drafter"
+            )
+            spec_observed["block_size"] = Fact(
+                value=None, provenance="not_applicable", source="loaded without a drafter"
+            )
+
         return Observed(loaded_template=self.loaded_chat_template, cache=cache,
-                        decoding=decoding, speculative={"in_force": self._spec_in_force()})
+                        decoding=decoding, speculative=spec_observed)
 
     def _spec_in_force(self):
         """Whether this loaded model drafts, and why not."""
@@ -2734,11 +2858,25 @@ class MLXProvider(BaseProvider):
         logging.info(f"warmup: {self.model_id} primed (diffusion) in {(time.time() - t0) * 1000:.0f}ms")
 
     def get_metrics(self) -> ModelMetrics:
-        """Get current metrics for this model (context usage, memory, etc.).
-        Unknown is None: no request served yet means no context in use."""
+        """Get current metrics for this model (context usage, memory, cache occupancy)."""
         try:
             context_used = self._get_context_used()
             context_capacity = self._get_context_capacity() or None
+            prefix_cache_mb: Optional[float] = None
+            prefix_cache_entries: Optional[int] = None
+            b1_cache = getattr(self._apc, "_heylook_b1_cache", None) if self._apc is not None else None
+            if b1_cache is not None and callable(getattr(b1_cache, "stats_snapshot", None)):
+                snap = b1_cache.stats_snapshot()
+                prefix_cache_mb = round(snap["total_bytes"] / (1024 * 1024), 1)
+                prefix_cache_entries = int(snap["entries"])
+            vision_cache_mb: Optional[float] = None
+            vision_cache_entries: Optional[int] = None
+            vision_strategy = self._strategies.get("vision") if hasattr(self, "_strategies") else None
+            vc = getattr(vision_strategy, "_vision_cache", None)
+            if vc is not None and callable(getattr(vc, "stats", None)):
+                vsnap = vc.stats()
+                vision_cache_mb = round(vsnap["bytes"] / (1024 * 1024), 1)
+                vision_cache_entries = int(vsnap["entries"])
             return ModelMetrics(
                 context_used=context_used,
                 context_capacity=context_capacity,
@@ -2748,6 +2886,10 @@ class MLXProvider(BaseProvider):
                 memory_source="MLX active memory of the whole server process",
                 requests_active=self.active_generations,
                 requests_queued=self._gen_gate.snapshot()["waiting"],
+                prefix_cache_mb=prefix_cache_mb,
+                prefix_cache_entries=prefix_cache_entries,
+                vision_cache_mb=vision_cache_mb,
+                vision_cache_entries=vision_cache_entries,
             )
         except Exception as e:
             logging.warning(f"Failed to get MLX metrics: {e}")

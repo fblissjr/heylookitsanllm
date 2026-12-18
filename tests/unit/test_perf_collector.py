@@ -255,6 +255,114 @@ class TestTimeRangeFiltering:
 
         assert project(c.build_profile("1h")) == expected
 
+
+class TestSpeculativeAndVisionProfileAndObservability:
+    def test_profile_aggregates_speculative_vision_cache_and_bottleneck_rates(self):
+        from heylook_llm.perf_collector import ChunkTelemetry, message_stats
+        from heylook_llm.providers.base import CacheReport, SpecReport
+
+        t = ChunkTelemetry()
+        t.prompt_tps = 240.0
+        t.generation_tps = 45.0
+        t.completion_tokens = 25
+        t.cache = CacheReport(
+            prompt_tokens=200,
+            cached_tokens=150,
+            outcome="reused",
+            vision_cached_images=2,
+            vision_total_images=2,
+            vision_feature_hits=1,
+            vision_prefix_skipped=1,
+        )
+        t.spec = SpecReport(
+            accepted=12,
+            drafted=15,
+            emitted=18,
+            rounds=5,
+            block_size=4,
+            round_emitted=17,
+            full_rounds=4,
+            hit_cap_rounds=3,
+            rounds_per_second=12.4,
+        )
+        stats = message_stats(
+            t,
+            request_duration_ms=500,
+            generation_duration_ms=420,
+            thinking_duration_ms=100,
+            content_duration_ms=300,
+        )
+        assert stats["request_duration_ms"] == 500
+        assert stats["generation_duration_ms"] == 420
+        assert stats["thinking_duration_ms"] == 100
+        assert stats["content_duration_ms"] == 300
+        assert stats["cache"]["vision_feature_hits"] == 1
+        assert stats["cache"]["vision_prefix_skipped"] == 1
+        assert stats["speculative"]["rounds"] == 5
+        assert stats["speculative"]["block_size"] == 4
+        assert stats["speculative"]["tokens_per_round"] == 3.4
+        assert stats["speculative"]["rounds_per_second"] == 12.4
+        assert stats["speculative"]["hit_cap_rate"] == 0.75
+
+        c = PerfCollector()
+        c.record_request(
+            RequestEvent(
+                timestamp=time.time(),
+                model="qwen38",
+                success=True,
+                total_ms=500.0,
+                model_load_ms=0.0,
+                token_generation_ms=420.0,
+                prompt_tokens=200,
+                completion_tokens=25,
+                tokens_per_second=45.0,
+                had_images=True,
+                was_streaming=True,
+                prompt_tps=240.0,
+                **RequestEvent.report_fields(t),
+            )
+        )
+        profile = c.build_profile("1h")
+        assert len(profile["speculative"]) == 1
+        spec_row = profile["speculative"][0]
+        assert spec_row["model"] == "qwen38"
+        assert spec_row["rounds"] == 5
+        assert spec_row["block_size"] == 4
+        assert spec_row["tokens_per_round"] == 3.4
+        assert spec_row["avg_rounds_per_second"] == 12.4
+        assert spec_row["hit_cap_rate"] == 0.75
+
+        cache_row = profile["cache"][0]
+        assert cache_row["avg_prompt_tps"] == 240.0
+        assert cache_row["vision_total_images"] == 2
+        assert cache_row["vision_cached_images"] == 2
+        assert cache_row["vision_feature_hits"] == 1
+        assert cache_row["vision_prefix_skipped"] == 1
+        assert cache_row["vision_hit_rate"] == 1.0
+
+        bn_row = profile["bottlenecks"][0]
+        assert bn_row["avg_prompt_tps"] == 240.0
+        assert bn_row["avg_tokens_per_second"] == 45.0
+        assert bn_row["image_requests"] == 1
+        assert bn_row["errors"] == 0
+
+    def test_record_request_emits_metrics_jsonl(self, tmp_path):
+        import json
+        from heylook_llm import observability
+
+        prev_level = observability.current_level()
+        prev_dir = observability._log_dir
+        try:
+            observability.configure("standard", tmp_path)
+            c = PerfCollector()
+            c.record_request(_make_event(model="m-obs", tokens_per_second=77.5))
+            metrics_file = tmp_path / "metrics.jsonl"
+            assert metrics_file.is_file()
+            rows = [json.loads(line) for line in metrics_file.read_text().splitlines() if line]
+            assert any(r["type"] == "request_complete" and r["model"] == "m-obs" for r in rows)
+        finally:
+            observability.configure(prev_level, prev_dir)
+
     def test_each_window_keeps_what_falls_inside_it(self):
         """What each range the perf page offers means, in hours: an event a
         minute inside the window is shown, one a minute outside is not."""

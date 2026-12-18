@@ -30,7 +30,11 @@ import pytest
 from heylook_llm.messages_api import StreamingEventTranslator
 from heylook_llm.perf_collector import ChunkTelemetry, build_performance
 from heylook_llm.providers.base import CacheReport, DecodingReport, SamplingReport, SpecReport
-from heylook_llm.schema.responses import PerformanceInfo
+from heylook_llm.schema.responses import (
+    CacheInfo,
+    PerformanceInfo,
+    SpeculativeInfo,
+)
 
 
 def _fully_measured() -> ChunkTelemetry:
@@ -40,8 +44,26 @@ def _fully_measured() -> ChunkTelemetry:
     t.generation_tps = 34.5
     t.peak_memory_gb = 12.25
     t.queue_wait_ms = 7.5
-    t.cache = CacheReport(prompt_tokens=100, cached_tokens=60, outcome="reused")
-    t.spec = SpecReport(accepted=5, drafted=10, emitted=8)
+    t.cache = CacheReport(
+        prompt_tokens=100,
+        cached_tokens=60,
+        outcome="reused",
+        vision_cached_images=2,
+        vision_total_images=3,
+        vision_feature_hits=1,
+        vision_prefix_skipped=1,
+    )
+    t.spec = SpecReport(
+        accepted=5,
+        drafted=10,
+        emitted=8,
+        rounds=3,
+        block_size=4,
+        round_emitted=8,
+        full_rounds=2,
+        hit_cap_rounds=1,
+        rounds_per_second=14.5,
+    )
     t.decoding = DecodingReport(
         layer_contrast=1.0,
         layer_contrast_ref_layer=27,
@@ -89,6 +111,8 @@ class TestThePayloadAndItsModelAgreeBothWays:
             f"{never_emitted} -- either build_performance should emit them or "
             "they should not be declared"
         )
+        assert set(perf["cache"]) == set(CacheInfo.model_fields)
+        assert set(perf["speculative"]) == set(SpeculativeInfo.model_fields)
 
     # An undeclared key is dropped (the wire stays correct) and logged at
     # ERROR: degrading silently would be the failure this exists to end, and

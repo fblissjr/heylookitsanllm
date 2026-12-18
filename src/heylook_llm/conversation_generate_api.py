@@ -1105,6 +1105,24 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
     end_reason = "complete"
     error_message: str | None = None
     persisted = False
+    perf_recorded = False
+
+    def _duration_kwargs(end_ts: float) -> dict[str, int | None]:
+        req_start = perf_ctx["request_start_time"] if perf_ctx else None
+        thinking_ms = content_ms = None
+        if translator.thinking_start is not None:
+            t_end = translator.thinking_end or end_ts
+            thinking_ms = int((t_end - translator.thinking_start) * 1000)
+        if translator.content_start is not None:
+            content_ms = int((end_ts - translator.content_start) * 1000)
+        return {
+            "request_duration_ms": (
+                int((end_ts - req_start) * 1000) if req_start is not None else None
+            ),
+            "generation_duration_ms": int((end_ts - translator.start_time) * 1000),
+            "thinking_duration_ms": thinking_ms,
+            "content_duration_ms": content_ms,
+        }
 
     def split_final():
         # A FRESH parser over the accumulated text: parser output is
@@ -1116,7 +1134,7 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
             content, _ = truncate_at_stop(content, stop_sequences)
         return content, merge_presplit_thinking(outcome.pre_thinking, thinking)
 
-    async def persist():
+    async def persist(durations: dict[str, int | None] | None = None):
         content, thinking = split_final()
         if not content and not thinking:
             return None  # nothing generated: the thread stays untouched
@@ -1128,7 +1146,7 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
             # The row the client adopts carries its stats line (plan W5),
             # and so does every later read of it. Best-effort: a stats
             # write that fails loses the line, never the message.
-            stats = message_stats(telemetry)
+            stats = message_stats(telemetry, **(durations or _duration_kwargs(time.time())))
             try:
                 await db.set_message_stats(conn, conv_id, row["id"], stats)
                 row["stats"] = stats
@@ -1145,6 +1163,9 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
             async for event_str in sse_stream:
                 yield event_str
         if outcome.error == "invalid":
+            if perf_ctx and not perf_recorded:
+                _record_perf(perf_ctx, translator, telemetry, model_id, success=False)
+                perf_recorded = True
             return  # nothing generated, nothing to persist
         if outcome.error == "failed":
             # a partial that exists is persisted, not vanished
@@ -1156,6 +1177,8 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
 
         for event_str in translator.flush():
             yield event_str
+        end_ts = time.time()
+        durations = _duration_kwargs(end_ts)
         if end_reason != "error":
             yield translator.message_delta_event()
             # Passes its telemetry now (v1.79.58). This route shares the
@@ -1167,7 +1190,7 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
                 telemetry,
                 request_start_time=perf_ctx["request_start_time"] if perf_ctx else None)
 
-        saved_row = await persist()
+        saved_row = await persist(durations)
         persisted = True
 
         saved_rows = [r for r in (saved_user_row, saved_row) if r]
@@ -1181,14 +1204,25 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
             # The SAME builder message_stop uses (plan W5): the per-message
             # stats the client adopts with these rows are the performance
             # object's fields, not a hand-kept second copy.
-            "timing": build_performance(telemetry),
+            "timing": build_performance(telemetry, **durations),
         }
         if error_message:
             payload["error"] = error_message
         yield f"event: heylook_saved\ndata: {json_codec.dumps(payload)}\n\n"
 
-        _record_perf(perf_ctx, translator, telemetry, model_id)
+        if perf_ctx and not perf_recorded:
+            _record_perf(
+                perf_ctx,
+                translator,
+                telemetry,
+                model_id,
+                success=(end_reason == "complete"),
+            )
+            perf_recorded = True
     finally:
+        if perf_ctx and not perf_recorded:
+            _record_perf(perf_ctx, translator, telemetry, model_id, success=False)
+            perf_recorded = True
         if not persisted:
             # Complete partial persistence inline while _ACTIVE[conv_id] is
             # still held by _pump, shielded from task cancellation so a
@@ -1203,21 +1237,22 @@ async def _stream_generate(conn, conv_id, generator, http_request, *,
                     logger.warning(f"[CONV-GEN {conv_id[:8]}] close persistence failed", exc_info=True)
 
 
-def _record_perf(perf_ctx, translator, telemetry, model_id):
+def _record_perf(perf_ctx, translator, telemetry, model_id, *, success: bool = True):
     now = time.time()
     total_ms = (now - perf_ctx["request_start_time"]) * 1000
     gen_tokens = translator.completion_tokens or (translator.thinking_tokens + translator.content_tokens)
     gen_time_s = now - translator.start_time
+    tps = headline_tps(telemetry.generation_tps, gen_tokens, gen_time_s, telemetry.queue_wait_ms)
     get_perf_collector().record_request(RequestEvent(
         timestamp=now,
         model=model_id,
-        success=True,
+        success=bool(success),
         total_ms=total_ms,
         model_load_ms=perf_ctx["provider_get_ms"] if perf_ctx["provider_get_ms"] >= 100 else 0.0,
         token_generation_ms=gen_time_s * 1000,
         prompt_tokens=translator.prompt_tokens,
         completion_tokens=gen_tokens,
-        tokens_per_second=headline_tps(telemetry.generation_tps, gen_tokens, gen_time_s, telemetry.queue_wait_ms),
+        tokens_per_second=0.0 if (not success and gen_tokens == 0) else tps,
         had_images=perf_ctx.get("had_images", False),
         was_streaming=True,
         queue_wait_ms=round(telemetry.queue_wait_ms, 1),

@@ -79,6 +79,14 @@ class CacheInfo(BaseModel):
         default=None,
         description="Total images in this request when per-image vision caching ran",
     )
+    vision_feature_hits: Optional[int] = Field(
+        default=None,
+        description="Request images served from the in-memory per-image VisionFeatureCache",
+    )
+    vision_prefix_skipped: Optional[int] = Field(
+        default=None,
+        description="Request images skipped because a restored KV prefix already covered their positions",
+    )
 
 
 class SpeculativeInfo(BaseModel):
@@ -89,6 +97,11 @@ class SpeculativeInfo(BaseModel):
     emitted: Optional[int] = Field(default=None, description="Tokens produced while drafting")
     acceptance_rate: Optional[float] = Field(default=None, description="accepted / drafted")
     draft_share: Optional[float] = Field(default=None, description="accepted / emitted")
+    rounds: Optional[int] = Field(default=None, description="Speculative verification rounds executed")
+    block_size: Optional[int] = Field(default=None, description="Runtime draft block size (1 bonus + drafted tokens per round)")
+    tokens_per_round: Optional[float] = Field(default=None, description="Average tokens committed per speculative round")
+    rounds_per_second: Optional[float] = Field(default=None, description="Speculative verification rounds per second")
+    hit_cap_rate: Optional[float] = Field(default=None, description="Fraction of full-width rounds that accepted every drafted token")
 
 
 DraftBlockedReason = Literal[
@@ -96,6 +109,7 @@ DraftBlockedReason = Literal[
     "loop_contrast",
     "logits_processor",
     "max_context",
+    "pipeline_parallel",
 ]
 
 

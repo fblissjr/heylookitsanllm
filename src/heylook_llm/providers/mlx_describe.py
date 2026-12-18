@@ -233,10 +233,36 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         if _backend == "native"
         else "heylook B=1 runner over mlx-vlm model modules"
     )
+    thinking = _thinking(model_id, cfg)
+    vision = _vision(model_id, cfg, config_obj)
+    spec = _speculative(cfg, derived, written)
+    if (
+        isinstance(thinking, dict)
+        and isinstance(thinking.get("depth"), dict)
+        and thinking["depth"].get("default") is not None
+        and "reasoning_effort" in settings
+        and settings["reasoning_effort"].auto is None
+    ):
+        settings["reasoning_effort"].auto = thinking["depth"]["default"]
+    if (
+        isinstance(spec.get("block_size"), Fact)
+        and spec["block_size"].value is not None
+        and "draft_block_size" in settings
+        and settings["draft_block_size"].auto is None
+    ):
+        settings["draft_block_size"].auto = spec["block_size"].value
+
+    from heylook_llm import chat_template_files
+    from heylook_llm.model_importer import checkpoint_health_warnings
+
+    tpl_view = chat_template_files.view(model_id, "mlx", cfg)
+    health_warnings = checkpoint_health_warnings(
+        _model_dir(cfg), chat_template=tpl_view.template
+    ) or None
 
     return EngineDescription(
-        speculative=_speculative(cfg, derived, written),
-        cache=_cache_static(),
+        speculative=spec,
+        cache=_cache_static(is_vision=(vision is not None)),
         runtime=Fact(value="mlx-vlm", provenance="derived", source=_runtime_source),
         context=ContextFacts(
             length=length_fact,
@@ -245,12 +271,39 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         ),
         template=_template(model_id, cfg),
         settings=settings,
-        thinking=_thinking(model_id, cfg),
-        vision=_vision(model_id, cfg, config_obj),
+        thinking=thinking,
+        vision=vision,
+        health_warnings=health_warnings,
         decoding={
             "mode": Fact(provenance="unknown",
                          source="decided at load: mlx-vlm's own diffusion check on the loaded model"),
             "request_fields": Fact(provenance="unknown", source="decided at load, with the mode"),
+            "model_backend": Fact(
+                value="native" if _backend == "native" else "mlx-vlm",
+                provenance="derived",
+                source=(
+                    f"heylook native pure-MLX model family ({_canon_mt})"
+                    if _backend == "native"
+                    else "mlx-vlm model loader"
+                ),
+            ),
+            "mlx_build": Fact(
+                value=_engine_build(),
+                provenance="derived",
+                source="active mlx and mlx-vlm distributions (including local overlays)",
+            ),
+            "sdpa_window_size": Fact(
+                provenance="unknown",
+                source="probed at load on the active MLX Metal SDPA implementation",
+            ),
+            "sdpa_d512": Fact(
+                provenance="unknown",
+                source="probed at load from active MLX head_dim=512 SDPA configuration",
+            ),
+            "kernels": Fact(
+                provenance="unknown",
+                source="resolved at load from active native fusion and Metal kernel bindings",
+            ),
             **(
                 {
                     "pipeline": Fact(
@@ -267,12 +320,24 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     )
 
 
+_NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE: dict[str, int] = {
+    "qwen3_5_mtp": 4,
+    "qwen4_exp_mtp": 4,
+    "gemma4_assistant": 5,
+}
+
+
 def _speculative(cfg: dict, derived: dict, written) -> dict:
     """What spec decode this model is set up to run, before load (the loaded
     model's answer is describe_observed's ``in_force``). The drafter's type
     is its config.json ``model_type``; the kind mlx-vlm runs it as is
     resolved at load."""
     from heylook_llm.modality_detect import read_model_config_json
+    from heylook_llm.models.registry import (
+        NATIVE_DRAFTER_KIND_BY_MODEL_TYPE,
+        canonical_native_model_type,
+        native_models_enabled,
+    )
     from heylook_llm.providers.contract import store_name
 
     drafter = cfg.get("draft_model_path")
@@ -290,11 +355,68 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
             where = (f"the neighbouring folder {path.name}/" if path.parent == home.parent
                      else "a folder outside the model's parent")
             d = Fact(value=path.name, provenance=prov, source=f"{how}, {where}")
-        model_type = (read_model_config_json(path) or {}).get("model_type")
+        dcfg = read_model_config_json(path) or {}
+        model_type = dcfg.get("model_type") if isinstance(dcfg, dict) else None
         t = Fact(value=model_type if isinstance(model_type, str) else None,
                  provenance="derived" if model_type else "unknown",
                  source="the drafter's config.json" if model_type
                  else "the drafter's config.json names no model_type")
+
+        mt_low = model_type.lower() if isinstance(model_type, str) else ""
+        is_native_drafter = False
+        if native_models_enabled():
+            if path == home:
+                is_native_drafter = canonical_native_model_type(mt_low) is not None
+            else:
+                archs = dcfg.get("architectures") if isinstance(dcfg, dict) else ()
+                is_native_drafter = bool(
+                    mt_low in NATIVE_DRAFTER_KIND_BY_MODEL_TYPE
+                    or isinstance(dcfg.get("dflash_config"), dict)
+                    or (isinstance(archs, list) and "Gemma4DSparkModel" in archs)
+                )
+        drafter_backend = Fact(
+            value="native" if is_native_drafter else "mlx-vlm",
+            provenance="derived",
+            source=(
+                "heylook native pure-MLX drafter"
+                if is_native_drafter
+                else "mlx-vlm drafter loader"
+            ),
+        )
+
+        cfg_bs = cfg.get("draft_block_size")
+        if isinstance(cfg_bs, int) and not isinstance(cfg_bs, bool) and cfg_bs > 0:
+            block_size = Fact(
+                value=cfg_bs,
+                provenance="configured",
+                source=f"draft_block_size set in {store_name(written)}",
+            )
+        else:
+            derived_bs: Optional[int] = None
+            bs_source = "decided at load from the drafter config"
+            if isinstance(dcfg, dict):
+                rt_bs = _pos_int(dcfg.get("runtime_block_size"))
+                raw_bs = _pos_int(dcfg.get("block_size"))
+                if rt_bs is not None:
+                    derived_bs = min(raw_bs, rt_bs) if raw_bs else rt_bs
+                    bs_source = "drafter config runtime_block_size"
+                elif is_native_drafter and mt_low in _NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE:
+                    derived_bs = _NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE[mt_low]
+                    bs_source = f"native {mt_low} default_runtime_block_size"
+                elif raw_bs is not None:
+                    derived_bs = raw_bs
+                    bs_source = "drafter config block_size"
+                else:
+                    gen_cfg = dcfg.get("generation_config")
+                    nat_tok = _pos_int(gen_cfg.get("num_assistant_tokens")) if isinstance(gen_cfg, dict) else None
+                    if nat_tok is not None:
+                        derived_bs = nat_tok + 1
+                        bs_source = "drafter generation_config.num_assistant_tokens + 1"
+            block_size = Fact(
+                value=derived_bs,
+                provenance="derived" if derived_bs is not None else "unknown",
+                source=bs_source,
+            )
     else:
         d = Fact(value=None, provenance=prov, source=(
             f"turned off in this model's {store_name(written)}; discovery found one"
@@ -302,8 +424,15 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
             "no neighbouring drafter folder whose name, less its last -segment, "
             "begins this model's"))
         t = Fact(value=None, provenance=prov, source="no drafter")
-    return {"drafter": d, "type": t,
-            "in_force": Fact(provenance="unknown", source="not loaded")}
+        drafter_backend = Fact(value=None, provenance="not_applicable", source="no drafter")
+        block_size = Fact(value=None, provenance="not_applicable", source="no drafter")
+    return {
+        "drafter": d,
+        "type": t,
+        "drafter_backend": drafter_backend,
+        "block_size": block_size,
+        "in_force": Fact(provenance="unknown", source="not loaded"),
+    }
 
 
 def _read_json_dict(path: Path) -> dict:
@@ -454,19 +583,25 @@ def _thinking(model_id: str, cfg: dict):
             "budget": budget}
 
 
-def _cache_static() -> dict:
+def _cache_static(*, is_vision: bool = True) -> dict:
     """Heylook's in-memory CoW prefix cache, as far as is knowable before load.
     Mode, image reuse and the byte budget depend on the loaded model and the
     machine; describe_observed fills them in."""
     from heylook_llm.providers.common import vlm_engine
+    from heylook_llm.providers.common.vision_feature_cache import (
+        default_vision_cache_max_bytes,
+    )
 
     return {
         "reuse": Fact(value="prefix cache across requests", provenance="derived",
                       source="heylook CoW prefix cache on B=1 runner, held in memory per loaded model"),
         "reuse_mode": Fact(provenance="unknown",
                            source="decided at load from the model's cache layers: cow_prefix, cow_prefix_recurrent, or uncached"),
-        "image_reuse": Fact(provenance="unknown",
-                            source="decided at load with the reuse mode"),
+        "image_reuse": (
+            Fact(provenance="unknown", source="decided at load with the reuse mode")
+            if is_vision
+            else Fact(value=None, provenance="not_applicable", source="text-only model (no vision tower)")
+        ),
         "checkpoint_interval": Fact(value=vlm_engine.APC_CHECKPOINT_INTERVAL_TOKENS, provenance="derived",
                                     source="vlm_engine.APC_CHECKPOINT_INTERVAL_TOKENS"),
         "checkpoint_captures": Fact(value=vlm_engine.APC_CHECKPOINT_CAPTURES, provenance="derived",
@@ -480,6 +615,15 @@ def _cache_static() -> dict:
                                            "before this count")),
         "memory_budget_bytes": Fact(provenance="unknown",
                                     source=vlm_engine.APC_MEMORY_SOURCE + ", sized at load"),
+        "vision_cache_budget_bytes": (
+            Fact(
+                value=int(default_vision_cache_max_bytes()),
+                provenance="derived",
+                source="per-image VisionFeatureCache byte ceiling (HEYLOOK_VISION_CACHE_MAX_MB / 8 GiB default)",
+            )
+            if is_vision
+            else Fact(value=None, provenance="not_applicable", source="text-only model (no vision tower)")
+        ),
         "disk": Fact(value=False, provenance="derived",
                      source="the prefix cache's disk tier is off: it would write prompt-derived state to disk"),
     }
