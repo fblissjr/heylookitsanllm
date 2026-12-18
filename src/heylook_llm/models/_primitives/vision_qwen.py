@@ -8,13 +8,13 @@ bilinear position-embedding interpolation on GPU without ``.tolist()`` round-tri
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from heylook_llm.providers.common import mlx_vlm_adapter
-
+from .attention import ensure_fused_sdpa
 from .protocol import BaseModelConfig
 from .rope import VisionRotaryEmbedding, rotate_half
 
@@ -48,13 +48,18 @@ def check_patch_embed_shape(arr: mx.array) -> bool:
     return out_channels >= kh and out_channels >= kw and kh == kw
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
+def _apply_rotary_pointwise(
+    tensor: mx.array, rotated: mx.array, cos: mx.array, sin: mx.array
+) -> mx.array:
+    orig_dtype = tensor.dtype
+    return ((tensor * cos) + (rotated * sin)).astype(orig_dtype)
+
+
 def apply_rotary_pos_emb_vision_cos_sin(
     tensor: mx.array, cos: mx.array, sin: mx.array
 ) -> mx.array:
-    orig_dtype = tensor.dtype
-    output = (tensor * cos) + (rotate_half(tensor) * sin)
-    return output.astype(orig_dtype)
+    return _apply_rotary_pointwise(tensor, rotate_half(tensor), cos, sin)
 
 
 class PatchEmbed(nn.Module):
@@ -135,14 +140,14 @@ class VisionAttention(nn.Module):
         v = v.transpose(0, 2, 1, 3)
 
         if not split_indices:
-            output = mlx_vlm_adapter.ensure_fused_sdpa(q, k, v, self.scale)
+            output = ensure_fused_sdpa(q, k, v, self.scale)
         else:
             qs = mx.split(q, split_indices, axis=2)
             ks = mx.split(k, split_indices, axis=2)
             vs = mx.split(v, split_indices, axis=2)
             output = mx.concatenate(
                 [
-                    mlx_vlm_adapter.ensure_fused_sdpa(qi, ki, vi, self.scale)
+                    ensure_fused_sdpa(qi, ki, vi, self.scale)
                     for qi, ki, vi in zip(qs, ks, vs)
                 ],
                 axis=2,

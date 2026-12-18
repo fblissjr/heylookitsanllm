@@ -1,26 +1,28 @@
 """Native ``B=1`` Qwen4 language model with all proven runtime optimizations baked in.
 
-Zero direct ``mlx_vlm`` imports: cache base classes, SDPA, M-RoPE kernels, and
-row-invariant quantized verifier helpers come exclusively through
-``src/heylook_llm/models/_primitives/`` and ``mlx_vlm_adapter``.
+Zero ``mlx_vlm``, ``mlx_vlm_adapter``, or ``providers/`` imports: caches, SDPA,
+M-RoPE kernels, PLE constants, HC/MoE kernels, and row-invariant quantized
+verifier helpers come exclusively through ``src/heylook_llm/models/_primitives/``.
 """
 
 from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Sequence
-from functools import lru_cache
+from functools import lru_cache, partial
 import logging
 import math
-import os
 from types import SimpleNamespace
 from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from heylook_llm.providers.common import mlx_vlm_adapter
-
+from .._primitives.attention import (
+    cache_position_offset,
+    project_logits,
+    scaled_dot_product_attention,
+)
 from .._primitives.caches import (
     create_attention_mask,
     make_arrays_cache,
@@ -28,12 +30,30 @@ from .._primitives.caches import (
     rollback_speculative_cache as _rollback_speculative_cache,
     start_speculative_cache,
 )
+from .._primitives.capabilities import env_enabled as _env_enabled
 from .._primitives.gated_delta import (
     GatedDeltaNetBase,
     decode_depthwise_conv,
     gated_delta_update,
 )
+from .._primitives.kernels.hc_verify import (
+    build_fused_hc_down_inject,
+    qwen4_dense_sdpa_exact_rows,
+    qwen4_hc_exact_rows,
+    qwen4_hc_fused_exact_rows,
+    qwen4_hc_modules,
+    qwen4_hc_split_gates,
+    qwen4_qsa_attentions,
+)
+from .._primitives.kernels.moe_kernels import (
+    bind_native_qwen4_moe_fused,
+    run_fused_qwen4_moe,
+)
 from .._primitives.moe import SwitchGLU, swiglu
+from .._primitives.ple import (
+    rebuild_layer_multipliers,
+    rebuild_ngram_head_layout,
+)
 from .._primitives.protocol import make_language_model_output
 from .._primitives.rope import (
     apply_mrope_single,
@@ -54,13 +74,6 @@ from .config import Qwen4ModelConfig, Qwen4TextConfig
 from .qsa_kernel import dispatch_qsa_attention
 
 _MAX_PLE_FAST_T = 256
-
-
-def _env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
 
 
 def _row_invariant_quantized_projection(linear: Any, x: mx.array) -> mx.array:
@@ -87,16 +100,22 @@ def create_qwen4_ssm_mask(h: mx.array, cache: Any) -> Any:
 
 @lru_cache(maxsize=None)
 def _qwen4_rms_norm(group_size: Optional[int], eps: float):
-    @mx.compile
+    @partial(mx.compile, shapeless=True)
+    def _normalize_pointwise(y: mx.array, weight: mx.array) -> mx.array:
+        dtype = y.dtype
+        yf = y.astype(mx.float32)
+        yf = yf * mx.rsqrt(mx.mean(mx.square(yf), axis=-1, keepdims=True) + eps)
+        yf = yf * (1.0 + weight.astype(mx.float32))
+        return yf.astype(dtype)
+
+    if group_size is None:
+        return _normalize_pointwise
+
     def normalize(x: mx.array, weight: mx.array) -> mx.array:
-        dtype = x.dtype
-        y = x.astype(mx.float32)
-        if group_size is not None:
-            y = y.reshape(*y.shape[:-1], -1, group_size)
-            weight = weight.reshape(-1, group_size)
-        y = y * mx.rsqrt(mx.mean(mx.square(y), axis=-1, keepdims=True) + eps)
-        y = y * (1.0 + weight.astype(mx.float32))
-        return y.reshape(x.shape).astype(dtype)
+        orig_shape = x.shape
+        y = x.reshape(*orig_shape[:-1], -1, group_size)
+        w = weight.reshape(-1, group_size)
+        return _normalize_pointwise(y, w).reshape(orig_shape)
 
     return normalize
 
@@ -133,7 +152,7 @@ class Qwen4RMSNormGated(nn.Module):
         return (y * g).astype(dtype)
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
 def _qwen4_normalize_gated_delta_qk(
     q: mx.array, k: mx.array
 ) -> tuple[mx.array, mx.array]:
@@ -476,7 +495,7 @@ class Qwen4Attention(nn.Module):
             queries, keys, values, gate, mask = self._prepare_projected_qkv(
                 q_proj_out, keys, values, cache, position_ids, position_embeddings, mask
             )
-            out = mlx_vlm_adapter.scaled_dot_product_attention(
+            out = scaled_dot_product_attention(
                 queries, keys, values, cache=cache, scale=self.scale, mask=mask
             )
             return self.o_proj(out.transpose(0, 2, 1, 3).reshape(batch, seq_len, -1) * mx.sigmoid(gate))
@@ -520,29 +539,42 @@ class Qwen4Attention(nn.Module):
 
 @lru_cache(maxsize=None)
 def _qwen4_hyper_pointwise(hc_count: int, hidden_size: int):
-    @mx.compile
+    @partial(mx.compile, shapeless=True)
     def activate(projected: mx.array) -> mx.array:
         return nn.silu(projected / hc_count)
 
-    @mx.compile
-    def mix_streams(projected: mx.array, normed: mx.array) -> mx.array:
-        mix = mx.sigmoid(projected).reshape(*projected.shape[:-1], hc_count, hidden_size)
-        streams = normed.reshape(*normed.shape[:-1], hc_count, hidden_size)
-        return mx.mean(mix * streams, axis=-2)
+    @partial(mx.compile, shapeless=True)
+    def _mix_streams_4d(proj_4d: mx.array, normed_4d: mx.array) -> mx.array:
+        return mx.mean(mx.sigmoid(proj_4d) * normed_4d, axis=-2)
 
-    @mx.compile
+    def mix_streams(projected: mx.array, normed: mx.array) -> mx.array:
+        proj_4d = projected.reshape(*projected.shape[:-1], hc_count, hidden_size)
+        normed_4d = normed.reshape(*normed.shape[:-1], hc_count, hidden_size)
+        return _mix_streams_4d(proj_4d, normed_4d)
+
+    @partial(mx.compile, shapeless=True)
     def injection_gate(projected: mx.array) -> mx.array:
         return 2 * mx.sigmoid(projected / hc_count)
 
     return activate, mix_streams, injection_gate
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
+def _qwen4_inject_4d(
+    branch: mx.array, hyper_4d: mx.array, injection_weights: mx.array
+) -> mx.array:
+    return hyper_4d + branch[..., None, :] * injection_weights[..., None]
+
+
 def _qwen4_inject(
     branch: mx.array, hyper_input: mx.array, injection_weights: mx.array
 ) -> mx.array:
-    injection = branch[..., None, :] * injection_weights[..., None]
-    return hyper_input + injection.reshape(*hyper_input.shape)
+    hyper_4d = hyper_input.reshape(
+        *branch.shape[:-1], injection_weights.shape[-1], branch.shape[-1]
+    )
+    return _qwen4_inject_4d(branch, hyper_4d, injection_weights).reshape(
+        *hyper_input.shape
+    )
 
 
 class Qwen4GatedResidual(nn.Module):
@@ -584,8 +616,6 @@ class Qwen4GatedResidual(nn.Module):
             and 1 <= seq_len <= self._heylook_hc_fused_rows
             and hyper_input.dtype == self._heylook_hc_fused_dtype
         ):
-            from heylook_llm.providers.common.qwen3_5_runtime import _qwen4_hc_split_gates
-
             raw = mx.quantized_matmul(
                 normed,
                 fused.weight,
@@ -596,7 +626,7 @@ class Qwen4GatedResidual(nn.Module):
                 bits=fused.bits,
                 mode=fused.mode,
             )
-            mix, injection_weights = _qwen4_hc_split_gates(
+            mix, injection_weights = qwen4_hc_split_gates(
                 int(self.hc_count), fused.down_out
             )(raw)
             return mix_streams(self.input_mix_weight_up(mix), normed), hyper_input, injection_weights
@@ -643,8 +673,6 @@ class Qwen4SparseMoeBlock(nn.Module):
             and x.shape[0] == 1
             and x.shape[1] == 1
         ):
-            from heylook_llm.providers.common.qwen4_moe_kernels import run_fused_qwen4_moe
-
             out = run_fused_qwen4_moe(self, x)
             if out is not None:
                 return out
@@ -656,53 +684,6 @@ class Qwen4SparseMoeBlock(nn.Module):
             scores = scores / scores.sum(axis=-1, keepdims=True)
         y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis=-2)
         return y + self._shared_expert_scale(x) * self.shared_expert(x)
-
-
-_MASK64 = (1 << 64) - 1
-_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
-_SPLITMIX_M1 = 0xBF58476D1CE4E5B9
-_SPLITMIX_M2 = 0x94D049BB133111EB
-_PRIME_1 = 10007
-
-
-def _splitmix64(value: int) -> int:
-    value = (value + _SPLITMIX_GAMMA) & _MASK64
-    value = ((value ^ (value >> 30)) * _SPLITMIX_M1) & _MASK64
-    value = ((value ^ (value >> 27)) * _SPLITMIX_M2) & _MASK64
-    return (value ^ (value >> 31)) & _MASK64
-
-
-def _build_layer_multipliers(
-    unigram_vocab_size: int, ngram_size: int, ple_layer_index: int, seed: int
-) -> mx.array:
-    max_long = (1 << 63) - 1
-    half_bound = max(1, (max_long // max(unigram_vocab_size, 1)) // 2)
-    base_seed = seed + _PRIME_1 * ple_layer_index
-    return mx.array(
-        [
-            2 * (_splitmix64((base_seed + _SPLITMIX_GAMMA * (i + 1)) & _MASK64) % half_bound)
-            + 1
-            for i in range(ngram_size)
-        ],
-        dtype=mx.int64,
-    )
-
-
-def _is_prime(value: int) -> bool:
-    if value < 2:
-        return False
-    if value % 2 == 0:
-        return value == 2
-    return all(value % d != 0 for d in range(3, math.isqrt(value) + 1, 2))
-
-
-def _find_nth_prime_after(start: int, count: int) -> int:
-    prime = start
-    for _ in range(count):
-        prime += 1
-        while not _is_prime(prime):
-            prime += 1
-    return prime
 
 
 class ShardedEmbedding(nn.Module):
@@ -782,20 +763,16 @@ class Qwen4NGramEmbedding(nn.Module):
         eos = config.eos_token_id
         self.eos_token_id = eos[0] if isinstance(eos, list) else eos
 
-        head_vocab_sizes: list[int] = []
-        head_offsets: list[int] = []
-        total_vocab_size = 0
-        for head_idx in range(self.ngram_heads):
-            global_head_idx = ple_layer_index * self.ngram_heads + head_idx
-            size = _find_nth_prime_after(
-                config.ngram_vocab_size_base - 1, global_head_idx + 1
-            )
-            head_vocab_sizes.append(size)
-            head_offsets.append(total_vocab_size)
-            total_vocab_size += size
+        head_vocab_sizes, head_offsets = rebuild_ngram_head_layout(
+            config.ngram_vocab_size_base, self.ngram_heads, ple_layer_index
+        )
+        total_vocab_size = sum(head_vocab_sizes)
 
-        self.layer_multipliers = _build_layer_multipliers(
-            self.unigram_vocab_size, self.ngram_size, ple_layer_index, self.seed
+        self.layer_multipliers = mx.array(
+            rebuild_layer_multipliers(
+                self.unigram_vocab_size, self.ngram_size, ple_layer_index, self.seed
+            ),
+            dtype=mx.int64,
         )
         self.ngram_heads_vocab_sizes = mx.array(head_vocab_sizes, dtype=mx.int64)
         self.ngram_heads_offsets = mx.array(head_offsets, dtype=mx.int64)
@@ -1182,8 +1159,6 @@ class Qwen4BatchInvariantForward:
             and 1 <= seq_len <= module._heylook_hc_fused_rows
             and hidden_states.dtype == module._heylook_hc_fused_dtype
         ):
-            from heylook_llm.providers.common.qwen3_5_runtime import _qwen4_hc_split_gates
-
             normed = module.hc_norm(hidden_states)
             raw = mx.quantized_matmul(
                 normed,
@@ -1195,7 +1170,7 @@ class Qwen4BatchInvariantForward:
                 bits=fused.bits,
                 mode=fused.mode,
             )
-            mix, injection = _qwen4_hc_split_gates(int(module.hc_count), fused.down_out)(raw)
+            mix, injection = qwen4_hc_split_gates(int(module.hc_count), fused.down_out)(raw)
             up_out = (
                 module.input_mix_weight_up(mix)
                 if 1 <= seq_len <= module._heylook_hc_plain_rows
@@ -1325,7 +1300,7 @@ class Qwen4BatchInvariantForward:
         kv_len = int(keys.shape[2])
         standard_causal = mask is None or mask == "causal"
         if seq_len == 1:
-            out = mlx_vlm_adapter.scaled_dot_product_attention(
+            out = scaled_dot_product_attention(
                 queries, keys, values, cache=cache, scale=attention.scale, mask=mask
             )
         elif (
@@ -1336,7 +1311,7 @@ class Qwen4BatchInvariantForward:
             q_pos = (kv_len - seq_len) + mx.arange(seq_len, dtype=mx.int32)[:, None]
             k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
             bool_mask = (k_pos <= q_pos)[None, None, :, :]
-            out = mlx_vlm_adapter.scaled_dot_product_attention(
+            out = scaled_dot_product_attention(
                 queries, keys, values, cache=cache, scale=attention.scale, mask=bool_mask
             )
         else:
@@ -1350,7 +1325,7 @@ class Qwen4BatchInvariantForward:
                     else (mask[:, :, i : i + 1, :end] if isinstance(mask, mx.array) else mask)
                 )
                 step_outs.append(
-                    mlx_vlm_adapter.scaled_dot_product_attention(
+                    scaled_dot_product_attention(
                         queries[:, :, i : i + 1, :],
                         keys[:, :, :end, :],
                         values[:, :, :end, :],
@@ -1446,8 +1421,6 @@ class Qwen4BatchInvariantForward:
 
     def _feed_forward(self, mlp: nn.Module, x: mx.array) -> mx.array:
         if isinstance(mlp, Qwen4SparseMoeBlock) and mlp._heylook_moe_fused_bound:
-            from heylook_llm.providers.common.qwen4_moe_kernels import run_fused_qwen4_moe
-
             out = run_fused_qwen4_moe(mlp, x, linear_fn=self._linear)
             if out is not None:
                 return out
@@ -1588,20 +1561,10 @@ class Qwen4LanguageModel(nn.Module):
 
     def bind_runtime_optimizations(self) -> bool:
         """Run load-time row-exact checks for HC plain/fused, dense SDPA, and fused MoE."""
-        from heylook_llm.providers.common.qwen3_5_runtime import (
-            _build_fused_hc_down_inject,
-            _qwen4_dense_sdpa_exact_rows,
-            _qwen4_hc_exact_rows,
-            _qwen4_hc_fused_exact_rows,
-            _qwen4_hc_modules,
-            _qwen4_qsa_attentions,
-        )
-        from heylook_llm.providers.common.qwen4_moe_kernels import bind_qwen4_moe_fused
-
         bound = False
-        hc_modules = _qwen4_hc_modules(self)
+        hc_modules = qwen4_hc_modules(self)
         if hc_modules:
-            rows, dtype = _qwen4_hc_exact_rows(
+            rows, dtype = qwen4_hc_exact_rows(
                 _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, hc_modules
             )
             for mod in hc_modules:
@@ -1617,11 +1580,14 @@ class Qwen4LanguageModel(nn.Module):
             pairs = [
                 (m, f)
                 for m in hc_modules
-                if (f := _build_fused_hc_down_inject(m)) is not None
+                if (f := build_fused_hc_down_inject(m)) is not None
             ]
             if pairs:
-                frows, fdtype = _qwen4_hc_fused_exact_rows(
-                    _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, pairs
+                frows, fdtype = qwen4_hc_fused_exact_rows(
+                    _FORWARD,
+                    Qwen4BatchInvariantForward._hyper_connection_exact,
+                    pairs,
+                    hyper_pointwise_fn=_qwen4_hyper_pointwise,
                 )
                 for mod, fused in pairs:
                     mod._heylook_hc_fused = fused if frows >= 1 else None
@@ -1636,9 +1602,9 @@ class Qwen4LanguageModel(nn.Module):
                     )
                     bound = True
 
-        attns = _qwen4_qsa_attentions(self)
+        attns = qwen4_qsa_attentions(self)
         if attns:
-            srows, sdtype = _qwen4_dense_sdpa_exact_rows(attns)
+            srows, sdtype = qwen4_dense_sdpa_exact_rows(attns)
             for attn in attns:
                 attn._heylook_qsa_sdpa_rows = srows
                 attn._heylook_qsa_sdpa_dtype = sdtype
@@ -1650,7 +1616,7 @@ class Qwen4LanguageModel(nn.Module):
                 )
                 bound = True
 
-        if not self.args.is_dense and bind_qwen4_moe_fused(self):
+        if not self.args.is_dense and bind_native_qwen4_moe_fused(self):
             bound = True
 
         vc = getattr(self.config, "vision_config", None)
@@ -1938,7 +1904,7 @@ class Qwen4LanguageModel(nn.Module):
             self._rope_deltas = rope_deltas_kw
 
         c0 = cache[self.model.fa_idx] if (cache and cache[self.model.fa_idx] is not None) else None
-        cache_offset = int(mlx_vlm_adapter.cache_position_offset(c0)) if c0 is not None else 0
+        cache_offset = int(cache_position_offset(c0)) if c0 is not None else 0
 
         if position_ids is not None:
             seq_len = inputs.shape[-1]
@@ -2025,7 +1991,7 @@ class Qwen4LanguageModel(nn.Module):
                 if self.args.tie_word_embeddings
                 else self.lm_head
             )
-            logits = mlx_vlm_adapter.project_logits(out, projection, kwargs.get("logits_to_keep"))
+            logits = project_logits(out, projection, kwargs.get("logits_to_keep"))
         return make_language_model_output(
             logits=logits,
             hidden_states=hidden_sink,

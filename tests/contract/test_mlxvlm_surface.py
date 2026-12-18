@@ -720,7 +720,7 @@ class TestAstGeneratedMlxVlmSurfacePins:
     def test_speculative_mtp_helpers_exist(self):
         import ast
         from pathlib import Path
-        from heylook_llm.providers.common import mlx_vlm_adapter
+        from heylook_llm.models._primitives import speculative_ops
 
         common_dir = (
             Path(__file__).resolve().parents[2]
@@ -729,8 +729,7 @@ class TestAstGeneratedMlxVlmSurfacePins:
             / "providers"
             / "common"
         )
-        mtp_mod = mlx_vlm_adapter.mtp_module()
-        attrs: set[str] = set()
+        private_accesses: list[str] = []
         for fname in ("speculative_session.py", "dflash_runtime.py", "b1_runner.py"):
             tree = ast.parse((common_dir / fname).read_text(encoding="utf-8"), filename=fname)
             for node in ast.walk(tree):
@@ -740,10 +739,28 @@ class TestAstGeneratedMlxVlmSurfacePins:
                     and node.value.id in ("_mtp", "mtp")
                     and node.attr.startswith("_mtp_")
                 ):
-                    attrs.add(node.attr)
-        assert attrs, "Expected AST to discover _mtp_* helper accesses"
-        for attr in sorted(attrs):
-            assert hasattr(mtp_mod, attr), f"mlx_vlm.speculative.mtp missing helper: {attr}"
+                    private_accesses.append(f"{fname}:{node.lineno}:{node.value.id}.{node.attr}")
+        assert not private_accesses, (
+            "Hot-path speculative runners should use owned models._primitives.speculative_ops, "
+            f"not private upstream _mtp._mtp_* helpers: {private_accesses}"
+        )
+        for name in (
+            "MTPVerifyResult",
+            "dflash_block_total",
+            "dflash_verify",
+            "mtp_cache_positions",
+            "mtp_draft_hidden",
+            "mtp_draft_kwargs",
+            "mtp_draft_position",
+            "mtp_logits_from_hidden",
+            "mtp_next_block_size",
+            "mtp_verify_target",
+            "release_shared_kv",
+            "slice_shared_kv_after_reject",
+            "speculative_hidden_state",
+            "speculative_prefill_kwargs",
+        ):
+            assert hasattr(speculative_ops, name), f"speculative_ops missing {name}"
 
     def test_dflash_drafter_class_contract(self):
         from types import SimpleNamespace

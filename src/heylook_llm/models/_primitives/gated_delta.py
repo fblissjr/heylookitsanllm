@@ -1,9 +1,9 @@
 """Shared ``B=1`` Gated Delta Net primitives.
 
-Routes GPU updates through ``qwen3_5_runtime._run_native_gdn``
-(``mx.fast.gated_delta_update`` with native NAX chunked prefill, mask support,
-and ``intermediate_states`` rollback capture) whenever enabled and supported,
-falling back to MLX Metal / reference ops kernels otherwise.
+Routes GPU updates through ``mx.fast.gated_delta_update`` (with native NAX
+chunked prefill, mask support, and ``intermediate_states`` rollback capture)
+whenever enabled and supported, falling back to MLX Metal / reference ops
+kernels otherwise. Zero ``mlx_vlm`` or ``providers/`` imports.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from .capabilities import native_gdn_caps, native_gdn_enabled
 
 
 @partial(mx.compile, shapeless=True)
@@ -221,6 +223,70 @@ def _gated_delta_ops(
     return y_out, state, stacked
 
 
+def run_native_gdn(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: Optional[mx.array],
+    mask: Optional[mx.array] = None,
+    state_steps: Optional[int] = None,
+    *,
+    caps: Optional[tuple[bool, bool, bool]] = None,
+    enabled: Optional[bool] = None,
+):
+    """Run ``mx.fast.gated_delta_update`` when available, or return ``None`` to fall back."""
+    if not (native_gdn_enabled() if enabled is None else enabled):
+        return None
+    if mx.default_device() != mx.gpu:
+        return None
+    fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
+    if not callable(fn):
+        return None
+
+    avail, has_mask, has_inter = native_gdn_caps() if caps is None else caps
+    if not avail:
+        return None
+    if mask is not None and not has_mask:
+        return None
+    if state_steps is not None and state_steps > 0 and not has_inter:
+        return None
+
+    state_dtype = state.dtype if state is not None else mx.float32
+    try:
+        if state_steps is None:
+            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
+            if new_state.dtype != state_dtype:
+                new_state = new_state.astype(state_dtype)
+            return y, new_state
+        if state_steps == 0:
+            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
+            if new_state.dtype != state_dtype:
+                new_state = new_state.astype(state_dtype)
+            empty = mx.zeros((q.shape[0], 0, *new_state.shape[1:]), dtype=state_dtype)
+            return y, new_state, empty
+        y, all_states = fn(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            mask=mask,
+            intermediate_states=True,
+        )
+        final_state = all_states[-1]
+        stacked = mx.swapaxes(all_states[:state_steps], 0, 1)
+        if final_state.dtype != state_dtype:
+            final_state = final_state.astype(state_dtype)
+        if stacked.dtype != state_dtype:
+            stacked = stacked.astype(state_dtype)
+        return y, final_state, stacked
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
 def _try_native_gdn(
     q: mx.array,
     k: mx.array,
@@ -231,9 +297,7 @@ def _try_native_gdn(
     mask: Optional[mx.array],
     state_steps: Optional[int],
 ):
-    from heylook_llm.providers.common.qwen3_5_runtime import _run_native_gdn
-
-    return _run_native_gdn(q, k, v, g, beta, state, mask=mask, state_steps=state_steps)
+    return run_native_gdn(q, k, v, g, beta, state, mask=mask, state_steps=state_steps)
 
 
 def gated_delta_update(

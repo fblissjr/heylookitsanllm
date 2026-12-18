@@ -45,6 +45,14 @@ def load_checkpoint_config(model_path: Path) -> dict[str, Any]:
     if not cfg_path.exists():
         raise FileNotFoundError(f"Config not found at {model_path}")
     config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if config_file == "params.json":
+        from heylook_llm.modality_detect import (
+            is_mistral5_params,
+            normalize_mistral5_params,
+        )
+
+        if is_mistral5_params(config):
+            config = normalize_mistral5_params(config)
 
     gen_cfg_path = model_path / "generation_config.json"
     if gen_cfg_path.exists():
@@ -86,10 +94,15 @@ def load_checkpoint_weights(
     Uses ``mx.load`` directly so ``mlx_pipeline.selective_safetensors_load_scope``
     filters off-rank keys and shards without duplicating filtering logic.
     """
-    index_file = model_path / "model.safetensors.index.json"
     weight_files: list[str] = []
     declared_keys: set[str] = set()
-    if index_file.exists():
+    for index_name in (
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    ):
+        index_file = model_path / index_name
+        if not index_file.exists():
+            continue
         try:
             weight_map = json.loads(index_file.read_text(encoding="utf-8")).get(
                 "weight_map", {}
@@ -101,17 +114,19 @@ def load_checkpoint_weights(
                     for shard in sorted(set(weight_map.values()))
                     if (model_path / shard).exists()
                 ]
+                if weight_files:
+                    break
         except (OSError, ValueError):
             weight_files = []
             declared_keys = set()
 
     unindexed = not weight_files
     if unindexed:
-        weight_files = sorted(
-            wf
-            for wf in glob.glob(str(model_path / "*.safetensors"))
-            if not wf.endswith("consolidated.safetensors")
-        )
+        all_shards = sorted(glob.glob(str(model_path / "*.safetensors")))
+        non_monolithic = [
+            wf for wf in all_shards if not wf.endswith("/consolidated.safetensors")
+        ]
+        weight_files = non_monolithic or all_shards
 
     if not weight_files:
         raise FileNotFoundError(f"No safetensors found in {model_path}")
@@ -188,7 +203,7 @@ def install_model_weights(
     declared_keys: Optional[set[str]] = None,
 ) -> nn.Module:
     """Apply quantization, load sanitized weights, and materialize resident tensors."""
-    quantization = config.get("quantization")
+    quantization = config.get("quantization") or config.get("quantization_config")
     if isinstance(quantization, dict) and "bits" in quantization and "group_size" in quantization:
         skip_vision = bool((config.get("vision_config") or {}).get("skip_vision", False))
 

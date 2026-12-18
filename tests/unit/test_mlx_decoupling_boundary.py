@@ -164,3 +164,138 @@ def test_steering_lab_only_allowlisted_modules_import_mlx_vlm() -> None:
         "Remove modules that no longer import mlx_vlm from _ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS: "
         + ", ".join(stale)
     )
+
+
+@pytest.mark.unit
+def test_models_packages_have_zero_mlx_vlm_or_providers_imports() -> None:
+    """Native model packages and ``_primitives/`` must never import ``mlx_vlm``,
+    ``mlx_vlm_adapter``, or ``heylook_llm.providers`` (only ``models/registry.py``
+    may bridge into providers for fallback resolution)."""
+    models_root = _SRC_ROOT / "models"
+    offenders: list[str] = []
+    for py_file in sorted(models_root.rglob("*.py")):
+        rel = py_file.relative_to(models_root).as_posix()
+        if rel == "registry.py":
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    name = alias.name
+                    if (
+                        name == "mlx_vlm"
+                        or name.startswith("mlx_vlm.")
+                        or "mlx_vlm_adapter" in name
+                        or name == "heylook_llm.providers"
+                        or name.startswith("heylook_llm.providers.")
+                    ):
+                        offenders.append(f"models/{rel}:{node.lineno} (import {name})")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if (
+                    mod == "mlx_vlm"
+                    or mod.startswith("mlx_vlm.")
+                    or "mlx_vlm_adapter" in mod
+                    or mod == "heylook_llm.providers"
+                    or mod.startswith("heylook_llm.providers.")
+                ):
+                    offenders.append(f"models/{rel}:{node.lineno} (from {mod} import ...)")
+    assert not offenders, (
+        "Forbidden mlx_vlm / providers imports found inside src/heylook_llm/models/: "
+        + ", ".join(offenders)
+    )
+
+
+@pytest.mark.unit
+def test_no_default_false_perf_env_flags_in_models() -> None:
+    """Prevent forgotten opt-in (default=False) performance env flags in ``models/``."""
+    models_root = _SRC_ROOT / "models"
+    offenders: list[str] = []
+    for py_file in sorted(models_root.rglob("*.py")):
+        rel = py_file.relative_to(models_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else ""
+            )
+            if fn_name not in ("env_enabled", "_env_enabled"):
+                continue
+            default_val = None
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                default_val = node.args[1].value
+            for kw in node.keywords:
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant):
+                    default_val = kw.value.value
+            if default_val is False:
+                flag = (
+                    node.args[0].value
+                    if node.args and isinstance(node.args[0], ast.Constant)
+                    else "<dynamic>"
+                )
+                offenders.append(f"models/{rel}:{node.lineno} ({fn_name}({flag!r}, default=False))")
+    assert not offenders, (
+        "Opt-in default=False env flags are forbidden in models/ "
+        "(either promote to default=True after perf_ab or delete): "
+        + ", ".join(offenders)
+    )
+
+
+@pytest.mark.unit
+def test_every_mx_compile_in_models_is_shapeless() -> None:
+    """Every ``mx.compile`` use in ``src/heylook_llm/models/`` must specify ``shapeless=True``."""
+    models_root = _SRC_ROOT / "models"
+    offenders: list[str] = []
+
+    def _is_mx_compile(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "mx"
+            and node.attr == "compile"
+        )
+
+    for py_file in sorted(models_root.rglob("*.py")):
+        rel = py_file.relative_to(models_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        # Bare `@mx.compile` decorator on any function
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    if _is_mx_compile(dec):
+                        offenders.append(f"models/{rel}:{dec.lineno} (bare @mx.compile)")
+            elif isinstance(node, ast.Call):
+                if _is_mx_compile(node.func):
+                    has_shapeless = any(
+                        kw.arg == "shapeless"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                    if not has_shapeless:
+                        offenders.append(f"models/{rel}:{node.lineno} (mx.compile without shapeless=True)")
+                elif (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "partial"
+                    and node.args
+                    and _is_mx_compile(node.args[0])
+                ):
+                    has_shapeless = any(
+                        kw.arg == "shapeless"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                    if not has_shapeless:
+                        offenders.append(
+                            f"models/{rel}:{node.lineno} (partial(mx.compile, ...) without shapeless=True)"
+                        )
+    assert not offenders, (
+        "Non-shapeless mx.compile found under src/heylook_llm/models/ "
+        "(use @partial(mx.compile, shapeless=True)): " + ", ".join(offenders)
+    )

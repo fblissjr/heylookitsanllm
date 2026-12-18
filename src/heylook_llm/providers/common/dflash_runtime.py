@@ -16,6 +16,19 @@ from typing import Any, Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 
+from heylook_llm.models._primitives.caches import (
+    BufferedRotatingKVCache as NativeBufferedRotatingKVCache,
+    KVCache as NativeKVCache,
+    RotatingKVCache as NativeRotatingKVCache,
+    abort_speculative_round,
+    commit_speculative_round,
+    create_causal_mask,
+)
+from heylook_llm.models._primitives.speculative_ops import (
+    dflash_verify,
+    mtp_cache_positions,
+)
+
 from .speculative_verify import (
     sample_draft_from_logits,
     verify_speculative_round,
@@ -507,7 +520,11 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
                 *,
                 skip_logits: bool = False,
             ):
-                from mlx_vlm.speculative.cache_state import start_speculative_cache
+                # Upstream q4.LanguageModel.rollback_speculative_cache checks
+                # isinstance(tx, mlx_vlm.speculative.cache_state.SpeculativeCacheTransaction).
+                from mlx_vlm.speculative.cache_state import (
+                    start_speculative_cache as _upstream_start_speculative_cache,
+                )
 
                 batch, length = inputs.shape
                 mx.async_eval([entry.state for entry in cache])
@@ -523,7 +540,7 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
                 position_ids = offsets[:, None] + mx.arange(length, dtype=mx.int64)[None]
                 if self._position_ids is not None and self._position_ids.ndim == 3:
                     position_ids = mx.broadcast_to(position_ids[None], (3, batch, length))
-                transaction = start_speculative_cache(cache, length)
+                transaction = _upstream_start_speculative_cache(cache, length)
                 try:
                     captured, logits_hidden, logits = _qwen4_dflash_verify_forward(
                         self,
@@ -562,13 +579,11 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
 
 def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> list[Any]:
     """Create per-layer draft caches that preserve chronological order for causal SWA."""
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, KVCache
-
     cfg = draft.config
     explicit_window = getattr(cfg, "draft_window_size", None)
     if explicit_window is not None and int(explicit_window) > 0:
         return [
-            BufferedRotatingKVCache(
+            NativeBufferedRotatingKVCache(
                 max_size=max(1, int(explicit_window) - 1),
                 keep=0,
                 buffer_size=buffer_size,
@@ -585,14 +600,14 @@ def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> li
                     "DFlash sliding_attention layer requires sliding_window > 1."
                 )
             caches.append(
-                BufferedRotatingKVCache(
+                NativeBufferedRotatingKVCache(
                     max_size=int(window) - 1,
                     keep=0,
                     buffer_size=buffer_size,
                 )
             )
         else:
-            caches.append(KVCache())
+            caches.append(NativeKVCache())
     return caches
 
 
@@ -674,8 +689,6 @@ class DFlashPrefiller:
         cached_len: int,
         restored_drafter_layers: Optional[list[Any]] = None,
     ) -> None:
-        from mlx_vlm.models.cache import BufferedRotatingKVCache, RotatingKVCache
-
         self.draft = copy(draft)
         self.draft.reset(model)
         self.target_layer_ids = [int(i) for i in self.draft.config.target_layer_ids]
@@ -693,10 +706,19 @@ class DFlashPrefiller:
             ):
                 fixed: list[Any] = []
                 for c in restored_drafter_layers:
-                    if isinstance(c, RotatingKVCache) and not isinstance(
-                        c, BufferedRotatingKVCache
+                    if isinstance(c, NativeRotatingKVCache) and not isinstance(
+                        c, NativeBufferedRotatingKVCache
                     ):
-                        fixed.append(BufferedRotatingKVCache.from_cache(c, buffer_size=64))
+                        fixed.append(
+                            NativeBufferedRotatingKVCache.from_cache(c, buffer_size=64)
+                        )
+                    elif (
+                        type(c).__name__ == "RotatingKVCache"
+                        and not hasattr(c, "buffer_size")
+                    ):
+                        fixed.append(
+                            NativeBufferedRotatingKVCache.from_cache(c, buffer_size=64)
+                        )
                     else:
                         fixed.append(c)
                 self.draft_cache = fixed
@@ -739,8 +761,6 @@ def _dflash_layer_attend(
     cache: Any,
 ) -> mx.array:
     """Attend block queries ``x`` (1, L, H) over already-ingested chronological context + block."""
-    from mlx_vlm.models.cache import create_causal_mask
-
     attn = layer.self_attn
     batch, length, _ = x.shape
     queries = attn.q_proj(x)
@@ -990,7 +1010,6 @@ class DFlashSession:
         prefiller: DFlashPrefiller,
     ) -> None:
         from .speculative_verify import _SpeculativeSamplerRNG
-        from mlx_vlm.speculative.mtp import _mtp_cache_positions
 
         self.model = getattr(model, "language_model", model)
         self.base_draft = draft
@@ -1011,7 +1030,7 @@ class DFlashSession:
         self._use_block_verify = _env_enabled("HEYLOOK_BLOCK_VERIFY", default=True)
         self._use_conv_kernel = _env_enabled("HEYLOOK_DFLASH_CONV_KERNEL", default=True)
         self.rope_deltas = rope_deltas
-        _, positions = _mtp_cache_positions(prompt_cache, 1)
+        _, positions = mtp_cache_positions(prompt_cache, 1)
         self.position = int(positions[0])
         self.bonus = int(first_token)
         self.rng = _SpeculativeSamplerRNG(
@@ -1087,9 +1106,7 @@ class DFlashSession:
                 logits = self.model.speculative_logits_from_hidden(logits_hidden)
             return captured, logits, None, tx
 
-        from mlx_vlm.speculative.dflash import _dflash_verify
-
-        out, tx = _dflash_verify(
+        out, tx = dflash_verify(
             self.model, verify_input, self.cache, self.target_layer_ids
         )
         return list(out.hidden_states or ()), out.logits, None, tx
@@ -1143,10 +1160,6 @@ class DFlashSession:
         stop_tokens: set[int],
         thinking_budget_criteria: Any = None,
     ) -> SpeculativeStepResult:
-        from mlx_vlm.speculative.cache_state import (
-            abort_speculative_round,
-            commit_speculative_round,
-        )
         from .speculative_verify import _record_speculative_round
 
         if budget <= 0:

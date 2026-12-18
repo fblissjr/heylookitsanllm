@@ -18,6 +18,12 @@ import mlx.nn as nn
 
 from .._primitives.caches import make_qsa_kv_cache
 from .._primitives.fp8 import convert_qwen4_fp8_weights
+from .._primitives.kernels.hc_verify import (
+    build_fused_hc_down_inject,
+    qwen4_hc_exact_rows,
+    qwen4_hc_fused_exact_rows,
+)
+from .._primitives.kernels.moe_kernels import bind_native_qwen4_moe_fused
 from .._primitives.loader import (
     install_model_weights,
     load_checkpoint_config,
@@ -28,9 +34,12 @@ from .._primitives.mtp import AutoregressiveMTPDraftModel
 from .._primitives.protocol import BaseModelConfig, config_kwargs
 from .config import Qwen4TextConfig
 from .language import (
+    _FORWARD,
+    Qwen4BatchInvariantForward,
     Qwen4DecoderLayer,
     Qwen4GatedResidual,
     Qwen4RMSNorm,
+    _qwen4_hyper_pointwise,
     create_qwen4_attention_mask,
 )
 
@@ -197,22 +206,14 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
 
     def bind_runtime_optimizations(self) -> bool:
         """Prebuild fused MoE plans and load-time-verified fused HC down+inject on the MTP layer."""
-        from heylook_llm.providers.common.qwen3_5_runtime import (
-            _build_fused_hc_down_inject,
-            _qwen4_hc_exact_rows,
-            _qwen4_hc_fused_exact_rows,
-        )
-        from heylook_llm.providers.common.qwen4_moe_kernels import bind_qwen4_moe_fused
-        from .language import Qwen4BatchInvariantForward, _FORWARD
-
-        bound = bool(not self.args.is_dense and bind_qwen4_moe_fused(self))
+        bound = bool(not self.args.is_dense and bind_native_qwen4_moe_fused(self))
         hc_modules = [
             mod
             for layer in self.layers
             for mod in (layer.attn_hyper_connection, layer.mlp_hyper_connection)
         ]
         hc_modules.append(self.hyper_connection_mixer)
-        rows, dtype = _qwen4_hc_exact_rows(
+        rows, dtype = qwen4_hc_exact_rows(
             _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, hc_modules
         )
         for mod in hc_modules:
@@ -221,11 +222,14 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         pairs = [
             (m, f)
             for m in hc_modules
-            if (f := _build_fused_hc_down_inject(m)) is not None
+            if (f := build_fused_hc_down_inject(m)) is not None
         ]
         if pairs:
-            frows, fdtype = _qwen4_hc_fused_exact_rows(
-                _FORWARD, Qwen4BatchInvariantForward._hyper_connection_exact, pairs
+            frows, fdtype = qwen4_hc_fused_exact_rows(
+                _FORWARD,
+                Qwen4BatchInvariantForward._hyper_connection_exact,
+                pairs,
+                hyper_pointwise_fn=_qwen4_hyper_pointwise,
             )
             for mod, fused in pairs:
                 mod._heylook_hc_fused = fused if frows >= 1 else None

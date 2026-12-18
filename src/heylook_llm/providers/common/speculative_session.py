@@ -21,6 +21,19 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from heylook_llm.models._primitives.speculative_ops import (
+    dflash_block_total,
+    mtp_cache_positions,
+    mtp_draft_hidden,
+    mtp_draft_kwargs,
+    mtp_draft_position,
+    mtp_logits_from_hidden,
+    mtp_next_block_size,
+    mtp_verify_target,
+    release_shared_kv,
+    slice_shared_kv_after_reject,
+)
+
 from .speculative_verify import (
     sample_draft_from_logits,
     verify_speculative_round,
@@ -274,14 +287,7 @@ class SpeculativeSession:
         gen_history: Optional[list[int]] = None,
         prefiller: Optional[StatefulDrafterPrefiller] = None,
     ) -> None:
-        from . import mlx_vlm_adapter
         from .speculative_verify import _SpeculativeSamplerRNG
-
-        _mtp = mlx_vlm_adapter.mtp_module()
-        _dflash_block_total = mlx_vlm_adapter.dflash_block_total
-        _mtp_cache_positions = _mtp._mtp_cache_positions
-        _mtp_draft_hidden = _mtp._mtp_draft_hidden
-        _mtp_draft_kwargs = _mtp._mtp_draft_kwargs
 
         self.model = getattr(model, "language_model", model)
         self.base_draft = draft
@@ -297,14 +303,14 @@ class SpeculativeSession:
             else _SessionSamplerProxy(sampler, greedy=self.greedy)
         )
         self.positioned = callable(getattr(sampler, "sample_target", None))
-        self.block_size = _dflash_block_total(draft, block_size)
+        self.block_size = dflash_block_total(draft, block_size)
         self.configured_block_size = int(
             getattr(getattr(draft, "config", None), "block_size", self.block_size)
             or self.block_size
         )
         self._use_block_verify = _env_enabled("HEYLOOK_BLOCK_VERIFY", default=True)
         self.rope_deltas = rope_deltas
-        _, positions = _mtp_cache_positions(prompt_cache, 1)
+        _, positions = mtp_cache_positions(prompt_cache, 1)
         self.position = int(positions[0])
         self.bonus = int(first_token)
 
@@ -337,14 +343,14 @@ class SpeculativeSession:
                     self.bonus,
                     self.proxy_sampler,
                     self.dtype,
-                    **_mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler),
+                    **mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler),
                 )
             self.last_committed_hidden = (
                 hidden[:, -1:] if hidden is not None else None
             )
 
         self.hidden = (
-            _mtp_draft_hidden(self.model, hidden[:, -1:])
+            mtp_draft_hidden(self.model, hidden[:, -1:])
             if hidden is not None
             else None
         )
@@ -357,14 +363,9 @@ class SpeculativeSession:
         self._bind_shared(init_shared or {})
 
     def _bind_shared(self, shared: dict, *, rejected: int = 0) -> None:
-        from . import mlx_vlm_adapter
         from .gemma4_runtime import slice_gemma4_maskless_swa
 
-        _mtp = mlx_vlm_adapter.mtp_module()
-        _mtp_draft_position = _mtp._mtp_draft_position
-        _slice_shared_kv_after_reject = _mtp._slice_shared_kv_after_reject
-
-        sliced = _slice_shared_kv_after_reject(shared, rejected) if shared else {}
+        sliced = slice_shared_kv_after_reject(shared, rejected) if shared else {}
         if sliced and "sliding_attention" in sliced:
             text_cfg = getattr(getattr(self.draft, "config", None), "text_config", None)
             window = getattr(text_cfg, "sliding_window", None)
@@ -375,7 +376,7 @@ class SpeculativeSession:
         self.draft.set_shared_kv(
             sliced,
             kv_offset=self.position,
-            position=_mtp_draft_position(self.position),
+            position=mtp_draft_position(self.position),
             kv_valid_len=self.position,
             left_padding=None,
         )
@@ -388,11 +389,8 @@ class SpeculativeSession:
         budget: int,
         base_position: int,
     ) -> tuple[int, list[int]]:
-        from . import mlx_vlm_adapter
         from .mlx_stream import generation_stream
         from .speculative_verify import _speculative_walk
-
-        _mtp_logits_from_hidden = mlx_vlm_adapter.mtp_module()._mtp_logits_from_hidden
 
         n_draft = int(proposals.shape[1])
         total_t = n_draft + 1
@@ -406,7 +404,7 @@ class SpeculativeSession:
             return _speculative_walk(proposals, verify.target_tokens, budget)
 
         with mx.stream(generation_stream):
-            logits = _mtp_logits_from_hidden(
+            logits = mtp_logits_from_hidden(
                 self.model, verify.hidden[:, :total_t, :]
             )
             if logits.ndim == 3 and logits.shape[0] == 1:
@@ -435,20 +433,12 @@ class SpeculativeSession:
         stop_tokens: set[int],
         thinking_budget_criteria: Any = None,
     ) -> SpeculativeStepResult:
-        from . import mlx_vlm_adapter
         from .speculative_verify import _record_speculative_round
-
-        _mtp = mlx_vlm_adapter.mtp_module()
-        _mtp_draft_hidden = _mtp._mtp_draft_hidden
-        _mtp_draft_kwargs = _mtp._mtp_draft_kwargs
-        _mtp_next_block_size = _mtp._mtp_next_block_size
-        _mtp_verify_target = _mtp._mtp_verify_target
-        _release_shared_kv = _mtp._release_shared_kv
 
         if budget <= 0:
             raise ValueError("SpeculativeSession.step requires positive token budget")
 
-        block_size = _mtp_next_block_size(
+        block_size = mtp_next_block_size(
             self.draft, self.block_size, self.configured_block_size, budget + 1
         )
         if self.rope_deltas is not None:
@@ -456,7 +446,7 @@ class SpeculativeSession:
             self.model._position_ids = None
 
         verify = None
-        draft_kw = _mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler)
+        draft_kw = mtp_draft_kwargs(self.draft, self.greedy, self.proxy_sampler)
         try:
             prev_bonus = int(self.bonus)
             if block_size <= 1:
@@ -470,7 +460,7 @@ class SpeculativeSession:
                     self.draft._seed_token = None
                 if hasattr(self.draft, "_seed_hidden"):
                     self.draft._seed_hidden = None
-                _release_shared_kv(self.draft)
+                release_shared_kv(self.draft)
                 verify_input = mx.array([[prev_bonus]], dtype=self.dtype)
             else:
                 proposals = self.rng.draft_tokens(
@@ -484,11 +474,11 @@ class SpeculativeSession:
                     **draft_kw,
                 )
                 q_probs = self.proxy_sampler.pop_pending_draft(proposals)
-                _release_shared_kv(self.draft)
+                release_shared_kv(self.draft)
                 verify_input = mx.concatenate(
                     [mx.array([[prev_bonus]], dtype=self.dtype), proposals], axis=1
                 )
-            verify = _mtp_verify_target(
+            verify = mtp_verify_target(
                 self.model,
                 verify_input,
                 self.cache,
@@ -553,7 +543,7 @@ class SpeculativeSession:
             raise
 
         self.last_committed_hidden = verify.hidden[:, commit_accepted : commit_accepted + 1]
-        self.hidden = _mtp_draft_hidden(self.model, self.last_committed_hidden)
+        self.hidden = mtp_draft_hidden(self.model, self.last_committed_hidden)
         self.bonus = int(round_tokens[-1]) if round_tokens else prev_bonus
         self.position += commit_accepted + 1
         if finish_reason is None:
@@ -565,7 +555,7 @@ class SpeculativeSession:
                     rejected=max(0, block_size - commit_accepted - 1),
                 )
         else:
-            _release_shared_kv(self.draft)
+            release_shared_kv(self.draft)
 
         _record_speculative_round(self.draft, commit_accepted, block_size - 1)
         _record_speculative_round(self.base_draft, commit_accepted, block_size - 1)

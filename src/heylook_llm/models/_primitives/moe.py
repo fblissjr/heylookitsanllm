@@ -227,22 +227,18 @@ class SwitchLinear(nn.Module):
     def to_quantized(
         self, group_size: int = 64, bits: int = 4, mode: str = "affine"
     ) -> QuantizedSwitchLinear:
-        num_experts, output_dims, input_dims = self.weight.shape
-        ql = QuantizedSwitchLinear(
-            input_dims,
-            output_dims,
-            num_experts,
-            False,
-            group_size,
-            bits,
-            mode=mode,
-        )
+        ql = QuantizedSwitchLinear.__new__(QuantizedSwitchLinear)
+        nn.Module.__init__(ql)
         ql.weight, ql.scales, *biases = mx.quantize(
             self.weight, group_size, bits, mode=mode
         )
         ql.biases = biases[0] if biases else None
         if "bias" in self:
             ql.bias = self.bias
+        ql.group_size = group_size
+        ql.bits = bits
+        ql.mode = mode
+        ql.freeze()
         return ql
 
 
@@ -256,6 +252,7 @@ class SwitchGLU(nn.Module):
         num_experts: int,
         activation: Any = None,
         bias: bool = False,
+        exact_tokenwise: bool = True,
     ) -> None:
         super().__init__()
         self.gate_proj = SwitchLinear(input_dims, hidden_dims, num_experts, bias=bias)
@@ -263,6 +260,7 @@ class SwitchGLU(nn.Module):
         self.down_proj = SwitchLinear(hidden_dims, input_dims, num_experts, bias=bias)
         self.activation = SwiGLU() if activation is None else activation
         self.num_experts = num_experts
+        self.tokenwise_decode = bool(exact_tokenwise)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         if (

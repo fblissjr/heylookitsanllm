@@ -4,19 +4,16 @@ from __future__ import annotations
 
 from enum import Enum
 from functools import lru_cache
-import os
 from typing import Any, Callable, Optional
 
 import mlx.core as mx
 
-from heylook_llm.providers.common import mlx_vlm_adapter
+from .._primitives.attention import scaled_dot_product_attention
+from .._primitives.capabilities import env_enabled
 
 
 def _qsa_sparse_enabled() -> bool:
-    raw = os.environ.get("HEYLOOK_QWEN4_QSA_SPARSE")
-    if raw is None:
-        return True
-    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
+    return env_enabled("HEYLOOK_QWEN4_QSA_SPARSE", True)
 
 
 class QSAExecutionPlan(str, Enum):
@@ -379,7 +376,7 @@ def dispatch_qsa_attention(
         )
     if mask is None:
         mask = mask_factory()
-    return mlx_vlm_adapter.scaled_dot_product_attention(
+    return scaled_dot_product_attention(
         queries,
         keys,
         values,

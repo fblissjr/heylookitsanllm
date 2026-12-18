@@ -30,13 +30,42 @@ hashes on CPU and replaces per-shard scatter-adds with direct concatenation.
 """
 
 from bisect import bisect_right
-from dataclasses import dataclass
-from functools import lru_cache, wraps
+from functools import wraps
 import inspect
 import logging
-import os
 from types import SimpleNamespace
 from typing import Any, Optional
+
+from heylook_llm.models._primitives.capabilities import (
+    env_enabled as _qwen4_env_enabled,
+    native_gdn_caps as _native_gdn_caps,
+    native_gdn_enabled,
+    reset_native_gdn_caps_cache as _reset_native_gdn_caps_cache,  # noqa: F401
+)
+from heylook_llm.models._primitives.gated_delta import (
+    run_native_gdn as _primitives_run_native_gdn,
+)
+from heylook_llm.models._primitives.kernels.hc_verify import (
+    FusedHCDownInject as _FusedHCDownInject,
+    QWEN4_HC_DTYPE_ATTR,
+    QWEN4_HC_FUSED_ATTR,
+    QWEN4_HC_FUSED_DTYPE_ATTR,
+    QWEN4_HC_FUSED_ROWS_ATTR,
+    QWEN4_HC_PROJECTIONS,  # noqa: F401
+    QWEN4_HC_ROWS_ATTR,
+    QWEN4_SDPA_DTYPE_ATTR,
+    QWEN4_SDPA_ROWS_ATTR,
+    _PLAIN_PROJECTIONS,
+    _PlainProjections,  # noqa: F401
+    build_fused_hc_down_inject as _build_fused_hc_down_inject,
+    qwen4_dense_sdpa_exact_rows as _qwen4_dense_sdpa_exact_rows,
+    qwen4_hc_exact_rows as _qwen4_hc_exact_rows,
+    qwen4_hc_fused_exact_rows as _primitives_hc_fused_exact_rows,
+    qwen4_hc_modules as _qwen4_hc_modules,
+    qwen4_hc_split_gates as _qwen4_hc_split_gates,  # noqa: F401
+    qwen4_qsa_attentions as _qwen4_qsa_attentions,
+    run_qwen4_hc_fused as _primitives_run_qwen4_hc_fused,
+)
 
 from .gemma4_runtime import (
     MAX_VERIFY_T,
@@ -52,19 +81,7 @@ _PATCH_LOGITS = "heylook#qwen3_5-logits"
 _PATCH_ARGMAX = "heylook#qwen3_5-argmax"
 PATCH_QWEN4_HC_VERIFY = "heylook#qwen4-hc-verify"
 QWEN4_HC_PARAMS = ("self", "module", "hidden_states")
-# The projections of one hyper-connection module; the output mixer has no
-# ``block_inject_weight``.
-QWEN4_HC_PROJECTIONS = (
-    "input_mix_weight_down",
-    "input_mix_weight_up",
-    "block_inject_weight",
-)
-QWEN4_HC_ROWS_ATTR = "_heylook_hc_plain_rows"
-QWEN4_HC_DTYPE_ATTR = "_heylook_hc_plain_dtype"
 PATCH_QWEN4_HC_FUSED = "heylook#qwen4-hc-fused-down-inject"
-QWEN4_HC_FUSED_ATTR = "_heylook_hc_fused"
-QWEN4_HC_FUSED_ROWS_ATTR = "_heylook_hc_fused_rows"
-QWEN4_HC_FUSED_DTYPE_ATTR = "_heylook_hc_fused_dtype"
 PATCH_QWEN4_QSA_TRIM = "heylook#qwen4-qsa-trim"
 PATCH_QWEN4_QSA_SINGLE_ROPE = "heylook#qwen4-qsa-single-rope"
 PATCH_QWEN4_QSA_SELECT_FAST = "heylook#qwen4-qsa-select-fast"
@@ -72,8 +89,6 @@ PATCH_QWEN4_MTP_INDEX_SHARE = "heylook#qwen4-mtp-index-share"
 PATCH_QWEN4_DENSE_VERIFY_SDPA = "heylook#qwen4-dense-verify-sdpa"
 PATCH_QWEN4_PLE_FAST = "heylook#qwen4-ple-fast"
 PATCH_NATIVE_GDN = "heylook#native-gated-delta"
-QWEN4_SDPA_ROWS_ATTR = "_heylook_qsa_sdpa_rows"
-QWEN4_SDPA_DTYPE_ATTR = "_heylook_qsa_sdpa_dtype"
 QWEN4_ATTN_PARAMS = (
     "self",
     "attention",
@@ -746,19 +761,6 @@ def bind_qwen3_5_vision(model) -> bool:
     return True
 
 
-class _PlainProjections:
-    """Stands in for upstream's verifier as ``self`` inside its own
-    ``_hyper_connection``, so that body runs unchanged with every projection
-    on the layer's own call (MLX's quantized matmul)."""
-
-    @staticmethod
-    def _linear(linear, x):
-        return linear(x)
-
-
-_PLAIN_PROJECTIONS = _PlainProjections()
-
-
 def _qwen4_verifier():
     """Upstream's Qwen4 forward instance and its class, or ``(None, None)``."""
     try:
@@ -839,88 +841,6 @@ def install_qwen4_hc_plain_verify() -> bool:
     return True
 
 
-def _qwen4_hc_modules(lm) -> list:
-    inner = getattr(lm, "model", None)
-    modules = []
-    for layer in getattr(inner, "layers", None) or ():
-        for name in ("attn_hyper_connection", "mlp_hyper_connection"):
-            module = getattr(layer, name, None)
-            if module is not None:
-                modules.append(module)
-    mixer = getattr(inner, "hyper_connection_mixer", None)
-    if mixer is not None:
-        modules.append(mixer)
-    return modules
-
-
-def _qwen4_hc_exact_rows(verifier, upstream, modules, max_rows: int = MAX_VERIFY_T):
-    """``(rows, dtype)``: the widest verify, up to ``max_rows``, at which the
-    plain path gives every module the same bits as upstream's single-row path,
-    and the activation dtype that was checked. ``(0, None)`` when none.
-
-    Which Metal kernel MLX's quantized matmul picks depends on the row count,
-    the layer's shape and bit width, and the GPU generation, so "row-exact" is
-    a property of this checkpoint on this MLX build and machine, not of the
-    architecture. It is therefore measured, on every module: each row of a
-    random input through upstream's own single-token path (what sequential
-    decode computes) against the same rows together through the plain path.
-    A kernel that mixes rows differs on random data. The input is in the
-    activation dtype, read off the module's norm weight: a quantized layer's
-    ``scales`` are integers in the fp modes. Anything unexpected, including an
-    upstream body that needs more of ``self`` than ``_linear``, reads as 0 and
-    leaves upstream's dispatch in place.
-    """
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    def outputs(result):
-        return result if isinstance(result, tuple) else (result,)
-
-    dtype = None
-    try:
-        per_width = {rows: [] for rows in range(MIN_VERIFY_T, max_rows + 1)}
-        for index, module in enumerate(modules):
-            projections = [
-                module[name] for name in QWEN4_HC_PROJECTIONS if name in module
-            ]
-            if not projections or not all(
-                isinstance(p, nn.QuantizedLinear) for p in projections
-            ):
-                return 0, None
-            module_dtype = module.hc_norm.weight.dtype
-            # ``Dtype == None`` raises in MLX, so no membership test here.
-            if not mx.issubdtype(module_dtype, mx.floating) or (
-                dtype is not None and dtype != module_dtype
-            ):
-                return 0, None
-            dtype = module_dtype
-            dims = int(module.hc_count) * int(module.hidden_size)
-            # A private key: the global generator belongs to sampling.
-            hidden = mx.random.normal(
-                (1, max_rows, dims), key=mx.random.key(0x51E4 + index)
-            ).astype(dtype)
-            single = [
-                outputs(upstream(verifier, module, hidden[:, i : i + 1]))
-                for i in range(max_rows)
-            ]
-            for rows, checks in per_width.items():
-                together = outputs(upstream(_PLAIN_PROJECTIONS, module, hidden[:, :rows]))
-                for slot, got in enumerate(together):
-                    want = mx.concatenate([single[i][slot] for i in range(rows)], axis=1)
-                    checks.append(mx.array_equal(got, want))
-        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
-        mx.eval(list(verdicts.values()))
-    except Exception as exc:  # noqa: BLE001 - any surprise means "not proven"
-        logging.info("%s not bound: row check raised %r", PATCH_QWEN4_HC_VERIFY, exc)
-        return 0, None
-    exact = 0
-    for rows in sorted(verdicts):
-        if not bool(verdicts[rows].item()):
-            break
-        exact = rows
-    return exact, (dtype if exact else None)
-
-
 def bind_qwen4_hc_verify(lm) -> bool:
     """Keep a Qwen4 model's hyper-connection projections on MLX's quantized
     matmul during a multi-position verify, where that is bit-identical to
@@ -963,147 +883,40 @@ def bind_qwen4_hc_verify(lm) -> bool:
     return True
 
 
-@dataclass(slots=True)
-class _FusedHCDownInject:
-    """Non-Module container holding concatenated ``input_mix_weight_down`` +
-    ``block_inject_weight`` quantized tensors (hidden from ``nn.Module.parameters``)."""
-
-    weight: Any
-    scales: Any
-    biases: Any
-    group_size: int
-    bits: int
-    mode: str
-    down_out: int
-
-
-@lru_cache(maxsize=None)
-def _qwen4_hc_split_gates(hc_count: int, down_out: int):
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    @mx.compile
-    def split_gates(raw):
-        return (
-            nn.silu(raw[..., :down_out] / hc_count),
-            2 * mx.sigmoid(raw[..., down_out:] / hc_count),
-        )
-
-    return split_gates
-
-
-def _run_qwen4_hc_fused(verifier_self, module, hidden_states, fused: _FusedHCDownInject, plain_rows: int):
-    import mlx.core as mx
+def _run_qwen4_hc_fused(
+    verifier_self,
+    module,
+    hidden_states,
+    fused: _FusedHCDownInject,
+    plain_rows: int,
+):
     from mlx_vlm.models.qwen4_exp.language import _qwen4_hyper_pointwise
 
-    normed = module.hc_norm(hidden_states)
-    raw = mx.quantized_matmul(
-        normed,
-        fused.weight,
-        scales=fused.scales,
-        biases=fused.biases,
-        transpose=True,
-        group_size=fused.group_size,
-        bits=fused.bits,
-        mode=fused.mode,
-    )
-    mix, injection = _qwen4_hc_split_gates(int(module.hc_count), fused.down_out)(raw)
-    t_len = int(hidden_states.shape[1])
-    if t_len == 1 or (plain_rows and t_len <= plain_rows):
-        up_proj = module.input_mix_weight_up(mix)
-    else:
-        up_proj = verifier_self._linear(module.input_mix_weight_up, mix)
-    _, mix_streams, _ = _qwen4_hyper_pointwise(int(module.hc_count), int(module.hidden_size))
-    mixed = mix_streams(up_proj, normed)
-    return mixed, hidden_states, injection
-
-
-def _build_fused_hc_down_inject(module) -> Optional[_FusedHCDownInject]:
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    if "input_mix_weight_down" not in module or "block_inject_weight" not in module:
-        return None
-    down = module["input_mix_weight_down"]
-    inj = module["block_inject_weight"]
-    if not (isinstance(down, nn.QuantizedLinear) and isinstance(inj, nn.QuantizedLinear)):
-        return None
-    if _has_additive_bias(down) or _has_additive_bias(inj):
-        return None
-    if (
-        int(down.bits) != int(inj.bits)
-        or int(down.group_size) != int(inj.group_size)
-        or str(getattr(down, "mode", "affine")) != str(getattr(inj, "mode", "affine"))
-        or down.weight.shape[1] != inj.weight.shape[1]
-        or down.scales.shape[1] != inj.scales.shape[1]
-    ):
-        return None
-    down_b = getattr(down, "biases", None)
-    inj_b = getattr(inj, "biases", None)
-    if (down_b is None) != (inj_b is None):
-        return None
-    weight = mx.concatenate([down.weight, inj.weight], axis=0)
-    scales = mx.concatenate([down.scales, inj.scales], axis=0)
-    biases = mx.concatenate([down_b, inj_b], axis=0) if down_b is not None else None
-    mx.eval(weight, scales, *( [biases] if biases is not None else () ))
-    return _FusedHCDownInject(
-        weight=weight,
-        scales=scales,
-        biases=biases,
-        group_size=int(down.group_size),
-        bits=int(down.bits),
-        mode=str(getattr(down, "mode", "affine")),
-        down_out=int(down.weight.shape[0]),
+    return _primitives_run_qwen4_hc_fused(
+        verifier_self,
+        module,
+        hidden_states,
+        fused,
+        plain_rows,
+        hyper_pointwise_fn=_qwen4_hyper_pointwise,
     )
 
 
-def _qwen4_hc_fused_exact_rows(verifier, upstream, pairs: list[tuple[Any, _FusedHCDownInject]], max_rows: int = MAX_VERIFY_T):
-    """Measure widest ``T`` in ``1..max_rows`` where fused ``down+inject`` is bit-identical
-    to upstream's single-token ``_hyper_connection`` across every candidate module."""
-    import mlx.core as mx
+def _qwen4_hc_fused_exact_rows(
+    verifier,
+    upstream,
+    pairs: list[tuple[Any, _FusedHCDownInject]],
+    max_rows: int = MAX_VERIFY_T,
+):
+    from mlx_vlm.models.qwen4_exp.language import _qwen4_hyper_pointwise
 
-    dtype = None
-    try:
-        per_width = {rows: [] for rows in range(1, max_rows + 1)}
-        for index, (module, fused) in enumerate(pairs):
-            module_dtype = module.hc_norm.weight.dtype
-            if not mx.issubdtype(module_dtype, mx.floating) or (
-                dtype is not None and dtype != module_dtype
-            ):
-                return 0, None
-            dtype = module_dtype
-            dims = int(module.hc_count) * int(module.hidden_size)
-            hidden = mx.random.normal(
-                (1, max_rows, dims), key=mx.random.key(0x62F1 + index)
-            ).astype(dtype)
-            single = [
-                upstream(verifier, module, hidden[:, i : i + 1])
-                for i in range(max_rows)
-            ]
-            plain_rows = getattr(module, QWEN4_HC_ROWS_ATTR, 0)
-            for rows, checks in per_width.items():
-                together = _run_qwen4_hc_fused(
-                    verifier,
-                    module,
-                    hidden[:, :rows],
-                    fused,
-                    plain_rows if plain_rows else 0,
-                )
-                for slot, got in enumerate(together):
-                    want = mx.concatenate([single[i][slot] for i in range(rows)], axis=1)
-                    checks.append(mx.array_equal(got, want))
-        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
-        mx.eval(list(verdicts.values()))
-    except Exception as exc:  # noqa: BLE001
-        logging.info("%s not bound: fused check raised %r", PATCH_QWEN4_HC_FUSED, exc)
-        return 0, None
-
-    exact = 0
-    for rows in sorted(verdicts):
-        if not bool(verdicts[rows].item()):
-            break
-        exact = rows
-    return exact, (dtype if exact else None)
+    return _primitives_hc_fused_exact_rows(
+        verifier,
+        upstream,
+        pairs,
+        max_rows=max_rows,
+        hyper_pointwise_fn=_qwen4_hyper_pointwise,
+    )
 
 
 def bind_qwen4_hc_fused_down_inject(lm) -> bool:
@@ -1250,18 +1063,6 @@ def install_qwen4_qsa_single_rope() -> bool:
     return True
 
 
-def _qwen4_qsa_attentions(lm) -> list:
-    inner = getattr(lm, "model", None)
-    attentions = []
-    for layer in getattr(inner, "layers", None) or ():
-        if getattr(layer, "is_linear", False):
-            continue
-        attn = getattr(layer, "self_attn", None)
-        if attn is not None:
-            attentions.append(attn)
-    return attentions
-
-
 def install_qwen4_dense_verify_sdpa() -> bool:
     """Wrap ``Qwen4ExpBatchInvariantForward._attention`` (not the Qwen 3.5 base)
     so single-row dense verify widths ``2 < T <= rows`` use one causal-bool-masked
@@ -1361,108 +1162,6 @@ def install_qwen4_dense_verify_sdpa() -> bool:
     _attention._heylook_upstream = upstream
     cls._attention = _attention
     return True
-
-
-def _qwen4_dense_sdpa_exact_rows(attentions, max_rows: int = MAX_VERIFY_T):
-    """``(rows, dtype)``: widest verify width ``3..max_rows`` where one
-    causal-bool-masked SDPA call matches sequential 1-token SDPA bit for bit.
-    Returns ``(0, None)`` when width 3 fails or any check raises.
-    """
-    import mlx.core as mx
-
-    try:
-        from mlx_vlm.models.base import scaled_dot_product_attention
-    except ImportError:
-        return 0, None
-
-    if max_rows < 3 or not attentions:
-        return 0, None
-
-    dtype = None
-    configs = set()
-    try:
-        for attn in attentions:
-            mod_dtype = attn.q_norm.weight.dtype
-            if not mx.issubdtype(mod_dtype, mx.floating) or (
-                dtype is not None and dtype != mod_dtype
-            ):
-                return 0, None
-            dtype = mod_dtype
-            n_heads = getattr(attn, "num_attention_heads", None)
-            if n_heads is None:
-                n_heads = attn.num_heads
-            configs.add(
-                (
-                    int(n_heads),
-                    int(attn.num_key_value_heads),
-                    int(attn.head_dim),
-                    float(attn.scale),
-                )
-            )
-
-        per_width = {rows: [] for rows in range(3, max_rows + 1)}
-        for cfg_idx, (n_heads, n_kv_heads, head_dim, scale) in enumerate(sorted(configs)):
-            for p_idx, prefix in enumerate((32, 256)):
-                seed = 0x6A09 + cfg_idx * 17 + p_idx * 3
-                q = mx.random.normal(
-                    (1, n_heads, max_rows, head_dim), key=mx.random.key(seed)
-                ).astype(dtype)
-                k = mx.random.normal(
-                    (1, n_kv_heads, prefix + max_rows, head_dim),
-                    key=mx.random.key(seed + 1),
-                ).astype(dtype)
-                v = mx.random.normal(
-                    (1, n_kv_heads, prefix + max_rows, head_dim),
-                    key=mx.random.key(seed + 2),
-                ).astype(dtype)
-                single = [
-                    scaled_dot_product_attention(
-                        q[:, :, i : i + 1, :],
-                        k[:, :, : prefix + i + 1, :],
-                        v[:, :, : prefix + i + 1, :],
-                        cache=None,
-                        scale=scale,
-                        mask=None,
-                    )
-                    for i in range(max_rows)
-                ]
-                for rows, checks in per_width.items():
-                    key_len = prefix + rows
-                    causal_mask = (
-                        mx.arange(key_len)[None, None, None, :]
-                        < (prefix + mx.arange(rows) + 1)[None, None, :, None]
-                    )
-                    got = scaled_dot_product_attention(
-                        q[:, :, :rows, :],
-                        k[:, :, :key_len, :],
-                        v[:, :, :key_len, :],
-                        cache=None,
-                        scale=scale,
-                        mask=causal_mask,
-                    )
-                    want = mx.concatenate(single[:rows], axis=2)
-                    checks.append(mx.array_equal(got, want))
-
-        verdicts = {rows: mx.all(mx.stack(checks)) for rows, checks in per_width.items()}
-        mx.eval(list(verdicts.values()))
-    except Exception as exc:  # noqa: BLE001 - any surprise means "not proven"
-        logging.info(
-            "%s not bound: SDPA check raised %r", PATCH_QWEN4_DENSE_VERIFY_SDPA, exc
-        )
-        return 0, None
-
-    exact = 0
-    for rows in sorted(verdicts):
-        if not bool(verdicts[rows].item()):
-            break
-        exact = rows
-    if exact < 3:
-        logging.info(
-            "%s not bound: batched dense verify SDPA is not bit-identical on this build",
-            PATCH_QWEN4_DENSE_VERIFY_SDPA,
-        )
-        return 0, None
-    return exact, dtype
 
 
 def bind_qwen4_dense_verify_sdpa(lm) -> bool:
@@ -1638,13 +1337,6 @@ def install_qwen4_ple_fast_path() -> bool:
     return True
 
 
-def _qwen4_env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "off", "false", "no")
-
-
 def install_qwen4_qsa_select_fast() -> bool:
     """Skip wasted QSA scoring/mask-building on short contexts (``<= block_topk``
     complete blocks) for multi-row prefill and verify (``seq_len >= 1``), and
@@ -1807,70 +1499,6 @@ def install_qwen4_mtp_index_share() -> bool:
     return True
 
 
-_NATIVE_GDN_CAPS: Optional[tuple[bool, bool, bool]] = None
-
-
-def native_gdn_enabled() -> bool:
-    """True unless ``HEYLOOK_NATIVE_GDN`` is explicitly turned off."""
-    return _qwen4_env_enabled("HEYLOOK_NATIVE_GDN", default=True)
-
-
-def _reset_native_gdn_caps_cache() -> None:
-    global _NATIVE_GDN_CAPS
-    _NATIVE_GDN_CAPS = None
-
-
-def _native_gdn_caps() -> tuple[bool, bool, bool]:
-    """Return ``(available, supports_mask, supports_intermediate_states)`` for ``mx.fast.gated_delta_update``."""
-    global _NATIVE_GDN_CAPS
-    if _NATIVE_GDN_CAPS is not None:
-        return _NATIVE_GDN_CAPS
-    try:
-        import mlx.core as mx
-    except Exception:
-        _NATIVE_GDN_CAPS = (False, False, False)
-        return _NATIVE_GDN_CAPS
-
-    fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
-    if not callable(fn) or not mx.metal.is_available():
-        _NATIVE_GDN_CAPS = (False, False, False)
-        return _NATIVE_GDN_CAPS
-
-    q = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
-    k = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
-    v = mx.zeros((1, 2, 1, 32), dtype=mx.float32)
-    g = mx.ones((1, 2, 1), dtype=mx.float32)
-    beta = mx.zeros((1, 2, 1), dtype=mx.float32)
-    h0 = mx.zeros((1, 1, 32, 32), dtype=mx.float32)
-
-    try:
-        out, st = fn(q, k, v, g, beta, initial_state=h0)
-        mx.eval(out, st)
-    except Exception:
-        _NATIVE_GDN_CAPS = (False, False, False)
-        return _NATIVE_GDN_CAPS
-
-    supports_mask = False
-    try:
-        m = mx.ones((1, 2), dtype=mx.bool_)
-        out_m, st_m = fn(q, k, v, g, beta, initial_state=h0, mask=m)
-        mx.eval(out_m, st_m)
-        supports_mask = True
-    except Exception:
-        supports_mask = False
-
-    supports_inter = False
-    try:
-        out_i, st_i = fn(q, k, v, g, beta, initial_state=h0, intermediate_states=True)
-        mx.eval(out_i, st_i)
-        supports_inter = tuple(st_i.shape) == (2, 1, 1, 32, 32)
-    except Exception:
-        supports_inter = False
-
-    _NATIVE_GDN_CAPS = (True, supports_mask, supports_inter)
-    return _NATIVE_GDN_CAPS
-
-
 def _run_native_gdn(
     q,
     k,
@@ -1881,59 +1509,19 @@ def _run_native_gdn(
     mask=None,
     state_steps: Optional[int] = None,
 ):
-    """Run ``mx.fast.gated_delta_update`` when available, or return ``None`` to fall back."""
-    if not native_gdn_enabled():
-        return None
-    try:
-        import mlx.core as mx
-    except Exception:
-        return None
-    if mx.default_device() != mx.gpu:
-        return None
-    fn = getattr(getattr(mx, "fast", None), "gated_delta_update", None)
-    if not callable(fn):
-        return None
-
-    avail, has_mask, has_inter = _native_gdn_caps()
-    if not avail:
-        return None
-    if mask is not None and not has_mask:
-        return None
-    if state_steps is not None and state_steps > 0 and not has_inter:
-        return None
-
-    state_dtype = state.dtype if state is not None else mx.float32
-    try:
-        if state_steps is None:
-            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
-            if new_state.dtype != state_dtype:
-                new_state = new_state.astype(state_dtype)
-            return y, new_state
-        if state_steps == 0:
-            y, new_state = fn(q, k, v, g, beta, initial_state=state, mask=mask)
-            if new_state.dtype != state_dtype:
-                new_state = new_state.astype(state_dtype)
-            empty = mx.zeros((q.shape[0], 0, *new_state.shape[1:]), dtype=state_dtype)
-            return y, new_state, empty
-        y, all_states = fn(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            initial_state=state,
-            mask=mask,
-            intermediate_states=True,
-        )
-        final_state = all_states[-1]
-        stacked = mx.swapaxes(all_states[:state_steps], 0, 1)
-        if final_state.dtype != state_dtype:
-            final_state = final_state.astype(state_dtype)
-        if stacked.dtype != state_dtype:
-            stacked = stacked.astype(state_dtype)
-        return y, final_state, stacked
-    except (TypeError, ValueError, RuntimeError):
-        return None
+    """Run ``mx.fast.gated_delta_update`` via canonical ``_primitives.gated_delta``."""
+    return _primitives_run_native_gdn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        mask=mask,
+        state_steps=state_steps,
+        caps=_native_gdn_caps(),
+        enabled=native_gdn_enabled(),
+    )
 
 
 def install_native_gated_delta() -> bool:

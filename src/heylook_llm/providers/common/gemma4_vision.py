@@ -3,45 +3,12 @@
 import inspect
 import logging
 
+from heylook_llm.models._primitives.capabilities import mlx_sdpa_supports_window_size
+
 VISUAL_PATCH_KEYS = (
     ("pixel_values", "image_position_ids"),
     ("pixel_values_videos", "video_position_ids"),
 )
-
-_SDPA_WINDOW_SUPPORT_CACHE: tuple[int, bool] | None = None
-
-
-def mlx_sdpa_supports_window_size() -> bool:
-    """True when the loaded MLX build accepts ``window_size`` on SDPA."""
-    global _SDPA_WINDOW_SUPPORT_CACHE
-    import mlx.core as mx
-
-    sdpa = getattr(getattr(mx, "fast", None), "scaled_dot_product_attention", None)
-    if not callable(sdpa):
-        return False
-    cached = _SDPA_WINDOW_SUPPORT_CACHE
-    if cached is not None and cached[0] == id(sdpa):
-        return cached[1]
-    supported = False
-    try:
-        params = inspect.signature(sdpa).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "window_size" in params:
-        supported = True
-    else:
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if not params or has_varkw:
-            # nanobind extensions report (*args, **kwargs) in inspect.signature;
-            # confirm window_size on a 1-element CPU tensor once per process.
-            try:
-                probe = mx.zeros((1, 1, 1, 8), dtype=mx.float32)
-                mx.eval(sdpa(probe, probe, probe, scale=1.0, window_size=-1, stream=mx.cpu))
-                supported = True
-            except (TypeError, ValueError):
-                supported = False
-    _SDPA_WINDOW_SUPPORT_CACHE = (id(sdpa), supported)
-    return supported
 
 
 def _sliding_int_offset(c) -> int:

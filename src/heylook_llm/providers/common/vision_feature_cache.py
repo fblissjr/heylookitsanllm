@@ -253,27 +253,7 @@ def _model_accepts_cached_image_features(model: Any) -> bool:
     return supported
 
 
-def module_compute_dtype(mod: Any, fallback: mx.Dtype = mx.bfloat16) -> mx.Dtype:
-    """Return the floating compute dtype of a (possibly quantized) MLX module.
-
-    ``QuantizedLinear`` and ``QuantizedEmbedding`` pack weights into ``mx.uint32``
-    while keeping their dequantized compute dtype on ``scales.dtype`` (usually
-    ``mx.bfloat16`` or ``mx.float16``). Reading ``weight.dtype`` directly yields
-    ``mx.uint32`` and corrupts zero-filled skipped vision slots.
-    """
-    if mod is None:
-        return fallback
-    scales = getattr(mod, "scales", None)
-    if isinstance(scales, mx.array):
-        return scales.dtype
-    weight = getattr(mod, "weight", None)
-    if isinstance(weight, mx.array) and weight.dtype in (
-        mx.float16,
-        mx.bfloat16,
-        mx.float32,
-    ):
-        return weight.dtype
-    return fallback
+from heylook_llm.models._primitives.protocol import module_compute_dtype
 
 
 def _infer_lm_hidden_size(model: Any) -> Optional[int]:

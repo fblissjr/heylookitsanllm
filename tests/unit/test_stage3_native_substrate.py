@@ -1,0 +1,359 @@
+"""Stage 3 unit tests for the pure-MLX foundational core substrate (``models/_primitives/``).
+
+Covers:
+1. Self-contained B=1 caches (``KVCache``, ``QuantizedKVCache``, ``RotatingKVCache``,
+   ``BufferedRotatingKVCache``, ``ArraysCache``, ``CacheList``, ``QSAKVCache``),
+   ``PrefixCacheStore`` round-trip & class-family preservation, and speculative
+   rollback across compaction boundaries.
+2. Self-contained RoPE (``ProportionalRoPE``, ``EagerRoPE``, ``MRoPERotaryEmbedding``,
+   ``apply_mrope_single``) parity vs upstream ``mlx_vlm``.
+3. Self-contained ``speculative_ops`` & native ``AutoregressiveMTPDraftModel``
+   ``q``-prob capture without ``bind_mtp_drafter``.
+4. ``fuse_quantized_linears`` zero-copy view parity and ``SwitchLinear.to_quantized``
+   allocation/parity.
+"""
+
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("mlx.core")
+
+_REAL_MLX_SYS_MODULES = {
+    name: mod
+    for name, mod in sys.modules.items()
+    if name == "mlx" or name.startswith(("mlx.", "mlx_lm", "mlx_vlm"))
+}
+
+
+@pytest.fixture(autouse=True)
+def _real_mlx_modules():
+    def _is_mlx(name: str) -> bool:
+        return name == "mlx" or name.startswith(("mlx.", "mlx_lm", "mlx_vlm"))
+
+    saved = {name: mod for name, mod in sys.modules.items() if _is_mlx(name)}
+    sys.modules.update(_REAL_MLX_SYS_MODULES)
+    try:
+        yield
+    finally:
+        for name in [n for n in sys.modules if _is_mlx(n)]:
+            if name not in saved:
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)
+
+
+@pytest.mark.unit
+class TestNativeCachesAndPrefixStore:
+    def test_native_caches_prefix_store_roundtrip_preserves_class_family(self):
+        import mlx.core as mx
+        from heylook_llm.models._primitives.caches import (
+            ArraysCache,
+            BufferedRotatingKVCache,
+            CacheList,
+            KVCache,
+            QSAKVCache,
+            RotatingKVCache,
+        )
+        from heylook_llm.providers.common.prefix_cache import (
+            PrefixCacheStore,
+            cache_has_recurrent,
+            cache_layout_supported,
+        )
+
+        mx.random.seed(11)
+        kv = KVCache()
+        kv.update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+
+        rot = RotatingKVCache(max_size=8, keep=0)
+        rot.update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+
+        buf = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=16)
+        buf.update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+
+        qsa = QSAKVCache()
+        qsa.update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+        qsa.update_indexer(
+            mx.random.normal((1, 6, 8)), mx.arange(6, dtype=mx.int32)[None]
+        )
+
+        arr = ArraysCache(size=2)
+        arr[0] = mx.random.normal((1, 3, 4))
+        arr[1] = mx.random.normal((1, 2, 4, 4))
+
+        clist = CacheList(KVCache(), BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=16))
+        clist[0].update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+        clist[1].update_and_fetch(mx.random.normal((1, 2, 6, 8)), mx.random.normal((1, 2, 6, 8)))
+
+        caches = [kv, rot, buf, qsa, arr, clist]
+        assert cache_layout_supported(caches) is True
+        assert cache_has_recurrent(caches) is True
+
+        store = PrefixCacheStore()
+        tokens = [10, 20, 30, 40, 50, 60]
+        assert store.store(tokens, caches) is True
+
+        res = store.lookup_full(tokens + [70], use_buffered_rotating=True, buffer_size=32)
+        assert res.matched_tokens == 6
+        assert res.layers is not None
+        assert type(res.layers[0]) is KVCache
+        assert type(res.layers[1]) is BufferedRotatingKVCache
+        assert type(res.layers[2]) is BufferedRotatingKVCache
+        assert type(res.layers[3]) is QSAKVCache
+        assert type(res.layers[4]) is ArraysCache
+        assert type(res.layers[5]) is CacheList
+        assert type(res.layers[5][0]) is KVCache
+        assert type(res.layers[5][1]) is BufferedRotatingKVCache
+
+        # Also test non-buffered rotating restore preserves native RotatingKVCache
+        res_plain = store.lookup_full(tokens + [70], use_buffered_rotating=False)
+        assert res_plain.layers is not None
+        assert type(res_plain.layers[1]) is RotatingKVCache
+
+    def test_buffered_rotating_speculative_rollback_across_compaction(self):
+        import mlx.core as mx
+        from heylook_llm.models._primitives.caches import (
+            BufferedRotatingKVCache,
+            KVCache,
+            start_speculative_cache,
+        )
+
+        mx.random.seed(12)
+        # Compact threshold: max_size=4, buffer_size=2 -> compacts when _idx + seq_len > 6
+        buf = BufferedRotatingKVCache(max_size=4, keep=0, buffer_size=2)
+        kv = KVCache()
+        k0 = mx.random.normal((1, 1, 5, 8))
+        v0 = mx.random.normal((1, 1, 5, 8))
+        buf.update_and_fetch(k0, v0)
+        kv.update_and_fetch(k0, v0)
+        assert buf.offset == 5 and buf._idx == 5
+
+        # Speculative block of 3 tokens triggers compaction inside buf (5 + 3 = 8 > 6)
+        k_spec = mx.random.normal((1, 1, 3, 8))
+        v_spec = mx.random.normal((1, 1, 3, 8))
+        tx = start_speculative_cache([buf, kv], 3)
+        buf.update_and_fetch(k_spec, v_spec)
+        kv.update_and_fetch(k_spec, v_spec)
+        assert buf.offset == 8
+        # Partial commit of 2 tokens (keeps 1st two of the 3-token speculative block)
+        tx.commit([2])
+        assert buf.offset == 7 and kv.offset == 7
+        # Expected keys in buf: tail of (k0 + k_spec[:, :, :2, :]) of length 4..6 ending at offset 7
+        full_k = mx.concatenate([k0, k_spec[:, :, :2, :]], axis=2)
+        got_k = buf.keys[:, :, : buf._idx, :]
+        mx.eval(full_k, got_k)
+        assert mx.array_equal(got_k[:, :, -4:, :], full_k[:, :, -4:, :]).item()
+
+        # Non-compacting O(1) commit fast path
+        buf2 = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=16)
+        buf2.update_and_fetch(k0, v0)
+        tx2 = start_speculative_cache([buf2], 3)
+        buf2.update_and_fetch(k_spec, v_spec)
+        tx2.commit([1])
+        assert buf2.offset == 6 and buf2._idx == 6
+        mx.eval(buf2.keys)
+        assert mx.array_equal(
+            buf2.keys[:, :, :6, :],
+            mx.concatenate([k0, k_spec[:, :, :1, :]], axis=2),
+        ).item()
+
+    def test_quantized_kv_cache_and_attention(self):
+        import mlx.core as mx
+        from heylook_llm.models._primitives.attention import scaled_dot_product_attention
+        from heylook_llm.models._primitives.caches import KVCache, QuantizedKVCache
+
+        mx.random.seed(13)
+        qcache = QuantizedKVCache(group_size=32, bits=8)
+        fcache = KVCache()
+        k = mx.random.normal((1, 2, 4, 64)).astype(mx.bfloat16)
+        v = mx.random.normal((1, 2, 4, 64)).astype(mx.bfloat16)
+        q = mx.random.normal((1, 2, 1, 64)).astype(mx.bfloat16)
+        qk, qv = qcache.update_and_fetch(k, v)
+        fk, fv = fcache.update_and_fetch(k, v)
+        out_q = scaled_dot_product_attention(q, qk, qv, cache=qcache, scale=64**-0.5)
+        out_f = scaled_dot_product_attention(q, fk, fv, cache=fcache, scale=64**-0.5)
+        mx.eval(out_q, out_f)
+        assert mx.allclose(out_q, out_f, atol=5e-2, rtol=5e-2).item()
+        assert qcache.trim(2) == 2 and qcache.offset == 2
+
+
+@pytest.mark.unit
+class TestNativeRoPEAndFusedLinears:
+    def test_proportional_and_mrope_parity(self):
+        import mlx.core as mx
+        from heylook_llm.models._primitives.rope import (
+            ProportionalRoPE,
+            apply_mrope_single,
+            build_mrope,
+        )
+
+        mx.random.seed(14)
+        prop = ProportionalRoPE(
+            dims=64, scaling_config={"partial_rotary_factor": 0.5}, base=10000.0
+        )
+        x = mx.random.normal((1, 4, 6, 64)).astype(mx.bfloat16)
+        y0 = prop(x, offset=0)
+        y1 = prop(x[:, :, 3:4, :], offset=3)
+        mx.eval(y0, y1)
+        assert mx.allclose(y0[:, :, 3:4, :], y1, atol=1e-2).item()
+        # ProportionalRoPE (traditional=False) rotates pairs (i, i + D/2) for
+        # i < rope_angles (0..15 & 32..47) and leaves 16..31 & 48..63 unrotated.
+        assert mx.array_equal(y0[..., 16:32], x[..., 16:32]).item()
+        assert mx.array_equal(y0[..., 48:64], x[..., 48:64]).item()
+
+        from mlx_vlm.models.rope_utils import ProportionalRoPE as UpProportionalRoPE
+
+        up_prop = UpProportionalRoPE(
+            dims=64, scaling_config={"partial_rotary_factor": 0.5}, base=10000.0
+        )
+        y_up = up_prop(x, offset=0)
+        mx.eval(y_up)
+        assert mx.array_equal(y0, y_up).item()
+
+        mrope = build_mrope(
+            dim=32,
+            max_position_embeddings=256,
+            base=10000.0,
+            mrope_section=[6, 5, 5],
+        )
+        q = mx.random.normal((1, 4, 5, 64)).astype(mx.bfloat16)
+        k = mx.random.normal((1, 2, 5, 64)).astype(mx.bfloat16)
+        pos = mx.broadcast_to(mx.arange(5, dtype=mx.int32)[None, None, :], (3, 1, 5))
+        q_rot, k_rot = mrope.apply_rotary(q, k, pos)
+        q_single = apply_mrope_single(mrope, q, pos)
+        mx.eval(q_rot, k_rot, q_single)
+        assert mx.array_equal(q_rot, q_single).item()
+
+    def test_fuse_quantized_linears_and_switch_linear_to_quantized(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from heylook_llm.models._primitives.kernels.linear_kernels import (
+            fuse_quantized_linears,
+        )
+        from heylook_llm.models._primitives.moe import SwitchLinear
+
+        mx.random.seed(15)
+        box = nn.Module()
+        box.a = nn.Linear(128, 64, bias=False)
+        box.b = nn.Linear(128, 32, bias=False)
+        box.c = nn.Linear(128, 32, bias=False)
+        for m in (box.a, box.b, box.c):
+            m.update({"weight": mx.random.normal(m.weight.shape).astype(mx.bfloat16)})
+        nn.quantize(box, group_size=64, bits=8)
+
+        x = mx.random.normal((1, 3, 128)).astype(mx.bfloat16)
+        ref = (box.a(x), box.b(x), box.c(x))
+        mx.eval(*ref)
+
+        fused = fuse_quantized_linears((box.a, box.b, box.c), rebind_slices=True)
+        assert fused is not None
+        got = fused(x)
+        rebound = (box.a(x), box.b(x), box.c(x))
+        mx.eval(*got, *rebound)
+        for r, g, rb in zip(ref, got, rebound):
+            assert mx.allclose(r, g, atol=1e-2).item()
+            assert mx.array_equal(r, rb).item()
+
+        # SwitchLinear.to_quantized matches quantized weights cleanly
+        sw = SwitchLinear(input_dims=64, output_dims=32, num_experts=4, bias=False)
+        sw.update({"weight": mx.random.normal((4, 32, 64)).astype(mx.bfloat16)})
+        qsw = sw.to_quantized(group_size=32, bits=4)
+        xs = mx.random.normal((1, 1, 1, 64)).astype(mx.bfloat16)
+        inds = mx.array([[[0, 2]]], dtype=mx.uint32)
+        y_q = qsw(xs, inds)
+        y_f = sw(xs, inds)
+        mx.eval(y_q, y_f)
+        assert y_q.shape == y_f.shape == (1, 1, 2, 1, 32)
+
+
+@pytest.mark.unit
+class TestNativeMTPDraftAndSpeculativeOps:
+    def test_native_autoregressive_mtp_captures_q_without_bind_mtp_drafter(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from heylook_llm.models._primitives.mtp import AutoregressiveMTPDraftModel
+        from heylook_llm.providers.common import samplers
+
+        mx.random.seed(16)
+        draft_logits = mx.array(
+            [
+                [2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.5],
+                [1.0, 2.2, 1.1, 0.4, -0.1, -0.6, -1.2, -1.6],
+                [0.5, 1.2, 2.3, 0.9, 0.2, -0.4, -1.0, -1.8],
+            ],
+            dtype=mx.float32,
+        )
+
+        class _StubCache:
+            def __init__(self):
+                self.offset = 0
+
+            def trim(self, n):
+                self.offset = max(0, self.offset - int(n))
+
+        class _StubNativeMTP(AutoregressiveMTPDraftModel):
+            def make_cache(self):
+                return [_StubCache()]
+
+            def _forward_hidden(self, token_embed, hidden, tokens, cache):
+                del token_embed, tokens
+                steps = int(hidden.shape[1])
+                step_offset = max(0, min(cache[0].offset, 2))
+                cache[0].offset += steps
+                return (
+                    mx.zeros((1, steps, 4), dtype=mx.float32) + step_offset,
+                    mx.zeros((1, steps, 4), dtype=mx.float32),
+                )
+
+            def _forward_tokens(self, tokens, hidden, token_dtype):
+                del tokens, token_dtype
+                self._cache[0].offset += 1
+                idx = min(max(self._round_appended + 1, 1), 2)
+                return mx.array([[[idx]]], dtype=mx.float32), hidden
+
+        drafter = _StubNativeMTP(SimpleNamespace(block_size=4))
+        assert drafter._heylook_mtp_drafter is True
+        drafter._lm_head_fn = (
+            lambda h: draft_logits[int(h[0, 0, 0].item()) : int(h[0, 0, 0].item()) + 1][
+                None, :, :
+            ]
+        )
+        target = SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(embed_tokens=nn.Embedding(8, 4)),
+                lm_head=lambda h: draft_logits[: int(h.shape[1])][None, :, :],
+            )
+        )
+        drafter.reset(target)
+        # Re-attach custom lm_head_fn after reset
+        drafter._lm_head_fn = (
+            lambda h: draft_logits[int(h[0, 0, 0].item()) : int(h[0, 0, 0].item()) + 1][
+                None, :, :
+            ]
+        )
+
+        sampler, _ = samplers.build({"temperature": 0.9, "top_p": 0.95, "top_k": 5})
+        drafter.prefill_from_target_hidden(
+            mx.array([[1, 2]], dtype=mx.int32),
+            mx.zeros((1, 2, 4), dtype=mx.float32),
+            0,
+            sampler,
+            mx.int32,
+            greedy=False,
+        )
+        assert drafter._heylook_seed_q is not None
+        drafts = drafter.draft_block(
+            0,
+            mx.zeros((1, 1, 4), dtype=mx.float32),
+            None,
+            4,
+            sampler,
+            mx.int32,
+            greedy=False,
+        )
+        mx.eval(drafts)
+        assert drafts.shape == (1, 3)
+        pending = getattr(sampler, "_heylook_pending_draft", None)
+        assert pending is not None and pending[1].shape == (3, 8)

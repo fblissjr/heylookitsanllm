@@ -1,17 +1,61 @@
-"""Shared autoregressive MTP draft model base for ``B=1`` speculative decoding."""
+"""Shared autoregressive MTP draft model base for ``B=1`` speculative decoding.
+
+Zero ``mlx_vlm`` or ``providers/`` imports. Natively captures non-greedy draft
+distributions (dense or sparse duck-typed ``SparseDraftProbs``) so native MTP
+drafters never require runtime dynamic subclassing via ``bind_mtp_drafter``.
+"""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+
+def _is_sparse_q(obj: Any) -> bool:
+    return (
+        hasattr(obj, "indices")
+        and hasattr(obj, "probs")
+        and hasattr(obj, "vocab_size")
+    )
+
+
+def _stack_captured_q(q_rows: list[Any]) -> Optional[Any]:
+    if not q_rows:
+        return None
+    if all(_is_sparse_q(r) for r in q_rows):
+        vocab = int(q_rows[0].vocab_size)
+        if any(int(r.vocab_size) != vocab for r in q_rows):
+            return None
+        indices = mx.concatenate([r.indices for r in q_rows], axis=0)
+        probs = mx.concatenate([r.probs for r in q_rows], axis=0)
+        mx.async_eval(indices, probs)
+        return type(q_rows[0])(indices=indices, probs=probs, vocab_size=vocab)
+    if any(_is_sparse_q(r) for r in q_rows):
+        return None
+    q_mat = mx.concatenate(q_rows, axis=0)
+    mx.async_eval(q_mat)
+    return q_mat
+
+
+def _run_with_q_capture(sampler: Any, fn: Any, *args: Any, **kwargs: Any) -> tuple[Any, Optional[list[Any]]]:
+    if isinstance(getattr(sampler, "_heylook_captured_q", None), list):
+        return fn(*args, **kwargs), None
+    buf: list[Any] = []
+    sampler._heylook_captured_q = buf
+    try:
+        out = fn(*args, **kwargs)
+    finally:
+        sampler._heylook_captured_q = None
+    return out, buf
 
 
 class AutoregressiveMTPDraftModel(nn.Module):
     supports_greedy_draft_argmax = True
     prefer_requested_block_size = True
     requires_uniform_batch_acceptance = True
+    _heylook_mtp_drafter = True
 
     def __init__(self, config: Any) -> None:
         super().__init__()
@@ -21,6 +65,7 @@ class AutoregressiveMTPDraftModel(nn.Module):
         self._cache: list[Any] = []
         self._seed_token: Any = None
         self._seed_hidden: Any = None
+        self._heylook_seed_q: Any = None
         self._next_position: Any = 0
         self._round_appended = 0
         self._draft_round = 0
@@ -75,9 +120,22 @@ class AutoregressiveMTPDraftModel(nn.Module):
         self._cache = self.make_cache()
         self._seed_token = None
         self._seed_hidden = None
+        self._heylook_seed_q = None
         self._next_position = 0
         self._round_appended = 0
         return self._cache
+
+    def abort_draft_round(self) -> None:
+        if self._round_appended > 0:
+            for cache in self._cache:
+                trim = getattr(cache, "trim", None)
+                if callable(trim):
+                    trim(self._round_appended)
+            self._next_position -= self._round_appended
+            self._round_appended = 0
+        self._seed_token = None
+        self._seed_hidden = None
+        self._heylook_seed_q = None
 
     def draft_eval_state(self) -> list[Any]:
         state: list[Any] = [self._seed_token, self._seed_hidden]
@@ -133,14 +191,14 @@ class AutoregressiveMTPDraftModel(nn.Module):
         self._seed_token = mx.argmax(logits, axis=-1) if greedy else sampler(logits)
         self._seed_hidden = hidden
 
-    def prefill_from_target_hidden(
+    def _prefill_impl(
         self,
         input_ids: mx.array,
         hidden: mx.array,
         bonus_token: Any,
         sampler: Any,
-        token_dtype: mx.Dtype = mx.int32,
-        greedy: bool = False,
+        token_dtype: mx.Dtype,
+        greedy: bool,
     ) -> None:
         if input_ids.shape[1] == 0:
             return
@@ -158,6 +216,40 @@ class AutoregressiveMTPDraftModel(nn.Module):
         self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
         self._seed_hidden = pre_hc_hidden[:, -1:, ...]
 
+    def prefill_from_target_hidden(
+        self,
+        input_ids: mx.array,
+        hidden: mx.array,
+        bonus_token: Any,
+        sampler: Any,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        eff_greedy = bool(greedy or getattr(sampler, "_heylook_greedy", False))
+        if (
+            not eff_greedy
+            and getattr(input_ids, "shape", (0,))[0] == 1
+            and callable(getattr(sampler, "_heylook_spec_probs", None))
+        ):
+            _, buf = _run_with_q_capture(
+                sampler,
+                self._prefill_impl,
+                input_ids,
+                hidden,
+                bonus_token,
+                sampler,
+                token_dtype,
+                eff_greedy,
+            )
+            if buf is not None:
+                self._heylook_seed_q = buf[-1] if len(buf) == 1 else None
+            return
+        if not isinstance(getattr(sampler, "_heylook_captured_q", None), list):
+            self._heylook_seed_q = None
+        self._prefill_impl(
+            input_ids, hidden, bonus_token, sampler, token_dtype, eff_greedy
+        )
+
     def _prepare_verified_cache(
         self, verify_hidden: Any, draft_tokens: Any, accepted: int, token_dtype: Any
     ) -> int:
@@ -170,15 +262,15 @@ class AutoregressiveMTPDraftModel(nn.Module):
             self._next_position -= trim
         return keep_appended
 
-    def accept_verified_tokens(
+    def _accept_impl(
         self,
         verify_hidden: mx.array,
         draft_tokens: mx.array,
         accepted: int,
         new_tokens: list[int],
         sampler: Any,
-        token_dtype: mx.Dtype = mx.int32,
-        greedy: bool = False,
+        token_dtype: mx.Dtype,
+        greedy: bool,
     ) -> None:
         keep_appended = self._prepare_verified_cache(
             verify_hidden, draft_tokens, int(accepted), token_dtype
@@ -203,6 +295,48 @@ class AutoregressiveMTPDraftModel(nn.Module):
             self._seed_hidden = pre_hc_hidden[:, -1:, ...]
         self._round_appended = 0
 
+    def accept_verified_tokens(
+        self,
+        verify_hidden: mx.array,
+        draft_tokens: mx.array,
+        accepted: int,
+        new_tokens: list[int],
+        sampler: Any,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> None:
+        eff_greedy = bool(greedy or getattr(sampler, "_heylook_greedy", False))
+        if (
+            not eff_greedy
+            and getattr(verify_hidden, "shape", (0,))[0] == 1
+            and callable(getattr(sampler, "_heylook_spec_probs", None))
+        ):
+            _, buf = _run_with_q_capture(
+                sampler,
+                self._accept_impl,
+                verify_hidden,
+                draft_tokens,
+                accepted,
+                new_tokens,
+                sampler,
+                token_dtype,
+                eff_greedy,
+            )
+            if buf is not None:
+                self._heylook_seed_q = buf[-1] if len(buf) == 1 else None
+            return
+        if not isinstance(getattr(sampler, "_heylook_captured_q", None), list):
+            self._heylook_seed_q = None
+        self._accept_impl(
+            verify_hidden,
+            draft_tokens,
+            accepted,
+            new_tokens,
+            sampler,
+            token_dtype,
+            eff_greedy,
+        )
+
     def accept_verified_tokens_batch(
         self,
         verify_hidden: mx.array,
@@ -223,19 +357,15 @@ class AutoregressiveMTPDraftModel(nn.Module):
             greedy,
         )
 
-    def draft_block(
+    def _draft_block_impl(
         self,
         last_bonus: Any,
         hidden: mx.array,
-        cache: Any,
         block_size: int,
         sampler: Any,
-        token_dtype: mx.Dtype = mx.int32,
-        greedy: bool = False,
+        token_dtype: mx.Dtype,
+        greedy: bool,
     ) -> mx.array:
-        del cache
-        if self._input_embed is None or self._lm_head_fn is None:
-            raise RuntimeError("bind(target_model) must be called before draft_block().")
         if isinstance(last_bonus, int):
             tok = mx.array([[last_bonus]], dtype=token_dtype)
         else:
@@ -257,3 +387,63 @@ class AutoregressiveMTPDraftModel(nn.Module):
             tokens.append(tok)
         self._draft_round += 1
         return mx.concatenate(tokens, axis=1)
+
+    def draft_block(
+        self,
+        last_bonus: Any,
+        hidden: mx.array,
+        cache: Any,
+        block_size: int,
+        sampler: Any,
+        token_dtype: mx.Dtype = mx.int32,
+        greedy: bool = False,
+    ) -> mx.array:
+        del cache
+        if self._input_embed is None or self._lm_head_fn is None:
+            raise RuntimeError("bind(target_model) must be called before draft_block().")
+        if hasattr(sampler, "_heylook_pending_draft"):
+            sampler._heylook_pending_draft = None
+
+        eff_greedy = bool(greedy or getattr(sampler, "_heylook_greedy", False))
+        spec_probs = (
+            None if eff_greedy else getattr(sampler, "_heylook_spec_probs", None)
+        )
+        had_seed = self._seed_token is not None and self._seed_hidden is not None
+        seed_q = self._heylook_seed_q
+        self._heylook_seed_q = None
+
+        if (
+            not callable(spec_probs)
+            or getattr(hidden, "shape", (0,))[0] != 1
+            or int(block_size) <= 1
+        ):
+            return self._draft_block_impl(
+                last_bonus, hidden, block_size, sampler, token_dtype, eff_greedy
+            )
+
+        out_toks, buf = _run_with_q_capture(
+            sampler,
+            self._draft_block_impl,
+            last_bonus,
+            hidden,
+            block_size,
+            sampler,
+            token_dtype,
+            eff_greedy,
+        )
+        if buf is None:
+            return out_toks
+        q_rows = ([seed_q] + buf) if (had_seed and seed_q is not None) else ([] if had_seed else buf)
+        if (
+            getattr(out_toks, "ndim", 0) == 2
+            and int(out_toks.shape[0]) == 1
+            and len(q_rows) == int(out_toks.shape[1])
+            and int(out_toks.shape[1]) > 0
+        ):
+            q_mat = _stack_captured_q(q_rows)
+            if q_mat is not None:
+                sampler._heylook_pending_draft = (out_toks, q_mat)
+        return out_toks
+
+
+__all__ = ["AutoregressiveMTPDraftModel"]

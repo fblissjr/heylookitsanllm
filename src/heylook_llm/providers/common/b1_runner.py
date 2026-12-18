@@ -43,6 +43,10 @@ def _make_model_cache(lm: Any) -> list[Any]:
         return list(make_cache())
     layers = getattr(lm, "layers", None)
     if layers is not None:
+        if getattr(lm, "_heylook_native_model", False):
+            from heylook_llm.models._primitives.caches import KVCache
+
+            return [KVCache() for _ in range(len(layers))]
         from . import mlx_vlm_adapter
 
         KVCache = mlx_vlm_adapter.kv_cache_class()
@@ -208,6 +212,8 @@ def _buffer_rotating_size(draft_model: Any, draft_block_size: Optional[int]) -> 
 def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
     if drafting:
         return True
+    if getattr(lm, "_heylook_prefers_buffered_rotating", False):
+        return True
     from . import gemma4_vision as _gv
 
     return (
@@ -222,26 +228,37 @@ def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
 
 
 def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) -> None:
+    from heylook_llm.models._primitives.caches import (
+        BufferedRotatingKVCache as NativeBufferedRotatingKVCache,
+        CacheList as NativeCacheList,
+        RotatingKVCache as NativeRotatingKVCache,
+    )
     from . import mlx_vlm_adapter
 
-    _, RotatingKVCache, BufferedRotatingKVCache, _, CacheList = (
-        mlx_vlm_adapter.cache_classes()
-    )
+    _, UpRotating, UpBuffered, _, UpCacheList = mlx_vlm_adapter.cache_classes()
 
     def _convert(entry: Any) -> Any:
         t = type(entry)
-        if t is CacheList:
+        if t is UpCacheList or t is NativeCacheList:
             entry.caches = tuple(_convert(ch) for ch in entry.caches)
             return entry
-        if t is BufferedRotatingKVCache:
+        if t is UpBuffered or t is NativeBufferedRotatingKVCache:
             entry.buffer_size = max(int(entry.buffer_size), buffer_size)
             return entry
-        if t is RotatingKVCache and int(getattr(entry, "keep", 0) or 0) == 0:
+        if t is NativeRotatingKVCache and int(getattr(entry, "keep", 0) or 0) == 0:
             if entry.keys is None:
-                return BufferedRotatingKVCache(
+                return NativeBufferedRotatingKVCache(
                     entry.max_size, keep=0, buffer_size=buffer_size
                 )
-            return BufferedRotatingKVCache.from_cache(entry, buffer_size=buffer_size)
+            return NativeBufferedRotatingKVCache.from_cache(
+                entry, buffer_size=buffer_size
+            )
+        if t is UpRotating and int(getattr(entry, "keep", 0) or 0) == 0:
+            if entry.keys is None:
+                return UpBuffered(
+                    entry.max_size, keep=0, buffer_size=buffer_size
+                )
+            return UpBuffered.from_cache(entry, buffer_size=buffer_size)
         return entry
 
     for idx, entry in enumerate(prompt_cache):
@@ -494,6 +511,7 @@ def _plan_chunk_stops(
 
 
 def _uniform_cache_offset(prompt_cache: list[Any]) -> Optional[int]:
+    from heylook_llm.models._primitives.caches import CacheList as NativeCacheList
     from . import mlx_vlm_adapter
 
     _, _, _, _, CacheList = mlx_vlm_adapter.cache_classes()
@@ -501,7 +519,7 @@ def _uniform_cache_offset(prompt_cache: list[Any]) -> Optional[int]:
     offsets: list[int] = []
 
     def _visit(entry: Any) -> bool:
-        if type(entry) is CacheList:
+        if type(entry) is CacheList or type(entry) is NativeCacheList:
             return all(_visit(ch) for ch in entry.caches)
         off = getattr(entry, "offset", None)
         if isinstance(off, int):
@@ -1104,12 +1122,12 @@ def generate_b1(
 
             spec_prefill_kw: dict[str, Any] = {}
             if drafting:
-                from . import mlx_vlm_adapter
-
-                speculative_hidden_state = mlx_vlm_adapter.speculative_hidden_state
-                spec_prefill_kw = mlx_vlm_adapter.speculative_prefill_kwargs(
-                    draft[1], draft[0]
+                from heylook_llm.models._primitives.speculative_ops import (
+                    speculative_hidden_state,
+                    speculative_prefill_kwargs,
                 )
+
+                spec_prefill_kw = speculative_prefill_kwargs(draft[1], draft[0])
                 if draft[1] == "dflash":
                     dflash_prefiller = DFlashPrefiller(
                         model,
