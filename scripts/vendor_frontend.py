@@ -376,6 +376,30 @@ def update(manifest: dict[str, Any], only: str | None) -> None:
         changed = True
     if changed:
         MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        sync_vendor_url_versions(manifest)
+
+
+def sync_vendor_url_versions(manifest: dict[str, Any]) -> None:
+    """Keep ?v=<version> query pins in index.html and markdown.js synced with vendor.json."""
+    targets = [
+        REPO_ROOT / "frontend" / "index.html",
+        REPO_ROOT / "frontend" / "js" / "markdown.js",
+    ]
+    for path in targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        updated = text
+        for entry in (manifest.get("packages") or {}).values():
+            dest = re.escape(entry["dest"])
+            ver = entry["version"]
+            updated = re.sub(
+                rf"(vendor/{dest})(?:\?v=[^\"'\s>]+)?",
+                rf"\1?v={ver}",
+                updated,
+            )
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
 
 
 def run_check_report(manifest: dict[str, Any]) -> dict[str, Any]:

@@ -59,9 +59,43 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Re
 FRONTEND_DIR = (_pathlib.Path(__file__).resolve().parent.parent.parent / "frontend").resolve()
 
 _NO_CACHE = {"Cache-Control": "no-cache"}
+_IMMUTABLE_CACHE = {"Cache-Control": "public, max-age=31536000, immutable"}
+_VENDOR_DIR = (FRONTEND_DIR / "js" / "vendor").resolve()
+_VENDOR_MANIFEST = _VENDOR_DIR / "vendor.json"
+_vendor_versions_cache: tuple[float, dict[str, str]] | None = None
 # Text assets only, and only above the size where a round trip dominates.
 _GZIP_TYPES = (".js", ".mjs", ".css", ".html", ".json", ".svg")
 _GZIP_MIN = 1024
+
+
+def _vendor_versions() -> dict[str, str]:
+    """Map vendored filename -> pinned version from vendor.json (mtime-cached)."""
+    global _vendor_versions_cache
+    try:
+        mtime = _VENDOR_MANIFEST.stat().st_mtime
+    except OSError:
+        return {}
+    if _vendor_versions_cache is not None and _vendor_versions_cache[0] == mtime:
+        return _vendor_versions_cache[1]
+    try:
+        raw = _json.loads(_VENDOR_MANIFEST.read_text(encoding="utf-8"))
+        mapping = {
+            str(entry["dest"]): str(entry["version"])
+            for entry in (raw.get("packages") or {}).values()
+            if isinstance(entry, dict) and entry.get("dest") and entry.get("version")
+        }
+    except (OSError, ValueError):
+        mapping = {}
+    _vendor_versions_cache = (mtime, mapping)
+    return mapping
+
+
+def _cache_headers_for(path: _pathlib.Path, request: Request) -> dict[str, str]:
+    if path.is_relative_to(_VENDOR_DIR):
+        expected = _vendor_versions().get(path.name)
+        if expected and request.query_params.get("v") == expected:
+            return _IMMUTABLE_CACHE
+    return _NO_CACHE
 
 _APPLET_ID_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _APPLET_GROUP_ORDER = {"create": 0, "inspect": 1, "system": 2}
@@ -179,7 +213,7 @@ def _file_response(path, request: Request):
     etag = f'{base_etag[:-1]}-gzip"' if wants_gzip else base_etag
     # Vary on EVERY exit, not just the compressed one -- a 304 or an identity
     # 200 stored without it is the same cache-poisoning bug.
-    headers = {**_NO_CACHE, "etag": etag, "vary": "accept-encoding"}
+    headers = {**_cache_headers_for(path, request), "etag": etag, "vary": "accept-encoding"}
 
     if etag in [t.strip().removeprefix("W/")
                 for t in request.headers.get("if-none-match", "").split(",")]:

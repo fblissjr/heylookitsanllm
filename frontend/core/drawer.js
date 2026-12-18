@@ -163,6 +163,7 @@ function finishClose({ closeDialog = false } = {}) {
   if (isEditingInDrawer()) document.activeElement?.blur?.();
   isOpen = false;
   dialogEl.classList.remove('drawer--open');
+  try { currentContribution()?.onClose?.(); } catch { /* ignore */ }
   bodyEl.replaceChildren();
   if (closeDialog && dialogEl.open) dialogEl.close();
   const target = lastOpener;

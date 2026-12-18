@@ -400,7 +400,8 @@ export default createApplet({
               setStatus(voiceFormStatus, `Deleting voice "${name}"…`);
               await deleteNamedVoice({ name, signal: ctx.signal });
               if (!ctx.alive) return;
-              await refreshModels({ preserveSelection: true });
+              voicesLoadedAt = 0;
+              await refreshModels({ preserveSelection: true, force: true });
               if (ctx.alive) setStatus(voiceFormStatus, `Deleted voice "${name}".`);
             } catch (err) {
               if (ctx.alive) setStatus(voiceFormStatus, err.message, true);
@@ -784,7 +785,8 @@ export default createApplet({
         voiceFileInput.value = '';
         s.recordedVoiceBlob = null;
         voiceRecInfo.textContent = '';
-        await refreshModels({ preserveSelection: true });
+        voicesLoadedAt = 0;
+        await refreshModels({ preserveSelection: true, force: true });
         if (!ctx.alive) return;
         if ([...ttsVoiceSelect.options].some((o) => o.value === name)) {
           ttsVoiceSelect.value = name;
@@ -969,9 +971,13 @@ export default createApplet({
       const nextTts = all.filter(isTtsModel);
       const nextStt = all.filter(isSttModel);
       const nextSig = JSON.stringify([
-        nextTts.map((m) => m.id),
+        nextTts.map((m) => [m.id, m.engine?.audio?.registered_voices ?? null]),
         nextStt.map((m) => m.id),
-        (s.managedVoices ?? []).map((v) => v?.name ?? v),
+        (s.managedVoices ?? []).map((v) => (
+          typeof v === 'string'
+            ? v
+            : [v?.name ?? '', v?.bytes ?? null, v?.duration_s ?? null, v?.last_used_at ?? null]
+        )),
       ]);
       if (preserveSelection && nextSig === lastModelsSig) return;
       lastModelsSig = nextSig;

@@ -31,6 +31,18 @@ const REENGAGE_SLACK_PX = 24;
 const TOUCH_DETACH_PX = 8;
 const SCROLL_UP_DETACH_PX = 8;
 
+const STATS_SIG_CACHE = new WeakMap();
+
+function statsSignature(stats) {
+  if (!stats || typeof stats !== 'object') return '';
+  let sig = STATS_SIG_CACHE.get(stats);
+  if (sig === undefined) {
+    sig = JSON.stringify(stats);
+    STATS_SIG_CACHE.set(stats, sig);
+  }
+  return sig;
+}
+
 export function msgKey(msg) {
   return msg.id;
 }
@@ -45,7 +57,7 @@ function msgSignature(msg, { editing, capsKey, provider, modelNote, ttsAvail = f
     modelNote,
     msg.thinking ?? '',
     msg.content ?? '',
-    msg.stats ? JSON.stringify(msg.stats) : '',
+    statsSignature(msg.stats),
     (msg.content_blocks ?? []).map(blockFingerprint).join(','),
   ].join('\u0000');
 }

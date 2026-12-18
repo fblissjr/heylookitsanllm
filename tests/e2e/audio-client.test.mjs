@@ -465,3 +465,93 @@ test('createPcmStreamPlayer handles iOS interrupted state, coalesces PCM chunks,
     globalThis.fetch = origFetch;
   }
 });
+
+test('createPcmStreamPlayer caps lookahead AudioBuffers and drains remaining chunks as sources end', async () => {
+  let activeSources = 0;
+  let peakSources = 0;
+  let totalScheduled = 0;
+  const scheduled = [];
+  const mockCtx = {
+    state: 'running',
+    currentTime: 0,
+    destination: {},
+    async resume() { this.state = 'running'; },
+    async suspend() { this.state = 'suspended'; },
+    close() { this.state = 'closed'; },
+    createBuffer(ch, len, sr) {
+      return {
+        duration: len / sr,
+        copyToChannel() {},
+      };
+    },
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start(when) {
+          activeSources += 1;
+          totalScheduled += 1;
+          if (activeSources > peakSources) peakSources = activeSources;
+          scheduled.push({ src, endAt: when + (this.buffer?.duration ?? 0) });
+        },
+        stop() {},
+      };
+      return src;
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('/v1/requests/')) return new Response(null, { status: 200 });
+    // Emit 12 chunks of 12,000 samples (0.5 s each at 24 kHz = 6.0 s total) immediately.
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 12; i++) controller.enqueue(new Uint8Array(12000 * 2));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'audio/pcm',
+        'X-Audio-Sample-Rate': '24000',
+      },
+    });
+  };
+
+  try {
+    const player = createPcmStreamPlayer({
+      audioContextFactory: () => mockCtx,
+      idleSuspendMs: 1000,
+      lookaheadSeconds: 1.0,
+    });
+    const speakPromise = player.speak({ payload: { model: 'tts', input: 'long reply' } });
+
+    // Let the entire HTTP stream finish reading into the player's JS queue.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(totalScheduled <= 3, `expected <=3 sources scheduled ahead for 1.0s lookahead, got ${totalScheduled}`);
+    assert.ok(peakSources <= 3, `expected peak active sources <=3, got ${peakSources}`);
+
+    // Drain each scheduled source sequentially as playback time advances.
+    let safety = 0;
+    while (scheduled.length > 0 && safety < 50) {
+      safety += 1;
+      const next = scheduled.shift();
+      mockCtx.currentTime = next.endAt;
+      activeSources -= 1;
+      next.src.onended?.();
+      await Promise.resolve();
+    }
+
+    const res = await speakPromise;
+    assert.equal(totalScheduled, 12, 'all 12 chunks must eventually be scheduled and played');
+    assert.ok(peakSources <= 3, `peak simultaneous AudioBufferSourceNodes must stay bounded (${peakSources})`);
+    assert.equal(res.aborted, false);
+    assert.ok(Math.abs(res.durationS - 6.0) < 0.01);
+    player.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

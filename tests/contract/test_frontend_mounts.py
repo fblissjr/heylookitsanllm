@@ -164,6 +164,33 @@ def test_assets_are_revalidated(client):
         assert r.headers.get("cache-control") == "no-cache", path
 
 
+def test_version_pinned_vendor_assets_are_immutable(client):
+    """SHA-pinned vendor bundles with matching ?v=<version> skip cold-wake
+    revalidation on iOS Safari while unversioned or stale-version queries stay no-cache."""
+    import json
+    from pathlib import Path
+
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[2] / "frontend" / "js" / "vendor" / "vendor.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for entry in manifest["packages"].values():
+        dest = entry["dest"]
+        ver = entry["version"]
+        pinned = client.get(f"/js/vendor/{dest}?v={ver}")
+        assert pinned.status_code == 200
+        assert pinned.headers.get("cache-control") == "public, max-age=31536000, immutable", dest
+
+        unversioned = client.get(f"/js/vendor/{dest}")
+        assert unversioned.status_code == 200
+        assert unversioned.headers.get("cache-control") == "no-cache", dest
+
+        mismatched = client.get(f"/js/vendor/{dest}?v=0.0.0")
+        assert mismatched.status_code == 200
+        assert mismatched.headers.get("cache-control") == "no-cache", dest
+
+
 def test_path_traversal_is_refused(client):
     """%2e%2e decodes to ".." -- and this now matters more than it used to.
 

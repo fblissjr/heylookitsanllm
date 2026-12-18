@@ -162,25 +162,57 @@ export function renderVisualStage(containerEl, splitterEl, {
 
   const children = [topBar];
 
-  if (selected && stageMode !== 'strip') {
-    const imgEl = createEl('img', {
-      src: selected.entry.dataUrl,
-      alt: selected.entry.name || 'Attached visual anchor',
-      decoding: 'async',
-    });
-    const canvas = createEl('div', {
-      class: 'loom-stage-canvas',
-      title: 'Click image to pin a numbered reticle',
-    }, [imgEl]);
+  // Keep live stage click/reticle callbacks in a container-scoped ref so
+  // preserving the main <img> across reticle edits never holds stale closures.
+  containerEl._stageRef = { selected, onAddReticle };
 
-    canvas.addEventListener('click', (e) => {
-      if (e.target.closest('.loom-reticle')) return;
-      const rect = imgEl.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const x = (e.clientX - rect.left) / rect.width;
-      const y = (e.clientY - rect.top) / rect.height;
-      onAddReticle?.(selected.nodeId, selected.block.blobRef, { x, y });
-    });
+  if (selected && stageMode !== 'strip') {
+    const existingBody = containerEl.querySelector(':scope > .loom-stage-body');
+    const existingCanvas = existingBody?.querySelector(':scope > .loom-stage-canvas');
+    const existingImg = existingCanvas?.querySelector(':scope > img');
+    const canReuseBody = Boolean(
+      existingBody
+      && existingCanvas
+      && existingImg
+      && existingBody.dataset.stageKey === selected.key
+      && existingImg.getAttribute('src') === selected.entry.dataUrl,
+    );
+
+    let bodyEl;
+    let canvas;
+    if (canReuseBody) {
+      bodyEl = existingBody;
+      canvas = existingCanvas;
+      for (const oldPin of canvas.querySelectorAll(':scope > .loom-reticle')) {
+        oldPin.remove();
+      }
+    } else {
+      const imgEl = createEl('img', {
+        src: selected.entry.dataUrl,
+        alt: selected.entry.name || 'Attached visual anchor',
+        decoding: 'async',
+      });
+      canvas = createEl('div', {
+        class: 'loom-stage-canvas',
+        title: 'Click image to pin a numbered reticle',
+      }, [imgEl]);
+
+      canvas.addEventListener('click', (e) => {
+        if (e.target.closest('.loom-reticle')) return;
+        const ref = containerEl._stageRef;
+        if (!ref?.selected) return;
+        const rect = imgEl.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const x = (e.clientX - rect.left) / rect.width;
+        const y = (e.clientY - rect.top) / rect.height;
+        ref.onAddReticle?.(ref.selected.nodeId, ref.selected.block.blobRef, { x, y });
+      });
+
+      bodyEl = createEl('div', {
+        class: 'loom-stage-body',
+        dataset: { stageKey: selected.key },
+      }, [canvas]);
+    }
 
     for (const pin of selected.block.reticles || []) {
       const pinBtn = createEl('button', {
@@ -196,7 +228,7 @@ export function renderVisualStage(containerEl, splitterEl, {
       canvas.append(pinBtn);
     }
 
-    children.push(createEl('div', { class: 'loom-stage-body' }, [canvas]));
+    children.push(bodyEl);
   }
 
   if (items.length > 1 || (items.length >= 1 && stageMode === 'strip')) {
@@ -205,7 +237,12 @@ export function renderVisualStage(containerEl, splitterEl, {
         type: 'button',
         class: `loom-stage-thumb${selected?.key === it.key ? ' loom-stage-thumb--active' : ''}`,
       }, [
-        createEl('img', { src: it.entry.dataUrl, alt: it.entry.name || 'Image', decoding: 'async', loading: 'lazy' }),
+        createEl('img', {
+          src: it.entry.thumbDataUrl || it.entry.dataUrl,
+          alt: it.entry.name || 'Image',
+          decoding: 'async',
+          loading: 'lazy',
+        }),
         createEl('span', {}, [
           `${it.block.role === 'prior' ? 'Vibe' : 'Scene'}${it.block.reticles?.length ? ` · ${it.block.reticles.length} pin` : ''}`,
         ]),

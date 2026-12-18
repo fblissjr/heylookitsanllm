@@ -876,6 +876,7 @@ function replaceCard(ctx, preset) {
   const s = ctx.state;
   const idx = s.presets.findIndex((p) => p.id === preset.id);
   if (idx >= 0) s.presets[idx] = preset;
+  ctx.server?.applyPresets?.(s.presets);
   // Read the old card BEFORE building: buildCard registers the new one under
   // the same id.
   const old = s.cards.get(preset.id);
@@ -1527,6 +1528,7 @@ async function duplicate(ctx, preset) {
     });
     if (!ctx.alive) return;
     s.presets.push(created);
+    ctx.server?.applyPresets?.(s.presets);
     updateToolbar(ctx);
     const card = buildCard(ctx, created);
     (s.cards.get(preset.id) ?? s.listEl.lastElementChild).after(card);
@@ -1549,6 +1551,7 @@ async function remove(ctx, preset) {
   if (!ctx.alive) return;
   setEditing(ctx, preset.id, false);
   s.presets = s.presets.filter((p) => p.id !== preset.id);
+  ctx.server?.applyPresets?.(s.presets);
   updateToolbar(ctx);
   s.cards.get(preset.id)?.remove();
   s.cards.delete(preset.id);
@@ -2373,6 +2376,7 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
     }
   }
 
+  if (created || updated) ctx.server?.invalidatePresets?.();
   const parts = [];
   if (created) parts.push(`${created} created`);
   if (updated) parts.push(`${updated} updated`);

@@ -13,8 +13,8 @@
 // fenced/inline code was never affected. DOMPurify stays as the backstop for
 // everything marked's other renderers emit (link hrefs, image srcs).
 
-import { marked } from './vendor/marked.esm.js';
-import DOMPurify from './vendor/purify.es.mjs';
+import { marked } from './vendor/marked.esm.js?v=18.4.2';
+import DOMPurify from './vendor/purify.es.mjs?v=3.5.1';
 
 marked.use({ gfm: true, breaks: true });
 

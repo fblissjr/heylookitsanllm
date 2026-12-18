@@ -92,18 +92,21 @@ function buildHash(appletId, params = {}) {
   return query ? `#/${appletId}?${query}` : `#/${appletId}`;
 }
 
-async function runTransition(updateDom, { animate = true } = {}) {
+async function runTransition(updateDom, { animate = true, stageEl = null } = {}) {
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (!animate || reduced || document.visibilityState !== 'visible' || typeof document.startViewTransition !== 'function') {
     updateDom();
     return;
   }
+  stageEl?.classList.add('shell-main--transitioning');
   try {
     const vt = document.startViewTransition(updateDom);
     vt.ready?.catch(() => {});
-    vt.finished?.catch(() => {});
+    const done = vt.finished?.catch(() => {});
+    done?.finally(() => stageEl?.classList.remove('shell-main--transitioning'));
     await vt.updateCallbackDone?.catch(() => {});
   } catch {
+    stageEl?.classList.remove('shell-main--transitioning');
     updateDom();
   }
 }
@@ -360,7 +363,7 @@ export async function mountShell() {
         cached.pane.inert = false;
         renderHeaderSlot(cached.headerNodes);
         renderSettingsBadge(cached.settingsBadge);
-      }, { animate: hasMountedOnce });
+      }, { animate: hasMountedOnce, stageEl: main });
       if (token !== navToken) return;
       await cached.instance.activate?.(intent);
       if (token === navToken) {
@@ -404,9 +407,9 @@ export async function mountShell() {
       };
       activeEntry = entry;
 
-      await runTransition(() => {
-        main.append(pane);
-      }, { animate: hasMountedOnce });
+      // Cold mounts append an empty pane before instance.mount() populates it,
+      // so skip View Transition here to avoid cross-fading into a blank stage.
+      main.append(pane);
       if (token !== navToken) {
         pane.remove();
         return;

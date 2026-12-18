@@ -129,7 +129,9 @@ export default createApplet({
     s.paint = ctx.throttleTime(() => {
       if (!ctx.active) return;
       syncStreamingTail(ctx);
-      renderLeftPane(ctx);
+      if (!patchLeftPaneNodesInPlace(ctx, s.streamingNodeIds)) {
+        renderLeftPane(ctx);
+      }
       renderFooter(ctx);
     }, PAINT_INTERVAL_MS);
 
@@ -138,7 +140,9 @@ export default createApplet({
       // On narrow iPhone screens in Write mode, the Explore pane is hidden:
       // skip rebuilding the entire Tree/Canvas on every keystroke burst.
       if (!(isPhoneViewport(ctx) && s.phonePane === 'write')) {
-        renderLeftPane(ctx);
+        if (!patchLeftPaneNodesInPlace(ctx, [s.weave.activeId])) {
+          renderLeftPane(ctx);
+        }
       }
       renderFooter(ctx);
       renderPhoneSwitch(ctx);
@@ -1042,8 +1046,37 @@ function renderLeftPane(ctx) {
   }
 }
 
+function patchLeftPaneNodesInPlace(ctx, nodeIds) {
+  const s = ctx.state;
+  if (isPhoneViewport(ctx) && s.phonePane === 'write') return true;
+  let count = 0;
+  for (const id of nodeIds) {
+    count += 1;
+    const node = s.weave.nodes[id];
+    if (!node) return false;
+    const text = nodeText(node).trim();
+    const isRoot = node.kind === 'root';
+    if (s.leftTab === 'tree') {
+      const el = s.treeTextEls?.get(id);
+      if (!el || !el.isConnected) return false;
+      el.classList.toggle('loom-trow__text--empty', !text);
+      el.textContent = text
+        || (isRoot ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)');
+    } else if (s.leftTab === 'canvas') {
+      if (!s.canvasCtrl.updateNodeText(id, text, isRoot)) return false;
+    } else {
+      const el = s.compareBodyEls?.get(id);
+      if (!el || !el.isConnected) return false;
+      el.textContent = text || (s.streamingNodeIds.has(id) ? '(streaming…)' : '(empty)');
+    }
+  }
+  return count > 0;
+}
+
 function renderTreeView(ctx) {
   const s = ctx.state;
+  if (!s.treeTextEls) s.treeTextEls = new Map();
+  s.treeTextEls.clear();
   const activePathIds = new Set(getPath(s.weave, s.weave.activeId).map((n) => n.id));
   const activeNode = s.weave.nodes[s.weave.activeId];
 
@@ -1167,10 +1200,12 @@ function renderTreeView(ctx) {
       }
     }
 
+    const textEl = createEl('div', { class: `loom-trow__text${text ? '' : ' loom-trow__text--empty'}` }, [
+      text || (node.kind === 'root' ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)'),
+    ]);
+    s.treeTextEls.set(id, textEl);
     const mainCol = createEl('div', { class: 'loom-trow__main' }, [
-      createEl('div', { class: `loom-trow__text${text ? '' : ' loom-trow__text--empty'}` }, [
-        text || (node.kind === 'root' ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)'),
-      ]),
+      textEl,
       ...(metaPills.length ? [createEl('div', { class: 'loom-trow__meta' }, metaPills)] : []),
     ]);
 
@@ -1225,6 +1260,8 @@ function renderTreeView(ctx) {
 
 function renderCompareView(ctx, siblings) {
   const s = ctx.state;
+  if (!s.compareBodyEls) s.compareBodyEls = new Map();
+  s.compareBodyEls.clear();
   const visible = s.starredOnly ? siblings.filter((n) => n.meta?.starred) : siblings;
   if (!visible.length) {
     s.compareViewEl.replaceChildren(
@@ -1318,6 +1355,11 @@ function renderCompareView(ctx, siblings) {
       footActions.push(delBtn);
     }
 
+    if (!s.compareBodyEls) s.compareBodyEls = new Map();
+    const bodyEl = createEl('div', { class: 'loom-compare-card__body' }, [
+      text || (streaming ? '(streaming…)' : '(empty)'),
+    ]);
+    s.compareBodyEls.set(sib.id, bodyEl);
     const card = createEl('article', {
       class: `loom-compare-card${isActive ? ' loom-compare-card--active' : ''}`,
       dataset: { nodeId: sib.id },
@@ -1326,9 +1368,7 @@ function renderCompareView(ctx, siblings) {
         createEl('span', { style: 'display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;' }, headPills),
         starBtn,
       ]),
-      createEl('div', { class: 'loom-compare-card__body' }, [
-        text || (streaming ? '(streaming…)' : '(empty)'),
-      ]),
+      bodyEl,
       createEl('div', { class: 'loom-compare-card__foot' }, [
         createEl('span', { style: 'display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;' }, metrics),
         createEl('span', { style: 'display: inline-flex; align-items: center; gap: 4px;' }, footActions),
@@ -2140,65 +2180,99 @@ async function startFork(ctx, {
   }
   s.startingFork = true;
 
-  // Commit any open ancestor editor before forking so edits are never lost.
-  if (s.editingAncId) {
-    const ta = s.ancEditorSlotEl?.querySelector('textarea');
-    if (ta) setNodeText(s.weave, s.editingAncId, ta.value);
-    s.editingAncId = null;
-  }
-  s.splitTarget = null;
-  s.hoverSiblingId = null;
+  let parentId;
+  let effectiveSeedRoll;
+  let seedIntoEmptyRoot;
+  let baseParams;
+  let extraImages;
+  let count;
+  let usedSpeaker;
+  let activeLocks;
+  let controller;
+  try {
+    // Commit any open ancestor editor before forking so edits are never lost.
+    if (s.editingAncId) {
+      const ta = s.ancEditorSlotEl?.querySelector('textarea');
+      if (ta) setNodeText(s.weave, s.editingAncId, ta.value);
+      s.editingAncId = null;
+    }
+    s.splitTarget = null;
+    s.hoverSiblingId = null;
 
-  // Flush current inline editable tail text into the active node.
-  if (s.tailEl && s.tailEl.dataset.nodeId === s.weave.activeId) {
-    setNodeText(s.weave, s.weave.activeId, readEditableText(s.tailEl));
-  }
+    // Flush current inline editable tail text into the active node.
+    if (s.tailEl && s.tailEl.dataset.nodeId === s.weave.activeId) {
+      setNodeText(s.weave, s.weave.activeId, readEditableText(s.tailEl));
+    }
 
-  const parentId = s.weave.activeId;
-  const activeNode = s.weave.nodes[parentId];
-  const path = getPath(s.weave, parentId);
-  const pathHasImages = path.some((n) => (n.blocks || []).some((b) => b.type === 'image'));
-  const pathHasText = Boolean(path.map(nodeText).join('').trim());
-  const effectiveSeedRoll = isSeedRoll || (s.substrate === 'raw' && !pathHasText && !pathHasImages);
-  const seedIntoEmptyRoot =
-    effectiveSeedRoll &&
-    activeNode &&
-    activeNode.id === s.weave.rootId &&
-    !nodeText(activeNode).trim() &&
-    getChildren(s.weave, activeNode.id).length === 0;
-  const baseParams = s.settingsBag.messagesParams(selectedRowModel(ctx));
+    parentId = s.weave.activeId;
+    const activeNode = s.weave.nodes[parentId];
+    const path = getPath(s.weave, parentId);
+    const pathHasImages = path.some((n) => (n.blocks || []).some((b) => b.type === 'image'));
+    const pathHasText = Boolean(path.map(nodeText).join('').trim());
+    effectiveSeedRoll = isSeedRoll || (s.substrate === 'raw' && !pathHasText && !pathHasImages);
+    seedIntoEmptyRoot =
+      effectiveSeedRoll &&
+      activeNode &&
+      activeNode.id === s.weave.rootId &&
+      !nodeText(activeNode).trim() &&
+      getChildren(s.weave, activeNode.id).length === 0;
+    baseParams = s.settingsBag.messagesParams(selectedRowModel(ctx));
 
-  // Build reticle crops once per fork burst so every sibling shares identical image bytes.
-  const extraImages = [];
-  if (s.attachReticleCrops && !effectiveSeedRoll) {
-    for (const node of path) {
-      for (const block of node.blocks || []) {
-        if (block.type !== 'image' || !block.reticles?.length) continue;
-        const entry = s.weave.media[block.blobRef];
-        if (!entry) continue;
-        for (const pin of block.reticles) {
-          try {
-            extraImages.push(await buildReticleCrop(entry, pin));
-          } catch { /* ignore crop failure */ }
+    // Build reticle crops once per fork burst so every sibling shares identical image bytes.
+    extraImages = [];
+    if (s.attachReticleCrops && !effectiveSeedRoll) {
+      for (const node of path) {
+        for (const block of node.blocks || []) {
+          if (block.type !== 'image' || !block.reticles?.length) continue;
+          const entry = s.weave.media[block.blobRef];
+          if (!entry) continue;
+          for (const pin of block.reticles) {
+            try {
+              extraImages.push(await buildReticleCrop(entry, pin));
+            } catch { /* ignore crop failure */ }
+            if (!ctx.alive) return;
+          }
         }
       }
     }
+
+    count = effectiveSeedRoll ? 1 : (countOverride ?? s.forkCount);
+    usedSpeaker = s.substrate === 'voices' && !effectiveSeedRoll && !voiceCastFromImage
+      ? s.nextSpeaker.replace(/^@+/, '').trim()
+      : '';
+    activeLocks = {
+      form: s.tupleLocked.form ? s.tupleLocks.form : '',
+      era: s.tupleLocked.era ? s.tupleLocks.era : '',
+      tone: s.tupleLocked.tone ? s.tupleLocks.tone : '',
+    };
+
+    controller = ctx.linkedController();
+    s.running = { controller };
+  } catch (err) {
+    if (ctx.alive) showStatus(ctx, `Could not prepare fork: ${err.message}`, true);
+    return;
+  } finally {
+    s.startingFork = false;
   }
 
-  const count = effectiveSeedRoll ? 1 : (countOverride ?? s.forkCount);
-  const usedSpeaker = s.substrate === 'voices' && !effectiveSeedRoll && !voiceCastFromImage
-    ? s.nextSpeaker.replace(/^@+/, '').trim()
-    : '';
-  const activeLocks = {
-    form: s.tupleLocked.form ? s.tupleLocks.form : '',
-    era: s.tupleLocked.era ? s.tupleLocks.era : '',
-    tone: s.tupleLocked.tone ? s.tupleLocks.tone : '',
-  };
+  ctx.shell.setBusy(true, 'forking');
+  s.streamingNodeIds.clear();
 
-  const specs = [];
-  const allWarnings = [];
-  for (let i = 0; i < count; i += 1) {
+  // Auto-switch Left Pane to live Compare when streaming multiple forks side-by-side on desktop.
+  if (count > 1 && !isPhoneViewport(ctx)) {
+    s.leftTab = 'compare';
+  }
+
+  renderActionBar(ctx);
+  renderModeStrip(ctx);
+  renderStage(ctx);
+  showStatus(ctx, `Streaming ${count} fork${count > 1 ? 's' : ''}…`);
+
+  // Compile each arm lazily right before it streams so only one arm's base64
+  // multimodal request body sits in JS heap at a time on mobile WebKit.
+  const buildArmSpec = async (i) => {
     let resolvedArm;
+    const armWarnings = [];
     if (i === 0) {
       resolvedArm = {
         model: s.modelId,
@@ -2218,10 +2292,10 @@ async function startFork(ctx, {
             model: targetModelId,
             ...(s.systemPrompt ? { system: s.systemPrompt } : {}),
             inline_media: false,
-          }, { signal: ctx.signal });
-          if (!ctx.alive) { s.startingFork = false; return; }
+          }, { signal: controller.signal });
+          if (!ctx.alive || controller.signal.aborted) return null;
         } catch (err) {
-          allWarnings.push(`Arm ${i + 1} preset resolve failed (${err.message}); using raw preset fields.`);
+          armWarnings.push(`Arm ${i + 1} preset resolve failed (${err.message}); using raw preset fields.`);
         }
       }
       resolvedArm = resolveArmOverride(ov, {
@@ -2250,30 +2324,15 @@ async function startFork(ctx, {
       reticleFocus,
       voiceCastFromImage,
     });
-    allWarnings.push(...compiled.warnings);
-    specs.push({
+    const warnings = [...armWarnings, ...compiled.warnings];
+    if (warnings.length) showStatus(ctx, warnings[0]);
+    return {
       ...compiled,
       armModelId: resolvedArm.model,
       armParams: resolvedArm.params,
       armRecipe: resolvedArm.recipe,
-    });
-  }
-
-  const controller = ctx.linkedController();
-  s.startingFork = false;
-  s.running = { controller };
-  ctx.shell.setBusy(true, 'forking');
-  s.streamingNodeIds.clear();
-
-  // Auto-switch Left Pane to live Compare when streaming multiple forks side-by-side on desktop.
-  if (specs.length > 1 && !isPhoneViewport(ctx)) {
-    s.leftTab = 'compare';
-  }
-
-  renderActionBar(ctx);
-  renderModeStrip(ctx);
-  renderStage(ctx);
-  showStatus(ctx, allWarnings.length ? allWarnings[0] : `Streaming ${specs.length} fork${specs.length > 1 ? 's' : ''}…`);
+    };
+  };
 
   const createdIds = [];
   let wasAborted = false;
@@ -2281,9 +2340,10 @@ async function startFork(ctx, {
   let errCount = 0;
   try {
     await runSequentialForks({
-      specs,
+      count,
+      buildSpec: buildArmSpec,
       signal: controller.signal,
-      stopOnError: !(specs.length > 1),
+      stopOnError: !(count > 1),
       onStartArm: (i, spec) => {
         if (seedIntoEmptyRoot && i === 0) {
           s.weave.nodes[parentId].arm = {
@@ -2323,18 +2383,17 @@ async function startFork(ctx, {
         renderFooter(ctx);
       },
       onProgress: (i, prefill) => {
-        showStatus(ctx, `Fork ${i + 1}/${specs.length} · prefill ${prefill.processed}/${prefill.total}…`);
+        showStatus(ctx, `Fork ${i + 1}/${count} · prefill ${prefill.processed}/${prefill.total}…`);
       },
       onThinking: (i) => {
-        showStatus(ctx, `Fork ${i + 1}/${specs.length} · thinking…`);
+        showStatus(ctx, `Fork ${i + 1}/${count} · thinking…`);
       },
       onRetryWait: (i, wait) => {
-        showStatus(ctx, `Fork ${i + 1}/${specs.length} · server busy, retrying in ${wait}s…`);
+        showStatus(ctx, `Fork ${i + 1}/${count} · server busy, retrying in ${wait}s…`);
       },
-      onToken: (i, _delta, full) => {
+      onToken: (i, _delta, full, spec) => {
         const id = createdIds[i];
         if (!id || !s.weave.nodes[id]) return;
-        const spec = specs[i];
         if (spec.isSeedRoll) {
           const parsed = parseTupleRoll(full, spec.opener, { streaming: true });
           if (parsed.ready) setNodeText(s.weave, id, parsed.text);
@@ -2344,9 +2403,8 @@ async function startFork(ctx, {
         }
         s.paint();
       },
-      onCompleteArm: (i, { content, thinking, usage, aborted }) => {
+      onCompleteArm: (i, { content, thinking, usage, aborted }, spec) => {
         const id = createdIds[i];
-        const spec = specs[i];
         if (id) s.streamingNodeIds.delete(id);
         if (aborted) wasAborted = true;
         else okCount += 1;
@@ -2379,6 +2437,7 @@ async function startFork(ctx, {
       },
     });
   } finally {
+    extraImages.length = 0;
     s.running = null;
     ctx.shell.setBusy(false);
     s.streamingNodeIds.clear();

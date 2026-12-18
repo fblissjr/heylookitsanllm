@@ -22,6 +22,9 @@ import { releaseCanvas } from './utils.js';
 
 // Longest edge, in pixels, that a staged image is reduced to in 'auto' mode.
 export const MAX_EDGE_PX = 2048;
+// Longest edge for composer/stage preview thumbnails so @3x mobile WebKit
+// does not allocate full-resolution GPU textures for tiny 48-96 px tiles.
+export const THUMB_MAX_EDGE_PX = 240;
 // iOS Safari / WebKit hard canvas pixel ceiling (4096 x 4096 = 16,777,216 px).
 const MAX_CANVAS_PIXELS = 16_777_216;
 
@@ -293,6 +296,40 @@ export async function resizeImageTo(file, w, h) {
     return blob ? { blob, mediaType: type, width: targetW, height: targetH } : null;
   } catch {
     return null;
+  } finally {
+    releaseDecoded(bitmap);
+    releaseCanvas(canvas);
+  }
+}
+
+// Create a lightweight downscaled preview thumbnail Blob (<= maxEdge px) so
+// tiny attachment/stage tiles never force @3x WebKit to decode full 2048 px
+// bitmaps (~16 MB GPU textures) just to paint a 48-96 px thumbnail.
+// Falls back to the original blob if already small or if decoding fails.
+export async function createThumbnailBlob(source, { maxEdge = THUMB_MAX_EDGE_PX, quality = 0.78 } = {}) {
+  if (!source) return source;
+  let bitmap = null;
+  let canvas = null;
+  try {
+    bitmap = await decode(source);
+    const w = bitmapWidth(bitmap);
+    const h = bitmapHeight(bitmap);
+    const longest = Math.max(w, h);
+    if (!w || !h || longest <= maxEdge) return source;
+    const scale = maxEdge / longest;
+    const outW = Math.max(1, Math.round(w * scale));
+    const outH = Math.max(1, Math.round(h * scale));
+    canvas = typeof OffscreenCanvas === 'function'
+      ? new OffscreenCanvas(outW, outH)
+      : Object.assign(document.createElement('canvas'), { width: outW, height: outH });
+    const cx = canvas.getContext('2d');
+    if (!cx) return source;
+    cx.imageSmoothingQuality = 'medium';
+    cx.drawImage(bitmap, 0, 0, outW, outH);
+    const blob = await toBlob(canvas, 'image/jpeg', quality);
+    return blob || source;
+  } catch {
+    return source;
   } finally {
     releaseDecoded(bitmap);
     releaseCanvas(canvas);

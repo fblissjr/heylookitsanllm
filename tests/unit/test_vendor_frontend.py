@@ -56,6 +56,15 @@ class TestVendorFrontendIntegrity:
             assert row["ok"], f"{row['package']} failed: {row['errors']}"
             assert row["expected_sha256"], f"{row['package']} missing pinned sha256"
 
+    def test_frontend_vendor_query_pins_match_manifest(self):
+        manifest = vf.load_manifest(staged=False)
+        index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        markdown_js = (REPO_ROOT / "frontend" / "js" / "markdown.js").read_text(encoding="utf-8")
+        for pkg, entry in manifest["packages"].items():
+            expected_ref = f"vendor/{entry['dest']}?v={entry['version']}"
+            assert expected_ref in index_html, f"frontend/index.html missing {expected_ref} for {pkg}"
+            assert expected_ref in markdown_js, f"frontend/js/markdown.js missing {expected_ref} for {pkg}"
+
     def test_body_tampering_past_banner_is_caught_by_sha256(self, tmp_path, monkeypatch):
         vendor_dir = tmp_path / "vendor"
         vendor_dir.mkdir()

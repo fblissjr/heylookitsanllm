@@ -42,14 +42,22 @@ const PAINT_INTERVAL_MS = 66;
 const REMOTE_WATCH_MIN_MS = 1500;
 const REMOTE_WATCH_MAX_MS = 12000;
 const NO_DOC = Symbol('composer draft with no conversation yet');
+const MAX_COMPOSER_DRAFTS = 32;
 
 function stashComposerDraft(ctx) {
   const s = ctx.state;
   if (!s.textarea) return;
   const key = s.activeId ?? NO_DOC;
   const text = s.textarea.value;
-  if (text) s.composerDrafts.set(key, text);
-  else s.composerDrafts.delete(key);
+  s.composerDrafts.delete(key);
+  if (text) {
+    s.composerDrafts.set(key, text);
+    while (s.composerDrafts.size > MAX_COMPOSER_DRAFTS) {
+      const oldest = s.composerDrafts.keys().next().value;
+      if (oldest === undefined) break;
+      s.composerDrafts.delete(oldest);
+    }
+  }
 }
 
 function restoreComposerDraft(ctx) {
@@ -179,6 +187,10 @@ export default createApplet({
       samplers: 'enabled',
       scope: () => documentScopeNote('conversation', Boolean(s.activeId)),
       onOpen: s.presetBar.onDrawerOpen,
+      onClose: () => {
+        s.promptSection?.release?.();
+        s.promptSection = null;
+      },
       modelDefaults: () => ({ enable_thinking: currentThinkingDefault(ctx) }),
       samplerDefaults: () => currentModelRow(ctx)?.sampler_defaults ?? null,
       samplerSources: () => currentModelRow(ctx)?.sampler_sources ?? null,
@@ -923,6 +935,17 @@ function paintEnginePanel(ctx) {
 
 function paintReadout(ctx) {
   const s = ctx.state;
+  if (!s.readoutBtn || s.readoutQueued) return;
+  s.readoutQueued = true;
+  queueMicrotask(() => {
+    s.readoutQueued = false;
+    if (!ctx.alive) return;
+    paintReadoutNow(ctx);
+  });
+}
+
+function paintReadoutNow(ctx) {
+  const s = ctx.state;
   if (!s.readoutBtn) return;
   const id = s.modelSelect?.value;
   const row = id ? s.adminRows?.get(id) : null;
@@ -932,7 +955,10 @@ function paintReadout(ctx) {
   const runtime = readFact(engine?.runtime);
   if (runtime) parts.push(runtime);
 
-  const ctxSelectEl = s.barEl?.querySelector('.chat__ctx-select');
+  if (!s.ctxSelectEl || !s.ctxSelectEl.isConnected) {
+    s.ctxSelectEl = s.barEl?.querySelector('.chat__ctx-select') ?? null;
+  }
+  const ctxSelectEl = s.ctxSelectEl;
   const chosenCtx = ctxSelectEl && !ctxSelectEl.closest('[hidden]') && ctxSelectEl.value
     ? Number(ctxSelectEl.value) : null;
   const runningCtx = row?.loaded ? contextRunning(row) : null;

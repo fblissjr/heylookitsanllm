@@ -81,6 +81,7 @@ export function createCanvasController({
     hasFitted: false,
     lastLayout: null,
     lastWeave: null,
+    nodeTextEls: new Map(),
   };
 
   let lastZoomText = '';
@@ -342,6 +343,7 @@ export function createCanvasController({
     svg.replaceChildren(...edgeEls);
 
     const cardEls = [];
+    view.nodeTextEls.clear();
     for (const item of layout.nodes) {
       const node = weave.nodes[item.id];
       if (!node) continue;
@@ -377,6 +379,10 @@ export function createCanvasController({
         footLeft.push(createEl('span', { class: 'loom-pill' }, [`img ×${imgs.length}`]));
       }
 
+      const textEl = createEl('div', { class: 'loom-cnode__text' }, [
+        text || (node.kind === 'root' ? '(empty root)' : '(rolling…)'),
+      ]);
+      view.nodeTextEls.set(item.id, textEl);
       const card = createEl('div', {
         role: 'button',
         tabindex: '0',
@@ -384,7 +390,7 @@ export function createCanvasController({
         style: `left: ${item.x}px; top: ${item.y}px;${dimmed ? ' opacity: 0.38;' : ''}`,
         dataset: { nodeId: item.id },
       }, [
-        createEl('div', { class: 'loom-cnode__text' }, [text || (node.kind === 'root' ? '(empty root)' : '(rolling…)')]),
+        textEl,
         createEl('div', { class: 'loom-cnode__foot' }, [
           createEl('span', { style: 'display: inline-flex; gap: 4px; overflow: hidden;' }, footLeft),
           starBtn,
@@ -418,6 +424,13 @@ export function createCanvasController({
     }
   }
 
+  function updateNodeText(nodeId, text, isRoot = false) {
+    const el = view.nodeTextEls.get(nodeId);
+    if (!el || !el.isConnected) return false;
+    el.textContent = text || (isRoot ? '(empty root)' : '(rolling…)');
+    return true;
+  }
+
   function dispose() {
     if (transformRaf !== null) {
       cancelAnimationFrame(transformRaf);
@@ -428,6 +441,7 @@ export function createCanvasController({
     activePointers.clear();
     panState = null;
     pinchState = null;
+    view.nodeTextEls.clear();
     view.lastLayout = null;
     view.lastWeave = null;
   }
@@ -435,6 +449,7 @@ export function createCanvasController({
   return {
     element: wrap,
     render,
+    updateNodeText,
     fit,
     centerOnActive,
     resetFit() { view.hasFitted = false; },

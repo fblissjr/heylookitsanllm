@@ -3,7 +3,14 @@
 
 import { createEl } from '../../js/utils.js';
 import { api } from '../../js/api.js';
-import { prepareImage, resizeImageTo, blobToBase64, MAX_EDGE_PX, IMAGE_BUDGET_PRESETS } from '../../js/image-prep.js';
+import {
+  prepareImage,
+  resizeImageTo,
+  createThumbnailBlob,
+  blobToBase64,
+  MAX_EDGE_PX,
+  IMAGE_BUDGET_PRESETS,
+} from '../../js/image-prep.js';
 import { extractDataTransferMediaFiles } from '../../js/clipboard-media.js';
 
 // Pinned by tests/contract/test_model_load.py (2 * MAX_ATTACH_IMAGES <= image_plan.MAX_SIZES).
@@ -24,7 +31,8 @@ export const ATTACH_KINDS = {
         f,
         { budgetTokens, vision },
       );
-      return { blob, previewUrl: URL.createObjectURL(blob), mediaType, resized, sourceBytes: f.size,
+      const thumbBlob = await createThumbnailBlob(blob);
+      return { blob, previewUrl: URL.createObjectURL(thumbBlob), mediaType, resized, sourceBytes: f.size,
                original: f, width, height, sourceWidth, sourceHeight };
     },
   },
@@ -267,9 +275,11 @@ async function fitStagedImage(ctx, img) {
     ctx.chat.showStatus('Could not resize that image here -- it is still attached as it was.', true);
     return;
   }
+  const thumbBlob = await createThumbnailBlob(out.blob);
+  if (!ctx.alive || !ctx.state.pendingImages.includes(img)) return;
   if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
   Object.assign(img, { blob: out.blob, mediaType: out.mediaType, width: out.width,
-                       height: out.height, previewUrl: URL.createObjectURL(out.blob), resized: true });
+                       height: out.height, previewUrl: URL.createObjectURL(thumbBlob), resized: true });
   ctx.chat.showStatus(`Image resized to ${fit.w}×${fit.h}, the size ${img.plan.model} uses.`);
   renderAttachStrip(ctx);
   await priceStagedImages(ctx);

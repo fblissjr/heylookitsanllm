@@ -3,7 +3,7 @@
 
 import { request, requestId } from '../../js/api.js';
 import { streamMessages } from '../../js/streaming.js';
-import { prepareImage, blobToBase64 } from '../../js/image-prep.js';
+import { prepareImage, createThumbnailBlob, blobToBase64 } from '../../js/image-prep.js';
 import { releaseCanvas } from '../../js/utils.js';
 
 function loadImageElement(src) {
@@ -19,6 +19,16 @@ export async function prepareMediaFile(file) {
   const { blob, mediaType, width, height } = await prepareImage(file);
   const b64 = await blobToBase64(blob);
   const dataUrl = `data:${mediaType};base64,${b64}`;
+  let thumbDataUrl = dataUrl;
+  try {
+    const thumbBlob = await createThumbnailBlob(blob);
+    if (thumbBlob && thumbBlob !== blob) {
+      const thumbB64 = await blobToBase64(thumbBlob);
+      thumbDataUrl = `data:${thumbBlob.type || 'image/jpeg'};base64,${thumbB64}`;
+    }
+  } catch {
+    // Fall back to full dataUrl if thumbnail encoding fails.
+  }
   let w = width || 0;
   let h = height || 0;
   if (!w || !h) {
@@ -39,6 +49,7 @@ export async function prepareMediaFile(file) {
   }
   return {
     dataUrl,
+    thumbDataUrl,
     mediaType,
     w,
     h,
@@ -129,7 +140,9 @@ export function normalizeUsage(usage, performance) {
 // Runs Fork xN strictly sequentially so Fork #1 warms PrefixCacheStore + VisionFeatureCache
 // for Forks #2..N and respects heylook's process-wide B=1 FIFO generation gate.
 export async function runSequentialForks({
-  specs,
+  specs = null,
+  count = specs?.length ?? 0,
+  buildSpec = null,
   signal,
   stopOnError = true,
   onStartArm,
@@ -140,9 +153,18 @@ export async function runSequentialForks({
   onCompleteArm,
   onErrorArm,
 }) {
-  for (let i = 0; i < specs.length; i += 1) {
+  const total = specs ? specs.length : count;
+  for (let i = 0; i < total; i += 1) {
     if (signal?.aborted) break;
-    const spec = specs[i];
+    let spec;
+    try {
+      spec = buildSpec ? await buildSpec(i) : specs[i];
+    } catch (err) {
+      onErrorArm?.(i, err);
+      if (stopOnError) break;
+      continue;
+    }
+    if (!spec || signal?.aborted) break;
     const reqId = requestId();
     const onAbort = () => { cancelServerRequest(reqId); };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -155,22 +177,22 @@ export async function runSequentialForks({
         streamMessages(spec.body, {
           signal,
           requestId: reqId,
-          onToken: (delta, full) => onToken?.(i, delta, full),
-          onThinking: (delta, full) => onThinking?.(i, delta, full),
-          onProgress: (prefill) => onProgress?.(i, prefill),
-          onRetryWait: (wait, attempt) => onRetryWait?.(i, wait, attempt),
+          onToken: (delta, full) => onToken?.(i, delta, full, spec),
+          onThinking: (delta, full) => onThinking?.(i, delta, full, spec),
+          onProgress: (prefill) => onProgress?.(i, prefill, spec),
+          onRetryWait: (wait, attempt) => onRetryWait?.(i, wait, attempt, spec),
           onComplete: ({ content, thinking, usage, performance, aborted }) => {
             onCompleteArm?.(i, {
               content,
               thinking,
               usage: normalizeUsage(usage, performance),
               aborted,
-            });
+            }, spec);
             resolve();
           },
           onError: (err) => {
             failed = true;
-            onErrorArm?.(i, err);
+            onErrorArm?.(i, err, spec);
             resolve();
           },
         });

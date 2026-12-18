@@ -9,6 +9,16 @@ class HeylookMicCaptureProcessor extends AudioWorkletProcessor {
     super();
     this._buf = new Float32Array(BATCH_SAMPLES);
     this._offset = 0;
+    this.port.onmessage = (ev) => {
+      if (ev.data === 'flush') {
+        if (this._offset > 0) {
+          const tail = this._buf.slice(0, this._offset);
+          this._offset = 0;
+          this.port.postMessage(tail, [tail.buffer]);
+        }
+        this.port.postMessage({ flushed: true });
+      }
+    };
   }
 
   process(inputs) {

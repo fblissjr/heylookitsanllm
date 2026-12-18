@@ -402,6 +402,7 @@ export async function synthesizeWav({ payload, signal, reqId = requestId() }) {
 
 const MAX_MIC_RECORDING_SECONDS = 180;
 const PCM_BATCH_MIN_SAMPLES = 4096; // ~170 ms at 24 kHz after first chunk
+const PCM_DEFAULT_LOOKAHEAD_S = 3.0; // bound simultaneous WebKit AudioBuffer graph memory
 
 function needsAudioResume(ctx) {
   // iOS Safari transitions AudioContext to 'interrupted' (not 'suspended') on
@@ -440,6 +441,7 @@ export async function startMicRecorder({
   let totalSamples = 0;
   let maxSamples = Infinity;
   let closed = false;
+  let flushResolve = null;
 
   const pushChunk = (samples) => {
     if (closed || !samples?.length || totalSamples >= maxSamples) return;
@@ -492,7 +494,13 @@ export async function startMicRecorder({
         });
         worklet.port.onmessage = (ev) => {
           const data = ev.data;
-          if (data instanceof Float32Array) pushChunk(data);
+          if (data instanceof Float32Array) {
+            pushChunk(data);
+          } else if (data && data.flushed && flushResolve) {
+            const done = flushResolve;
+            flushResolve = null;
+            done();
+          }
         };
         processor = worklet;
         usedWorklet = true;
@@ -533,6 +541,27 @@ export async function startMicRecorder({
     },
     async stop() {
       const rate = audioCtx.sampleRate || 48000;
+      // Flush any trailing <4096-sample partial buffer from the AudioWorklet
+      // before closing the AudioContext so the last ~85 ms is never clipped.
+      if (!closed && processor?.port) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            if (flushResolve === done) flushResolve = null;
+            resolve();
+          }, 150);
+          const done = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          flushResolve = done;
+          try {
+            processor.port.postMessage('flush');
+          } catch {
+            flushResolve = null;
+            done();
+          }
+        });
+      }
       await teardown();
       const merged = new Float32Array(totalSamples);
       let off = 0;
@@ -559,8 +588,12 @@ export async function startMicRecorder({
 // Streaming 24 kHz PCM16LE player with instant cooperative barge-in stop
 // ---------------------------------------------------------------------------
 
-export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 1500 } = {}) {
-  let active = null; // { reqId, abort, sources, stopped }
+export function createPcmStreamPlayer({
+  audioContextFactory,
+  idleSuspendMs = 1500,
+  lookaheadSeconds = PCM_DEFAULT_LOOKAHEAD_S,
+} = {}) {
+  let active = null; // { reqId, abort, sources, queued, stopped }
   let sharedCtx = null;
   let idleTimer = null;
 
@@ -655,6 +688,7 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       try { src.disconnect?.(); } catch { /* ignore */ }
     }
     cur.sources.clear();
+    if (cur.queued) cur.queued.length = 0;
     if (sendCancel && cur.reqId) {
       cancelAudioRequest(cur.reqId);
     }
@@ -694,7 +728,7 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       signal.addEventListener('abort', onOuterAbort, { once: true });
     }
 
-    const run = { reqId, abort, sources: new Set(), stopped: false };
+    const run = { reqId, abort, sources: new Set(), queued: [], stopped: false };
     active = run;
 
     const startedAt = performance.now();
@@ -762,6 +796,53 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
       } else {
         const pendingChunks = [];
         let pendingSamples = 0;
+        let streamDone = false;
+        let drainResolve = null;
+        const maxLookahead = Number.isFinite(lookaheadSeconds) && lookaheadSeconds > 0
+          ? lookaheadSeconds
+          : PCM_DEFAULT_LOOKAHEAD_S;
+
+        const maybeResolveDrain = () => {
+          if (!drainResolve) return;
+          if (run.stopped || (streamDone && run.queued.length === 0 && run.sources.size === 0)) {
+            const done = drainResolve;
+            drainResolve = null;
+            done();
+          }
+        };
+
+        const pumpQueue = () => {
+          if (!audioCtx || run.stopped) {
+            run.queued.length = 0;
+            maybeResolveDrain();
+            return;
+          }
+          while (run.queued.length > 0) {
+            const now = audioCtx.currentTime;
+            const bufferedAhead = nextPlayTime - now;
+            // Always schedule at least one active source; cap lookahead so fast
+            // local TTS does not flood WebKit's audio graph with dozens of
+            // simultaneous Float32 AudioBuffers.
+            if (run.sources.size > 0 && bufferedAhead >= maxLookahead) break;
+            const merged = run.queued.shift();
+            const buf = audioCtx.createBuffer(1, merged.length, sampleRate);
+            buf.copyToChannel(merged, 0);
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
+            const startAt = nextPlayTime;
+            nextPlayTime += buf.duration;
+            run.sources.add(src);
+            src.onended = () => {
+              run.sources.delete(src);
+              try { src.disconnect?.(); } catch { /* ignore */ }
+              pumpQueue();
+              maybeResolveDrain();
+            };
+            src.start(startAt);
+          }
+        };
 
         const flushPending = () => {
           if (!pendingSamples || !audioCtx || run.stopped) {
@@ -782,22 +863,8 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
           }
           pendingChunks.length = 0;
           pendingSamples = 0;
-
-          const buf = audioCtx.createBuffer(1, merged.length, sampleRate);
-          buf.copyToChannel(merged, 0);
-          const src = audioCtx.createBufferSource();
-          src.buffer = buf;
-          src.connect(audioCtx.destination);
-          const now = audioCtx.currentTime;
-          if (nextPlayTime < now + 0.015) nextPlayTime = now + 0.02;
-          const startAt = nextPlayTime;
-          nextPlayTime += buf.duration;
-          run.sources.add(src);
-          src.onended = () => {
-            run.sources.delete(src);
-            try { src.disconnect?.(); } catch { /* ignore */ }
-          };
-          src.start(startAt);
+          run.queued.push(merged);
+          pumpQueue();
         };
 
         try {
@@ -835,14 +902,26 @@ export function createPcmStreamPlayer({ audioContextFactory, idleSuspendMs = 150
             });
           }
           flushPending();
+          streamDone = true;
+          pumpQueue();
         } finally {
           pendingChunks.length = 0;
           pendingSamples = 0;
           reader.cancel().catch(() => {});
         }
 
-        // Wait cleanly for already-scheduled tail buffers to finish playing unless stopped.
-        if (audioCtx && !run.stopped && nextPlayTime > audioCtx.currentTime) {
+        // Wait cleanly for queued + scheduled tail buffers to finish playing unless stopped.
+        if (audioCtx && !run.stopped && (run.queued.length > 0 || run.sources.size > 0)) {
+          await new Promise((resolve) => {
+            drainResolve = resolve;
+            const onAbort = () => {
+              if (drainResolve === resolve) drainResolve = null;
+              resolve();
+            };
+            abort.signal.addEventListener('abort', onAbort, { once: true });
+            maybeResolveDrain();
+          });
+        } else if (audioCtx && !run.stopped && nextPlayTime > audioCtx.currentTime) {
           const remainMs = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000);
           await new Promise((resolve) => {
             const timer = setTimeout(resolve, remainMs + 40);

@@ -297,3 +297,63 @@ test('iOS opt: releaseCanvas zeroes canvas dimensions safely to release WebKit I
   assert.equal(c.height, 0);
   releaseCanvas(null);
 });
+
+test('iOS opt: mic-worklet flushes trailing <4096-sample buffer on flush command', async () => {
+  const fs = await import('node:fs/promises');
+  const vm = await import('node:vm');
+  const src = await fs.readFile(new URL('../../frontend/js/mic-worklet.js', import.meta.url), 'utf8');
+  let RegisteredCtor = null;
+  const posted = [];
+  class FakeAudioWorkletProcessor {
+    constructor() {
+      this.port = {
+        onmessage: null,
+        postMessage(msg) { posted.push(msg); },
+      };
+    }
+  }
+  vm.runInNewContext(src, {
+    AudioWorkletProcessor: FakeAudioWorkletProcessor,
+    registerProcessor: (_name, Ctor) => { RegisteredCtor = Ctor; },
+    Float32Array,
+  });
+  assert.ok(RegisteredCtor, 'mic-worklet must register HeylookMicCaptureProcessor');
+  const proc = new RegisteredCtor();
+  // Feed 500 samples (< 4096 batch threshold), then send 'flush'.
+  const tail = new Float32Array(500).fill(0.25);
+  proc.process([[tail]]);
+  assert.equal(posted.length, 0, 'partial batch must wait before flush');
+  proc.port.onmessage({ data: 'flush' });
+  assert.equal(posted.length, 2, 'flush must emit trailing Float32Array and { flushed: true }');
+  assert.ok(posted[0] instanceof Float32Array);
+  assert.equal(posted[0].length, 500);
+  assert.equal(posted[0][0], 0.25);
+  assert.equal(posted[1]?.flushed, true);
+});
+
+test('iOS opt: runSequentialForks compiles each arm lazily via buildSpec instead of upfront', async () => {
+  const { runSequentialForks } = await import('../../frontend/applets/loom/runner.js');
+  const events = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const sse = [
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('');
+    return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  };
+  try {
+    await runSequentialForks({
+      count: 2,
+      buildSpec: async (i) => {
+        events.push(`build:${i}`);
+        return { body: { model: 'm', messages: [{ role: 'user', content: `arm ${i}` }], stream: true } };
+      },
+      onStartArm: (i) => events.push(`start:${i}`),
+      onCompleteArm: (i) => events.push(`done:${i}`),
+    });
+    assert.deepEqual(events, ['build:0', 'start:0', 'done:0', 'build:1', 'start:1', 'done:1']);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

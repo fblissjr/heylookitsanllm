@@ -295,6 +295,8 @@
     min-height: 0;
     padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  #main.shell-main--transitioning {
     view-transition-name: applet-stage;
   }
 
@@ -338,7 +340,14 @@
   .switcher-dialog:not([open]) { display: none; }
   .switcher-dialog::backdrop {
     background: var(--scrim);
-    opacity: 0;
+    opacity: 1;
+    transition: opacity var(--t-fast) var(--ease),
+                overlay var(--t-fast),
+                display var(--t-fast);
+    transition-behavior: allow-discrete;
+  }
+  @starting-style {
+    .switcher-dialog[open]::backdrop { opacity: 0; }
   }
 
   .switcher-scroller {
@@ -358,28 +367,6 @@
     content: "";
     scroll-snap-align: end;
     scroll-initial-target: nearest;
-  }
-
-  @supports (animation-timeline: scroll()) {
-    .switcher-dialog {
-      timeline-scope: --switcher-fade;
-    }
-    .switcher-scroller {
-      scroll-timeline: --switcher-fade x;
-    }
-    .switcher-dialog::backdrop {
-      animation: switcher-fade-backdrop linear both;
-      animation-timeline: --switcher-fade;
-    }
-    @keyframes switcher-fade-backdrop {
-      0%   { opacity: 1; }
-      100% { opacity: 0; }
-    }
-  }
-  @supports not (animation-timeline: scroll()) {
-    .switcher-dialog[open]::backdrop {
-      opacity: 1;
-    }
   }
 
   .switcher-sheet {
