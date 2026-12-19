@@ -45,12 +45,15 @@ def main() -> int:
             if not isinstance(data["settings"], dict):
                 raise ValueError("[settings] must be a TOML table")
             SettingsSchema(**data["settings"])
-    except ImportError as exc:
-        # The venv is not synced. That is not a heylook.toml problem, so do not
-        # block the edit over it.
-        print(f"heylook.toml hook skipped: {exc}", file=sys.stderr)
-        return 0
-    except Exception as exc:  # pydantic ValidationError and friends
+    except ModuleNotFoundError as exc:
+        if exc.name in ("heylook_llm", "pydantic"):
+            # The venv is not synced. That is not a heylook.toml problem, so do not
+            # block the edit over it.
+            print(f"heylook.toml hook skipped: {exc}", file=sys.stderr)
+            return 0
+        print(f"heylook.toml validation failed to import dependency: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # pydantic ValidationError, internal ImportError, etc.
         print(
             "heylook.toml fails the validation the server runs at startup, so "
             "the server would refuse to start. Fix the entry before moving on.\n"

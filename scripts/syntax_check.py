@@ -10,6 +10,12 @@ from pathlib import Path
 
 
 def _find_ruff():
+    venv_sibling = Path(sys.executable).resolve().parent / "ruff"
+    if venv_sibling.is_file() and os.access(venv_sibling, os.X_OK):
+        return str(venv_sibling)
+    repo_venv = Path(".venv/bin/ruff")
+    if repo_venv.is_file() and os.access(repo_venv, os.X_OK):
+        return str(repo_venv)
     ruff = shutil.which("ruff")
     if ruff:
         return ruff
@@ -17,6 +23,10 @@ def _find_ruff():
     if fallback.is_file() and os.access(fallback, os.X_OK):
         return str(fallback)
     return None
+
+
+def _allow_missing_ruff():
+    return os.environ.get("HEYLOOK_ALLOW_NO_RUFF", "").strip().lower() in ("1", "true", "yes")
 
 
 def check_syntax_source(filepath, source):
@@ -44,8 +54,11 @@ def check_syntax(filepath):
 def check_lint():
     ruff = _find_ruff()
     if not ruff:
-        print("Note: ruff not found on PATH; skipped F401/F821/F841 lint.")
-        return True
+        if _allow_missing_ruff():
+            print("Note: ruff not found; skipped F401/F821/F841 lint (HEYLOOK_ALLOW_NO_RUFF=1).")
+            return True
+        print("Error: ruff not found (set HEYLOOK_ALLOW_NO_RUFF=1 to bypass F401/F821/F841 lint).", file=sys.stderr)
+        return False
     proc = subprocess.run(
         [ruff, "check", "--select", "F401,F821,F841", "src/heylook_llm/"],
         check=False,
@@ -74,7 +87,11 @@ def check_staged():
 
     ruff = _find_ruff()
     if not ruff:
-        print("Note: ruff not found on PATH; skipped F401/F821/F841 lint.")
+        if _allow_missing_ruff():
+            print("Note: ruff not found; skipped F401/F821/F841 lint (HEYLOOK_ALLOW_NO_RUFF=1).")
+        else:
+            print("Error: ruff not found (set HEYLOOK_ALLOW_NO_RUFF=1 to bypass F401/F821/F841 lint).", file=sys.stderr)
+            return False
 
     ok = True
     for filepath in staged_py:

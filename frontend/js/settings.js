@@ -49,9 +49,9 @@ export const PARAM_META = {
   seed:                    { label: 'Seed', type: 'number', min: 0, max: 4294967294, step: 1, section: 'advanced' },
 };
 
-// Merge server-authoritative capability and dependency rules from
-// GET /v1/presets/schema onto PARAM_META without clobbering local UI
-// presentation hints (label, section, step, min/max widget hints, note).
+// Merge server-authoritative capability, dependency, and numeric bound rules
+// from GET /v1/presets/schema onto PARAM_META without clobbering local UI
+// presentation hints (label, section, step, note, blank).
 export function hydratePresetSchema(schema) {
   const fields = schema?.sampler_fields;
   if (!fields || typeof fields !== 'object') return false;
@@ -64,6 +64,20 @@ export function hydratePresetSchema(schema) {
       else delete meta.requiresCap;
     }
     if ('depends_on' in spec) meta.dependsOn = spec.depends_on ? { ...spec.depends_on } : null;
+    if (meta.type === 'number') {
+      if (typeof spec.min === 'number' && Number.isFinite(spec.min)) {
+        meta.min = spec.min;
+      } else if (
+        spec.type === 'integer'
+        && typeof spec.exclusive_min === 'number'
+        && Number.isFinite(spec.exclusive_min)
+      ) {
+        meta.min = spec.exclusive_min + 1;
+      }
+      if (typeof spec.max === 'number' && Number.isFinite(spec.max)) {
+        meta.max = spec.max;
+      }
+    }
     updated = true;
   }
   return updated;

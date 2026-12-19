@@ -1070,7 +1070,7 @@ function patchLeftPaneNodesInPlace(ctx, nodeIds) {
       if (!el || !el.isConnected) return false;
       el.classList.toggle('loom-trow__text--empty', !text);
       el.textContent = text
-        || (isRoot ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)');
+        || (isRoot ? 'Empty root — start writing in the editor, roll a seed, or drop an image…' : '(streaming…)');
     } else if (s.leftTab === 'canvas') {
       if (!s.canvasCtrl.updateNodeText(id, text, isRoot)) return false;
     } else {
@@ -1210,7 +1210,7 @@ function renderTreeView(ctx) {
     }
 
     const textEl = createEl('div', { class: `loom-trow__text${text ? '' : ' loom-trow__text--empty'}` }, [
-      text || (node.kind === 'root' ? 'Empty root — start writing on the right, roll a seed, or drop an image…' : '(streaming…)'),
+      text || (node.kind === 'root' ? 'Empty root — start writing in the editor, roll a seed, or drop an image…' : '(streaming…)'),
     ]);
     s.treeTextEls.set(id, textEl);
     const mainCol = createEl('div', { class: 'loom-trow__main' }, [

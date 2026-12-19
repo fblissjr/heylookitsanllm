@@ -47,10 +47,14 @@ def refusal(command: str) -> str | None:
         if i >= len(tokens):
             continue
         sub, args = tokens[i], tokens[i + 1:]
-        if sub == "add":
+        if sub in ("add", "stage"):
             for arg in args:
-                if arg in BROAD_ADD_ARGS or set(_short_flags(arg)) & {"A", "u"}:
-                    return f"`git add {arg}` stages every change in the checkout"
+                if (
+                    arg in BROAD_ADD_ARGS
+                    or arg.rstrip("/") == "."
+                    or set(_short_flags(arg)) & {"A", "u"}
+                ):
+                    return f"`git {sub} {arg}` stages every change in the checkout"
         elif sub == "commit":
             for arg in args:
                 if arg == "--all" or "a" in _short_flags(arg):

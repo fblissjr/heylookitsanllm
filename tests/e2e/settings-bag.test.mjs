@@ -248,6 +248,30 @@ test('hydratePresetSchema hydrates capability and dependsOn without dead writes'
   }
 });
 
+test('Wave B4: hydratePresetSchema hydrates numeric min/max and integer exclusive_min without clobbering UI hints', () => {
+  const prevTemp = { ...PARAM_META.temperature };
+  const prevMax = { ...PARAM_META.max_tokens };
+  try {
+    const ok = hydratePresetSchema({
+      sampler_fields: {
+        temperature: { type: 'number', min: 0.0, max: 3.0, capability: null, depends_on: null },
+        max_tokens: { type: 'integer', exclusive_min: 0, max: 131072, capability: null, depends_on: null },
+      },
+    });
+    assert.equal(ok, true);
+    assert.equal(PARAM_META.temperature.min, 0.0);
+    assert.equal(PARAM_META.temperature.max, 3.0);
+    assert.equal(PARAM_META.temperature.step, prevTemp.step);
+    assert.equal(PARAM_META.temperature.label, prevTemp.label);
+    assert.equal(PARAM_META.max_tokens.min, 1);
+    assert.equal(PARAM_META.max_tokens.max, 131072);
+    assert.equal(PARAM_META.max_tokens.section, prevMax.section);
+  } finally {
+    Object.assign(PARAM_META.temperature, prevTemp);
+    Object.assign(PARAM_META.max_tokens, prevMax);
+  }
+});
+
 test('createServerStore tracks and emits boot warnings for #/perf visibility', () => {
   const store = createServerStore({});
   const seen = [];
