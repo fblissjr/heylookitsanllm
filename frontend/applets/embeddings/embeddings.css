@@ -60,15 +60,18 @@
     .embeddings__dialog-head { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); margin-bottom: var(--space-2); }
     .embeddings__preview-media { max-width: 100%; max-height: 75dvh; display: block; margin: 0 auto; }
     .embeddings__best { font-weight: 700; background: var(--brand-tint); }
-    .embeddings__hit { color: var(--brand); }
+    .embeddings__hit { color: var(--accent); }
     .embeddings__miss { color: var(--danger); }
     .embeddings__beaten { display: block; color: var(--ink-muted); font-size: var(--text-xs); }
 
     @container applet (max-width: 767px) {
       .embeddings { padding-top: var(--space-4); }
     }
-    @media (hover: none) {
-      .embeddings .btn, .embeddings .input, .embeddings select { min-height: var(--ctrl-h-touch); }
+    @media (hover: none), (pointer: coarse) {
+      .embeddings .btn,
+      .embeddings .input,
+      .embeddings select,
+      .embeddings summary { min-height: var(--ctrl-h-touch); }
     }
   }
 }

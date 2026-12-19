@@ -113,8 +113,9 @@ globalThis.FileReader = class FakeFileReader {
 };
 
 const { ctxStepsFor } = await import('../../frontend/js/context-select.js');
-const { createEl } = await import('../../frontend/js/utils.js');
+const { createEl, armedConfirm } = await import('../../frontend/js/utils.js');
 const { createPromptSection } = await import('../../frontend/js/prompt-section.js');
+const { attachableFiles } = await import('../../frontend/applets/chat/attachments.js');
 const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
@@ -504,4 +505,22 @@ test('Wave F2: createServerStore.updateAdminRow on unloaded cache does not suppr
   const rows = await store.getAdminModels();
   assert.equal(adminFetches, 1);
   assert.equal(rows.length, 2);
+});
+
+test('Wave F3/F4: attachableFiles accepts empty-MIME HEIC/HEIF photos and armedConfirm updates/restores aria-label', () => {
+  const heic = { name: 'IMG_0042.HEIC', type: '' };
+  const svg = { name: 'icon.svg', type: 'image/svg+xml' };
+  const pdf = { name: 'doc.pdf', type: '' };
+  const matched = attachableFiles([heic, svg, pdf]);
+  assert.deepEqual(matched.map((f) => f.name), ['IMG_0042.HEIC']);
+
+  const btn = createEl('button', { type: 'button', 'aria-label': 'Delete conversation' }, ['Delete']);
+  btn.getAttribute = (k) => btn.attrs[k] ?? null;
+  let fired = 0;
+  armedConfirm(btn, () => { fired += 1; }, 'Confirm?');
+  btn.dispatch('click');
+  assert.equal(fired, 0);
+  assert.equal(btn.attrs['aria-label'], 'Confirm? — Delete conversation');
+  btn.disarm();
+  assert.equal(btn.attrs['aria-label'], 'Delete conversation');
 });

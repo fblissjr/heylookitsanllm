@@ -249,6 +249,7 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
   // e.g. the sidebar's Del) must come back as the icon after a disarm, not
   // as an empty button. The armed label itself is still plain text.
   let original = btn.innerHTML;
+  let originalAriaLabel = null;
   let armed = false;
   let timer = null;
   let armedFor = null; // what the pending arm is a promise ABOUT
@@ -264,11 +265,17 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
   });
 
   function arm() {
-    if (!armed) original = btn.innerHTML;
+    if (!armed) {
+      original = btn.innerHTML;
+      originalAriaLabel = btn.getAttribute?.('aria-label') ?? null;
+    }
     armed = true;
     armedFor = target?.() ?? null;
     btn.classList.add('btn--armed');
     btn.textContent = armedLabel;
+    if (originalAriaLabel != null) {
+      btn.setAttribute?.('aria-label', `${armedLabel} — ${originalAriaLabel}`);
+    }
     // Long enough to READ the confirmation and decide on a phone. At 3s a
     // careful reader's second tap landed as a fresh FIRST tap, which reads as
     // "the button didn't work" -- the cost fell on exactly the people the
@@ -278,13 +285,6 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
     timer = setTimeout(disarm, 8000);
   }
 
-  // Cancel a pending arm. `target` makes a stale arm HARMLESS; disarm makes it
-  // VISIBLY gone, which is a different job -- a button still reading "Overwrite
-  // prompt?" while aimed somewhere else is a lie even though clicking it is now
-  // safe. Consumers call this from whatever re-aims or withdraws the action
-  // (the Presets page's editor on a prompt edit, the Save sheet when its
-  // Overwrite option stops applying). Exposed on the button, so a caller that never
-  // re-aims can ignore it.
   function disarm() {
     if (!armed) return;
     clearTimeout(timer);
@@ -292,6 +292,10 @@ export function armedConfirm(btn, action, armedLabel = 'Confirm?', when = null, 
     armedFor = null;
     btn.classList.remove('btn--armed');
     btn.innerHTML = original;
+    if (originalAriaLabel != null) {
+      btn.setAttribute?.('aria-label', originalAriaLabel);
+    }
+    originalAriaLabel = null;
   }
   btn.disarm = disarm;
   return btn;

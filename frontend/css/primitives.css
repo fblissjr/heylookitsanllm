@@ -185,11 +185,12 @@
         .prompt-preview, .code-block__head) .btn--sm::after {
       content: '';
       position: absolute;
-      inset-inline: 0;
+      inset-inline: -4px;
       inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
     }
     .message-edit__buttons .btn--sm,
-    .sysprompt__actions .btn--sm { min-height: var(--ctrl-h-touch); }
+    .sysprompt__actions .btn--sm,
+    .sysprompt-clear { min-height: var(--ctrl-h-touch); }
   }
 
   /* On touch, 1rem tracks iOS Dynamic Type Text Size; @layer overrides beats
@@ -197,7 +198,7 @@
   @media (pointer: coarse) {
     html { font: -apple-system-body; font-family: var(--font); }
     input:not([type="checkbox"], [type="radio"], [type="range"], [type="button"], [type="submit"], [type="reset"]),
-    .input, select, textarea {
+    .input, select, textarea, [contenteditable] {
       font-size: max(16px, 1rem);
     }
   }

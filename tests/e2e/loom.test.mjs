@@ -487,3 +487,13 @@ test('substrates: Fork lenses, resolveArmOverride, reticleFocus, and voiceCastFr
   });
   assert.match(castReq.body.messages[0].content[1].text, /3 distinct @handles reacting directly/);
 });
+
+test('Wave F3: ensureMedia keeps thumbDataUrl in memory while serializeWeave omits it', () => {
+  const w = createWeave({ text: 'scene' });
+  const thumb = 'data:image/jpeg;base64,/9j/2wBDAAEBAQEBAQ==';
+  const ref = ensureMedia(w, { ...SAMPLE_IMG, thumbDataUrl: thumb });
+  assert.equal(w.media[ref].thumbDataUrl, thumb);
+  const serialized = serializeWeave(w, { includeMedia: true });
+  assert.equal('thumbDataUrl' in serialized.media[ref], false);
+  assert.equal(serialized.media[ref].dataUrl, SAMPLE_IMG.dataUrl);
+});

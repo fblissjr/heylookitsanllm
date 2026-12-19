@@ -1,12 +1,12 @@
 # Current Work
 
-Last updated: 2026-12-19, v2.0.520, `main`.
+Last updated: 2026-12-19, v2.0.521, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live operational caveats, and the recent verification baseline. Mechanisms live in `AGENTS.md` and `.claude/rules/`, small standalone items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), and full release history in `CHANGELOG.md`.
 
 ## Active Mini-Projects
 
-- [Wave 3B & Architectural Hardening (`mlx-vlm` Exit + Frontend P0–P4)](./active/wave3b_mlx_vlm_exit.md) — `VISION.md` Principle 6 updated for the two-tier owned/adopted boundary; Track A (Frontend Waves F1–F4) and Track B (Backend Waves B0–B4 + B3B) active.
+- [Wave 3B & Architectural Hardening (`mlx-vlm` Exit + Frontend P0–P4)](./active/wave3b_mlx_vlm_exit.md) — `VISION.md` Principle 6 updated for the two-tier owned/adopted boundary; Track A (Frontend Waves F1–F4) complete (`v2.0.519`–`v2.0.521`), Track B (Backend Waves B0–B4 + B3B) active.
 
 Parallel sessions add their own `docs/project/active/<slug>.md` (see [active/README.md](./active/README.md)) and a row above, then `git rm` both when done.
 
@@ -22,7 +22,7 @@ Only what was actually run, and when. Keep only the latest 3–4 releases here; 
 
 | Suite | Result | As of |
 |---|---|---|
+| v2.0.521 Frontend Waves F3+F4 (battery, Jetsam, iOS 27.3 Safari, contrast & a11y) + live visual QA (`CHANGELOG.md`) | Live Chrome CDP E2E (`gemma-4-26B-A4B-it-qat-4bit-g32`) **`53/53` passed** (`1` skipped, `0` page errors, `52s`); `node --test tests/e2e/*.test.mjs` **`92/92`** (3 new F3/F4 tests); CSS/frontend/docs/vendor/contract pytest guards **`115/115`** (`KNOWN_LIGHT_MISSES` empty); `vendor_frontend.py --verify`, `syntax_check.py` (193/193), `check_version_sync.py`, `guard_stable_channel.sh` clean; independent Visual QA Verifier **PASS** across 9 desktop + iPhone 17 Pro portrait/landscape stills & 3 `.1fps` clips (`0` blocking defects; `internal/log/log_2026-12-19.md`). | v2.0.521 |
 | v2.0.520 Wave B0 telemetry, CoreAI cancel order, sandbox-safe Metal skips & native MLX `0.33.0` 4-bit/argmax/`pad4` routing (`CHANGELOG.md`) | Full Metal `tests/unit/` + `tests/contract/` **`2,650 passed`** (2 subtests; 1 unrelated failure in unstaged `streaming_utils.py` WIP from parallel session); sandboxed pytest on the 4 fixed Metal test files + telemetry/boundary/rule/hygiene suites **`41 passed, 43 skipped`** (0 `SIGABRT`); `syntax_check.py` (193/193), `check_version_sync.py`, `guard_stable_channel.sh` clean; Wave B1 kernel micro-benchmarks, ULP/argmax parity & `scripts/perf_ab.py` recorded in `internal/log/log_2026-12-19.md`. | v2.0.520 |
 | v2.0.519 `VISION.md` Principle 6 update (Wave 3B active) & Frontend Waves F1+F2 (`CHANGELOG.md`) | Live Chrome CDP E2E (`gemma-4-26B-A4B-it-qat-4bit-g32`) **`53/53` passed** (`1` skipped, `0` page errors, `53s`); `node --test tests/e2e/*.test.mjs` **`89/89`** (7 new regression tests); frontend/docs/contract pytest guards **`114/114`**; `vendor_frontend.py --verify`, `syntax_check.py` (193/193), `check_version_sync.py`, `guard_stable_channel.sh` clean (`internal/log/log_2026-12-19.md`). | v2.0.519 |
 | v2.0.518 Depth-only think chip (`isThinkingOff`/`activeDepthLevel`), `preset-bar.js` async close guard, `MuseGlimmer` wrapper forwarding & Anatomy parser phases (`CHANGELOG.md`) | Live Chrome CDP E2E **`53/53` passed** (`1` skipped, `0` page errors, `52s`); `node --test tests/e2e/*.test.mjs` **`82/82`**; full Metal `tests/unit/` + `tests/contract/` **`2,646/2,646` passed** (2 subtests); real-browser `meta-models_Muse-Glimmer-1.5-30B-INT4-mlx` DOM check passed (`Think: Xhigh`, drawer `Default (xhigh)`, chip cycle `Think: Low`, `mlx-vlm (native)`, `#/models` `2 notes`, `draft_block_size` `default 8`, `0` errors); `vendor_frontend.py --verify`, `syntax_check.py` (193/193), `guard_stable_channel.sh` clean (`internal/log/log_2026-12-19.md`). | v2.0.518 |
-| v2.0.517 Native `muse_glimmer` (30B + bidirectional SWA DFlash-2), `pack_muse_glimmer_int4.py`, Stage 1 core fixes & MLX `0.33.0` native `qmm`/`argmax` (`CHANGELOG.md`) | Full Metal `tests/unit/` + `tests/contract/` **`2,644/2,644` passed** (2 subtests, incl. 11 `test_native_muse_glimmer.py` and 5 `test_pack_muse_glimmer_int4.py`); `syntax_check.py` (193/193), `check_version_sync.py`, `guard_stable_channel.sh` clean; live `vlm_parity_probe.py` (`8bit` `ok: true`, cached features exact), `chain_probe.py --vision` (`INT4-mlx` 5/5 exact, `8bit` 4/5 exact + 1 near-tie), and isolated `:8991` HTTP/SSE smoke (`block_size=8`, `kernels`, `spec_in_force`, low/high effort, schema-typed ATEM tool call, `vision_prefix_skipped=1`) passed (`internal/log/log_2026-12-19.md`). | v2.0.517 |

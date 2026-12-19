@@ -742,7 +742,7 @@ export default createApplet({
           </label>
           <label class="capture-label">
             <span>Prompt</span>
-            <textarea class="input" data-ref="capture-prompt" rows="3" required autofocus placeholder="Enter a prompt to trace on the currently loaded MLX model…"></textarea>
+            <textarea class="input" data-ref="capture-prompt" rows="3" required placeholder="Enter a prompt to trace on the currently loaded MLX model…"></textarea>
           </label>
           <details class="capture-contrast" data-ref="capture-contrast-details">
             <summary>Optional contrast / neutral prompt (enables 2-prompt circuit diff)</summary>

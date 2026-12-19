@@ -103,17 +103,19 @@
 
     .perf-bar {
       position: relative;
-      height: 5px;
+      height: 6px;
       border-radius: 3px;
-      background: var(--line);
+      background: var(--surface-2);
+      border: 1px solid var(--line);
       overflow: hidden;
     }
     .perf-bar__fill {
       height: 100%;
       width: 0;
-      background: var(--brand);
-      opacity: 0.55;
-      border-radius: 3px;
+      /* DESIGN.md §1.2: derive magnitude bar fills from --brand via color-mix
+         so light mode stays legible without losing the golden brand accent. */
+      background: color-mix(in oklch, var(--brand) 35%, var(--accent));
+      border-radius: 2px;
     }
     .perf-bar--sm {
       height: 4px;

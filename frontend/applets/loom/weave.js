@@ -174,7 +174,7 @@ export function getSiblings(weave, nodeId = weave.activeId) {
   return getChildren(weave, node.parentId);
 }
 
-export function ensureMedia(weave, { dataUrl, mediaType = 'image/jpeg', w = 0, h = 0, name = '' }) {
+export function ensureMedia(weave, { dataUrl, thumbDataUrl = '', mediaType = 'image/jpeg', w = 0, h = 0, name = '' }) {
   if (!isSafeImageDataUrl(dataUrl)) {
     throw new Error('Unsupported or unsafe image data URL.');
   }
@@ -189,11 +189,14 @@ export function ensureMedia(weave, { dataUrl, mediaType = 'image/jpeg', w = 0, h
     weave.media[ref] = {
       blobRef: ref,
       dataUrl,
+      ...(thumbDataUrl && isSafeImageDataUrl(thumbDataUrl) ? { thumbDataUrl } : {}),
       mediaType,
       w: Number(w) || 0,
       h: Number(h) || 0,
       name: String(name || ''),
     };
+  } else if (thumbDataUrl && !weave.media[ref].thumbDataUrl && isSafeImageDataUrl(thumbDataUrl)) {
+    weave.media[ref].thumbDataUrl = thumbDataUrl;
   }
   return ref;
 }
@@ -496,7 +499,10 @@ export function serializeWeave(weave, { includeMedia = true } = {}) {
   const media = {};
   if (includeMedia) {
     for (const [ref, entry] of Object.entries(weave.media)) {
-      media[ref] = { ...entry };
+      // Omit transient thumbDataUrl from serialized exports/saves to stay well
+      // under loom_api's 25 MiB payload cap (rebuilt lazily when needed).
+      const { thumbDataUrl: _omitThumb, ...persisted } = entry;
+      media[ref] = persisted;
     }
   }
   return {

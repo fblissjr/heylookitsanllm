@@ -1578,6 +1578,30 @@
 
     /* ================= phone companion mode (<= 768px) ================= */
 
+    @media (max-height: 500px) and (pointer: coarse) {
+      .loom-header__actions { display: none; }
+      .loom-phone-switch {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .loom-phone-switch .loom-seg { inline-size: 100%; }
+      .loom-phone-switch .loom-seg__btn {
+        flex: 1 1 0;
+        min-block-size: var(--ctrl-h-touch);
+        font-size: var(--text-sm);
+      }
+      .loom-split {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(0, 1fr);
+      }
+      .loom-splitter { display: none; }
+      .loom-split[data-phone-pane="write"] .loom-left { display: none; }
+      .loom-split[data-phone-pane="explore"] .loom-right { display: none; }
+      .loom-footer__right,
+      .loom-footer__telemetry { display: none; }
+    }
+
     @container applet (max-width: 768px) {
       .loom-header {
         flex-wrap: wrap;
@@ -1651,7 +1675,7 @@
 
     /* ================= touch ergonomics (DESIGN.md §7) ================= */
 
-    @media (hover: none) {
+    @media (hover: none), (pointer: coarse) {
       .loom-trow__actions {
         opacity: 1;
       }
@@ -1673,7 +1697,17 @@
       .loom-canvas-hud .btn,
       .loom-lens-chip,
       .loom-voice-chip,
-      .loom-star-filter {
+      .loom-star-filter,
+      .loom-icon-btn,
+      .loom-trow__fold,
+      .loom-inline-fork,
+      .loom-saved-row__open,
+      .loom-saved-row__del,
+      .loom-footer__help,
+      .loom-stage-thumb,
+      .loom-slot__lock,
+      .loom-popover__actions .btn,
+      .loom-split-bar__actions .btn {
         min-block-size: var(--ctrl-h-touch);
       }
       .loom-trow { touch-action: manipulation; }

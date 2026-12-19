@@ -26,7 +26,7 @@
     --on-accent:     light-dark(oklch(1 0 0),                 oklch(0.20 0.03 78));
     --danger:        light-dark(oklch(0.50 0.18 29),          oklch(0.72 0.15 29));
     --danger-tint:   light-dark(oklch(0.962 0.03 29),         oklch(0.27 0.05 29));
-    --warn:          light-dark(oklch(0.55 0.12 75),          oklch(0.78 0.13 62));
+    --warn:          light-dark(oklch(0.50 0.12 75),          oklch(0.78 0.13 62));
     --warn-tint:     light-dark(oklch(0.962 0.04 85),         oklch(0.27 0.045 62));
     --scrim:         light-dark(oklch(0.28 0.02 78 / 0.28),   oklch(0 0 0 / 0.55));
     --shadow-ink:    light-dark(oklch(0.28 0.02 78 / 0.12),   oklch(0 0 0 / 0.5));

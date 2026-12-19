@@ -357,3 +357,26 @@ test('iOS opt: runSequentialForks compiles each arm lazily via buildSpec instead
     globalThis.fetch = origFetch;
   }
 });
+
+test('Wave F3: runSequentialForks stops multi-fork loop on transport drop even when stopOnError is false', async () => {
+  const { runSequentialForks } = await import('../../frontend/applets/loom/runner.js');
+  const origFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    throw new TypeError('Load failed');
+  };
+  const errors = [];
+  try {
+    await runSequentialForks({
+      count: 3,
+      stopOnError: false,
+      buildSpec: async (i) => ({ body: { model: 'm', messages: [{ role: 'user', content: `arm ${i}` }], stream: true } }),
+      onErrorArm: (i, err) => errors.push([i, err.message]),
+    });
+    assert.equal(fetchCount, 1, 'remaining arms must not launch after a network/transport drop');
+    assert.deepEqual(errors, [[0, 'Load failed']]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

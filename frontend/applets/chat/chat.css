@@ -328,8 +328,18 @@
       user-select: none;
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      justify-content: flex-start;
       gap: var(--space-2);
+    }
+    .thinking summary::before {
+      content: "▸";
+      font-size: 0.8em;
+      color: var(--ink-faint);
+      transition: transform 0.14s ease;
+      flex: none;
+    }
+    .thinking[open] > summary::before {
+      transform: rotate(90deg);
     }
     .thinking summary::-webkit-details-marker { display: none; }
     .thinking__end {
@@ -340,6 +350,11 @@
     @media (pointer: coarse), (hover: none) {
       .thinking summary {
         min-height: var(--ctrl-h-touch);
+      }
+      .thinking__body {
+        max-height: 45dvh;
+        overflow-y: auto;
+        overscroll-behavior: contain;
       }
       .thinking__end {
         min-height: var(--ctrl-h-touch);
@@ -603,11 +618,11 @@
       color: var(--ink);
     }
     .attach-thumb__cost { left: 2px; }
-    /* A tap target past the glyph (DESIGN.md §7), kept off the remove zone. */
+    /* A tap target past the glyph (DESIGN.md §7), kept off the top-right remove zone. */
     .attach-thumb__fit::after {
       content: "";
       position: absolute;
-      inset: -8px -6px -6px -6px;
+      inset: -4px -6px -8px -6px;
     }
     .attach-thumb__fit {
       right: 2px;

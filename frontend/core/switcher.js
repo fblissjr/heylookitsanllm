@@ -326,7 +326,10 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys, serv
       const ae = document.activeElement;
       if (ae === closeBtn || (ae && (ae.tagName === 'BUTTON' || ae.tagName === 'A') && !ae.classList.contains('switcher__item'))) return;
       e.preventDefault();
-      const chosen = visibleItems[focusIndex >= 0 ? focusIndex : 0];
+      const focusedLink = ae?.classList?.contains('switcher__item')
+        ? visibleItems.find((it) => it.el === ae)
+        : null;
+      const chosen = focusedLink || visibleItems[focusIndex >= 0 ? focusIndex : 0];
       if (chosen) selectApplet(chosen.applet.id);
     }
   });

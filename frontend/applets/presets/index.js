@@ -1855,7 +1855,9 @@ async function openAssistDialog(ctx) {
   dialog.replaceChildren(box);
   if (typeof dialog.showModal === 'function') dialog.showModal();
   else dialog.setAttribute('open', '');
-  queueMicrotask(() => instructionEl.focus());
+  if (window.matchMedia?.('(pointer: fine)')?.matches) {
+    queueMicrotask(() => instructionEl.focus());
+  }
 }
 
 function formatParamVal(val) {

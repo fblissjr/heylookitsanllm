@@ -426,14 +426,19 @@ export function micSupported() {
 export async function startMicRecorder({
   targetSampleRate = 16000,
   maxDurationS = MAX_MIC_RECORDING_SECONDS,
+  onMaxDuration = null,
 } = {}) {
   if (!micSupported()) {
     throw new Error('Microphone capture requires a secure context (HTTPS or localhost) and browser Web Audio support.');
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-  });
-  let audioCtx = null;
+  // Instantiate and resume AudioContext synchronously inside the user gesture
+  // BEFORE awaiting getUserMedia(), so first-time iOS Safari permission prompts
+  // do not expire transient user activation and leave AudioContext suspended.
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = new AudioCtx();
+  ensureAudioRunning(audioCtx);
+
+  let stream = null;
   let source = null;
   let silentGain = null;
   let processor = null;
@@ -441,15 +446,8 @@ export async function startMicRecorder({
   let totalSamples = 0;
   let maxSamples = Infinity;
   let closed = false;
+  let hitMax = false;
   let flushResolve = null;
-
-  const pushChunk = (samples) => {
-    if (closed || !samples?.length || totalSamples >= maxSamples) return;
-    const room = maxSamples - totalSamples;
-    const slice = samples.length > room ? samples.subarray(0, room) : samples;
-    chunks.push(slice);
-    totalSamples += slice.length;
-  };
 
   const teardown = async () => {
     if (closed) return;
@@ -461,17 +459,35 @@ export async function startMicRecorder({
     } catch { /* ignore */ }
     try { source?.disconnect(); } catch { /* ignore */ }
     try { silentGain?.disconnect(); } catch { /* ignore */ }
-    for (const track of stream.getTracks()) {
+    for (const track of stream?.getTracks?.() ?? []) {
       try { track.stop(); } catch { /* ignore */ }
     }
     if (audioCtx) {
-      try { await audioCtx.close(); } catch { /* ignore */ }
+      const ctxToClose = audioCtx;
+      audioCtx = null;
+      try { await ctxToClose.close(); } catch { /* ignore */ }
+    }
+  };
+
+  const pushChunk = (samples) => {
+    if (closed || !samples?.length || totalSamples >= maxSamples) return;
+    const room = maxSamples - totalSamples;
+    const slice = samples.length > room ? samples.subarray(0, room) : samples;
+    chunks.push(slice);
+    totalSamples += slice.length;
+    if (totalSamples >= maxSamples && !hitMax) {
+      hitMax = true;
+      // Stop mic hardware + 48 kHz AudioContext immediately at the cap instead
+      // of silently dropping samples while burning battery indefinitely.
+      teardown().catch(() => {});
+      try { onMaxDuration?.(); } catch { /* isolate */ }
     }
   };
 
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    audioCtx = new AudioCtx();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
     await ensureAudioRunning(audioCtx);
     const rate = audioCtx.sampleRate || 48000;
     if (Number.isFinite(maxDurationS) && maxDurationS > 0) {
@@ -634,9 +650,10 @@ export function createPcmStreamPlayer({
     if (sharedCtx && typeof sharedCtx.addEventListener === 'function') {
       sharedCtx.addEventListener('statechange', () => {
         if (!sharedCtx || sharedCtx.state === 'closed') return;
-        // If iOS interrupts mid-playback (phone call, Siri, route change),
-        // cancel the active run cleanly instead of hanging on frozen currentTime.
-        if (sharedCtx.state === 'interrupted' && active) {
+        // If iOS interrupts or unexpectedly suspends mid-playback (phone call,
+        // Siri, route change, autoplay gate), cancel cleanly instead of hanging
+        // forever on frozen currentTime / un-fired source.onended.
+        if ((sharedCtx.state === 'interrupted' || sharedCtx.state === 'suspended') && active) {
           stop({ sendCancel: true });
         }
       });
@@ -911,7 +928,7 @@ export function createPcmStreamPlayer({
         }
 
         // Wait cleanly for queued + scheduled tail buffers to finish playing unless stopped.
-        if (audioCtx && !run.stopped && (run.queued.length > 0 || run.sources.size > 0)) {
+        if (audioCtx && !run.stopped && audioCtx.state === 'running' && (run.queued.length > 0 || run.sources.size > 0)) {
           await new Promise((resolve) => {
             drainResolve = resolve;
             const onAbort = () => {
@@ -921,7 +938,7 @@ export function createPcmStreamPlayer({
             abort.signal.addEventListener('abort', onAbort, { once: true });
             maybeResolveDrain();
           });
-        } else if (audioCtx && !run.stopped && nextPlayTime > audioCtx.currentTime) {
+        } else if (audioCtx && !run.stopped && audioCtx.state === 'running' && nextPlayTime > audioCtx.currentTime) {
           const remainMs = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000);
           await new Promise((resolve) => {
             const timer = setTimeout(resolve, remainMs + 40);

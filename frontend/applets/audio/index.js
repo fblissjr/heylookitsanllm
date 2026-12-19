@@ -629,10 +629,12 @@ export default createApplet({
         if (!ctx.alive) return;
         setStatus(ttsTelemetry, res.aborted ? 'Stopped.' : `Done · ${fmtTtsMeta(res)}`);
       } catch (err) {
+        paintTtsProgress.cancel();
         if (ctx.alive && err.name !== 'AbortError') {
           setStatus(ttsTelemetry, `Speech failed: ${err.message}`, true);
         }
       } finally {
+        paintTtsProgress.cancel();
         s.busyCount = Math.max(0, (s.busyCount ?? 0) - 1);
         ctx.shell.setBusy(s.busyCount > 0, 'audio');
         if (ctx.alive) {
@@ -699,27 +701,46 @@ export default createApplet({
     });
 
     // Named voices mic recorder + form submit
-    voiceRecBtn.addEventListener('click', async () => {
-      if (s.voiceRecStarting) return;
-      if (s.voiceRecorder) {
-        clearInterval(s.voiceRecTimer);
-        s.voiceRecTimer = null;
-        const rec = s.voiceRecorder;
-        s.voiceRecorder = null;
-        voiceRecBtn.setAttribute('aria-pressed', 'false');
-        voiceRecBtn.classList.remove('btn--recording');
-        voiceRecBtn.textContent = 'Record 5–10s sample';
+    const stopVoiceRec = async (capped = false) => {
+      if (!s.voiceRecorder || s.voiceRecStopping) return;
+      s.voiceRecStopping = true;
+      voiceRecBtn.disabled = true;
+      clearInterval(s.voiceRecTimer);
+      s.voiceRecTimer = null;
+      const rec = s.voiceRecorder;
+      s.voiceRecorder = null;
+      voiceRecBtn.setAttribute('aria-pressed', 'false');
+      voiceRecBtn.classList.remove('btn--recording');
+      voiceRecBtn.textContent = 'Record 5–10s sample';
+      try {
         const out = await rec.stop();
-        if (!ctx.alive) return;
+        if (!ctx.alive || !ctx.active) return;
         s.recordedVoiceBlob = new File([out.blob], 'mic-sample.wav', { type: 'audio/wav' });
-        voiceRecInfo.textContent = `Recorded ${out.durationS.toFixed(1)}s WAV`;
+        if (voiceFileInput) voiceFileInput.value = '';
+        voiceRecInfo.textContent = capped
+          ? `Max length reached — recorded ${out.durationS.toFixed(1)}s WAV`
+          : `Recorded ${out.durationS.toFixed(1)}s WAV`;
+      } catch (err) {
+        if (ctx.alive) setStatus(voiceFormStatus, `Recording failed: ${err.message}`, true);
+      } finally {
+        s.voiceRecStopping = false;
+        if (ctx.alive) voiceRecBtn.disabled = !micSupported();
+      }
+    };
+    voiceRecBtn.addEventListener('click', async () => {
+      if (s.voiceRecStarting || s.voiceRecStopping) return;
+      if (s.voiceRecorder) {
+        await stopVoiceRec(false);
         return;
       }
       s.voiceRecStarting = true;
       voiceRecBtn.disabled = true;
       try {
         s.recordedVoiceBlob = null;
-        const rec = await startMicRecorder({ targetSampleRate: 16000 });
+        const rec = await startMicRecorder({
+          targetSampleRate: 16000,
+          onMaxDuration: () => { stopVoiceRec(true); },
+        });
         // Suspended (keepAlive) or tab hidden while the permission prompt was up.
         if (!rec || !ctx.alive || !ctx.active || document.visibilityState === 'hidden') {
           await rec?.cancel?.();
@@ -875,31 +896,45 @@ export default createApplet({
       }
     }
 
+    const stopSttRec = async (capped = false) => {
+      if (!s.recorder || s.sttRecStopping) return;
+      s.sttRecStopping = true;
+      sttRecBtn.disabled = true;
+      clearInterval(s.recTimer);
+      s.recTimer = null;
+      const rec = s.recorder;
+      s.recorder = null;
+      sttRecBtn.setAttribute('aria-pressed', 'false');
+      sttRecBtn.classList.remove('btn--recording');
+      sttRecBtn.textContent = 'Record mic';
+      let out;
+      try {
+        out = await rec.stop();
+      } catch (err) {
+        if (ctx.alive) setStatus(sttTelemetry, `Recording failed: ${err.message}`, true);
+        return;
+      } finally {
+        s.sttRecStopping = false;
+        if (ctx.alive) sttRecBtn.disabled = !micSupported();
+      }
+      if (!ctx.alive || ctx.active === false) return;
+      if (capped) setStatus(sttTelemetry, 'Max recording length reached — transcribing…');
+      await runTranscription(out.blob, 'mic-recording.wav');
+    };
+
     sttRecBtn.addEventListener('click', async () => {
-      if (s.sttRecStarting) return;
+      if (s.sttRecStarting || s.sttRecStopping) return;
       if (s.recorder) {
-        clearInterval(s.recTimer);
-        s.recTimer = null;
-        const rec = s.recorder;
-        s.recorder = null;
-        sttRecBtn.setAttribute('aria-pressed', 'false');
-        sttRecBtn.classList.remove('btn--recording');
-        sttRecBtn.textContent = 'Record mic';
-        let out;
-        try {
-          out = await rec.stop();
-        } catch (err) {
-          if (ctx.alive) setStatus(sttTelemetry, `Recording failed: ${err.message}`, true);
-          return;
-        }
-        if (!ctx.alive || ctx.active === false) return;
-        await runTranscription(out.blob, 'mic-recording.wav');
+        await stopSttRec(false);
         return;
       }
       s.sttRecStarting = true;
       sttRecBtn.disabled = true;
       try {
-        const rec = await startMicRecorder({ targetSampleRate: 16000 });
+        const rec = await startMicRecorder({
+          targetSampleRate: 16000,
+          onMaxDuration: () => { stopSttRec(true); },
+        });
         // Suspended (keepAlive) or tab hidden while the permission prompt was up.
         if (!rec || !ctx.alive || !ctx.active || document.visibilityState === 'hidden') {
           await rec?.cancel?.();
@@ -912,7 +947,7 @@ export default createApplet({
         setStatus(sttTelemetry, 'Recording 0.0s…');
         s.recTimer = setInterval(() => {
           if (ctx.alive && ctx.active && s.recorder) {
-            setStatus(sttTelemetry, `Recording ${s.recorder.elapsedSeconds().toFixed(1)}s…`);
+            sttRecBtn.textContent = `Stop (${s.recorder.elapsedSeconds().toFixed(0)}s)`;
           }
         }, 500);
       } catch (err) {

@@ -41,7 +41,7 @@ const DRAFT_PROMPT_KEY = STORAGE_KEYS.CHAT_DRAFT_PROMPT;
 const LAST_CONV_KEY = STORAGE_KEYS.CHAT_LAST_CONVERSATION;
 const PAINT_INTERVAL_MS = 66;
 const REMOTE_WATCH_MIN_MS = 1500;
-const REMOTE_WATCH_MAX_MS = 12000;
+const REMOTE_WATCH_MAX_MS = 25000;
 const NO_DOC = Symbol('composer draft with no conversation yet');
 const MAX_COMPOSER_DRAFTS = 32;
 
@@ -270,13 +270,21 @@ export default createApplet({
     ctx.onHide(() => {
       scheduleDraftPromptWrite.flush();
       stopRemoteWatch(ctx);
+      clearTimeout(s.recoveryTimer);
+      s.recoveryTimer = null;
+      clearTimeout(s.resyncTimer);
+      s.resyncTimer = null;
       if (ctx.state.micRecorder) cancelChatRecording(ctx);
       if (ctx.state.ttsPlayer && !ctx.state.ttsPlayer.isPlaying()) {
         ctx.state.ttsPlayer.suspend();
       }
     });
     ctx.onResume(ctx.guard(() => refreshAfterResume(ctx)));
-    ctx.onTeardown(() => stopRemoteWatch(ctx));
+    ctx.onTeardown(() => {
+      stopRemoteWatch(ctx);
+      clearTimeout(s.recoveryTimer);
+      clearTimeout(s.resyncTimer);
+    });
     const offAdmin = ctx.server.on('admin', ({ adminModels }) => {
       if (!ctx.alive) return;
       s.loadedIds = new Set((adminModels ?? []).filter((m) => m.loaded).map((m) => m.id));
@@ -1678,8 +1686,12 @@ async function selectConversation(ctx, convId, { preserveAttachments = false } =
   const existingActive = s.convListEl?.querySelector('.conv-item--active');
   const nextRow = s.convListEl?.querySelector(`.conv-item[data-id="${CSS.escape(convId)}"]`);
   if (nextRow) {
-    if (existingActive && existingActive !== nextRow) existingActive.classList.remove('conv-item--active');
+    if (existingActive && existingActive !== nextRow) {
+      existingActive.classList.remove('conv-item--active');
+      existingActive.querySelector('.conv-item__title')?.removeAttribute('aria-current');
+    }
     nextRow.classList.add('conv-item--active');
+    nextRow.querySelector('.conv-item__title')?.setAttribute('aria-current', 'true');
   } else {
     renderConvList(ctx);
   }

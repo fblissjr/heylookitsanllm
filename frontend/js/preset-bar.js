@@ -922,7 +922,6 @@ export function createPresetBar(ctx, {
       class: 'input preset-picker-dialog__search',
       placeholder: 'Search…',
       'aria-label': 'Search presets',
-      autofocus: true,
     });
     const debouncedPickerFilter = debounce(() => renderRolePickerList(), 120);
     pickerSearchEl.addEventListener('input', () => {
@@ -990,6 +989,9 @@ export function createPresetBar(ctx, {
     renderRolePickerList();
     if (!dlg.open && typeof dlg.showModal === 'function') {
       dlg.showModal();
+    }
+    if (window.matchMedia?.('(pointer: fine)')?.matches) {
+      queueMicrotask(() => pickerSearchEl?.focus());
     }
     refresh({ force: false }).then((changed) => {
       if (ctx.alive && changed && dlg.open) {

@@ -769,14 +769,23 @@ function buildShell(ctx) {
   wireVerticalSplitter(ctx);
   wireStageSplitter(ctx);
 
-  // Drag & drop image attach anywhere in workspace
+  // Drag & drop image attach anywhere in workspace. Always preventDefault on
+  // file drops so dropping a non-image (e.g. PDF or .loom.json) never navigates
+  // the tab away and wipes an unsaved in-memory weave.
   s.splitEl.addEventListener('dragover', (e) => {
     if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
   });
   s.splitEl.addEventListener('drop', (e) => {
-    const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
-    if (!files.length) return;
-    e.preventDefault();
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+    const dropped = [...(e.dataTransfer?.files || [])];
+    const files = dropped.filter((f) => (
+      f.type.startsWith('image/')
+      || (!f.type && /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp)$/i.test(f.name || ''))
+    ));
+    if (!files.length) {
+      if (dropped.length) setLoomStatus(ctx, 'Drop an image file to attach it to the active node.');
+      return;
+    }
     attachImageFiles(ctx, files, 'scene');
   });
 
@@ -1770,15 +1779,24 @@ function syncStreamingTail(ctx) {
   const activeNode = s.weave.nodes[s.weave.activeId];
   if (!activeNode) return;
   if (s.tailEl && s.tailEl.dataset.nodeId === activeNode.id) {
+    // Measure follow-tail BEFORE writing DOM so >120px paint jumps never strand
+    // scroll-follow and we avoid a forced post-write synchronous layout.
+    const scroller = s.docScrollEl;
+    const shouldFollow = Boolean(
+      scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120,
+    );
     const text = nodeText(activeNode);
-    if (s.tailEl.textContent !== text) {
-      s.tailEl.textContent = text;
+    const cur = s.tailEl.textContent ?? '';
+    if (cur !== text) {
+      if (text.startsWith(cur) && s.tailEl.lastChild?.nodeType === 3) {
+        s.tailEl.lastChild.appendData(text.slice(cur.length));
+      } else {
+        s.tailEl.textContent = text;
+      }
     }
     s.tailEl.classList.toggle('loom-tail--empty', false);
     s.tailEl.classList.toggle('loom-tail--streaming', s.streamingNodeIds.has(activeNode.id));
-    // Auto-scroll gently only if already near bottom
-    const scroller = s.docScrollEl;
-    if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120) {
+    if (shouldFollow) {
       scroller.scrollTop = scroller.scrollHeight;
     }
   } else {

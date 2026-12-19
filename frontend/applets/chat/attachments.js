@@ -67,9 +67,24 @@ export function blockFingerprint(b) {
   return `${b.type}:${src.media_type}:${src.data?.length ?? 0}`;
 }
 
+const EXT_BY_KIND = {
+  image: /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp)$/i,
+  audio: /\.(wav|mp3|m4a|aac|ogg|opus|flac|caf)$/i,
+  video: /\.(mp4|mov|m4v|webm|mkv)$/i,
+};
+
+function matchesAttachKind(file, kind) {
+  if (!file) return false;
+  if (file.type) {
+    if (file.type === 'image/svg+xml') return false;
+    return file.type.startsWith(kind.mime);
+  }
+  return Boolean(EXT_BY_KIND[kind.key]?.test(file.name || ''));
+}
+
 export function attachableFiles(files) {
   const kinds = Object.values(ATTACH_KINDS);
-  return [...files].filter((f) => kinds.some((k) => f.type.startsWith(k.mime)));
+  return [...files].filter((f) => kinds.some((k) => matchesAttachKind(f, k)));
 }
 
 export function clipboardFiles(e) {
@@ -83,7 +98,7 @@ export function willStageAny(ctx, files, role = 'user') {
   const caps = ctx.chat.currentCaps();
   return Object.values(ATTACH_KINDS).some((k) => (k.key !== 'video' || role === 'user')
     && caps.includes(k.cap)
-    && files.some((f) => f.type.startsWith(k.mime)));
+    && files.some((f) => matchesAttachKind(f, k)));
 }
 
 export function wirePasteAttach(ctx) {
@@ -154,7 +169,7 @@ export function addFiles(ctx, files, target = composerTarget(ctx)) {
     return;
   }
   for (const kind of Object.values(ATTACH_KINDS)) {
-    addPendingFiles(ctx, all.filter((f) => f.type.startsWith(kind.mime)), kind, target);
+    addPendingFiles(ctx, all.filter((f) => matchesAttachKind(f, kind)), kind, target);
   }
 }
 
@@ -403,7 +418,14 @@ async function applyImageBudget(ctx, budgetId) {
   const vision = currentVisionGeometry(ctx);
   for (const img of imgs) {
     if (!img.original) continue;
-    const out = await prepareImage(img.original, { budgetTokens, vision });
+    let out;
+    let thumbBlob;
+    try {
+      out = await prepareImage(img.original, { budgetTokens, vision });
+      thumbBlob = await createThumbnailBlob(out.blob);
+    } catch {
+      continue;
+    }
     if (!ctx.alive || s.imageBudgetSeq !== seq || !s.pendingImages.includes(img)) return;
     if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
     Object.assign(img, {
@@ -411,7 +433,7 @@ async function applyImageBudget(ctx, budgetId) {
       mediaType: out.mediaType,
       width: out.width,
       height: out.height,
-      previewUrl: URL.createObjectURL(out.blob),
+      previewUrl: URL.createObjectURL(thumbBlob),
       resized: out.resized,
     });
   }

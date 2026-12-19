@@ -537,6 +537,26 @@ function handleStreamError(ctx, stream, err) {
   releaseStream(ctx, stream);
   if (!ctx.alive || s.activeId !== stream.targetConvId) return;
   renderMessages(ctx);
-  ctx.chat.showStatus(`Generation failed: ${err.message}`, true);
-  ctx.chat.resyncMessages(stream.targetConvId);
+  const transportDrop = !err?.status && !err?.inBand;
+  ctx.chat.showStatus(
+    transportDrop
+      ? `Connection interrupted (${err.message}) — checking server…`
+      : `Generation failed: ${err.message}`,
+    true,
+  );
+  const runCheck = async (delay, attemptsLeft) => {
+    const state = await ctx.chat.resyncMessages(stream.targetConvId);
+    if (!ctx.alive || s.activeId !== stream.targetConvId || s.stream) return;
+    if (state === 'generating' || state === 'idle') return;
+    if (transportDrop && state === 'unknown' && attemptsLeft > 0) {
+      clearTimeout(s.recoveryTimer);
+      s.recoveryTimer = setTimeout(() => {
+        s.recoveryTimer = null;
+        if (ctx.alive && s.activeId === stream.targetConvId && !s.stream) {
+          runCheck(delay * 2, attemptsLeft - 1);
+        }
+      }, delay);
+    }
+  };
+  runCheck(1500, 3);
 }

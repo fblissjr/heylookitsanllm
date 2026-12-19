@@ -172,6 +172,7 @@ export async function runSequentialForks({
     onStartArm?.(i, spec, reqId);
 
     let failed = false;
+    let transportFailure = false;
     try {
       await new Promise((resolve) => {
         streamMessages(spec.body, {
@@ -192,6 +193,10 @@ export async function runSequentialForks({
           },
           onError: (err) => {
             failed = true;
+            // A network/transport drop (e.g. iOS Safari tearing down SSE on lock)
+            // has no HTTP status and is not an in-band API error: halt remaining
+            // forks instead of launching arm 2/3 into a dead connection on resume.
+            transportFailure = !err?.status && !err?.inBand;
             onErrorArm?.(i, err, spec);
             resolve();
           },
@@ -201,6 +206,7 @@ export async function runSequentialForks({
       signal?.removeEventListener('abort', onAbort);
     }
 
-    if ((failed && stopOnError) || signal?.aborted) break;
+    const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if ((failed && (stopOnError || transportFailure || hidden)) || signal?.aborted) break;
   }
 }

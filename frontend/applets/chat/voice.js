@@ -167,7 +167,12 @@ export async function toggleChatMic(ctx) {
   s.micStarting = true;
   if (s.micBtn) s.micBtn.disabled = true;
   try {
-    const rec = await startMicRecorder({ targetSampleRate: 16000 });
+    const rec = await startMicRecorder({
+      targetSampleRate: 16000,
+      onMaxDuration: () => {
+        if (ctx.alive && s.micRecorder === rec) toggleChatMic(ctx);
+      },
+    });
     // The permission prompt can outlast the pane or the tab: a suspended
     // keepAlive pane is still alive, and backgrounding Safari leaves ctx.active
     // true, so guard all three before keeping mic hardware running.
@@ -179,10 +184,12 @@ export async function toggleChatMic(ctx) {
     s.micBtn.setAttribute('aria-pressed', 'true');
     s.micBtn.classList.add('btn--recording');
     refreshMicBtn(ctx);
-    ctx.chat.showStatus('Recording 0.0s… (press Mic again to transcribe, Esc to cancel)');
+    // Announce milestone once (never spam aria-live every 500ms into VoiceOver/mic).
+    ctx.chat.showStatus('Recording… (press Mic again to transcribe, Esc to cancel)');
     s.micTimer = setInterval(() => {
       if (ctx.alive && ctx.active && s.micRecorder) {
-        ctx.chat.showStatus(`Recording ${s.micRecorder.elapsedSeconds().toFixed(1)}s… (press Mic to transcribe)`);
+        const secs = s.micRecorder.elapsedSeconds().toFixed(0);
+        s.micBtn.title = `Stop recording (${secs}s) and transcribe`;
       }
     }, 500);
   } catch (err) {

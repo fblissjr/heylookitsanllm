@@ -59,11 +59,8 @@ PAIRS = [
     ("ink-faint", "bg", NON_TEXT_FLOOR),
 ]
 
-# Light pairs under their floor, kept by decision (plan_dark_mode.md open
-# question 2); the dark theme was designed to the floors and gets no exemptions.
-KNOWN_LIGHT_MISSES = {
-    ("warn", "warn-tint"): "plan_dark_mode.md open question 2 (light warn hue)",
-}
+# Zero light-mode exemptions remain as of v2.0.521 (light --warn deepened to L=0.50).
+KNOWN_LIGHT_MISSES: dict[tuple[str, str], str] = {}
 
 COLOR_LITERAL_RE = re.compile(r"oklch\([^)]*\)|#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)")
 
@@ -236,3 +233,21 @@ def test_pair_meets_floor_under_increase_contrast(theme, fg, bg, floor):
     if theme == "light" and (fg, bg) in KNOWN_LIGHT_MISSES:
         return
     assert more >= floor, f"{theme} (more contrast): {fg} on {bg} is {more:.2f}:1, floor {floor}"
+
+
+def test_anatomy_dark_heatmap_tones_meet_text_floor():
+    """Wave F4: dark-mode .anat-tok peak blend over --surface must keep --ink >= 4.5:1."""
+    css = _strip_comments((APPLETS_DIR / "anatomy" / "anatomy.css").read_text())
+    m = re.search(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[^}]*--anat-heat-pct:\s*(\d+)%", css, flags=re.S)
+    assert m, "anatomy.css must cap --anat-heat-pct inside @media (prefers-color-scheme: dark)"
+    alpha = int(m.group(1)) / 100.0
+    encode = lambda x: 12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055  # noqa: E731
+    decode = lambda c: c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4  # noqa: E731
+    surf_srgb = [encode(x) for x in _oklch_to_linear_srgb(TOKENS["surface"]["dark"])]
+    ink_lum = _oklch_to_luminance(TOKENS["ink"]["dark"])
+    for tone in ("accent", "warn", "viz-1", "viz-2", "viz-3", "viz-4", "viz-5"):
+        fg_srgb = [encode(x) for x in _oklch_to_linear_srgb(TOKENS[tone]["dark"])]
+        comp_lin = [decode(alpha * f + (1.0 - alpha) * b) for f, b in zip(fg_srgb, surf_srgb)]
+        comp_lum = 0.2126 * comp_lin[0] + 0.7152 * comp_lin[1] + 0.0722 * comp_lin[2]
+        ratio = _contrast(ink_lum, comp_lum)
+        assert ratio >= TEXT_FLOOR, f"dark .anat-tok peak {tone} ({int(alpha * 100)}%) has {ratio:.2f}:1 < {TEXT_FLOOR}"
