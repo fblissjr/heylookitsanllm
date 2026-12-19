@@ -30,12 +30,17 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
 from .providers.base import InvalidGenerationRequest
 from .providers.common.vision_resize import solve_aligned_size_for_budget
+
+
+class UnloadedPlanUnavailable(InvalidGenerationRequest):
+    """Raised when an unloaded model lacks static vision geometry on disk."""
 
 # A bound on one call, reasoned: planning is interactive (staging an image),
 # and each size runs the processor once.
@@ -188,6 +193,136 @@ def _recommend_for_budget(
     return [rw, rh], tokens
 
 
+def _static_vision_geometry_from_config(
+    model_id: str, config: dict[str, Any]
+) -> tuple[str, dict[str, int | None]]:
+    """Derive static vision patch-grid geometry from checkpoint files without loading."""
+    geom: dict[str, int | None] = {
+        "patch_align_px": None,
+        "min_pixels": None,
+        "max_pixels": None,
+        "max_soft_tokens": None,
+    }
+    provider_kind = str(config.get("provider") or "").strip().lower()
+    if provider_kind == "gguf" or (not provider_kind and config.get("mmproj_path")):
+        mmproj = config.get("mmproj_path")
+        if not mmproj:
+            return "llama.cpp", geom
+        try:
+            from . import gguf_metadata
+
+            raw = gguf_metadata.vision_geometry(Path(str(mmproj)).expanduser())
+            geom["patch_align_px"] = _pos_int(raw.get("patch_align_px"))
+            geom["min_pixels"] = _pos_int(raw.get("min_pixels"))
+            geom["max_pixels"] = _pos_int(raw.get("max_pixels"))
+        except Exception:
+            pass
+        return "llama.cpp", geom
+
+    if config.get("vision") is False:
+        return "mlx", geom
+
+    if config.get("model_path"):
+        try:
+            from .providers import mlx_describe
+
+            vision = mlx_describe._vision(model_id, config)
+            if isinstance(vision, dict):
+                for key in ("patch_align_px", "min_pixels", "max_pixels", "max_soft_tokens"):
+                    fact = vision.get(key)
+                    val = getattr(fact, "value", fact) if fact is not None else None
+                    geom[key] = _pos_int(val)
+        except Exception:
+            pass
+    return "mlx", geom
+
+
+def _static_grid_price(
+    w: int, h: int, geom: dict[str, int | None]
+) -> tuple[int, list[int]]:
+    """Estimate patch-aligned target dimensions & vision token count from static geometry."""
+    align = int(geom["patch_align_px"] or 1)
+    min_px = geom.get("min_pixels")
+    max_px = geom.get("max_pixels")
+    max_soft = geom.get("max_soft_tokens")
+    if max_soft:
+        soft_px = int(max_soft) * align * align
+        max_px = min(max_px, soft_px) if max_px else soft_px
+
+    cur_px = w * h
+    scale = 1.0
+    if max_px and cur_px > max_px:
+        scale = math.sqrt(max_px / cur_px)
+    elif min_px and cur_px < min_px:
+        scale = math.sqrt(min_px / cur_px)
+
+    sw = max(align, round((w * scale) / align) * align)
+    sh = max(align, round((h * scale) / align) * align)
+    if max_px and sw * sh > max_px:
+        if sw >= sh and sw - align >= align:
+            sw -= align
+        elif sh - align >= align:
+            sh -= align
+    tokens = max(1, (sw // align) * (sh // align))
+    return tokens, [sw, sh]
+
+
+def plan_unloaded(
+    model_id: str,
+    config: dict[str, Any],
+    sizes: list,
+    *,
+    max_tokens: int | None = None,
+) -> dict:
+    """Plan image token costs for an UNLOADED vision model using static checkpoint geometry.
+
+    Never loads weights or spawns a subprocess. Raises ``InvalidGenerationRequest``
+    for text-only models and ``UnloadedPlanUnavailable`` when static patch geometry
+    cannot be read from disk (so callers can truthfully return 409).
+    """
+    sizes = _check(sizes)
+    if max_tokens is not None:
+        max_tokens = int(max_tokens)
+        if max_tokens < 16 or max_tokens > 16384:
+            raise InvalidGenerationRequest("max_tokens must be between 16 and 16384")
+
+    engine, geom = _static_vision_geometry_from_config(model_id, config or {})
+    align = geom.get("patch_align_px")
+    if not align:
+        raise UnloadedPlanUnavailable(
+            f"{model_id} is not loaded and has no static vision patch geometry -- "
+            "load it to plan image sizes; planning never loads a model"
+        )
+
+    rows = []
+    for w, h in sizes:
+        tokens, target = _static_grid_price(w, h, geom)
+        row: dict[str, Any] = {"size": [w, h], "tokens": tokens, "target": target}
+        if max_tokens is not None:
+            rw, rh = solve_aligned_size_for_budget(
+                w,
+                h,
+                max_tokens=max_tokens,
+                patch_align_px=align,
+                min_pixels=geom.get("min_pixels"),
+                max_pixels=geom.get("max_pixels"),
+                max_soft_tokens=geom.get("max_soft_tokens"),
+            )
+            row["recommended"] = [rw, rh]
+            row["recommended_tokens"] = max(1, (rw // align) * (rh // align))
+        rows.append(row)
+
+    out: dict[str, Any] = {
+        "engine": engine,
+        "images": rows,
+        "estimated": True,
+        "source": "static vision geometry from checkpoint config (model unloaded)",
+    }
+    if max_tokens is not None:
+        out["max_tokens"] = max_tokens
+    return out
+
+
 def plan(provider: Any, sizes: list, *, max_tokens: int | None = None) -> dict:
     """{engine, images: [{size, tokens, target, recommended?, recommended_tokens?}], source}."""
     sizes = _check(sizes)
@@ -279,7 +414,7 @@ def _plan_mlx(provider, sizes, *, max_tokens: int | None = None) -> dict:
     finally:
         _executor_pool.release(executor)
     out: dict[str, Any] = {
-        "engine": "mlx-vlm",
+        "engine": "mlx",
         "images": rows,
         "source": "the loaded model's own processor (prepare_inputs), per size",
     }

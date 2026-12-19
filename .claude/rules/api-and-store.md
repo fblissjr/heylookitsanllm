@@ -9,7 +9,7 @@ paths:
 
 ## App, security & routers
 
-- `api.py` is app assembly only (lifespan, `MODEL_BUSY` handler, middleware, router mounting); all routes live in `*_api.py` routers. OpenAPI narrative is `openapi_doc.py`; static frontend is `frontend_static.py`.
+- `api.py` is app assembly only (lifespan, `MODEL_BUSY` handler, middleware, router mounting); zero inline `@app.<verb>` routes live in `api.py` (enforced by `tests/unit/test_arch_invariants.py`; `/v1/data/clear` lives on `data_router` in `conversation_api.py`). OpenAPI narrative is `openapi_doc.py`; static frontend is `frontend_static.py`.
 - **No CORS middleware** (same-origin UI, non-browser API clients). `HostCheckMiddleware` (`host_check.py`) allows only IP, `localhost`, own hostnames, and `heylook.toml` `allowed_hosts` (never writable via HTTP).
 - **`AccessGateMiddleware` (`auth.py`):** Always-on CSP `frame-ancestors 'self'` + `X-Frame-Options: SAMEORIGIN`, plus `403` CSRF check on state-changing requests (`Sec-Fetch-Site` / `Origin` vs `Host` or recognized `X-Forwarded-Host`). When `HEYLOOK_API_KEY` or mode-600 `~/.heylook/api_key` is set (never in `heylook.toml`), every route except `auth.EXEMPT_ROUTES` requires `x-api-key`, `Authorization: Bearer`, or `heylook_session` cookie (zero IP exemptions; enforced by `test_access_gate.py`). `HEYLOOK_ADMIN_TOKEN` is headless-only (the UI never sends it).
 - Admin writes refuse `config.FILE_ONLY_FIELDS` (`422`) and filesystem `chat_template_source` paths (keywords only over HTTP); edit those in `heylook.toml` only (they are stripped from untrusted `model.heylook.toml` sidecars at discovery per OD-2).
@@ -28,7 +28,7 @@ paths:
 ## SQLite (WAL) store & observability
 
 - `db.py` holds `conversations`, `messages`, `media_blobs`, `presets`, `message_stats`, `system_media`, `voices`, and `schema_meta` in stdlib `sqlite3` (WAL, `foreign_keys=ON`, single serialized worker, `data/conversations.db` / `HEYLOOK_DB_PATH`). Loom weaves live separately in lazy `data/loom.db`.
-- Dynamic SQL fields are gated by `_UPDATABLE_*_FIELDS` / `UPDATABLE_CONVERSATION_FIELDS`. Schema changes use `CREATE TABLE IF NOT EXISTS` or bump `_SCHEMA_VERSION` (drop & recreate; `presets`/`voices` are drop-safe; no migration code).
+- Dynamic SQL fields are gated by `_UPDATABLE_*_FIELDS` / `UPDATABLE_CONVERSATION_FIELDS`. Schema lifecycle uses `PRAGMA user_version` (`_SCHEMA_VERSION`) clean recreate (zero `ALTER TABLE` migration statements, enforced by `tests/unit/test_arch_invariants.py`; `presets`/`voices` survive bumps when their schema matches).
 - Stored `params` uses `schema.sampler_params.SamplerParams` (derived from `ChatRequest`, `422` on unknown/invalid). `applied_preset_ids` is written only on explicit Apply/Update/Save-as-new.
 - **Observability:** Single path `record_event(type, *, tier, min_level, source, fields=<dict>)` in `observability.py` (never raises; `metrics.jsonl` is content-free). Controlled by `heylook.toml` `[settings]` `observability_level` (default `off`; env is bootstrap-only). `HEYLOOK_READONLY_MODEL_CONFIG` holds config writes in memory only.
 

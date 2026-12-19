@@ -18,7 +18,7 @@ paths:
 ## Thinking
 
 - **GGUF continuation:** Send `ChatMessage.thinking` as `reasoning_content` (`_wire_message`). Continuation echo stripping uses `_continuation_echo_chars` (pair); drop whitespace-only reasoning right after echo only on closed-thought continuations.
-- **MLX continuation & history:** Resume open thought via `_append_thinking_resume` (`resumes_thinking` on routing parsers). Channel-hop formats (`reply_follows_channel_hop`: harmony, recipient channels, message frames) refuse `thinking.budget_tokens` with 400. Content continuation extends the generation prompt when needed (`vlm_inputs.continue_from_generation_prompt`, e.g. Gemma 4). History thinking adapts per template (`vlm_inputs.thinking_for_template`), and `carry_message_extras` preserves `reasoning_content` across `mlx_vlm`'s message rebuild.
+- **MLX continuation & history:** Resume open thought via `_append_thinking_resume` (`resumes_thinking` on routing parsers). Channel-hop formats (`reply_follows_channel_hop`: harmony, recipient channels, message frames) refuse `thinking.budget_tokens` with 400. Content continuation extends the generation prompt when needed (`vlm_inputs.continue_from_generation_prompt`, e.g. Gemma 4). History thinking adapts per template (`vlm_inputs.thinking_for_template`), and `carry_message_extras` preserves `reasoning_content` across `vlm_inputs` message rebuilds.
 - **Controls & cascade:** `thinking_controls.detect` derives switch, depth variable, and template-native depth values by rendering the in-force template (never hardcode a generic level scale). Unoffered `reasoning_effort` -> pre-stream 400 on `/v1/messages` (dropped on `/generate` and reconciled by `settingsBag.reconcile(model)`). Always pass an explicit `enable_thinking` bool to templates. `samplers.thinking_default()` and `sampler_defaults()` are the canonical cascade reporters; `applets/chat/index.js` `effectiveThinking` is the frontend resolver.
 - **Prompt preview (`POST /v1/conversations/{id}/prompt`):** Resident models only (409 otherwise); never loads a model.
 
@@ -29,8 +29,8 @@ paths:
 
 ## Image cost (`POST /v1/models/{id}/image-plan`)
 
-- `image_plan.plan` asks the resident engine directly (MLX `vlm_prepare_inputs` on pinned worker in `generation_stream`; gguf `/v1/chat/completions/input_tokens`, no vision encode). Never hand-copy resize arithmetic.
-- Resident only (409 otherwise), takes no generation gate. `target` is null on gguf. `MAX_SIZES` and `attachments.js` `MAX_ATTACH_IMAGES` are pinned together by `TestImagePlan`.
+- `image_plan.plan` asks the resident engine directly when loaded (MLX `vlm_prepare_inputs` on pinned worker in `generation_stream`; gguf `/v1/chat/completions/input_tokens`, no vision encode). When unloaded, `image_plan.plan_unloaded` estimates from static checkpoint / `mmproj` vision geometry (`estimated: true`) without ever loading weights or spawning a subprocess, returning 409 (`UnloadedPlanUnavailable`) when static geometry is unavailable.
+- Never loads a model and takes no generation gate. `target` is null on resident gguf. `MAX_SIZES` and `attachments.js` `MAX_ATTACH_IMAGES` are pinned together by `TestImagePlan`.
 
 ## Template overrides & ladders
 

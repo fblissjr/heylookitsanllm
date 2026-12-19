@@ -15,7 +15,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from heylook_llm import __version__
@@ -392,32 +392,11 @@ from heylook_llm.monitoring_api import monitoring_router
 app.include_router(monitoring_router)
 
 # Data management.
-#
-# THE ONE ROUTE DECLARED INLINE HERE, deliberately -- the module docstring's
-# rule has this as its named exception. It fits no existing router and making
-# one for a single handler was judged more ceremony than it buys: it is a
-# store-wide destructive wipe rather than single-conversation CRUD, admin model
-# management, or config.
-#
-# Two things follow, both worth knowing before "tidying" this away:
-#   - test_startup_banner.py PINS the placement ("mounted on the app itself,
-#     not via a router"), so moving it is a test change, not a pure refactor.
-#   - presets and settings deliberately SURVIVE it (db.clear_all_data) -- they
-#     are configuration, not data, the same split the schema-bump drop list
-#     makes. The frontend's Danger zone and the E2E harness both call it.
-from heylook_llm.auth import require_admin_token
-
-@app.post("/v1/data/clear",
-    summary="Clear All Data",
-    description="Delete all conversations and messages from the database.",
-    tags=["Conversations"],
-    dependencies=[Depends(require_admin_token)],
-)
-async def clear_all_data(request: Request):
-    from heylook_llm.db import get_db as _get_db, clear_all_data as _clear
-    conn = _get_db(request)
-    result = await _clear(conn)
-    return result
+# Store-wide destructive data wipe (/v1/data/clear) lives on data_router in
+# conversation_api.py so api.py holds zero inline routes. Presets and voices
+# survive it (db.clear_all_data).
+from heylook_llm.conversation_api import data_router
+app.include_router(data_router)
 
 # Optional applet backend routers under /api/applets/<id>/* (automatically
 # gated by AccessGateMiddleware and CSRF checks).

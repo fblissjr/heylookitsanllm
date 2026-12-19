@@ -185,13 +185,14 @@ class TestPresetMetadataAndAdditiveColumns:
             await db.create_preset(conn, name="BadMode", prompt_mode="splice")
 
     @pytest.mark.asyncio
-    async def test_legacy_presets_table_upgrades_additively_without_data_loss(self, tmp_path):
+    async def test_legacy_presets_table_recreates_cleanly_on_user_version_mismatch(self, tmp_path):
         import sqlite3
 
         db_path = tmp_path / "legacy.db"
         raw = sqlite3.connect(str(db_path))
         raw.executescript(
             """
+            PRAGMA user_version = 7;
             CREATE TABLE presets (
                 id            TEXT PRIMARY KEY,
                 name          TEXT NOT NULL,
@@ -200,10 +201,8 @@ class TestPresetMetadataAndAdditiveColumns:
                 created_at    TEXT NOT NULL,
                 updated_at    TEXT NOT NULL
             );
-            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO schema_meta (key, value) VALUES ('version', '7');
             INSERT INTO presets (id, name, system_prompt, params, created_at, updated_at)
-            VALUES ('legacy-1', 'Legacy', 'Keep me intact.', '{"temperature": 0.6}', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+            VALUES ('legacy-1', 'Legacy', 'Old schema row.', '{"temperature": 0.6}', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
             """
         )
         raw.commit()
@@ -211,22 +210,20 @@ class TestPresetMetadataAndAdditiveColumns:
 
         store = await db.get_connection(path=db_path)
         try:
-            got = await db.get_preset(store, "legacy-1")
-            assert got is not None
-            assert got["name"] == "Legacy"
-            assert got["system_prompt"] == "Keep me intact."
-            assert got["params"] == {"temperature": 0.6}
-            assert got["external_key"] is None
-            assert got["seeded_sha256"] is None
-            assert got["prompt_mode"] == "replace"
-            assert got["prompt_sha256"] == db.compute_prompt_sha256("Keep me intact.")
+            ver = await store.run(lambda c: c.execute("PRAGMA user_version").fetchone()[0], readonly=True)
+            assert ver == db._SCHEMA_VERSION
+            # Legacy presets table missing canonical columns is recreated cleanly (no ALTER TABLE migrations).
+            assert await db.list_presets(store) == []
 
-            # Now stamp external_key and verify unique index works on upgraded table.
-            updated = await db.update_preset(
-                store, "legacy-1", external_key="legacy/key", prompt_mode="append"
+            created = await db.create_preset(
+                store,
+                name="Fresh",
+                system_prompt="Clean v8 row.",
+                external_key="fresh/key",
+                prompt_mode="append",
             )
-            assert updated["external_key"] == "legacy/key"
-            assert updated["prompt_mode"] == "append"
-            assert (await db.get_preset(store, "legacy/key"))["id"] == "legacy-1"
+            assert created["external_key"] == "fresh/key"
+            assert created["prompt_mode"] == "append"
+            assert (await db.get_preset(store, "fresh/key"))["id"] == created["id"]
         finally:
             await store.close()

@@ -41,7 +41,7 @@ class TestEndpointDiscovery:
         published = {p for p in app.openapi()["paths"] if p.startswith("/v1/")}
         assert {
             "/v1/messages", "/v1/conversations", "/v1/admin/models",  # via include_router
-            "/v1/data/clear",  # mounted on the app itself
+            "/v1/data/clear",  # via data_router
             "/v1/models",
         } <= published
         assert set(get_api_endpoints(app)) == published

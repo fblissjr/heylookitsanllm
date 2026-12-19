@@ -405,7 +405,7 @@ class TestStoreWalAndPragmas:
             await db.create_preset(store, name="p1", system_prompt="keep", system_media=media)
 
             def _force_old_version(c):
-                c.execute("UPDATE schema_meta SET value = '1' WHERE key = 'version'")
+                c.execute("PRAGMA user_version = 1")
             await store.run(_force_old_version)
         finally:
             await store.close()

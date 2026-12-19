@@ -71,10 +71,11 @@ class ImagePlanRequest(BaseModel):
     description=(
         "What an image of each size costs this model (plan W4): `tokens` it adds "
         "to the prompt and, where the engine says, the `target` size it is "
-        "resized to. Derived from the engine itself: the loaded MLX model's own "
-        "processor, or the running llama-server's own token counter (no vision "
-        "encode). **Resident models only (409 otherwise)**: planning never loads "
-        "a model, like the prompt preview. 400 for a model served without images."
+        "resized to. Uses the resident engine's own processor / llama-server "
+        "token counter when loaded, or falls back to static checkpoint vision "
+        "geometry (`estimated: true`) when unloaded without ever loading weights. "
+        "Returns 409 when unloaded and static geometry is unavailable, or 400 "
+        "for a model served without images."
     ),
 )
 def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
@@ -86,9 +87,22 @@ def image_plan(model_id: str, request: Request, body: ImagePlanRequest):
     router = request.app.state.router_instance
     provider = router.get_loaded_models().get(model_id)
     if provider is None:
-        raise HTTPException(status_code=409, detail=(
-            f"{model_id} is not loaded -- load it to plan image sizes; planning "
-            "never loads a model"))
+        mc = router.app_config.get_model_config(model_id) if hasattr(router, "app_config") else None
+        if mc is None:
+            raise HTTPException(status_code=409, detail=(
+                f"{model_id} is not loaded -- load it to plan image sizes; planning "
+                "never loads a model"))
+        cfg_dict = mc.config.model_dump() if hasattr(mc.config, "model_dump") else dict(mc.config or {})
+        cfg_dict.setdefault("provider", mc.provider)
+        try:
+            return {
+                "model_id": model_id,
+                **planner.plan_unloaded(model_id, cfg_dict, body.sizes, max_tokens=body.max_tokens),
+            }
+        except planner.UnloadedPlanUnavailable as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except InvalidGenerationRequest as e:
+            raise HTTPException(status_code=400, detail=str(e))
     try:
         return {
             "model_id": model_id,

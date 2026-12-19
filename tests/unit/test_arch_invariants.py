@@ -84,11 +84,7 @@ def test_metal_kernel_modules_have_off_switches():
 
 
 def test_api_py_route_allowlist():
-    """HTTP routes belong in dedicated *_api.py / *_routes.py modules, not api.py.
-
-    Exact allowlist prevents new routes from accumulating in api.py and fails
-    in reverse when /v1/data/clear is migrated out so the allowlist shrinks.
-    """
+    """HTTP routes belong in dedicated *_api.py / *_routes.py modules, never directly on api.py."""
     api_path = SRC_ROOT / "api.py"
     tree = ast.parse(api_path.read_text(encoding="utf-8"), filename=str(api_path))
     http_verbs = {"get", "post", "put", "delete", "patch", "options", "head"}
@@ -110,11 +106,48 @@ def test_api_py_route_allowlist():
             ):
                 found_routes.add(f"{dec.func.attr.upper()} {dec.args[0].value}")
 
-    expected = {"POST /v1/data/clear"}
-    assert found_routes == expected, (
-        f"api.py direct route set drifted (expected {sorted(expected)}, got {sorted(found_routes)}). "
-        "Add new routes on a dedicated APIRouter module, or shrink the allowlist when /v1/data/clear moves."
+    assert found_routes == set(), (
+        f"api.py must not declare direct @app.<verb> routes (got {sorted(found_routes)}). "
+        "Mount routes through an APIRouter module instead."
     )
+
+
+def test_db_py_contains_no_alter_table_migrations():
+    """Solo deploy: db.py uses PRAGMA user_version clean recreate, never ALTER TABLE SQL."""
+    db_path = SRC_ROOT / "db.py"
+    db_text = db_path.read_text(encoding="utf-8")
+    tree = ast.parse(db_text, filename=str(db_path))
+    alter_literals = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "ALTER TABLE" in node.value.upper()
+    ]
+    assert not alter_literals, (
+        f"db.py contains ALTER TABLE SQL at lines {alter_literals}; bump _SCHEMA_VERSION instead."
+    )
+    assert "PRAGMA user_version" in db_text
+
+
+def test_tracked_pre_commit_checks_script_is_valid_and_complete():
+    """Generic repo pre-commit checks live in tracked scripts/hooks/pre_commit_checks.sh."""
+    import os
+    import subprocess
+
+    script = REPO_ROOT / "scripts" / "hooks" / "pre_commit_checks.sh"
+    assert script.is_file(), "missing tracked scripts/hooks/pre_commit_checks.sh"
+    assert os.access(script, os.X_OK), "scripts/hooks/pre_commit_checks.sh must be executable"
+    text = script.read_text(encoding="utf-8")
+    for required in (
+        "scripts/guard_stable_channel.sh",
+        "scripts/check_version_sync.py",
+        "scripts/vendor_frontend.py --verify --staged",
+        "scripts/syntax_check.py --staged",
+    ):
+        assert required in text, f"pre_commit_checks.sh missing required guard: {required}"
+    proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
 
 
 def test_frontend_param_meta_matches_server_sampler_schema():

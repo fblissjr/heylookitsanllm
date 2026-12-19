@@ -146,7 +146,7 @@ def test_image_plan_route_budget_recommended_and_delimiter_backoff():
                 assert rec is not None
                 row["recommended"], row["recommended_tokens"] = rec
             rows.append(row)
-        res = {"engine": "mlx-vlm", "images": rows, "source": "stub"}
+        res = {"engine": "mlx", "images": rows, "source": "stub"}
         if max_tokens is not None:
             res["max_tokens"] = max_tokens
         return res

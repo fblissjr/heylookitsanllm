@@ -112,7 +112,7 @@ documented on that route that are about the ENGINES rather than the wire still h
   ' '-join rule as MLX and works -- v1.61.1). Image history continues on both
   providers (MLX since v2.0.51: the vision strategy leaves the final turn open
   through the same template kwarg as the text path, mid-thought resume
-  included). Not supported on diffusion models (400). STREAMING caveat (v1.61.1): these
+  included). STREAMING caveat (v1.61.1): these
   refusals fire after HTTP 200 + headers have flushed, so they surface as an
   in-band SSE error frame: an Anthropic `error` event typed `invalid_request_error` (code
   `invalid_request`) -- never `server_error`. Clients should treat that frame as a 400.
@@ -172,7 +172,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   `vision_total_images`, `vision_feature_hits` (served from `VisionFeatureCache`),
   and `vision_prefix_skipped` (skipped via restored KV prefix) (v2.0.346 / v2.0.509,
   omitted on text-only turns) report how many request images/videos skipped the vision tower. `cause` (v2.0.80) is the machine-readable why,
-  null when none is known: `memory | cold | new_image_set` on an MLX miss (v2.0.87, the mlx-vlm
+  null when none is known: `memory | cold | new_image_set` on an MLX miss (v2.0.87, native MLX
   engine: `memory` (v2.0.116) = the prefix cache is holding back for lack of memory headroom,
   because something else holds the memory; `cold` = the prefix cache was empty; `new_image_set` = no stored prefix matched before or including this request's images -- on `b1_runner` (v2.0.346), prefix-scoped media hashing reuses earlier text and pinned-image prefixes even when later turns add or swap images; MLX no longer reports
   `ineligible`), or
@@ -206,7 +206,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   gets the same treatment for the v2.0.38 removal (below), as do `vision_tokens` (removed v2.0.64,
   refused since v2.0.178; image cost is capped by the pixels sent), `steering` (LLM activation steering removed in v2.0.403; TTS `prosody` on `/v1/audio/speech` is unaffected), and `response_format` (grammar-constrained decoding removed from `/v1/messages` in v2.0.469; specify structure in `system` / composable text `addon` presets or use `tools`; `/v1/audio/speech` `response_format` is unaffected). `tools` and `tool_choice`
   (Anthropic shape: `{name, description?, input_schema}` and `{type:"auto"|"any"|"none"|"tool", name?}`)
-  are supported across MLX (`mlx_vlm.tools`) and GGUF (`llama-server --jinja`) on models carrying
+  are supported across MLX (native `tool_parsers/`) and GGUF (`llama-server --jinja`) on models carrying
   the derived `tools` capability (v2.0.283); tool calls emit Anthropic `tool_use` content blocks
   (streaming via `input_json_delta`) with `stop_reason: "tool_use"`, and follow-up user turns accept
   `tool_result` blocks alongside replayed assistant `tool_use` blocks. `stop_sequences` (v2.0.151,
@@ -268,7 +268,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   metadata PUTs. Clients may skip re-fetching the body when it is unchanged
   (v3's resume sync does, v1.79.3).
 - **Prefill-only cache warm (`POST /v1/cache/warm`, added v2.0.347):**
-  `{model, system?, messages?:[], tools?, tool_choice?, thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{status:"warmed"|"aborted", model, prompt_tokens, cached_tokens, processed_tokens, outcome, open_final_user_turn, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on diffusion models or unsupported GGUF open-turn/empty-message shapes.
+  `{model, system?, messages?:[], tools?, tool_choice?, thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{status:"warmed"|"aborted", model, prompt_tokens, cached_tokens, processed_tokens, outcome, open_final_user_turn, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on unsupported GGUF open-turn/empty-message shapes.
 - `POST /` (201) `{title,model_id?,system_prompt?,system_media?,params?,applied_preset_id?,applied_preset_ids?}` → full conv incl `messages:[]`, `system_media:[]`, `applied_preset_id`, and `applied_preset_ids:[]`.
   `applied_preset_id` (added v1.59.0) / `applied_preset_ids` (added v2.0.433) at create is the new-document preset
   inheritance: the document explicitly STARTS as that preset stack, which counts as
@@ -588,8 +588,8 @@ slot, was removed with LLM activation steering in v2.0.403.)
   observed_cached | unknown | not_applicable`; a value whose provenance is `unknown` or
   `not_applicable` is null. `source` and `reason` are sentences for a person, ready to
   display.
-- `runtime` is the library that runs the model: `mlx-vlm | llama.cpp` (since v2.0.86,
-  plan W10 A2, every MLX model runs on mlx-vlm's engine; `mlx-lm` no longer appears).
+- `runtime` is the library that runs the model: `mlx | llama.cpp` (since v2.0.527,
+  Wave B3B, every MLX model runs directly on heylook's native MLX engine; `mlx-vlm` and `mlx-lm` no longer appear).
   DERIVED from the provider, so it answers for unloaded models -- the set a live harness
   chooses its engine arms from.
 - `context.length` is the ceiling the files declare, from the ONE resolver
@@ -641,21 +641,16 @@ slot, was removed with LLM activation steering in v2.0.403.)
   the drafter's header), `in_force` (`unknown` until load; then `observed`: true, or false with
   why -- the fit check dropped the drafter, llama-server could not load it, or none is set).
   MLX (v2.0.187, extended v2.0.510): `drafter` (the drafter folder's basename, `"built-in MTP head"`, or null with the reason), `type`
-  (the drafter's config.json `model_type`), `drafter_backend` (`native` or `mlx-vlm`), `block_size` (derived or observed effective block total), `in_force` (`unknown` until load; then `observed`:
+  (the drafter's config.json `model_type`), `drafter_backend` (`native`), `block_size` (derived or observed effective block total), `in_force` (`unknown` until load; then `observed`:
   true, or false with why -- the drafter would not load or did not fit, or none is set). On
   `kind == "mtp"` (since v2.0.250) and `kind == "dflash"` (`DFlash`/`DFlash2`, since v2.0.421), `presence_penalty` and `repetition_penalty` draft and a
   thinking budget drafts (since v2.0.223); `layer_contrast`, `loop_contrast`, `pipeline_parallel`, and prompts exceeding `draft_max_context` run undrafted and carry no
   `performance.speculative`. Unsupported drafters fail closed at model load (`drafter_skipped`).
-- `decoding` (v2.0.147), Facts: `mode` (`autoregressive`, or `diffusion` for a
-  masked-diffusion checkpoint), `request_fields` (the request fields that engine path
-  reads; null = every sampler field), and on autoregressive MLX models
-  `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native` or `mlx-vlm`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed `pipeline` (asymmetric distributed
+- `decoding` (v2.0.147), Facts: `mode` (`autoregressive`), `request_fields` (the request fields that engine path
+  reads; null = every sampler field), and on MLX models
+  `runner` (`b1_runner` for heylook's single-row runner), `model_backend` (`native`), observed `kernels` (active fused Metal kernel flags after load), plus optional observed `pipeline` (asymmetric distributed
   pipeline rank summary) and
-  `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: `unknown`
-  until load (mlx-vlm's own diffusion check on the loaded model), then `observed`; a
-  diffusion model reads `temperature`, `max_tokens`, `enable_thinking` and
-  `reasoning_effort` only (`mlx_provider.DIFFUSION_REQUEST_FIELDS`), and the sampler panel
-  hides every other control for it.
+  `prefix_snapshot` (preloaded `heylook_prefix_snapshot_v1` basename and token count). gguf: autoregressive, null, `derived`. MLX: autoregressive, null, `derived` / `observed`.
 - `health_warnings` (v2.0.510): optional list of lightweight metadata-only checkpoint warnings (`[{code, severity, message}]`, e.g. unquantized >35 GiB checkpoint, `<= 4-bit` tied embeddings or vision tower, or high default `reasoning_effort`). Null when none apply.
 - `thinking.budget` (v2.0.147): `{enforced, reason}` for a model with a thinking switch,
   else null. MLX `enforced` is heylook's own marker check (the same one behind the
@@ -884,12 +879,11 @@ Off keeps the stored level. A verbatim template with no switch keeps a text box 
 suggestions (`#set-reasoning_effort`). `changes_prefix` adds the note that changing it
 mid-conversation re-processes the conversation.
 
-**Image plan** (v2.0.101, plan W4; budget solver added v2.0.348) `POST /v1/models/{id}/image-plan` `{sizes:[[w,h],...], max_tokens?}`
-(1-16 sizes; optional `max_tokens` 16..16384) → `{model_id, engine, images:[{size, tokens, target, recommended?, recommended_tokens?}], max_tokens?, source}`: what an image
+**Image plan** (v2.0.101, plan W4; budget solver v2.0.348; unload-safe static geometry v2.0.528) `POST /v1/models/{id}/image-plan` `{sizes:[[w,h],...], max_tokens?}`
+(1-16 sizes; optional `max_tokens` 16..16384) → `{model_id, engine, images:[{size, tokens, target, recommended?, recommended_tokens?}], max_tokens?, estimated?, source}`: what an image
 of each size adds to the prompt, and the size the engine resizes it to where it says
-(`target` is null on llama.cpp; on MLX includes Qwen grids, Gemma 4 `image_position_ids`, and 4-D pixel tensors). When `max_tokens` is provided, each row also computes a patch-aligned, aspect-preserving `recommended` size using `engine.vision` geometry and verifies `recommended_tokens` through the loaded engine (backing off once if wrapper delimiter tokens push it past `max_tokens`). Derived from the engine itself: the loaded MLX model's own
-processor, or the running llama-server's own token counter (no vision encode). **409 for a
-model that is not loaded** (planning never loads one), 400 for a model served without images.
+(`target` is null on resident llama.cpp; on MLX includes Qwen grids, Gemma 4 `image_position_ids`, and 4-D pixel tensors). When `max_tokens` is provided, each row also computes a patch-aligned, aspect-preserving `recommended` size using `engine.vision` geometry and verifies `recommended_tokens` through the loaded engine (backing off once if wrapper delimiter tokens push it past `max_tokens`). When resident, derived from the engine itself: the loaded MLX model's own
+processor (`engine: "mlx"`), or the running llama-server's own token counter (`engine: "llama.cpp"`, no vision encode). When unloaded, falls back to static checkpoint / `mmproj` vision geometry (`estimated: true`, never loads weights or spawns a subprocess); returns **409** when unloaded and static patch geometry is unavailable, or **400** for a model served without images.
 The same image can cost very different amounts on the two engines (llama.cpp caps image
 tokens where the MLX processor does not), which is why the answer is per model, not per
 family. v3 chat calls it at staging, after a model switch and after each

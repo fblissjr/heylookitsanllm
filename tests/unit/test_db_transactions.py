@@ -81,13 +81,11 @@ async def test_store_run_heals_leftover_open_transaction(tmp_path, caplog):
 
         with caplog.at_level("WARNING"):
             row = await store.run(
-                lambda c: c.execute(
-                    "SELECT value FROM schema_meta WHERE key = 'version'"
-                ).fetchone(),
+                lambda c: c.execute("PRAGMA user_version").fetchone(),
                 readonly=True,
             )
 
-        assert row is not None
+        assert row == (db._SCHEMA_VERSION,)
         assert store._conn.in_transaction is False
         assert "leftover open transaction" in caplog.text
     finally:
@@ -97,8 +95,8 @@ async def test_store_run_heals_leftover_open_transaction(tmp_path, caplog):
 def test_store_init_schema_rebuild_rolls_back_on_error(tmp_path, monkeypatch):
     db_file = tmp_path / "rebuild.db"
     s1 = db.Store(str(db_file))
-    # Downgrade schema version to trigger the destructive rebuild path on next init.
-    s1._conn.execute("UPDATE schema_meta SET value = '1' WHERE key = 'version'")
+    # Downgrade PRAGMA user_version to trigger the destructive rebuild path on next init.
+    s1._conn.execute("PRAGMA user_version = 1")
     s1._conn.execute(
         "INSERT INTO conversations (id, title, created_at, updated_at) "
         "VALUES ('c1', 'keep-on-rollback', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
@@ -106,10 +104,10 @@ def test_store_init_schema_rebuild_rolls_back_on_error(tmp_path, monkeypatch):
     s1._conn.close()
     s1._executor.shutdown(wait=True)
 
-    def _boom(self):
+    def _boom(self, version):
         raise RuntimeError("simulated mid-rebuild crash")
 
-    monkeypatch.setattr(db.Store, "_ensure_preset_columns", _boom)
+    monkeypatch.setattr(db.Store, "_set_user_version", _boom)
     with pytest.raises(RuntimeError, match="simulated mid-rebuild crash"):
         db.Store(str(db_file))
 
@@ -117,13 +115,11 @@ def test_store_init_schema_rebuild_rolls_back_on_error(tmp_path, monkeypatch):
     # the dropped table and version update were rolled back atomically.
     check = sqlite3.connect(str(db_file))
     try:
-        ver = check.execute(
-            "SELECT value FROM schema_meta WHERE key = 'version'"
-        ).fetchone()
+        ver = check.execute("PRAGMA user_version").fetchone()
         conv = check.execute(
             "SELECT title FROM conversations WHERE id = 'c1'"
         ).fetchone()
-        assert ver == ("1",)
+        assert ver == (1,)
         assert conv == ("keep-on-rollback",)
     finally:
         check.close()

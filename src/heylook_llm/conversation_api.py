@@ -9,7 +9,7 @@ docs/api_contract.md for the wire contract.
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -376,3 +376,21 @@ async def get_system_media(conv_id: str, media_id: str, request: Request):
     conn = _get_db(request)
     blob = await db.get_system_media_blob(conn, "conversation", conv_id, media_id)
     return serve_media_blob_response(blob)
+
+
+# Store-wide destructive data wipe mounted on its own router so api.py holds
+# zero inline routes. Presets and voices deliberately survive it.
+from heylook_llm.auth import require_admin_token
+
+data_router = APIRouter(tags=["Conversations"])
+
+
+@data_router.post(
+    "/v1/data/clear",
+    summary="Clear All Data",
+    description="Delete all conversations and messages from the database.",
+    dependencies=[Depends(require_admin_token)],
+)
+async def clear_all_data(request: Request):
+    conn = _get_db(request)
+    return await db.clear_all_data(conn)

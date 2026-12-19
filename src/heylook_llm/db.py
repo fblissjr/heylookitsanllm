@@ -38,10 +38,25 @@ from heylook_llm import json_codec
 
 logger = logging.getLogger(__name__)
 
-# v7: media by reference (media_blobs table; base64 media in content_blocks is
-# relocated to it at the write boundary, rows carry url sources) + per-message
-# model_id (which model produced an assistant row -- metadata only, no content).
-_SCHEMA_VERSION = 7
+# v8: PRAGMA user_version schema lifecycle (no ALTER TABLE migrations).
+# Media lives by reference in media_blobs; per-message model_id + presets
+# metadata (external_key, seeded_sha256, prompt_mode, composition, tags) and
+# applied_preset_ids are part of the canonical CREATE TABLE definitions.
+_SCHEMA_VERSION = 8
+
+_PRESET_COLUMNS: frozenset[str] = frozenset({
+    "id",
+    "name",
+    "system_prompt",
+    "params",
+    "external_key",
+    "seeded_sha256",
+    "prompt_mode",
+    "composition",
+    "tags",
+    "created_at",
+    "updated_at",
+})
 
 # PUBLIC, unlike its underscore siblings, and that is the point: the
 # conversation update route needs the same set to pre-filter with, and it
@@ -122,6 +137,9 @@ CREATE TABLE IF NOT EXISTS presets (
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_presets_external_key
+    ON presets(external_key) WHERE external_key IS NOT NULL;
 
 -- Per assistant message, what its generation measured (plan W5): the
 -- heylook_saved.timing fields as JSON, counts, rates and enum tokens only
@@ -743,34 +761,41 @@ class Store:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-store")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._create_schema()
-            row = self._conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'version'"
-            ).fetchone()
-            if row is None:
-                self._conn.execute(
-                    "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
-                    (str(_SCHEMA_VERSION),),
-                )
-            elif row[0] != str(_SCHEMA_VERSION):
+            existing_tables = {
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            user_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if not existing_tables:
+                self._create_schema()
+                self._set_user_version(_SCHEMA_VERSION)
+            elif user_version != _SCHEMA_VERSION:
                 # Recreate versioned tables rather than writing migrations.
-                # `presets` and `voices` are deliberately NOT in the drop list:
-                # both are versionless user/client config promised to survive
-                # destructive resets.
+                # `presets` and `voices` survive version bumps when their column
+                # set already matches the current schema; legacy preset tables
+                # missing canonical columns are recreated cleanly.
                 logger.warning(
-                    "SQLite schema v%s != v%d -- recreating (fresh-start store)",
-                    row[0], _SCHEMA_VERSION,
+                    "SQLite PRAGMA user_version %d != v%d -- recreating (fresh-start store)",
+                    user_version, _SCHEMA_VERSION,
                 )
                 for table in ("message_stats", "media_blobs", "messages", "conversations", "schema_meta"):
                     self._conn.execute(f"DROP TABLE IF EXISTS {table}")
-                self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
+                if "system_media" in existing_tables:
+                    self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'conversation'")
+                if "presets" in existing_tables:
+                    preset_cols = {
+                        r[1] for r in self._conn.execute("PRAGMA table_info(presets)").fetchall()
+                    }
+                    if not _PRESET_COLUMNS.issubset(preset_cols):
+                        self._conn.execute("DROP TABLE IF EXISTS presets")
+                        if "system_media" in existing_tables:
+                            self._conn.execute("DELETE FROM system_media WHERE owner_kind = 'preset'")
                 self._create_schema()
-                self._conn.execute(
-                    "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
-                    (str(_SCHEMA_VERSION),),
-                )
-            self._ensure_preset_columns()
-            self._ensure_conversation_columns()
+                self._set_user_version(_SCHEMA_VERSION)
+            else:
+                self._create_schema()
             if self._conn.in_transaction:
                 self._conn.execute("COMMIT")
         except BaseException:
@@ -785,44 +810,13 @@ class Store:
     def path(self) -> str:
         return self._db_path
 
+    def _set_user_version(self, version: int) -> None:
+        self._conn.execute(f"PRAGMA user_version = {int(version)}")
+
     def _create_schema(self):
         for stmt in _SCHEMA_SQL.split(";\n\n"):
             if stmt.strip():
                 self._conn.execute(stmt)
-
-    def _ensure_preset_columns(self):
-        """Idempotently add additive columns/indexes to existing presets tables
-        without dropping user presets."""
-        cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(presets)").fetchall()
-        }
-        if "external_key" not in cols:
-            self._conn.execute("ALTER TABLE presets ADD COLUMN external_key TEXT")
-        if "seeded_sha256" not in cols:
-            self._conn.execute("ALTER TABLE presets ADD COLUMN seeded_sha256 TEXT")
-        if "prompt_mode" not in cols:
-            self._conn.execute(
-                "ALTER TABLE presets ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'replace'"
-            )
-        if "composition" not in cols:
-            self._conn.execute("ALTER TABLE presets ADD COLUMN composition TEXT")
-        if "tags" not in cols:
-            self._conn.execute("ALTER TABLE presets ADD COLUMN tags TEXT")
-        self._conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_presets_external_key "
-            "ON presets(external_key) WHERE external_key IS NOT NULL"
-        )
-
-    def _ensure_conversation_columns(self):
-        """Idempotently add additive columns to existing conversations tables
-        without dropping user conversations."""
-        cols = {
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(conversations)").fetchall()
-        }
-        if "applied_preset_ids" not in cols:
-            self._conn.execute("ALTER TABLE conversations ADD COLUMN applied_preset_ids TEXT")
 
     async def run(self, fn, *args, readonly: bool = False):
         """Run a sync store operation, transactionally, on the store thread."""

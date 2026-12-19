@@ -7,7 +7,7 @@ only while editing one area live in .claude/rules/ (table below) and load when a
 matching file is read. The why and the incident history behind every rule is
 docs/architecture/sharp_edges.md. -->
 
-Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_llm/`) with MLX (`b1_runner` over `mlx-vlm` model code, text/vision/embeddings), gguf (one `llama-server` subprocess per loaded model), and isolated non-evicting `mlx-audio` (STT/TTS) and `coreai-ane` (`heylook-coreai-worker`) pools, plus a vanilla-JS v4 applet frontend (`frontend/`, served at `/`).
+Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_llm/`) with native pure-MLX (`b1_runner` over `models/` + `_primitives/`, text/vision/embeddings), gguf (one `llama-server` subprocess per loaded model), and isolated non-evicting `mlx-audio` (STT/TTS) and `coreai-ane` (`heylook-coreai-worker`) pools, plus a vanilla-JS v4 applet frontend (`frontend/`, served at `/`).
 
 ## Where to look first
 
@@ -18,7 +18,7 @@ Personal MLX inference server on Apple Silicon: a FastAPI backend (`src/heylook_
 - [docs/api_contract.md](./docs/api_contract.md): the authoritative API contract.
 - Loops (`/improve`, `/optimize`, `/design-scoreboard`): [docs/loops.md](./docs/loops.md) holds this repo's North star, Where things live, How to work, Other sessions, Measurement, Reporting and Loop state sections. It counts as part of this file; read it before any loop run.
 - Everything else: [docs/README.md](./docs/README.md).
-- `internal/` (logs, research, local notes), `heylook.toml`, `coderef/` and `forks/` are gitignored and never committed. `scripts/build_llama.py` builds the running `llama-server` under `~/.heylook/llama.cpp` (`~/.heylook/llama.cpp/build/heylook-build.json` names the commit). `coderef/llama.cpp` and `coderef/mlx-vlm` are pure upstream checkouts, for reading only: upstream PR work is built in `forks/mlx-vlm` (origin is the owner's fork, `upstream` is the project), never in `coderef/`.
+- `internal/` (logs, research, local notes), `heylook.toml`, `coderef/` and `forks/` are gitignored and never committed. `scripts/build_llama.py` builds the running `llama-server` under `~/.heylook/llama.cpp` (`~/.heylook/llama.cpp/build/heylook-build.json` names the commit). `coderef/` checkouts are read-only upstream references; any upstream PR work lives in `forks/`, never in `coderef/`.
 
 ## Rules by area
 
@@ -28,12 +28,12 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 |---|---|
 | Provider and engine contract, thinking, sampling, template overrides | [.claude/rules/engine-contract.md](./.claude/rules/engine-contract.md) |
 | gguf: llama-server templates, context, memory, spec decode, binary | [.claude/rules/gguf.md](./.claude/rules/gguf.md) |
-| MLX engine: mlx-vlm, threads, caches, tokenizers, parsers | [.claude/rules/mlx.md](./.claude/rules/mlx.md) |
+| MLX engine: native models, threads, caches, tokenizers, parsers | [.claude/rules/mlx.md](./.claude/rules/mlx.md) |
 | Model registry, heylook.toml, config effect classes | [.claude/rules/registry-config.md](./.claude/rules/registry-config.md) |
 | API routes, the Messages wire, SQLite store, observability | [.claude/rules/api-and-store.md](./.claude/rules/api-and-store.md) |
 | Frontend | [.claude/rules/frontend.md](./.claude/rules/frontend.md) |
 | Test harnesses, mocks, e2e, smoke, eval | [.claude/rules/tests.md](./.claude/rules/tests.md) |
-| pyproject, uv.lock, the mlx-vlm pin | [.claude/rules/dependencies.md](./.claude/rules/dependencies.md) |
+| pyproject, uv.lock, local engine overlays | [.claude/rules/dependencies.md](./.claude/rules/dependencies.md) |
 | scripts/, apps/ | [.claude/rules/scripts-and-apps.md](./.claude/rules/scripts-and-apps.md) |
 
 `tests/unit/test_rule_paths.py` fails when a rule file's pattern matches no file, so a rename can't silently stop a rule from loading. Prefer a directory pattern to a list of file names where the area allows it.
@@ -76,7 +76,7 @@ Each file below holds the mechanisms that bite in its area. Claude Code loads it
 - Derive, never hand-copy. A hand-copied constant list is a defect with a delay. When you add a field to a cascade, grep for any tuple, set or frozenset that enumerates its siblings and derive from it (`X = SHARED_TUPLE + ("extra",)`).
 - **Never materialize fallback constants before the single terminal resolver.** Intermediate layers (forms, `SettingsBag`, presets, config loaders) store `None`/`null` or omit unset keys so a hardcoded fallback can never silently override vendor or model defaults.
 - **Canonical Homes** (import or derive from here — never write a second copy):
-  - MLX upstream adapter boundary → `src/heylook_llm/providers/common/mlx_vlm_adapter.py` (AST-enforced by `tests/unit/test_mlx_decoupling_boundary.py`)
+  - Native MLX registry & runtime protocols → `src/heylook_llm/models/registry.py` + `models/_primitives/protocol.py` (zero `mlx_vlm` imports anywhere in `src/`, AST-enforced by `tests/unit/test_mlx_decoupling_boundary.py` and `tests/unit/test_arch_invariants.py`)
   - Sampler fields, bounds, capability gates, `depends_on` → `src/heylook_llm/config.py` (`ChatRequest` `json_schema_extra`)
   - Sampling cascade, sources & per-turn receipts → `src/heylook_llm/samplers.py` (`resolve_effective_sampling_trace`)
   - Preset compilation & model fitting → `src/heylook_llm/preset_api.py` (`compose_preset_layers` → `fit_composed_to_model` → `to_messages_payload`)

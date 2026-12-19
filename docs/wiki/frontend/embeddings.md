@@ -13,7 +13,7 @@ Concise v4 ownership and invariant map for `#/embeddings` (`frontend/applets/emb
 
 ## Key State (`applets/embeddings/index.js`)
 
-- **Compare mode:** `s.mode` (`"compare"` | `"lab"`), `s.models` (filtered to embedding-capable models, distinguishing `coreai-ane` vs `mlx-vlm` / `gguf`), `s.items` (in-memory text/image/audio/video items), `s.runId`, `s.abort`.
+- **Compare mode:** `s.mode` (`"compare"` | `"lab"`), `s.models` (filtered to embedding-capable models, distinguishing `coreai-ane` vs `mlx` / `gguf`), `s.items` (in-memory text/image/audio/video items), `s.runId`, `s.abort`.
 - **Embedding Lab mode:** `s.labSetName`, built-in 8-case multimodal set, items bridged from Compare, or user-loaded `set.json` folder (including windowed video entries), plus multi-config benchmark results.
 
 ## Requests
