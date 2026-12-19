@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.531] - 2026-12-19
+
+Document top-level `trusted_proxies` placement and align external API integration docs with native pure-MLX (`runtime: "mlx"`), unload-safe `/image-plan`, `cache_prompt: false`, and auth throttling (`heylook.example.toml`, `docs/{api_contract,api_integration}.md`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
+- **Reverse-proxy config clarity (`heylook.example.toml`, `docs/api_contract.md`, `docs/api_integration.md`):** Corrected `[settings].trusted_proxies` in `docs/api_contract.md` to top-level `trusted_proxies` in `heylook.toml` (matching `AppConfig.trusted_proxies` and `host_check.configured_trusted_proxies`), documented the top-level key in `heylook.example.toml`, and noted the distinct `429` throttling thresholds (`10/60s` on `POST /login` vs. `20/60s` on invalid `x-api-key` / `Authorization: Bearer`).
+- **Integration guide sync (`docs/api_integration.md`):** Updated `engine.runtime.value` from `mlx-vlm` to `mlx` (v2.0.527+), noted diffusion retirement, documented `cache_prompt: false` (v2.0.498+), additive `performance.{cache,speculative}` fields (v2.0.510+), and unload-safe static-geometry `POST /v1/models/{id}/image-plan` (`estimated: true`, v2.0.528+/v2.0.530+).
+
 ## [2.0.530] - 2026-12-19
 
 Restore zero-MLX unloaded model description, truthful `image-plan` 400/409 contract, retired `diffusion_gemma` discovery skip, native VLM/profiler/MTP guards, and remove dead backend/DB/frontend plumbing left over from the `mlx-vlm` exit (`src/heylook_llm/{__init__.py,admin_api.py,db.py,image_plan.py,memory.py,mlx_overlay.py,modality_detect.py,model_importer.py,monitoring_api.py,openapi_doc.py,providers/{mlx_describe,video_windows}.py,providers/common/{b1_runner,cache_policy,dflash_runtime,generation_core,lm_detokenizer,loader_routing,mlx_loader,ple_guard,prefix_cache,vision_feature_cache,vlm_engine}.py,models/_primitives/ple.py}`, `apps/steering-lab/{src/steering_lab/runtime.py,tests/test_runtime_and_api.py}`, `frontend/{applets/{embeddings/index.js,presets/index.js},js/{document-writer,model-config,preset-bar,prompt-section,streaming,utils}.js}`, `scripts/{README.md,mlx_profile.py,perf_ab.py}`, `tests/**`, `.claude/rules/mlx.md`, `docs/wiki/{performance_optimizations,providers_architecture}.md`, `CHANGELOG.md`).

@@ -49,7 +49,7 @@ themselves.)
 ```
 
 `engine` (v2.0.73) is the same object on every engine: which library runs the
-model (`engine.runtime.value`: `mlx-vlm`, `llama.cpp`, `mlx-audio`, or
+model (`engine.runtime.value`: `mlx` since v2.0.527 — formerly `mlx-vlm`, `llama.cpp`, `mlx-audio`, or
 `coreai-ane`), its context
 ceiling (`engine.context.length.value`), the template in force, and every
 setting with its value, the stored value, what auto would pick and why. Each
@@ -62,8 +62,7 @@ Four slots a client reads directly:
   `reasoning_effort` vocabulary (see [Knobs](#knobs)); `off` lists the values
   that render the same prompt as thinking switched off; `changes_prefix` means
   changing depth mid-conversation re-processes the whole prompt.
-- `engine.decoding`: `mode` (autoregressive, or diffusion for a
-  masked-diffusion checkpoint), `request_fields` (the sampler fields that
+- `engine.decoding`: `mode` (`autoregressive`; text diffusion retired in v2.0.527), `request_fields` (the sampler fields that
   engine path reads; null = all of them — hide a control whose field is not
   listed), and on loaded autoregressive MLX models observed `runner` (always
   `"b1_runner"` since v2.0.477; `engine.cache.reuse_mode` reports `"cow_prefix"`,
@@ -240,19 +239,18 @@ It carries `prompt_tps`, `generation_tps`, `request_duration_ms`,
 removed in v2.0.81: it was the MLX prompt-cache store's size before the run,
 not the run's KV; `performance.cache` says what a request reused.
 
-- `cache` (v2.0.78): `{prompt_tokens, cached_tokens, processed_tokens,
-  outcome, cause, reason}`. `outcome` is `reused`, `miss` (reuse was possible but
+- `cache` (v2.0.78; vision split v2.0.510): `{prompt_tokens, cached_tokens, processed_tokens,
+  outcome, cause, reason, vision_cached_images?, vision_total_images?, vision_feature_hits?, vision_prefix_skipped?}`. `outcome` is `reused`, `miss` (reuse was possible but
   nothing matched) or `ineligible` (this request could not reuse; `reason`
-  says why, e.g. an MLX request with an image). `cause` (v2.0.80) is the same
+  says why). `cause` (v2.0.80) is the same
   why as a token, null when unknown: `memory` (v2.0.116: the prefix cache holds back when
-  memory headroom is low), `cold`, `new_image_set` on an MLX miss
-  (v2.0.87; the mlx-vlm engine never reports `ineligible`); `cold`, `no_common_prefix`, `probable_template_diverged`,
+  memory headroom is low), `cold`, `new_image_set`, `cache_prompt_false` (v2.0.498), or `layout_unsupported` (v2.0.501) on MLX; `cold`, `no_common_prefix`, `cache_prompt_false`, `probable_template_diverged`,
   `probable_budget_skipped`, `probable_evicted` on gguf, where `probable_`
   marks heylook's inference (llama-server reports only the cached count).
   Best-effort: the log lines behind it are read asynchronously, so an event
   can be attributed to the request after the one it happened during.
-- `speculative` (v2.0.78), when a drafter ran: `{drafted, accepted, emitted,
-  acceptance_rate, draft_share}`. Both GGUF and MLX `b1_runner` populate
+- `speculative` (v2.0.78; round metrics v2.0.510), when a drafter ran: `{drafted, accepted, emitted,
+  acceptance_rate, draft_share, rounds?, block_size?, tokens_per_round?, rounds_per_second?, hit_cap_rate?}`. Both GGUF and MLX `b1_runner` populate
   `drafted` and `acceptance_rate` (`accepted / drafted`) alongside
   `draft_share` (`accepted / emitted`). They are different quantities and are
   never merged; the old `draft_acceptance` carried either one depending on the
@@ -517,7 +515,7 @@ on the client side is the direct control. There is no server-side budget
 field — `vision_tokens` existed until v2.0.64 and was removed after it was
 measured to do nothing on Qwen-family models (mlx-vlm drops the processor
 kwarg it mapped to). Sending it is a 422 since v2.0.178 (it was silently
-accepted before). `POST /v1/models/{id}/image-plan` answers what an image of a given size costs a resident model, and accepts an optional `max_tokens` (`16..16384`, v2.0.348) to solve patch-aligned target dimensions (`recommended`, `recommended_tokens`) against `engine.vision` geometry (`patch_align_px`, `min_pixels`, `max_pixels`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
+accepted before). `POST /v1/models/{id}/image-plan` answers what an image of a given size costs (exact on resident models, or static checkpoint/mmproj estimates with `estimated: true` on unloaded models since v2.0.528 without loading weights; `400` on text-only models and `409` only when unloaded without static patch geometry), and accepts an optional `max_tokens` (`16..16384`, v2.0.348) to solve patch-aligned target dimensions (`recommended`, `recommended_tokens`) against `engine.vision` geometry (`patch_align_px`, `min_pixels`, `max_pixels`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
 
 On models advertising `"system_media"` (`engine.vision.supports_system_media == true`, v2.0.347), top-level `system` also accepts an ordered list of `{type: "text", text}` and `{type: "image", source: {...}}` blocks. On MLX VLMs advertising `"video"` (`engine.vision.supports_video == true`, v2.0.349), user messages accept `{type: "video", source: {type: "frames", frames: [...], fps?: 2.0}}` (zero-MP4 frame bursts, 1..64 frames), `base64`, or SSRF-checked `url` clips (<= 64 MiB). `POST /v1/cache/warm` (v2.0.347) prefills `[system + system_media]` (`messages: []`) or an open trailing user turn (`open_final_user_turn: true`, images or videos) without generating tokens, honoring `X-Request-ID` / `DELETE /v1/requests/{id}` cancellation.
 
@@ -532,7 +530,7 @@ speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 isolated via stateless per-request `mx.random.key` with no global MLX RNG
 mutation),
 `thinking`, `reasoning_effort`, `thinking_loop_guard` (`"off" | "standard" | "strict"`, MLX-only rolling `<think>` loop breaker gated on the `"thinking_loop_guard"` capability; active value on GGUF or unsupported MLX models answers `400`, while stored model defaults drop with a `performance.sampling.dropped` receipt), `stop_sequences`,
-`tools`, `tool_choice`, `stream`, `metadata`. (`stream_options` was removed in
+`tools`, `tool_choice`, `cache_prompt` (`false` bypasses prompt/vision cache lookup and store on both MLX and GGUF without clearing cached entries, v2.0.498), `stream`, `metadata`. (`stream_options` was removed in
 v2.0.148: a stream always carries usage in `message_delta`, so a client that
 still sends `include_usage` gets what it asked for and the field is ignored.)
 
@@ -780,9 +778,9 @@ Three always-on browser defenses apply regardless of whether a key is set:
   sends no CORS headers and sets `Content-Security-Policy: frame-ancestors 'self'`,
   `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and
   `Referrer-Policy: same-origin` on every response (plus `X-Accel-Buffering: no`
-  on SSE and streaming PCM routes). `POST /login` is rate-limited per client
-  (`429` + `Retry-After` after 10 failures in 60 s): the socket peer, or the
-  last `X-Forwarded-For` hop when the peer is a loopback reverse proxy and honours only safe
+  on SSE and streaming PCM routes). `POST /login` (10 failures in 60 s) and invalid `x-api-key` / `Authorization: Bearer` attempts (20 failures in 60 s) are rate-limited per client
+  (`429` + `Retry-After`): the socket peer, or the
+  rightmost `X-Forwarded-For` hop when the peer is loopback or listed in top-level `trusted_proxies` in `heylook.toml`, and `/login` honours only safe
   same-origin `?next=` return paths (v2.0.333). Remote `http(s)` image URLs on
   `/v1/messages` refuse private/loopback/link-local IPs and embedded credentials
   across up to 3 redirects, capped at 25 MiB (v2.0.319). The address checked is
@@ -985,7 +983,7 @@ sets no token); everything else is open.
 | `GET /v1/capabilities` | Server version, features, Metal info (§1) |
 | `POST /v1/models/{id}/load[?warm=true&warm_vision=true]` | Pay a model load up front; works for chat, embedding, and isolated audio models (§3) |
 | `POST /v1/cache/warm` | Prefill-only prefix cache warm (system-only or `open_final_user_turn: true` media overlap; honors `X-Request-ID` cancel) |
-| `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size, resident models only (§3, `api_contract.md` "Image plan") |
+| `POST /v1/models/{id}/image-plan` | Tokens, resize target, and optional `max_tokens` patch-aligned budget solver per image size — exact when resident, static `estimated: true` when unloaded with patch geometry (409 otherwise, 400 text-only; §3, `api_contract.md` "Image plan") |
 | `DELETE /v1/requests/{request_id}` | Cancel by `X-Request-ID` across `/v1/messages`, `/v1/cache/warm`, `/v1/embeddings`, and `/v1/audio/*` (§6) |
 | `POST /v1/requests/{request_id}/reasoning-end` | Close the open thinking block early, by `X-Request-ID` (§6) |
 | `POST /v1/embeddings` | One pooled vector per input item, embedding models only (§10) |
@@ -1096,7 +1094,7 @@ retired in v2.0.364.)
 `POST /v1/embeddings` is the separate, non-streaming embedding operation.
 Discover models with `engine.embedding` in `GET /v1/models` (§1); do not offer
 those models in a chat selector, which filters on the `chat` capability. All
-three runtimes (`mlx-vlm`, `llama.cpp`, and non-evicting `coreai-ane`) use the
+three runtimes (`mlx`, `llama.cpp`, and non-evicting `coreai-ane`) use the
 same request schema.
 
 - **Non-evicting Apple Neural Engine embeddings (`engine.runtime.value == "coreai-ane"`,
@@ -1367,7 +1365,7 @@ another and execute concurrently across OS process and accelerator boundaries:
 
 | Pool | Models (`GET /v1/models` discriminator) | Default Capacity | Concurrency & Eviction |
 |---|---|---|---|
-| **Main GPU (`ModelRouter`)** | Chat LLMs (`capabilities` includes `chat`) and GPU embeddings (`engine.runtime.value` in `mlx-vlm`, `llama.cpp`) | `max_loaded_models` (default `1` in `heylook.toml`) | Serialized behind one FIFO `GenerationGate`. Switching `mlx` <-> `gguf` always evicts the other engine family; at `max_loaded_models = 1`, calling a GPU embedding model evicts the active chat model. |
+| **Main GPU (`ModelRouter`)** | Chat LLMs (`capabilities` includes `chat`) and GPU embeddings (`engine.runtime.value` in `mlx`, `llama.cpp`) | `max_loaded_models` (default `1` in `heylook.toml`) | Serialized behind one FIFO `GenerationGate`. Switching `mlx` <-> `gguf` always evicts the other engine family; at `max_loaded_models = 1`, calling a GPU embedding model evicts the active chat model. |
 | **MLX Audio sidecar (`AudioRouter`)** | `engine.runtime.value == "mlx-audio"` (streaming TTS and MLX STT) | Multi-model resident until unloaded | Separate OS process and Metal command queue — **streams TTS in parallel with LLM decoding** without touching `ModelRouter`'s LRU or `GenerationGate`. Internal `audio_worker` requests serialize behind one worker lock. |
 | **CoreAI ANE sidecar (`CoreAIRouter`)** | `engine.runtime.value == "coreai-ane"` (`engine.audio.compute == "ane"` STT and `engine.embedding.compute == "ane"` embeddings) | `4` co-resident models (`COREAI_WORKER_MAX_LOADED_MODELS`) | Runs on the **Apple Neural Engine** — zero Metal contention, zero LLM eviction, and completely parallel with both Metal pools. |
 

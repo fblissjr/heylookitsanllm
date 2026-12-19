@@ -25,6 +25,15 @@ allowed_hosts = [
   "llm-box.tail0000.ts.net",
 ]
 
+# Reverse-proxy IP addresses or CIDR ranges whose rightmost X-Forwarded-* /
+# Forwarded headers are trusted beyond loopback (top-level key, NOT under
+# [settings]). When empty, X-Forwarded-Proto / X-Forwarded-Host still trust
+# loopback and private LAN peers, while login/API-key 429 rate limiting trusts
+# loopback only unless the proxy IP is listed here.
+# trusted_proxies = [
+#   "192.168.1.10/32",
+# ]
+
 # Models kept loaded at once (LRU eviction). 1 suits Apple Silicon: a second
 # idle model does not add throughput.
 max_loaded_models = 1
