@@ -30,6 +30,9 @@ from heylook_llm.models._primitives.kernels.linear_kernels import (
     verified_one_expert_view as _verified_one_expert_view,  # noqa: F401
 )
 
+from heylook_llm.models._primitives.speculative_ops import (
+    slice_sliding_shared_kv as slice_gemma4_maskless_swa,  # noqa: F401
+)
 from .gemma4_vision import (
     _is_unpadded_single_row_batch_cache,
     bind_text_masks,
@@ -437,35 +440,6 @@ def _extract_unpadded_single_row_kv(cache):
         start = max(0, end - cache.max_size)
         return cache.keys[..., start:end, :], cache.values[..., start:end, :]
     return cache.keys[..., : cache._idx, :], cache.values[..., : cache._idx, :]
-
-
-def slice_gemma4_maskless_swa(
-    shared: dict[str, Any], *, position: int, window: Optional[int]
-) -> dict[str, Any]:
-    """Trim sliding-attention shared KV to ``window - 1`` once ``position > window``.
-
-    Once decoded/prefill position exceeds ``sliding_window``, ``make_drafter_masks``
-    maps ``local_query_offset = window`` over ``window`` keys and masks key index
-    ``0`` to ``-inf`` (distance ``== window``). Slicing to ``window - 1`` keys drops
-    only that masked-out slot so ``bidirectional_swa_mask`` returns ``None`` and SDPA
-    runs maskless.
-    """
-    if not shared or not window or int(window) <= 1:
-        return shared
-    win = int(window)
-    kv = shared.get("sliding_attention")
-    if kv is None:
-        return shared
-    keys, values = kv
-    if keys is None or values is None or int(position) <= win:
-        return shared
-    klen = int(keys.shape[2])
-    keep = win - 1 if klen >= win else 0
-    if not keep or klen == keep:
-        return shared
-    out = dict(shared)
-    out["sliding_attention"] = (keys[..., -keep:, :], values[..., -keep:, :])
-    return out
 
 
 def _bind_shared_kv_from_cache(lm) -> bool:

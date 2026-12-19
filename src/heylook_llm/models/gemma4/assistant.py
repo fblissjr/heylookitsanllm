@@ -20,6 +20,7 @@ import mlx.nn as nn
 
 from .._primitives.mtp import _run_with_q_capture, _stack_captured_q
 from .._primitives.protocol import BaseModelConfig, config_kwargs
+from .._primitives.speculative_ops import slice_sliding_shared_kv
 from .config import Gemma4TextConfig
 from .language import Gemma4DecoderLayer
 
@@ -284,6 +285,7 @@ class _DraftInner(nn.Module):
 class Gemma4AssistantDraftModel(nn.Module):
     """Native stateless ``B=1`` Gemma 4 Assistant MTP drafter."""
 
+    is_native_drafter = True
     supports_greedy_draft_argmax = True
     _heylook_native_model = True
     _heylook_native_drafter = True
@@ -413,6 +415,19 @@ class Gemma4AssistantDraftModel(nn.Module):
 
     def release_shared_kv(self) -> None:
         self._shared_kv = None
+
+    def prepare_shared_kv(
+        self, shared: dict[str, Any], *, position: int
+    ) -> dict[str, Any]:
+        if not shared or "sliding_attention" not in shared:
+            return shared
+        text_cfg = getattr(self.config, "text_config", None)
+        window = getattr(text_cfg, "sliding_window", None)
+        if not window:
+            return shared
+        return slice_sliding_shared_kv(
+            shared, position=position, window=int(window)
+        )
 
     def _forward_hidden(
         self,

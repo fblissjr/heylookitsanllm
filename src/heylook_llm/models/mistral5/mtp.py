@@ -153,6 +153,7 @@ def sanitize_mistral5_mtp_weights(
 
 
 class Mistral5MTPDraftModel(AutoregressiveMTPDraftModel):
+    is_native_drafter = True
     def __init__(self, config: Mistral5MTPConfig) -> None:
         super().__init__(config)
         text = config.text_config

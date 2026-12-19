@@ -41,7 +41,7 @@ from .._primitives.kernels.moe_kernels import (
     run_fused_qwen4_moe,
 )
 from .._primitives.moe import SwitchGLU
-from .._primitives.protocol import LanguageModelOutput
+from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
 from .._primitives.rope import apply_multimodal_rotary_pos_emb, build_mrope
 from .config import Qwen3_5ModelConfig, Qwen3_5TextConfig
 
@@ -410,6 +410,10 @@ class Qwen3_5Model(nn.Module):
 
 
 class Qwen3_5LanguageModel(nn.Module):
+    is_native_model = True
+    runtime_capabilities = ModelRuntimeCapabilities(
+        supports_mrope_suffix_embed=True,
+    )
     requires_uniform_batch_acceptance = True
     _heylook_native_model = True
     _heylook_qwen3_5_runtime = True
@@ -471,8 +475,9 @@ class Qwen3_5LanguageModel(nn.Module):
         draft_model: Any = None,
         draft_kind: Optional[str] = None,
         prefill_kwargs: Optional[dict[str, Any]] = None,
+        span_safe_chunking: bool = False,
     ) -> bool:
-        del input_ids, inputs_embeds, prompt_cache
+        del input_ids, inputs_embeds, prompt_cache, span_safe_chunking
         prefill_kwargs = prefill_kwargs or {}
         if draft_model is None:
             return True

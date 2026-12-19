@@ -31,6 +31,11 @@ from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 
+from heylook_llm.models._primitives.protocol import (
+    model_runtime_capabilities,
+    module_compute_dtype,
+)
+
 from .prefix_cache import detach_for_cache
 
 VISION_CACHE_MAX_ENV = "HEYLOOK_VISION_CACHE_MAX_GB"
@@ -233,7 +238,10 @@ _CACHED_FEATURES_SUPPORT: dict[type, bool] = {}
 
 
 def _model_accepts_cached_image_features(model: Any) -> bool:
-    """True when ``model.get_input_embeddings`` consumes ``cached_image_features``."""
+    """True when ``model`` exposes per-item vision caching or consumes ``cached_image_features``."""
+    caps = model_runtime_capabilities(model)
+    if caps.supports_cached_image_features:
+        return True
     override = getattr(model, "_heylook_supports_cached_image_features", None)
     if override is not None:
         return bool(override)
@@ -251,9 +259,6 @@ def _model_accepts_cached_image_features(model: Any) -> bool:
             supported = False
     _CACHED_FEATURES_SUPPORT[cls] = supported
     return supported
-
-
-from heylook_llm.models._primitives.protocol import module_compute_dtype
 
 
 def _infer_lm_hidden_size(model: Any) -> Optional[int]:
@@ -292,6 +297,100 @@ def _trim_gemma4_single_image(
         if 0 < valid < pos_i.shape[1]:
             return pv_i[:, :valid, :], pos_i[:, :valid, :]
     return pv_i, pos_i
+
+
+def _prepare_protocol_vision_features(
+    model: Any,
+    raw_inputs: dict[str, Any],
+    *,
+    vision_cache: VisionFeatureCache,
+    per_image_keys: Sequence[str],
+    per_video_keys: Sequence[str],
+    cached_prefix_len: int,
+    image_spans: Sequence[tuple[int, int]],
+    video_spans: Sequence[tuple[int, int]],
+    breakdown: Optional[dict[str, int]] = None,
+) -> tuple[Optional[mx.array], int, int]:
+    pixel_values = raw_inputs.get("pixel_values")
+    pixel_values_videos = raw_inputs.get("pixel_values_videos")
+    total_images = len(per_image_keys) if pixel_values is not None else 0
+    total_videos = len(per_video_keys) if pixel_values_videos is not None else 0
+    total = total_images + total_videos
+
+    items = model.plan_vision_cache_items(
+        raw_inputs,
+        per_image_keys=per_image_keys if pixel_values is not None else (),
+        per_video_keys=per_video_keys if pixel_values_videos is not None else (),
+        image_spans=image_spans if (pixel_values is not None and len(image_spans) == total_images) else (),
+        video_spans=video_spans if (pixel_values_videos is not None and len(video_spans) == total_videos) else (),
+    )
+    if not items:
+        return None, 0, total
+
+    hidden_dim_hint = getattr(model, "vision_hidden_size", None)
+    if not isinstance(hidden_dim_hint, int) or hidden_dim_hint <= 0:
+        hidden_dim_hint = _infer_lm_hidden_size(model)
+    default_dtype = getattr(model, "vision_feature_dtype", None) or mx.bfloat16
+
+    results: list[Optional[mx.array]] = [None] * len(items)
+    miss_indices: list[int] = []
+    skipped_indices: list[int] = []
+    feature_hits = 0
+
+    for idx, item in enumerate(items):
+        cached_feat = vision_cache.get(item.cache_key)
+        expected = item.expected_tokens
+        if (
+            isinstance(cached_feat, mx.array)
+            and cached_feat.ndim == 2
+            and (expected is None or int(cached_feat.shape[0]) == expected)
+        ):
+            results[idx] = cached_feat
+            feature_hits += 1
+        elif (
+            cached_prefix_len > 0
+            and item.span is not None
+            and expected is not None
+            and item.span[1] <= cached_prefix_len
+            and hidden_dim_hint is not None
+        ):
+            skipped_indices.append(idx)
+        else:
+            miss_indices.append(idx)
+
+    for i in miss_indices:
+        item = items[i]
+        hidden = model.encode_vision_item(item.payload)
+        if not isinstance(hidden, mx.array):
+            return None, 0, total
+        if hidden.ndim == 3 and int(hidden.shape[0]) == 1:
+            hidden = hidden[0]
+        if hidden.ndim != 2:
+            return None, 0, total
+        if item.expected_tokens is not None and int(hidden.shape[0]) != item.expected_tokens:
+            return None, 0, total
+        feat_i = mx.contiguous(hidden)
+        vision_cache.put(item.cache_key, feat_i)
+        results[i] = feat_i
+
+    if skipped_indices:
+        ref = next((r for r in results if r is not None), None)
+        hidden_dim = int(ref.shape[-1]) if ref is not None else int(hidden_dim_hint)
+        feat_dtype = ref.dtype if ref is not None else default_dtype
+        for i in skipped_indices:
+            tok_cnt = items[i].expected_tokens
+            if tok_cnt is None:
+                return None, 0, total
+            results[i] = mx.zeros((tok_cnt, hidden_dim), dtype=feat_dtype)
+
+    prefix_skipped = len(skipped_indices)
+    hits = feature_hits + prefix_skipped
+    if breakdown is not None:
+        breakdown["feature_hits"] = feature_hits
+        breakdown["prefix_skipped"] = prefix_skipped
+
+    assembled = model.assemble_vision_features(results)
+    return assembled, hits, len(items)
 
 
 def prepare_per_image_vision_features(
@@ -335,6 +434,23 @@ def prepare_per_image_vision_features(
         for k in ("audio_features", "input_features")
     ):
         return None, 0, total
+
+    if (
+        callable(getattr(model, "plan_vision_cache_items", None))
+        and callable(getattr(model, "encode_vision_item", None))
+        and callable(getattr(model, "assemble_vision_features", None))
+    ):
+        return _prepare_protocol_vision_features(
+            model,
+            raw_inputs,
+            vision_cache=vision_cache,
+            per_image_keys=per_image_keys,
+            per_video_keys=per_video_keys,
+            cached_prefix_len=cached_prefix_len,
+            image_spans=image_spans,
+            video_spans=video_spans,
+            breakdown=breakdown,
+        )
 
     image_grid_thw = raw_inputs.get("image_grid_thw")
     video_grid_thw = raw_inputs.get("video_grid_thw")

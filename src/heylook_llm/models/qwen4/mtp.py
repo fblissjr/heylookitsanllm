@@ -78,6 +78,7 @@ class Qwen4ExpMTPConfig(BaseModelConfig):
 
 
 class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
+    is_native_drafter = True
     default_runtime_block_size = 4
     prefer_requested_block_size = False
 

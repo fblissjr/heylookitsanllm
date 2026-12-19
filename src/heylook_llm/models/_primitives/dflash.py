@@ -9,8 +9,9 @@ to ``min(4, max(2, int(trained)))`` when unset.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import os
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -443,6 +444,176 @@ class DFlashMLP(nn.Module):
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
+def dflash_conv_kernel_enabled() -> bool:
+    """Whether DFlash2 fused grouped dynamic causal conv Metal kernel is active."""
+    raw = os.environ.get("HEYLOOK_DFLASH_CONV_KERNEL")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "off", "false", "no")
+
+
+_DFLASH2_CONV_SOURCE = r"""
+    uint e = thread_position_in_grid.x;
+    uint c = e % H;
+    uint t = (e / H) % L;
+    uint bl = e / H;
+    uint g = c / GS;
+    T acc = T(0);
+    for (int o = 0; o < KS; ++o) {
+        T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
+        T k = static_cast<T>(
+            float(base[(SET * KS + o) * H + c])
+            + float(dyn[((bl * 2 + SET) * KS + o) * G + g])
+        );
+        T prod = static_cast<T>(float(k) * float(xv));
+        acc = static_cast<T>(float(acc) + float(prod));
+    }
+    out[e] = acc;
+"""
+_DFLASH2_CONV_KERNEL: Any = None
+
+
+def _get_dflash2_conv_kernel():
+    global _DFLASH2_CONV_KERNEL
+    if _DFLASH2_CONV_KERNEL is None:
+        _DFLASH2_CONV_KERNEL = mx.fast.metal_kernel(
+            name="heylook_dflash2_conv",
+            input_names=["x", "dyn", "base"],
+            output_names=["out"],
+            source=_DFLASH2_CONV_SOURCE,
+        )
+    return _DFLASH2_CONV_KERNEL
+
+
+def _dflash2_conv_run(
+    conv: Any, hidden: mx.array, dynamic: mx.array, which: int
+) -> mx.array:
+    _, length, width = hidden.shape
+    (out,) = _get_dflash2_conv_kernel()(
+        inputs=[mx.contiguous(hidden), mx.contiguous(dynamic), conv.base_kernel],
+        template=[
+            ("T", hidden.dtype),
+            ("H", int(width)),
+            ("L", int(length)),
+            ("GS", int(conv.group_size)),
+            ("G", int(width) // int(conv.group_size)),
+            ("KS", int(conv.kernel_size)),
+            ("SET", int(which)),
+        ],
+        grid=(int(hidden.size), 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[hidden.shape],
+        output_dtypes=[hidden.dtype],
+    )
+    return out
+
+
+def dflash2_conv_prepare(
+    conv: Any, hidden: mx.array, *, use_kernel: bool
+) -> tuple[mx.array, mx.array]:
+    if not use_kernel or not mx.metal.is_available():
+        return conv.prepare(hidden)
+    groups = int(hidden.shape[-1]) // int(conv.group_size)
+    dynamic = conv.kernel_projection(hidden).reshape(
+        *hidden.shape[:-1], 2, int(conv.kernel_size), groups
+    )
+    return _dflash2_conv_run(conv, hidden, dynamic, 0), dynamic
+
+
+def dflash2_conv_finish(
+    conv: Any, hidden: mx.array, dynamic: mx.array, *, use_kernel: bool
+) -> mx.array:
+    if not use_kernel or not mx.metal.is_available():
+        return conv.finish(hidden, dynamic)
+    return _dflash2_conv_run(conv, hidden, dynamic, 1)
+
+
+def dflash_cached_layer_attend(
+    layer: Any,
+    x: mx.array,
+    rope: Any,
+    cache: Any,
+) -> mx.array:
+    """Attend block queries ``x`` (1, L, H) over already-ingested context KV + block."""
+    attn = layer.self_attn
+    batch, length, _ = x.shape
+    fused_qkv = getattr(attn, "_fused_qkv", None)
+    if fused_qkv is not None:
+        queries, prop_k, prop_v = fused_qkv.project(x)
+    else:
+        queries = attn.q_proj(x)
+        prop_k, prop_v = attn._project_kv(x)
+    queries = attn.q_norm(
+        queries.reshape(batch, length, attn.n_heads, attn.head_dim)
+    ).transpose(0, 2, 1, 3)
+    prop_k = attn.k_norm(
+        prop_k.reshape(batch, length, attn.n_kv_heads, attn.head_dim)
+    ).transpose(0, 2, 1, 3)
+    prop_v = prop_v.reshape(batch, length, attn.n_kv_heads, attn.head_dim).transpose(
+        0, 2, 1, 3
+    )
+
+    if getattr(layer, "use_rope", True):
+        queries = rope(queries, offset=cache.offset)
+        prop_k = rope(prop_k, offset=cache.offset)
+
+    ctx_k = None
+    ctx_v = None
+    if getattr(cache, "keys", None) is not None:
+        valid = int(getattr(cache, "_idx", cache.keys.shape[2]))
+        if valid > 0:
+            if attn.is_sliding and attn.sliding_window is not None:
+                keep_cap = (
+                    int(attn.sliding_window) - 1
+                    if attn.is_causal
+                    else int(attn.sliding_window)
+                )
+                keep = min(valid, keep_cap)
+                ctx_k = cache.keys[..., valid - keep : valid, :]
+                ctx_v = cache.values[..., valid - keep : valid, :]
+            else:
+                ctx_k = cache.keys[..., :valid, :]
+                ctx_v = cache.values[..., :valid, :]
+
+    if ctx_k is not None:
+        keys = mx.concatenate([ctx_k, prop_k], axis=2)
+        values = mx.concatenate([ctx_v, prop_v], axis=2)
+        ctx_len = int(ctx_k.shape[2])
+    else:
+        keys, values = prop_k, prop_v
+        ctx_len = 0
+
+    if attn.is_causal:
+        window = attn.sliding_window if attn.is_sliding else None
+        if window is None or (ctx_len + length) <= int(window):
+            mask: Any = "causal"
+        else:
+            mask = create_causal_mask(
+                length, offset=ctx_len, window_size=int(window)
+            )
+    elif (
+        attn.is_sliding
+        and attn.sliding_window is not None
+        and (ctx_len + length) > (int(attn.sliding_window) + 1)
+    ):
+        total_k = ctx_len + length
+        q_pos = mx.arange(ctx_len, total_k)[:, None]
+        k_pos = mx.arange(0, total_k)[None, :]
+        mask = mx.abs(q_pos - k_pos) <= int(attn.sliding_window)
+    else:
+        mask = None
+
+    out = mx.fast.scaled_dot_product_attention(
+        queries,
+        keys,
+        values,
+        scale=attn.scale,
+        mask=mask,
+        sinks=getattr(attn, "attention_sink_bias", None),
+    )
+    return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(batch, length, -1))
+
+
 class DFlashDecoderLayer(nn.Module):
     def __init__(self, config: DFlashConfig, layer_idx: int) -> None:
         super().__init__()
@@ -466,8 +637,21 @@ class DFlashDecoderLayer(nn.Module):
         )
         return h + self.mlp(self.post_attention_layernorm(h))
 
+    def forward_cached_block(
+        self,
+        x: mx.array,
+        rope: Any,
+        cache: Any,
+        *,
+        use_conv_kernel: bool = True,
+    ) -> mx.array:
+        del use_conv_kernel
+        h = x + dflash_cached_layer_attend(self, self.input_layernorm(x), rope, cache)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
 
 class DFlashDraftModel(nn.Module):
+    is_native_drafter = True
     layer_class: type = DFlashDecoderLayer
 
     def __init__(self, config: DFlashConfig) -> None:
@@ -579,6 +763,68 @@ class DFlashDraftModel(nn.Module):
             else:
                 caches.append(make_kv_cache())
         return caches
+
+    def make_chronological_cache(self, *, buffer_size: int = 64) -> list[Any]:
+        """Create per-layer caches preserving chronological order for SWA DFlash."""
+        cfg = self.config
+        explicit_window = getattr(cfg, "draft_window_size", None)
+        if explicit_window is not None and int(explicit_window) > 0:
+            return [
+                make_buffered_rotating_kv_cache(
+                    max_size=max(1, int(explicit_window) - 1),
+                    buffer_size=buffer_size,
+                )
+                for _ in self.layers
+            ]
+        layer_types = getattr(cfg, "layer_types", None) or [
+            "full_attention"
+        ] * len(self.layers)
+        is_causal = bool(getattr(cfg, "is_causal", False))
+        caches: list[Any] = []
+        for layer_type in layer_types:
+            if layer_type == "sliding_attention":
+                window = getattr(cfg, "sliding_window", None)
+                if window is None or int(window) <= 1:
+                    raise ValueError(
+                        "DFlash sliding_attention layer requires sliding_window > 1."
+                    )
+                cap = int(window) - 1 if is_causal else int(window)
+                caches.append(
+                    make_buffered_rotating_kv_cache(
+                        max_size=cap,
+                        buffer_size=buffer_size,
+                    )
+                )
+            else:
+                caches.append(make_kv_cache())
+        return caches
+
+    def project_context(self, captured: Sequence[mx.array]) -> mx.array:
+        cat = (
+            captured[0]
+            if len(captured) == 1
+            else mx.concatenate(list(captured), axis=-1)
+        )
+        return self.hidden_norm(self.fc(cat))
+
+    def draft_block_hidden(
+        self,
+        inputs: mx.array,
+        draft_cache: list[Any],
+        *,
+        use_conv_kernel: Optional[bool] = None,
+    ) -> mx.array:
+        conv_fast = (
+            dflash_conv_kernel_enabled()
+            if use_conv_kernel is None
+            else bool(use_conv_kernel)
+        )
+        h = self._embed_input_tokens(inputs)
+        for layer, c in zip(self.layers, draft_cache):
+            h = layer.forward_cached_block(
+                h, self.rope, c, use_conv_kernel=conv_fast
+            )
+        return self.norm(h)
 
     def reset(self, target_model: Any) -> list[Any]:
         self.bind(target_model)
@@ -737,6 +983,30 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         residual = x
         x_prep, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(x))
         return residual + self.mlp_conv.finish(self.mlp(x_prep), kernel)
+
+    def forward_cached_block(
+        self,
+        x: mx.array,
+        rope: Any,
+        cache: Any,
+        *,
+        use_conv_kernel: bool = True,
+    ) -> mx.array:
+        residual = x
+        x_prep, kernel = dflash2_conv_prepare(
+            self.attention_conv, self.input_layernorm(x), use_kernel=use_conv_kernel
+        )
+        attended = dflash_cached_layer_attend(self, x_prep, rope, cache)
+        h = residual + dflash2_conv_finish(
+            self.attention_conv, attended, kernel, use_kernel=use_conv_kernel
+        )
+        residual = h
+        x_prep, kernel = dflash2_conv_prepare(
+            self.mlp_conv, self.post_attention_layernorm(h), use_kernel=use_conv_kernel
+        )
+        return residual + dflash2_conv_finish(
+            self.mlp_conv, self.mlp(x_prep), kernel, use_kernel=use_conv_kernel
+        )
 
 
 class CandidateSelector(nn.Module):

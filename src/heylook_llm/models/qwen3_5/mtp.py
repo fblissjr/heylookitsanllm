@@ -81,6 +81,7 @@ class Qwen3_5MTPDraftModel(AutoregressiveMTPDraftModel):
 
     default_runtime_block_size = 4
     prefer_requested_block_size = True
+    is_native_drafter = True
     _heylook_native_drafter = True
 
     def __init__(self, config: Qwen3_5MTPConfig) -> None:

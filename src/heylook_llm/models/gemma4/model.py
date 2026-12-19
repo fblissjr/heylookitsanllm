@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -12,7 +13,12 @@ from .._primitives.moe import (
     split_expert_projection,
     stack_expert_projection,
 )
-from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter_mlx
+from .._primitives.protocol import (
+    InputEmbeddingsFeatures,
+    VisionCacheItem,
+    masked_scatter_mlx,
+    module_compute_dtype,
+)
 from .audio import AudioEncoder
 from .config import Gemma4ModelConfig, Gemma4TextConfig
 from .language import Gemma4LanguageModel, RMSNormNoScale
@@ -130,6 +136,8 @@ def _sanitize_gemma4_weights(
 class Gemma4ModelWrapper(nn.Module):
     """Multimodal ``B=1`` Gemma 4 wrapper (``gemma4``)."""
 
+    is_native_model = True
+    supports_cached_image_features = True
     _heylook_native_model = True
     _heylook_supports_cached_image_features = True
 
@@ -179,6 +187,134 @@ class Gemma4ModelWrapper(nn.Module):
             pixel_values, pixel_position_ids=pixel_position_ids
         )
         return self.embed_vision(vision_hidden)
+
+    @staticmethod
+    def _trim_single_image(
+        pv_i: mx.array, pos_i: Optional[mx.array]
+    ) -> tuple[mx.array, Optional[mx.array]]:
+        """Trim trailing ``-1`` padding patches on one Gemma 4 image slice."""
+        if (
+            isinstance(pos_i, mx.array)
+            and isinstance(pv_i, mx.array)
+            and pos_i.ndim == 3
+            and pv_i.ndim == 3
+            and pos_i.shape[0] == 1
+            and pv_i.shape[0] == 1
+            and pos_i.shape[1] == pv_i.shape[1]
+        ):
+            valid = int(mx.sum(mx.all(pos_i != -1, axis=-1)).item())
+            if 0 < valid < pos_i.shape[1]:
+                return pv_i[:, :valid, :], pos_i[:, :valid, :]
+        return pv_i, pos_i
+
+    @property
+    def vision_hidden_size(self) -> Optional[int]:
+        vc = getattr(self.config, "vision_config", None)
+        tc = getattr(self.config, "text_config", None)
+        val = getattr(vc, "out_hidden_size", None) or getattr(tc, "hidden_size", None)
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    @property
+    def vision_feature_dtype(self) -> Any:
+        emb_mod = getattr(getattr(self.language_model, "model", None), "embed_tokens", None)
+        return module_compute_dtype(emb_mod, fallback=mx.bfloat16)
+
+    def plan_vision_cache_items(
+        self,
+        raw_inputs: Mapping[str, Any],
+        *,
+        per_image_keys: Sequence[str] = (),
+        per_video_keys: Sequence[str] = (),
+        image_spans: Sequence[tuple[int, int]] = (),
+        video_spans: Sequence[tuple[int, int]] = (),
+    ) -> Optional[list[VisionCacheItem]]:
+        del per_video_keys, video_spans
+        pixel_values = raw_inputs.get("pixel_values")
+        if (
+            self.vision_tower is None
+            or pixel_values is None
+            or raw_inputs.get("pixel_values_videos") is not None
+        ):
+            return None
+        total = len(per_image_keys)
+        if total == 0:
+            return None
+        is_list = isinstance(pixel_values, (list, tuple))
+        if is_list:
+            if len(pixel_values) != total:
+                return None
+        elif isinstance(pixel_values, mx.array):
+            if pixel_values.ndim < 3 or int(pixel_values.shape[0]) != total:
+                return None
+        else:
+            return None
+
+        image_position_ids = raw_inputs.get("image_position_ids")
+        pos_is_list = isinstance(image_position_ids, (list, tuple))
+        if image_position_ids is not None:
+            if pos_is_list and len(image_position_ids) != total:
+                return None
+            if isinstance(image_position_ids, mx.array) and (
+                image_position_ids.ndim < 2 or int(image_position_ids.shape[0]) != total
+            ):
+                return None
+
+        eff_spans = image_spans if len(image_spans) == total else ()
+        items: list[VisionCacheItem] = []
+        for idx in range(total):
+            sp = eff_spans[idx] if eff_spans else None
+            expected = (sp[1] - sp[0]) if sp is not None else None
+            tok_tag = str(expected) if expected is not None else "auto"
+            if is_list:
+                pv_i = pixel_values[idx]
+                if not isinstance(pv_i, mx.array):
+                    pv_i = mx.array(pv_i)
+                pos_i = image_position_ids[idx] if pos_is_list else None
+                if pos_i is not None and not isinstance(pos_i, mx.array):
+                    pos_i = mx.array(pos_i)
+                if pos_i is not None and pv_i.ndim == 2:
+                    pv_i = pv_i[None]
+                if pos_i is not None and pos_i.ndim == 2:
+                    pos_i = pos_i[None]
+                if pos_i is None and pv_i.ndim == 3:
+                    pv_i = pv_i[None]
+            else:
+                pv_i = pixel_values[idx : idx + 1]
+                pos_i = (
+                    image_position_ids[idx : idx + 1]
+                    if isinstance(image_position_ids, mx.array)
+                    else None
+                )
+            items.append(
+                VisionCacheItem(
+                    sort_pos=sp[0] if sp is not None else idx,
+                    cache_key=f"gemma4_img:{per_image_keys[idx]}:{tok_tag}",
+                    expected_tokens=expected,
+                    span=sp,
+                    payload=(pv_i, pos_i),
+                )
+            )
+        return items
+
+    def encode_vision_item(self, payload: Any) -> Optional[mx.array]:
+        pv_i, pos_i = payload
+        pv_i, pos_i = self._trim_single_image(pv_i, pos_i)
+        enc = (
+            self.encode_image(pv_i, pos_i)
+            if pos_i is not None
+            else self.encode_image(pv_i)
+        )
+        mx.eval(enc)
+        if not isinstance(enc, mx.array) or enc.ndim != 3 or int(enc.shape[0]) != 1:
+            return None
+        return mx.contiguous(enc[0])
+
+    def assemble_vision_features(self, items: Sequence[Any]) -> mx.array:
+        return (
+            items[0][None]
+            if len(items) == 1
+            else mx.concatenate(list(items), axis=0)[None]
+        )
 
     def _merge_multimodal_features(
         self,
@@ -336,6 +472,7 @@ class Gemma4ModelWrapper(nn.Module):
 class Gemma4TextModelWrapper(nn.Module):
     """Text-only ``B=1`` Gemma 4 wrapper (``gemma4_text``)."""
 
+    is_native_model = True
     _heylook_native_model = True
 
     def __init__(self, config: Gemma4TextConfig) -> None:

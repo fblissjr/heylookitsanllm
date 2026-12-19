@@ -46,7 +46,7 @@ from .._primitives.kernels.moe_kernels import (
     run_fused_gemma4_moe,
 )
 from .._primitives.moe import SwitchGLU
-from .._primitives.protocol import LanguageModelOutput
+from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
 from .._primitives.rope import initialize_rope
 from .._primitives.verify_linear import (
     target_verify_embedding_as_linear,
@@ -913,6 +913,12 @@ _EXACT_VERIFIER = _ExactGemma4Verifier()
 
 
 class Gemma4LanguageModel(nn.Module):
+    is_native_model = True
+    runtime_capabilities = ModelRuntimeCapabilities(
+        prefers_buffered_rotating=True,
+        uses_sdpa_window_size=True,
+        supports_shared_kv_drafter=True,
+    )
     _heylook_native_model = True
     _heylook_prefers_buffered_rotating = True
     _heylook_gemma4_runtime = True
@@ -1025,6 +1031,7 @@ class Gemma4LanguageModel(nn.Module):
         draft_model: Any = None,
         draft_kind: Optional[str] = None,
         prefill_kwargs: Optional[dict[str, Any]] = None,
+        span_safe_chunking: bool = False,
     ) -> bool:
         del input_ids, inputs_embeds, prompt_cache
         prefill_kwargs = prefill_kwargs or {}
@@ -1043,7 +1050,10 @@ class Gemma4LanguageModel(nn.Module):
             if has_visual and not has_audio:
                 # Span-safe chunking guarantees no chunk boundary cuts an image span,
                 # so SWA blockwise vision attention stays exact across chunked prefill.
-                if not prefill_kwargs.get("_heylook_span_safe_chunking", False):
+                if not (
+                    span_safe_chunking
+                    or prefill_kwargs.get("_heylook_span_safe_chunking", False)
+                ):
                     return False
 
         if draft_model is not None:

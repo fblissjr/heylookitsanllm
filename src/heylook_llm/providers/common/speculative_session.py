@@ -32,6 +32,7 @@ from heylook_llm.models._primitives.speculative_ops import (
     mtp_verify_target,
     release_shared_kv,
     slice_shared_kv_after_reject,
+    slice_sliding_shared_kv,
 )
 
 from .speculative_verify import (
@@ -106,9 +107,12 @@ class _SessionSamplerProxy:
 
 def is_stateful_drafter(draft: Any) -> bool:
     """True when ``draft`` maintains an autoregressive KV cache (e.g. Qwen 3.8 MTP)."""
+    if draft is None:
+        return False
+    if bool(getattr(draft, "is_stateful_mtp", False)):
+        return True
     return bool(
-        draft is not None
-        and callable(getattr(draft, "prefill_from_target_hidden", None))
+        callable(getattr(draft, "prefill_from_target_hidden", None))
         and callable(getattr(draft, "_forward_tokens", None))
         and callable(getattr(draft, "_set_seed_from_hidden", None))
         and hasattr(draft, "_cache")
@@ -157,20 +161,30 @@ class StatefulDrafterPrefiller:
         self.pending_prev_hidden: Optional[mx.array] = None
         self.enabled = False
 
+        restore_fn = getattr(self.draft, "restore_draft_cache", None)
         if cached_len <= 0:
-            self.draft._next_position = 0
+            if callable(restore_fn):
+                restore_fn(None, 0)
+            else:
+                self.draft._next_position = 0
             self.enabled = True
         elif (
             restored_drafter_layers is not None
             and restored_last_hidden is not None
-            and len(restored_drafter_layers) == len(self.draft._cache)
-            and len(restored_drafter_layers) > 0
-            and int(getattr(restored_drafter_layers[0], "offset", -1)) == cached_len - 1
         ):
-            self.draft._cache = restored_drafter_layers
-            self.draft._next_position = cached_len - 1
-            self.pending_prev_hidden = restored_last_hidden
-            self.enabled = True
+            if callable(restore_fn):
+                if restore_fn(restored_drafter_layers, cached_len - 1):
+                    self.pending_prev_hidden = restored_last_hidden
+                    self.enabled = True
+            elif (
+                len(restored_drafter_layers) == len(self.draft._cache)
+                and len(restored_drafter_layers) > 0
+                and int(getattr(restored_drafter_layers[0], "offset", -1)) == cached_len - 1
+            ):
+                self.draft._cache = restored_drafter_layers
+                self.draft._next_position = cached_len - 1
+                self.pending_prev_hidden = restored_last_hidden
+                self.enabled = True
 
     def feed_chunk(self, chunk_ids: mx.array, chunk_hidden: Optional[mx.array]) -> None:
         if not self.enabled or chunk_hidden is None:
@@ -178,9 +192,11 @@ class StatefulDrafterPrefiller:
         length = int(chunk_ids.shape[1])
         if length <= 0:
             return
+        prefill_fn = getattr(self.draft, "prefill_chunk", None)
+        step_fn = prefill_fn if callable(prefill_fn) else self.draft._forward_tokens
         if self.pending_prev_hidden is None:
             if length > 1:
-                self.draft._forward_tokens(
+                step_fn(
                     chunk_ids[:, 1:],
                     chunk_hidden[:, : length - 1, :],
                     self.token_dtype,
@@ -195,16 +211,17 @@ class StatefulDrafterPrefiller:
                     axis=1,
                 )
             )
-            self.draft._forward_tokens(chunk_ids, paired_h, self.token_dtype)
+            step_fn(chunk_ids, paired_h, self.token_dtype)
             self.pending_prev_hidden = chunk_hidden[:, -1:, :]
 
     def cache_snapshot_args(self) -> dict[str, Any]:
         """Return kwargs for ``PrefixCacheStore.store`` capturing pre-bonus drafter state."""
-        if (
-            not self.enabled
-            or self.pending_prev_hidden is None
-            or not getattr(self.draft, "_cache", None)
-        ):
+        if not self.enabled:
+            return {}
+        snap_fn = getattr(self.draft, "snapshot_cache_state", None)
+        if callable(snap_fn):
+            return snap_fn(self.pending_prev_hidden)
+        if self.pending_prev_hidden is None or not getattr(self.draft, "_cache", None):
             return {}
         offsets = [getattr(c, "offset", None) for c in self.draft._cache]
         if any(not isinstance(o, int) or o <= 0 for o in offsets) or len(set(offsets)) != 1:
@@ -217,6 +234,17 @@ class StatefulDrafterPrefiller:
 
     def finish_with_first_token(self, first_tok: int, rng: Any) -> None:
         if not self.enabled or self.pending_prev_hidden is None:
+            return
+        seed_fn = getattr(self.draft, "seed_from_first_token", None)
+        if callable(seed_fn):
+            rng.draft_call(
+                seed_fn,
+                int(first_tok),
+                self.pending_prev_hidden,
+                self.proxy_sampler,
+                self.token_dtype,
+                self.greedy,
+            )
             return
         first_arr = mx.array([[int(first_tok)]], dtype=self.token_dtype)
 
@@ -363,14 +391,15 @@ class SpeculativeSession:
         self._bind_shared(init_shared or {})
 
     def _bind_shared(self, shared: dict, *, rejected: int = 0) -> None:
-        from .gemma4_runtime import slice_gemma4_maskless_swa
-
         sliced = slice_shared_kv_after_reject(shared, rejected) if shared else {}
-        if sliced and "sliding_attention" in sliced:
+        prep_fn = getattr(self.draft, "prepare_shared_kv", None)
+        if callable(prep_fn):
+            sliced = prep_fn(sliced, position=self.position)
+        elif sliced and "sliding_attention" in sliced:
             text_cfg = getattr(getattr(self.draft, "config", None), "text_config", None)
             window = getattr(text_cfg, "sliding_window", None)
             if window:
-                sliced = slice_gemma4_maskless_swa(
+                sliced = slice_sliding_shared_kv(
                     sliced, position=self.position, window=int(window)
                 )
         self.draft.set_shared_kv(
@@ -452,14 +481,18 @@ class SpeculativeSession:
             if block_size <= 1:
                 proposals = mx.zeros((1, 0), dtype=self.dtype)
                 q_probs = None
-                if hasattr(self.draft, "_round_appended"):
-                    self.draft._round_appended = 0
-                if hasattr(self.draft, "_heylook_seed_q"):
-                    self.draft._heylook_seed_q = None
-                if hasattr(self.draft, "_seed_token"):
-                    self.draft._seed_token = None
-                if hasattr(self.draft, "_seed_hidden"):
-                    self.draft._seed_hidden = None
+                clear_fn = getattr(self.draft, "clear_round_state", None)
+                if callable(clear_fn):
+                    clear_fn()
+                else:
+                    if hasattr(self.draft, "_round_appended"):
+                        self.draft._round_appended = 0
+                    if hasattr(self.draft, "_heylook_seed_q"):
+                        self.draft._heylook_seed_q = None
+                    if hasattr(self.draft, "_seed_token"):
+                        self.draft._seed_token = None
+                    if hasattr(self.draft, "_seed_hidden"):
+                        self.draft._seed_hidden = None
                 release_shared_kv(self.draft)
                 verify_input = mx.array([[prev_bonus]], dtype=self.dtype)
             else:

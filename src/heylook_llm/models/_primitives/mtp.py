@@ -52,6 +52,8 @@ def _run_with_q_capture(sampler: Any, fn: Any, *args: Any, **kwargs: Any) -> tup
 
 
 class AutoregressiveMTPDraftModel(nn.Module):
+    is_native_drafter = True
+    is_stateful_mtp = True
     supports_greedy_draft_argmax = True
     prefer_requested_block_size = True
     requires_uniform_batch_acceptance = True
@@ -101,6 +103,84 @@ class AutoregressiveMTPDraftModel(nn.Module):
 
     def make_cache(self) -> list[Any]:
         raise NotImplementedError
+
+    @property
+    def draft_cache(self) -> list[Any]:
+        return self._cache
+
+    def restore_draft_cache(
+        self, layers: Optional[list[Any]], position: int
+    ) -> bool:
+        pos = int(position)
+        if layers is None:
+            if pos <= 0:
+                self._next_position = 0
+                return True
+            return False
+        if (
+            pos >= 0
+            and len(layers) == len(self._cache)
+            and len(layers) > 0
+            and int(getattr(layers[0], "offset", -1)) == pos
+        ):
+            self._cache = layers
+            self._next_position = pos
+            return True
+        return False
+
+    def prefill_chunk(
+        self, tokens: mx.array, hidden: mx.array, token_dtype: mx.Dtype
+    ) -> tuple[mx.array, mx.array]:
+        return self._forward_tokens(tokens, hidden, token_dtype)
+
+    def seed_from_first_token(
+        self,
+        first_token: int,
+        prev_hidden: mx.array,
+        sampler: Any,
+        token_dtype: mx.Dtype,
+        greedy: bool,
+    ) -> None:
+        first_arr = mx.array([[int(first_token)]], dtype=token_dtype)
+        out = self._forward_tokens(first_arr, prev_hidden, token_dtype)
+        logits_hidden, pre_hc_hidden = out[0], out[1]
+        capture_q = not greedy and callable(
+            getattr(sampler, "_heylook_spec_probs", None)
+        )
+        if capture_q:
+            _, buf = _run_with_q_capture(
+                sampler,
+                self._set_seed_from_hidden,
+                logits_hidden[:, -1:, :],
+                sampler,
+                greedy,
+            )
+            if buf is not None:
+                self._heylook_seed_q = buf[-1] if len(buf) == 1 else None
+        else:
+            self._heylook_seed_q = None
+            self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
+        self._seed_hidden = pre_hc_hidden[:, -1:, ...]
+
+    def clear_round_state(self) -> None:
+        self._round_appended = 0
+        self._heylook_seed_q = None
+        self._seed_token = None
+        self._seed_hidden = None
+
+    def snapshot_cache_state(
+        self, pending_prev_hidden: Optional[mx.array]
+    ) -> dict[str, Any]:
+        if pending_prev_hidden is None or not self._cache:
+            return {}
+        offsets = [getattr(c, "offset", None) for c in self._cache]
+        if any(not isinstance(o, int) or o <= 0 for o in offsets) or len(set(offsets)) != 1:
+            return {}
+        return {
+            "drafter_cache": self._cache,
+            "drafter_target_len": int(offsets[0]),
+            "drafter_last_hidden": pending_prev_hidden,
+        }
 
     def _forward_hidden(
         self,

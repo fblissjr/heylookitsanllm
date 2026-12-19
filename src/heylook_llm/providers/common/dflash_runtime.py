@@ -22,7 +22,14 @@ from heylook_llm.models._primitives.caches import (
     RotatingKVCache as NativeRotatingKVCache,
     abort_speculative_round,
     commit_speculative_round,
-    create_causal_mask,
+)
+from heylook_llm.models._primitives.dflash import (
+    _DFLASH2_CONV_KERNEL,  # noqa: F401
+    _DFLASH2_CONV_SOURCE,  # noqa: F401
+    _get_dflash2_conv_kernel,  # noqa: F401
+    dflash2_conv_finish as _dflash2_conv_finish,
+    dflash2_conv_prepare as _dflash2_conv_prepare,
+    dflash_cached_layer_attend as _dflash_layer_attend,
 )
 from heylook_llm.models._primitives.speculative_ops import (
     dflash_verify,
@@ -348,7 +355,9 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
             list(getattr(getattr(drafter, "config", None), "target_layer_ids", []) or []),
         )
         return True
-    if callable(getattr(lm, "_heylook_verify_dflash", None)):
+    if callable(getattr(lm, "verify_dflash", None)) or callable(
+        getattr(lm, "_heylook_verify_dflash", None)
+    ):
         return True
     try:
         from mlx_vlm.models.qwen4_exp import language as q4
@@ -596,6 +605,9 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
 
 def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> list[Any]:
     """Create per-layer draft caches that preserve chronological order for causal SWA."""
+    native_make = getattr(draft, "make_chronological_cache", None)
+    if callable(native_make):
+        return list(native_make(buffer_size=buffer_size))
     cfg = draft.config
     explicit_window = getattr(cfg, "draft_window_size", None)
     if explicit_window is not None and int(explicit_window) > 0:
@@ -631,6 +643,9 @@ def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> li
 
 
 def _project_dflash_context(draft: Any, captured: Sequence[mx.array]) -> mx.array:
+    native_project = getattr(draft, "project_context", None)
+    if callable(native_project):
+        return native_project(captured)
     cat = captured[0] if len(captured) == 1 else mx.concatenate(list(captured), axis=-1)
     encoder = getattr(draft, "encoder", None)
     if encoder is not None:
@@ -773,159 +788,6 @@ class DFlashPrefiller:
         }
 
 
-def _dflash_layer_attend(
-    layer: Any,
-    x: mx.array,
-    rope: Any,
-    cache: Any,
-) -> mx.array:
-    """Attend block queries ``x`` (1, L, H) over already-ingested chronological context + block."""
-    attn = layer.self_attn
-    batch, length, _ = x.shape
-    fused_qkv = getattr(attn, "_fused_qkv", None)
-    if fused_qkv is not None:
-        queries, prop_k, prop_v = fused_qkv.project(x)
-    else:
-        queries = attn.q_proj(x)
-        prop_k, prop_v = attn._project_kv(x)
-    queries = attn.q_norm(
-        queries.reshape(batch, length, attn.n_heads, attn.head_dim)
-    ).transpose(0, 2, 1, 3)
-    prop_k = attn.k_norm(
-        prop_k.reshape(batch, length, attn.n_kv_heads, attn.head_dim)
-    ).transpose(0, 2, 1, 3)
-    prop_v = prop_v.reshape(batch, length, attn.n_kv_heads, attn.head_dim).transpose(
-        0, 2, 1, 3
-    )
-
-    if getattr(layer, "use_rope", True):
-        queries = rope(queries, offset=cache.offset)
-        prop_k = rope(prop_k, offset=cache.offset)
-
-    # Fetch chronological context KV bounded to the sliding window (if any).
-    ctx_k = None
-    ctx_v = None
-    if getattr(cache, "keys", None) is not None:
-        valid = int(getattr(cache, "_idx", cache.keys.shape[2]))
-        if valid > 0:
-            if attn.is_sliding and attn.sliding_window is not None:
-                keep_cap = int(attn.sliding_window) - 1 if attn.is_causal else int(attn.sliding_window)
-                keep = min(valid, keep_cap)
-                ctx_k = cache.keys[..., valid - keep : valid, :]
-                ctx_v = cache.values[..., valid - keep : valid, :]
-            else:
-                ctx_k = cache.keys[..., :valid, :]
-                ctx_v = cache.values[..., :valid, :]
-
-    if ctx_k is not None:
-        keys = mx.concatenate([ctx_k, prop_k], axis=2)
-        values = mx.concatenate([ctx_v, prop_v], axis=2)
-        ctx_len = int(ctx_k.shape[2])
-    else:
-        keys, values = prop_k, prop_v
-        ctx_len = 0
-
-    if attn.is_causal:
-        window = attn.sliding_window if attn.is_sliding else None
-        if window is None or (ctx_len + length) <= int(window):
-            mask: Any = "causal"
-        else:
-            mask = create_causal_mask(
-                length, offset=ctx_len, window_size=int(window)
-            )
-    elif (
-        attn.is_sliding
-        and attn.sliding_window is not None
-        and (ctx_len + length) > (int(attn.sliding_window) + 1)
-    ):
-        total_k = ctx_len + length
-        q_pos = mx.arange(ctx_len, total_k)[:, None]
-        k_pos = mx.arange(0, total_k)[None, :]
-        mask = mx.abs(q_pos - k_pos) <= int(attn.sliding_window)
-    else:
-        mask = None
-
-    out = mx.fast.scaled_dot_product_attention(
-        queries,
-        keys,
-        values,
-        scale=attn.scale,
-        mask=mask,
-        sinks=getattr(attn, "attention_sink_bias", None),
-    )
-    return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(batch, length, -1))
-
-
-_DFLASH2_CONV_SOURCE = r"""
-    uint e = thread_position_in_grid.x;
-    uint c = e % H;
-    uint t = (e / H) % L;
-    uint bl = e / H;
-    uint g = c / GS;
-    T acc = T(0);
-    for (int o = 0; o < KS; ++o) {
-        T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
-        T k = static_cast<T>(
-            float(base[(SET * KS + o) * H + c])
-            + float(dyn[((bl * 2 + SET) * KS + o) * G + g])
-        );
-        T prod = static_cast<T>(float(k) * float(xv));
-        acc = static_cast<T>(float(acc) + float(prod));
-    }
-    out[e] = acc;
-"""
-_DFLASH2_CONV_KERNEL: Any = None
-
-
-def _get_dflash2_conv_kernel():
-    global _DFLASH2_CONV_KERNEL
-    if _DFLASH2_CONV_KERNEL is None:
-        _DFLASH2_CONV_KERNEL = mx.fast.metal_kernel(
-            name="heylook_dflash2_conv",
-            input_names=["x", "dyn", "base"],
-            output_names=["out"],
-            source=_DFLASH2_CONV_SOURCE,
-        )
-    return _DFLASH2_CONV_KERNEL
-
-
-def _dflash2_conv_run(conv: Any, hidden: mx.array, dynamic: mx.array, which: int) -> mx.array:
-    batch, length, width = hidden.shape
-    (out,) = _get_dflash2_conv_kernel()(
-        inputs=[mx.contiguous(hidden), mx.contiguous(dynamic), conv.base_kernel],
-        template=[
-            ("T", hidden.dtype),
-            ("H", int(width)),
-            ("L", int(length)),
-            ("GS", int(conv.group_size)),
-            ("G", int(width) // int(conv.group_size)),
-            ("KS", int(conv.kernel_size)),
-            ("SET", int(which)),
-        ],
-        grid=(int(hidden.size), 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[hidden.shape],
-        output_dtypes=[hidden.dtype],
-    )
-    return out
-
-
-def _dflash2_conv_prepare(conv: Any, hidden: mx.array, *, use_kernel: bool) -> tuple[mx.array, mx.array]:
-    if not use_kernel or not mx.metal.is_available():
-        return conv.prepare(hidden)
-    groups = int(hidden.shape[-1]) // int(conv.group_size)
-    dynamic = conv.kernel_projection(hidden).reshape(
-        *hidden.shape[:-1], 2, int(conv.kernel_size), groups
-    )
-    return _dflash2_conv_run(conv, hidden, dynamic, 0), dynamic
-
-
-def _dflash2_conv_finish(conv: Any, hidden: mx.array, dynamic: mx.array, *, use_kernel: bool) -> mx.array:
-    if not use_kernel or not mx.metal.is_available():
-        return conv.finish(hidden, dynamic)
-    return _dflash2_conv_run(conv, hidden, dynamic, 1)
-
-
 def _dflash_draft_hidden(
     draft: Any,
     inputs: mx.array,
@@ -934,6 +796,9 @@ def _dflash_draft_hidden(
     use_conv_kernel: Optional[bool] = None,
 ) -> mx.array:
     """Run one DFlash / DFlash2 block forward using already-ingested context KV."""
+    native_forward = getattr(draft, "draft_block_hidden", None)
+    if callable(native_forward):
+        return native_forward(inputs, draft_cache, use_conv_kernel=use_conv_kernel)
     conv_fast = (
         _env_enabled("HEYLOOK_DFLASH_CONV_KERNEL", default=True)
         if use_conv_kernel is None
@@ -1179,7 +1044,9 @@ class DFlashSession:
         *,
         want_greedy_argmax: bool,
     ) -> tuple[list[mx.array], Optional[mx.array], Optional[mx.array], Any]:
-        verify_dflash = getattr(self.model, "_heylook_verify_dflash", None)
+        verify_dflash = getattr(self.model, "verify_dflash", None) or getattr(
+            self.model, "_heylook_verify_dflash", None
+        )
         if callable(verify_dflash):
             argmax_fn = getattr(self.model, "speculative_argmax_from_hidden", None)
             use_fast_argmax = want_greedy_argmax and callable(argmax_fn)

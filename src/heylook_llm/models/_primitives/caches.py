@@ -125,6 +125,32 @@ def _speculative_lengths(lengths: Any, batch_size: int, total: int) -> list[int]
 
 
 class _BaseCache:
+    cache_kind: str = ""
+
+    def is_recurrent_cache(self) -> bool:
+        return False
+
+    def is_rotating_cache(self) -> bool:
+        return False
+
+    def supports_prefix_snapshot(self) -> bool:
+        return False
+
+    def will_evict_on_append(self, incoming: int, target_len: int) -> Optional[int]:
+        del incoming, target_len
+        return None
+
+    def to_buffered_rotating(self, buffer_size: int) -> Any:
+        del buffer_size
+        return self
+
+    def min_rotating_window(self) -> Optional[int]:
+        return None
+
+    def leaf_offsets(self) -> tuple[int, ...]:
+        off = getattr(self, "offset", None)
+        return (int(off),) if isinstance(off, int) else ()
+
     @property
     def state(self) -> Any:
         return []
@@ -176,6 +202,7 @@ class _BaseCache:
 
 
 class QuantizedKVCache(_BaseCache):
+    cache_kind = "quantized_kv"
     step = 256
 
     def __init__(self, group_size: int = 64, bits: int = 8) -> None:
@@ -301,7 +328,11 @@ class QuantizedKVCache(_BaseCache):
 
 
 class KVCache(_BaseCache):
+    cache_kind = "kv"
     step = 256
+
+    def supports_prefix_snapshot(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.keys: Optional[mx.array] = None
@@ -436,7 +467,58 @@ class KVCache(_BaseCache):
 
 
 class RotatingKVCache(_BaseCache):
+    cache_kind = "rotating"
     step = 256
+
+    def is_rotating_cache(self) -> bool:
+        return True
+
+    def supports_prefix_snapshot(self) -> bool:
+        return int(getattr(self, "keep", 0) or 0) == 0 and int(
+            getattr(self, "max_size", 0) or 0
+        ) > 0
+
+    def min_rotating_window(self) -> Optional[int]:
+        return int(self.max_size) if int(self.max_size) > 0 else None
+
+    def will_evict_on_append(self, incoming: int, target_len: int) -> Optional[int]:
+        if self.keys is None or int(self.offset) < int(target_len):
+            return None
+        if int(self.offset) + int(incoming) > int(self.max_size):
+            return int(self.offset) - int(target_len)
+        return None
+
+    def to_buffered_rotating(self, buffer_size: int) -> Any:
+        if int(getattr(self, "keep", 0) or 0) != 0:
+            return self
+        if self.keys is None:
+            return BufferedRotatingKVCache(
+                self.max_size, keep=0, buffer_size=buffer_size
+            )
+        return BufferedRotatingKVCache.from_cache(self, buffer_size=buffer_size)
+
+    def chronological_kv(
+        self,
+    ) -> tuple[Optional[mx.array], Optional[mx.array], int, int, bool]:
+        if self.keys is None or self.values is None:
+            return None, None, 0, 0, True
+        ok = self._temporal_order(self.keys)
+        ov = self._temporal_order(self.values)
+        backing_len = max(int(self.keys.shape[2]), int(ok.shape[2]))
+        return ok, ov, int(ok.shape[2]), backing_len, (ok is self.keys and ov is self.values)
+
+    def restore_state(
+        self,
+        keys: Optional[mx.array],
+        values: Optional[mx.array],
+        *,
+        offset: int,
+        valid_len: int,
+    ) -> None:
+        self.keys = keys
+        self.values = values
+        self.offset = int(offset)
+        self._idx = int(valid_len)
 
     def __init__(self, max_size: int, keep: int = 0) -> None:
         self.keep = int(keep)
@@ -611,6 +693,40 @@ class RotatingKVCache(_BaseCache):
 class BufferedRotatingKVCache(RotatingKVCache):
     """Temporal sliding-window cache with rollback slack for speculative blocks."""
 
+    cache_kind = "buffered_rotating"
+
+    def will_evict_on_append(self, incoming: int, target_len: int) -> Optional[int]:
+        if self.keys is None or int(self.offset) < int(target_len):
+            return None
+        if int(self._planned_drop(int(incoming))) > 0:
+            return int(self.offset) - int(target_len)
+        return None
+
+    def to_buffered_rotating(self, buffer_size: int) -> Any:
+        self.buffer_size = max(int(self.buffer_size), int(buffer_size))
+        return self
+
+    def chronological_kv(
+        self,
+    ) -> tuple[Optional[mx.array], Optional[mx.array], int, int, bool]:
+        if self.keys is None or self.values is None:
+            return None, None, 0, 0, True
+        return self.keys, self.values, int(self._idx), int(self.keys.shape[2]), True
+
+    def restore_state(
+        self,
+        keys: Optional[mx.array],
+        values: Optional[mx.array],
+        *,
+        offset: int,
+        valid_len: int,
+    ) -> None:
+        self.keys = keys
+        self.values = values
+        self.offset = int(offset)
+        self._idx = int(valid_len)
+        self.start_position = max(0, self.offset - self._idx)
+
     def __init__(self, max_size: int, keep: int = 0, buffer_size: int = 64) -> None:
         super().__init__(max_size=max_size, keep=keep)
         self.buffer_size = max(0, int(buffer_size))
@@ -783,6 +899,18 @@ class BufferedRotatingKVCache(RotatingKVCache):
 
 
 class ArraysCache(_BaseCache):
+    cache_kind = "arrays"
+
+    def is_recurrent_cache(self) -> bool:
+        return True
+
+    def supports_prefix_snapshot(self) -> bool:
+        return (
+            not getattr(self, "is_speculating", False)
+            and getattr(self, "_left_padding", None) is None
+            and getattr(self, "_lengths", None) is None
+            and int(getattr(self, "batch_size", 1)) == 1
+        )
     def __new__(cls, *args: Any, **kwargs: Any):
         instance = super().__new__(cls)
         instance._left_padding = None
@@ -1160,8 +1288,73 @@ class ArraysCache(_BaseCache):
 
 
 class CacheList(_BaseCache):
+    cache_kind = "cache_list"
+
     def __init__(self, *caches: Any) -> None:
         self.caches = caches
+
+    def is_recurrent_cache(self) -> bool:
+        return any(
+            bool(ch.is_recurrent_cache())
+            if callable(getattr(ch, "is_recurrent_cache", None))
+            else False
+            for ch in self.caches
+        )
+
+    def is_rotating_cache(self) -> bool:
+        return any(
+            bool(ch.is_rotating_cache())
+            if callable(getattr(ch, "is_rotating_cache", None))
+            else False
+            for ch in self.caches
+        )
+
+    def supports_prefix_snapshot(self) -> bool:
+        return bool(self.caches) and all(
+            bool(ch.supports_prefix_snapshot())
+            if callable(getattr(ch, "supports_prefix_snapshot", None))
+            else False
+            for ch in self.caches
+        )
+
+    def will_evict_on_append(self, incoming: int, target_len: int) -> Optional[int]:
+        for ch in self.caches:
+            fn = getattr(ch, "will_evict_on_append", None)
+            if callable(fn):
+                drop = fn(incoming, target_len)
+                if drop is not None:
+                    return int(drop)
+        return None
+
+    def to_buffered_rotating(self, buffer_size: int) -> Any:
+        self.caches = tuple(
+            ch.to_buffered_rotating(buffer_size)
+            if callable(getattr(ch, "to_buffered_rotating", None))
+            else ch
+            for ch in self.caches
+        )
+        return self
+
+    def min_rotating_window(self) -> Optional[int]:
+        smallest: Optional[int] = None
+        for ch in self.caches:
+            fn = getattr(ch, "min_rotating_window", None)
+            ms = fn() if callable(fn) else getattr(ch, "max_size", None)
+            if isinstance(ms, int) and ms > 0:
+                smallest = ms if smallest is None else min(smallest, ms)
+        return smallest
+
+    def leaf_offsets(self) -> tuple[int, ...]:
+        out: list[int] = []
+        for ch in self.caches:
+            fn = getattr(ch, "leaf_offsets", None)
+            if callable(fn):
+                out.extend(fn())
+            else:
+                off = getattr(ch, "offset", None)
+                if isinstance(off, int):
+                    out.append(off)
+        return tuple(out)
 
     def __getitem__(self, idx: int) -> Any:
         return self.caches[idx]
@@ -1243,6 +1436,7 @@ class QSAKVCache(KVCache):
     re-pool or re-RoPE historical blocks.
     """
 
+    cache_kind = "qsa_kv"
     preserve_auxiliary_kv_state = True
 
     def __init__(self) -> None:
@@ -1345,6 +1539,99 @@ def get_qsa_kv_cache_class() -> type:
 
 def cache_classes() -> tuple[type, type, type, type, type]:
     return KVCache, RotatingKVCache, BufferedRotatingKVCache, ArraysCache, CacheList
+
+
+def cache_kind_of(cache: Any) -> Optional[str]:
+    """Return declarative ``cache_kind`` for ``cache`` when exposed, else ``None``."""
+    kind = getattr(cache, "cache_kind", None)
+    return str(kind) if isinstance(kind, str) and kind else None
+
+
+def min_rotating_window(prompt_cache: Iterable[Any]) -> Optional[int]:
+    """Smallest rotating window ``max_size`` across ``prompt_cache``, or ``None``."""
+    smallest: Optional[int] = None
+    for entry in prompt_cache:
+        if entry is None:
+            continue
+        fn = getattr(entry, "min_rotating_window", None)
+        if callable(fn):
+            ms = fn()
+            if isinstance(ms, int) and ms > 0:
+                smallest = ms if smallest is None else min(smallest, ms)
+            continue
+        sublayers = getattr(entry, "caches", None)
+        leaves = sublayers if isinstance(sublayers, (list, tuple)) else (entry,)
+        for leaf in leaves:
+            ms = getattr(leaf, "max_size", None)
+            if isinstance(ms, int) and ms > 0:
+                smallest = ms if smallest is None else min(smallest, ms)
+    return smallest
+
+
+def uniform_cache_offset(prompt_cache: Iterable[Any]) -> Optional[int]:
+    """Return the shared integer offset across all layers, or ``None`` on mismatch."""
+    offsets: list[int] = []
+    for entry in prompt_cache:
+        if entry is None:
+            continue
+        fn = getattr(entry, "leaf_offsets", None)
+        if callable(fn):
+            offsets.extend(fn())
+            continue
+        sublayers = getattr(entry, "caches", None)
+        if isinstance(sublayers, (list, tuple)):
+            nested = uniform_cache_offset(sublayers)
+            if nested is None:
+                return None
+            offsets.append(nested)
+            continue
+        off = getattr(entry, "offset", None)
+        if isinstance(off, int):
+            offsets.append(off)
+    if not offsets:
+        return None
+    first = offsets[0]
+    return first if all(o == first for o in offsets) else None
+
+
+def ensure_buffered_rotating_caches(
+    prompt_cache: list[Any],
+    buffer_size: int,
+    *,
+    upstream_rotating_cls: Optional[type] = None,
+    upstream_buffered_cls: Optional[type] = None,
+    upstream_cache_list_cls: Optional[type] = None,
+) -> None:
+    """Convert zero-keep rotating caches in place to buffered rotating caches."""
+
+    def _convert(entry: Any) -> Any:
+        if entry is None:
+            return entry
+        fn = getattr(entry, "to_buffered_rotating", None)
+        if callable(fn):
+            return fn(buffer_size)
+        t = type(entry)
+        if upstream_cache_list_cls is not None and t is upstream_cache_list_cls:
+            entry.caches = tuple(_convert(ch) for ch in entry.caches)
+            return entry
+        if upstream_buffered_cls is not None and t is upstream_buffered_cls:
+            entry.buffer_size = max(int(entry.buffer_size), int(buffer_size))
+            return entry
+        if (
+            upstream_rotating_cls is not None
+            and t is upstream_rotating_cls
+            and upstream_buffered_cls is not None
+            and int(getattr(entry, "keep", 0) or 0) == 0
+        ):
+            if entry.keys is None:
+                return upstream_buffered_cls(
+                    entry.max_size, keep=0, buffer_size=buffer_size
+                )
+            return upstream_buffered_cls.from_cache(entry, buffer_size=buffer_size)
+        return entry
+
+    for idx, entry in enumerate(prompt_cache):
+        prompt_cache[idx] = _convert(entry)
 
 
 def make_kv_cache() -> KVCache:
@@ -1770,9 +2057,11 @@ __all__ = [
     "_RotatingCacheTransaction",
     "abort_speculative_round",
     "cache_classes",
+    "cache_kind_of",
     "commit_speculative_round",
     "create_attention_mask",
     "create_causal_mask",
+    "ensure_buffered_rotating_caches",
     "get_qsa_kv_cache_class",
     "iter_leaf_caches",
     "make_arrays_cache",
@@ -1782,7 +2071,9 @@ __all__ = [
     "make_qsa_kv_cache",
     "make_quantized_kv_cache",
     "make_rotating_kv_cache",
+    "min_rotating_window",
     "rollback_speculative_cache",
     "should_quantize_kv_layer",
     "start_speculative_cache",
+    "uniform_cache_offset",
 ]

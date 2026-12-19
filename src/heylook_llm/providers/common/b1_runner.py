@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from typing import Any, Generator, Iterable, Optional
+from weakref import WeakKeyDictionary
 
 import mlx.core as mx
+
+from heylook_llm.models._primitives.caches import (
+    ensure_buffered_rotating_caches,
+    min_rotating_window as _min_rotating_window,
+    uniform_cache_offset as _uniform_cache_offset,
+)
+from heylook_llm.models._primitives.protocol import (
+    is_native_model,
+    model_runtime_capabilities,
+)
 
 from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
 from .dflash_runtime import (
@@ -30,6 +42,52 @@ from .speculative_session import (
 _DEFAULT_PREFILL_STEP_SIZE = 1024
 _INTERIOR_STRIDE_TOKENS = 1024
 _INTERIOR_MAX_CAPTURES = 4
+_LAYOUT_PROBE_CACHE: WeakKeyDictionary[Any, tuple[bool, bool]] = WeakKeyDictionary()
+_SPAN_SAFE_PARAM_CACHE: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
+
+
+def _probe_lm_cache_layout(lm: Any) -> tuple[bool, bool]:
+    try:
+        cached = _LAYOUT_PROBE_CACHE.get(lm)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    has_rec = False
+    try:
+        sample = _make_model_cache(lm)
+        layout_ok = bool(sample) and cache_layout_supported(sample)
+        if layout_ok:
+            has_rec = cache_has_recurrent(sample)
+    except Exception:  # noqa: BLE001 - conservative fallback on unusual model caches
+        layout_ok = False
+    result = (bool(layout_ok), bool(has_rec))
+    try:
+        _LAYOUT_PROBE_CACHE[lm] = result
+    except TypeError:
+        pass
+    return result
+
+
+def _chunk_policy_accepts_span_safe(fn: Any) -> bool:
+    try:
+        cached = _SPAN_SAFE_PARAM_CACHE.get(fn)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "span_safe_chunking" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    try:
+        _SPAN_SAFE_PARAM_CACHE[fn] = accepts
+    except TypeError:
+        pass
+    return accepts
 
 
 def _is_mock_or_none(obj: Any) -> bool:
@@ -43,7 +101,7 @@ def _make_model_cache(lm: Any) -> list[Any]:
         return list(make_cache())
     layers = getattr(lm, "layers", None)
     if layers is not None:
-        if getattr(lm, "_heylook_native_model", False):
+        if is_native_model(lm):
             from heylook_llm.models._primitives.caches import KVCache
 
             return [KVCache() for _ in range(len(layers))]
@@ -61,22 +119,8 @@ def model_prefix_cache_supported(model: Any) -> bool:
     lm = getattr(model, "language_model", None)
     if _is_mock_or_none(lm):
         return False
-    cached_ok = getattr(lm, "_heylook_b1_layout_ok", None)
-    if cached_ok is None:
-        has_rec = False
-        try:
-            sample = _make_model_cache(lm)
-            cached_ok = bool(sample) and cache_layout_supported(sample)
-            if cached_ok:
-                has_rec = cache_has_recurrent(sample)
-        except Exception:  # noqa: BLE001 - conservative fallback on unusual model caches
-            cached_ok = False
-        try:
-            lm._heylook_b1_layout_ok = cached_ok
-            lm._heylook_b1_has_recurrent = has_rec
-        except Exception:  # noqa: BLE001
-            pass
-    return bool(cached_ok)
+    layout_ok, _ = _probe_lm_cache_layout(lm)
+    return layout_ok
 
 
 def b1_runner_blocker(
@@ -128,17 +172,7 @@ def model_has_recurrent_cache(model: Any) -> bool:
     lm = getattr(model, "language_model", None)
     if _is_mock_or_none(lm):
         return False
-    cached = getattr(lm, "_heylook_b1_has_recurrent", None)
-    if isinstance(cached, bool):
-        return cached
-    try:
-        has_rec = cache_has_recurrent(_make_model_cache(lm))
-    except Exception:  # noqa: BLE001
-        return False
-    try:
-        lm._heylook_b1_has_recurrent = has_rec
-    except Exception:  # noqa: BLE001
-        pass
+    _, has_rec = _probe_lm_cache_layout(lm)
     return has_rec
 
 
@@ -212,8 +246,10 @@ def _buffer_rotating_size(draft_model: Any, draft_block_size: Optional[int]) -> 
 def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
     if drafting:
         return True
-    if getattr(lm, "_heylook_prefers_buffered_rotating", False):
+    if model_runtime_capabilities(lm).prefers_buffered_rotating:
         return True
+    if is_native_model(lm):
+        return False
     from . import gemma4_vision as _gv
 
     return (
@@ -228,41 +264,19 @@ def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
 
 
 def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) -> None:
-    from heylook_llm.models._primitives.caches import (
-        BufferedRotatingKVCache as NativeBufferedRotatingKVCache,
-        CacheList as NativeCacheList,
-        RotatingKVCache as NativeRotatingKVCache,
-    )
+    if all(callable(getattr(entry, "to_buffered_rotating", None)) for entry in prompt_cache if entry is not None):
+        ensure_buffered_rotating_caches(prompt_cache, buffer_size)
+        return
     from . import mlx_vlm_adapter
 
     _, UpRotating, UpBuffered, _, UpCacheList = mlx_vlm_adapter.cache_classes()
-
-    def _convert(entry: Any) -> Any:
-        t = type(entry)
-        if t is UpCacheList or t is NativeCacheList:
-            entry.caches = tuple(_convert(ch) for ch in entry.caches)
-            return entry
-        if t is UpBuffered or t is NativeBufferedRotatingKVCache:
-            entry.buffer_size = max(int(entry.buffer_size), buffer_size)
-            return entry
-        if t is NativeRotatingKVCache and int(getattr(entry, "keep", 0) or 0) == 0:
-            if entry.keys is None:
-                return NativeBufferedRotatingKVCache(
-                    entry.max_size, keep=0, buffer_size=buffer_size
-                )
-            return NativeBufferedRotatingKVCache.from_cache(
-                entry, buffer_size=buffer_size
-            )
-        if t is UpRotating and int(getattr(entry, "keep", 0) or 0) == 0:
-            if entry.keys is None:
-                return UpBuffered(
-                    entry.max_size, keep=0, buffer_size=buffer_size
-                )
-            return UpBuffered.from_cache(entry, buffer_size=buffer_size)
-        return entry
-
-    for idx, entry in enumerate(prompt_cache):
-        prompt_cache[idx] = _convert(entry)
+    ensure_buffered_rotating_caches(
+        prompt_cache,
+        buffer_size,
+        upstream_rotating_cls=UpRotating,
+        upstream_buffered_cls=UpBuffered,
+        upstream_cache_list_cls=UpCacheList,
+    )
 
 
 _SEQUENCE_ALIGNED_PROMPT_KWARGS = frozenset(
@@ -403,21 +417,6 @@ def _rope_deltas_for_prefix(
     return _extract_rope_deltas(lm, prompt_kwargs)
 
 
-def _min_rotating_window(prompt_cache: Any) -> Optional[int]:
-    """Smallest ``max_size`` across any rotating KV layer, or ``None`` if all layers are unbounded."""
-    if not prompt_cache:
-        return None
-    smallest: Optional[int] = None
-    for layer in prompt_cache:
-        sublayers = getattr(layer, "caches", None)
-        leaves = sublayers if isinstance(sublayers, (list, tuple)) else (layer,)
-        for leaf in leaves:
-            ms = getattr(leaf, "max_size", None)
-            if isinstance(ms, int) and ms > 0:
-                smallest = ms if smallest is None else min(smallest, ms)
-    return smallest
-
-
 def _plan_chunk_stops(
     *,
     cached: int,
@@ -552,28 +551,6 @@ def _plan_chunk_stops(
             p += stride
 
     return sorted(stops), snap_stops
-
-
-def _uniform_cache_offset(prompt_cache: list[Any]) -> Optional[int]:
-    from heylook_llm.models._primitives.caches import CacheList as NativeCacheList
-    from . import mlx_vlm_adapter
-
-    _, _, _, _, CacheList = mlx_vlm_adapter.cache_classes()
-
-    offsets: list[int] = []
-
-    def _visit(entry: Any) -> bool:
-        if type(entry) is CacheList or type(entry) is NativeCacheList:
-            return all(_visit(ch) for ch in entry.caches)
-        off = getattr(entry, "offset", None)
-        if isinstance(off, int):
-            offsets.append(off)
-        return True
-
-    if not all(_visit(c) for c in prompt_cache) or not offsets:
-        return None
-    first = offsets[0]
-    return first if all(o == first for o in offsets) else None
 
 
 def _collect_stop_tokens(stop_tokens: Iterable[int], model: Any, lm: Any) -> set[int]:
@@ -958,10 +935,9 @@ def generate_b1(
                 and not embed_extras
                 and not hasattr(lm, "get_rope_index")
             )
-            supports_qwen_suffix_embed = (
-                getattr(lm, "_heylook_qwen3_5_suffix_embed", False)
-                or getattr(lm, "_heylook_qwen4_suffix_embed", False)
-            )
+            supports_qwen_suffix_embed = model_runtime_capabilities(
+                lm
+            ).supports_mrope_suffix_embed
             has_audio_media = any(
                 raw_inputs.get(k) is not None
                 for k in ("audio_features", "input_features")
@@ -1249,7 +1225,10 @@ def generate_b1(
                 policy_kw = (
                     {**rem_kwargs, **spec_prefill_kw} if drafting else dict(rem_kwargs)
                 )
-                if span_safe_chunking:
+                policy_extra: dict[str, Any] = {}
+                if _chunk_policy_accepts_span_safe(chunk_policy):
+                    policy_extra["span_safe_chunking"] = span_safe_chunking
+                elif span_safe_chunking:
                     policy_kw["_heylook_span_safe_chunking"] = True
                 allow_chunk = bool(
                     chunk_policy(
@@ -1259,6 +1238,7 @@ def generate_b1(
                         draft_model=draft[0] if drafting else None,
                         draft_kind=draft[1] if drafting else None,
                         prefill_kwargs=policy_kw,
+                        **policy_extra,
                     )
                 )
             step_size = (
@@ -1300,7 +1280,12 @@ def generate_b1(
                     return dflash_prefiller.eval_extras()
                 if draft_prefiller is None or not draft_prefiller.enabled:
                     return []
-                extras: list[Any] = [c.state for c in draft_prefiller.draft._cache]
+                d_cache = getattr(
+                    draft_prefiller.draft,
+                    "draft_cache",
+                    getattr(draft_prefiller.draft, "_cache", ()),
+                )
+                extras: list[Any] = [c.state for c in d_cache]
                 if draft_prefiller.pending_prev_hidden is not None:
                     extras.append(draft_prefiller.pending_prev_hidden)
                 return extras

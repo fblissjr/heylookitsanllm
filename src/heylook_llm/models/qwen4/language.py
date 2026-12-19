@@ -59,7 +59,10 @@ from .._primitives.ple import (
     rebuild_layer_multipliers,
     rebuild_ngram_head_layout,
 )
-from .._primitives.protocol import make_language_model_output
+from .._primitives.protocol import (
+    ModelRuntimeCapabilities,
+    make_language_model_output,
+)
 from .._primitives.rope import (
     apply_mrope_single,
     apply_multimodal_rotary_pos_emb,
@@ -1581,6 +1584,14 @@ _FORWARD = Qwen4BatchInvariantForward()
 
 
 class Qwen4LanguageModel(nn.Module):
+    is_native_model = True
+    runtime_capabilities = ModelRuntimeCapabilities(
+        supports_mrope_suffix_embed=True,
+        supports_dflash_verify=True,
+    )
+    _heylook_native_model = True
+    _heylook_qwen4_suffix_embed = True
+
     def __init__(
         self, args: Qwen4TextConfig, config: Optional[Qwen4ModelConfig] = None
     ) -> None:
@@ -1909,7 +1920,29 @@ class Qwen4LanguageModel(nn.Module):
     def speculative_verify_logits(self, inputs: mx.array, cache: Any, sampler: Any):
         return self._speculative_verify(inputs, cache, sampler)
 
-    def _heylook_verify_dflash(
+    def chunked_prefill_policy(
+        self,
+        *,
+        input_ids: Any = None,
+        inputs_embeds: Any = None,
+        prompt_cache: Any = None,
+        draft_model: Any = None,
+        draft_kind: Optional[str] = None,
+        prefill_kwargs: Optional[dict[str, Any]] = None,
+        span_safe_chunking: bool = False,
+    ) -> bool:
+        del (
+            input_ids,
+            inputs_embeds,
+            prompt_cache,
+            draft_model,
+            draft_kind,
+            prefill_kwargs,
+            span_safe_chunking,
+        )
+        return True
+
+    def verify_dflash(
         self,
         inputs: mx.array,
         cache: list[Any],
@@ -1955,6 +1988,8 @@ class Qwen4LanguageModel(nn.Module):
         except BaseException:
             transaction.abort()
             raise
+
+    _heylook_verify_dflash = verify_dflash
 
     def __call__(
         self,

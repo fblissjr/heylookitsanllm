@@ -5,6 +5,7 @@ Zero ``mlx_vlm`` or ``providers/`` imports.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -12,8 +13,10 @@ import mlx.nn as nn
 
 from .._primitives.protocol import (
     InputEmbeddingsFeatures,
+    VisionCacheItem,
     masked_scatter_mlx,
     module_compute_dtype,
+    plan_grid_vision_items,
 )
 from .config import MuseGlimmerModelConfig, MuseGlimmerTextConfig
 from .language import MuseGlimmerLanguageModel, RMSNormNoScale
@@ -59,6 +62,9 @@ def _sanitize_muse_glimmer_weights(
 
 
 class MuseGlimmerModelWrapper(nn.Module):
+    is_native_model = True
+    supports_cached_image_features = True
+    _heylook_native_model = True
     _heylook_supports_cached_image_features = True
 
     def __init__(self, config: MuseGlimmerModelConfig) -> None:
@@ -89,6 +95,61 @@ class MuseGlimmerModelWrapper(nn.Module):
         features = self.vision_adapter(features)
         features = self.vision_projection(features)
         return self.perception_emb_norm(features)
+
+    @property
+    def vision_hidden_size(self) -> Optional[int]:
+        tc = getattr(self.config, "text_config", None)
+        val = getattr(tc, "hidden_size", None)
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    @property
+    def vision_feature_dtype(self) -> Any:
+        emb_mod = getattr(getattr(self.language_model, "model", None), "embed_tokens", None)
+        return module_compute_dtype(emb_mod, fallback=mx.bfloat16)
+
+    def plan_vision_cache_items(
+        self,
+        raw_inputs: Mapping[str, Any],
+        *,
+        per_image_keys: Sequence[str] = (),
+        per_video_keys: Sequence[str] = (),
+        image_spans: Sequence[tuple[int, int]] = (),
+        video_spans: Sequence[tuple[int, int]] = (),
+    ) -> Optional[list[VisionCacheItem]]:
+        vision_cfg = getattr(self.config, "vision_config", None)
+        merge_size = int(
+            getattr(vision_cfg, "merge_size", None)
+            or getattr(vision_cfg, "spatial_merge_size", 2)
+            or 2
+        )
+        return plan_grid_vision_items(
+            raw_inputs,
+            per_image_keys=per_image_keys,
+            per_video_keys=per_video_keys,
+            image_spans=image_spans,
+            video_spans=video_spans,
+            merge_size=merge_size,
+            image_key_prefix="grid_img",
+            allow_video=False,
+        )
+
+    def encode_vision_item(self, payload: Any) -> Optional[mx.array]:
+        _kind, pixels, grid_row, grid_dtype = payload
+        grid_i = mx.array([grid_row], dtype=grid_dtype)
+        enc = self.encode_image(pixels, image_grid_thw=grid_i)
+        if isinstance(enc, tuple):
+            enc = enc[0]
+        mx.eval(enc)
+        if not isinstance(enc, mx.array):
+            return None
+        if enc.ndim == 3 and int(enc.shape[0]) == 1:
+            enc = enc[0]
+        if enc.ndim != 2:
+            return None
+        return mx.contiguous(enc)
+
+    def assemble_vision_features(self, items: Sequence[Any]) -> mx.array:
+        return items[0] if len(items) == 1 else mx.concatenate(list(items), axis=0)
 
     def _encode_image(
         self, pixel_values: mx.array, image_grid_thw: Optional[mx.array] = None
@@ -178,6 +239,8 @@ class MuseGlimmerModelWrapper(nn.Module):
 
 
 class MuseGlimmerTextModelWrapper(nn.Module):
+    is_native_model = True
+    _heylook_native_model = True
     def __init__(self, config: MuseGlimmerTextConfig) -> None:
         super().__init__()
         self.config = config

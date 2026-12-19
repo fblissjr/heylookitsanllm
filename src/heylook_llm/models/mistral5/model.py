@@ -7,6 +7,7 @@ MXFP4/FP8 weight adapters (``_primitives.mxfp4``).
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -17,7 +18,11 @@ from .._primitives.mxfp4 import (
     pack_mxfp4_experts,
     partition_mxfp4_experts,
 )
-from .._primitives.protocol import InputEmbeddingsFeatures
+from .._primitives.protocol import (
+    InputEmbeddingsFeatures,
+    VisionCacheItem,
+    module_compute_dtype,
+)
 from .._primitives.vision_pixtral import (
     PixtralMultiModalAdapter,
     PixtralPatchMerger,
@@ -156,6 +161,9 @@ def sanitize_mistral5_weights(
 class Mistral5ModelWrapper(nn.Module):
     """Multimodal ``B=1`` Mistral 5 wrapper (Pixtral vision + GDP/DSA/MoE trunk)."""
 
+    is_native_model = True
+    _heylook_native_model = True
+
     def __init__(
         self, config: Mistral5ModelConfig, *, skip_vision: bool = False
     ) -> None:
@@ -186,6 +194,104 @@ class Mistral5ModelWrapper(nn.Module):
             self.vision_language_adapter = PixtralMultiModalAdapter(
                 vc.hidden_size, config.text_config.hidden_size
             )
+        self.supports_cached_image_features = self.vision_tower is not None
+        self._heylook_supports_cached_image_features = self.vision_tower is not None
+
+    @property
+    def vision_hidden_size(self) -> Optional[int]:
+        tc = getattr(self.config, "text_config", None)
+        val = getattr(tc, "hidden_size", None)
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    @property
+    def vision_feature_dtype(self) -> Any:
+        emb_mod = getattr(getattr(self.language_model, "model", None), "embed_tokens", None)
+        return module_compute_dtype(emb_mod, fallback=mx.bfloat16)
+
+    def plan_vision_cache_items(
+        self,
+        raw_inputs: Mapping[str, Any],
+        *,
+        per_image_keys: Sequence[str] = (),
+        per_video_keys: Sequence[str] = (),
+        image_spans: Sequence[tuple[int, int]] = (),
+        video_spans: Sequence[tuple[int, int]] = (),
+    ) -> Optional[list[VisionCacheItem]]:
+        del per_video_keys, video_spans
+        pixel_values = raw_inputs.get("pixel_values")
+        if (
+            self.vision_tower is None
+            or pixel_values is None
+            or raw_inputs.get("pixel_values_videos") is not None
+        ):
+            return None
+        total = len(per_image_keys)
+        if total == 0:
+            return None
+        is_list = isinstance(pixel_values, (list, tuple))
+        if is_list:
+            if len(pixel_values) != total:
+                return None
+        elif isinstance(pixel_values, mx.array):
+            if pixel_values.ndim == 3 and total == 1:
+                pixel_values = pixel_values[None]
+            if pixel_values.ndim != 4 or int(pixel_values.shape[0]) != total:
+                return None
+        else:
+            return None
+
+        raw_sizes = raw_inputs.get("image_sizes")
+        size_rows: Optional[list[Any]] = None
+        if raw_sizes is not None:
+            size_rows = (
+                raw_sizes.tolist()
+                if isinstance(raw_sizes, mx.array)
+                else list(raw_sizes)
+            )
+            if len(size_rows) != total:
+                return None
+
+        eff_spans = image_spans if len(image_spans) == total else ()
+        items: list[VisionCacheItem] = []
+        for idx in range(total):
+            sp = eff_spans[idx] if eff_spans else None
+            expected = (sp[1] - sp[0]) if sp is not None else None
+            tok_tag = str(expected) if expected is not None else "auto"
+            pv_i = pixel_values[idx] if is_list else pixel_values[idx : idx + 1]
+            if not isinstance(pv_i, mx.array):
+                pv_i = mx.array(pv_i)
+            if pv_i.ndim == 3:
+                pv_i = pv_i[None]
+            sz_i = [tuple(int(s) for s in size_rows[idx])] if size_rows is not None else None
+            items.append(
+                VisionCacheItem(
+                    sort_pos=sp[0] if sp is not None else idx,
+                    cache_key=f"mistral_img:{per_image_keys[idx]}:{tok_tag}",
+                    expected_tokens=expected,
+                    span=sp,
+                    payload=(pv_i, sz_i),
+                )
+            )
+        return items
+
+    def encode_vision_item(self, payload: Any) -> Optional[mx.array]:
+        pv_i, sz_i = payload
+        enc = self.encode_image(pv_i, image_sizes=sz_i)
+        mx.eval(enc)
+        if not isinstance(enc, mx.array):
+            return None
+        if enc.ndim == 3 and int(enc.shape[0]) == 1:
+            enc = enc[0]
+        if enc.ndim != 2:
+            return None
+        return mx.contiguous(enc)
+
+    def assemble_vision_features(self, items: Sequence[Any]) -> mx.array:
+        return (
+            items[0][None]
+            if len(items) == 1
+            else mx.concatenate(list(items), axis=0)[None]
+        )
 
     def encode_image(
         self,
@@ -296,6 +402,9 @@ class Mistral5ModelWrapper(nn.Module):
 
 class Mistral5TextModelWrapper(nn.Module):
     """Text-only ``B=1`` Mistral 5 wrapper (``mistral5_text``)."""
+
+    is_native_model = True
+    _heylook_native_model = True
 
     def __init__(self, config: Mistral5TextConfig) -> None:
         super().__init__()

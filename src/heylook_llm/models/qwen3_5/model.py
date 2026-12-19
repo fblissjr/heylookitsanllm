@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -12,7 +13,13 @@ from .._primitives.moe import (
     split_expert_projection,
     stack_expert_projection,
 )
-from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter_mlx
+from .._primitives.protocol import (
+    InputEmbeddingsFeatures,
+    VisionCacheItem,
+    masked_scatter_mlx,
+    module_compute_dtype,
+    plan_grid_vision_items,
+)
 from .._primitives.vision_qwen import QwenVisionModel
 from .config import Qwen3_5ModelConfig, Qwen3_5TextConfig, sanitize_qwen3_5_key
 from .language import Qwen3_5LanguageModel
@@ -129,6 +136,8 @@ def _sanitize_qwen3_5_weights(
 class Qwen3_5ModelWrapper(nn.Module):
     """Multimodal ``B=1`` Qwen 3.5 / Qwen 3.8 wrapper (``qwen3_5``, ``qwen3_5_moe``)."""
 
+    is_native_model = True
+    supports_cached_image_features = True
     _heylook_native_model = True
     _heylook_supports_cached_image_features = True
 
@@ -137,6 +146,64 @@ class Qwen3_5ModelWrapper(nn.Module):
         self.config = config
         self.vision_tower = QwenVisionModel(config.vision_config)
         self.language_model = Qwen3_5LanguageModel(config.text_config, config)
+
+    @property
+    def vision_hidden_size(self) -> Optional[int]:
+        vc = getattr(self.config, "vision_config", None)
+        tc = getattr(self.config, "text_config", None)
+        val = getattr(vc, "out_hidden_size", None) or getattr(tc, "hidden_size", None)
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    @property
+    def vision_feature_dtype(self) -> Any:
+        proj_mod = getattr(getattr(self.vision_tower, "patch_embed", None), "proj", None)
+        return module_compute_dtype(proj_mod, fallback=mx.bfloat16)
+
+    def plan_vision_cache_items(
+        self,
+        raw_inputs: Mapping[str, Any],
+        *,
+        per_image_keys: Sequence[str] = (),
+        per_video_keys: Sequence[str] = (),
+        image_spans: Sequence[tuple[int, int]] = (),
+        video_spans: Sequence[tuple[int, int]] = (),
+    ) -> Optional[list[VisionCacheItem]]:
+        vision_cfg = getattr(self.config, "vision_config", None)
+        if getattr(vision_cfg, "deepstack_visual_indexes", None):
+            return None
+        proj_mod = getattr(getattr(self.vision_tower, "patch_embed", None), "proj", None)
+        if getattr(proj_mod, "weight", None) is None:
+            return None
+        merge_size = int(
+            getattr(vision_cfg, "spatial_merge_size", None)
+            or getattr(self.vision_tower, "spatial_merge_size", 2)
+            or 2
+        )
+        return plan_grid_vision_items(
+            raw_inputs,
+            per_image_keys=per_image_keys,
+            per_video_keys=per_video_keys,
+            image_spans=image_spans,
+            video_spans=video_spans,
+            merge_size=merge_size,
+            image_key_prefix="qwen_img",
+            video_key_prefix="qwen_vid",
+            allow_video=True,
+        )
+
+    def encode_vision_item(self, payload: Any) -> Optional[mx.array]:
+        _kind, pixels, grid_row, grid_dtype = payload
+        proj_dtype = self.vision_feature_dtype
+        grid = mx.array([grid_row], dtype=grid_dtype)
+        out = self.vision_tower(pixels.astype(proj_dtype), grid)
+        hidden = out[0] if isinstance(out, tuple) else out
+        mx.eval(hidden)
+        if not isinstance(hidden, mx.array) or hidden.ndim != 2:
+            return None
+        return mx.contiguous(hidden)
+
+    def assemble_vision_features(self, items: Sequence[Any]) -> mx.array:
+        return items[0] if len(items) == 1 else mx.concatenate(list(items), axis=0)
 
     def get_input_embeddings(
         self,
@@ -276,6 +343,7 @@ class Qwen3_5ModelWrapper(nn.Module):
 class Qwen3_5TextModelWrapper(nn.Module):
     """Text-only ``B=1`` Qwen 3.5 / Qwen 3.8 wrapper (``qwen3_5_text``, ``qwen3_5_moe_text``)."""
 
+    is_native_model = True
     _heylook_native_model = True
 
     def __init__(self, config: Qwen3_5TextConfig) -> None:

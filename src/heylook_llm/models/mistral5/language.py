@@ -26,7 +26,7 @@ from .._primitives.mxfp4 import (
     ShortBlockExactLinear,
     reduce_expert_partitions,
 )
-from .._primitives.protocol import LanguageModelOutput
+from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
 from .._primitives.sparse_attention import SparseMQAAttention
 from .config import Mistral5TextConfig, expert_partitions
 
@@ -344,6 +344,8 @@ class Mistral5Model(nn.Module):
 
 
 class Mistral5LanguageModel(nn.Module):
+    is_native_model = True
+    runtime_capabilities = ModelRuntimeCapabilities()
     supports_logits_to_keep = True
 
     def __init__(self, config: Mistral5TextConfig) -> None:
@@ -375,9 +377,10 @@ class Mistral5LanguageModel(nn.Module):
         draft_model: Any = None,
         draft_kind: Optional[str] = None,
         prefill_kwargs: Optional[dict[str, Any]] = None,
+        span_safe_chunking: bool = False,
         **kwargs: Any,
     ) -> bool:
-        del kwargs
+        del kwargs, span_safe_chunking
         # MTP seeds from the final prompt chunk; keeping chunk boundaries
         # aligned with normal decoding preserves BF16 reduction parity.
         return draft_model is None or (

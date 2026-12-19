@@ -16,6 +16,7 @@ from .._primitives.dflash import (
     DFlashAttention,
     DFlashDraftModel,
     _is_strictly_increasing_ints,
+    dflash_cached_layer_attend,
     validate_dflash_target,
 )
 from .._primitives.protocol import BaseModelConfig, config_kwargs
@@ -328,11 +329,30 @@ class Gemma4DSparkDecoderLayer(nn.Module):
         h = residual + h
         return h * self.layer_scalar
 
+    def forward_cached_block(
+        self,
+        x: mx.array,
+        rope: Any,
+        cache: Any,
+        *,
+        use_conv_kernel: bool = True,
+    ) -> mx.array:
+        del use_conv_kernel
+        residual = x
+        attended = dflash_cached_layer_attend(self, self.input_layernorm(x), rope, cache)
+        h = residual + self.post_attention_layernorm(attended)
+        residual = h
+        ffw = self.post_feedforward_layernorm(
+            self.mlp(self.pre_feedforward_layernorm(h))
+        )
+        return (residual + ffw) * self.layer_scalar
+
 
 class Gemma4DSparkDraftModel(DFlashDraftModel):
     """Native Gemma 4 DSpark drafter (untied ``embed_tokens`` / ``lm_head``)."""
 
     layer_class = Gemma4DSparkDecoderLayer
+    is_native_drafter = True
     _heylook_native_model = True
     _heylook_native_drafter = True
 

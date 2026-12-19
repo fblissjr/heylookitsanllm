@@ -85,6 +85,8 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
     """True when every entry in ``caches`` uses supported B=1 CoW cache types."""
     if not caches:
         return False
+    if all(callable(getattr(c, "supports_prefix_snapshot", None)) for c in caches):
+        return all(bool(c.supports_prefix_snapshot()) for c in caches)
     class_sets = _all_cache_class_sets()
     kv_classes = tuple(s[0] for s in class_sets)
     rot_classes = tuple(s[1] for s in class_sets) + tuple(s[2] for s in class_sets)
@@ -95,6 +97,9 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
     stub_cls = _offset_stub_cache_class()
 
     def _ok(c: Any) -> bool:
+        supports = getattr(c, "supports_prefix_snapshot", None)
+        if callable(supports):
+            return bool(supports())
         t = type(c)
         if t in kv_classes:
             return True
@@ -125,11 +130,16 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
 
 def cache_has_recurrent(caches: Sequence[Any]) -> bool:
     """True when any leaf in ``caches`` is a non-trimmable ``ArraysCache``."""
+    if all(callable(getattr(c, "is_recurrent_cache", None)) for c in caches):
+        return any(bool(c.is_recurrent_cache()) for c in caches)
     class_sets = _all_cache_class_sets()
     arr_classes = tuple(s[3] for s in class_sets)
     list_classes = tuple(s[4] for s in class_sets)
 
     def _has(c: Any) -> bool:
+        rec = getattr(c, "is_recurrent_cache", None)
+        if callable(rec):
+            return bool(rec())
         t = type(c)
         if t in arr_classes:
             return True
@@ -608,6 +618,28 @@ def _snapshot_buffered_rotating(
     backing_tracker: Optional[_BackingTracker],
 ) -> Optional[_LayerSnapshot]:
     del target_len, allow_kv_compact
+    chrono_fn = getattr(c, "chronological_kv", None)
+    if callable(chrono_fn):
+        ok, ov, valid, backing_len, is_direct = chrono_fn()
+        off = int(c.offset)
+        token = (
+            backing_tracker.token_for(c, ok, ov, offset=off)
+            if backing_tracker is not None and ok is not None and ov is not None and is_direct
+            else None
+        )
+        return _snapshot_rotating_slices(
+            ok,
+            ov,
+            backing_len=backing_len,
+            valid=valid,
+            offset=off,
+            max_size=int(c.max_size),
+            keep=int(getattr(c, "keep", 0) or 0),
+            trim_tail=trim_tail,
+            slack_cap=slack_cap,
+            backing_token=token,
+            cache_cls=type(c),
+        )
     if c.keys is None or c.values is None:
         return _snapshot_rotating_slices(
             None,
@@ -652,6 +684,28 @@ def _snapshot_rotating(
     backing_tracker: Optional[_BackingTracker],
 ) -> Optional[_LayerSnapshot]:
     del target_len, allow_kv_compact
+    chrono_fn = getattr(c, "chronological_kv", None)
+    if callable(chrono_fn):
+        ok, ov, valid, backing_len, is_direct = chrono_fn()
+        off = int(c.offset)
+        token = (
+            backing_tracker.token_for(c, ok, ov, offset=off)
+            if backing_tracker is not None and ok is not None and ov is not None and is_direct
+            else None
+        )
+        return _snapshot_rotating_slices(
+            ok,
+            ov,
+            backing_len=backing_len,
+            valid=valid,
+            offset=off,
+            max_size=int(c.max_size),
+            keep=int(getattr(c, "keep", 0) or 0),
+            trim_tail=trim_tail,
+            slack_cap=slack_cap,
+            backing_token=token,
+            cache_cls=type(c),
+        )
     if c.keys is None or c.values is None:
         return _snapshot_rotating_slices(
             None,
@@ -844,6 +898,18 @@ def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
     return handlers
 
 
+_SNAPSHOT_HANDLERS_BY_KIND: dict[str, Callable[..., Optional[_LayerSnapshot]]] = {
+    "kv": _snapshot_kv,
+    "qsa_kv": _snapshot_qsa_kv,
+    "buffered_rotating": _snapshot_buffered_rotating,
+    "rotating": _snapshot_rotating,
+    "arrays": _snapshot_arrays,
+    "cache_list": _snapshot_cache_list,
+    "attention_sink": _snapshot_attention_sink,
+    "offset_stub": _snapshot_offset_stub,
+}
+
+
 def _snapshot_layer(
     c: Any,
     *,
@@ -855,7 +921,14 @@ def _snapshot_layer(
 ) -> Optional[_LayerSnapshot]:
     if trim_tail < 0:
         return None
-    handler = _snapshot_handlers().get(type(c))
+    cache_kind = getattr(c, "cache_kind", None)
+    handler = (
+        _SNAPSHOT_HANDLERS_BY_KIND.get(cache_kind)
+        if isinstance(cache_kind, str)
+        else None
+    )
+    if handler is None:
+        handler = _snapshot_handlers().get(type(c))
     if handler is None:
         return None
     return handler(
@@ -881,12 +954,23 @@ def capture_rotating_fallbacks_before_evict(
     Returns ``True`` while at least one rotating layer in ``prompt_cache`` still
     needs monitoring, or ``False`` once every rotating layer has been captured.
     """
-    class_sets = _all_cache_class_sets()
-    rot_classes = tuple(s[1] for s in class_sets)
-    buf_classes = tuple(s[2] for s in class_sets)
-    list_classes = tuple(s[4] for s in class_sets)
+    all_native = all(
+        callable(getattr(c, "is_rotating_cache", None)) for c in prompt_cache
+    )
+    if all_native:
+        rot_classes: tuple[type, ...] = ()
+        buf_classes: tuple[type, ...] = ()
+        list_classes: tuple[type, ...] = ()
+    else:
+        class_sets = _all_cache_class_sets()
+        rot_classes = tuple(s[1] for s in class_sets)
+        buf_classes = tuple(s[2] for s in class_sets)
+        list_classes = tuple(s[4] for s in class_sets)
 
     def _has_rotating(entry: Any) -> bool:
+        rot_fn = getattr(entry, "is_rotating_cache", None)
+        if callable(rot_fn):
+            return bool(rot_fn())
         t = type(entry)
         if t in buf_classes or t in rot_classes:
             return True
@@ -895,6 +979,18 @@ def capture_rotating_fallbacks_before_evict(
         return False
 
     def _needs_capture(entry: Any) -> tuple[bool, int]:
+        if getattr(entry, "cache_kind", None) == "cache_list" or type(entry) in list_classes:
+            for ch in entry.caches:
+                should, tail = _needs_capture(ch)
+                if should:
+                    return True, tail
+            return False, 0
+        evict_fn = getattr(entry, "will_evict_on_append", None)
+        if callable(evict_fn):
+            drop = evict_fn(incoming, target_len)
+            if drop is not None:
+                return True, int(drop)
+            return False, 0
         t = type(entry)
         if t in buf_classes:
             if entry.keys is None or int(entry.offset) < target_len:
@@ -907,12 +1003,6 @@ def capture_rotating_fallbacks_before_evict(
                 return False, 0
             if int(entry.offset) + incoming > int(entry.max_size):
                 return True, int(entry.offset) - target_len
-            return False, 0
-        if t in list_classes:
-            for ch in entry.caches:
-                should, tail = _needs_capture(ch)
-                if should:
-                    return True, tail
             return False, 0
         return False, 0
 
@@ -954,8 +1044,10 @@ def _restore_kv(
     buffer_size: int,
 ) -> Any:
     del use_buffered_rotating, buffer_size
-    KVCache, _, _, _, _ = _cache_classes()
-    kv_cls = snap.cache_cls or KVCache
+    kv_cls = snap.cache_cls
+    if kv_cls is None:
+        KVCache, _, _, _, _ = _cache_classes()
+        kv_cls = KVCache
     c = kv_cls()
     if snap.keys is not None and snap.values is not None and match_len > 0:
         if match_len < snap.offset:
@@ -1038,11 +1130,15 @@ def _restore_rotating(
     use_buffered_rotating: bool,
     buffer_size: int,
 ) -> Any:
-    _, UpRotating, UpBuffered, _, _ = _cache_classes()
     _, NativeRotating, NativeBuffered, _, _ = _native_cache_classes()
-    is_native = snap.cache_cls in (NativeRotating, NativeBuffered)
-    RotatingKVCache = NativeRotating if is_native else UpRotating
-    BufferedRotatingKVCache = NativeBuffered if is_native else UpBuffered
+    is_native = snap.cache_cls in (NativeRotating, NativeBuffered) or getattr(
+        snap.cache_cls, "cache_kind", None
+    ) in ("rotating", "buffered_rotating")
+    if is_native:
+        RotatingKVCache = NativeRotating
+        BufferedRotatingKVCache = NativeBuffered
+    else:
+        _, RotatingKVCache, BufferedRotatingKVCache, _, _ = _cache_classes()
     drop_tail = snap.offset - match_len
     if drop_tail > 0:
         end = snap.idx - drop_tail
@@ -1079,17 +1175,23 @@ def _restore_rotating(
         c = BufferedRotatingKVCache(
             snap.max_size, keep=snap.keep, buffer_size=buffer_size
         )
+        if callable(getattr(c, "restore_state", None)):
+            c.restore_state(k, v, offset=off, valid_len=idx)
+        else:
+            c.keys = k
+            c.values = v
+            c.offset = off
+            c._idx = idx
+            c.start_position = max(0, off - idx)
+        return c
+    c = RotatingKVCache(max_size=snap.max_size, keep=snap.keep)
+    if callable(getattr(c, "restore_state", None)):
+        c.restore_state(k, v, offset=off, valid_len=idx)
+    else:
         c.keys = k
         c.values = v
         c.offset = off
         c._idx = idx
-        c.start_position = max(0, off - idx)
-        return c
-    c = RotatingKVCache(max_size=snap.max_size, keep=snap.keep)
-    c.keys = k
-    c.values = v
-    c.offset = off
-    c._idx = idx
     return c
 
 
@@ -1101,9 +1203,11 @@ def _restore_arrays(
     buffer_size: int,
 ) -> Any:
     del match_len, use_buffered_rotating, buffer_size
-    _, _, _, ArraysCache, _ = _cache_classes()
     assert snap.arrays is not None
-    arr_cls = snap.cache_cls or ArraysCache
+    arr_cls = snap.cache_cls
+    if arr_cls is None:
+        _, _, _, ArraysCache, _ = _cache_classes()
+        arr_cls = ArraysCache
     c = arr_cls(len(snap.arrays))
     c.cache = [_array_view(a) for a in snap.arrays]
     return c
@@ -1116,9 +1220,11 @@ def _restore_cache_list(
     use_buffered_rotating: bool,
     buffer_size: int,
 ) -> Any:
-    _, _, _, _, CacheList = _cache_classes()
     assert snap.children is not None
-    list_cls = snap.cache_cls or CacheList
+    list_cls = snap.cache_cls
+    if list_cls is None:
+        _, _, _, _, CacheList = _cache_classes()
+        list_cls = CacheList
     return list_cls(
         *[
             _restore_layer(

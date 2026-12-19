@@ -34,7 +34,7 @@ from .._primitives.kernels.linear_kernels import (
     fuse_quantized_linears,
 )
 from .._primitives.moe import swiglu
-from .._primitives.protocol import LanguageModelOutput
+from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
 from .._primitives.rope import initialize_rope
 from .._primitives.verify_linear import target_verify_quantized_argmax
 from .config import MuseGlimmerTextConfig
@@ -386,6 +386,12 @@ class MuseGlimmerTextModel(nn.Module):
 
 
 class MuseGlimmerLanguageModel(nn.Module):
+    is_native_model = True
+    runtime_capabilities = ModelRuntimeCapabilities(
+        prefers_buffered_rotating=True,
+        uses_sdpa_window_size=True,
+        supports_dflash_verify=True,
+    )
     _heylook_native_model = True
     _heylook_prefers_buffered_rotating = True
     _heylook_uses_sdpa_window_size = True
@@ -436,8 +442,9 @@ class MuseGlimmerLanguageModel(nn.Module):
         draft_model: Any = None,
         draft_kind: Any = None,
         prefill_kwargs: Any = None,
+        span_safe_chunking: bool = False,
     ) -> bool:
-        del input_ids, inputs_embeds, prompt_cache
+        del input_ids, inputs_embeds, prompt_cache, span_safe_chunking
         if draft_model is None:
             return True
         prefill_kwargs = prefill_kwargs or {}
@@ -475,7 +482,7 @@ class MuseGlimmerLanguageModel(nn.Module):
         logits = self.logits_from_hidden(hidden)
         return mx.argmax(logits, axis=-1).astype(mx.int32)
 
-    def _heylook_verify_dflash(
+    def verify_dflash(
         self,
         inputs: mx.array,
         cache: list[Any],
@@ -497,6 +504,8 @@ class MuseGlimmerLanguageModel(nn.Module):
         except BaseException:
             transaction.abort()
             raise
+
+    _heylook_verify_dflash = verify_dflash
 
     def __call__(
         self,
