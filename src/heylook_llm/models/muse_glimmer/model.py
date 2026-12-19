@@ -139,6 +139,10 @@ class MuseGlimmerModelWrapper(nn.Module):
         **kwargs: Any,
     ):
         del mask
+        capture_layer_ids = kwargs.pop("capture_layer_ids", None)
+        logits_to_keep = kwargs.pop("logits_to_keep", None)
+        skip_logits = bool(kwargs.pop("skip_logits", False))
+        return_hidden = bool(kwargs.pop("return_hidden", False))
         embeddings = self.get_input_embeddings(
             input_ids=input_ids, pixel_values=pixel_values, **kwargs
         )
@@ -146,6 +150,10 @@ class MuseGlimmerModelWrapper(nn.Module):
             input_ids,
             cache=cache,
             inputs_embeds=embeddings.inputs_embeds,
+            capture_layer_ids=capture_layer_ids,
+            logits_to_keep=logits_to_keep,
+            skip_logits=skip_logits,
+            return_hidden=return_hidden,
         )
 
     @property

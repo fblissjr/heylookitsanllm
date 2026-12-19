@@ -957,8 +957,12 @@ export function createPresetBar(ctx, {
     ]);
 
     wireDialogLightDismiss(pickerDialog);
+    // Native close event is queued asynchronously by the browser. Guard with
+    // `pickerDialog.open` so a stale queued close from a prior role picker
+    // cannot wipe the list of a picker that was immediately re-opened.
     pickerDialog.addEventListener('close', () => {
-      if (pickerDialog) pickerDialog.returnValue = '';
+      if (!pickerDialog || pickerDialog.open) return;
+      pickerDialog.returnValue = '';
       pickerListEl?.replaceChildren();
     });
     document.body.append(pickerDialog);

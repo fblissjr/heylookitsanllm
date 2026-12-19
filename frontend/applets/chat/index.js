@@ -11,7 +11,8 @@ import { isSttModel, isTtsModel, createPcmStreamPlayer } from '../../js/audio-cl
 import { stopGenerate } from '../../js/streaming.js';
 import {
   createSettingsBag, rowThinking, rowModel, unrepresentableNote,
-  droppedNote, defaultDepthIsOff, defaultOnDepthLevel, isOffDepth, documentScopeNote, PARAM_META,
+  droppedNote, defaultDepthIsOff, defaultOnDepthLevel, isOffDepth,
+  isThinkingOff, activeDepthLevel, documentScopeNote, PARAM_META,
 } from '../../js/settings.js';
 import { buildPrefixSnapshotPanel } from '../../js/model-config.js';
 import { createPresetBar, paintPresetChip } from '../../js/preset-bar.js';
@@ -1180,9 +1181,10 @@ function refreshThinkBtn(ctx) {
   const explicit = s.settingsBag.get('enable_thinking');
   const on = effectiveThinking(ctx);
   const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
-  const activeDepth = on
-    ? (s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? null)
-    : null;
+  const activeDepth = activeDepthLevel(currentModel(ctx), s.settingsBag.raw(), {
+    modelDefaults: { enable_thinking: currentThinkingDefault(ctx) },
+    samplerDefaults: rowDefaults ?? null,
+  });
   const fmtDepth = (d) => (d ? `${d[0].toUpperCase()}${d.slice(1)}` : '');
   const label = !on
     ? 'Think: Off'
@@ -1215,12 +1217,10 @@ function currentProvider(ctx) {
 }
 
 function effectiveThinking(ctx) {
-  const thinking = currentThinking(ctx);
-  const choice = ctx.state.settingsBag.thinkingChoice(thinking);
-  if (choice === 'off') return false;
-  if (choice !== '') return true;
-  if (currentThinkingDefault(ctx) !== true) return false;
-  return !defaultDepthIsOff(thinking, currentModelRow(ctx)?.sampler_defaults);
+  return !isThinkingOff(currentModel(ctx), ctx.state.settingsBag.raw(), {
+    modelDefaults: { enable_thinking: currentThinkingDefault(ctx) },
+    samplerDefaults: currentModelRow(ctx)?.sampler_defaults ?? null,
+  });
 }
 
 // ---------------------------------------------------------------------------

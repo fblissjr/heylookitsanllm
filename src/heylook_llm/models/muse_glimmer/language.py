@@ -503,12 +503,14 @@ class MuseGlimmerLanguageModel(nn.Module):
         inputs: Optional[mx.array] = None,
         cache: Optional[list[Any]] = None,
         inputs_embeds: Optional[mx.array] = None,
+        capture_layer_ids: Optional[Sequence[int]] = None,
+        logits_to_keep: Optional[int] = None,
+        skip_logits: bool = False,
+        return_hidden: bool = False,
         **kwargs: Any,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
-        capture_layer_ids = kwargs.pop("capture_layer_ids", None)
-        logits_to_keep = kwargs.pop("logits_to_keep", None)
         hidden_sink: Optional[list[mx.array]] = (
             [] if capture_layer_ids is not None else None
         )
@@ -521,8 +523,13 @@ class MuseGlimmerLanguageModel(nn.Module):
         )
         if logits_to_keep:
             hidden_states = hidden_states[:, -int(logits_to_keep) :, :]
-        logits = self.logits_from_hidden(hidden_states)
-        return LanguageModelOutput(logits=logits, hidden_states=hidden_sink)
+        logits = None if skip_logits else self.logits_from_hidden(hidden_states)
+        out_hidden: Any = (
+            hidden_sink
+            if capture_layer_ids is not None
+            else (hidden_states if return_hidden else None)
+        )
+        return LanguageModelOutput(logits=logits, hidden_states=out_hidden)
 
     def rollback_speculative_cache(
         self,

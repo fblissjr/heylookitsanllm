@@ -212,6 +212,33 @@ export function defaultOnDepthLevel(thinking) {
   return levels[0] ?? null;
 }
 
+export function isThinkingOff(model, values = {}, { modelDefaults = null, samplerDefaults = null } = {}) {
+  const caps = model?.caps ?? [];
+  const thinking = model?.thinking ?? null;
+  const choice = thinkingChoice(thinking, values);
+  if (choice === 'off') return true;
+  if (choice !== '') return false;
+  const hasSwitch = caps.includes('thinking');
+  const hasDepth = caps.includes('reasoning_effort') && (thinking?.depth?.values?.length ?? 0) > 0;
+  if (!hasSwitch && !hasDepth) return true;
+  if (hasSwitch) {
+    const defThink = modelDefaults?.enable_thinking ?? samplerDefaults?.enable_thinking ?? null;
+    if (defThink === false) return true;
+  }
+  return defaultDepthIsOff(thinking, samplerDefaults);
+}
+
+export function activeDepthLevel(model, values = {}, { modelDefaults = null, samplerDefaults = null } = {}) {
+  if (isThinkingOff(model, values, { modelDefaults, samplerDefaults })) return null;
+  const caps = model?.caps ?? [];
+  const thinking = model?.thinking ?? null;
+  const depth = thinking?.depth ?? null;
+  if (!caps.includes('reasoning_effort') || !(depth?.values?.length > 0)) return null;
+  const raw = values?.reasoning_effort ?? samplerDefaults?.reasoning_effort ?? defaultOnDepthLevel(thinking) ?? null;
+  if (raw == null || isOffDepth(thinking, raw)) return null;
+  return depth.aliases?.[raw] ?? raw;
+}
+
 export function documentScopeNote(noun, hasActive) {
   return hasActive
     ? `Applies to this ${noun} — changes save as you make them.`

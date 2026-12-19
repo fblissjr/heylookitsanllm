@@ -62,6 +62,8 @@ const {
   createSettingsBag,
   defaultDepthIsOff,
   defaultOnDepthLevel,
+  isThinkingOff,
+  activeDepthLevel,
 } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 
@@ -403,4 +405,80 @@ test('thinking_loop_guard is capability-gated, hides when thinking off, and flow
   const dropped = bag.reconcile(ggufModel);
   assert.equal(dropped.length, 1);
   assert.equal(dropped[0].key, 'thinking_loop_guard');
+});
+
+test('isThinkingOff and activeDepthLevel match depth-only (Muse-Glimmer 1.5), switch+depth, switch-only, and non-thinking models', () => {
+  // 1. Muse-Glimmer 1.5 depth-only shape (no `thinking` cap; server sends thinking_default=false)
+  const museModel = {
+    caps: ['chat', 'vision', 'system_media', 'reasoning_effort', 'tools', 'layer_contrast'],
+    thinking: {
+      origin: 'chat_template.jinja',
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['xhigh', 'low', 'medium', 'high'],
+        aliases: {},
+        default: 'xhigh',
+        unknown: 'raises',
+        off: [],
+        changes_prefix: true,
+      },
+    },
+  };
+  const museOpts = {
+    modelDefaults: { enable_thinking: false },
+    samplerDefaults: { enable_thinking: false },
+  };
+  assert.equal(isThinkingOff(museModel, {}, museOpts), false);
+  assert.equal(activeDepthLevel(museModel, {}, museOpts), 'xhigh');
+  assert.equal(activeDepthLevel(museModel, { reasoning_effort: 'low' }, museOpts), 'low');
+
+  const musePanel = createSettingsPanel({
+    bag: createSettingsBag(),
+    caps: museModel.caps,
+    thinking: museModel.thinking,
+    ...museOpts,
+  });
+  assert.deepEqual(optionPairs(musePanel)[0], ['', 'Default (xhigh)']);
+
+  // 2. Switch + depth with enable_thinking=false
+  const sdModel = {
+    caps: ['chat', 'thinking', 'reasoning_effort'],
+    thinking: {
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['none', 'low', 'medium', 'high'],
+        aliases: {},
+        default: 'medium',
+        off: ['none'],
+      },
+    },
+  };
+  assert.equal(isThinkingOff(sdModel, {}, { modelDefaults: { enable_thinking: false } }), true);
+  assert.equal(activeDepthLevel(sdModel, {}, { modelDefaults: { enable_thinking: false } }), null);
+
+  // 3. Switch + depth with enable_thinking=true and off-depth default
+  const sdOffDefault = {
+    caps: ['chat', 'thinking', 'reasoning_effort'],
+    thinking: {
+      depth: {
+        variable: 'reasoning_effort',
+        values: ['none', 'low', 'high'],
+        aliases: {},
+        default: 'none',
+        off: ['none'],
+      },
+    },
+  };
+  assert.equal(isThinkingOff(sdOffDefault, {}, { modelDefaults: { enable_thinking: true } }), true);
+  assert.equal(activeDepthLevel(sdOffDefault, {}, { modelDefaults: { enable_thinking: true } }), null);
+
+  // 4. Switch-only with enable_thinking=true
+  const switchOnly = { caps: ['chat', 'thinking'], thinking: null };
+  assert.equal(isThinkingOff(switchOnly, {}, { modelDefaults: { enable_thinking: true } }), false);
+  assert.equal(activeDepthLevel(switchOnly, {}, { modelDefaults: { enable_thinking: true } }), null);
+
+  // 5. Non-thinking model
+  const plain = { caps: ['chat', 'vision'], thinking: null };
+  assert.equal(isThinkingOff(plain, {}, { modelDefaults: { enable_thinking: false } }), true);
+  assert.equal(activeDepthLevel(plain, {}, { modelDefaults: { enable_thinking: false } }), null);
 });

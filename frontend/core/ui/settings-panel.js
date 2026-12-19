@@ -12,6 +12,7 @@ import {
   defaultText,
   thinkingChoice,
   defaultOnDepthLevel,
+  isThinkingOff,
 } from '../../js/settings.js';
 
 const SMALL_THINKING_CAP = 64;
@@ -253,13 +254,7 @@ export function createSettingsPanel({
   }
 
   function thinkingOff() {
-    const choice = thinkingChoice(thinking, bag.raw());
-    if (choice === 'off') return true;
-    if (choice !== '') return false;
-    if (lookup('enable_thinking') === false) return true;
-    const raw = lookup('reasoning_effort') ?? thinking?.depth?.default ?? null;
-    const canon = raw === null ? null : (thinking?.depth?.aliases?.[raw] ?? raw);
-    return canon !== null && (thinking?.depth?.off ?? []).includes(canon);
+    return isThinkingOff(model, bag.raw(), { modelDefaults, samplerDefaults });
   }
 
   const advancedSummary = createEl('summary', {}, ['Advanced']);

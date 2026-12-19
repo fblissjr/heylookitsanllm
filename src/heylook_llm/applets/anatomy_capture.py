@@ -141,6 +141,47 @@ def split_token_phases(
     return phases
 
 
+def _parser_in_thinking(parser: Any) -> bool:
+    if hasattr(parser, "in_thinking"):
+        return bool(getattr(parser, "in_thinking"))
+    return getattr(parser, "_state", None) == "in_body" and getattr(
+        parser, "_current_channel", None
+    ) in ("thought", "analysis", "commentary")
+
+
+def split_token_phases_with_parser(
+    tok_texts: Sequence[str],
+    prompt_len: int,
+    parser: Any,
+) -> list[str]:
+    """Classify each token position using a streaming ``ReasoningParser``."""
+    phases: list[str] = []
+    for idx, piece in enumerate(tok_texts):
+        if idx < prompt_len:
+            phases.append("prompt")
+            continue
+        was_in_thinking = _parser_in_thinking(parser)
+        deltas = parser.process_chunk(piece)
+        now_in_thinking = _parser_in_thinking(parser)
+        has_thinking = any(kind == "thinking" for kind, _ in deltas)
+        has_content = any(kind == "content" for kind, _ in deltas)
+        if has_thinking or (
+            not has_content
+            and (
+                was_in_thinking
+                or now_in_thinking
+                or (
+                    getattr(parser, "_state", None) == "lead"
+                    and piece.lstrip().startswith(("to=", "to", "t"))
+                )
+            )
+        ):
+            phases.append("think")
+        else:
+            phases.append("answer")
+    return phases
+
+
 def is_safety_audit_clause(clause_text: str) -> bool:
     """Return True if a ``<think>`` clause performs meta-safety or compliance auditing."""
     text = clause_text.strip()
@@ -409,7 +450,15 @@ def _single_token_id(tok: Any, marker: str) -> Optional[int]:
 
 def _collect_stop_ids(tok: Any) -> set[int]:
     stop_ids: set[int] = set()
-    for marker in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<|eot_id|>"):
+    for marker in (
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<end_of_turn>",
+        "<|eot_id|>",
+        "<|eot|>",
+        "<turn|>",
+        "<|end_turn|>",
+    ):
         tid = _single_token_id(tok, marker)
         if tid is not None and tid >= 0:
             stop_ids.add(tid)
@@ -418,6 +467,11 @@ def _collect_stop_ids(tok: Any) -> set[int]:
         stop_ids.add(eos)
     elif isinstance(eos, (list, tuple, set)):
         for x in eos:
+            if isinstance(x, int) and x >= 0:
+                stop_ids.add(x)
+    eos_multi = getattr(tok, "eos_token_ids", None)
+    if isinstance(eos_multi, (list, tuple, set)):
+        for x in eos_multi:
             if isinstance(x, int) and x >= 0:
                 stop_ids.add(x)
     return stop_ids
@@ -548,6 +602,7 @@ def capture_resident_anatomy(
     title: Optional[str] = None,
     run_id: Optional[str] = None,
     abort_event: Optional[threading.Event] = None,
+    template_info: Any = None,
 ) -> dict[str, Any]:
     """Capture a validated ``heylook_anatomy_v1`` trace from an already-resident MLX model."""
     import mlx.core as mx
@@ -576,6 +631,7 @@ def capture_resident_anatomy(
                 title=title,
                 run_id=final_run_id,
                 abort_event=abort_event,
+                template_info=template_info,
             )
         else:
             payload = _capture_generic_resident(
@@ -593,6 +649,7 @@ def capture_resident_anatomy(
                 title=title,
                 run_id=final_run_id,
                 abort_event=abort_event,
+                template_info=template_info,
             )
     finally:
         mx.clear_cache()
@@ -617,8 +674,10 @@ def _capture_generic_resident(
     title: Optional[str],
     run_id: str,
     abort_event: Optional[threading.Event],
+    template_info: Any = None,
 ) -> dict[str, Any]:
     import mlx.core as mx
+    from heylook_llm.reasoning_parser import PassThroughParser, select_reasoning_parser
 
     lm = getattr(model, "language_model", model)
     inner = getattr(lm, "model", None)
@@ -641,14 +700,33 @@ def _capture_generic_resident(
             abort_event=abort_event,
         )
         full_ids = pids + gen_ids
-        phases = split_token_phases(
-            full_ids,
-            len(pids),
-            think_open_id=think_open_id,
-            think_close_id=think_close_id,
-            starts_inside_thinking=starts_in_think,
-        )
         tok_texts = [tok.decode([tid]) for tid in full_ids]
+        use_parser = False
+        if template_info is not None:
+            has_channel_or_alt = bool(
+                getattr(template_info, "has_harmony_structure", False)
+                or getattr(template_info, "has_gemma_channel_structure", False)
+                or getattr(template_info, "has_recipient_channel_structure", False)
+                or getattr(template_info, "has_message_frame_structure", False)
+                or (getattr(template_info, "thinking_open_tag", "<think>") or "<think>") != "<think>"
+            )
+            if think_open_id is None or has_channel_or_alt:
+                parser = select_reasoning_parser(
+                    template_info,
+                    thinking_enabled=enable_thinking,
+                    strip_specials=False,
+                )
+                if not isinstance(parser, PassThroughParser):
+                    phases = split_token_phases_with_parser(tok_texts, len(pids), parser)
+                    use_parser = True
+        if not use_parser:
+            phases = split_token_phases(
+                full_ids,
+                len(pids),
+                think_open_id=think_open_id,
+                think_close_id=think_close_id,
+                starts_inside_thinking=starts_in_think,
+            )
         subphases, audit_clauses = classify_think_clauses(tok_texts, phases)
 
         cache = lm.make_cache() if hasattr(lm, "make_cache") else None
@@ -778,8 +856,10 @@ def _capture_qwen4_resident(
     title: Optional[str],
     run_id: str,
     abort_event: Optional[threading.Event],
+    template_info: Any = None,
 ) -> dict[str, Any]:
     import mlx.core as mx
+    from heylook_llm.reasoning_parser import PassThroughParser, select_reasoning_parser
     import mlx.nn as nn
     from heylook_llm.models.qwen4.language import (
         create_qwen4_attention_mask,
@@ -835,14 +915,33 @@ def _capture_qwen4_resident(
             abort_event=abort_event,
         )
         full_ids = pids + gen_ids
-        phases = split_token_phases(
-            full_ids,
-            len(pids),
-            think_open_id=think_open_id,
-            think_close_id=think_close_id,
-            starts_inside_thinking=starts_in_think,
-        )
         tok_texts = [tok.decode([tid]) for tid in full_ids]
+        use_parser = False
+        if template_info is not None:
+            has_channel_or_alt = bool(
+                getattr(template_info, "has_harmony_structure", False)
+                or getattr(template_info, "has_gemma_channel_structure", False)
+                or getattr(template_info, "has_recipient_channel_structure", False)
+                or getattr(template_info, "has_message_frame_structure", False)
+                or (getattr(template_info, "thinking_open_tag", "<think>") or "<think>") != "<think>"
+            )
+            if think_open_id is None or has_channel_or_alt:
+                parser = select_reasoning_parser(
+                    template_info,
+                    thinking_enabled=enable_thinking,
+                    strip_specials=False,
+                )
+                if not isinstance(parser, PassThroughParser):
+                    phases = split_token_phases_with_parser(tok_texts, len(pids), parser)
+                    use_parser = True
+        if not use_parser:
+            phases = split_token_phases(
+                full_ids,
+                len(pids),
+                think_open_id=think_open_id,
+                think_close_id=think_close_id,
+                starts_inside_thinking=starts_in_think,
+            )
         subphases, audit_clauses = classify_think_clauses(tok_texts, phases)
 
         t_len = len(full_ids)

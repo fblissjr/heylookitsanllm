@@ -604,6 +604,11 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
                 if getattr(provider, "model", None) is None:
                     raise HTTPException(status_code=409, detail=f"Model '{target_id}' was unloaded before the capture started.")
                 with mx.stream(generation_stream):
+                    tinfo = (
+                        provider.template_info()
+                        if callable(getattr(provider, "template_info", None))
+                        else getattr(provider, "_template_info", None)
+                    )
                     payload = capture_resident_anatomy(
                         provider.model,
                         provider.processor,
@@ -615,6 +620,7 @@ async def api_capture_anatomy(body: AnatomyCaptureRequest, request: Request) -> 
                         enable_thinking=eff_thinking,
                         title=body.title.strip() if body.title and body.title.strip() else None,
                         abort_event=abort_event,
+                        template_info=tinfo,
                     )
             finally:
                 if gate is not None:

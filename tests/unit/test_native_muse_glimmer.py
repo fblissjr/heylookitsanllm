@@ -473,3 +473,57 @@ def test_stage1_engine_fixes(tmp_path):
     provider._strategies = {}
     obs = provider.describe_observed()
     assert "sdpa_window_size" not in obs.decoding["kernels"].value
+
+
+def test_wrapper_and_language_forward_capture_skip_return_hidden():
+    from heylook_llm.providers.common.layer_cd import model_supports_layer_contrast
+
+    cfg = MuseGlimmerModelConfig.from_dict(
+        {
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 128,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            },
+            "vision_config": {
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "patch_size": 14,
+                "temporal_patch_size": 1,
+                "in_channels": 3,
+                "use_ij_pos_encoding": True,
+            },
+        }
+    )
+    wrapper = MuseGlimmerModelWrapper(cfg)
+    mx.eval(wrapper.parameters())
+    assert model_supports_layer_contrast(wrapper) is True
+
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    lm_skip = wrapper.language_model(ids, skip_logits=True, return_hidden=True)
+    assert lm_skip.logits is None
+    assert lm_skip.hidden_states is not None
+    assert tuple(lm_skip.hidden_states.shape) == (1, 4, 64)
+
+    lm_cap = wrapper.language_model(ids, capture_layer_ids=[0], skip_logits=True)
+    assert lm_cap.logits is None
+    assert isinstance(lm_cap.hidden_states, list) and len(lm_cap.hidden_states) == 1
+    assert tuple(lm_cap.hidden_states[0].shape) == (1, 4, 64)
+
+    w_skip = wrapper(ids, skip_logits=True, return_hidden=True)
+    assert w_skip.logits is None
+    assert tuple(w_skip.hidden_states.shape) == (1, 4, 64)
+
+    w_cap = wrapper(ids, capture_layer_ids=[0], logits_to_keep=2)
+    assert tuple(w_cap.logits.shape) == (1, 2, 128)
+    assert isinstance(w_cap.hidden_states, list) and len(w_cap.hidden_states) == 1
+    assert tuple(w_cap.hidden_states[0].shape) == (1, 4, 64)

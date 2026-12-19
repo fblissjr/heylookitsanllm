@@ -412,7 +412,7 @@ def test_anatomy_capture_happy_path_writes_and_serves(anatomy_env: Path, monkeyp
         worker_called["pinned"] = True
         return fn()
 
-    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event):
+    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event, template_info=None):
         # Held on the worker for the whole forward: the gate (no generation
         # interleaves) and the active count (what eviction and unload ask).
         worker_called["gate_held_during_work"] = gate.busy
@@ -523,7 +523,7 @@ def test_anatomy_capture_inherits_model_config_defaults_and_delete_run(
     async def _fake_pinned_worker(fn, *, abort_event=None):
         return fn()
 
-    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event):
+    def _fake_capture(model, processor, *, model_id, prompts, max_tokens, reasoning_effort, depth_variable, enable_thinking, title, abort_event, template_info=None):
         seen["enable_thinking"] = enable_thinking
         seen["reasoning_effort"] = reasoning_effort
         payload = _sample_capture(run_id="live_inherited_001")
@@ -555,3 +555,44 @@ def test_anatomy_capture_inherits_model_config_defaults_and_delete_run(
     assert r_del.json() == {"deleted": "live_inherited_001"}
     assert not (anatomy_env / "live_inherited_001.json").exists()
     assert all(r["run_id"] != "live_inherited_001" for r in client.get("/api/applets/anatomy/runs").json()["runs"])
+
+
+def test_split_token_phases_with_parser_and_stop_ids():
+    from types import SimpleNamespace
+    from heylook_llm.applets.anatomy_capture import (
+        _collect_stop_ids,
+        split_token_phases_with_parser,
+    )
+    from heylook_llm.reasoning_parser import GemmaChannelParser, RecipientChannelParser
+
+    # Muse-Glimmer 1.5 recipient channel token sequence
+    muse_toks = [
+        "<|start|>", "user", "<|message|>", "Hi", "<|eot|>",
+        "<|start|>", "assistant",
+        " to", "=self", "<|message|>", "plan", " step", "<|eom|>",
+        "<|start|>", "assistant", " to", "=user", "<|message|>", "Answer", ".",
+    ]
+    muse_phases = split_token_phases_with_parser(muse_toks, 7, RecipientChannelParser())
+    assert muse_phases[:7] == ["prompt"] * 7
+    assert muse_phases[10:12] == ["think", "think"]  # "plan", " step"
+    assert muse_phases[12] == "think"  # "<|eom|>" closing think
+    assert muse_phases[18:20] == ["answer", "answer"]  # "Answer", "."
+    assert sum(1 for p in muse_phases if p == "think") >= 3
+    assert sum(1 for p in muse_phases if p == "answer") >= 2
+
+    # Gemma 4 channel token sequence
+    gemma_toks = ["prompt", "<|channel>", "thought\n", "hmm", "<channel|>", "Hi"]
+    gemma_phases = split_token_phases_with_parser(gemma_toks, 1, GemmaChannelParser())
+    assert gemma_phases[0] == "prompt"
+    assert gemma_phases[3] == "think"
+    assert gemma_phases[4] == "think"
+    assert gemma_phases[5] == "answer"
+
+    # _collect_stop_ids picks up <|eot|> and iterable eos_token_ids
+    tok = SimpleNamespace(
+        eos_token_id=200001,
+        eos_token_ids=[200001, 200008],
+        encode=lambda s, add_special_tokens=False: {"<|eot|>": [200008]}.get(s, []),
+    )
+    stops = _collect_stop_ids(tok)
+    assert 200001 in stops and 200008 in stops
