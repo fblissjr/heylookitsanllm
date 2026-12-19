@@ -17,15 +17,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..verify_linear import (
-    _target_verify_fused_qmv_kernel,
-    _target_verify_qmv_kernel,
-)
-
 MIN_QMV_OUT_ROWS = 32768
 MIN_VERIFY_T = 2
 MAX_VERIFY_T = 8
-SUPPORTED_AFFINE_BITS = (4, 8)
+SUPPORTED_AFFINE_BITS = (8,)
 SUPPORTED_GROUP_SIZES = (32, 64, 128)
 N_TILE_ALIGNMENT = 8
 
@@ -218,7 +213,10 @@ def _hoisted_8bit_qmv_kernel(n_sizes: Optional[tuple[int, ...]] = None):
 def qmv_multi(
     mod: Any, x: mx.array, *, min_out_rows: int = MIN_QMV_OUT_ROWS
 ) -> Optional[mx.array]:
-    """Run split-K multi-token QMV for eligible affine 4/8-bit layers and tied heads."""
+    """Run hoisted split-K multi-token QMV for eligible affine 8-bit layers and tied heads.
+
+    4-bit affine layers always stand down so callers route to native ``mx.quantized_matmul``.
+    """
     if not _can_run_qmv(x):
         return None
     batch, verify_t, k_in = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
@@ -226,28 +224,17 @@ def qmv_multi(
     if spec is None:
         return None
     bits, group_size, n_size, k_size, weight, scales, biases = spec
-    if n_size < min_out_rows:
+    if bits != 8 or n_size < min_out_rows:
         return None
 
-    if bits == 8:
-        kernel = _hoisted_8bit_qmv_kernel()
-        template = [
-            ("T", x.dtype),
-            ("VERIFY_T", verify_t),
-            ("K_SIZE", k_size),
-            ("N_SIZE", n_size),
-            ("GS", group_size),
-        ]
-    else:
-        kernel = _target_verify_qmv_kernel(
-            bits, group_size, x.dtype, verify_t, k_size, n_size
-        )
-        template = [
-            ("T", x.dtype),
-            ("VERIFY_T", verify_t),
-            ("K_SIZE", k_size),
-            ("N_SIZE", n_size),
-        ]
+    kernel = _hoisted_8bit_qmv_kernel()
+    template = [
+        ("T", x.dtype),
+        ("VERIFY_T", verify_t),
+        ("K_SIZE", k_size),
+        ("N_SIZE", n_size),
+        ("GS", group_size),
+    ]
 
     out = kernel(
         inputs=[mx.contiguous(x), weight, scales, biases],
@@ -265,7 +252,10 @@ def qmv_multi(
 def qmv_fused(
     linears: Sequence[Any], x: mx.array, *, min_out_rows: int = MIN_QMV_OUT_ROWS
 ) -> Optional[tuple[mx.array, ...]]:
-    """Run fused split-K multi-token QMV over 2-4 sibling affine quantized projections."""
+    """Run fused hoisted split-K multi-token QMV over 2-4 sibling affine 8-bit projections.
+
+    4-bit affine layers always stand down so callers route to native ``mx.quantized_matmul``.
+    """
     if not (2 <= len(linears) <= 4) or not _can_run_qmv(x):
         return None
     batch, verify_t, k_in = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
@@ -279,32 +269,21 @@ def qmv_fused(
         specs.append(spec)
 
     bits0, gs0 = specs[0][0], specs[0][1]
-    if any(s[0] != bits0 or s[1] != gs0 for s in specs[1:]):
+    if bits0 != 8 or any(s[0] != bits0 or s[1] != gs0 for s in specs[1:]):
         return None
     n_sizes = tuple(s[2] for s in specs)
     total_n = sum(n_sizes)
     if total_n < min_out_rows:
         return None
 
-    if bits0 == 8:
-        kernel = _hoisted_8bit_qmv_kernel(n_sizes)
-        template = [
-            ("T", x.dtype),
-            ("VERIFY_T", verify_t),
-            ("K_SIZE", k_in),
-            ("N_SIZE", total_n),
-            ("GS", gs0),
-        ]
-    else:
-        kernel = _target_verify_fused_qmv_kernel(
-            bits0, gs0, x.dtype, verify_t, k_in, n_sizes
-        )
-        template = [
-            ("T", x.dtype),
-            ("VERIFY_T", verify_t),
-            ("K_SIZE", k_in),
-            ("N_SIZE", total_n),
-        ]
+    kernel = _hoisted_8bit_qmv_kernel(n_sizes)
+    template = [
+        ("T", x.dtype),
+        ("VERIFY_T", verify_t),
+        ("K_SIZE", k_in),
+        ("N_SIZE", total_n),
+        ("GS", gs0),
+    ]
 
     inputs = [mx.contiguous(x)]
     for _, _, _, _, weight, scales, biases in specs:
@@ -323,6 +302,30 @@ def qmv_fused(
         offset += n_size
         split_indices.append(offset)
     return tuple(mx.split(out, split_indices, axis=-1))
+
+
+def quantized_head_logits(
+    head: Any, hidden: mx.array, *, min_out_rows: int = MIN_QMV_OUT_ROWS
+) -> mx.array:
+    """Project ``hidden`` through an LM head / tied embedding, padding ``T in (2, 3)`` to 4.
+
+    MLX 0.33.0's ``quantized_matmul`` dispatches ``M < 4`` to repeated ``qmv`` (1.8x-2.8x
+    slower on wide vocab heads) and switches to ``affine_qmv_mma`` at ``M >= 4``.
+    Zero-padding ``T in (2, 3)`` to 4 and slicing ``[:, :T, :]`` hits ``affine_qmv_mma``
+    without custom Metal kernels.
+    """
+    project = head.as_linear if isinstance(head, nn.QuantizedEmbedding) else head
+    if (
+        isinstance(head, (nn.QuantizedLinear, nn.QuantizedEmbedding))
+        and hidden.ndim == 3
+        and int(hidden.shape[0]) == 1
+        and int(hidden.shape[1]) in (2, 3)
+        and int(head.weight.shape[0]) >= min_out_rows
+    ):
+        t = int(hidden.shape[1])
+        pad = mx.zeros((1, 4 - t, int(hidden.shape[2])), dtype=hidden.dtype)
+        return project(mx.concatenate([hidden, pad], axis=1))[:, :t, :]
+    return project(hidden)
 
 
 def _parse_8bit_qmv_override(*env_names: str) -> Optional[bool]:
@@ -650,5 +653,6 @@ __all__ = [
     "native_8bit_qmv_beats_hoisted_for_t",
     "qmv_fused",
     "qmv_multi",
+    "quantized_head_logits",
     "verified_one_expert_view",
 ]

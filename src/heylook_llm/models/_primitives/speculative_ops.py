@@ -19,8 +19,9 @@ from .caches import (
     iter_leaf_caches,
     start_speculative_cache,
 )
+from .kernels.linear_kernels import quantized_head_logits
 from .protocol import LanguageModelOutput
-from .verify_linear import decode_quantized_argmax, target_verify_linear
+from .verify_linear import supports_quantization, target_verify_linear
 
 DECODE_BLOCK_SIZE = 8
 
@@ -408,14 +409,18 @@ def mtp_verify_target(
             result.target_tokens = sampler(verify_out.logits)
         elif sample_target_tokens:
             head = getattr(lm, "lm_head", None)
-            tokens = None
-            if head is not None and not hasattr(lm, "logits_from_hidden"):
-                tokens = decode_quantized_argmax(head, result.hidden)
-            result.target_tokens = (
-                sampler(mtp_logits_from_hidden(lm, result.hidden))
-                if tokens is None
-                else tokens
-            )
+            if (
+                head is not None
+                and not hasattr(lm, "logits_from_hidden")
+                and supports_quantization(head)
+            ):
+                result.target_tokens = mx.argmax(
+                    quantized_head_logits(head, result.hidden), axis=-1
+                ).astype(mx.int32)
+            else:
+                result.target_tokens = sampler(
+                    mtp_logits_from_hidden(lm, result.hidden)
+                )
         return result
     except BaseException:
         if result is not None:

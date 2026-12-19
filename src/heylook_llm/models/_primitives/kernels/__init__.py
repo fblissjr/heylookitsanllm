@@ -36,6 +36,7 @@ from .linear_kernels import (
     native_8bit_qmv_beats_hoisted_for_t,
     qmv_fused,
     qmv_multi,
+    quantized_head_logits,
     verified_one_expert_view,
 )
 from .moe_kernels import (
@@ -76,6 +77,7 @@ __all__ = [
     "native_8bit_qmv_beats_hoisted_for_t",
     "qmv_fused",
     "qmv_multi",
+    "quantized_head_logits",
     "qwen4_dense_sdpa_exact_rows",
     "qwen4_hc_exact_rows",
     "qwen4_hc_fused_exact_rows",

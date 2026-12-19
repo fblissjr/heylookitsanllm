@@ -7,17 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 
-def _mlx_available() -> bool:
-    try:
-        import mlx.core as mx
+@pytest.fixture(autouse=True)
+def _require_mlx_metal() -> None:
+    from helpers.metal import require_metal
 
-        mx.eval(mx.zeros((1,)))
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _mlx_available(), reason="MLX Metal device unavailable")
+    require_metal("MLX Metal device unavailable")
 
 
 def _tiny_qwen4_text_config():

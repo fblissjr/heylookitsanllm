@@ -244,3 +244,45 @@ def test_append_jsonl_tolerates_failure(tmp_path: Path, monkeypatch: pytest.Monk
     # Must not raise
     manager.register_model_load(
         ModelMetadata("m", "/p", 0, "a", "none", 0, 0), load_duration_ms=1.0)
+
+
+def test_prefix_cache_telemetry_reads_prefix_cache_store_directly(
+    mm: MemoryManager, mock_mlx
+):
+    import sys
+    from unittest.mock import patch
+
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, _CacheEntry
+
+    mock_mlx["mlx.core"].get_active_memory.return_value = 0
+    store = PrefixCacheStore(max_entries=4, memory_max_bytes=16 * 1024 * 1024)
+    nbytes = 2 * 1024 * 1024
+    entry = _CacheEntry(
+        extra_hash=0,
+        token_ids=(1, 2, 3),
+        layers=[],
+        min_match_len=0,
+        nbytes=nbytes,
+    )
+    store._entries[(0, (1, 2, 3))] = entry
+    store._total_bytes = nbytes
+
+    with patch.dict(sys.modules, {"mlx.utils": MagicMock()}):
+        from heylook_llm.providers.mlx_provider import MLXProvider
+
+        provider = MLXProvider(
+            model_id="test-model",
+            config={"model_path": "/fake/model", "vision": False},
+            verbose=False,
+        )
+    provider._apc = store
+    mm.router.get_loaded_models.return_value = {"m1": provider}
+
+    snap = store.stats_snapshot()
+    assert snap["entries"] == 1
+    assert snap["total_bytes"] == nbytes
+    assert mm._prompt_cache_stats() == {"total_bytes": nbytes}
+
+    metrics = provider.get_metrics()
+    assert metrics.prefix_cache_entries == 1
+    assert metrics.prefix_cache_mb == round(nbytes / (1024 * 1024), 1)

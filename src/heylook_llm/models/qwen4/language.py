@@ -45,6 +45,7 @@ from .._primitives.kernels.hc_verify import (
     qwen4_hc_split_gates,
     qwen4_qsa_attentions,
 )
+from .._primitives.kernels.linear_kernels import quantized_head_logits
 from .._primitives.kernels.moe_kernels import (
     bind_native_qwen4_moe_fused,
     run_fused_qwen4_moe,
@@ -1744,11 +1745,12 @@ class Qwen4LanguageModel(nn.Module):
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
         h = self._mtp_logits_hidden(hidden)
-        if not self.args.tie_word_embeddings:
-            out = target_verify_quantized_argmax(self.lm_head, h)
-            if out is not None:
-                return out
-        return mx.argmax(self.speculative_logits_from_hidden(h), axis=-1)
+        head = (
+            self.model.embed_tokens
+            if self.args.tie_word_embeddings
+            else self.lm_head
+        )
+        return mx.argmax(quantized_head_logits(head, h), axis=-1).astype(mx.int32)
 
     def speculative_draft_hidden(self, hidden: mx.array) -> mx.array:
         expected = self.args.hc_count * self.args.hidden_size
@@ -1784,12 +1786,14 @@ class Qwen4LanguageModel(nn.Module):
             token_mask = pad_verify_token_mask(token_mask, self.lm_head.weight.shape[0])
         output = self(inputs, cache=cache, return_hidden=True, skip_logits=True, **kwargs)
         hidden = self._mtp_logits_hidden(output.hidden_states[-1])
+        if token_mask is None:
+            return mx.argmax(quantized_head_logits(self.lm_head, hidden), axis=-1).astype(
+                mx.int32
+            )
         sampled = target_verify_quantized_argmax(self.lm_head, hidden, token_mask=token_mask)
         if sampled is not None:
             return sampled
-        if token_mask is not None:
-            raise RuntimeError("masked fused greedy decode became unsupported")
-        return mx.argmax(self.speculative_logits_from_hidden(hidden), axis=-1)
+        raise RuntimeError("masked fused greedy decode became unsupported")
 
     def _verify_position_ids(self, inputs: mx.array, cache: Any) -> mx.array:
         batch, length = inputs.shape

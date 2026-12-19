@@ -1683,6 +1683,19 @@ def decode_quantized_argmax(
 ) -> Optional[mx.array]:
     if not supports_quantization(linear):
         return None
+    if token_mask is None:
+        if (
+            x.ndim == 3
+            and int(x.shape[0]) == 1
+            and int(x.shape[1]) in (2, 3)
+            and int(linear.weight.shape[0]) >= 32768
+        ):
+            t = int(x.shape[1])
+            pad = mx.zeros((1, 4 - t, int(x.shape[2])), dtype=x.dtype)
+            logits = linear(mx.concatenate([x, pad], axis=1))[:, :t, :]
+        else:
+            logits = linear(x)
+        return mx.argmax(logits, axis=-1).astype(mx.int32)
     return target_verify_quantized_argmax(linear, x, token_mask=token_mask)
 
 

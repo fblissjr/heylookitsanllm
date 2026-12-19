@@ -2928,11 +2928,15 @@ class MLXProvider(BaseProvider):
             context_capacity = self._get_context_capacity() or None
             prefix_cache_mb: Optional[float] = None
             prefix_cache_entries: Optional[int] = None
-            b1_cache = getattr(self._apc, "_heylook_b1_cache", None) if self._apc is not None else None
+            b1_cache = None
+            if self._apc is not None:
+                b1_cache = getattr(self._apc, "_heylook_b1_cache", None) or self._apc
             if b1_cache is not None and callable(getattr(b1_cache, "stats_snapshot", None)):
                 snap = b1_cache.stats_snapshot()
-                prefix_cache_mb = round(snap["total_bytes"] / (1024 * 1024), 1)
-                prefix_cache_entries = int(snap["entries"])
+                if "total_bytes" in snap:
+                    prefix_cache_mb = round(int(snap["total_bytes"]) / (1024 * 1024), 1)
+                if "entries" in snap:
+                    prefix_cache_entries = int(snap["entries"])
             vision_cache_mb: Optional[float] = None
             vision_cache_entries: Optional[int] = None
             vision_strategy = self._strategies.get("vision") if hasattr(self, "_strategies") else None

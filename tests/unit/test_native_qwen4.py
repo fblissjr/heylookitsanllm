@@ -570,3 +570,54 @@ def test_native_qwen4_moe_fused_binds_and_matches_unfused() -> None:
         np.max(np.abs(np.array(fused.astype(mx.float32)) - np.array(unfused.astype(mx.float32))))
     )
     assert diff < 0.25, f"fused vs unfused MoE max_abs={diff}"
+
+
+@pytest.mark.unit
+def test_native_qwen4_unmasked_argmax_and_fused_greedy_bypass_legacy_kernel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mx = _require_metal()
+    from heylook_llm.models.qwen4 import language as q4_lang
+    from heylook_llm.models.registry import load_model_and_processor
+    from heylook_llm.providers.common import mlx_vlm_adapter
+
+    ckpt = tmp_path / "qwen4_argmax_native"
+    cfg = _tiny_qwen4_moe_config_dict(model_type="qwen4_text", include_vision=False, dense=True)
+    cfg["hidden_size"] = 512
+    cfg["intermediate_size"] = 1024
+    cfg["num_attention_heads"] = 8
+    cfg["num_key_value_heads"] = 2
+    cfg["head_dim"] = 64
+    cfg["linear_key_head_dim"] = 64
+    cfg["linear_value_head_dim"] = 64
+    cfg["linear_num_key_heads"] = 2
+    cfg["linear_num_value_heads"] = 4
+    cfg["tie_word_embeddings"] = False
+    _save_synthetic_checkpoint(ckpt, cfg, quantize_mixed=True)
+    monkeypatch.setattr(mlx_vlm_adapter, "load_processor_for_checkpoint", lambda *a, **kw: object())
+
+    model, _ = load_model_and_processor(ckpt)
+    lm = model.language_model
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("target_verify_quantized_argmax must not run when unmasked")
+
+    monkeypatch.setattr(q4_lang, "target_verify_quantized_argmax", _boom)
+
+    h = mx.random.normal((1, 4, lm.args.hidden_size)).astype(mx.bfloat16)
+    got_arg = lm.speculative_argmax_from_hidden(h)
+    ref_arg = mx.argmax(lm.lm_head(h), axis=-1).astype(mx.int32)
+    mx.eval(got_arg, ref_arg)
+    assert got_arg.dtype == mx.int32
+    assert mx.array_equal(got_arg, ref_arg).item()
+
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    c1 = lm.make_cache()
+    c2 = lm.make_cache()
+    got_fg = lm.fused_greedy_decode(ids, cache=c1)
+    out_ref = lm(ids, cache=c2, return_hidden=True, skip_logits=True)
+    h_ref = lm._mtp_logits_hidden(out_ref.hidden_states[-1])
+    ref_fg = mx.argmax(lm.lm_head(h_ref), axis=-1).astype(mx.int32)
+    mx.eval(got_fg, ref_fg)
+    assert got_fg.dtype == mx.int32
+    assert mx.array_equal(got_fg, ref_fg).item()

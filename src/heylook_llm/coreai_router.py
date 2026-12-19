@@ -599,10 +599,11 @@ class CoreAIRouter:
     def cancel_request_sync(self, request_id: str) -> bool:
         """Cancel an in-flight CoreAI request immediately.
 
-        Safe to invoke from an ``AbortEvent`` callback on any thread. Forwards
-        ``DELETE /v1/requests/{id}`` to the worker (best-effort) and shuts down
-        active loopback sockets via ``close_socket_safely`` without mutating
-        ``conn.sock = None`` from another thread.
+        Safe to invoke from an ``AbortEvent`` callback on any thread. Shuts down
+        active loopback sockets via ``close_socket_safely`` first (without
+        mutating ``conn.sock = None`` from another thread) so blocked HTTP
+        responses unwind immediately, then forwards ``DELETE /v1/requests/{id}``
+        to the worker (best-effort).
         """
         if not request_id:
             return False
@@ -614,6 +615,10 @@ class CoreAIRouter:
             conns = list(self._active_conns.pop(request_id, ()))
 
         cancelled = False
+        for conn in conns:
+            cancelled = True
+            close_socket_safely(conn)
+
         with self._lock:
             port = self._port if (self._proc is not None and self._proc.poll() is None) else None
         if port is not None:
@@ -630,10 +635,6 @@ class CoreAIRouter:
                     cancel_conn.close()
             except Exception:
                 pass
-
-        for conn in conns:
-            cancelled = True
-            close_socket_safely(conn)
         return cancelled
 
     def collect_metrics_sync(self) -> dict[str, dict[str, Any]]:

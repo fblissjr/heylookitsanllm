@@ -1,11 +1,36 @@
+from __future__ import annotations
+
 from types import SimpleNamespace
 
-import mlx.core as mx
-import mlx.nn as nn
-from mlx.utils import tree_flatten
 import pytest
 
-from heylook_llm.providers.common import gemma4_runtime, qwen3_5_runtime
+from helpers.metal import require_metal
+
+_METAL_GLOBALS_LOADED = False
+
+
+@pytest.fixture(autouse=True)
+def _load_metal_globals() -> None:
+    global _METAL_GLOBALS_LOADED
+    require_metal("Metal device required")
+    if _METAL_GLOBALS_LOADED:
+        return
+    import mlx.core as _mx
+    import mlx.nn as _nn
+    from mlx.utils import tree_flatten as _tree_flatten
+    from heylook_llm.providers.common import (
+        gemma4_runtime as _gemma4_runtime,
+        qwen3_5_runtime as _qwen3_5_runtime,
+    )
+
+    globals().update(
+        mx=_mx,
+        nn=_nn,
+        tree_flatten=_tree_flatten,
+        gemma4_runtime=_gemma4_runtime,
+        qwen3_5_runtime=_qwen3_5_runtime,
+    )
+    _METAL_GLOBALS_LOADED = True
 
 
 def _clone_module_weights(src: nn.Module, dst: nn.Module) -> None:
@@ -59,7 +84,6 @@ def _tiny_qwen3_5_configs(*, num_layers: int = 4, hidden_size: int = 512, vocab_
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_bind_qwen3_5_verify_parity_both_hoisted_and_native(monkeypatch):
     from mlx_vlm.models.qwen3_5.language import LanguageModel
 
@@ -344,7 +368,6 @@ def test_native_8bit_qmv_for_t_env_overrides(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_qwen4_hc_verify_takes_the_plain_path_only_where_the_row_check_passed(monkeypatch):
     """A stamped module uses the layer's own matmul only for one batch row, at
     a width and in the dtype its check covered, and is bit-identical there to
@@ -459,7 +482,6 @@ def test_qwen4_hc_verify_takes_the_plain_path_only_where_the_row_check_passed(mo
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_qwen4_qsa_trim_preserves_valid_index_blocks(monkeypatch):
     from mlx_vlm.models.qwen4_exp import language as q4
 
@@ -500,7 +522,6 @@ def test_qwen4_qsa_trim_preserves_valid_index_blocks(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_qwen4_qsa_single_rope_matches_upstream_with_single_kernel_launch(monkeypatch):
     from mlx_vlm.models import rope_utils as ru
     from mlx_vlm.models.qwen4_exp import language as q4
@@ -576,7 +597,6 @@ def test_qwen4_qsa_single_rope_matches_upstream_with_single_kernel_launch(monkey
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_qwen4_dense_verify_sdpa_contract(monkeypatch):
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
     from mlx_vlm.models.qwen4_exp import language as q4
@@ -666,7 +686,6 @@ def test_qwen4_dense_verify_sdpa_contract(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_qwen4_ple_fast_path_matches_upstream_and_speculation(monkeypatch):
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen4_exp import language as q4
@@ -941,7 +960,6 @@ def test_qwen4_qsa_short_context_skip_and_mtp_index_share(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 def test_gemma4_one_expert_view_aliases_and_matches_full_tensor(monkeypatch):
     """_verified_one_expert_view aliases index 0 at offset 0 for zero-copy MoE views."""
     import numpy as np
@@ -957,7 +975,6 @@ def test_gemma4_one_expert_view_aliases_and_matches_full_tensor(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal device required")
 @pytest.mark.parametrize("routed_bits", [8, 4], ids=["8bit-routed", "4bit-routed-e4bit"])
 def test_qwen4_fused_moe_decode_and_verify_window_parity_and_bypass(monkeypatch, routed_bits):
     """Fused Qwen4 MoE matches upstream within BF16 rounding, is strictly bit-identical

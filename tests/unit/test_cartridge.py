@@ -212,19 +212,11 @@ def test_template_info_auto_prefers_heylook_override(tmp_path: Path):
     assert hashlib.sha256((tinfo.chat_template or "").encode("utf-8")).hexdigest() == expected
 
 
-def _metal_available() -> bool:
-    try:
-        import mlx.core as mx
-
-        return bool(mx.metal.is_available())
-    except Exception:
-        return False
-
-
-@pytest.mark.skipif(not _metal_available(), reason="Metal device unavailable")
 def test_mlx_trainable_caches_and_sparse_kl_autograd():
     """Verify RMS-normalized residual parameterization and sparse KL gradient flow."""
-    import mlx.core as mx
+    from helpers.metal import require_metal
+
+    mx = require_metal("Metal device unavailable")
     from mlx_vlm.models.cache import ArraysCache, KVCache
 
     kv = KVCache()
@@ -271,11 +263,12 @@ def test_mlx_trainable_caches_and_sparse_kl_autograd():
         assert float(mx.max(mx.abs(g)).item()) > 0.0, f"zero grad for {name}"
 
 
-@pytest.mark.skipif(not _metal_available(), reason="Metal device unavailable")
 def test_cartridge_rejects_qsa_kv_subclass_and_non_2_slot_arrays_cache():
     """Cartridge cache inspection must fail closed on QSAKVCache (KVCache subclass)
     and multi-slot ArraysCache (e.g. Qwen4's 4-slot PLE layer)."""
-    import mlx.core as mx
+    from helpers.metal import require_metal
+
+    mx = require_metal("Metal device unavailable")
     from mlx_vlm.models.cache import ArraysCache, KVCache
     from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 

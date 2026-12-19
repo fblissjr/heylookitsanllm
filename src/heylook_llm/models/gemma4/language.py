@@ -139,11 +139,8 @@ class Gemma4MLP(nn.Module):
                 self.up_proj.weight.shape[0]
             )
             if total_n >= MIN_QMV_OUT_ROWS:
-                use_hoisted = bits == 4 or (
-                    bits == 8
-                    and not native_8bit_qmv_beats_hoisted_for_t(
-                        self.gate_proj, seq_len
-                    )
+                use_hoisted = bits == 8 and not native_8bit_qmv_beats_hoisted_for_t(
+                    self.gate_proj, seq_len
                 )
                 if use_hoisted:
                     fused_qmv = qmv_fused(
@@ -985,8 +982,8 @@ class Gemma4LanguageModel(nn.Module):
             embed, nn.QuantizedEmbedding
         ):
             bits = getattr(embed, "bits", None)
-            use_hoisted = bits == 4 or (
-                bits == 8 and not native_8bit_qmv_beats_hoisted_for_t(embed, seq_len)
+            use_hoisted = bits == 8 and not native_8bit_qmv_beats_hoisted_for_t(
+                embed, seq_len
             )
             if use_hoisted:
                 logits = qmv_multi(embed, hidden, min_out_rows=MIN_QMV_OUT_ROWS)

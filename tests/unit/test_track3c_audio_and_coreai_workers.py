@@ -122,9 +122,10 @@ def test_coreai_cancel_during_blocked_http_raises_499_not_attribute_error():
         server.settimeout(3.0)
         try:
             conn, _ = server.accept()
-            accepted.set()
+            conn.settimeout(3.0)
             try:
                 conn.recv(4096)
+                accepted.set()
                 stop_srv.wait(timeout=5.0)
             finally:
                 conn.close()
@@ -160,6 +161,84 @@ def test_coreai_cancel_during_blocked_http_raises_499_not_attribute_error():
     stop_srv.set()
     t_srv.join(timeout=2.0)
 
+    assert len(errors) == 1
+    assert isinstance(errors[0], AudioWorkerError)
+    assert errors[0].status_code == 499
+
+
+def test_coreai_cancel_unwinds_blocked_socket_before_delete_returns():
+    from types import SimpleNamespace
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    server.listen(4)
+
+    post_received = threading.Event()
+    req_unwound = threading.Event()
+    stop_srv = threading.Event()
+    result: dict[str, bool] = {"unwound_before_delete_reply": False}
+
+    def _serve():
+        server.settimeout(3.0)
+        conns = []
+        try:
+            for _ in range(2):
+                conn, _ = server.accept()
+                conn.settimeout(3.0)
+                conns.append(conn)
+                data = conn.recv(4096)
+                if data.startswith(b"POST "):
+                    post_received.set()
+                elif data.startswith(b"DELETE "):
+                    result["unwound_before_delete_reply"] = req_unwound.wait(timeout=0.5)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    )
+            stop_srv.wait(timeout=2.0)
+        except OSError:
+            pass
+        finally:
+            for conn in conns:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            server.close()
+
+    t_srv = threading.Thread(target=_serve, daemon=True)
+    t_srv.start()
+
+    router = CoreAIRouter()
+    router._port = port
+    router._proc = SimpleNamespace(poll=lambda: None)
+    errors = []
+
+    def _call():
+        try:
+            router._http_json(
+                "POST",
+                f"http://127.0.0.1:{port}/v1/embeddings",
+                {"input": ["hi"]},
+                timeout_s=10.0,
+                request_id="req-coreai-order",
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            req_unwound.set()
+
+    t_req = threading.Thread(target=_call)
+    t_req.start()
+    assert post_received.wait(timeout=2.0)
+
+    assert router.cancel_request_sync("req-coreai-order") is True
+    t_req.join(timeout=2.0)
+    stop_srv.set()
+    t_srv.join(timeout=2.0)
+
+    assert result["unwound_before_delete_reply"] is True
     assert len(errors) == 1
     assert isinstance(errors[0], AudioWorkerError)
     assert errors[0].status_code == 499

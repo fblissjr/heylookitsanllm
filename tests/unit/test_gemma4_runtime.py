@@ -94,7 +94,16 @@ class TestOwnedGemma4Runtime:
 
         ref_lin = mx.concatenate([lin(x[:, t : t + 1, :]) for t in range(5)], axis=1)
         got_lin = gemma4_qmv_multi(lin, x, min_out_rows=64)
-        mx.eval(ref_lin, got_lin)
+        mx.eval(ref_lin)
+        if bits == 4:
+            # 4-bit layers stand down from legacy split-K QMV onto native mx.quantized_matmul.
+            assert got_lin is None
+            assert gemma4_qmv_multi(emb, x, min_out_rows=64) is None
+            from heylook_llm.providers.common.gemma4_runtime import gemma4_qmv_fused
+
+            assert gemma4_qmv_fused((lin, lin), x, min_out_rows=64) is None
+            return
+        mx.eval(got_lin)
         assert got_lin is not None and mx.array_equal(got_lin, ref_lin).item()
 
         ref_emb = mx.concatenate(

@@ -361,14 +361,15 @@ class MemoryManager:
         return record
 
     def _prompt_cache_stats(self) -> dict:
-        """Bytes held by the loaded models' prefix caches (MLX: mlx-vlm's
-        APC resident bytes per model, vlm_engine)."""
+        """Bytes held by the loaded models' prefix caches (PrefixCacheStore total_bytes per model)."""
         total = 0
         try:
             for provider in (self.router.get_loaded_models() if self.router else {}).values():
                 apc = getattr(provider, "_apc", None)
                 if apc is not None:
-                    total += int(apc.stats_snapshot().get("resident_bytes", 0) or 0)
+                    cache = getattr(apc, "_heylook_b1_cache", None) or apc
+                    snap = cache.stats_snapshot()
+                    total += int(snap.get("total_bytes", snap.get("resident_bytes", 0)) or 0)
         except Exception:
             return {"total_bytes": 0}
         return {"total_bytes": total}

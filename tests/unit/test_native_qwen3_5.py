@@ -8,41 +8,71 @@ from typing import Any
 
 import pytest
 
-mx = pytest.importorskip("mlx.core")
-nn = pytest.importorskip("mlx.nn")
-
-from heylook_llm.models._primitives.caches import (
-    ArraysCache,
-    KVCache,
-    rollback_speculative_cache,
-    start_speculative_cache,
-)
-from heylook_llm.models._primitives.gated_delta import (
-    ENV_GDN_FUSED_CONV,
-    gdn_fused_conv_enabled,
-    run_fused_gdn_conv1d_silu,
-)
-from heylook_llm.models.qwen3_5 import (
-    Qwen3_5GatedDeltaNet,
-    Qwen3_5LanguageModel,
-    Qwen3_5MTPConfig,
-    Qwen3_5MTPDraftModel,
-    Qwen3_5ModelConfig,
-    Qwen3_5ModelWrapper,
-    Qwen3_5TextConfig,
-    Qwen3_5VisionConfig,
-    has_bundled_qwen3_5_mtp,
-    load_bundled_qwen3_5_mtp,
-)
+from helpers.metal import require_metal
 from heylook_llm.models.registry import (
     NATIVE_DRAFTER_KIND_BY_MODEL_TYPE,
     resolve_loader_backend,
 )
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(not mx.metal.is_available(), reason="Metal required"),
-]
+pytestmark = [pytest.mark.unit]
+
+_METAL_GLOBALS_LOADED = False
+
+
+@pytest.fixture(autouse=True)
+def _load_metal_globals() -> None:
+    global _METAL_GLOBALS_LOADED
+    require_metal("Metal required")
+    if _METAL_GLOBALS_LOADED:
+        return
+    import mlx.core as _mx
+    import mlx.nn as _nn
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache as _ArraysCache,
+        KVCache as _KVCache,
+        rollback_speculative_cache as _rollback_speculative_cache,
+        start_speculative_cache as _start_speculative_cache,
+    )
+    from heylook_llm.models._primitives.gated_delta import (
+        ENV_GDN_FUSED_CONV as _ENV_GDN_FUSED_CONV,
+        gdn_fused_conv_enabled as _gdn_fused_conv_enabled,
+        run_fused_gdn_conv1d_silu as _run_fused_gdn_conv1d_silu,
+    )
+    from heylook_llm.models.qwen3_5 import (
+        Qwen3_5GatedDeltaNet as _Qwen3_5GatedDeltaNet,
+        Qwen3_5LanguageModel as _Qwen3_5LanguageModel,
+        Qwen3_5MTPConfig as _Qwen3_5MTPConfig,
+        Qwen3_5MTPDraftModel as _Qwen3_5MTPDraftModel,
+        Qwen3_5ModelConfig as _Qwen3_5ModelConfig,
+        Qwen3_5ModelWrapper as _Qwen3_5ModelWrapper,
+        Qwen3_5TextConfig as _Qwen3_5TextConfig,
+        Qwen3_5VisionConfig as _Qwen3_5VisionConfig,
+        has_bundled_qwen3_5_mtp as _has_bundled_qwen3_5_mtp,
+        load_bundled_qwen3_5_mtp as _load_bundled_qwen3_5_mtp,
+    )
+
+    globals().update(
+        mx=_mx,
+        nn=_nn,
+        ArraysCache=_ArraysCache,
+        KVCache=_KVCache,
+        rollback_speculative_cache=_rollback_speculative_cache,
+        start_speculative_cache=_start_speculative_cache,
+        ENV_GDN_FUSED_CONV=_ENV_GDN_FUSED_CONV,
+        gdn_fused_conv_enabled=_gdn_fused_conv_enabled,
+        run_fused_gdn_conv1d_silu=_run_fused_gdn_conv1d_silu,
+        Qwen3_5GatedDeltaNet=_Qwen3_5GatedDeltaNet,
+        Qwen3_5LanguageModel=_Qwen3_5LanguageModel,
+        Qwen3_5MTPConfig=_Qwen3_5MTPConfig,
+        Qwen3_5MTPDraftModel=_Qwen3_5MTPDraftModel,
+        Qwen3_5ModelConfig=_Qwen3_5ModelConfig,
+        Qwen3_5ModelWrapper=_Qwen3_5ModelWrapper,
+        Qwen3_5TextConfig=_Qwen3_5TextConfig,
+        Qwen3_5VisionConfig=_Qwen3_5VisionConfig,
+        has_bundled_qwen3_5_mtp=_has_bundled_qwen3_5_mtp,
+        load_bundled_qwen3_5_mtp=_load_bundled_qwen3_5_mtp,
+    )
+    _METAL_GLOBALS_LOADED = True
 
 
 def _dense_text_cfg(**overrides: Any) -> Qwen3_5TextConfig:
@@ -158,11 +188,12 @@ def test_registry_routes_qwen3_5_and_mtp_natively(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
 @pytest.mark.parametrize("seq_len", [1, 4, 8])
 def test_fused_gdn_conv1d_silu_parity_and_offswitch(
-    monkeypatch, dtype: mx.Dtype, seq_len: int
+    monkeypatch, dtype_name: str, seq_len: int
 ) -> None:
+    dtype = getattr(mx, dtype_name)
     mx.random.seed(11 + seq_len)
     k_size = 4
     channels = 384
@@ -772,4 +803,43 @@ def test_fused_quantized_linears_project_raw_and_adaptive_qmv_dispatch() -> None
     assert native_8bit_qmv_beats_hoisted_for_t(fused4, verify_t=4) is False
     res8 = native_8bit_qmv_beats_hoisted_for_t(fused8, verify_t=4)
     assert isinstance(res8, bool)
+
+
+def test_4bit_skips_hoisted_qmv_and_unmasked_argmax_uses_native(monkeypatch) -> None:
+    from heylook_llm.models._primitives import verify_linear
+    from heylook_llm.models._primitives.kernels import quantized_head_logits
+    from heylook_llm.models.qwen3_5.language import _should_use_hoisted_qmv
+
+    mx.random.seed(101)
+    lin4 = nn.QuantizedLinear.from_linear(
+        nn.Linear(512, 512, bias=False), group_size=64, bits=4
+    )
+    lin8 = nn.QuantizedLinear.from_linear(
+        nn.Linear(512, 512, bias=False), group_size=64, bits=8
+    )
+    mx.eval(lin4.parameters(), lin8.parameters())
+
+    assert _should_use_hoisted_qmv(lin4, 4) is False
+    assert _should_use_hoisted_qmv(lin4, 8) is False
+
+    def _boom(*_a, **_kw):
+        raise AssertionError("legacy quantized argmax kernel must not run when unmasked")
+
+    monkeypatch.setattr(verify_linear, "target_verify_quantized_argmax", _boom)
+    x = mx.random.normal((1, 5, 512), dtype=mx.bfloat16)
+    for head in (lin4, lin8):
+        got = verify_linear.decode_quantized_argmax(head, x, token_mask=None)
+        ref = mx.argmax(head(x), axis=-1).astype(mx.int32)
+        mx.eval(got, ref)
+        assert got.dtype == mx.int32
+        assert mx.array_equal(got, ref).item()
+        for t in (2, 3):
+            xt = mx.random.normal((1, t, 512), dtype=mx.bfloat16)
+            got_pad = quantized_head_logits(head, xt, min_out_rows=64)
+            ref_pad = head(xt)
+            mx.eval(got_pad, ref_pad)
+            assert got_pad.shape == (1, t, 512)
+            assert mx.array_equal(
+                mx.argmax(got_pad, axis=-1), mx.argmax(ref_pad, axis=-1)
+            ).item()
 

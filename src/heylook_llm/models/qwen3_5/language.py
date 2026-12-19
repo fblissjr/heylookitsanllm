@@ -83,10 +83,7 @@ def _project_logits(
 
 
 def _should_use_hoisted_qmv(mod: Any, seq_len: int) -> bool:
-    bits = getattr(mod, "bits", None)
-    if bits == 4:
-        return True
-    if bits == 8:
+    if getattr(mod, "bits", None) == 8:
         return not native_8bit_qmv_beats_hoisted_for_t(mod, seq_len)
     return False
 
