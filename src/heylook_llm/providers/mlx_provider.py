@@ -1700,8 +1700,22 @@ class MLXProvider(BaseProvider):
             and isinstance(getattr(lm, "lm_head", None), FP32OutputProjection)
         ):
             active_kernels.append("bf16_fp32_logits")
-        if _sdpa_win and any(getattr(l, "is_sliding", False) for l in layers):
+        if (
+            _sdpa_win
+            and (
+                bool(getattr(lm, "_heylook_uses_sdpa_window_size", False))
+                or any(
+                    int(getattr(getattr(l, "self_attn", None), "_heylook_sdpa_window_size", 0) or 0) > 0
+                    for l in layers
+                )
+            )
+        ):
             active_kernels.append("sdpa_window_size")
+        extra_kernels_fn = getattr(lm, "observed_kernels", None)
+        if callable(extra_kernels_fn):
+            for tag in extra_kernels_fn() or ():
+                if tag and tag not in active_kernels:
+                    active_kernels.append(str(tag))
         decoding["kernels"] = Fact(
             value=active_kernels,
             provenance="observed",
@@ -2473,6 +2487,7 @@ class MLXProvider(BaseProvider):
         if not tools:
             return None
         from ..tool_calling import (
+            AtemToolStreamFilter,
             Qwen4ToolStreamFilter,
             ToolCallStreamFilter,
             infer_tool_parser_name,
@@ -2485,6 +2500,8 @@ class MLXProvider(BaseProvider):
             return None
         if parser_name == "qwen4":
             return Qwen4ToolStreamFilter(tools)
+        if parser_name == "atem":
+            return AtemToolStreamFilter(tools)
         tool_module = mlx_vlm_adapter.load_tool_module(parser_name)
         if tool_module is None:
             return None

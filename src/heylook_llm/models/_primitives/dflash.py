@@ -21,6 +21,7 @@ from .caches import (
     make_buffered_rotating_kv_cache,
     make_kv_cache,
 )
+from .kernels.linear_kernels import FusedQuantizedLinears, fuse_quantized_linears
 from .moe import swiglu
 from .protocol import BaseModelConfig, config_kwargs
 from .rope import initialize_rope
@@ -282,7 +283,9 @@ class DFlash2Config(DFlashConfig):
             if flat.get("is_causal"):
                 flat["runtime_block_size"] = min(4, max(2, trained))
             else:
-                flat["runtime_block_size"] = min(5, max(2, trained))
+                # Non-causal DFlash2 (e.g. Muse-Glimmer 1.5) stays bandwidth-bound
+                # through T=8 on MLX quantized matmul before stepping down at T>8.
+                flat["runtime_block_size"] = min(8, max(2, trained))
         return cls(**config_kwargs(cls, flat))
 
     from_hf_dict = from_dict
@@ -327,6 +330,16 @@ class DFlashAttention(nn.Module):
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, dim, bias=False)
         self.q_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self._fused_qkv: Optional[FusedQuantizedLinears] = None
+
+    def try_fuse_qkv(self) -> bool:
+        if not (hasattr(self, "q_proj") and hasattr(self, "k_proj") and hasattr(self, "v_proj")):
+            return False
+        fused = fuse_quantized_linears(
+            (self.q_proj, self.k_proj, self.v_proj), rebind_slices=True
+        )
+        self._fused_qkv = fused
+        return fused is not None
 
     def _project_kv(self, x: mx.array) -> tuple[mx.array, mx.array]:
         return self.k_proj(x), self.v_proj(x)
@@ -344,7 +357,7 @@ class DFlashAttention(nn.Module):
         if self.is_sliding:
             if self.sliding_window is None:
                 raise ValueError("sliding_window is required for sliding layers.")
-            keep_ctx = self.sliding_window - 1
+            keep_ctx = self.sliding_window - 1 if self.is_causal else self.sliding_window
             if ctx_len > keep_ctx:
                 skip = ctx_len - keep_ctx
                 x_ctx = x_ctx[:, skip:]
@@ -353,11 +366,14 @@ class DFlashAttention(nn.Module):
                 ctx_len = x_ctx.shape[1]
                 cache.offset += skip
 
-        queries = self.q_proj(x)
+        if self._fused_qkv is not None:
+            queries, prop_k, prop_v = self._fused_qkv.project(x)
+        else:
+            queries = self.q_proj(x)
+            prop_k, prop_v = self._project_kv(x)
         ctx_k, ctx_v = (
             self._project_kv(x_ctx) if projected_context is None else projected_context
         )
-        prop_k, prop_v = self._project_kv(x)
         queries = self.q_norm(queries.reshape(b, seq_len, self.n_heads, -1)).transpose(
             0, 2, 1, 3
         )
@@ -376,15 +392,24 @@ class DFlashAttention(nn.Module):
         keys, values = cache.update_and_fetch(ctx_k, ctx_v)
         keys = mx.concatenate([keys, prop_k], axis=2)
         values = mx.concatenate([values, prop_v], axis=2)
-        mask = (
-            create_causal_mask(
+        if self.is_causal:
+            mask: Any = create_causal_mask(
                 seq_len,
                 offset=keys.shape[2] - seq_len,
                 window_size=self.sliding_window,
             )
-            if self.is_causal
-            else None
-        )
+        elif (
+            self.is_sliding
+            and self.sliding_window is not None
+            and int(keys.shape[2]) > int(self.sliding_window) + 1
+        ):
+            total_k = int(keys.shape[2])
+            q_start = total_k - seq_len
+            q_pos = mx.arange(q_start, total_k)[:, None]
+            k_pos = mx.arange(0, total_k)[None, :]
+            mask = mx.abs(q_pos - k_pos) <= int(self.sliding_window)
+        else:
+            mask = None
         out = mx.fast.scaled_dot_product_attention(
             queries,
             keys,
@@ -402,8 +427,19 @@ class DFlashMLP(nn.Module):
         self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
         self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self._fused_gate_up: Optional[FusedQuantizedLinears] = None
+
+    def try_fuse_gate_up(self) -> bool:
+        fused = fuse_quantized_linears(
+            (self.gate_proj, self.up_proj), rebind_slices=True
+        )
+        self._fused_gate_up = fused
+        return fused is not None
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._fused_gate_up is not None:
+            gate, up = self._fused_gate_up.project(x)
+            return self.down_proj(swiglu(gate, up))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -452,8 +488,42 @@ class DFlashDraftModel(nn.Module):
         self.lm_head: Any = None
         self.argmax_from_hidden: Any = None
         self._fused_context_kv_weight: Optional[mx.array] = None
+        self._fused_context_kv: Optional[FusedQuantizedLinears] = None
         self.accept_lens: list[int] = []
         self.draft_lens: list[int] = []
+
+    def bind_runtime_optimizations(self) -> bool:
+        bound = False
+        for layer in self.layers:
+            if hasattr(layer.self_attn, "try_fuse_qkv") and layer.self_attn.try_fuse_qkv():
+                bound = True
+            if hasattr(layer.mlp, "try_fuse_gate_up") and layer.mlp.try_fuse_gate_up():
+                bound = True
+        if all(
+            not getattr(layer.self_attn, "use_k_eq_v", False)
+            and hasattr(layer.self_attn, "k_proj")
+            and hasattr(layer.self_attn, "v_proj")
+            for layer in self.layers
+        ):
+            projs = [
+                proj
+                for layer in self.layers
+                for proj in (layer.self_attn.k_proj, layer.self_attn.v_proj)
+            ]
+            fused_q = fuse_quantized_linears(projs, rebind_slices=False)
+            if fused_q is not None:
+                self._fused_context_kv = fused_q
+                self._fused_context_kv_weight = None
+                bound = True
+            elif projs and all(isinstance(p, nn.Linear) for p in projs):
+                fused = mx.concatenate([p.weight for p in projs], axis=0)
+                mx.eval(fused)
+                self._fused_context_kv_weight = fused
+                self._fused_context_kv = None
+                bound = True
+        if bound:
+            mx.clear_cache()
+        return bound
 
     def bind(self, target_model: Any) -> "DFlashDraftModel":
         if self.embed_tokens is None:
@@ -498,10 +568,13 @@ class DFlashDraftModel(nn.Module):
             if lt == "sliding_attention":
                 if self.config.sliding_window is None:
                     raise ValueError("sliding_window required for sliding layers.")
+                cap = (
+                    self.config.sliding_window - 1
+                    if bool(getattr(self.config, "is_causal", False))
+                    else self.config.sliding_window
+                )
                 caches.append(
-                    make_buffered_rotating_kv_cache(
-                        max_size=self.config.sliding_window - 1, buffer_size=64
-                    )
+                    make_buffered_rotating_kv_cache(max_size=int(cap), buffer_size=64)
                 )
             else:
                 caches.append(make_kv_cache())
@@ -520,6 +593,9 @@ class DFlashDraftModel(nn.Module):
             for layer in self.layers
         ):
             return None
+        if self._fused_context_kv is not None:
+            chunks = self._fused_context_kv.project(hidden)
+            return list(zip(chunks[::2], chunks[1::2]))
         projections = [
             proj
             for layer in self.layers

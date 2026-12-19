@@ -10,6 +10,7 @@ delegates to ``llama-server``'s native ``--jinja`` autoparser.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -1122,3 +1123,132 @@ class Qwen4ToolStreamFilter:
         text, calls = self._consume(self._scanner.finish())
         self._held_space = []
         return text, calls
+
+
+# ── ATEM XML tool-call parser (schema-aware, zero-MLX) ──────────────────────
+# Matches Muse-Glimmer's format:
+#   <atem:function_calls>
+#   <atem:invoke name="tool_name">
+#   <atem:parameter name="param_name">value</atem:parameter>
+#   </atem:invoke>
+#   </atem:function_calls>
+
+_ATEM_OPEN = "<atem:function_calls>"
+_ATEM_CLOSE = "</atem:function_calls>"
+_ATEM_INVOKE_RE = re.compile(
+    r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>',
+    re.DOTALL,
+)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>',
+    re.DOTALL,
+)
+
+
+def _atem_parse_param_value(
+    raw_value: str,
+    param_schema: Optional[dict[str, Any]],
+    root_schema: Optional[dict[str, Any]],
+) -> Any:
+    allowed = (
+        _qwen4_schema_types(param_schema, root_schema)
+        if param_schema is not None
+        else None
+    )
+    if allowed == _QWEN4_STRING_ONLY:
+        return raw_value
+    stripped = raw_value.strip()
+    if not stripped:
+        return raw_value
+    try:
+        parsed = json.loads(stripped, parse_constant=_parse_finite_float)
+    except (ValueError, json.JSONDecodeError):
+        return raw_value
+    if (
+        param_schema is not None
+        and root_schema is not None
+        and not _qwen4_matches_schema(parsed, param_schema, root_schema)
+    ):
+        return raw_value
+    return parsed
+
+
+def parse_atem_tool_calls(
+    text: str, tools: Optional[Sequence[dict[str, Any]]] = None
+) -> tuple[list[dict[str, Any]], str]:
+    """Extract ATEM tool calls while honoring JSON Schema parameter types."""
+    calls: list[dict[str, Any]] = []
+    block_start = text.find(_ATEM_OPEN)
+    if block_start < 0:
+        return calls, text
+    block_end = text.find(_ATEM_CLOSE, block_start + len(_ATEM_OPEN))
+    if block_end < 0:
+        return calls, text
+
+    inner = text[block_start + len(_ATEM_OPEN) : block_end]
+    for inv_match in _ATEM_INVOKE_RE.finditer(inner):
+        name = html.unescape(inv_match.group(1)).strip()
+        body = inv_match.group(2)
+        if not name:
+            continue
+        function = _qwen4_find_function(name, tools)
+        root_schema = (
+            function.get("parameters")
+            if isinstance(function, dict) and isinstance(function.get("parameters"), dict)
+            else None
+        )
+        properties = (
+            root_schema.get("properties")
+            if isinstance(root_schema, dict) and isinstance(root_schema.get("properties"), dict)
+            else {}
+        )
+        arguments: dict[str, Any] = {}
+        for p_match in _ATEM_PARAM_RE.finditer(body):
+            key = html.unescape(p_match.group(1))
+            val = p_match.group(2)
+            # Strip at most one leading/trailing formatting newline added around XML bodies
+            if val.startswith("\r\n"):
+                val = val[2:]
+            elif val.startswith("\n"):
+                val = val[1:]
+            if val.endswith("\r\n"):
+                val = val[:-2]
+            elif val.endswith("\n"):
+                val = val[:-1]
+            p_schema = properties.get(key) if isinstance(properties.get(key), dict) else None
+            arguments[key] = _atem_parse_param_value(val, p_schema, root_schema)
+        calls.append({"name": name, "arguments": arguments})
+
+    if not calls:
+        return [], text
+    remaining = text[:block_start] + text[block_end + len(_ATEM_CLOSE) :]
+    return calls, remaining
+
+
+class AtemToolStreamFilter(ToolCallStreamFilter):
+    """Streaming schema-aware filter for Muse-Glimmer ATEM tool calls."""
+
+    def __init__(self, tools: Optional[Sequence[dict[str, Any]]] = None) -> None:
+        self._tools = list(tools or ())
+        self._call_index = 0
+
+        def _extract(span: str) -> tuple[list[dict[str, Any]], str]:
+            raw_calls, remaining = parse_atem_tool_calls(span, self._tools)
+            formatted: list[dict[str, Any]] = []
+            for call in raw_calls:
+                idx = self._call_index
+                self._call_index += 1
+                formatted.append(
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:16]}",
+                        "type": "function",
+                        "index": idx,
+                        "function": {
+                            "name": call["name"],
+                            "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+                        },
+                    }
+                )
+            return formatted, remaining
+
+        super().__init__(_ATEM_OPEN, _ATEM_CLOSE, _extract)

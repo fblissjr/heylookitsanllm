@@ -398,14 +398,26 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
             derived_bs: Optional[int] = None
             bs_source = "decided at load from the drafter config"
             if isinstance(dcfg, dict):
-                rt_bs = _pos_int(dcfg.get("runtime_block_size"))
-                raw_bs = _pos_int(dcfg.get("block_size"))
+                df_meta = dcfg.get("dflash_config")
+                df_dict = df_meta if isinstance(df_meta, dict) else {}
+                rt_bs = _pos_int(dcfg.get("runtime_block_size")) or _pos_int(
+                    df_dict.get("runtime_block_size")
+                )
+                raw_bs = _pos_int(dcfg.get("block_size")) or _pos_int(
+                    df_dict.get("block_size")
+                )
                 if rt_bs is not None:
                     derived_bs = min(raw_bs, rt_bs) if raw_bs else rt_bs
                     bs_source = "drafter config runtime_block_size"
                 elif is_native_drafter and mt_low in _NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE:
                     derived_bs = _NATIVE_DRAFTER_DEFAULT_BLOCK_SIZE[mt_low]
                     bs_source = f"native {mt_low} default_runtime_block_size"
+                elif raw_bs is not None and df_dict:
+                    # Mirrors DFlash2Config.from_dict default runtime_block_size.
+                    is_causal_df = bool(dcfg.get("is_causal") or df_dict.get("causal"))
+                    cap = 4 if is_causal_df else 8
+                    derived_bs = min(cap, max(2, raw_bs))
+                    bs_source = "dflash_config default runtime_block_size"
                 elif raw_bs is not None:
                     derived_bs = raw_bs
                     bs_source = "drafter config block_size"
@@ -550,6 +562,8 @@ def _vision(model_id: str, cfg: dict, config_obj: Any = None) -> Optional[dict]:
     max_soft_tokens = _first_int(
         (img_proc, "max_soft_tokens"),
         (preproc, "max_soft_tokens"),
+        (img_proc, "max_image_tokens"),
+        (preproc, "max_image_tokens"),
         (vision_cfg, "default_output_length"),
     )
 

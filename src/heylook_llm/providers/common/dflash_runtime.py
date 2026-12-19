@@ -212,7 +212,7 @@ def dflash_b1_supported(model: Any, drafter: Any) -> bool:
             return False
         if bool(getattr(attn, "is_sliding", False)):
             window = getattr(attn, "sliding_window", None)
-            if window is None or int(window) <= 1 or not bool(getattr(attn, "is_causal", False)):
+            if window is None or int(window) <= 1:
                 return False
     return True
 
@@ -309,9 +309,12 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
     """
     if kind != "dflash" or model is None or drafter is None:
         return False
-    # Pre-materialize fused context KV projection on the loading thread so
-    # worker threads never share a lazily-bound stream across requests.
-    if (
+    # Pre-materialize fused projections on the loading thread so worker threads
+    # never share a lazily-bound stream across requests.
+    bind_fn = getattr(drafter, "bind_runtime_optimizations", None)
+    if callable(bind_fn):
+        bind_fn()
+    elif (
         hasattr(drafter, "layers")
         and hasattr(drafter, "_fused_context_kv_weight")
         and all(
@@ -344,6 +347,8 @@ def bind_dflash_target(model: Any, drafter: Any, kind: str) -> bool:
             mode,
             list(getattr(getattr(drafter, "config", None), "target_layer_ids", []) or []),
         )
+        return True
+    if callable(getattr(lm, "_heylook_verify_dflash", None)):
         return True
     try:
         from mlx_vlm.models.qwen4_exp import language as q4
@@ -603,6 +608,7 @@ def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> li
             for _ in draft.layers
         ]
     layer_types = getattr(cfg, "layer_types", None) or ["full_attention"] * len(draft.layers)
+    is_causal = bool(getattr(cfg, "is_causal", False))
     caches: list[Any] = []
     for layer_type in layer_types:
         if layer_type == "sliding_attention":
@@ -611,9 +617,10 @@ def _make_chronological_dflash_cache(draft: Any, *, buffer_size: int = 64) -> li
                 raise ValueError(
                     "DFlash sliding_attention layer requires sliding_window > 1."
                 )
+            cap = int(window) - 1 if is_causal else int(window)
             caches.append(
                 NativeBufferedRotatingKVCache(
-                    max_size=int(window) - 1,
+                    max_size=cap,
                     keep=0,
                     buffer_size=buffer_size,
                 )
@@ -775,8 +782,12 @@ def _dflash_layer_attend(
     """Attend block queries ``x`` (1, L, H) over already-ingested chronological context + block."""
     attn = layer.self_attn
     batch, length, _ = x.shape
-    queries = attn.q_proj(x)
-    prop_k, prop_v = attn._project_kv(x)
+    fused_qkv = getattr(attn, "_fused_qkv", None)
+    if fused_qkv is not None:
+        queries, prop_k, prop_v = fused_qkv.project(x)
+    else:
+        queries = attn.q_proj(x)
+        prop_k, prop_v = attn._project_kv(x)
     queries = attn.q_norm(
         queries.reshape(batch, length, attn.n_heads, attn.head_dim)
     ).transpose(0, 2, 1, 3)
@@ -798,7 +809,8 @@ def _dflash_layer_attend(
         valid = int(getattr(cache, "_idx", cache.keys.shape[2]))
         if valid > 0:
             if attn.is_sliding and attn.sliding_window is not None:
-                keep = min(valid, int(attn.sliding_window) - 1)
+                keep_cap = int(attn.sliding_window) - 1 if attn.is_causal else int(attn.sliding_window)
+                keep = min(valid, keep_cap)
                 ctx_k = cache.keys[..., valid - keep : valid, :]
                 ctx_v = cache.values[..., valid - keep : valid, :]
             else:
@@ -821,6 +833,15 @@ def _dflash_layer_attend(
             mask = create_causal_mask(
                 length, offset=ctx_len, window_size=int(window)
             )
+    elif (
+        attn.is_sliding
+        and attn.sliding_window is not None
+        and (ctx_len + length) > (int(attn.sliding_window) + 1)
+    ):
+        total_k = ctx_len + length
+        q_pos = mx.arange(ctx_len, total_k)[:, None]
+        k_pos = mx.arange(0, total_k)[None, :]
+        mask = mx.abs(q_pos - k_pos) <= int(attn.sliding_window)
     else:
         mask = None
 
@@ -1362,6 +1383,7 @@ _DRAFTER_TARGET_REF_ATTRS = (
     "_input_embed",
     "_lm_head_fn",
     "_fused_context_kv_weight",
+    "_fused_context_kv",
 )
 
 

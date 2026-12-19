@@ -44,7 +44,7 @@ _MLX_DRAFTER_SUFFIX_RE = re.compile(
 
 _UNQUANTIZED_LARGE_BYTES = 35 * (1 << 30)  # 35 GiB
 _HIGH_EFFORT_RE = re.compile(
-    r"""reasoning_effort\s*(?:\|\s*default\(\s*['"](xhigh|high|max)['"]\s*\)|or\s+['"](xhigh|high|max)['"])""",
+    r"""reasoning_effort\s*(?:\|\s*default\(\s*['"](xhigh|high|max)['"]\s*(?:,\s*(?:true|false)\s*)?\)|or\s+['"](xhigh|high|max)['"])""",
     re.IGNORECASE,
 )
 

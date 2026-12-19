@@ -945,6 +945,7 @@ class Gemma4LanguageModel(nn.Module):
     _heylook_native_model = True
     _heylook_prefers_buffered_rotating = True
     _heylook_gemma4_runtime = True
+    _heylook_uses_sdpa_window_size = True
 
     def __init__(self, config: Gemma4TextConfig) -> None:
         super().__init__()

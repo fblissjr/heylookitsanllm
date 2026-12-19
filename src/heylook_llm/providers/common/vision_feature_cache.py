@@ -339,7 +339,8 @@ def prepare_per_image_vision_features(
     image_grid_thw = raw_inputs.get("image_grid_thw")
     video_grid_thw = raw_inputs.get("video_grid_thw")
 
-    # Path A: Qwen3.5 / Qwen4 / Qwen4Exp (images, videos, or mixed image+video).
+    # Path A: Qwen3.5 / Qwen4 / Qwen4Exp (images, videos, or mixed image+video)
+    # and grid-based encode_image VLMs (e.g. Muse-Glimmer).
     has_qwen_img = pixel_values is not None and isinstance(image_grid_thw, mx.array)
     has_qwen_vid = pixel_values_videos is not None and isinstance(video_grid_thw, mx.array)
     if (
@@ -347,6 +348,26 @@ def prepare_per_image_vision_features(
         and (has_qwen_vid or pixel_values_videos is None)
         and (has_qwen_img or has_qwen_vid)
     ):
+        vision_tower = getattr(model, "vision_tower", None)
+        has_qwen_patch_proj = (
+            getattr(getattr(vision_tower, "patch_embed", None), "proj", None) is not None
+        )
+        if (
+            has_qwen_img
+            and not has_qwen_vid
+            and not has_qwen_patch_proj
+            and callable(getattr(model, "encode_image", None))
+        ):
+            return _prepare_grid_encode_image_features(
+                model,
+                pixel_values,
+                image_grid_thw,
+                vision_cache=vision_cache,
+                per_image_keys=per_image_keys,
+                cached_prefix_len=cached_prefix_len,
+                image_spans=image_spans if len(image_spans) == total_images else (),
+                breakdown=breakdown,
+            )
         return _prepare_qwen_per_media_features(
             model,
             pixel_values if has_qwen_img else None,
@@ -688,5 +709,116 @@ def _prepare_gemma4_per_image_features(
         results[0][None]
         if len(results) == 1
         else mx.concatenate(results, axis=0)[None]
+    )
+    return assembled, hits, total
+
+
+def _prepare_grid_encode_image_features(
+    model: Any,
+    pixel_values: mx.array,
+    image_grid_thw: mx.array,
+    *,
+    vision_cache: VisionFeatureCache,
+    per_image_keys: Sequence[str],
+    cached_prefix_len: int,
+    image_spans: Sequence[tuple[int, int]],
+    breakdown: Optional[dict[str, int]] = None,
+) -> tuple[Optional[mx.array], int, int]:
+    total = len(per_image_keys)
+    if (
+        total == 0
+        or not isinstance(pixel_values, mx.array)
+        or not isinstance(image_grid_thw, mx.array)
+        or image_grid_thw.ndim != 2
+        or int(image_grid_thw.shape[0]) != total
+        or int(image_grid_thw.shape[1]) != 3
+    ):
+        return None, 0, total
+
+    vision_cfg = getattr(getattr(model, "config", None), "vision_config", None)
+    merge_size = int(
+        getattr(vision_cfg, "merge_size", None)
+        or getattr(vision_cfg, "spatial_merge_size", 2)
+        or 2
+    )
+    merge_sq = merge_size * merge_size
+    grid_dtype = image_grid_thw.dtype
+    grid_rows = [[int(x) for x in row] for row in image_grid_thw.tolist()]
+    patch_counts = [t * h * w for t, h, w in grid_rows]
+    if sum(patch_counts) != int(pixel_values.shape[0]) or any(
+        p <= 0 or (p % merge_sq) != 0 for p in patch_counts
+    ):
+        return None, 0, total
+    tok_counts = [p // merge_sq for p in patch_counts]
+    if image_spans and any(
+        (e - s) != tok_cnt for (s, e), tok_cnt in zip(image_spans, tok_counts)
+    ):
+        return None, 0, total
+
+    hidden_dim_hint = _infer_lm_hidden_size(model)
+    lm = getattr(model, "language_model", None)
+    emb_mod = getattr(getattr(lm, "model", None), "embed_tokens", None)
+    default_dtype = module_compute_dtype(emb_mod, fallback=mx.bfloat16)
+
+    results: list[Optional[mx.array]] = [None] * total
+    skipped_indices: list[int] = []
+    feature_hits = 0
+    cur = 0
+    for idx in range(total):
+        t, h, w = grid_rows[idx]
+        p = patch_counts[idx]
+        tok_cnt = tok_counts[idx]
+        sp = image_spans[idx] if image_spans else None
+        pv_slice = pixel_values[cur : cur + p]
+        cur += p
+        entry_key = f"grid_img:{per_image_keys[idx]}:{t}x{h}x{w}"
+        cached_feat = vision_cache.get(entry_key)
+        if (
+            isinstance(cached_feat, mx.array)
+            and cached_feat.ndim == 2
+            and int(cached_feat.shape[0]) == tok_cnt
+        ):
+            results[idx] = cached_feat
+            feature_hits += 1
+            continue
+        if (
+            cached_prefix_len > 0
+            and sp is not None
+            and sp[1] <= cached_prefix_len
+            and hidden_dim_hint is not None
+        ):
+            skipped_indices.append(idx)
+            continue
+
+        grid_i = mx.array([[t, h, w]], dtype=grid_dtype)
+        enc = model.encode_image(pv_slice, image_grid_thw=grid_i)
+        if isinstance(enc, tuple):
+            enc = enc[0]
+        mx.eval(enc)
+        if not isinstance(enc, mx.array):
+            return None, 0, total
+        if enc.ndim == 3 and int(enc.shape[0]) == 1:
+            enc = enc[0]
+        if enc.ndim != 2 or int(enc.shape[0]) != tok_cnt:
+            return None, 0, total
+        feat_i = mx.contiguous(enc)
+        vision_cache.put(entry_key, feat_i)
+        results[idx] = feat_i
+
+    if skipped_indices:
+        ref = next((r for r in results if r is not None), None)
+        hidden_dim = int(ref.shape[-1]) if ref is not None else int(hidden_dim_hint)
+        feat_dtype = ref.dtype if ref is not None else default_dtype
+        for i in skipped_indices:
+            results[i] = mx.zeros((tok_counts[i], hidden_dim), dtype=feat_dtype)
+
+    prefix_skipped = len(skipped_indices)
+    hits = feature_hits + prefix_skipped
+    if breakdown is not None:
+        breakdown["feature_hits"] = feature_hits
+        breakdown["prefix_skipped"] = prefix_skipped
+
+    assembled = (
+        results[0] if len(results) == 1 else mx.concatenate(results, axis=0)
     )
     return assembled, hits, total

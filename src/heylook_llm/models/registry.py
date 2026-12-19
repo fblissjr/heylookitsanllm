@@ -22,7 +22,16 @@ NATIVE_MODEL_TYPE_ALIASES: dict[str, str] = {
     "mistral_large5_text": "mistral5_text",
 }
 NATIVE_VLM_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen4_moe", "qwen4_exp", "qwen4", "qwen3_5", "qwen3_5_moe", "mistral5", "gemma4"}
+    {
+        "qwen4_moe",
+        "qwen4_exp",
+        "qwen4",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "mistral5",
+        "gemma4",
+        "muse_glimmer",
+    }
 )
 NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
     {
@@ -32,6 +41,7 @@ NATIVE_TEXT_MODEL_TYPES: frozenset[str] = frozenset(
         "qwen3_5_moe_text",
         "mistral5_text",
         "gemma4_text",
+        "muse_glimmer_text",
     }
 )
 _CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
@@ -264,6 +274,32 @@ def load_model_and_processor(
             cfg = Mistral5TextConfig.from_dict(raw_cfg)
             cfg.model_path = str(resolved_dir)
             model = Mistral5TextModelWrapper(cfg)
+    elif canon_mt in ("muse_glimmer", "muse_glimmer_text"):
+        from .muse_glimmer import (
+            MuseGlimmerModelConfig,
+            MuseGlimmerModelWrapper,
+            MuseGlimmerTextConfig,
+            MuseGlimmerTextModelWrapper,
+        )
+
+        if canon_mt == "muse_glimmer" and raw_cfg.get("vision_config"):
+            cfg = MuseGlimmerModelConfig.from_dict(raw_cfg)
+            cfg.model_path = str(resolved_dir)
+            model = MuseGlimmerModelWrapper(cfg)
+        else:
+            nested_text = raw_cfg.get("text_config")
+            text_raw = (
+                dict(nested_text)
+                if isinstance(nested_text, dict) and nested_text
+                else dict(raw_cfg)
+            )
+            text_raw.setdefault("model_type", canon_mt)
+            for key in ("quantization", "quantization_config", "eos_token_id", "tie_word_embeddings"):
+                if text_raw.get(key) is None and raw_cfg.get(key) is not None:
+                    text_raw[key] = raw_cfg[key]
+            cfg = MuseGlimmerTextConfig.from_dict(text_raw)
+            cfg.model_path = str(resolved_dir)
+            model = MuseGlimmerTextModelWrapper(cfg)
     else:
         from .qwen4 import (
             Qwen4ModelConfig,
@@ -426,6 +462,9 @@ def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, 
             install_model_weights(drafter, raw_cfg, weights, resolved_dir, lazy=lazy, strict=True)
             weights.clear()
             del weights
+            if not lazy and callable(getattr(drafter, "bind_runtime_optimizations", None)):
+                drafter.bind_runtime_optimizations()
+                mx.clear_cache()
             drafter._heylook_native_drafter = True
             return drafter, "dflash"
 

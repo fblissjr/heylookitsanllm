@@ -48,8 +48,8 @@ driver and a workbench at the same time.
    the pieces it chooses to specialize and tune for the models in daily use on
    this machine: on MLX that includes the `B=1` runtime (scheduling, cache
    policy, sampling and drafting policy), shared primitives and Metal kernels
-   (`src/heylook_llm/models/_primitives/`), and the four native model families
-   (`qwen4`, `gemma4`, `qwen3_5`, and `mistral5`, plus their drafters), while
+   (`src/heylook_llm/models/_primitives/`), and the five native model families
+   (`qwen4`, `gemma4`, `qwen3_5`, `mistral5`, and `muse_glimmer`, plus their drafters), while
    keeping `mlx-vlm` behind `mlx_vlm_adapter.py` as the day-0 fallback zoo and
    `HEYLOOK_NATIVE_MODELS=0` reference. The owner chooses when to
    specialize, knowing the cost of owning it. Owned code is measured against
@@ -76,7 +76,7 @@ side of that line, not more. Toward models that are fast in real use, which
 means reusing what was already computed (multi-turn context, long system
 prompts, images) rather than chasing raw throughput. On MLX that means a thin
 `B=1` runtime and owned native implementations for the daily-driver families
-(`qwen4`, `gemma4`, `qwen3_5`, `mistral5`) over shared primitives, with
+(`qwen4`, `gemma4`, `qwen3_5`, `mistral5`, `muse_glimmer`) over shared primitives, with
 `mlx-vlm` serving everything else on day 0, rather than waiting for upstream to
 schedule, cache or draft the way this machine needs. And toward a codebase small
 and legible enough that one person, helped by agents, can keep it honest.

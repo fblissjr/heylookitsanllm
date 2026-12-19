@@ -980,6 +980,8 @@ def generate_b1(
                 <= {
                     "image_position_ids",
                     "video_position_ids",
+                    "image_grid_thw",
+                    "video_grid_thw",
                     "pixel_values_videos",
                     "mm_token_type_ids",
                     "token_type_ids",

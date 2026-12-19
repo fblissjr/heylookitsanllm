@@ -224,8 +224,30 @@ _MEDIA_TOKEN_ID_ATTRS = (
 )
 _IMAGE_TOKEN_ID_ATTRS = ("image_token_id", "image_token_index")
 _VIDEO_TOKEN_ID_ATTRS = ("video_token_id", "video_token_index")
-_START_MEDIA_DELIM_ATTRS = ("vision_start_token_id", "boi_token_id", "image_start_token_id")
-_END_MEDIA_DELIM_ATTRS = ("vision_end_token_id", "eoi_token_id", "image_end_token_id")
+_START_MEDIA_DELIM_ATTRS = (
+    "vision_start_token_id",
+    "boi_token_id",
+    "image_start_token_id",
+    "video_start_token_id",
+)
+_END_MEDIA_DELIM_ATTRS = (
+    "vision_end_token_id",
+    "eoi_token_id",
+    "image_end_token_id",
+    "video_end_token_id",
+)
+_START_MEDIA_DELIM_STR_ATTRS = (
+    "image_start_token",
+    "vision_start_token",
+    "vid_start_token",
+    "video_start_token",
+)
+_END_MEDIA_DELIM_STR_ATTRS = (
+    "image_end_token",
+    "vision_end_token",
+    "vid_end_token",
+    "video_end_token",
+)
 
 
 def _is_mock_or_none(obj: Any) -> bool:
@@ -292,14 +314,42 @@ def find_logical_video_spans(
     return None
 
 
+def _collect_string_token_ids(processor: Any, attrs: tuple[str, ...]) -> set[int]:
+    if _is_mock_or_none(processor):
+        return set()
+    tokenizer = getattr(processor, "tokenizer", None)
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if _is_mock_or_none(tokenizer) or not callable(convert):
+        return set()
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    ids: set[int] = set()
+    for attr in attrs:
+        tok_str = getattr(processor, attr, None)
+        if not isinstance(tok_str, str) or not tok_str:
+            continue
+        try:
+            tok_id = convert(tok_str)
+        except Exception:
+            continue
+        if (
+            isinstance(tok_id, int)
+            and not isinstance(tok_id, bool)
+            and tok_id >= 0
+            and tok_id != unk_id
+        ):
+            ids.add(tok_id)
+    return ids
+
+
 def media_delimiter_token_ids(
     model: Any, processor: Any = None
 ) -> tuple[set[int], set[int]]:
     """Return ``(start_delims, end_delims)`` surrounding image spans."""
-    return (
-        _collect_token_id_attrs(model, processor, _START_MEDIA_DELIM_ATTRS),
-        _collect_token_id_attrs(model, processor, _END_MEDIA_DELIM_ATTRS),
-    )
+    starts = _collect_token_id_attrs(model, processor, _START_MEDIA_DELIM_ATTRS)
+    ends = _collect_token_id_attrs(model, processor, _END_MEDIA_DELIM_ATTRS)
+    starts.update(_collect_string_token_ids(processor, _START_MEDIA_DELIM_STR_ATTRS))
+    ends.update(_collect_string_token_ids(processor, _END_MEDIA_DELIM_STR_ATTRS))
+    return starts, ends
 
 
 def find_media_spans(

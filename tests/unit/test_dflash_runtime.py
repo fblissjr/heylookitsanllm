@@ -573,11 +573,17 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     no_proj_kv = SimpleNamespace(**{**vars(good_drafter), "layers": [_make_layer(_make_attn(with_project_kv=False))]})
     assert dflash_runtime.dflash_b1_supported(good_model, no_proj_kv) is False
 
-    # Sliding non-causal attention -> False
+    # Sliding non-causal attention (e.g. Muse-Glimmer 1.5 DFlash-2) -> True
     non_causal_swa = SimpleNamespace(
         **{**vars(good_drafter), "layers": [_make_layer(_make_attn(is_sliding=True, is_causal=False, sliding_window=64))]}
     )
-    assert dflash_runtime.dflash_b1_supported(good_model, non_causal_swa) is False
+    assert dflash_runtime.dflash_b1_supported(good_model, non_causal_swa) is True
+
+    # Sliding attention with invalid window <= 1 -> False
+    bad_swa_win = SimpleNamespace(
+        **{**vars(good_drafter), "layers": [_make_layer(_make_attn(is_sliding=True, is_causal=False, sliding_window=1))]}
+    )
+    assert dflash_runtime.dflash_b1_supported(good_model, bad_swa_win) is False
 
     # Target without rollback_speculative_cache -> False
     no_rollback = SimpleNamespace(language_model=SimpleNamespace())
