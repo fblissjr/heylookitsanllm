@@ -132,9 +132,6 @@ def make_prefix_cache_store():
     return store
 
 
-make_apc_manager = make_prefix_cache_store
-
-
 def capture_lengths(final: int, *, interval: int, block_size: int, captures: int,
                     min_tokens: int, boundaries: Iterable[int] = (),
                     adjust=lambda n: n,
@@ -1297,31 +1294,6 @@ def drafting_blocker_info(
             f"prompt length ({prompt_tokens}) exceeds draft_max_context ({draft_max_context})",
         )
     return None
-
-
-def drafting_blocker(
-    processors: list,
-    *,
-    draft_kind: Optional[str] = None,
-    prompt_tokens: int = 0,
-    draft_max_context: Optional[int] = None,
-    loop_contrast: Optional[float] = None,
-    layer_contrast: Optional[float] = None,
-    b1_dflash_penalties: bool = True,
-    pipeline_parallel: bool = False,
-) -> Optional[str]:
-    """Why this request cannot draft, as a sentence, or None when it can."""
-    info = drafting_blocker_info(
-        processors,
-        draft_kind=draft_kind,
-        prompt_tokens=prompt_tokens,
-        draft_max_context=draft_max_context,
-        loop_contrast=loop_contrast,
-        layer_contrast=layer_contrast,
-        b1_dflash_penalties=b1_dflash_penalties,
-        pipeline_parallel=pipeline_parallel,
-    )
-    return info[1] if info is not None else None
 
 
 def build_decoding_report(

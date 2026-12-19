@@ -8,7 +8,7 @@ Covers the parser implementations + factory:
                            analysis/commentary -> thinking; final -> content;
                            control tokens stripped.
   GemmaChannelParser    -- gemma-4 inline channels: <|channel>NAME\\n BODY <channel|>
-  HybridThinkingParser  -- <think>...</think> markers (from thinking_parser.py).
+  StreamingThinkingParser -- <think>...</think> markers (from thinking_parser.py).
   StripSpecials         -- the ONE declared-specials filter + holdback, composed
                            over whichever of the above the factory picks.
 
@@ -32,7 +32,7 @@ from heylook_llm.reasoning_parser import (
     StripSpecials,
     select_reasoning_parser,
 )
-from heylook_llm.thinking_parser import HybridThinkingParser
+from heylook_llm.thinking_parser import StreamingThinkingParser
 
 
 # Reference fixture representing an analysis-then-final harmony response.
@@ -235,13 +235,13 @@ class TestImplicitThinkOpen:
 
     def test_initial_thinking_splits_implicit_open(self):
         content, thinking = _collect(
-            HybridThinkingParser(initial_thinking=True), self._chunks()
+            StreamingThinkingParser(initial_thinking=True), self._chunks()
         )
         assert thinking == "I should plan this."
         assert content == "The answer is 4."
 
     def test_reset_restores_initial_state(self):
-        p = HybridThinkingParser(initial_thinking=True)
+        p = StreamingThinkingParser(initial_thinking=True)
         _collect(p, self._chunks())
         p.reset()
         content, thinking = _collect(p, self._chunks())
@@ -410,7 +410,7 @@ class TestStripTokensDefense:
              _HARMONY_SPECIALS,
              ["<|channel|>final<|message|>hello <|reserved_200000|> world<|return|>"],
              ("hello  world", "")),
-            (lambda s: StripSpecials(HybridThinkingParser(), frozenset(s)),
+            (lambda s: StripSpecials(StreamingThinkingParser(), frozenset(s)),
              ["<|reserved_200000|>"],
              ["<think>", "plan <|reserved_200000|> here", "</think>",
               "answer <|reserved_200000|>"],

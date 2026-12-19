@@ -28,7 +28,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 
 AUTO = "auto"
@@ -250,6 +250,168 @@ def thinking_budget_markers(info: Optional["ModelTemplateInfo"]) -> Optional[tup
     return None
 
 
+def thinking_resume_opener(info: Optional["ModelTemplateInfo"]) -> Optional[str]:
+    """The marker a mid-thought resume must re-open, by template family, or
+    None when the family has no resumable block.
+
+    Single owner alongside ``thinking_budget_markers`` and
+    ``reply_follows_channel_hop`` so providers never hand-copy marker tables.
+    """
+    if info is None:
+        return None
+    if getattr(info, "has_harmony_structure", False):
+        return "<|channel|>analysis<|message|>"
+    if getattr(info, "has_gemma_channel_structure", False):
+        return "<|channel>thought\n"
+    if getattr(info, "has_recipient_channel_structure", False):
+        return " to=self<|message|>"
+    if getattr(info, "has_message_frame_structure", False):
+        return "<|message_model|><|content_thinking|>"
+    if getattr(info, "has_thinking_markers", False):
+        open_tag = getattr(info, "thinking_open_tag", "<think>") or "<think>"
+        return open_tag if open_tag == "[THINK]" else f"{open_tag}\n"
+    return None
+
+
+def validate_thinking_budget_support(
+    info: Optional["ModelTemplateInfo"],
+    *,
+    budget: Any = None,
+    loop_guard: Any = None,
+) -> Optional[tuple[str, str]]:
+    """Shared MLX/GGUF thinking-budget refusal gate for channel-hop formats.
+
+    Returns ``thinking_budget_markers(info)`` when a budget or loop guard is
+    requested and supported, or raises ``InvalidGenerationRequest`` (400) when
+    the model uses a multi-token channel-hop format (harmony, recipient
+    channels, message frames) that cannot be closed mid-channel.
+    """
+    from heylook_llm.providers.base import InvalidGenerationRequest
+
+    active_guard = loop_guard if loop_guard in ("standard", "strict") else None
+    if not budget and active_guard is None:
+        return None
+    markers = thinking_budget_markers(info)
+    if markers is None and reply_follows_channel_hop(info):
+        which = "thinking budget_tokens" if budget else "thinking_loop_guard"
+        raise InvalidGenerationRequest(
+            f"{which} is not supported for this model: its thinking "
+            "format cannot be closed by the engine (it leaves the reasoning "
+            "channel with a multi-token sequence)"
+        )
+    return markers
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_thinking_controls_for_body(template_body: str) -> Optional[dict]:
+    from heylook_llm.thinking_controls import detect
+
+    return detect(template_body)
+
+
+def template_thinking_controls(info_or_body: Any) -> Optional[dict]:
+    """Cached ``thinking_controls.detect`` over a template body or ``ModelTemplateInfo``.
+
+    Avoids re-parsing and re-rendering the Jinja AST per request.
+    """
+    body = (
+        info_or_body
+        if isinstance(info_or_body, str)
+        else getattr(info_or_body, "chat_template", None)
+    )
+    if not isinstance(body, str) or not body:
+        return None
+    return _cached_thinking_controls_for_body(body)
+
+
+def template_info_from_body(
+    template: str,
+    *,
+    template_source: str = "loaded",
+    special_tokens: frozenset[str] = frozenset(),
+    added_tokens: frozenset[str] = frozenset(),
+    log_owner: Optional[str] = None,
+) -> ModelTemplateInfo:
+    """Build a ``ModelTemplateInfo`` purely from a template string (no disk I/O)."""
+    template = template or ""
+    has_harmony = bool(
+        _HARMONY_CHANNEL_PATTERN.search(template)
+        and _HARMONY_MESSAGE_PATTERN.search(template)
+    )
+    has_angle_thinking = bool(
+        _THINK_OPEN_PATTERN.search(template)
+        and _THINK_CLOSE_PATTERN.search(template)
+    )
+    has_bracket_thinking = bool(
+        _BRACKET_THINK_OPEN_PATTERN.search(template)
+        and _BRACKET_THINK_CLOSE_PATTERN.search(template)
+    )
+    has_thinking = has_angle_thinking or has_bracket_thinking
+    thinking_open_tag = "[THINK]" if (has_bracket_thinking and not has_angle_thinking) else "<think>"
+    thinking_close_tag = "[/THINK]" if (has_bracket_thinking and not has_angle_thinking) else "</think>"
+    has_gemma_channel = bool(
+        _GEMMA_CHANNEL_OPEN_PATTERN.search(template)
+        and _GEMMA_CHANNEL_CLOSE_PATTERN.search(template)
+    )
+    has_recipient_channel = bool(_RECIPIENT_SELF_PATTERN.search(template))
+    has_message_frame = bool(
+        _FRAME_THINKING_PATTERN.search(template)
+        and _FRAME_END_PATTERN.search(template)
+    )
+    supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(template))
+    prefills_thinking = bool(
+        has_angle_thinking and _PREFILL_THINK_PATTERN.search(template)
+    )
+    reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(template))
+
+    supports_system_media = False
+    if template:
+        from heylook_llm.chat_template_files import (
+            block_system_content_warning,
+            template_supports_system_media,
+        )
+        supports_system_media = template_supports_system_media(template)
+        if log_owner is not None:
+            block_warn = block_system_content_warning(template)
+            if block_warn:
+                logging.warning(
+                    "chat template for %s (source=%s): %s",
+                    log_owner, template_source, block_warn,
+                )
+
+    return ModelTemplateInfo(
+        chat_template=template,
+        special_tokens=special_tokens,
+        added_tokens=added_tokens,
+        template_source=template_source,
+        has_harmony_structure=has_harmony,
+        has_thinking_markers=has_thinking,
+        thinking_open_tag=thinking_open_tag,
+        thinking_close_tag=thinking_close_tag,
+        has_gemma_channel_structure=has_gemma_channel,
+        has_recipient_channel_structure=has_recipient_channel,
+        has_message_frame_structure=has_message_frame,
+        supports_enable_thinking=supports_enable_thinking,
+        prefills_thinking=prefills_thinking,
+        reads_reasoning_content=reads_reasoning_content,
+        supports_system_media=supports_system_media,
+    )
+
+
+def sync_template_info_body(
+    info: ModelTemplateInfo, loaded_body: Optional[str]
+) -> ModelTemplateInfo:
+    """Re-derive body-dependent flags when the live holder carries a different body."""
+    if not loaded_body or loaded_body == info.chat_template:
+        return info
+    return template_info_from_body(
+        loaded_body,
+        template_source=info.template_source,
+        special_tokens=info.special_tokens,
+        added_tokens=info.added_tokens,
+    )
+
+
 def cached_template_info(model_dir: Path, source: Optional[str] = None) -> "ModelTemplateInfo":
     """read_template_info, parsed once per state of its input files.
 
@@ -330,66 +492,12 @@ def read_template_info(
                 "or set chat_template_source in heylook.toml.", model_dir.name,
             )
 
-    has_harmony = bool(
-        _HARMONY_CHANNEL_PATTERN.search(template)
-        and _HARMONY_MESSAGE_PATTERN.search(template)
-    )
-    has_angle_thinking = bool(
-        _THINK_OPEN_PATTERN.search(template)
-        and _THINK_CLOSE_PATTERN.search(template)
-    )
-    has_bracket_thinking = bool(
-        _BRACKET_THINK_OPEN_PATTERN.search(template)
-        and _BRACKET_THINK_CLOSE_PATTERN.search(template)
-    )
-    has_thinking = has_angle_thinking or has_bracket_thinking
-    thinking_open_tag = "[THINK]" if (has_bracket_thinking and not has_angle_thinking) else "<think>"
-    thinking_close_tag = "[/THINK]" if (has_bracket_thinking and not has_angle_thinking) else "</think>"
-    has_gemma_channel = bool(
-        _GEMMA_CHANNEL_OPEN_PATTERN.search(template)
-        and _GEMMA_CHANNEL_CLOSE_PATTERN.search(template)
-    )
-    has_recipient_channel = bool(_RECIPIENT_SELF_PATTERN.search(template))
-    has_message_frame = bool(
-        _FRAME_THINKING_PATTERN.search(template)
-        and _FRAME_END_PATTERN.search(template)
-    )
-    supports_enable_thinking = bool(_ENABLE_THINKING_PATTERN.search(template))
-    prefills_thinking = bool(
-        has_angle_thinking and _PREFILL_THINK_PATTERN.search(template)
-    )
-    reads_reasoning_content = bool(_REASONING_CONTENT_PATTERN.search(template))
-
-    supports_system_media = False
-    if template:
-        from heylook_llm.chat_template_files import (
-            block_system_content_warning,
-            template_supports_system_media,
-        )
-        supports_system_media = template_supports_system_media(template)
-        block_warn = block_system_content_warning(template)
-        if block_warn:
-            logging.warning(
-                "chat template for %s (source=%s): %s",
-                model_dir.name, template_source, block_warn,
-            )
-
-    return ModelTemplateInfo(
-        chat_template=template,
+    return template_info_from_body(
+        template,
+        template_source=template_source,
         special_tokens=special_tokens,
         added_tokens=added_tokens,
-        template_source=template_source,
-        has_harmony_structure=has_harmony,
-        has_thinking_markers=has_thinking,
-        thinking_open_tag=thinking_open_tag,
-        thinking_close_tag=thinking_close_tag,
-        has_gemma_channel_structure=has_gemma_channel,
-        has_recipient_channel_structure=has_recipient_channel,
-        has_message_frame_structure=has_message_frame,
-        supports_enable_thinking=supports_enable_thinking,
-        prefills_thinking=prefills_thinking,
-        reads_reasoning_content=reads_reasoning_content,
-        supports_system_media=supports_system_media,
+        log_owner=model_dir.name,
     )
 
 

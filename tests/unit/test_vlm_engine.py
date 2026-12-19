@@ -11,7 +11,7 @@ from heylook_llm.providers.common.vlm_engine import (
     apc_memory_pressure,
     cache_report,
     capture_lengths,
-    drafting_blocker,
+    drafting_blocker_info,
     hash_image_payload,
     multimodal_token_ids,
     multimodal_token_ids_from_config,
@@ -74,18 +74,18 @@ def test_mtp_safe_penalties_gate_drafting_cleanly():
     })
     assert sampler is not None
     scoped = generated_only(procs)
-    assert drafting_blocker(scoped, draft_kind="mtp") is None
-    assert drafting_blocker(scoped, draft_kind="dflash") is None
-    assert drafting_blocker(scoped, draft_kind="mtp", b1_dflash_penalties=False) is not None
-    assert drafting_blocker(scoped, draft_kind="dflash", b1_dflash_penalties=False) is not None
-    assert drafting_blocker(scoped + [lambda tokens, logits: logits], draft_kind="mtp") is not None
+    assert drafting_blocker_info(scoped, draft_kind="mtp") is None
+    assert drafting_blocker_info(scoped, draft_kind="dflash") is None
+    assert drafting_blocker_info(scoped, draft_kind="mtp", b1_dflash_penalties=False) is not None
+    assert drafting_blocker_info(scoped, draft_kind="dflash", b1_dflash_penalties=False) is not None
+    assert drafting_blocker_info(scoped + [lambda tokens, logits: logits], draft_kind="mtp") is not None
 
 
 @pytest.mark.unit
 def test_draft_max_context_gates_speculative_per_request():
-    assert drafting_blocker([], prompt_tokens=4096, draft_max_context=4096) is None
-    reason = drafting_blocker([], prompt_tokens=4097, draft_max_context=4096)
-    assert reason and "4097" in reason and "4096" in reason
+    assert drafting_blocker_info([], prompt_tokens=4096, draft_max_context=4096) is None
+    info = drafting_blocker_info([], prompt_tokens=4097, draft_max_context=4096)
+    assert info is not None and info[0] == "max_context" and "4097" in info[1] and "4096" in info[1]
 
 
 @pytest.mark.unit

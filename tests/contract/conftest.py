@@ -127,6 +127,66 @@ class FakeProvider(BaseProvider):
         yield FakeChunk("world!", token_id=3, peak_memory=0.9)
 
 
+class FakeGGUFProvider(FakeProvider):
+    """Minimal GGUF stand-in exercising LlamaServerProvider's observed contract."""
+
+    provider_name = "gguf"
+
+    def __init__(self, model_id: str, config: dict | None = None):
+        super().__init__(model_id, config or {"model_path": "/fake/model.gguf"})
+        self.running_ctx = 4096
+        self.loaded_chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+        self.chat_template_caps = {"supports_tools": False}
+
+    def describe_observed(self):
+        from heylook_llm.providers.contract import Fact, Observed
+        from heylook_llm.providers.gguf_describe import flash_attn_setting
+
+        return Observed(
+            context_running=Fact(
+                value=self.running_ctx,
+                provenance="observed",
+                source="FakeGGUFProvider /props at ready",
+            ),
+            loaded_template=self.loaded_chat_template,
+            template_caps=dict(self.chat_template_caps),
+            settings={
+                "flash_attn": flash_attn_setting(self.config, "on", loaded=True),
+            },
+            speculative={
+                "in_force": Fact(
+                    value=False,
+                    provenance="observed",
+                    source="spawned without a drafter",
+                ),
+            },
+            cache={
+                "ram_budget_mib": Fact(
+                    value=8192,
+                    provenance="observed",
+                    source="-cram 8192 (FakeGGUFProvider)",
+                ),
+            },
+            decoding={
+                "mode": Fact(
+                    value="autoregressive",
+                    provenance="observed",
+                    source="llama-server autoregressive decode",
+                ),
+                "request_fields": Fact(
+                    value=None,
+                    provenance="observed",
+                    source="every sampler field reaches llama-server",
+                ),
+                "continue_final_message": Fact(
+                    value="trailing_assistant_only",
+                    provenance="observed",
+                    source="llama-server continues only a trailing assistant turn",
+                ),
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # Mock ModelRouter
 # ---------------------------------------------------------------------------
@@ -156,7 +216,15 @@ class MockRouter:
             # the LOAD failed and must stay a 500.
             raise ModelNotFound(f"Model '{model_id}' not found or not enabled")
         if model_id not in self.providers:
-            self.providers[model_id] = FakeProvider(model_id)
+            if model_config.provider == "gguf":
+                cfg_dict = (
+                    model_config.config.model_dump()
+                    if hasattr(model_config.config, "model_dump")
+                    else dict(model_config.config or {})
+                )
+                self.providers[model_id] = FakeGGUFProvider(model_id, cfg_dict)
+            else:
+                self.providers[model_id] = FakeProvider(model_id)
         return self.providers[model_id]
 
     def get_loaded_models(self):

@@ -50,7 +50,7 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, Generator, Optional
 
-from .. import observability, ram_fit
+from .. import json_codec, observability, ram_fit
 from ..subprocess_lifecycle import close_socket_safely, fire_and_forget_daemon, terminate_process_group
 
 _REAL_URLOPEN = urllib.request.urlopen
@@ -1220,7 +1220,7 @@ class LlamaServerProvider(BaseProvider):
         cram_reason = getattr(self, "_cache_ram_reason", None) or "decided at spawn"
         cram_effect = field_effect(GGUFModelConfig.model_fields["cache_ram_mb"])
         binary, binary_reason = self.binary_report(cfg)
-        cap = self._last_image_cap
+        cap = getattr(self, "_last_image_cap", None)
         self._load_report = {
             "n_ubatch": Setting(
                 value=effective, configured=stored, auto=auto,
@@ -1243,6 +1243,7 @@ class LlamaServerProvider(BaseProvider):
         }
         if getattr(self, "_rpc_fallback_reason", None):
             rpc_effect = field_effect(GGUFModelConfig.model_fields["rpc"])
+            ts_effect = field_effect(GGUFModelConfig.model_fields["tensor_split"])
             self._load_report["rpc"] = Setting(
                 value="single-node (fallback)",
                 configured=None,
@@ -1250,6 +1251,33 @@ class LlamaServerProvider(BaseProvider):
                 reason=self._rpc_fallback_reason,
                 provenance="observed",
                 effect=rpc_effect,
+            )
+            self._load_report["tensor_split"] = Setting(
+                value=None,
+                configured=None,
+                auto=None,
+                reason=self._rpc_fallback_reason,
+                provenance="observed",
+                effect=ts_effect,
+            )
+        if getattr(self, "drafter_skipped", None):
+            draft_effect = field_effect(GGUFModelConfig.model_fields["draft_model_path"])
+            spec_effect = field_effect(GGUFModelConfig.model_fields["spec_type"])
+            self._load_report["draft_model_path"] = Setting(
+                value=None,
+                configured=None,
+                auto=None,
+                reason=self.drafter_skipped,
+                provenance="observed",
+                effect=draft_effect,
+            )
+            self._load_report["spec_type"] = Setting(
+                value=None,
+                configured=None,
+                auto=None,
+                reason=self.drafter_skipped,
+                provenance="observed",
+                effect=spec_effect,
             )
         self._load_cache_report = {
             "ram_budget_mib": Fact(
@@ -1277,6 +1305,35 @@ class LlamaServerProvider(BaseProvider):
             requests_active=self.active_generations,
             requests_queued=self._gen_gate.snapshot()["waiting"])
 
+    def clear_cache(self) -> bool:
+        """Erase llama-server's in-slot KV cache via ``POST /slots/{id}?action=erase``.
+
+        Refuses while a generation is active (matching MLXProvider.clear_cache),
+        clears the process CacheWitness on success, and returns False if the
+        subprocess is unloaded or slot erase is unavailable.
+        """
+        proc = getattr(self, "_proc", None)
+        if self._base_url is None or proc is None or proc.poll() is not None:
+            return False
+        if self.active_generations > 0 or self._gen_gate.snapshot().get("active", 0) > 0:
+            return False
+        url = f"{self._base_url}/slots/0?action=erase"
+        req = urllib.request.Request(url, data=b"", method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if not (200 <= getattr(resp, "status", 200) < 300):
+                    return False
+        except Exception as exc:  # noqa: BLE001
+            logging.warning(
+                "[GGUF] clear_cache slot erase failed for '%s': %s",
+                self.model_id, exc,
+            )
+            return False
+        witness = getattr(self, "_cache_witness", None)
+        if witness is not None and hasattr(witness, "clear"):
+            witness.clear()
+        return True
+
     def describe_observed(self):
         """The engine contract's observed half: what this process was spawned
         with, read back from fields load_model recorded. No call to the
@@ -1285,6 +1342,18 @@ class LlamaServerProvider(BaseProvider):
         from .gguf_describe import flash_attn_setting
 
         ctx = self.running_ctx
+        spec_obs: dict[str, Fact] = {"in_force": self._spec_in_force()}
+        if getattr(self, "drafter_skipped", None):
+            spec_obs["drafter"] = Fact(
+                value=None,
+                provenance="observed",
+                source=self.drafter_skipped,
+            )
+            spec_obs["type"] = Fact(
+                value=None,
+                provenance="observed",
+                source=self.drafter_skipped,
+            )
         return Observed(
             context_running=Fact(
                 value=ctx, provenance="observed" if ctx else "unknown",
@@ -1297,8 +1366,25 @@ class LlamaServerProvider(BaseProvider):
                           self.config,
                           getattr(getattr(self, "_spawn_log", None), "flash_attn", None),
                           loaded=True)},
-            speculative={"in_force": self._spec_in_force()},
+            speculative=spec_obs,
             cache=getattr(self, "_load_cache_report", None) or {},
+            decoding={
+                "mode": Fact(
+                    value="autoregressive",
+                    provenance="observed",
+                    source="llama-server autoregressive decode",
+                ),
+                "request_fields": Fact(
+                    value=None,
+                    provenance="observed",
+                    source="every sampler field reaches llama-server",
+                ),
+                "continue_final_message": Fact(
+                    value="trailing_assistant_only",
+                    provenance="observed",
+                    source="llama-server continues only a trailing assistant turn",
+                ),
+            },
         )
 
     def _spec_in_force(self):
@@ -2107,15 +2193,21 @@ class LlamaServerProvider(BaseProvider):
             template_kwargs[depth_variable(self.thinking_controls)] = str(reasoning_effort)
         if template_kwargs:
             payload["chat_template_kwargs"] = template_kwargs
-        if request.tools:
-            caps = getattr(self, "chat_template_caps", None)
-            if isinstance(caps, dict) and caps.get("supports_tools") is False:
-                raise InvalidGenerationRequest(
-                    f"Model '{self.model_id}' chat template does not support tool calling."
-                )
-            payload["tools"] = request.tools
-            if request.tool_choice is not None:
-                payload["tool_choice"] = request.tool_choice
+        if request.tools or request.tool_choice is not None:
+            from ..tool_calling import validate_tools_request
+
+            validate_tools_request(
+                self.model_id,
+                getattr(self, "loaded_chat_template", None),
+                request.tools,
+                request.tool_choice,
+                template_caps=getattr(self, "chat_template_caps", None),
+                allow_caps_override=True,
+            )
+            if request.tools:
+                payload["tools"] = request.tools
+                if request.tool_choice is not None:
+                    payload["tool_choice"] = request.tool_choice
         sent_keys = {"max_tokens", "enable_thinking", "reasoning_effort"} | {
             src for src, _ in _PAYLOAD_KEY_MAP
         }
@@ -2123,6 +2215,18 @@ class LlamaServerProvider(BaseProvider):
         s_srcs = {k: trace.sources[k] for k in s_vals if k in trace.sources}
         dropped = list(trace.dropped)
         if merged.get("thinking_budget_tokens") is not None:
+            from ..samplers import drop_sampling_key
+            from .common.template_info import (
+                template_info_from_body,
+                validate_thinking_budget_support,
+            )
+
+            loaded_tmpl = getattr(self, "loaded_chat_template", None)
+            if loaded_tmpl:
+                validate_thinking_budget_support(
+                    template_info_from_body(loaded_tmpl),
+                    budget=merged.get("thinking_budget_tokens"),
+                )
             budget_inactive_reason = None
             if not self.thinking_capable:
                 budget_inactive_reason = "unsupported_capability"
@@ -2130,14 +2234,9 @@ class LlamaServerProvider(BaseProvider):
                 budget_inactive_reason = "thinking_disabled"
             if budget_inactive_reason is not None:
                 payload.pop("reasoning_budget_tokens", None)
-                if "thinking_budget_tokens" in s_vals:
-                    prev_source = s_srcs.pop("thinking_budget_tokens", "request")
-                    s_vals.pop("thinking_budget_tokens", None)
-                    dropped.append({
-                        "key": "thinking_budget_tokens",
-                        "source": prev_source,
-                        "reason": budget_inactive_reason,
-                    })
+                drop_sampling_key(
+                    s_vals, s_srcs, dropped, "thinking_budget_tokens", budget_inactive_reason
+                )
         if s_vals.get("reasoning_effort") == "":
             s_vals.pop("reasoning_effort", None)
             s_srcs.pop("reasoning_effort", None)
@@ -2309,7 +2408,7 @@ class LlamaServerProvider(BaseProvider):
         try:
             req = urllib.request.Request(
                 self._base_url + "/apply-template",
-                data=json.dumps(body).encode(),
+                data=json_codec.dumpb(body),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -2340,7 +2439,7 @@ class LlamaServerProvider(BaseProvider):
             body = {k: payload[k] for k in ("messages", "chat_template_kwargs") if k in payload}
             http_request = urllib.request.Request(
                 base_url + "/apply-template",
-                data=json.dumps(body).encode(),
+                data=json_codec.dumpb(body),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -2445,7 +2544,7 @@ class LlamaServerProvider(BaseProvider):
         echo_chars, echo_thinking_chars = self._continuation_echo_chars(request, payload)
 
         url = self._base_url + "/v1/chat/completions"
-        body_bytes = json.dumps(payload).encode()
+        body_bytes = json_codec.dumpb(payload)
         http_request = urllib.request.Request(
             url,
             data=body_bytes,
@@ -2597,7 +2696,7 @@ class LlamaServerProvider(BaseProvider):
         """Ask llama-server to end the open reasoning block on task ``cmpl_id``."""
         if self._base_url is None or not cmpl_id:
             return False
-        body = json.dumps({"id": cmpl_id, "action": "reasoning_end"}).encode("utf-8")
+        body = json_codec.dumpb({"id": cmpl_id, "action": "reasoning_end"})
         req = urllib.request.Request(
             f"{self._base_url}/v1/chat/completions/control",
             data=body,
@@ -2767,27 +2866,19 @@ class LlamaServerProvider(BaseProvider):
         it). Sizing the model against the live ceiling says whether that
         reading is plausible and what to do; the fit panel shows the same.
         """
+        from .base import describe_oom_headroom
+
         msg = err.get("message") if isinstance(err, dict) else None
         msg = str(msg or err)
         if "compute error" not in msg.lower():
             return f"llama-server error for '{self.model_id}': {msg}"
-        text = (f"llama-server compute error for '{self.model_id}' -- on Metal "
-                f"this is almost always the GPU working set running out "
-                f"(Insufficient Memory) at decode time")
-        try:
-            report = ram_fit.fit_for_config(dict(self.config), hard_working_set=False)
-        except Exception:  # noqa: BLE001
-            report = None
-        if report is not None and report.kv_headroom_gb is not None:
-            text += (f"; this model has {report.kv_headroom_gb:.1f} GiB of "
-                     f"working-set headroom for KV + compute at "
-                     f"{report.working_set_gb:.0f} GiB")
-            if report.sysctl_suggest_mb:
-                text += (f". Raise the ceiling: sudo sysctl "
-                         f"iogpu.wired_limit_mb={report.sysctl_suggest_mb} "
-                         f"(scripts/gpu_wired_limit.sh persists it)")
-            text += ", or lower ctx_size / n_ubatch on this model"
-        return text + "."
+        return describe_oom_headroom(
+            self.model_id,
+            self.config,
+            engine_label="llama-server",
+            raw_error=msg,
+            hard_working_set=False,
+        )
 
     @staticmethod
     def _report_prefill_progress(progress, abort_event) -> None:

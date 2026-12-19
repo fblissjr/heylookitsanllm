@@ -223,16 +223,14 @@ class TestLayerContrastCapabilitiesAndGuards:
     def test_drafting_blocker_disables_drafting_when_layer_contrast_active(self):
         from heylook_llm.providers.common.vlm_engine import (
             build_decoding_report,
-            drafting_blocker,
             drafting_blocker_info,
         )
         from heylook_llm.providers.common.layer_cd import resolve_ref_layer
 
-        assert drafting_blocker([], draft_kind="mtp", layer_contrast=None) is None
-        assert drafting_blocker([], draft_kind="mtp", layer_contrast=0.0) is None
-        reason = drafting_blocker([], draft_kind="mtp", layer_contrast=0.75)
-        assert reason is not None and "layer_contrast" in reason
-        assert drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.75)[0] == "layer_contrast"
+        assert drafting_blocker_info([], draft_kind="mtp", layer_contrast=None) is None
+        assert drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.0) is None
+        info = drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.75)
+        assert info is not None and info[0] == "layer_contrast" and "layer_contrast" in info[1]
         assert drafting_blocker_info([], draft_kind="mtp", loop_contrast=0.5)[0] == "loop_contrast"
         assert drafting_blocker_info([object()], draft_kind="mtp")[0] == "logits_processor"
         assert drafting_blocker_info([], draft_kind="mtp", prompt_tokens=200, draft_max_context=100)[0] == "max_context"

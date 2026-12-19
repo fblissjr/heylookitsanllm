@@ -128,7 +128,7 @@ class Setting(BaseModel):
 
 class EngineDescription(BaseModel):
     """What one model runs on, with what, and why. Same keys on every engine."""
-    runtime: Fact[str] = Field(description="The engine library: mlx-vlm, llama.cpp, or mlx-audio.")
+    runtime: Fact[str] = Field(description="The engine library: mlx-vlm, mlx, llama.cpp, mlx-audio, or coreai-ane.")
     embedding: Optional[Dict[str, Any]] = Field(default=None, description="Embedding operation metadata; null for generation models.")
     audio: Optional[Dict[str, Any]] = Field(default=None, description="Audio STT/TTS metadata; null for generation and embedding models.")
     context: ContextFacts
@@ -468,8 +468,15 @@ def describe(model_config: Any, router: Any = None) -> EngineDescription:
                 embedding=embedding,
             )
         return EngineDescription(
-            runtime=Fact(value="mlx-vlm" if model_config.provider == "mlx" else "llama.cpp",
-                         provenance="derived", source="provider"),
+            runtime=Fact(
+                value="mlx" if model_config.provider == "mlx" else "llama.cpp",
+                provenance="derived",
+                source=(
+                    "heylook MLX embedding runtime"
+                    if model_config.provider == "mlx"
+                    else "llama-server embedding subprocess"
+                ),
+            ),
             context=ContextFacts(length=Fact(value=context, provenance="derived", source="embedding context limit"),
                                  running=Fact(value=getattr(live, "running_ctx", None), provenance="observed" if live else "unknown")),
             template=TemplateFacts(origin=na, path=na, sha256=na, running_sha256=na, caps=na),

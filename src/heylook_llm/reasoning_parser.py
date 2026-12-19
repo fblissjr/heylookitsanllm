@@ -183,6 +183,48 @@ def _strip_partial_token(text: str, control_tokens: tuple[str, ...]) -> str:
     return text
 
 
+class _BufferedChannelParser:
+    """Shared rolling-buffer base for structural channel reasoning parsers.
+
+    Subclasses declare ``_control_tokens`` and ``_max_token_len``, override
+    ``reset()`` and ``_drain_buffer(final)``, and inherit uniform chunk
+    accumulation, partial-token stripping on final flush, and non-empty delta
+    filtering.
+    """
+
+    _control_tokens: tuple[str, ...] = ()
+    _max_token_len: int = 1
+
+    def __init__(self) -> None:
+        self._buffer = ""
+
+    def process_chunk(
+        self, text: str, token_id: int | None = None
+    ) -> list[ParserDelta]:
+        del token_id
+        if not text:
+            return []
+        self._buffer += text
+        return self._drain(final=False)
+
+    def flush(self) -> list[ParserDelta]:
+        return self._drain(final=True)
+
+    def _safe_prefix(self, final: bool) -> int:
+        return _safe_prefix_len(self._buffer, self._max_token_len, final)
+
+    def _drain(self, final: bool) -> list[ParserDelta]:
+        if final and self._control_tokens:
+            # The drain loop emits the whole buffer when final -- drop a
+            # trailing partial control token first so an abort mid-token never
+            # flushes literal fragments like "<|chan" or "<chan".
+            self._buffer = _strip_partial_token(self._buffer, self._control_tokens)
+        return [d for d in self._drain_buffer(final=final) if d[1]]
+
+    def _drain_buffer(self, final: bool) -> list[ParserDelta]:  # pragma: no cover
+        raise NotImplementedError
+
+
 class PassThroughParser:
     """No reasoning structure. Text -> content."""
 
@@ -216,7 +258,7 @@ _HARMONY_CONTROL_PATTERN = re.compile(
 _HARMONY_ANALYSIS_CHANNELS = frozenset({"analysis", "commentary"})
 
 
-class HarmonyChannelParser:
+class HarmonyChannelParser(_BufferedChannelParser):
     """OpenAI harmony multi-channel parser.
 
     State machine over a rolling buffer. ``preamble`` exists separately from
@@ -226,6 +268,9 @@ class HarmonyChannelParser:
     handled by ``StripSpecials``, not here.
     """
 
+    _control_tokens = _HARMONY_CONTROL_TOKENS
+    _max_token_len = _HARMONY_MAX_TOKEN_LEN
+
     def __init__(self, initial_thinking: bool = False):
         # ``initial_thinking``: the stream starts INSIDE the analysis channel
         # (v1.79.63) -- the provider re-opened ``<|channel|>analysis<|message|>``
@@ -233,17 +278,6 @@ class HarmonyChannelParser:
         # reasoning, not preamble.
         self._initial_thinking = initial_thinking
         self.reset()
-
-    def process_chunk(
-        self, text: str, token_id: int | None = None
-    ) -> list[ParserDelta]:
-        if not text:
-            return []
-        self._buffer += text
-        return self._drain(final=False)
-
-    def flush(self) -> list[ParserDelta]:
-        return self._drain(final=True)
 
     def reset(self) -> None:
         self._buffer = ""
@@ -255,12 +289,7 @@ class HarmonyChannelParser:
             self._state = "preamble"
             self._current_channel = None
 
-    def _drain(self, final: bool) -> list[ParserDelta]:
-        if final:
-            # the loop below emits the WHOLE buffer when final -- drop a
-            # trailing partial control token first, or an abort landing
-            # mid-token flushes literal garbage like "<|chan"
-            self._buffer = _strip_partial_token(self._buffer, _HARMONY_CONTROL_TOKENS)
+    def _drain_buffer(self, final: bool) -> list[ParserDelta]:
         out: list[ParserDelta] = []
         progress = True
         while progress:
@@ -275,8 +304,7 @@ class HarmonyChannelParser:
                     self._consume_control_token(token)
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _HARMONY_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         if self._state == "preamble":
                             out.append(("content", self._buffer[:safe_len]))
@@ -293,8 +321,7 @@ class HarmonyChannelParser:
                     self._state = "in_message"
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _HARMONY_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         self._channel_name_buf += self._buffer[:safe_len]
                         self._buffer = self._buffer[safe_len:]
@@ -309,8 +336,7 @@ class HarmonyChannelParser:
                     self._consume_control_token(token)
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _HARMONY_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         out.append(self._route_text(self._buffer[:safe_len]))
                         self._buffer = self._buffer[safe_len:]
@@ -320,12 +346,12 @@ class HarmonyChannelParser:
         # else-branch consumes buffer[:len(buffer)] when final). The channel
         # NAME buffer is not: a turn that ended between <|channel|> and
         # <|message|> left model text in it, and dropping that is text loss --
-        # see GemmaChannelParser._drain for the live case that proved it.
+        # see GemmaChannelParser._drain_buffer for the live case that proved it.
         if final and self._state == "in_channel" and self._channel_name_buf:
             out.append(("content", self._channel_name_buf))
             self._channel_name_buf = ""
 
-        return [d for d in out if d[1]]
+        return out
 
     @property
     def in_thinking(self) -> bool:
@@ -374,7 +400,7 @@ _RECIPIENT_LEAD_PREFIX = re.compile(r"\s*(t|to|to=\S*\s*)?")
 _RECIPIENT_THINKING = "self"
 
 
-class RecipientChannelParser:
+class RecipientChannelParser(_BufferedChannelParser):
     """Recipient-addressed channel parser (Muse).
 
     ``lead`` is the head of a fresh stream, which continues the header the
@@ -384,6 +410,9 @@ class RecipientChannelParser:
     next ``<|start|>``.
     """
 
+    _control_tokens = _RECIPIENT_CONTROL_TOKENS
+    _max_token_len = _RECIPIENT_MAX_TOKEN_LEN
+
     def __init__(self, initial_thinking: bool = False, continuing: bool = False):
         # ``initial_thinking``: the provider re-opened `` to=self<|message|>``
         # and appended a partial trace, so the first token is reasoning.
@@ -392,17 +421,6 @@ class RecipientChannelParser:
         self._initial_thinking = initial_thinking
         self._continuing = continuing
         self.reset()
-
-    def process_chunk(
-        self, text: str, token_id: int | None = None
-    ) -> list[ParserDelta]:
-        if not text:
-            return []
-        self._buffer += text
-        return self._drain(final=False)
-
-    def flush(self) -> list[ParserDelta]:
-        return self._drain(final=True)
 
     def reset(self) -> None:
         self._buffer = ""
@@ -414,16 +432,13 @@ class RecipientChannelParser:
         else:
             self._state, self._recipient = "lead", None
 
-    def _drain(self, final: bool) -> list[ParserDelta]:
-        if final:
-            self._buffer = _strip_partial_token(self._buffer, _RECIPIENT_CONTROL_TOKENS)
+    def _drain_buffer(self, final: bool) -> list[ParserDelta]:
         out: list[ParserDelta] = []
         progress = True
         while progress:
             progress = False
             m = _RECIPIENT_CONTROL_PATTERN.search(self._buffer)
-            safe_len = (m.start() if m else _safe_prefix_len(
-                self._buffer, _RECIPIENT_MAX_TOKEN_LEN, final))
+            safe_len = m.start() if m else self._safe_prefix(final)
             head = self._buffer[:safe_len]
 
             if self._state == "lead":
@@ -459,7 +474,7 @@ class RecipientChannelParser:
                     self._buffer = self._buffer[safe_len:]
                     progress = True
 
-        return [d for d in out if d[1]]
+        return out
 
     def _consume(self, head: str, token: str, header: bool = True) -> None:
         """Drop ``head`` and ``token`` from the buffer and move to the state
@@ -506,7 +521,7 @@ _FRAME_CONTROL_TOKENS = (_FRAME_OPEN, _FRAME_END, "<|content_thinking|>",
 _FRAME_MAX_TOKEN_LEN = 40
 
 
-class MessageFrameParser:
+class MessageFrameParser(_BufferedChannelParser):
     """Message-frame parser (Inkling 2).
 
     ``outside`` is between messages (and the head of a fresh stream): text
@@ -522,22 +537,14 @@ class MessageFrameParser:
     declared-specials strip when a request carries tools.
     """
 
+    _control_tokens = _FRAME_CONTROL_TOKENS
+    _max_token_len = _FRAME_MAX_TOKEN_LEN
+
     def __init__(self, initial_thinking: bool = False):
         # ``initial_thinking``: the provider re-opened a thinking message
-        # (``_thinking_resume_opener``) and appended a partial trace.
+        # (``thinking_resume_opener``) and appended a partial trace.
         self._initial_thinking = initial_thinking
         self.reset()
-
-    def process_chunk(
-        self, text: str, token_id: int | None = None
-    ) -> list[ParserDelta]:
-        if not text:
-            return []
-        self._buffer += text
-        return self._drain(final=False)
-
-    def flush(self) -> list[ParserDelta]:
-        return self._drain(final=True)
 
     @property
     def in_thinking(self) -> bool:
@@ -551,16 +558,13 @@ class MessageFrameParser:
         else:
             self._state, self._kind = "outside", None
 
-    def _drain(self, final: bool) -> list[ParserDelta]:
-        if final:
-            self._buffer = _strip_partial_token(self._buffer, _FRAME_CONTROL_TOKENS)
+    def _drain_buffer(self, final: bool) -> list[ParserDelta]:
         out: list[ParserDelta] = []
         progress = True
         while progress:
             progress = False
             m = _FRAME_CONTROL_PATTERN.search(self._buffer)
-            safe_len = (m.start() if m else _safe_prefix_len(
-                self._buffer, _FRAME_MAX_TOKEN_LEN, final))
+            safe_len = m.start() if m else self._safe_prefix(final)
             head = self._buffer[:safe_len]
 
             if self._state == "header":
@@ -600,7 +604,7 @@ class MessageFrameParser:
             out.append(("content", self._header_buf))
             self._header_buf = ""
 
-        return [d for d in out if d[1]]
+        return out
 
     def _route_text(self, text: str) -> ParserDelta:
         if self._kind == _FRAME_THINKING:
@@ -619,7 +623,7 @@ _GEMMA_CONTROL_PATTERN = re.compile(
 _GEMMA_THINKING_CHANNELS = frozenset({"thought"})
 
 
-class GemmaChannelParser:
+class GemmaChannelParser(_BufferedChannelParser):
     """Gemma-4 channel parser.
 
     Simpler state machine than harmony: content is the default state (the
@@ -629,23 +633,15 @@ class GemmaChannelParser:
     content, ``thought`` routes to thinking.
     """
 
+    _control_tokens = _GEMMA_CONTROL_TOKENS
+    _max_token_len = _GEMMA_MAX_TOKEN_LEN
+
     def __init__(self, initial_thinking: bool = False):
         # ``initial_thinking``: the stream starts INSIDE an open ``thought``
         # channel (v1.79.63) -- the provider rendered ``<|channel>thought\n``
         # plus a partial trace to resume it, so the first token is reasoning.
         self._initial_thinking = initial_thinking
         self.reset()
-
-    def process_chunk(
-        self, text: str, token_id: int | None = None
-    ) -> list[ParserDelta]:
-        if not text:
-            return []
-        self._buffer += text
-        return self._drain(final=False)
-
-    def flush(self) -> list[ParserDelta]:
-        return self._drain(final=True)
 
     def reset(self) -> None:
         self._buffer = ""
@@ -657,12 +653,7 @@ class GemmaChannelParser:
             self._state = "content"
             self._current_channel = None
 
-    def _drain(self, final: bool) -> list[ParserDelta]:
-        if final:
-            # same reason as harmony: the loop below emits the WHOLE buffer
-            # when final, so a trailing partial (gemma's close token starts
-            # "<c") has to go before the drain, not after it
-            self._buffer = _strip_partial_token(self._buffer, _GEMMA_CONTROL_TOKENS)
+    def _drain_buffer(self, final: bool) -> list[ParserDelta]:
         out: list[ParserDelta] = []
         progress = True
         while progress:
@@ -681,8 +672,7 @@ class GemmaChannelParser:
                     # a stray <channel|> in content is dropped (structural noise)
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _GEMMA_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         out.append(("content", self._buffer[:safe_len]))
                         self._buffer = self._buffer[safe_len:]
@@ -710,8 +700,7 @@ class GemmaChannelParser:
                         self._current_channel = None
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _GEMMA_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         self._channel_name_buf += self._buffer[:safe_len]
                         self._buffer = self._buffer[safe_len:]
@@ -732,8 +721,7 @@ class GemmaChannelParser:
                         self._state = "in_name"
                     progress = True
                 else:
-                    safe_len = _safe_prefix_len(
-                        self._buffer, _GEMMA_MAX_TOKEN_LEN, final)
+                    safe_len = self._safe_prefix(final)
                     if safe_len > 0:
                         out.append(self._route_text(self._buffer[:safe_len]))
                         self._buffer = self._buffer[safe_len:]
@@ -753,7 +741,7 @@ class GemmaChannelParser:
             out.append(("content", self._channel_name_buf))
             self._channel_name_buf = ""
 
-        return [d for d in out if d[1]]
+        return out
 
     def _route_text(self, text: str) -> ParserDelta:
         if self._current_channel in _GEMMA_THINKING_CHANNELS:
@@ -898,7 +886,7 @@ def select_reasoning_parser(
     elif getattr(template_info, "has_message_frame_structure", False):
         parser = MessageFrameParser(initial_thinking=initial)
     elif getattr(template_info, "has_thinking_markers", False):
-        from heylook_llm.thinking_parser import HybridThinkingParser
+        from heylook_llm.thinking_parser import StreamingThinkingParser
 
         prefills = bool(getattr(template_info, "prefills_thinking", False))
         # A prefilling template (Qwen3.5/Qwen3.8/Qwen4) already closed `<think></think>`
@@ -908,7 +896,7 @@ def select_reasoning_parser(
         prefilled_closed = prefills and (
             thinking_enabled is False or (continuing and not resumes_thinking)
         )
-        parser = HybridThinkingParser(
+        parser = StreamingThinkingParser(
             initial_thinking=initial,
             allow_open=not prefilled_closed,
             strip_leading_open=bool(initial and prefills and not resumes_thinking),

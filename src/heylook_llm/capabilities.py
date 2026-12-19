@@ -59,79 +59,25 @@ def config_dict(config, *, exclude_unset: bool = False) -> dict:
 from heylook_llm.providers.common.template_info import (
     AUTO,
     SOURCE_FILES,
-    TEMPLATE_INPUT_FILES,
+    cached_template_info,
+    reply_follows_channel_hop,
+    template_info_from_body,
+    thinking_budget_markers,
 )
-
-_TEMPLATE_SOURCE_FILES = TEMPLATE_INPUT_FILES
 
 _SYMBOLIC_TEMPLATE_SOURCES = frozenset((AUTO, *SOURCE_FILES))
 
 
-def _template_stamp(model_path: str, source: str | None = None) -> tuple:
-    """File identity for every chat-template source in a model directory.
-
-    The cache key for the two template probes, and NOT a per-path key. Those
-    probes were keyed on the path alone, each justified by a comment saying
-    templates only change with a restart. The operator template override
-    (v2.0.22) made that false: the admin routes write
-    `chat_template.heylook.jinja` into the model's own directory at runtime,
-    and it is the TOP rung of the auto ladder. Nothing invalidated the caches
-    -- a model reload did not either -- so an override that enables thinking
-    was honoured by generation while /v1/models kept reporting the model as
-    unable to think and v3 kept hiding the toggle, until the process restarted.
-
-    Same shape as `gguf_metadata`'s context-length cache: the FILE's identity
-    is the key, so a write is seen and an unchanged file is never re-read. A
-    missing file stamps as absent, so creating or deleting the override both
-    count as a change.
-    """
-    stamp = []
-    for name in _TEMPLATE_SOURCE_FILES:
-        try:
-            st = (Path(model_path) / name).stat()
-            stamp.append((name, st.st_mtime_ns, st.st_size))
-        except OSError:
-            stamp.append((name, None, None))
-    if source:
-        stamp.append(("source", source))
-        if source not in _SYMBOLIC_TEMPLATE_SOURCES:
-            try:
-                st = Path(source).expanduser().stat()
-                stamp.append(("source_file", st.st_mtime_ns, st.st_size))
-            except OSError:
-                stamp.append(("source_file", None, None))
-    return tuple(stamp)
-
-
-@lru_cache(maxsize=64)
-def _template_supports_thinking(model_path: str, source: str | None, _stamp: tuple) -> bool:
+def template_supports_thinking(model_path: str, source: str | None = None) -> bool:
     """Whether the model's own chat template references ``enable_thinking``.
 
-    The template kwarg is the cross-model thinking mechanism (Qwen3 renders
-    <think> blocks, gemma-4 renders thought channels; transformers forwards
-    extra apply_chat_template kwargs as template variables), so the template
-    referencing the variable IS the capability signal -- no manual
-    heylook.toml flag needed. Cached per path: file reads on every
-    /v1/models call would add up, and templates only change with a restart
-    in practice.
+    Delegates directly to ``template_info.cached_template_info`` (which stamps
+    every template input file on stat) so there is only one cache layer.
     """
     try:
-        from heylook_llm.providers.common.template_info import cached_template_info
         return cached_template_info(Path(model_path), source).supports_enable_thinking
     except Exception:
         return False
-
-
-def template_supports_thinking(model_path: str, source: str | None = None) -> bool:
-    """Public probe: cached, but re-read when a template file changes.
-
-    Stamping is one `stat` per candidate filename, which is what buys the
-    correctness the plain per-path cache did not have. Cheap next to the
-    read-and-parse it guards, and unavoidable: the alternative is a
-    `cache_clear` call at every site that can write a template, which is the
-    hand-maintained second copy this repo derives away everywhere else.
-    """
-    return _template_supports_thinking(model_path, source, _template_stamp(model_path, source))
 
 
 def template_supports_thinking_budget(model_path: str, source: str | None = None) -> bool:
@@ -140,21 +86,7 @@ def template_supports_thinking_budget(model_path: str, source: str | None = None
     if _is_diffusion_checkpoint(model_path):
         return False
     try:
-        from heylook_llm.providers.common.template_info import (
-            cached_template_info, thinking_budget_markers)
         return thinking_budget_markers(cached_template_info(Path(model_path), source)) is not None
-    except Exception:
-        return False
-
-
-@lru_cache(maxsize=64)
-def _template_supports_tools(model_path: str, source: str | None, _stamp: tuple) -> bool:
-    try:
-        from heylook_llm.providers.common.template_info import cached_template_info
-        from heylook_llm.tool_calling import infer_tool_parser_name
-
-        body = cached_template_info(Path(model_path), source).chat_template
-        return infer_tool_parser_name(body) is not None
     except Exception:
         return False
 
@@ -189,7 +121,13 @@ def template_supports_tools(model_path: str, source: str | None = None) -> bool:
     """Whether the model's chat template supports tool calling (derived)."""
     if _is_diffusion_checkpoint(model_path):
         return False
-    return _template_supports_tools(model_path, source, _template_stamp(model_path, source))
+    try:
+        from heylook_llm.tool_calling import infer_tool_parser_name
+
+        body = cached_template_info(Path(model_path), source).chat_template
+        return infer_tool_parser_name(body) is not None
+    except Exception:
+        return False
 
 
 def template_supports_system_media_for_mlx(model_path: str, source: str | None = None) -> bool:
@@ -197,18 +135,47 @@ def template_supports_system_media_for_mlx(model_path: str, source: str | None =
     if not model_path:
         return False
     try:
-        from heylook_llm.providers.common.template_info import cached_template_info
         return cached_template_info(Path(model_path), source).supports_system_media
     except Exception:
         return False
+
+
+def _gguf_template_body(model_config) -> str | None:
+    """Resolve the in-force GGUF template body once per stat-checked file stamp."""
+    from heylook_llm.providers import gguf_describe
+    from heylook_llm.providers.contract import stamp
+
+    cfg = config_dict(model_config.config)
+    current = stamp(gguf_describe.static_inputs(model_config.id, cfg, True, {}))
+    return _cached_gguf_template_body(model_config.id, current, cfg.get("model_path"), cfg.get("chat_template_path"), cfg.get("use_sidecar_chat_template"))
+
+
+@lru_cache(maxsize=64)
+def _cached_gguf_template_body(
+    model_id: str,
+    _stamp: tuple,
+    model_path: str | None,
+    chat_template_path: str | None,
+    use_sidecar: bool | None,
+) -> str | None:
+    from heylook_llm import chat_template_files
+
+    cfg: dict = {}
+    if model_path is not None:
+        cfg["model_path"] = model_path
+    if chat_template_path is not None:
+        cfg["chat_template_path"] = chat_template_path
+    if use_sidecar is not None:
+        cfg["use_sidecar_chat_template"] = use_sidecar
+    return chat_template_files.view(model_id, "gguf", cfg).template
 
 
 def gguf_system_media_capable(model_config) -> bool:
     """Whether a GGUF model's in-force chat template renders system-turn media."""
     try:
         from heylook_llm import chat_template_files
-        cfg = config_dict(model_config.config)
-        body = chat_template_files.view(model_config.id, "gguf", cfg).template
+
+        body = _gguf_template_body(model_config)
         return chat_template_files.template_supports_system_media(body)
     except Exception:
         return False
@@ -217,14 +184,27 @@ def gguf_system_media_capable(model_config) -> bool:
 def gguf_tools_capable(model_config) -> bool:
     """Whether a GGUF model's in-force chat template supports tool calling."""
     try:
-        from heylook_llm import chat_template_files
         from heylook_llm.tool_calling import infer_tool_parser_name
 
-        cfg = config_dict(model_config.config)
-        body = chat_template_files.view(model_config.id, "gguf", cfg).template
+        body = _gguf_template_body(model_config)
         return infer_tool_parser_name(body) is not None
     except Exception:
         return False
+
+
+def gguf_thinking_budget_capable(model_config) -> bool:
+    """Whether a GGUF model's thinking format supports budget capping.
+
+    Mirrors MLX: refuses multi-token channel-hop formats (harmony, recipient
+    channels, message frames) that cannot be forced shut mid-channel.
+    """
+    try:
+        body = _gguf_template_body(model_config)
+    except Exception:
+        return True
+    if not body:
+        return True
+    return not reply_follows_channel_hop(template_info_from_body(body))
 
 
 def _mlx_serves_vision(model_config, serves_vision: bool | None = None) -> bool:
@@ -386,10 +366,10 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
             capabilities.append("audio")
         if gguf_thinking_capable(model_config):
             capabilities.append("thinking")
-            # llama-server's reasoning budget, applied where it found the
-            # template's thinking end tags (its own analysis; not visible
-            # from here, so a template it cannot read runs uncapped).
-            capabilities.append("thinking_budget")
+            # llama-server's reasoning budget, applied on non-channel-hop
+            # formats (same channel-hop refusal gate MLX enforces).
+            if gguf_thinking_budget_capable(model_config):
+                capabilities.append("thinking_budget")
         if gguf_tools_capable(model_config):
             capabilities.append("tools")
 

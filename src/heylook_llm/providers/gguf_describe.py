@@ -255,6 +255,11 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
                          source="llama.cpp decodes token by token"),
             "request_fields": Fact(provenance="derived",
                                    source="every sampler field reaches llama-server"),
+            "continue_final_message": Fact(
+                value="trailing_assistant_only",
+                provenance="derived",
+                source="llama-server continues only a trailing assistant turn (non-assistant continuations and continue_final_message=false on trailing assistant return 400)",
+            ),
         },
     )
 
@@ -286,15 +291,28 @@ def _thinking(model_id: str, cfg: dict):
     weights and the GGUF's embedded one can be told apart: the ladder that
     picks the spawn's template picks the controls too."""
     from heylook_llm import chat_template_files
+    from heylook_llm.providers.common.template_info import (
+        reply_follows_channel_hop,
+        template_info_from_body,
+        template_thinking_controls,
+    )
     from heylook_llm.providers.contract import public_value
-    from heylook_llm.thinking_controls import detect
 
-    controls = detect(chat_template_files.view(model_id, "gguf", cfg).template)
+    view = chat_template_files.view(model_id, "gguf", cfg)
+    controls = template_thinking_controls(view.template)
     if controls is None:
         return None
     path, _ = _provider().resolve_chat_template(cfg, model_id, log=False)
     budget = None
-    if controls.get("switch"):
+    if view.template and reply_follows_channel_hop(template_info_from_body(view.template)):
+        budget = {
+            "enforced": False,
+            "reason": (
+                "this model leaves its reasoning channel with a multi-token sequence, "
+                "so thinking_budget_tokens cannot be forced"
+            ),
+        }
+    elif controls.get("switch"):
         # llama-server finds the thinking end tags per request with its own
         # chat parser and applies the budget only where it does; it exposes
         # no static answer (/props' template caps carry none), so this is
@@ -420,5 +438,10 @@ def _cache_profile(cfg: dict, settings: dict) -> dict:
         value=cms_val,
         provenance="configured" if settings["checkpoint_min_step"].provenance == "configured" else "derived",
         source=f"minimum tokens between checkpoints ({cms_reason})")
+    out["warm_open_user_turn"] = Fact(
+        value=False,
+        provenance="derived",
+        source="llama-server requires a trailing user turn and closed prompt for /v1/cache/warm (open_final_user_turn=true is MLX-only)",
+    )
     return out
 

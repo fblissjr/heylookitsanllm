@@ -82,14 +82,23 @@ def test_every_row_honours_the_contract_loaded_or_not(client):
     for route, row in before:
         _check(route, row)
 
-    # Load one model: the observed half joins, the shape does not change.
-    mid = before[0][1]["id"]
-    assert client.post(f"/v1/models/{mid}/load").status_code == 200
+    # Load BOTH engines (MLX and GGUF): each observed half joins and the shape
+    # stays invariant across unloaded and loaded rows.
+    seen_providers = set()
+    for _, row in before:
+        if row["provider"] in seen_providers:
+            continue
+        seen_providers.add(row["provider"])
+        assert client.post(f"/v1/models/{row['id']}/load").status_code == 200
+    assert seen_providers == set(PROVIDER_CONFIG_CLASSES)
     after = _rows(client)
     for route, row in after:
         _check(route, row)
+        if row["provider"] == "gguf":
+            assert row["engine"]["context"]["running"]["provenance"] == "observed"
+            assert row["engine"]["template"]["caps"]["provenance"] == "observed"
 
-    for slot in ("settings", "cache"):
+    for slot in ("settings", "cache", "speculative", "decoding"):
         sets = {}
         for _, row in before + after:
             sets.setdefault(row["provider"], set()).add(frozenset(row["engine"][slot]))

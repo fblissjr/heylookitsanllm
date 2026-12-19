@@ -66,6 +66,17 @@ GLOBAL_SAMPLER_FLOOR = {
 
 VENDOR_SAMPLING_KEYS = ('temperature', 'top_p', 'top_k')
 
+# The request fields DiffusionStrategy.generate reads: raw temperature and
+# max_tokens, plus the thinking switch and depth rendered into the prompt.
+# Canonical zero-MLX home so contract tests and mlx_describe can read it
+# without importing MLX.
+DIFFUSION_REQUEST_FIELDS = (
+    'temperature',
+    'max_tokens',
+    'enable_thinking',
+    'reasoning_effort',
+)
+
 
 # Model-config / request keys the cascade resolves. Providers whose config
 # class lacks a key simply never contribute it; unknown keys in the result
@@ -369,6 +380,35 @@ def resolve_effective_sampling_trace(
                 "reason": drop_reason,
             })
     return SamplingTrace(values=merged, sources=sources, dropped=tuple(dropped))
+
+
+def drop_sampling_key(
+    values: dict[str, Any],
+    sources: dict[str, str],
+    dropped: list[dict[str, str]],
+    key: str,
+    reason: str,
+    *,
+    record_sources: tuple[str, ...] | None = None,
+) -> None:
+    """Remove ``key`` from resolved sampling dicts and record one dropped receipt.
+
+    Shared by MLX and GGUF so capability-based drops produce identical
+    ``SamplingReport`` entries across engines.
+    """
+    if key not in values:
+        return
+    prev_source = sources.pop(key, "request")
+    values.pop(key, None)
+    if record_sources is not None and prev_source not in record_sources:
+        return
+    if any(d.get("key") == key and d.get("reason") == reason for d in dropped):
+        return
+    dropped.append({
+        "key": key,
+        "source": prev_source,
+        "reason": reason,
+    })
 
 
 def resolve_effective_sampling(request: Any, model_config: dict,

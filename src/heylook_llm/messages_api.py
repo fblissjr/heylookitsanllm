@@ -54,7 +54,7 @@ from heylook_llm.reasoning_parser import (
     PassThroughParser,
     parser_factory_for,
 )
-from heylook_llm.thinking_parser import HybridThinkingParser
+from heylook_llm.thinking_parser import StreamingThinkingParser
 from heylook_llm.stop_sequences import StopSequenceFilter, truncate as truncate_at_stop
 
 messages_router = APIRouter(
@@ -87,7 +87,7 @@ class StreamingEventTranslator:
         self.current_block_type: str | None = None
         # Format-aware parser injected per model (select_reasoning_parser);
         # the <think>-marker parser stays the default for direct constructions.
-        self.thinking_parser = thinking_parser if thinking_parser is not None else HybridThinkingParser()
+        self.thinking_parser = thinking_parser if thinking_parser is not None else StreamingThinkingParser()
         # Post-thinking tool-call extractor (MLX inline tool markers -> tool_use
         # blocks; None on GGUF where llama-server parses them natively).
         self._tool_filter = tool_filter

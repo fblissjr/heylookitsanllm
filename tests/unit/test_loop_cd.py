@@ -129,12 +129,12 @@ class TestLoopContrastDetection:
 class TestLoopContrastWiringAndGuards:
     def test_drafting_blocker_disables_spec_decode_when_positive(self):
         pytest.importorskip("mlx.core")
-        from heylook_llm.providers.common.vlm_engine import drafting_blocker
+        from heylook_llm.providers.common.vlm_engine import drafting_blocker_info
 
-        assert drafting_blocker([], draft_kind="mtp", loop_contrast=None) is None
-        assert drafting_blocker([], draft_kind="mtp", loop_contrast=0.0) is None
-        reason = drafting_blocker([], draft_kind="mtp", loop_contrast=0.5)
-        assert reason is not None and "loop_contrast" in reason
+        assert drafting_blocker_info([], draft_kind="mtp", loop_contrast=None) is None
+        assert drafting_blocker_info([], draft_kind="mtp", loop_contrast=0.0) is None
+        info = drafting_blocker_info([], draft_kind="mtp", loop_contrast=0.5)
+        assert info is not None and info[0] == "loop_contrast" and "loop_contrast" in info[1]
 
     def test_wrap_language_model_identity_when_off_and_proxy_when_on(self):
         lm = MagicMock(name="lm")

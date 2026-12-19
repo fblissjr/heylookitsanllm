@@ -244,8 +244,9 @@ class TestTemplateProbeCaching:
         toggle on, and it is the thing that was wrong.
         """
         import heylook_llm.capabilities as caps
+        from heylook_llm.providers.common import template_info
 
-        caps._template_supports_thinking.cache_clear()
+        template_info._cached_template_info.cache_clear()
         (tmp_path / "chat_template.jinja").write_text(
             "{% for m in messages %}{{ m.content }}{% endfor %}")
         assert caps.template_supports_thinking(str(tmp_path)) is False

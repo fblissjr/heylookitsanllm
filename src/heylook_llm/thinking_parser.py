@@ -14,7 +14,7 @@ model's output then starts inside the block and never emits the opening
 tag itself. Selection is driven by ``ModelTemplateInfo.prefills_thinking``
 + the request's effective thinking flag (see select_reasoning_parser).
 """
-from typing import Any, Tuple, Optional, List
+from typing import Any, Tuple, Optional
 
 
 class StreamingThinkingParser:
@@ -44,16 +44,21 @@ class StreamingThinkingParser:
         self._close_tag = close_tag
         self.reset()
 
-    def process_chunk(self, chunk_text: str) -> list[Tuple[str, str]]:
+    def process_chunk(
+        self, chunk_text: str, token_id: Optional[int] = None
+    ) -> list[Tuple[str, str]]:
         """
         Process a chunk of streamed text and return deltas.
 
         Args:
             chunk_text: The next chunk of generated text
+            token_id: Ignored (accepted to satisfy the ReasoningParser protocol)
 
         Returns:
-            List of tuples (delta_type, text) where delta_type is 'thinking' or 'content'
+            List of non-empty tuples (delta_type, text) where delta_type is
+            'thinking' or 'content'
         """
+        del token_id
         if not chunk_text:
             return []
 
@@ -185,7 +190,7 @@ class StreamingThinkingParser:
                     self.buffer = ""
                 break
 
-        return results
+        return [d for d in results if d[1]]
 
     def flush(self) -> list[Tuple[str, str]]:
         """
@@ -211,13 +216,13 @@ class StreamingThinkingParser:
                     self.buffer = ""
                     self.in_thinking = False
                     self.thinking_complete = True
-                    return results
+                    return [d for d in results if d[1]]
             if self.in_thinking:
                 results.append(('thinking', self.buffer))
             else:
                 results.append(('content', self.buffer))
             self.buffer = ""
-        return results
+        return [d for d in results if d[1]]
 
     def reset(self):
         """Reset parser state for reuse."""
@@ -225,49 +230,3 @@ class StreamingThinkingParser:
         self.in_thinking = self._initial_thinking
         self.thinking_complete = (not self._initial_thinking) and (not self._allow_open)
         self._at_output_start = bool(self._initial_thinking and self._strip_leading_open)
-
-
-class HybridThinkingParser:
-    """ReasoningParser adapter over StreamingThinkingParser (text-based;
-    see module docstring).
-
-    The name and the ``token_id`` parameter survive from the retired
-    token-level mode so existing call sites and the ReasoningParser
-    protocol stay stable; ``token_id`` is ignored.
-
-    Declared-specials stripping is NOT here: its rolling holdback -- born in
-    this class, because the inner parser's tag-holdback splits specials
-    across deltas -- now serves all four parsers as
-    ``reasoning_parser.StripSpecials``, which the factory composes over this
-    one (docs/parser_strip_unification.md).
-    """
-
-    def __init__(
-        self,
-        initial_thinking: bool = False,
-        *,
-        allow_open: bool = True,
-        strip_leading_open: bool = False,
-        tool_exit_spec: Any = None,
-        open_tag: str = "<think>",
-        close_tag: str = "</think>",
-    ):
-        self._parser = StreamingThinkingParser(
-            initial_thinking=initial_thinking,
-            allow_open=allow_open,
-            strip_leading_open=strip_leading_open,
-            tool_exit_spec=tool_exit_spec,
-            open_tag=open_tag,
-            close_tag=close_tag,
-        )
-
-    def process_chunk(
-        self, text: str, token_id: Optional[int] = None
-    ) -> List[Tuple[str, str]]:
-        return [d for d in self._parser.process_chunk(text) if d[1]]
-
-    def flush(self) -> List[Tuple[str, str]]:
-        return [d for d in self._parser.flush() if d[1]]
-
-    def reset(self):
-        self._parser.reset()

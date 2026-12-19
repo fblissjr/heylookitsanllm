@@ -15,7 +15,7 @@ import pytest
 
 from heylook_llm.config import ChatRequest
 from heylook_llm.reasoning_parser import select_reasoning_parser
-from heylook_llm.thinking_parser import HybridThinkingParser
+from heylook_llm.thinking_parser import StreamingThinkingParser
 
 
 def _req(messages, flag=None):
@@ -65,7 +65,7 @@ class TestParserContinuationEdge:
 
     def test_prefilled_thinking_arms_parser_normally(self):
         parser = select_reasoning_parser(_PrefillingTemplate(), thinking_enabled=True)
-        assert isinstance(parser, HybridThinkingParser)
+        assert isinstance(parser, StreamingThinkingParser)
         content, thinking = self._channels(parser, "still inside the block")
         assert thinking == "still inside the block"
         assert content == ""

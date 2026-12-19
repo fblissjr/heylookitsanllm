@@ -18,12 +18,14 @@ import re
 import uuid
 from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence, Union
 
+from heylook_llm import json_codec
 from heylook_llm.providers.base import InvalidGenerationRequest
 
 # Mirrors mlx_vlm.tools.registry.SPECS marker signatures so unloaded capability
 # probes derive `"tools"` from the model's chat template without importing MLX.
 _TEMPLATE_TOOL_SPECS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
     ("atem", (("<atem:function_calls>", "<atem:invoke"),)),
+    ("ergo", (("<ctrl3>", "<ctrl4>"),)),
     ("gemma4", (("<|tool_call>",),)),
     ("cohere2_moe", (("<|START_ACTION|>",),)),
     ("deepseek_v4", (("<｜DSML｜tool_calls>",),)),
@@ -51,16 +53,37 @@ _TEMPLATE_TOOL_SPECS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
 )
 
 
-def infer_tool_parser_name(chat_template: Optional[str]) -> Optional[str]:
+def _template_text(chat_template: Any) -> str:
+    """Flatten str / dict / list multi-variant chat templates into searchable text."""
+    if isinstance(chat_template, str):
+        return chat_template
+    if isinstance(chat_template, dict):
+        return "\n".join(v for v in chat_template.values() if isinstance(v, str))
+    if isinstance(chat_template, (list, tuple)):
+        parts: list[str] = []
+        for item in chat_template:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                tmpl = item.get("template")
+                if isinstance(tmpl, str):
+                    parts.append(tmpl)
+        return "\n".join(parts)
+    return ""
+
+
+def infer_tool_parser_name(chat_template: Any) -> Optional[str]:
     """Return the tool-call format name for a chat template, or None.
 
     Pure-Python mirror of ``mlx_vlm.tools.registry._infer_tool_parser`` so
-    capability discovery never forces an MLX import.
+    capability discovery never forces an MLX import. Accepts str, dict, or
+    list multi-variant templates.
     """
-    if not chat_template or not isinstance(chat_template, str):
+    text = _template_text(chat_template)
+    if not text:
         return None
     for name, marker_groups in _TEMPLATE_TOOL_SPECS:
-        if any(all(m in chat_template for m in group) for group in marker_groups):
+        if any(all(m in text for m in group) for group in marker_groups):
             return name
     return None
 
@@ -69,6 +92,7 @@ def infer_tool_parser_name(chat_template: Optional[str]) -> Optional[str]:
 # survive StripSpecials when a request passes ``tools`` so the downstream
 # ToolCallStreamFilter / mlx_vlm.tools parser can see and consume them.
 _TOOL_PRESERVE_TOKENS: dict[str, frozenset[str]] = {
+    "ergo": frozenset({"<ctrl3>", "<ctrl4>"}),
     "gemma4": frozenset({"<|tool_call>", "<tool_call|>", '<|"|>'}),
     "cohere2_moe": frozenset({"<|START_ACTION|>", "<|END_ACTION|>"}),
     "deepseek_v4": frozenset({"<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"}),
@@ -258,6 +282,30 @@ def normalize_tool_calls_for_jinja(tool_calls: Optional[list[dict[str, Any]]]) -
     return out
 
 
+def format_openai_tool_call(
+    name: str,
+    arguments: Any,
+    index: int,
+    *,
+    call_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Canonical OpenAI-vocabulary ``tool_call`` dict encoded via ``json_codec``."""
+    args_json = (
+        arguments
+        if isinstance(arguments, str)
+        else json_codec.dumps(_canonicalize_json_value(arguments))
+    )
+    return {
+        "id": call_id or f"call_{uuid.uuid4().hex[:16]}",
+        "type": "function",
+        "index": index,
+        "function": {
+            "name": name,
+            "arguments": args_json,
+        },
+    }
+
+
 def normalize_tool_calls_for_openai_wire(tool_calls: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
     """Ensure ``tool_calls[].function.arguments`` are canonical JSON strings for llama-server."""
     if not tool_calls:
@@ -270,21 +318,93 @@ def normalize_tool_calls_for_openai_wire(tool_calls: Optional[list[dict[str, Any
             fn_copy = dict(fn)
             args = fn_copy.get("arguments", {})
             if not isinstance(args, str):
-                fn_copy["arguments"] = json.dumps(
-                    _canonicalize_json_value(args), ensure_ascii=False, sort_keys=True
-                )
+                fn_copy["arguments"] = json_codec.dumps(_canonicalize_json_value(args))
             else:
                 try:
                     parsed = json.loads(args) if args.strip() else None
                 except json.JSONDecodeError:
                     parsed = None
                 if isinstance(parsed, (dict, list)):
-                    fn_copy["arguments"] = json.dumps(
-                        _canonicalize_json_value(parsed), ensure_ascii=False, sort_keys=True
-                    )
+                    fn_copy["arguments"] = json_codec.dumps(_canonicalize_json_value(parsed))
             tc_copy["function"] = fn_copy
         out.append(tc_copy)
     return out
+
+
+def validate_tool_choice(
+    tools: Optional[Sequence[dict[str, Any]]],
+    tool_choice: Any,
+) -> Optional[list[dict[str, Any]]]:
+    """Validate OpenAI-vocabulary ``tool_choice`` symmetrically across MLX and GGUF.
+
+    Returns the effective tool subset (``None`` for ``tool_choice="none"`` or
+    empty tools) or raises ``InvalidGenerationRequest`` (400).
+    """
+    available = list(tools or [])
+    if tool_choice is None:
+        return available or None
+    if isinstance(tool_choice, str):
+        if tool_choice == "none":
+            return None
+        if tool_choice == "auto":
+            return available or None
+        if tool_choice == "required":
+            if not available:
+                raise InvalidGenerationRequest(
+                    "tool_choice 'any'/'required' requires at least one tool."
+                )
+            return available
+        raise InvalidGenerationRequest(f"Invalid tool_choice: {tool_choice!r}")
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn = tool_choice.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name:
+            raise InvalidGenerationRequest("Specific tool_choice requires function.name.")
+        selected = [
+            t for t in available
+            if isinstance(t.get("function"), dict) and t["function"].get("name") == name
+        ]
+        if not selected:
+            raise InvalidGenerationRequest(f"tool_choice references unknown tool {name!r}.")
+        return selected
+    raise InvalidGenerationRequest(f"Invalid tool_choice: {tool_choice!r}")
+
+
+def validate_tools_request(
+    model_id: str,
+    template_body: Any,
+    tools: Optional[Sequence[dict[str, Any]]],
+    tool_choice: Any = None,
+    *,
+    template_caps: Optional[dict[str, Any]] = None,
+    allow_caps_override: bool = False,
+) -> Optional[str]:
+    """Shared pre-generation tool support & ``tool_choice`` gate for MLX and GGUF.
+
+    Returns the inferred parser name (or ``None`` when no tools are requested
+    or when ``allow_caps_override`` trusts llama-server ``/props``). Raises
+    ``InvalidGenerationRequest`` (HTTP 400) when the model template cannot
+    serve tools or ``tool_choice`` is invalid.
+    """
+    if tool_choice is not None:
+        validate_tool_choice(tools, tool_choice)
+    if not tools:
+        return None
+    if isinstance(template_caps, dict) and template_caps.get("supports_tools") is False:
+        raise InvalidGenerationRequest(
+            f"Model '{model_id}' chat template does not support tool calling."
+        )
+    parser_name = infer_tool_parser_name(template_body)
+    if parser_name is not None:
+        return parser_name
+    if allow_caps_override and isinstance(template_caps, dict) and template_caps.get("supports_tools") is True:
+        return None
+    if allow_caps_override and not _template_text(template_body):
+        # Unit-test / degraded GGUF spawn where no template text was observable.
+        return None
+    raise InvalidGenerationRequest(
+        f"Model '{model_id}' chat template does not support tool calling."
+    )
 
 
 def _with_tool_choice_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -310,43 +430,21 @@ def prepare_tool_choice_policy(
 
     Raises ``InvalidGenerationRequest`` (400) for invalid or mismatched choices.
     """
-    available = list(tools or [])
-    if tool_choice is None:
-        return messages, available or None
-
-    if isinstance(tool_choice, str):
-        if tool_choice == "none":
-            return messages, None
-        if tool_choice == "auto":
-            return messages, available or None
-        if tool_choice == "required":
-            if not available:
-                raise InvalidGenerationRequest("tool_choice 'any'/'required' requires at least one tool.")
-            instruction = (
-                "You must call one or more of the available functions to answer the "
-                "user's request. Do not answer directly without calling a function."
-            )
-            return _with_tool_choice_instruction(messages, instruction), available
-        raise InvalidGenerationRequest(f"Invalid tool_choice: {tool_choice!r}")
-
-    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
-        fn = tool_choice.get("function")
-        name = fn.get("name") if isinstance(fn, dict) else None
-        if not isinstance(name, str) or not name:
-            raise InvalidGenerationRequest("Specific tool_choice requires function.name.")
-        selected = [
-            t for t in available
-            if isinstance(t.get("function"), dict) and t["function"].get("name") == name
-        ]
-        if not selected:
-            raise InvalidGenerationRequest(f"tool_choice references unknown tool {name!r}.")
+    selected = validate_tool_choice(tools, tool_choice)
+    if tool_choice is None or tool_choice in ("none", "auto"):
+        return messages, selected
+    if tool_choice == "required":
         instruction = (
-            f"You must call the {name!r} function to answer the user's request. "
-            "Do not call any other function and do not answer directly."
+            "You must call one or more of the available functions to answer the "
+            "user's request. Do not answer directly without calling a function."
         )
         return _with_tool_choice_instruction(messages, instruction), selected
-
-    raise InvalidGenerationRequest(f"Invalid tool_choice: {tool_choice!r}")
+    name = tool_choice["function"]["name"]
+    instruction = (
+        f"You must call the {name!r} function to answer the user's request. "
+        "Do not call any other function and do not answer directly."
+    )
+    return _with_tool_choice_instruction(messages, instruction), selected
 
 
 class ToolCallStreamFilter:
@@ -820,6 +918,90 @@ def _qwen4_schema_properties(root_schema: Optional[dict]) -> dict[str, Any]:
     return dict(props) if isinstance(props, dict) else {}
 
 
+class SchemaParamCodec:
+    """Format-neutral stdlib JSON Schema parameter decoder & validator.
+
+    Shared by native tool-call parsers (Qwen4, ATEM, and future native parsers)
+    to resolve local ``$ref`` pointers, reject non-finite floats (NaN/Inf),
+    preserve string-only fields verbatim, and coerce typed parameter strings.
+    """
+
+    STRING_ONLY: frozenset[str] = _QWEN4_STRING_ONLY
+    JSON_TYPES: frozenset[str] = _QWEN4_JSON_TYPES
+
+    @staticmethod
+    def parse_finite_float(token: str) -> float:
+        return _parse_finite_float(token)
+
+    @staticmethod
+    def resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
+        return _qwen4_resolve_local_ref(ref, root_schema)
+
+    @staticmethod
+    def schema_types(
+        schema: Any, root_schema: Optional[dict], open_refs: frozenset[str] = frozenset()
+    ) -> Optional[frozenset[str]]:
+        return _qwen4_schema_types(schema, root_schema, open_refs)
+
+    @staticmethod
+    def matches_schema(
+        value: Any,
+        schema: Any,
+        root_schema: Optional[dict],
+        open_refs: frozenset[str] = frozenset(),
+    ) -> bool:
+        return _qwen4_matches_schema(value, schema, root_schema, open_refs)
+
+    @staticmethod
+    def decode_value(raw: str, schema: Any, root_schema: Optional[dict]) -> Any:
+        return _qwen4_decode_value(raw, schema, root_schema)
+
+    @staticmethod
+    def required_keys(
+        schema: Any, root_schema: Optional[dict], open_refs: frozenset[str] = frozenset()
+    ) -> set[str]:
+        return _qwen4_required_keys(schema, root_schema, open_refs)
+
+    @staticmethod
+    def schema_properties(root_schema: Optional[dict]) -> dict[str, Any]:
+        return _qwen4_schema_properties(root_schema)
+
+    @staticmethod
+    def find_function(
+        name: str, tools: Optional[Sequence[dict[str, Any]]]
+    ) -> Optional[dict[str, Any]]:
+        return _qwen4_find_function(name, tools)
+
+    @classmethod
+    def parse_param_value(
+        cls,
+        raw_value: str,
+        param_schema: Optional[dict[str, Any]],
+        root_schema: Optional[dict[str, Any]],
+    ) -> Any:
+        allowed = (
+            cls.schema_types(param_schema, root_schema)
+            if param_schema is not None
+            else None
+        )
+        if allowed == cls.STRING_ONLY:
+            return raw_value
+        stripped = raw_value.strip()
+        if not stripped:
+            return raw_value
+        try:
+            parsed = json.loads(stripped, parse_constant=cls.parse_finite_float)
+        except (ValueError, json.JSONDecodeError):
+            return raw_value
+        if (
+            param_schema is not None
+            and root_schema is not None
+            and not cls.matches_schema(parsed, param_schema, root_schema)
+        ):
+            return raw_value
+        return parsed
+
+
 def _qwen4_parameter_key(line: str) -> Optional[str]:
     if line.startswith(_QWEN4_PARAM_OPEN) and line.endswith(">"):
         return line[len(_QWEN4_PARAM_OPEN) : -1]
@@ -1113,15 +1295,7 @@ class Qwen4ToolStreamFilter:
             self.repaired_count += 1
         idx = self._call_index
         self._call_index += 1
-        return {
-            "id": f"call_{uuid.uuid4().hex[:16]}",
-            "type": "function",
-            "index": idx,
-            "function": {
-                "name": call["name"],
-                "arguments": json.dumps(call["arguments"], ensure_ascii=False),
-            },
-        }
+        return format_openai_tool_call(call["name"], call["arguments"], idx)
 
     def _consume(self, events: list[Union[str, _Qwen4Block]]) -> tuple[str, list[dict[str, Any]]]:
         emit_parts: list[str] = []
@@ -1173,27 +1347,7 @@ def _atem_parse_param_value(
     param_schema: Optional[dict[str, Any]],
     root_schema: Optional[dict[str, Any]],
 ) -> Any:
-    allowed = (
-        _qwen4_schema_types(param_schema, root_schema)
-        if param_schema is not None
-        else None
-    )
-    if allowed == _QWEN4_STRING_ONLY:
-        return raw_value
-    stripped = raw_value.strip()
-    if not stripped:
-        return raw_value
-    try:
-        parsed = json.loads(stripped, parse_constant=_parse_finite_float)
-    except (ValueError, json.JSONDecodeError):
-        return raw_value
-    if (
-        param_schema is not None
-        and root_schema is not None
-        and not _qwen4_matches_schema(parsed, param_schema, root_schema)
-    ):
-        return raw_value
-    return parsed
+    return SchemaParamCodec.parse_param_value(raw_value, param_schema, root_schema)
 
 
 def parse_atem_tool_calls(
@@ -1214,17 +1368,13 @@ def parse_atem_tool_calls(
         body = inv_match.group(2)
         if not name:
             continue
-        function = _qwen4_find_function(name, tools)
+        function = SchemaParamCodec.find_function(name, tools)
         root_schema = (
             function.get("parameters")
             if isinstance(function, dict) and isinstance(function.get("parameters"), dict)
             else None
         )
-        properties = (
-            root_schema.get("properties")
-            if isinstance(root_schema, dict) and isinstance(root_schema.get("properties"), dict)
-            else {}
-        )
+        properties = SchemaParamCodec.schema_properties(root_schema)
         arguments: dict[str, Any] = {}
         for p_match in _ATEM_PARAM_RE.finditer(body):
             key = html.unescape(p_match.group(1))
@@ -1239,7 +1389,7 @@ def parse_atem_tool_calls(
             elif val.endswith("\n"):
                 val = val[:-1]
             p_schema = properties.get(key) if isinstance(properties.get(key), dict) else None
-            arguments[key] = _atem_parse_param_value(val, p_schema, root_schema)
+            arguments[key] = SchemaParamCodec.parse_param_value(val, p_schema, root_schema)
         calls.append({"name": name, "arguments": arguments})
 
     if not calls:
@@ -1262,15 +1412,7 @@ class AtemToolStreamFilter(ToolCallStreamFilter):
                 idx = self._call_index
                 self._call_index += 1
                 formatted.append(
-                    {
-                        "id": f"call_{uuid.uuid4().hex[:16]}",
-                        "type": "function",
-                        "index": idx,
-                        "function": {
-                            "name": call["name"],
-                            "arguments": json.dumps(call["arguments"], ensure_ascii=False),
-                        },
-                    }
+                    format_openai_tool_call(call["name"], call["arguments"], idx)
                 )
             return formatted, remaining
 

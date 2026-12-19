@@ -181,7 +181,7 @@ def _tiny_mistral5_params(
 
 @pytest.mark.unit
 def test_mistral5_thinking_parser_bracket_tags_streaming() -> None:
-    from heylook_llm.thinking_parser import HybridThinkingParser, StreamingThinkingParser
+    from heylook_llm.thinking_parser import StreamingThinkingParser
 
     parser = StreamingThinkingParser(open_tag="[THINK]", close_tag="[/THINK]")
     stream = ["[", "TH", "INK]", "let me ", "think", "[/", "THI", "NK]", "Final answer."]
@@ -202,10 +202,10 @@ def test_mistral5_thinking_parser_bracket_tags_streaming() -> None:
     assert "".join(thinking_parts) == "let me think"
     assert "".join(text_parts) == "Final answer."
 
-    hybrid = HybridThinkingParser(open_tag="[THINK]", close_tag="[/THINK]")
-    h_chunks = hybrid.process_chunk("[THINK]step 1[/THINK]42") + hybrid.flush()
-    assert "".join(t for k, t in h_chunks if k == "thinking") == "step 1"
-    assert "".join(t for k, t in h_chunks if k != "thinking") == "42"
+    single = StreamingThinkingParser(open_tag="[THINK]", close_tag="[/THINK]")
+    s_chunks = single.process_chunk("[THINK]step 1[/THINK]42") + single.flush()
+    assert "".join(t for k, t in s_chunks if k == "thinking") == "step 1"
+    assert "".join(t for k, t in s_chunks if k != "thinking") == "42"
 
 
 @pytest.mark.unit

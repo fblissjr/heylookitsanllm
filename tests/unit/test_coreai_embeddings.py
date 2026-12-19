@@ -214,7 +214,7 @@ def test_model_importer_discovers_ane_and_mlx_siblings_without_descending(tmp_pa
 
     mlx_mc = ModelConfig(**by_id[mlx_dir.name])
     mlx_desc = contract.describe(mlx_mc)
-    assert mlx_desc.runtime.value == "mlx-vlm"
+    assert mlx_desc.runtime.value == "mlx"
     assert mlx_desc.context.length.value == GEMMA2_CONTEXT
 
 

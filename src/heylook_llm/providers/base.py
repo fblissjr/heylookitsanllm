@@ -730,3 +730,48 @@ class BaseProvider(ABC):
         # so. A running generation holds a reference to its provider, so
         # reaching that branch at all means one was dropped.
         self.unload(drain=False)
+
+
+def describe_oom_headroom(
+    model_id: str,
+    config: dict,
+    *,
+    engine_label: str,
+    raw_error: str = "",
+    hard_working_set: bool = False,
+) -> str:
+    """Enrich a Metal / GPU OOM failure with live working-set headroom and sysctl guidance.
+
+    Shared by MLXProvider and LlamaServerProvider so both engines surface the
+    same actionable diagnostic when unified-memory working set is exhausted.
+    """
+    from .. import ram_fit
+
+    text = (
+        f"{engine_label} compute error for '{model_id}' -- on Metal "
+        f"this is almost always the GPU working set running out "
+        f"(Insufficient Memory) at decode time"
+    )
+    try:
+        report = ram_fit.fit_for_config(dict(config), hard_working_set=hard_working_set)
+    except Exception:  # noqa: BLE001
+        report = None
+    if report is not None and report.kv_headroom_gb is not None:
+        text += (
+            f"; this model has {report.kv_headroom_gb:.1f} GiB of "
+            f"working-set headroom for KV + compute at "
+            f"{report.working_set_gb:.0f} GiB"
+        )
+        if report.sysctl_suggest_mb:
+            text += (
+                f". Raise the ceiling: sudo sysctl "
+                f"iogpu.wired_limit_mb={report.sysctl_suggest_mb} "
+                f"(scripts/gpu_wired_limit.sh persists it)"
+            )
+        if hard_working_set:
+            text += ", or lower context_length / unload idle caches on this model"
+        else:
+            text += ", or lower ctx_size / n_ubatch on this model"
+    elif raw_error:
+        text += f" ({raw_error})"
+    return text + "."

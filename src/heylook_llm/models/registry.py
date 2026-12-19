@@ -55,6 +55,7 @@ class NativeDrafterSpec:
     architectures: tuple[str, ...] = ()
     convert_qwen4_fp8: bool = False
     bind_and_clear_cache: bool = True
+    default_runtime_block_size: Optional[int] = None
 
 
 NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
@@ -140,6 +141,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         module="gemma4.assistant",
         config_cls="Gemma4AssistantConfig",
         model_cls="Gemma4AssistantDraftModel",
+        default_runtime_block_size=5,
     ),
     NativeDrafterSpec(
         model_types=("gemma4_dspark",),
@@ -169,6 +171,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         module="qwen3_5.mtp",
         config_cls="Qwen3_5MTPConfig",
         model_cls="Qwen3_5MTPDraftModel",
+        default_runtime_block_size=4,
     ),
     NativeDrafterSpec(
         model_types=("qwen4_exp_mtp",),
@@ -177,6 +180,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         config_cls="Qwen4ExpMTPConfig",
         model_cls="Qwen4ExpMTPDraftModel",
         convert_qwen4_fp8=True,
+        default_runtime_block_size=4,
     ),
     NativeDrafterSpec(
         model_types=("mistral5_mtp", "nemochonk_mtp"),
@@ -185,6 +189,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         config_cls="Mistral5MTPConfig",
         model_cls="Mistral5MTPDraftModel",
         bind_and_clear_cache=False,
+        default_runtime_block_size=4,
     ),
 )
 
@@ -397,7 +402,10 @@ def _instantiate_native_model(
     return cfg, model_cls(cfg)
 
 
-def _match_drafter_spec(raw_cfg: dict[str, Any]) -> Optional[NativeDrafterSpec]:
+def match_native_drafter_spec(raw_cfg: dict[str, Any]) -> Optional[NativeDrafterSpec]:
+    """Match a drafter checkpoint config.json dict to its :class:`NativeDrafterSpec`, or ``None``."""
+    if not isinstance(raw_cfg, dict):
+        return None
     mt = str(raw_cfg.get("model_type") or "").strip().lower()
     architectures = set(raw_cfg.get("architectures") or ())
     dflash_cfg = raw_cfg.get("dflash_config")
@@ -412,6 +420,9 @@ def _match_drafter_spec(raw_cfg: dict[str, Any]) -> Optional[NativeDrafterSpec]:
         )
         return _DRAFTER_SPEC_BY_TYPE["dflash2" if is_dflash2 else "qwen3_dflash"]
     return None
+
+
+_match_drafter_spec = match_native_drafter_spec
 
 
 def _load_standalone_drafter(

@@ -907,3 +907,372 @@ def prepare_multimodal_inputs(
         inputs = _strip_spurious_leading_bos(inputs, processor, prompts)
     inputs = _normalize_ragged_media_lists(inputs)
     return inputs
+
+
+# ---------------------------------------------------------------------------
+# Prompt templating, thinking criteria & media-role guards (extracted from
+# mlx_provider.py so image_plan.py, strategies, and unit tests stay zero-MLX)
+# ---------------------------------------------------------------------------
+
+def vlm_prepare_inputs(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Prepare VLM inputs with add_special_tokens forwarding and visual-padding trim."""
+    from .gemma4_vision import trim_visual_padding
+    from .mlx_vlm_adapter import prepare_inputs as _vlm_prepare_inputs
+
+    if args:
+        proc, rest = args[0], args[1:]
+        return trim_visual_padding(
+            prepare_multimodal_inputs(proc, *rest, prepare_fn=_vlm_prepare_inputs, **kwargs)
+        )
+    if "processor" in kwargs:
+        kw = dict(kwargs)
+        proc = kw.pop("processor")
+        return trim_visual_padding(
+            prepare_multimodal_inputs(proc, prepare_fn=_vlm_prepare_inputs, **kw)
+        )
+    return trim_visual_padding(_vlm_prepare_inputs(*args, **kwargs))
+
+
+def _resolve_enable_thinking(effective_request: dict) -> bool:
+    """Explicit bool thinking switch materialized by the shared sampler cascade."""
+    return bool(effective_request.get("enable_thinking"))
+
+
+def _depth_kwargs(effective_request: dict, template_info: Any) -> dict | None:
+    """``{variable: value}`` for the requested depth, using cached template controls."""
+    from ...thinking_controls import depth_variable
+    from .template_info import template_thinking_controls
+
+    value = effective_request.get("reasoning_effort")
+    if not value:
+        return None
+    return {depth_variable(template_thinking_controls(template_info)): value}
+
+
+def _thinking_budget_criteria(request: Any, effective_request: dict, template_info: Any, tokenizer: Any):
+    """Graceful thinking-budget criteria for this request, or None (plan W7)."""
+    from ...reasoning_parser import starts_inside_thinking
+    from .template_info import validate_thinking_budget_support
+    from .thinking_budget import GracefulThinkingBudgetCriteria
+
+    budget = effective_request.get("thinking_budget_tokens")
+    raw_guard = effective_request.get("thinking_loop_guard")
+    active_guard = raw_guard if raw_guard in ("standard", "strict") else None
+    if not budget and active_guard is None:
+        return None
+    markers = validate_thinking_budget_support(
+        template_info, budget=budget, loop_guard=active_guard
+    )
+    thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
+    if markers is None or not thinking:
+        return None
+    opener, closer = markers
+    post_tool = bool(request.messages and request.messages[-1].role == "tool")
+    return GracefulThinkingBudgetCriteria(
+        tokenizer,
+        int(budget) if budget else None,
+        thinking_end_token=closer,
+        thinking_start_token=opener,
+        enable_thinking=True,
+        prompt_preopens_thinking=starts_inside_thinking(
+            template_info,
+            thinking_enabled=True,
+            continuing=request.is_continuation(),
+            resumes_thinking=request.resumes_thinking(),
+            post_tool_response=post_tool,
+        ),
+        loop_guard=active_guard,
+    )
+
+
+def _end_thinking_criteria(request: Any, effective_request: dict, template_info: Any, tokenizer: Any):
+    """Standby ``GracefulThinkingBudgetCriteria`` for mid-stream ``end_reasoning``."""
+    from ...reasoning_parser import starts_inside_thinking
+    from .template_info import thinking_budget_markers
+    from .thinking_budget import GracefulThinkingBudgetCriteria
+
+    if (
+        effective_request.get("thinking_budget_tokens")
+        or effective_request.get("thinking_loop_guard") in ("standard", "strict")
+    ):
+        return None
+    markers = thinking_budget_markers(template_info)
+    thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
+    if markers is None or not thinking:
+        return None
+    opener, closer = markers
+    post_tool = bool(request.messages and request.messages[-1].role == "tool")
+    return GracefulThinkingBudgetCriteria(
+        tokenizer,
+        0,
+        thinking_end_token=closer,
+        thinking_start_token=opener,
+        enable_thinking=True,
+        prompt_preopens_thinking=starts_inside_thinking(
+            template_info,
+            thinking_enabled=True,
+            continuing=request.is_continuation(),
+            resumes_thinking=request.resumes_thinking(),
+            post_tool_response=post_tool,
+        ),
+    )
+
+
+def _thinking_resume(request: Any) -> str | None:
+    """The partial thinking to RESUME, or None for every other request."""
+    return request.messages[-1].thinking if request.resumes_thinking() else None
+
+
+def _thinking_resume_opener(template_info: Any) -> str | None:
+    """Delegate to the canonical owner ``template_info.thinking_resume_opener``."""
+    from .template_info import thinking_resume_opener
+
+    return thinking_resume_opener(template_info)
+
+
+def _append_thinking_resume(prompt: str, thinking: str, template_info: Any) -> str:
+    """Append partial ``thinking`` inside the family's open reasoning block."""
+    from ..base import InvalidGenerationRequest
+    from .template_info import thinking_resume_opener
+
+    opener = thinking_resume_opener(template_info)
+    if opener is None:
+        raise InvalidGenerationRequest(
+            "Resuming inside the thinking block is not supported for this "
+            "model's template family yet -- edit the response box (even one "
+            "word) to continue the answer instead, or regenerate."
+        )
+    head = prompt.rstrip()
+    if head.endswith(opener.rstrip()):
+        return head + "\n" + thinking.lstrip()
+    return prompt + opener + thinking.lstrip()
+
+
+def _apply_chat_template(
+    tokenizer: Any,
+    messages: Any,
+    *,
+    enable_thinking: Any,
+    depth: Any,
+    continuing: bool,
+    model_id: Any = None,
+    tools: Any = None,
+):
+    """Render ``messages`` through ``tokenizer.apply_chat_template`` uniformly."""
+    from ..base import InvalidGenerationRequest
+    from .template_info import missing_template_error
+
+    base_kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": not continuing,
+    }
+    if continuing:
+        base_kwargs["continue_final_message"] = True
+    if tools:
+        base_kwargs["tools"] = tools
+
+    template_kwargs: dict[str, Any] = (
+        {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+    )
+    if depth:
+        template_kwargs.update(depth)
+
+    try:
+        try:
+            return tokenizer.apply_chat_template(messages, **template_kwargs, **base_kwargs)
+        except TypeError:
+            try:
+                return tokenizer.apply_chat_template(messages, **base_kwargs)
+            except TypeError as te:
+                if continuing:
+                    raise InvalidGenerationRequest(
+                        "This model's template stack cannot continue the "
+                        "final message (continue_final_message unsupported)."
+                    ) from te
+                if tools:
+                    raise InvalidGenerationRequest(
+                        "This model's template stack cannot render tool definitions."
+                    ) from te
+                raise
+    except ValueError as exc:
+        err = missing_template_error(tokenizer, model_id)
+        if err is not None:
+            raise err from exc
+        if continuing:
+            raise InvalidGenerationRequest(
+                f"Cannot continue the final message with this model's "
+                f"chat template: {exc}"
+            ) from exc
+        raise
+
+
+def vlm_apply_chat_template(
+    processor: Any,
+    config: Any,
+    messages: Any,
+    num_images: Any = None,
+    enable_thinking: Any = None,
+    depth: Any = None,
+    continue_final_message: bool = False,
+    model_id: Any = None,
+    tools: Any = None,
+    num_videos: Any = None,
+):
+    """Apply chat template for VLM messages while preserving media & reasoning extras."""
+    import logging as _logging
+
+    from .mlx_vlm_adapter import apply_chat_template as mlx_vlm_apply_chat_template
+
+    num_images = num_images or 0
+    num_videos = num_videos or 0
+
+    def _is_image(item: Any) -> bool:
+        return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
+
+    def _is_video(item: Any) -> bool:
+        return isinstance(item, dict) and item.get("type") in ("video", "video_url", "input_video")
+
+    def _is_media(item: Any) -> bool:
+        return _is_image(item) or _is_video(item)
+
+    has_system_media = any(
+        m.get("role") == "system"
+        and isinstance(m.get("content"), list)
+        and any(_is_media(item) for item in m["content"])
+        for m in messages
+    )
+    explicit_images = sum(
+        1
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for item in m["content"]
+        if _is_image(item)
+    )
+    explicit_videos = sum(
+        1
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for item in m["content"]
+        if _is_video(item)
+    )
+    if (
+        (has_system_media or explicit_videos > 0)
+        and explicit_images == num_images
+        and explicit_videos == num_videos
+    ):
+        formatted_messages = [dict(m) for m in messages]
+    else:
+        mlx_vlm_kwargs: dict[str, Any] = {"num_images": num_images, "return_messages": True}
+        if num_videos > 0:
+            mlx_vlm_kwargs["num_videos"] = num_videos
+        formatted_messages = mlx_vlm_apply_chat_template(
+            processor, config, messages, **mlx_vlm_kwargs
+        )
+        formatted_messages = carry_message_extras(messages, formatted_messages)
+
+    tokenizer = getattr(processor, "tokenizer", processor)
+
+    def render(msgs: Any):
+        return _apply_chat_template(
+            tokenizer,
+            msgs,
+            enable_thinking=enable_thinking,
+            depth=depth,
+            continuing=continue_final_message,
+            model_id=model_id,
+            tools=tools,
+        )
+
+    for msg in formatted_messages:
+        content = msg.get("content")
+        if isinstance(content, list) and not any(_is_media(i) for i in content):
+            msg["content"] = "".join(
+                (i.get("text") or i.get("content") or "") if isinstance(i, dict) else str(i)
+                for i in content
+            )
+
+    if any(isinstance(m.get("content"), list) for m in formatted_messages):
+        try:
+            return render(formatted_messages)
+        except Exception as exc:  # noqa: BLE001 - fallback below re-raises its own
+            _logging.debug("structured chat content refused, flattening: %s", exc)
+
+    image_token = getattr(processor, "image_token", getattr(tokenizer, "image_token", "<image>"))
+    video_token = getattr(processor, "video_token", getattr(tokenizer, "video_token", "<video>"))
+    for msg in formatted_messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    item_type = item.get("type", "")
+                    if item_type in ("text", "input_text"):
+                        text = item.get("text", "") or item.get("content", "")
+                        if text:
+                            parts.append(text)
+                    elif item_type in ("image", "image_url", "input_image"):
+                        parts.append(image_token)
+                    elif item_type in ("video", "video_url", "input_video"):
+                        parts.append(video_token)
+                elif isinstance(item, str):
+                    parts.append(item)
+            msg["content"] = " ".join(parts).strip() if parts else ""
+
+    return render(formatted_messages)
+
+
+def _has_audio_parts(messages: Any) -> bool:
+    """True if any message carries an ``input_audio`` content part."""
+    for message in messages:
+        content = message.content
+        if isinstance(content, list):
+            for part in content:
+                if getattr(part, "type", None) == "input_audio":
+                    return True
+    return False
+
+
+def _has_video_parts(messages: Any) -> bool:
+    """True if any message carries an ``input_video`` content part."""
+    for message in messages:
+        content = message.content
+        if isinstance(content, list):
+            for part in content:
+                if getattr(part, "type", None) == "input_video":
+                    return True
+    return False
+
+
+def _non_user_video_roles(messages: Any) -> list[str]:
+    """Roles other than ``user`` carrying an ``input_video`` content part."""
+    roles = []
+    for message in messages:
+        role = getattr(message, "role", None)
+        if role == "user":
+            continue
+        content = message.content
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if getattr(part, "type", None) == "input_video":
+                roles.append(str(role))
+                break
+    return roles
+
+
+def _non_user_image_roles(messages: Any, *, allow_system: bool = False) -> list[str]:
+    """Roles not permitted to carry an image part, in order."""
+    allowed = {"user", "system"} if allow_system else {"user"}
+    roles = []
+    for message in messages:
+        role = getattr(message, "role", None)
+        if role in allowed:
+            continue
+        content = message.content
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if getattr(part, "type", None) == "image_url":
+                roles.append(str(role))
+                break
+    return roles

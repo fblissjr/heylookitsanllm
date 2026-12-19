@@ -1,18 +1,14 @@
 # tests/unit/test_thinking_parser.py
 """
-Unit tests for the <think>-block thinking parser
-(StreamingThinkingParser + the HybridThinkingParser wrapper).
+Unit tests for the <think>-block thinking parser (StreamingThinkingParser).
 
 The plain-text, complete-block, split-tag, long-block and angle-bracket
 cases are rows of test_reasoning_parser.py TestParserInvariants (CORPUS
 "think" and TOKEN_FREE), which run them through the factory's
-HybridThinkingParser, the adapter over StreamingThinkingParser.
+StreamingThinkingParser.
 """
 import pytest
-from heylook_llm.thinking_parser import (
-    StreamingThinkingParser,
-    HybridThinkingParser,
-)
+from heylook_llm.thinking_parser import StreamingThinkingParser
 
 
 class TestStreamingThinkingParser:
@@ -80,7 +76,7 @@ class TestEdgeCases:
         assert thinking == "never closed, stream aborts"
 
 
-class TestHybridThinkingParser:
+class TestStreamingThinkingParserTokenParity:
     """Text-based contract: token_id is accepted and IGNORED (the retired
     token-level mode hardcoded Qwen3 vocab ids and silently failed to split
     for any other <think>-family vocabulary)."""
@@ -98,7 +94,7 @@ class TestHybridThinkingParser:
     def test_splits_markers_even_with_foreign_token_ids(self):
         # the regression the hardcoded-id mode caused: token ids present but
         # from a different vocab -> the split must still happen on TEXT
-        parser = HybridThinkingParser()
+        parser = StreamingThinkingParser()
         content, thinking = self._collect(
             parser,
             ['<think>', 'Thinking', '</think>', 'Answer'],
@@ -115,7 +111,7 @@ class TestUnclosedThinkToolExit:
         from heylook_llm.tool_calling import tool_exit_spec
 
         spec = tool_exit_spec(parser_name)
-        parser = HybridThinkingParser(initial_thinking=True, tool_exit_spec=spec)
+        parser = StreamingThinkingParser(initial_thinking=True, tool_exit_spec=spec)
         chunks = list(text) if char_by_char else [text]
         out = []
         for ch in chunks:

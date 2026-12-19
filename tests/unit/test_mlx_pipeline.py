@@ -888,7 +888,7 @@ def test_final_stage_recv_anchored_to_boundary_cache_on_chunked_prefill_and_apc_
 
 
 def test_pipeline_mode_skips_drafter_and_blocks_drafting() -> None:
-    from heylook_llm.providers.common.vlm_engine import drafting_blocker, drafting_blocker_info
+    from heylook_llm.providers.common.vlm_engine import drafting_blocker_info
     from heylook_llm.providers.mlx_provider import MLXProvider
 
     p = MLXProvider("pipe-model", {"draft_model_path": "/tmp/fake-drafter"}, verbose=False)
@@ -900,7 +900,8 @@ def test_pipeline_mode_skips_drafter_and_blocks_drafting() -> None:
 
     info = drafting_blocker_info([], draft_kind="mtp", pipeline_parallel=True)
     assert info is not None and info[0] == "pipeline_parallel"
-    assert drafting_blocker([], draft_kind="dflash", pipeline_parallel=True) is not None
+    info_df = drafting_blocker_info([], draft_kind="dflash", pipeline_parallel=True)
+    assert info_df is not None and info_df[0] == "pipeline_parallel"
     assert drafting_blocker_info([], draft_kind="mtp", pipeline_parallel=False) is None
 
 

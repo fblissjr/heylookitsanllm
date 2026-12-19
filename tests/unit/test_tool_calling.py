@@ -19,7 +19,7 @@ from heylook_llm.providers.llama_server_provider import LlamaServerProvider
 from heylook_llm.schema.content_blocks import TextBlock, ToolResultBlock, ToolUseBlock
 from heylook_llm.schema.converters import from_openai_response_dict, to_chat_request, to_stop_reason
 from heylook_llm.schema.messages import Message, MessageCreateRequest, ToolChoice, ToolDefinition
-from heylook_llm.thinking_parser import HybridThinkingParser
+from heylook_llm.thinking_parser import StreamingThinkingParser
 from heylook_llm.tool_calling import (
     Qwen4ToolStreamFilter,
     ToolCallStreamFilter,
@@ -163,7 +163,7 @@ class TestToolStreamingAndExtraction:
     def test_stream_filter_isolates_thinking_and_streams_tool_use_sse(self):
         filt = ToolCallStreamFilter("<tool_call>", "</tool_call>", _fake_qwen_extractor)
         translator = StreamingEventTranslator(
-            "msg_1", "m", thinking_parser=HybridThinkingParser(), tool_filter=filt
+            "msg_1", "m", thinking_parser=StreamingThinkingParser(), tool_filter=filt
         )
 
         # Notice <tool_call> inside <think> must stay in thinking, not trigger tool extraction!
@@ -208,7 +208,7 @@ class TestToolStreamingAndExtraction:
         )
         with patch("heylook_llm.messages_api.get_perf_collector", return_value=PerfCollector()):
             resp = asyncio.run(
-                _non_stream_messages(gen, req, "rid", 0.0, make_parser=HybridThinkingParser, tool_filter=filt)
+                _non_stream_messages(gen, req, "rid", 0.0, make_parser=StreamingThinkingParser, tool_filter=filt)
             )
         assert resp.stop_reason == "tool_use"
         assert [b.type for b in resp.content] == ["thinking", "tool_use"]

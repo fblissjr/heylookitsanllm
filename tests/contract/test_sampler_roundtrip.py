@@ -124,6 +124,6 @@ class TestPanelTwins:
     def test_diffusion_fields_are_panel_keys(self):
         """engine.decoding.request_fields hides every panel control not named
         in it, so a misspelled name hides a control the model does read."""
-        from heylook_llm.providers.mlx_provider import DIFFUSION_REQUEST_FIELDS
+        from heylook_llm.samplers import DIFFUSION_REQUEST_FIELDS
 
         assert set(DIFFUSION_REQUEST_FIELDS) <= _panel_keys()
