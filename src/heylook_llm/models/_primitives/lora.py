@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Dict, Union
 
 import mlx.core as mx
@@ -20,6 +21,8 @@ from mlx.utils import tree_flatten, tree_unflatten
 from .moe import QuantizedSwitchLinear, SwitchLinear
 
 DEFAULT_LORA_NUM_LAYERS = -1
+_ADAPTER_LEAVES = frozenset({"lora_a", "lora_b", "m", "A", "B", "a", "b"})
+_LAYER_PARAMETER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
 
 
 def _dequantize_linear_weight(layer: Any) -> mx.array:
@@ -529,6 +532,9 @@ def _adapter_target(model: nn.Module) -> nn.Module:
     """Return the transformer module that owns the target layers."""
     language_model = getattr(model, "language_model", None)
     if language_model is not None:
+        inner = getattr(language_model, "model", None)
+        if not hasattr(language_model, "layers") and inner is not None and hasattr(inner, "layers"):
+            return inner
         return language_model
     inner_model = getattr(model, "model", None)
     if inner_model is not None and hasattr(inner_model, "layers"):
@@ -789,32 +795,109 @@ def _resolve_legacy_targets(model: nn.Module, linear_layers: list[str]) -> list[
     return list(dict.fromkeys(keys))
 
 
+def _layer_place(name: str) -> tuple[int, str] | None:
+    match = _LAYER_PARAMETER_RE.search(name)
+    if match is None:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def _match_adapter_weights_by_layer(
+    weights: dict[str, mx.array], allowed: dict[str, mx.array]
+) -> dict[str, mx.array]:
+    """Remap adapter tensor keys across text/VLM layer prefixes when unambiguous."""
+    by_place: dict[tuple[int, str], list[str]] = {}
+    for name in allowed:
+        place = _layer_place(name)
+        if place is not None:
+            by_place.setdefault(place, []).append(name)
+    matched: dict[str, mx.array] = {}
+    for name, w in weights.items():
+        if name not in allowed:
+            place = _layer_place(name)
+            if place is not None:
+                candidates = by_place.get(place, [])
+                if len(candidates) == 1 and candidates[0] not in weights:
+                    name = candidates[0]
+            else:
+                alt = (
+                    name.removeprefix("language_model.")
+                    if name.startswith("language_model.")
+                    else f"language_model.{name}"
+                )
+                if alt in allowed and alt not in weights:
+                    name = alt
+        matched[name] = w
+    return matched
+
+
+def _load_validated_adapter_weights(
+    model: nn.Module, weights_path: Path, *, fine_tune_type: str
+) -> None:
+    weights = mx.load(str(weights_path))
+    params = dict(tree_flatten(model.parameters()))
+    if fine_tune_type == "full":
+        allowed = params
+    else:
+        allowed = {
+            name: param
+            for name, param in params.items()
+            if name.rsplit(".", 1)[-1] in _ADAPTER_LEAVES
+        }
+        weights = _match_adapter_weights_by_layer(weights, allowed)
+    errors: list[str] = []
+    for name, w in weights.items():
+        if name not in allowed:
+            errors.append(f"  {name}: not an adapter parameter in the model")
+        elif w.shape != allowed[name].shape:
+            errors.append(
+                f"  {name}: adapter shape {tuple(w.shape)} does not match "
+                f"model parameter shape {tuple(allowed[name].shape)}"
+            )
+    if errors:
+        raise ValueError(
+            f"Adapter at {weights_path} contains incompatible tensors:\n"
+            + "\n".join(errors)
+        )
+    model.load_weights(list(weights.items()), strict=False)
+
+
 def _apply_lora_parameters(model: nn.Module, config: Dict[str, Any]) -> nn.Module:
     lora_parameters = dict(config["lora_parameters"])
     fine_tune_type = config.get("fine_tune_type", "lora")
     use_dora = fine_tune_type == "dora"
+    num_layers = int(config.get("num_layers", DEFAULT_LORA_NUM_LAYERS))
 
     if fine_tune_type == "full":
         return model
 
+    target_owner = _adapter_target(model)
     if "keys" not in lora_parameters:
         linear_to_lora_layers(
-            _adapter_target(model),
-            int(config.get("num_layers", DEFAULT_LORA_NUM_LAYERS)),
+            target_owner,
+            num_layers,
             lora_parameters,
             use_dora=use_dora,
         )
         return model
 
+    per_layer_or_target_keys: list[str] = []
     for name in lora_parameters["keys"]:
         target: Any = model
         try:
             module = get_module_by_name(target, name)
         except (AttributeError, IndexError, KeyError):
-            target = _adapter_target(model)
-            module = get_module_by_name(target, name)
+            per_layer_or_target_keys.append(name)
+            continue
         set_module_by_name(
             target, name, _to_lora_module(module, lora_parameters, use_dora=use_dora)
+        )
+    if per_layer_or_target_keys:
+        linear_to_lora_layers(
+            target_owner,
+            num_layers,
+            {**lora_parameters, "keys": per_layer_or_target_keys},
+            use_dora=use_dora,
         )
     return model
 
@@ -862,7 +945,11 @@ def apply_lora_layers(model: nn.Module, adapter_path: Union[str, Path]) -> nn.Mo
         _apply_lora_parameters(model, config)
     else:
         _apply_legacy_lora_layers(model, config)
-    model.load_weights(str(weights_path), strict=False)
+    _load_validated_adapter_weights(
+        model,
+        weights_path,
+        fine_tune_type=str(config.get("fine_tune_type", "lora")),
+    )
     _record_adapter_config(model, config)
     return model
 

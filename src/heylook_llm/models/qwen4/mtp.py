@@ -43,7 +43,13 @@ from .language import (
     create_qwen4_attention_mask,
 )
 
-MTP_PREFIXES = ("language_model.mtp.", "model.mtp.", "mtp.")
+MTP_PREFIXES = (
+    "language_model.model.mtp.",
+    "model.language_model.mtp.",
+    "language_model.mtp.",
+    "model.mtp.",
+    "mtp.",
+)
 MTP_EXPERT_PROJECTIONS = {
     "layers.0.mlp.experts.gate_up_proj": (
         "layers.0.mlp.switch_mlp.gate_proj",
@@ -99,13 +105,19 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         self.fc_embedding = nn.Linear(hidden_size, hidden_size, bias=False)
         self.fc_hidden = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        layer_config = replace(
-            text_config,
-            num_hidden_layers=1,
-            layer_types=["qwen_sparse_attention"],
-            full_attention_interval=1,
-            ple_layer_ids=[],
-        )
+        layer_overrides: dict[str, Any] = {
+            "num_hidden_layers": 1,
+            "layer_types": ["qwen_sparse_attention"],
+            "full_attention_interval": 1,
+            "ple_layer_ids": [],
+        }
+        if getattr(text_config, "mtp_num_experts", None) is not None:
+            layer_overrides["num_experts"] = int(text_config.mtp_num_experts)
+        if getattr(text_config, "mtp_num_experts_per_tok", None) is not None:
+            layer_overrides["num_experts_per_tok"] = int(
+                text_config.mtp_num_experts_per_tok
+            )
+        layer_config = replace(text_config, **layer_overrides)
         self.layers = [Qwen4DecoderLayer(layer_config, layer_idx=0)]
         self.hyper_connection_mixer = Qwen4GatedResidual(layer_config, use_combine=False)
 
@@ -306,6 +318,15 @@ def load_bundled_qwen4_mtp(
     text_cfg = dict(raw_cfg.get("text_config") or raw_cfg)
     if "model_type" not in text_cfg and raw_cfg.get("model_type"):
         text_cfg["model_type"] = raw_cfg["model_type"]
+    if "eos_token_id" not in text_cfg and raw_cfg.get("eos_token_id") is not None:
+        text_cfg["eos_token_id"] = raw_cfg["eos_token_id"]
+    if "mtp_num_experts" not in text_cfg and raw_cfg.get("mtp_num_experts") is not None:
+        text_cfg["mtp_num_experts"] = raw_cfg["mtp_num_experts"]
+    if (
+        "mtp_num_experts_per_tok" not in text_cfg
+        and raw_cfg.get("mtp_num_experts_per_tok") is not None
+    ):
+        text_cfg["mtp_num_experts_per_tok"] = raw_cfg["mtp_num_experts_per_tok"]
     mtp_cfg_dict: dict[str, Any] = {
         "model_type": "qwen4_exp_mtp",
         "text_config": text_cfg,

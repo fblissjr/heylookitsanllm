@@ -83,6 +83,11 @@ def build_fused_hc_down_inject(module: Any) -> Optional[FusedHCDownInject]:
     if _has_additive_bias(down) or _has_additive_bias(inj):
         return None
     if (
+        (down.get("global_scale") if hasattr(down, "get") else getattr(down, "global_scale", None)) is not None
+        or (inj.get("global_scale") if hasattr(inj, "get") else getattr(inj, "global_scale", None)) is not None
+    ):
+        return None
+    if (
         int(down.bits) != int(inj.bits)
         or int(down.group_size) != int(inj.group_size)
         or str(getattr(down, "mode", "affine"))

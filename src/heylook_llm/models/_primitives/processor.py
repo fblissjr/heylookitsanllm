@@ -602,16 +602,17 @@ def process_inputs(
         "padding": padding,
         "return_tensors": return_tensors,
     }
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
     if "padding_side" in parameters:
         args["padding_side"] = padding_side
-    if "add_special_tokens" in parameters:
+    if "add_special_tokens" in parameters or has_var_kw:
         args["add_special_tokens"] = add_special_tokens
 
     for param in parameters:
         if param in kwargs:
             args[param] = kwargs.get(param, None)
 
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+    if has_var_kw:
         for key in ("min_pixels", "max_pixels", "resized_height", "resized_width"):
             if kwargs.get(key) is not None:
                 args[key] = kwargs[key]
@@ -626,7 +627,18 @@ def process_inputs(
                 f"Processor {processor.__class__.__name__} does not support audio parameter"
             )
 
-    return process_method(**args)
+    try:
+        return process_method(**args)
+    except TypeError as exc:
+        if (
+            "add_special_tokens" in args
+            and "add_special_tokens" not in parameters
+            and "add_special_tokens" in str(exc)
+        ):
+            retry = dict(args)
+            retry.pop("add_special_tokens", None)
+            return process_method(**retry)
+        raise
 
 
 def prepare_inputs(
@@ -1202,6 +1214,7 @@ def apply_chat_template(
     return_messages: bool = False,
     num_images: int = 0,
     num_audios: int = 0,
+    tokenize: bool = False,
     **kwargs: Any,
 ) -> Union[List[Dict[str, Any]], str, Any]:
     """Native replacement for ``mlx_vlm.prompt_utils.apply_chat_template``."""
@@ -1265,7 +1278,7 @@ def apply_chat_template(
     try:
         return target.apply_chat_template(
             messages,
-            tokenize=False,
+            tokenize=tokenize,
             add_generation_prompt=add_generation_prompt,
             **template_kwargs,
         )

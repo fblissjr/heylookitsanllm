@@ -1685,9 +1685,8 @@ class Qwen4LanguageModel(nn.Module):
                 )
                 bound = True
 
-        if not self.args.is_dense and bind_native_qwen4_moe_fused(self):
-            bound = True
-
+        # Fuse sibling linears BEFORE bind_native_qwen4_moe_fused so MoE plans
+        # record the final rebound shared-expert weight buffer IDs.
         for idx, layer in enumerate(self.model.layers):
             layer_fused = False
             if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn"):
@@ -1707,6 +1706,10 @@ class Qwen4LanguageModel(nn.Module):
                 layer_fused = True
             if layer_fused and (idx + 1) % 4 == 0:
                 mx.clear_cache()
+
+        if not self.args.is_dense and bind_native_qwen4_moe_fused(self):
+            bound = True
+
         if bound:
             mx.clear_cache()
 
@@ -2093,6 +2096,7 @@ class Qwen4LanguageModel(nn.Module):
         hidden_sink: Optional[list[mx.array]] = [] if capture_layer_ids is not None else None
         out = self.model(
             inputs,
+            mask=mask,
             cache=cache,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
@@ -2129,6 +2133,10 @@ class Qwen4LanguageModel(nn.Module):
             return True
 
         return predicate
+
+    @property
+    def cast_predicate(self):
+        return lambda key: not key.endswith("A_log")
 
 
 class Qwen4TextLanguageModel(Qwen4LanguageModel):

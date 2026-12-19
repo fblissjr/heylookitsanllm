@@ -22,7 +22,7 @@ MISTRAL5_CHAT_TEMPLATE = """
     {%- endif -%}
 {%- endmacro -%}
 {{- bos_token -}}
-{%- if messages[0].role == 'system' -%}
+{%- if messages and messages[0].role == 'system' -%}
     [SYSTEM_PROMPT]{{ content(messages[0].content) }}[/SYSTEM_PROMPT]
     {%- set messages = messages[1:] -%}
 {%- endif -%}
@@ -35,13 +35,19 @@ MISTRAL5_CHAT_TEMPLATE = """
     {%- endfor -%}
     [AVAILABLE_TOOLS]{{ available.items | tojson }}[/AVAILABLE_TOOLS]
 {%- endif -%}
-{%- set effort = reasoning_effort or 'high' -%}
+{%- if (reasoning_effort is not defined or reasoning_effort is none) and enable_thinking is defined and not enable_thinking -%}
+    {%- set effort = 'low' -%}
+{%- else -%}
+    {%- set effort = reasoning_effort or 'high' -%}
+{%- endif -%}
 {%- if effort not in ['low', 'high', 'max'] -%}
     {{ raise_exception('reasoning_effort must be low, high or max') }}
 {%- endif -%}
 [MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
 {%- for message in messages -%}
-    {%- if message.role == 'user' -%}
+    {%- if message.role == 'system' -%}
+        [SYSTEM_PROMPT]{{ content(message.content) }}[/SYSTEM_PROMPT]
+    {%- elif message.role == 'user' -%}
         [INST]{{ content(message.content) }}[/INST]
     {%- elif message.role == 'assistant' -%}
         {{ content(message.content or '') }}
@@ -49,7 +55,9 @@ MISTRAL5_CHAT_TEMPLATE = """
             {%- set args = call.function.arguments -%}
             [TOOL_CALLS]{{ call.function.name }}[ARGS]{{ args if args is string else args | tojson }}
         {%- endfor -%}
-        {{ eos_token }}
+        {%- if not (loop.last and continue_final_message is defined and continue_final_message) -%}
+            {{ eos_token }}
+        {%- endif -%}
     {%- elif message.role == 'tool' -%}
         [TOOL_RESULTS]{{ content(message.content) }}[/TOOL_RESULTS]
     {%- else -%}

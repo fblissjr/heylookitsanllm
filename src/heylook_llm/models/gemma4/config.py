@@ -45,9 +45,13 @@ class Gemma4VisionConfig(BaseModelConfig):
     rms_norm_eps: float = 1e-6
     standardize: bool = False
     use_clipped_linears: bool = False
-    rope_parameters: dict[str, Any] = field(
+    rope_parameters: Optional[dict[str, Any]] = field(
         default_factory=lambda: {"rope_theta": 100.0, "rope_type": "default"}
     )
+
+    def __post_init__(self) -> None:
+        if self.rope_parameters is None:
+            self.rope_parameters = {"rope_theta": 100.0, "rope_type": "default"}
 
 
 @dataclass
@@ -83,7 +87,7 @@ class Gemma4TextConfig(BaseModelConfig):
     use_bidirectional_attention: Optional[str] = None
     tie_word_embeddings: bool = True
     exact_speculative_verify: bool = False
-    per_layer_config: Optional[list[dict[str, Any]]] = None
+    per_layer_config: Optional[dict[str, dict[str, Any]] | list[dict[str, Any]]] = None
     eos_token_id: Any = None
     quantization: Optional[dict[str, Any]] = None
     quantization_config: Optional[dict[str, Any]] = None
@@ -111,6 +115,7 @@ class Gemma4TextConfig(BaseModelConfig):
                     "rope_type": "default",
                 },
             }
+        apply_per_layer_config(self)
 
     @classmethod
     def from_dict(cls, params: Mapping[str, Any]) -> "Gemma4TextConfig":
@@ -123,9 +128,63 @@ class Gemma4TextConfig(BaseModelConfig):
         return cls(**config_kwargs(cls, flat))
 
 
+def global_attention_from_per_layer_config(
+    per_layer_config: Optional[Mapping[str, Mapping[str, Any]]],
+    layer_types: list[str],
+    head_dim: int,
+    num_key_value_heads: int,
+) -> tuple[Optional[int], Optional[int]]:
+    """Resolve full-attention ``head_dim`` and KV heads from dict-format ``per_layer_config``.
+
+    ``transformers >= 5.15`` emits ``{layer_index: {"head_dim": ..., "num_key_value_heads": ...}}``
+    for full-attention layers instead of top-level ``global_head_dim`` /
+    ``num_global_key_value_heads``. Missing layers/fields inherit the base values.
+    """
+    if per_layer_config is None:
+        return None, None
+    layer_overrides: dict[int, Mapping[str, Any]] = {}
+    for index, overrides in per_layer_config.items():
+        layer = int(index)
+        if not 0 <= layer < len(layer_types) or layer_types[layer] != "full_attention":
+            raise ValueError(
+                f"per_layer_config overrides layer {layer}, which is not a "
+                "full-attention layer; this is not supported"
+            )
+        unknown = set(overrides) - {"head_dim", "num_key_value_heads"}
+        if unknown:
+            raise ValueError(f"per_layer_config has unsupported keys {sorted(unknown)}")
+        layer_overrides[layer] = overrides
+    head_dims: set[int] = set()
+    kv_heads: set[int] = set()
+    for layer, layer_type in enumerate(layer_types):
+        if layer_type != "full_attention":
+            continue
+        overrides = layer_overrides.get(layer, {})
+        head_dims.add(int(overrides.get("head_dim", head_dim)))
+        kv_heads.add(int(overrides.get("num_key_value_heads", num_key_value_heads)))
+    if len(head_dims) > 1 or len(kv_heads) > 1:
+        raise ValueError(
+            "per_layer_config gives full-attention layers different shapes; "
+            "this is not supported"
+        )
+    return next(iter(head_dims), None), next(iter(kv_heads), None)
+
+
 def apply_per_layer_config(config: Gemma4TextConfig) -> None:
-    """Apply ``per_layer_config`` overrides (matching Gemma 4 hybrid layouts)."""
+    """Apply ``per_layer_config`` overrides (dict or legacy list format)."""
     if not config.per_layer_config:
+        return
+    if isinstance(config.per_layer_config, Mapping):
+        head_dim, kv_heads = global_attention_from_per_layer_config(
+            config.per_layer_config,
+            config.layer_types or [],
+            config.head_dim,
+            config.num_key_value_heads,
+        )
+        if head_dim is not None:
+            config.global_head_dim = head_dim
+        if kv_heads is not None:
+            config.num_global_key_value_heads = kv_heads
         return
     for layer_cfg in config.per_layer_config:
         if layer_cfg.get("layer_type") == "full_attention":

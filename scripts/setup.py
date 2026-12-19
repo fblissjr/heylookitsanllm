@@ -32,7 +32,6 @@ Examples:
     uv run scripts/setup.py                                      # interactive setup
     uv run scripts/setup.py --check                              # read-only preflight
     uv run scripts/setup.py --models-dir /path/to/models --yes   # non-interactive PyPI MLX setup
-    uv run scripts/setup.py --models-dir /path/to/models --mlx-vlm-overlay --yes
     uv run scripts/setup.py --models-dir /path/to/models --mlx-overlay --llama --service --yes
 """
 
@@ -154,7 +153,6 @@ class SetupPlan:
     dev: bool = False
     skip_sync: bool = False
     skip_presets: bool = False
-    mlx_vlm_overlay: bool = False
     mlx_overlay: bool = False
     build_llama: bool = False
     install_service: bool = False
@@ -305,7 +303,7 @@ def compute_missing_prereqs(probe: EnvProbe, plan: SetupPlan) -> list[PrereqActi
             )
 
     needs_git: list[str] = []
-    if plan.mlx_vlm_overlay or plan.mlx_overlay:
+    if plan.mlx_overlay:
         needs_git.append("MLX overlay")
     if plan.build_llama:
         needs_git.append("llama-server build")
@@ -604,7 +602,6 @@ def resolve_interactive_plan(
         dev=bool(args.dev),
         skip_sync=bool(args.skip_sync),
         skip_presets=bool(args.skip_presets),
-        mlx_vlm_overlay=bool(args.mlx_vlm_overlay),
         mlx_overlay=bool(args.mlx_overlay),
         build_llama=bool(args.llama),
         install_service=bool(args.service),
@@ -915,14 +912,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip seeding the bundled starter presets.",
     )
     parser.add_argument(
-        "--mlx-vlm-overlay",
-        action="store_true",
-        help="Sync pure-Python mlx-vlm main overlay (`scripts/build_mlx.py --only mlx-vlm`).",
-    )
-    parser.add_argument(
         "--mlx-overlay",
         action="store_true",
-        help="Build compiled ml-explore/mlx + mlx-vlm overlays (`scripts/build_mlx.py`).",
+        help="Build compiled ml-explore/mlx overlay (`scripts/build_mlx.py`).",
     )
     parser.add_argument(
         "--llama",

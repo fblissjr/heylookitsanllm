@@ -42,7 +42,11 @@ from .._primitives.kernels.moe_kernels import (
 )
 from .._primitives.moe import SwitchGLU
 from .._primitives.protocol import LanguageModelOutput, ModelRuntimeCapabilities
-from .._primitives.rope import apply_multimodal_rotary_pos_emb, build_mrope
+from .._primitives.rope import (
+    apply_multimodal_rotary_pos_emb,
+    build_mrope,
+    mrope_kernel_enabled,
+)
 from .config import Qwen3_5ModelConfig, Qwen3_5TextConfig
 
 
@@ -387,7 +391,10 @@ class Qwen3_5Model(nn.Module):
         if position_ids is not None:
             for layer in layers:
                 if not layer.is_linear:
-                    if not layer.self_attn.rotary_emb.fused_apply:
+                    if not (
+                        layer.self_attn.rotary_emb.fused_apply
+                        and mrope_kernel_enabled()
+                    ):
                         position_embeddings = layer.self_attn.rotary_emb(
                             h, position_ids
                         )

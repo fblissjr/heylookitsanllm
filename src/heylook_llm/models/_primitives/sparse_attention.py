@@ -744,34 +744,50 @@ class SparseMQAAttention(nn.Module):
         head_dim: int,
         dsa: dict[str, Any],
         linear_cls: type[nn.Linear] = nn.Linear,
+        dsa_mode: str = "full",
     ) -> None:
         super().__init__()
         self.heads = int(num_attention_heads)
         self.dim = int(head_dim)
         self.topk = int(dsa["topk"])
         self.fp8 = bool(dsa.get("fp8_kv_cache", False))
+        self.dsa_mode = str(dsa_mode or "full")
         self.wq = linear_cls(hidden_size, self.heads * self.dim, bias=False)
         self.wk = linear_cls(hidden_size, self.dim, bias=False)
         self.wv = linear_cls(hidden_size, self.dim, bias=False)
         self.wo = linear_cls(self.heads * self.dim, hidden_size, bias=False)
-        self.indexer = DSALightningIndexer(
-            hidden_size=hidden_size,
-            n_heads=int(dsa["n_heads"]),
-            head_dim=int(dsa["head_dim"]),
-            norm_eps=float(dsa.get("norm_eps", 1e-6)),
-            fp8_indexer=bool(dsa.get("fp8_indexer", False)),
-            linear_cls=linear_cls,
+        self.indexer: Optional[DSALightningIndexer] = (
+            DSALightningIndexer(
+                hidden_size=hidden_size,
+                n_heads=int(dsa["n_heads"]),
+                head_dim=int(dsa["head_dim"]),
+                norm_eps=float(dsa.get("norm_eps", 1e-6)),
+                fp8_indexer=bool(dsa.get("fp8_indexer", False)),
+                linear_cls=linear_cls,
+            )
+            if self.dsa_mode == "full"
+            else None
         )
+        self._last_topk: Optional[tuple[mx.array, mx.array]] = None
 
-    def __call__(self, x: mx.array, cache: Any = None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Any = None,
+        *,
+        shared_topk: Optional[tuple[mx.array, mx.array]] = None,
+    ) -> mx.array:
         b, n, _ = x.shape
         q = self.wq(x).reshape(b, n, self.heads, self.dim)
         k, v = self.wk(x), self.wv(x)
         if self.fp8:
             k, v = round_fp8(k, 128), round_fp8(v, 128)
-        # Concatenate index keys alongside MQA keys so standard KVCache
-        # CoW slicing, rollback, and prefix cache operations move both together.
-        k = mx.concatenate([k, self.indexer.keys(x)], axis=-1)[:, None]
+        if self.indexer is not None:
+            # Concatenate index keys alongside MQA keys so standard KVCache
+            # CoW slicing, rollback, and prefix cache operations move both together.
+            k = mx.concatenate([k, self.indexer.keys(x)], axis=-1)[:, None]
+        else:
+            k = k[:, None]
         v = v[:, None]
         mask = create_attention_mask(x, cache)
         if cache is not None:
@@ -779,11 +795,19 @@ class SparseMQAAttention(nn.Module):
             if not isinstance(k, mx.array):
                 k, v = cache.dequantize_for_apc()
                 k, v = k.astype(q.dtype), v.astype(q.dtype)
-        k, index_k = mx.split(k, [self.dim], axis=-1)
+        if self.indexer is not None:
+            k, index_k = mx.split(k, [self.dim], axis=-1)
+        else:
+            index_k = None
 
-        # Match single-token decode across short verification blocks, even when
-        # a block crosses the dense-to-sparse cutoff.
-        if 1 < n <= 8:
+        self._last_topk = None
+        if self.dsa_mode == "off" or (self.indexer is None and shared_topk is None):
+            y = mx.fast.scaled_dot_product_attention(
+                q.swapaxes(1, 2), k, v, scale=self.dim**-0.5, mask=mask
+            ).swapaxes(1, 2)
+        elif 1 < n <= 8:
+            # Match single-token decode across short verification blocks, even when
+            # a block crosses the dense-to-sparse cutoff.
             offset = int(k.shape[2]) - n
             parts = []
             for i in range(n):
@@ -791,19 +815,25 @@ class SparseMQAAttention(nn.Module):
                 visible = (
                     mask[..., i : i + 1, :end] if isinstance(mask, mx.array) else None
                 )
+                step_shared = (
+                    (shared_topk[0][:, i : i + 1], shared_topk[1][:, i : i + 1])
+                    if shared_topk is not None
+                    else None
+                )
                 parts.append(
                     self._attend(
                         x[:, i : i + 1],
                         q[:, i : i + 1],
                         k[:, :, :end],
                         v[:, :, :end],
-                        index_k[:, :, :end],
+                        index_k[:, :, :end] if index_k is not None else None,
                         visible,
+                        shared_topk=step_shared,
                     )
                 )
             y = mx.concatenate(parts, axis=1)
         else:
-            y = self._attend(x, q, k, v, index_k, mask)
+            y = self._attend(x, q, k, v, index_k, mask, shared_topk=shared_topk)
         return self.wo(y.reshape(b, n, -1))
 
     def _attend(
@@ -812,8 +842,10 @@ class SparseMQAAttention(nn.Module):
         q: mx.array,
         k: mx.array,
         v: mx.array,
-        index_k: mx.array,
+        index_k: Optional[mx.array],
         mask: Any,
+        *,
+        shared_topk: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
         if int(k.shape[2]) <= self.topk:
             if int(q.shape[1]) > 8 and int(k.shape[2]) <= 64 and q.dtype == mx.bfloat16:
@@ -836,21 +868,28 @@ class SparseMQAAttention(nn.Module):
         )
         q_step = _SPARSE_QUERY_BLOCK_FUSED if use_fused else _SPARSE_QUERY_BLOCK_GATHER
         parts = []
+        selected_all: list[tuple[mx.array, mx.array]] = []
         for start in range(0, q_len, q_step):
             end = min(start + q_step, q_len)
-            if isinstance(mask, mx.array):
-                visible = mask[:, 0, start:end] if mask.ndim == 4 else mask[start:end]
+            if shared_topk is not None:
+                ids = shared_topk[0][:, start:end]
+                valid = shared_topk[1][:, start:end]
             else:
-                visible = (
-                    mx.arange(length)
-                    <= mx.arange(offset + start, offset + end)[:, None]
+                if isinstance(mask, mx.array):
+                    visible = mask[:, 0, start:end] if mask.ndim == 4 else mask[start:end]
+                else:
+                    visible = (
+                        mx.arange(length)
+                        <= mx.arange(offset + start, offset + end)[:, None]
+                    )
+                assert self.indexer is not None and index_k is not None
+                ids, valid = self.indexer.blocked_topk(
+                    x[:, start:end],
+                    index_k,
+                    topk=self.topk,
+                    visible=visible,
                 )
-            ids, valid = self.indexer.blocked_topk(
-                x[:, start:end],
-                index_k,
-                topk=self.topk,
-                visible=visible,
-            )
+            selected_all.append((ids, valid))
             if use_fused:
                 safe_ids = mx.where(valid[0], ids[0], mx.array(-1, dtype=mx.int32))
                 out = indexed_attention(
@@ -874,6 +913,14 @@ class SparseMQAAttention(nn.Module):
                     mask=valid[:, :, None, :],
                 )
             )
+        if self.dsa_mode == "full" and selected_all:
+            if len(selected_all) == 1:
+                self._last_topk = selected_all[0]
+            else:
+                self._last_topk = (
+                    mx.concatenate([p[0] for p in selected_all], axis=1),
+                    mx.concatenate([p[1] for p in selected_all], axis=1),
+                )
         return mx.concatenate(parts, axis=1)
 
 

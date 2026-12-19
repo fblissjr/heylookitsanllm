@@ -308,6 +308,24 @@ def _mlx_lm_available() -> bool:
         return False
 
 
+def _mlx_lm_supports_model_type(model_type: Optional[str]) -> bool:
+    if not isinstance(model_type, str) or not model_type.strip():
+        return False
+    raw = model_type.strip().lower()
+    if importlib.util.find_spec(f"mlx_lm.models.{raw}") is not None:
+        return True
+    try:
+        import mlx_lm.utils as _mlx_lm_utils
+
+        remapping = getattr(_mlx_lm_utils, "MODEL_REMAPPING", {})
+        mapped = remapping.get(raw)
+        if isinstance(mapped, str) and importlib.util.find_spec(f"mlx_lm.models.{mapped}") is not None:
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def resolve_loader_backend(
     path_or_repo: str | Path, *, model_type: Optional[str] = None
 ) -> tuple[str, Optional[str]]:
@@ -318,7 +336,11 @@ def resolve_loader_backend(
         return "native", canon
     if isinstance(mt, str) and mt.strip().lower() in NATIVE_EMBEDDING_MODEL_TYPES:
         return "native", mt.strip().lower()
-    if _mlx_lm_available() and not _checkpoint_has_vision_config(path_or_repo):
+    if (
+        _mlx_lm_available()
+        and not _checkpoint_has_vision_config(path_or_repo)
+        and _mlx_lm_supports_model_type(mt)
+    ):
         return "mlx_lm", mt
     return "unsupported", mt
 

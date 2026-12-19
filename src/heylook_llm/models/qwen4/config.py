@@ -130,6 +130,8 @@ class Qwen4TextConfig(BaseModelConfig):
     hidden_act: str = "silu"
     norm_topk_prob: bool = True
     mtp_num_hidden_layers: int = 1
+    mtp_num_experts: Optional[int] = None
+    mtp_num_experts_per_tok: Optional[int] = None
     mtp_use_dedicated_embeddings: bool = False
     mtp: Optional[dict[str, Any]] = None
     eos_token_id: Optional[Union[int, list[int]]] = None
@@ -145,7 +147,7 @@ class Qwen4TextConfig(BaseModelConfig):
         return self.num_experts <= 0 or self.model_type in QWEN4_DENSE_MODEL_TYPES
 
     def __post_init__(self) -> None:
-        if self.model_type == "qwen4_exp":
+        if self.model_type in ("qwen4_exp", "qwen4_exp_text"):
             if self.output_gate_type is None:
                 self.output_gate_type = "sigmoid"
             if self.indexer_head_dim == 256 and self.head_dim != 256:

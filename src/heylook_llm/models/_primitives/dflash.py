@@ -263,6 +263,11 @@ class DFlash2Config(DFlashConfig):
         ):
             if key in dflash:
                 flat[key] = dflash[key]
+        if "is_causal" not in flat:
+            if "is_causal" in dflash:
+                flat["is_causal"] = bool(dflash["is_causal"])
+            elif "causal" in dflash:
+                flat["is_causal"] = bool(dflash["causal"])
         if "target_layer_ids" in flat:
             flat["target_layer_ids"] = list(flat["target_layer_ids"])
         if dflash.get("num_target_layers") is not None:
@@ -744,7 +749,9 @@ class DFlashDraftModel(nn.Module):
         window = getattr(self.config, "draft_window_size", None)
         if window is not None and int(window) > 0:
             return [
-                make_buffered_rotating_kv_cache(max_size=int(window), buffer_size=64)
+                make_buffered_rotating_kv_cache(
+                    max_size=max(1, int(window) - 1), buffer_size=64
+                )
                 for _ in self.layers
             ]
         caches = []

@@ -1262,13 +1262,15 @@ class ArraysCache(_BaseCache):
             self._left_padding_advance += n
 
     def make_mask(self, n: int) -> Optional[mx.array]:
+        mask: Optional[mx.array] = None
         if self.left_padding is not None:
             pos = mx.arange(n)
-            return pos >= self.left_padding[:, None]
+            mask = pos >= self.left_padding[:, None]
         if self.lengths is not None:
             pos = mx.arange(n)
-            return pos < self.lengths[:, None]
-        return None
+            in_length = pos < self.lengths[:, None]
+            mask = in_length if mask is None else (mask & in_length)
+        return mask
 
     def empty(self) -> bool:
         return all(state is None for state in self.cache)
@@ -1520,6 +1522,11 @@ class QSAKVCache(KVCache):
                 self.index_block_keys = prev_blocks[:, :, :valid_blocks, :]
                 self.index_block_ratio = prev_ratio
         return n
+
+    def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
+        raise NotImplementedError(
+            "QSAKVCache cannot be converted to plain QuantizedKVCache without dropping sparse index state."
+        )
 
     @property
     def nbytes(self) -> int:
@@ -2055,17 +2062,18 @@ def _clone_cache_entry(entry: Any) -> Any:
             cloned.meta_state = entry.meta_state
         return cloned
     if isinstance(entry, QSAKVCache):
-        cloned = QSAKVCache(
-            max_seq_len=entry.max_seq_len,
-            head_dim=entry.head_dim,
-            step=entry.step,
-        )
+        cloned = QSAKVCache()
+        cloned.step = entry.step
         cloned.keys = mx.array(entry.keys) if entry.keys is not None else None
         cloned.values = mx.array(entry.values) if entry.values is not None else None
         cloned.offset = entry.offset
         if getattr(entry, "index_keys", None) is not None:
             cloned.index_keys = mx.array(entry.index_keys)
-        cloned.index_offset = getattr(entry, "index_offset", entry.offset)
+        if getattr(entry, "index_position_ids", None) is not None:
+            cloned.index_position_ids = mx.array(entry.index_position_ids)
+        if getattr(entry, "index_block_keys", None) is not None:
+            cloned.index_block_keys = mx.array(entry.index_block_keys)
+        cloned.index_block_ratio = getattr(entry, "index_block_ratio", None)
         return cloned
     if isinstance(entry, BufferedRotatingKVCache):
         cloned = BufferedRotatingKVCache(
@@ -2077,6 +2085,7 @@ def _clone_cache_entry(entry: Any) -> Any:
         cloned.values = mx.array(entry.values) if entry.values is not None else None
         cloned.offset = entry.offset
         cloned._idx = entry._idx
+        cloned.start_position = entry.start_position
         if hasattr(entry, "rotated"):
             cloned.rotated = entry.rotated
         return cloned
@@ -2108,8 +2117,18 @@ def _clone_cache_entry(entry: Any) -> Any:
         cloned.cache = [mx.array(x) if x is not None else None for x in entry.cache]
         if hasattr(entry, "offset"):
             cloned.offset = entry.offset
-        if hasattr(entry, "left_padding"):
-            cloned.left_padding = entry.left_padding
+        if getattr(entry, "left_padding", None) is not None:
+            cloned.left_padding = (
+                mx.array(entry.left_padding)
+                if isinstance(entry.left_padding, mx.array)
+                else copy.deepcopy(entry.left_padding)
+            )
+        if getattr(entry, "lengths", None) is not None:
+            cloned.lengths = (
+                mx.array(entry.lengths)
+                if isinstance(entry.lengths, mx.array)
+                else copy.deepcopy(entry.lengths)
+            )
         return cloned
     if hasattr(entry, "state") and hasattr(entry, "meta_state"):
         cloned = copy.copy(entry)

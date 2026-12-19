@@ -213,7 +213,7 @@ def _sanitize_qwen4_weights(
             if ".ple.ple_embedding.ngram_embedding." not in k
         }
     if text_config.tie_word_embeddings:
-        for suffix in ("weight", "scales", "biases"):
+        for suffix in ("weight", "scales", "biases", "global_scale"):
             weights.pop(f"lm_head.{suffix}", None)
             weights.pop(f"language_model.lm_head.{suffix}", None)
 
@@ -424,14 +424,12 @@ class Qwen4ModelWrapper(nn.Module):
         pixel_values: Optional[mx.array] = None,
         **kwargs: Any,
     ) -> InputEmbeddingsFeatures:
-        if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos")
+        pixel_values_videos = kwargs.get("pixel_values_videos")
         image_grid_thw = kwargs.get("image_grid_thw")
         video_grid_thw = kwargs.get("video_grid_thw")
         mask = kwargs.get("mask")
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
 
-        if pixel_values is None or self.vision_tower is None:
+        if (pixel_values is None and pixel_values_videos is None) or self.vision_tower is None:
             position_ids, rope_deltas = self.language_model.get_rope_index(
                 input_ids, attention_mask=mask
             )
@@ -442,28 +440,41 @@ class Qwen4ModelWrapper(nn.Module):
             )
 
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+        image_token_id = int(self.config.image_token_index or self.config.image_token_id)
+        video_token_id = int(self.config.video_token_index or self.config.video_token_id)
 
-        vision_cache = kwargs.get("vision_cache")
-        cached = kwargs.get("cached_image_features")
-        if cached is None and vision_cache is not None:
-            cached = vision_cache.get(kwargs.get("_image_key"))
-        if cached is not None:
-            image_features = cached
-        else:
-            image_features, _ = self.vision_tower(pixel_values, grid_thw)
-            if vision_cache is not None and kwargs.get("_image_key") is not None:
-                mx.eval(image_features)
-                vision_cache.put(kwargs["_image_key"], image_features)
+        if pixel_values is not None:
+            vision_cache = kwargs.get("vision_cache")
+            cached = kwargs.get("cached_image_features")
+            if cached is None and vision_cache is not None:
+                cached = vision_cache.get(kwargs.get("_image_key"))
+            if cached is not None:
+                image_features = cached
+            else:
+                image_features, _ = self.vision_tower(pixel_values.astype(dtype), image_grid_thw)
+                if vision_cache is not None and kwargs.get("_image_key") is not None:
+                    mx.eval(image_features)
+                    vision_cache.put(kwargs["_image_key"], image_features)
+            if pixel_values_videos is not None:
+                inputs_embeds, _ = _merge_input_ids_with_image_features(
+                    image_features, inputs_embeds, input_ids, image_token_id, image_token_id
+                )
+            else:
+                inputs_embeds, _ = _merge_input_ids_with_image_features(
+                    image_features, inputs_embeds, input_ids, image_token_id, video_token_id
+                )
 
-        inputs_embeds, _ = _merge_input_ids_with_image_features(
-            image_features,
-            inputs_embeds,
-            input_ids,
-            int(self.config.image_token_index or self.config.image_token_id),
-            int(self.config.video_token_index or self.config.video_token_id),
-        )
+        if pixel_values_videos is not None:
+            video_features, _ = self.vision_tower(
+                pixel_values_videos.astype(dtype), video_grid_thw
+            )
+            vid_tok = video_token_id if pixel_values is not None else video_token_id
+            img_tok = video_token_id if pixel_values is not None else image_token_id
+            inputs_embeds, _ = _merge_input_ids_with_image_features(
+                video_features, inputs_embeds, input_ids, img_tok, vid_tok
+            )
+
         position_ids, rope_deltas = self.language_model.get_rope_index(
             input_ids, image_grid_thw, video_grid_thw, mask
         )
@@ -506,6 +517,10 @@ class Qwen4ModelWrapper(nn.Module):
     @property
     def quant_predicate(self):
         return self.language_model.quant_predicate
+
+    @property
+    def cast_predicate(self):
+        return self.language_model.cast_predicate
 
 
 class Qwen4TextModelWrapper(nn.Module):
@@ -566,3 +581,7 @@ class Qwen4TextModelWrapper(nn.Module):
     @property
     def quant_predicate(self):
         return self.language_model.quant_predicate
+
+    @property
+    def cast_predicate(self):
+        return self.language_model.cast_predicate

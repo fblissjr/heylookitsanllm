@@ -56,6 +56,8 @@ def _sanitize_gemma4_weights(
     vc = getattr(model.config, "vision_config", None)
     use_clipped = bool(getattr(vc, "use_clipped_linears", False)) if vc else False
 
+    text_cfg = getattr(model.config, "text_config", model.config)
+    tie_word_embeddings = bool(getattr(text_cfg, "tie_word_embeddings", True))
     for k, v in weights.items():
         if k.startswith("model."):
             k = k[6:]
@@ -69,7 +71,12 @@ def _sanitize_gemma4_weights(
         ):
             continue
 
-        if is_text_only:
+        if k.startswith("lm_head.") or k.startswith("language_model.lm_head."):
+            if tie_word_embeddings:
+                continue
+            if k.startswith("lm_head."):
+                k = "language_model." + k
+        elif is_text_only:
             if k.startswith("layers.") or k.startswith("embed_tokens") or k.startswith("norm.") or k.startswith("per_layer_"):
                 k = "language_model.model." + k
             elif k.startswith("language_model.") and not k.startswith("language_model.model."):
@@ -328,6 +335,8 @@ class Gemma4ModelWrapper(nn.Module):
             inputs_embeds.dtype
         )
         n_tokens = int(mask.sum().item())
+        if n_tokens == 0:
+            return inputs_embeds
         if n_tokens != int(flat_features.shape[0]) or int(flat_features.shape[-1]) != int(
             inputs_embeds.shape[-1]
         ):
@@ -348,7 +357,14 @@ class Gemma4ModelWrapper(nn.Module):
 
         per_layer_inputs = None
         if text_cfg.hidden_size_per_layer_input and input_ids is not None:
-            per_layer_inputs = text_model.get_per_layer_inputs(input_ids)
+            # Mask multimodal placeholder IDs to 0 so PLE never embeds media token indices.
+            text_mask = input_ids != int(self.config.image_token_index)
+            if self.config.audio_token_id is not None:
+                text_mask = text_mask & (input_ids != int(self.config.audio_token_id))
+            if self.config.video_token_index is not None:
+                text_mask = text_mask & (input_ids != int(self.config.video_token_index))
+            ple_ids = mx.where(text_mask, input_ids, mx.zeros_like(input_ids))
+            per_layer_inputs = text_model.get_per_layer_inputs(ple_ids)
 
         inputs_embeds = text_model.embed_tokens(input_ids) * text_model.embed_scale
 
@@ -398,9 +414,15 @@ class Gemma4ModelWrapper(nn.Module):
         if input_features is None:
             input_features = kwargs.get("audio_features")
         if input_features is not None and self.audio_tower is not None and self.embed_audio is not None:
-            audio_mask = kwargs.get("input_features_mask")
+            # AudioEncoder expects True = padding/invalid, whereas feature extractors
+            # emit input_features_mask with True = valid.
+            audio_mask = kwargs.get("audio_mask")
             if audio_mask is None:
-                audio_mask = kwargs.get("audio_features_mask")
+                in_mask = kwargs.get("input_features_mask")
+                if in_mask is None:
+                    in_mask = kwargs.get("audio_features_mask")
+                if in_mask is not None:
+                    audio_mask = ~in_mask.astype(mx.bool_)
             if audio_mask is None:
                 audio_mask = mx.zeros(input_features.shape[:2], dtype=mx.bool_)
             audio_enc, enc_mask = self.audio_tower(input_features, audio_mask)

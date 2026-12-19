@@ -1,5 +1,6 @@
 """DeepSeek-V4 DSML tool calls."""
 
+import ast
 import json
 import re
 from typing import Any, List, Optional
@@ -20,12 +21,19 @@ _PARAMETER_RE = re.compile(
 
 
 def _decode_value(value: str, is_string: Optional[str]) -> Any:
+    if value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\n"):
+        value = value[:-1]
     if is_string == "true":
         return value
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        try:
+            return ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return value
 
 
 def parse_tool_call(text: str, tools: Any = None) -> List[dict]:

@@ -92,7 +92,7 @@ class TestPrereqCalculation:
         plan = setup_mod.SetupPlan(config_path=probe.config_path)
         assert setup_mod.compute_missing_prereqs(probe, plan) == []
 
-    def test_mlx_vlm_overlay_needs_git_only(self, tmp_path: Path):
+    def test_mlx_overlay_needs_git_cmake_and_metal(self, tmp_path: Path):
         probe = _make_probe(
             tmp_path,
             git_path=None,
@@ -101,9 +101,9 @@ class TestPrereqCalculation:
             xcode_app_installed=False,
             metal_compiler_ok=False,
         )
-        plan = setup_mod.SetupPlan(config_path=probe.config_path, mlx_vlm_overlay=True)
+        plan = setup_mod.SetupPlan(config_path=probe.config_path, mlx_overlay=True)
         missing = setup_mod.compute_missing_prereqs(probe, plan)
-        assert [m.name for m in missing] == ["git"]
+        assert [m.name for m in missing] == ["git", "cmake", "Xcode + Metal Toolchain"]
         assert missing[0].commands == (("brew", "install", "git"),)
         assert missing[0].auto_runnable is True
 
@@ -313,7 +313,6 @@ class TestInteractivePlanAndMain:
 
         assert plan.update_config is True
         assert plan.models_dirs == [str(tmp_path / "models")]
-        assert plan.mlx_vlm_overlay is False
         assert plan.mlx_overlay is False
         assert plan.build_llama is False
         assert plan.install_service is True
@@ -339,7 +338,6 @@ class TestInteractivePlanAndMain:
                     str(cfg_path),
                     "--models-dir",
                     str(models_dir),
-                    "--mlx-vlm-overlay",
                     "--yes",
                 ]
             )

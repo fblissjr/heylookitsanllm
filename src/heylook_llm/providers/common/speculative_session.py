@@ -516,7 +516,9 @@ class SpeculativeSession:
                 verify_input,
                 self.cache,
                 self.sampler,
-                sample_target_tokens=self.greedy and not self.penalty_processors,
+                sample_target_tokens=self.greedy
+                and not self.penalty_processors
+                and not self.positioned,
             )
             self.rng.target_eval(verify.hidden, verify.target_tokens)
 

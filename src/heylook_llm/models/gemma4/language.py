@@ -109,7 +109,7 @@ class Gemma4MLP(nn.Module):
         first_kv_shared = config.num_hidden_layers - getattr(
             config, "num_kv_shared_layers", 0
         )
-        is_kv_shared = layer_idx >= first_kv_shared
+        is_kv_shared = layer_idx >= first_kv_shared > 0
         use_double = bool(getattr(config, "use_double_wide_mlp", False)) and is_kv_shared
         intermediate_size = (
             config.intermediate_size * 2 if use_double else config.intermediate_size
@@ -219,7 +219,11 @@ class Gemma4Attention(nn.Module):
         )
         self.use_k_eq_v = bool(config.attention_k_eq_v) and not self.is_sliding
         self.n_heads = config.num_attention_heads
-        if self.use_k_eq_v and config.num_global_key_value_heads is not None:
+        if (
+            not self.is_sliding
+            and config.num_global_key_value_heads is not None
+            and (self.use_k_eq_v or config.per_layer_config is not None)
+        ):
             self.n_kv_heads = config.num_global_key_value_heads
         else:
             self.n_kv_heads = config.num_key_value_heads
@@ -816,27 +820,48 @@ class _ExactGemma4Verifier:
         queries = attn.rope(queries.transpose(0, 2, 1, 3), offset=offset)
         if length > 1:
             prefix_length = int(keys.shape[-2]) - length
-            output = mx.concatenate(
-                [
+            steps = []
+            for idx in range(length):
+                end = prefix_length + idx + 1
+                start = (
+                    max(0, end - int(attn.sliding_window))
+                    if attn.is_sliding and attn.sliding_window is not None
+                    else 0
+                )
+                step_mask = (
+                    mask[..., idx : idx + 1, start:end]
+                    if isinstance(mask, mx.array) and mask.ndim >= 4
+                    else None
+                )
+                steps.append(
                     scaled_dot_product_attention(
                         queries[:, :, idx : idx + 1, :],
-                        keys[..., : prefix_length + idx + 1, :],
-                        values[..., : prefix_length + idx + 1, :],
+                        keys[..., start:end, :],
+                        values[..., start:end, :],
                         cache=cache,
                         scale=attn.scale,
-                        mask=(
-                            mask[..., idx : idx + 1, : prefix_length + idx + 1]
-                            if isinstance(mask, mx.array) and mask.ndim >= 4
-                            else None
-                        ),
+                        mask=step_mask,
                     )
-                    for idx in range(length)
-                ],
-                axis=2,
-            )
+                )
+            output = mx.concatenate(steps, axis=2)
         else:
+            if (
+                attn.is_sliding
+                and attn.sliding_window is not None
+                and int(keys.shape[-2]) > int(attn.sliding_window)
+            ):
+                start = int(keys.shape[-2]) - int(attn.sliding_window)
+                k_step = keys[..., start:, :]
+                v_step = values[..., start:, :]
+                step_mask = (
+                    mask[..., start:]
+                    if isinstance(mask, mx.array) and mask.ndim >= 4
+                    else mask
+                )
+            else:
+                k_step, v_step, step_mask = keys, values, mask
             output = scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=attn.scale, mask=mask
+                queries, k_step, v_step, cache=cache, scale=attn.scale, mask=step_mask
             )
         output = output.transpose(0, 2, 1, 3).reshape(b, length, -1)
         return target_verify_linear(attn.o_proj, output), (keys, values), offset
@@ -903,7 +928,10 @@ class _ExactGemma4Verifier:
         if sink is not None and not capture_set:
             sink.append(hidden)
         hidden = model.norm(hidden)
-        logits = target_verify_embedding_as_linear(model.embed_tokens, hidden)
+        if getattr(lm, "lm_head", None) is not None:
+            logits = target_verify_linear(lm.lm_head, hidden)
+        else:
+            logits = target_verify_embedding_as_linear(model.embed_tokens, hidden)
         if lm.final_logit_softcapping is not None:
             logits = logit_softcap(lm.final_logit_softcapping, logits)
         return LanguageModelOutput(logits=logits, hidden_states=sink)
@@ -930,6 +958,12 @@ class Gemma4LanguageModel(nn.Module):
         self.args = config
         self.model_type = config.model_type
         self.model = Gemma4TextModel(config)
+        self.tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", True))
+        self.lm_head: Optional[nn.Linear] = (
+            None
+            if self.tie_word_embeddings
+            else nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        )
         self.final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
 
     def bind_runtime_optimizations(self) -> bool:
@@ -955,7 +989,8 @@ class Gemma4LanguageModel(nn.Module):
         return bound
 
     def logits_from_hidden(self, hidden: mx.array) -> mx.array:
-        logits = quantized_head_logits(self.model.embed_tokens, hidden)
+        head = self.lm_head if self.lm_head is not None else self.model.embed_tokens
+        logits = quantized_head_logits(head, hidden)
         if self.final_logit_softcapping is not None:
             logits = logit_softcap(self.final_logit_softcapping, logits)
         return logits

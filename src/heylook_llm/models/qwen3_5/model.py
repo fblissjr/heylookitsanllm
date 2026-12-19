@@ -42,8 +42,17 @@ def should_shift_norm_weights(weights: dict[str, mx.array]) -> bool:
     return has_mtp_weights or has_unsanitized_conv1d
 
 
-def should_offset_norm_weight(original_key: str, shift_norm_weights: bool) -> bool:
-    return shift_norm_weights or not original_key.startswith("language_model.")
+def should_offset_norm_weight(
+    original_key: str,
+    shift_norm_weights: bool,
+    *,
+    has_sanitized_conv1d: bool = False,
+) -> bool:
+    if shift_norm_weights:
+        return True
+    if has_sanitized_conv1d:
+        return False
+    return not original_key.startswith("language_model.")
 
 
 def _sanitize_qwen3_5_weights(
@@ -55,8 +64,16 @@ def _sanitize_qwen3_5_weights(
 ) -> dict[str, mx.array]:
     # The MTP draft shard is separate from the base model. Its presence must not
     # select the base model's RMSNorm loading convention.
-    weights = {k: v for k, v in weights.items() if "mtp." not in k}
+    weights = {
+        k: v
+        for k, v in weights.items()
+        if "mtp." not in k and not k.endswith(".input_global_scale")
+    }
     shift_norm_weights = should_shift_norm_weights(weights)
+    has_sanitized_conv1d = any(
+        "conv1d.weight" in key and value.shape[-1] == 1
+        for key, value in weights.items()
+    )
 
     if text_config.tie_word_embeddings:
         for suffix in ("weight", "scales", "biases"):
@@ -126,7 +143,9 @@ def _sanitize_qwen3_5_weights(
                 value = value.transpose(0, 2, 3, 4, 1)
         if any(key.endswith(sfx) for sfx in NORM_WEIGHT_SUFFIXES):
             if value.ndim == 1 and should_offset_norm_weight(
-                original_key, shift_norm_weights
+                original_key,
+                shift_norm_weights,
+                has_sanitized_conv1d=has_sanitized_conv1d,
             ):
                 value = value + 1.0
         sanitized[key] = value
@@ -211,15 +230,12 @@ class Qwen3_5ModelWrapper(nn.Module):
         pixel_values: Optional[mx.array] = None,
         **kwargs: Any,
     ) -> InputEmbeddingsFeatures:
-        if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos")
-
+        pixel_values_videos = kwargs.get("pixel_values_videos")
         image_grid_thw = kwargs.get("image_grid_thw")
         video_grid_thw = kwargs.get("video_grid_thw")
         mask = kwargs.get("mask")
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
 
-        if pixel_values is None:
+        if pixel_values is None and pixel_values_videos is None:
             position_ids, rope_deltas = self.language_model.get_rope_index(
                 input_ids, attention_mask=mask
             )
@@ -230,28 +246,42 @@ class Qwen3_5ModelWrapper(nn.Module):
             )
 
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+        image_token_id = self.config.image_token_index
+        video_token_id = self.config.video_token_index
 
-        vision_cache = kwargs.get("vision_cache")
-        cached = kwargs.get("cached_image_features")
-        if cached is None and vision_cache is not None:
-            cached = vision_cache.get(kwargs.get("_image_key"))
-        if cached is not None:
-            hidden_states = cached
-        else:
-            hidden_states, _ = self.vision_tower(pixel_values, grid_thw)
-            if vision_cache is not None and kwargs.get("_image_key") is not None:
-                mx.eval(hidden_states)
-                vision_cache.put(kwargs["_image_key"], hidden_states)
+        if pixel_values is not None:
+            vision_cache = kwargs.get("vision_cache")
+            cached = kwargs.get("cached_image_features")
+            if cached is None and vision_cache is not None:
+                cached = vision_cache.get(kwargs.get("_image_key"))
+            if cached is not None:
+                hidden_states = cached
+            else:
+                hidden_states, _ = self.vision_tower(
+                    pixel_values.astype(dtype), image_grid_thw
+                )
+                if vision_cache is not None and kwargs.get("_image_key") is not None:
+                    mx.eval(hidden_states)
+                    vision_cache.put(kwargs["_image_key"], hidden_states)
+            if pixel_values_videos is not None:
+                inputs_embeds, _ = self.merge_input_ids_with_image_features(
+                    hidden_states, inputs_embeds, input_ids, image_token_id, image_token_id
+                )
+            else:
+                inputs_embeds, _ = self.merge_input_ids_with_image_features(
+                    hidden_states, inputs_embeds, input_ids, image_token_id, video_token_id
+                )
 
-        inputs_embeds, _ = self.merge_input_ids_with_image_features(
-            hidden_states,
-            inputs_embeds,
-            input_ids,
-            self.config.image_token_index,
-            self.config.video_token_index,
-        )
+        if pixel_values_videos is not None:
+            video_features, _ = self.vision_tower(
+                pixel_values_videos.astype(dtype), video_grid_thw
+            )
+            img_tok = video_token_id if pixel_values is not None else image_token_id
+            inputs_embeds, _ = self.merge_input_ids_with_image_features(
+                video_features, inputs_embeds, input_ids, img_tok, video_token_id
+            )
+
         position_ids, rope_deltas = self.language_model.get_rope_index(
             input_ids, image_grid_thw, video_grid_thw, mask
         )

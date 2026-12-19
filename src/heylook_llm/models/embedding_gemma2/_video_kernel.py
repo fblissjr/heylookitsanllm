@@ -112,6 +112,11 @@ def _yuv_to_rgb_fallback(planes, meta):
     crv, cbu, cgu, cgv = COEFFICIENTS.get(meta["colorspace"], COEFFICIENTS[2])
     full = meta["format"].startswith("yuvj")
     cy = 65536 if full else 65536 * 255 // 219
+    if full:
+        def _truncdiv(a, b):
+            return (abs(a) // b) * (1 if a >= 0 else -1)
+
+        crv, cbu, cgu, cgv = (_truncdiv(c * 224, 255) for c in (crv, cbu, cgu, cgv))
     luma = (y_arr - (0 if full else 16)) * cy
     u_s = u_up - 128
     v_s = v_up - 128

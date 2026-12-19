@@ -80,10 +80,39 @@ def _find_argument_end(text: str, start: int) -> int:
     return len(text)
 
 
+class _JSONLiterals(ast.NodeTransformer):
+    """Map JSON true/false/null literals to Python constants inside AST arguments."""
+
+    _values = {"true": True, "false": False, "null": None}
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        if node.id not in self._values:
+            return node
+        return ast.copy_location(ast.Constant(self._values[node.id]), node)
+
+
+def _function_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parent = _function_name(func.value)
+        return f"{parent}.{func.attr}" if parent else func.attr
+    return None
+
+
+def _strip_list_markers(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith(tool_list_start):
+        stripped = stripped[len(tool_list_start) :]
+    if stripped.endswith(tool_list_end):
+        stripped = stripped[: -len(tool_list_end)]
+    return stripped.strip()
+
+
 def _parse_tolerant_tool_call(text: str) -> dict[str, Any]:
     match = re.fullmatch(
-        r"\s*\[\s*([A-Za-z_]\w*)\s*\((.*)\)\s*\]\s*",
-        text,
+        r"\s*\[\s*([A-Za-z_][\w.]*)\s*\((.*)\)\s*\]\s*",
+        _strip_list_markers(text),
         re.DOTALL,
     )
     if match is None:
@@ -96,7 +125,10 @@ def _parse_tolerant_tool_call(text: str) -> dict[str, Any]:
 
 
 def _parse_call(call: ast.expr) -> dict[str, Any]:
-    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+    if not isinstance(call, ast.Call):
+        raise TypeError("Expected a named function call.")
+    func_name = _function_name(call.func)
+    if func_name is None:
         raise TypeError("Expected a named function call.")
     if call.args:
         raise ValueError("Tool calls must use keyword arguments.")
@@ -108,21 +140,24 @@ def _parse_call(call: ast.expr) -> dict[str, Any]:
         if keyword.arg in arguments:
             raise ValueError(f"Duplicate tool argument: {keyword.arg!r}.")
         try:
-            arguments[keyword.arg] = ast.literal_eval(keyword.value)
+            arguments[keyword.arg] = ast.literal_eval(
+                _JSONLiterals().visit(keyword.value)
+            )
         except (ValueError, TypeError, SyntaxError) as exc:
             raise ValueError(
                 f"Tool argument {keyword.arg!r} must be a literal value."
             ) from exc
 
-    return {"name": call.func.id, "arguments": arguments}
+    return {"name": func_name, "arguments": arguments}
 
 
 def parse_tool_call(text: str, tools: Any | None = None):
+    cleaned = _strip_list_markers(text)
     try:
-        expression = ast.parse(text.strip(), mode="eval").body
+        expression = ast.parse(cleaned, mode="eval").body
     except SyntaxError as exc:
         try:
-            return _parse_tolerant_tool_call(text)
+            return _parse_tolerant_tool_call(cleaned)
         except ValueError as fallback_exc:
             raise fallback_exc from exc
 
@@ -135,3 +170,9 @@ def parse_tool_call(text: str, tools: Any | None = None):
 
 tool_call_start = "<|tool_call_start|>"
 tool_call_end = "<|tool_call_end|>"
+tool_list_start = "<|tool_list_start|>"
+tool_list_end = "<|tool_list_end|>"
+tool_call_markers = (
+    (tool_call_start, tool_call_end),
+    (tool_list_start, tool_list_end),
+)

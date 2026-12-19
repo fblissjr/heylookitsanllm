@@ -48,7 +48,7 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
         param_type = str(param["type"]).strip().lower()
     else:
         try:
-            value = json.loads(param_value)
+            value = json.loads(param_value, strict=False)
         except json.JSONDecodeError:
             return param_value
         return value if isinstance(value, (dict, list)) else param_value
@@ -61,7 +61,13 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
         or param_type.startswith("short")
         or param_type.startswith("unsigned")
     ):
-        return int(param_value)
+        try:
+            return int(param_value)
+        except ValueError:
+            float_val = float(param_value)
+            if float_val.is_integer():
+                return int(float_val)
+            raise
     elif param_type.startswith("num") or param_type.startswith("float"):
         float_param_value = float(param_value)
         int_param_value = int(float_param_value)
@@ -79,7 +85,7 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
             or param_type.startswith("list")
         ):
             try:
-                return json.loads(param_value)
+                return json.loads(param_value, strict=False)
             except json.JSONDecodeError:
                 return ast.literal_eval(param_value)
 

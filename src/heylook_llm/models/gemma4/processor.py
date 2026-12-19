@@ -549,11 +549,18 @@ class Gemma4Processor(ProcessorMixin):
         self.feature_extractor = feature_extractor
 
     def _compute_audio_num_tokens(self, audio_waveform, sampling_rate: int) -> int:
-        """Compute number of audio soft tokens from waveform duration.
-
-        Uses ceil(audio_duration_ms / audio_ms_per_token) capped at audio_seq_length.
-        """
+        """Compute exact audio soft tokens matching mel framing + 2x stride-2 SSCP."""
         num_samples = len(audio_waveform)
+        fe = self.feature_extractor
+        frame_length = getattr(fe, "frame_length", None)
+        hop_length = getattr(fe, "hop_length", None)
+        if frame_length and hop_length:
+            rows = (num_samples + frame_length // 2 - frame_length - 1) // hop_length + 1
+            if rows <= 0:
+                return 0
+            for _ in range(2):
+                rows = (rows - 1) // 2 + 1
+            return min(rows, self.audio_seq_length)
         duration_ms = num_samples / sampling_rate * 1000.0
         num_tokens = math.ceil(duration_ms / self.audio_ms_per_token)
         return min(num_tokens, self.audio_seq_length)

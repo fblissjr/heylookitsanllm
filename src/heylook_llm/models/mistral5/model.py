@@ -49,6 +49,8 @@ def _normalize_presanitized_keys(
     for key, value in weights.items():
         if key.startswith(("mtp_", "mtp.", "language_model.mtp.", "model.mtp.")):
             continue
+        if key.endswith((".qscale_weight", ".qscale_act")):
+            continue
         if not include_vision and key.startswith(_VISION_PREFIXES):
             continue
         if key.startswith(("model.", "lm_head.")):
@@ -80,7 +82,11 @@ def sanitize_mistral5_weights(
         )
         return partition_mxfp4_experts(normalized, num_experts, parts)
 
-    weights = {k: v for k, v in weights.items() if not k.startswith("mtp_")}
+    weights = {
+        k: v
+        for k, v in weights.items()
+        if not k.startswith("mtp_") and not k.endswith(".qscale_act")
+    }
     apply_fp8_weight_scales(weights)
 
     out: dict[str, mx.array] = {}

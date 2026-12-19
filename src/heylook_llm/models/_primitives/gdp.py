@@ -436,9 +436,11 @@ class GatedDeltaProduct(nn.Module):
         conv_input = mx.concatenate([history, qkv], axis=1)
         if cache is not None:
             if getattr(cache, "lengths", None) is None:
-                # Materialize owned tail slice (omlx#6605) so prefix-cache
-                # snapshots never retain full prefill chunk buffers.
-                cache[0] = mx.contiguous(conv_input[:, n:])
+                # Materialize owned tail slice (omlx#6605) on prefills so
+                # prefix-cache snapshots never retain full chunk buffers while
+                # decode/verify steps skip the extra copy.
+                conv_tail = conv_input[:, n:]
+                cache[0] = mx.contiguous(conv_tail) if n > 8 else conv_tail
             else:
                 end = mx.clip(cache.lengths, 0, n)
                 idx = end[:, None] + mx.arange(self.width - 1)

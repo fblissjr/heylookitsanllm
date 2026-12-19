@@ -269,7 +269,7 @@ def _run(args) -> dict:
 
     def compare(label: str, ours: list[int], theirs: list[int], lps, content=None,
                 our_margins: list[float | None] | None = None) -> dict:
-        if not theirs:
+        if generate_step is None:
             return {
                 "case": label,
                 "prompt_matches_mlx_vlm": None,
@@ -279,6 +279,17 @@ def _run(args) -> dict:
                 "first_divergence": None,
                 "heylook_text": tokenizer.decode(ours),
                 "verdict": "NATIVE_OK" if ours else "EMPTY",
+            }
+        if not theirs:
+            return {
+                "case": label,
+                "prompt_matches_mlx_vlm": None,
+                "heylook_tokens": len(ours),
+                "upstream_tokens": 0,
+                "compared": 0,
+                "first_divergence": None,
+                "heylook_text": tokenizer.decode(ours),
+                "verdict": "DIVERGED" if ours else "EMPTY",
             }
         n = min(len(ours), len(theirs))
         first = next((i for i in range(n) if ours[i] != theirs[i]), None)

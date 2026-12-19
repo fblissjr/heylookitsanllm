@@ -357,7 +357,8 @@ def target_verify_quantized_argmax(
     if not supports_quantization(linear):
         return None
     if (
-        x.ndim == 3
+        str(getattr(linear, "mode", "affine")) == "affine"
+        and x.ndim == 3
         and int(x.shape[0]) == 1
         and int(x.shape[1]) in (2, 3)
         and int(linear.weight.shape[0]) >= _PAD4_MIN_OUT_ROWS

@@ -254,8 +254,35 @@ def _make_gdp_mixer(config: Mistral5TextConfig) -> GatedDeltaProduct:
     )
 
 
+def _dsa_sharing_modes(config: Mistral5TextConfig) -> dict[int, str]:
+    """Map raw mixer slot indices to ``full`` / ``shared`` / ``off`` DSA modes."""
+    sharing = config.dsa.get("sharing") if isinstance(config.dsa, dict) else None
+    if not isinstance(sharing, str) or not sharing.strip():
+        return {}
+    tokens = [tok.strip() for tok in sharing.split(",") if tok.strip()]
+    if not tokens:
+        return {}
+    n_slots = len(config.hybrid_layer_pattern)
+    if len(tokens) == 1:
+        expanded = tokens * n_slots
+    elif n_slots % len(tokens) == 0:
+        expanded = tokens * (n_slots // len(tokens))
+    elif len(tokens) == n_slots:
+        expanded = tokens
+    else:
+        raise ValueError(
+            f"DSA sharing pattern of length {len(tokens)} does not divide {n_slots} slots"
+        )
+    return {
+        i: mode for i, (mode, ch) in enumerate(zip(expanded, config.hybrid_layer_pattern)) if ch == "*"
+    }
+
+
 def _make_sparse_mixer(
-    config: Mistral5TextConfig, dsa: Optional[dict[str, Any]] = None
+    config: Mistral5TextConfig,
+    dsa: Optional[dict[str, Any]] = None,
+    *,
+    dsa_mode: str = "full",
 ) -> SparseMQAAttention:
     return SparseMQAAttention(
         hidden_size=config.hidden_size,
@@ -263,17 +290,25 @@ def _make_sparse_mixer(
         head_dim=config.head_dim,
         dsa=config.dsa if dsa is None else dsa,
         linear_cls=ShortBlockExactLinear,
+        dsa_mode=dsa_mode,
     )
 
 
 class Mistral5DecoderLayer(nn.Module):
     def __init__(
-        self, config: Mistral5TextConfig, mixer: str, ffn: Optional[str]
+        self,
+        config: Mistral5TextConfig,
+        mixer: str,
+        ffn: Optional[str],
+        *,
+        dsa_mode: str = "full",
     ) -> None:
         super().__init__()
         self.is_linear = mixer == "M"
         self.attention: nn.Module = (
-            _make_gdp_mixer(config) if self.is_linear else _make_sparse_mixer(config)
+            _make_gdp_mixer(config)
+            if self.is_linear
+            else _make_sparse_mixer(config, dsa_mode=dsa_mode)
         )
         self.attention_connection = WideResidualConnection(config)
         self.attention_norm = Mistral5RMSNorm(
@@ -296,12 +331,13 @@ class Mistral5DecoderLayer(nn.Module):
         streams: mx.array,
         cache: Any = None,
         gdn_states: Optional[list[Any]] = None,
+        shared_topk: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
         x = self.attention_norm(self.attention_connection(streams))
         if self.is_linear:
             attn_out = self.attention(x, cache, gdn_states=gdn_states)
         else:
-            attn_out = self.attention(x, cache)
+            attn_out = self.attention(x, cache, shared_topk=shared_topk if getattr(self.attention, "dsa_mode", "full") == "shared" else None)
         y = self.attention_connection.write(streams, attn_out)
         if self.ffn is None:
             return y
@@ -318,8 +354,15 @@ class Mistral5Model(nn.Module):
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        dsa_modes = _dsa_sharing_modes(config)
         self.layers = [
-            Mistral5DecoderLayer(config, mixer, ffn) for _, mixer, ffn in config.blocks
+            Mistral5DecoderLayer(
+                config,
+                mixer,
+                ffn,
+                dsa_mode=dsa_modes.get(slot_idx, "full") if mixer == "*" else "full",
+            )
+            for slot_idx, mixer, ffn in config.blocks
         ]
         self.num_residuals = int(config.num_residuals)
         self.wide_residual_readout = WideRead(config)
@@ -338,8 +381,13 @@ class Mistral5Model(nn.Module):
         )
         if cache is None:
             cache = [None] * len(self.layers)
+        shared_topk: Optional[tuple[mx.array, mx.array]] = None
         for layer, entry in zip(self.layers, cache, strict=True):
-            streams = layer(streams, cache=entry, gdn_states=gdn_states)
+            streams = layer(
+                streams, cache=entry, gdn_states=gdn_states, shared_topk=shared_topk
+            )
+            if not layer.is_linear and getattr(layer.attention, "dsa_mode", "full") == "full":
+                shared_topk = getattr(layer.attention, "_last_topk", None)
         return self.norm(self.wide_residual_readout(streams))
 
 

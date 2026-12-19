@@ -38,7 +38,21 @@ def _native_cache_classes():
 
 
 def _all_cache_class_sets() -> tuple[tuple[type, ...], ...]:
-    return (_native_cache_classes(),)
+    sets: list[tuple[type, ...]] = [_native_cache_classes()]
+    try:
+        from mlx_lm.models.cache import (
+            ArraysCache as _LMArraysCache,
+            CacheList as _LMCacheList,
+            KVCache as _LMKVCache,
+            RotatingKVCache as _LMRotatingKVCache,
+        )
+
+        sets.append(
+            (_LMKVCache, _LMRotatingKVCache, _LMRotatingKVCache, _LMArraysCache, _LMCacheList)
+        )
+    except ImportError:
+        pass
+    return tuple(sets)
 
 
 def _qsa_kv_cache_class() -> Optional[type]:

@@ -154,6 +154,8 @@ def quantization_for_module_path(
 ) -> Optional[dict[str, Any] | bool]:
     """Resolve a per-module quantization override (or ``False`` to skip)."""
     candidates = [path]
+    if path.startswith("language_model."):
+        candidates.append(path[len("language_model."):])
     alias_fn = getattr(model, "quantization_path_aliases", None)
     if callable(alias_fn):
         candidates.extend(alias_fn(path))
@@ -222,8 +224,25 @@ def install_model_weights(
     declared_keys: Optional[set[str]] = None,
 ) -> nn.Module:
     """Apply quantization, load sanitized weights, and materialize resident tensors."""
-    quantization = config.get("quantization") or config.get("quantization_config")
-    if isinstance(quantization, dict) and "bits" in quantization and "group_size" in quantization:
+    q_primary = config.get("quantization")
+    q_secondary = config.get("quantization_config")
+    if isinstance(q_primary, dict) and isinstance(q_secondary, dict):
+        quantization: Optional[dict[str, Any]] = {**q_secondary, **q_primary}
+    else:
+        quantization = q_primary or q_secondary
+    _mode_defaults = {
+        "affine": (64, 4),
+        "mxfp4": (32, 4),
+        "nvfp4": (16, 4),
+        "mxfp8": (32, 8),
+    }
+    mode = str(quantization.get("mode", "affine")) if isinstance(quantization, dict) else "affine"
+    has_quant_spec = isinstance(quantization, dict) and (
+        ("bits" in quantization and "group_size" in quantization)
+        or mode in ("mxfp4", "mxfp8", "nvfp4")
+    )
+    if has_quant_spec and isinstance(quantization, dict):
+        default_gs, default_bits = _mode_defaults.get(mode, (64, 4))
         skip_vision = bool((config.get("vision_config") or {}).get("skip_vision", False))
 
         def _class_predicate(path: str, module: nn.Module):
@@ -246,9 +265,9 @@ def install_model_weights(
 
         nn.quantize(
             model,
-            group_size=int(quantization["group_size"]),
-            bits=int(quantization["bits"]),
-            mode=str(quantization.get("mode", "affine")),
+            group_size=int(quantization.get("group_size") or default_gs),
+            bits=int(quantization.get("bits") or default_bits),
+            mode=mode,
             class_predicate=_class_predicate,
         )
 

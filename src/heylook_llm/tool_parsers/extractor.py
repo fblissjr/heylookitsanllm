@@ -61,7 +61,7 @@ def process_tool_calls(
                             {
                                 "type": "function",
                                 "index": len(called_tools),
-                                "id": str(uuid.uuid4()),
+                                "id": tool_call.get("id") or str(uuid.uuid4()),
                                 "function": {
                                     "name": tool_call["name"].strip(),
                                     "arguments": (

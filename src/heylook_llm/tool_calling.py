@@ -21,21 +21,10 @@ from typing import Any, Callable, Collection, NamedTuple, Optional, Sequence, Un
 from heylook_llm import json_codec
 from heylook_llm.providers.base import InvalidGenerationRequest
 
-# Mirrors mlx_vlm.tools.registry.SPECS marker signatures so unloaded capability
-# probes derive `"tools"` from the model's chat template without importing MLX.
-_TEMPLATE_TOOL_SPECS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
-    ("atem", (("<atem:function_calls>", "<atem:invoke"),)),
-    ("ergo", (("<ctrl3>", "<ctrl4>"),)),
-    ("gemma4", (("<|tool_call>",),)),
-    ("cohere2_moe", (("<|START_ACTION|>",),)),
-    ("deepseek_v4", (("<｜DSML｜tool_calls>",),)),
-    ("minimax_m3", (("]<]minimax[>[<tool_call>",), ("<mm:think>",))),
-    ("minimax_m2", (("<minimax:tool_call>",),)),
-    ("minicpm5", (("<function name=", "<param name="),)),
-    ("longcat", (("<longcat_tool_call>",),)),
-    ("glm47", (("<arg_key>",),)),
-    ("pythonic", (("<|tool_call_start|>", "<|tool_call_end|>"), ("<|tool_list_start|>",))),
-    (
+def _build_template_tool_specs() -> tuple[tuple[str, tuple[tuple[str, ...], ...]], ...]:
+    from heylook_llm.tool_parsers.registry import SPECS
+
+    qwen4_entry = (
         "qwen4",
         (
             ("<tool_call>\\n<function=", "Reasoning effort is set to "),
@@ -43,14 +32,16 @@ _TEMPLATE_TOOL_SPECS: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
             ("<tool_call>\\n<function={function-name}>",),
             ("<tool_call>\n<function={function-name}>",),
         ),
-    ),
-    ("qwen3_coder", (("<tool_call>\\n<function=",), ("<tool_call>\n<function=",))),
-    ("kimi_k2", (("<|tool_calls_section_begin|>",),)),
-    ("mistral", (("[TOOL_CALLS]",),)),
-    ("harmony", (("<|channel|>commentary", "<|call|>"),)),
-    ("inkling", (("<|content_invoke_tool_json|>",),)),
-    ("json_tools", (("<tool_call>", "tool_call.name"), ("<tool_call>", "tools"))),
-)
+    )
+    ordered: list[tuple[str, tuple[tuple[str, ...], ...]]] = []
+    for spec in SPECS:
+        if spec.name == "qwen3_coder":
+            ordered.append(qwen4_entry)
+        ordered.append((spec.name, spec.template_markers))
+    return tuple(ordered)
+
+
+_TEMPLATE_TOOL_SPECS = _build_template_tool_specs()
 
 
 def _template_text(chat_template: Any) -> str:
@@ -114,7 +105,7 @@ _TOOL_PRESERVE_TOKENS: dict[str, frozenset[str]] = {
     "qwen4": frozenset({"<tool_call>", "</tool_call>"}),
     "qwen3_coder": frozenset({"<tool_call>", "</tool_call>"}),
     "minimax_m2": frozenset({"<minimax:tool_call>", "</minimax:tool_call>"}),
-    "minimax_m3": frozenset({"]<]minimax[>[<tool_call>", "</tool_call>"}),
+    "minimax_m3": frozenset({"]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>", "</tool_call>"}),
     "longcat": frozenset({"<longcat_tool_call>", "</longcat_tool_call>"}),
     "glm47": frozenset({
         "<tool_call>", "</tool_call>",

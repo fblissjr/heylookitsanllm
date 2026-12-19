@@ -302,7 +302,17 @@ def load_bundled_mistral5_mtp(
     )
     drafter = Mistral5MTPDraftModel(cfg)
     sanitized = drafter.sanitize(mtp_weights)
-    install_model_weights(drafter, {}, sanitized, path, lazy=lazy, strict=True)
+    mtp_cfg_dict: dict[str, Any] = {}
+    raw_quant = raw_cfg.get("quantization") or raw_cfg.get("quantization_config")
+    if isinstance(raw_quant, dict) and any(k.endswith(".scales") for k in sanitized):
+        remapped_quant: dict[str, Any] = {}
+        for key, value in raw_quant.items():
+            for prefix in ("language_model.mtp.", "model.mtp.", "mtp.", "mtp_"):
+                if key.startswith(prefix):
+                    remapped_quant[key[len(prefix) :]] = value
+                    break
+        mtp_cfg_dict["quantization"] = {**raw_quant, **remapped_quant}
+    install_model_weights(drafter, mtp_cfg_dict, sanitized, path, lazy=lazy, strict=True)
     mtp_weights.clear()
     sanitized.clear()
     del mtp_weights, sanitized

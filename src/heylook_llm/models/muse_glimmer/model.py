@@ -274,6 +274,14 @@ class MuseGlimmerTextModelWrapper(nn.Module):
     def make_cache(self):
         return self.language_model.make_cache()
 
+    def quantization_path_aliases(self, path: str) -> list[str]:
+        aliases: list[str] = []
+        if path.startswith("language_model.model."):
+            aliases.append(path.replace("language_model.model.", "model.language_model.", 1))
+        elif path == "language_model.lm_head":
+            aliases.append("lm_head")
+        return aliases
+
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         sanitized: dict[str, mx.array] = {}
         for key, value in weights.items():

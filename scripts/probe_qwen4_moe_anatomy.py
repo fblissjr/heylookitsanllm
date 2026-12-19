@@ -661,9 +661,9 @@ def _thinking_only_circuit_intervention(
         down.__class__ = _wrapped_down_cls(orig_cls)
         setattr(down, "_heylook_probe_shared_clamp", spec)
 
-    from mlx_vlm.models.qwen4_exp import language as q4
+    from heylook_llm.models.qwen4 import language as q4
 
-    verifier = getattr(q4, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
+    verifier = getattr(q4, "_FORWARD", None)
     vcls = type(verifier) if verifier is not None else None
     orig_v_linear = getattr(vcls, "_linear", None) if vcls is not None else None
     if vcls is not None and callable(orig_v_linear):
@@ -724,7 +724,6 @@ def _run_greedy_rollout(
     in_decode_flag: list[bool],
 ) -> tuple[list[int], list[int], bool]:
     import mlx.core as mx
-    from mlx_vlm.generate import generate_step
 
     rendered = tok.apply_chat_template(
         [{"role": "user", "content": prompt_text}],
@@ -739,19 +738,14 @@ def _run_greedy_rollout(
     in_decode_flag[0] = False
 
     gen_ids: list[int] = []
-    first = True
-    for tok_id, _lp in generate_step(
-        mx.array([pids], dtype=mx.int32),
-        model,
-        None,
-        None,
-        max_tokens=max_new_tokens,
-        temperature=0.0,
-    ):
-        tid = int(tok_id)
-        if first:
+    cache = model.make_cache()
+    cur = mx.array([pids], dtype=mx.int32)
+    for step in range(max_new_tokens):
+        out = model(cur, cache=cache)
+        logits = out.logits if hasattr(out, "logits") else out
+        tid = int(mx.argmax(logits[:, -1, :], axis=-1).item())
+        if step == 0:
             in_decode_flag[0] = True
-            first = False
         if think_open_id is not None and tid == think_open_id:
             in_thinking_flag[0] = True
         elif think_close_id is not None and tid == think_close_id:
@@ -759,6 +753,7 @@ def _run_greedy_rollout(
         if tid in stop_ids:
             break
         gen_ids.append(tid)
+        cur = mx.array([[tid]], dtype=mx.int32)
     return pids, gen_ids, starts_in_think
 
 
@@ -784,14 +779,16 @@ def capture_qwen4_anatomy(
 
     import mlx.core as mx
     import mlx.nn as nn
-    from mlx_vlm import load as vlm_load
-    from mlx_vlm.models.qwen3_5.language import _create_qwen3_5_ssm_mask
-    from mlx_vlm.models.qwen4_exp.language import _create_qwen4_exp_attention_mask
+    from heylook_llm.models.registry import load_model_and_processor as native_load
+    from heylook_llm.models.qwen4.language import (
+        create_qwen4_attention_mask as _create_qwen4_exp_attention_mask,
+        create_qwen4_ssm_mask as _create_qwen3_5_ssm_mask,
+    )
     from heylook_llm.applets.anatomy_api import validate_anatomy_payload
 
     if model_and_processor is None:
         t0 = time.perf_counter()
-        model, processor = vlm_load(str(model_dir), lazy=False)
+        model, processor = native_load(str(model_dir), lazy=False)
         print(f"Loaded {model_dir.name} in {time.perf_counter() - t0:.2f}s", flush=True)
     else:
         model, processor = model_and_processor
@@ -1619,10 +1616,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     from heylook_llm.mlx_overlay import activate_all_overlays
 
     activate_all_overlays(log=False)
-    from mlx_vlm import load as vlm_load
+    from heylook_llm.models.registry import load_model_and_processor as native_load
 
     t0 = time.perf_counter()
-    loaded = vlm_load(str(model_dir), lazy=False)
+    loaded = native_load(str(model_dir), lazy=False)
     print(f"Loaded {model_dir.name} in {time.perf_counter() - t0:.2f}s", flush=True)
 
     stock = capture_qwen4_anatomy(

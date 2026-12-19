@@ -25,7 +25,13 @@ from .._primitives.protocol import BaseModelConfig, config_kwargs
 from .config import Qwen3_5TextConfig
 from .language import Qwen3_5DecoderLayer, Qwen3_5MLP, Qwen3_5SparseMoeBlock
 
-MTP_PREFIXES: tuple[str, ...] = ("language_model.mtp.", "model.mtp.", "mtp.")
+MTP_PREFIXES: tuple[str, ...] = (
+    "language_model.model.mtp.",
+    "model.language_model.mtp.",
+    "language_model.mtp.",
+    "model.mtp.",
+    "mtp.",
+)
 _MTP_NORM_SUFFIXES: tuple[str, ...] = (
     ".input_layernorm.weight",
     ".post_attention_layernorm.weight",

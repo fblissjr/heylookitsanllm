@@ -43,6 +43,7 @@ def quantized_head_logits(
     )
     if (
         isinstance(head, (nn.QuantizedLinear, nn.QuantizedEmbedding))
+        and str(getattr(head, "mode", "affine")) == "affine"
         and hidden.ndim == 3
         and int(hidden.shape[0]) == 1
         and int(hidden.shape[1]) in (2, 3)
@@ -84,7 +85,8 @@ class FusedQuantizedLinears:
 
     def project_raw(self, x: mx.array) -> mx.array:
         if (
-            x.ndim == 3
+            self.mode == "affine"
+            and x.ndim == 3
             and int(x.shape[0]) == 1
             and int(x.shape[1]) in (2, 3)
             and int(self.weight.shape[0]) >= MIN_QMV_OUT_ROWS
@@ -131,7 +133,9 @@ def fuse_quantized_linears(
     if len(linears) < 2:
         return None
     if not all(
-        isinstance(m, nn.QuantizedLinear) and not _has_additive_bias(m)
+        isinstance(m, nn.QuantizedLinear)
+        and not _has_additive_bias(m)
+        and (m.get("global_scale") if hasattr(m, "get") else getattr(m, "global_scale", None)) is None
         for m in linears
     ):
         return None
