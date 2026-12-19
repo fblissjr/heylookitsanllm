@@ -352,11 +352,6 @@
       .thinking summary {
         min-height: var(--ctrl-h-touch);
       }
-      .thinking__body {
-        max-height: 45dvh;
-        overflow-y: auto;
-        overscroll-behavior: contain;
-      }
       .thinking__end {
         min-height: var(--ctrl-h-touch);
         padding: 0.25rem var(--space-2);

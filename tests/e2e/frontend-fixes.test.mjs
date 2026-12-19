@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createDocumentWriter } from '../../frontend/js/document-writer.js';
 import { isOffDepth, createSettingsBag } from '../../frontend/js/settings.js';
@@ -378,5 +379,15 @@ test('Wave F3: runSequentialForks stops multi-fork loop on transport drop even w
     assert.deepEqual(errors, [[0, 'Load failed']]);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test('iOS chat: .thinking__body does not create a nested vertical scroll container', () => {
+  const css = readFileSync(new URL('../../frontend/applets/chat/chat.css', import.meta.url), 'utf8');
+  const blocks = [...css.matchAll(/\.thinking__body\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  assert.ok(blocks.length >= 1, 'expected .thinking__body rule in chat.css');
+  for (const body of blocks) {
+    assert.doesNotMatch(body, /\boverflow-y\s*:\s*(auto|scroll)\b/, '.thinking__body must flow in .chat__messages instead of nesting a vertical scroller');
+    assert.doesNotMatch(body, /\bmax-height\s*:/, '.thinking__body must not cap height and clip streaming thinking on iOS');
   }
 });

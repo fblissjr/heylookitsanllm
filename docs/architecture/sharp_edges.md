@@ -1413,6 +1413,17 @@ whether the runaway stopped is tracked in `docs/project/TODO.md`, and the
 other candidates and the on-device capture that separates them are in the
 local review report (`internal/reports/2026-11-24_frontend_review.md`).
 
+Keep `.thinking__body` out of nested vertical scrolling (`max-height` +
+`overflow-y: auto` + `overscroll-behavior: contain`). Wave F4 (`v2.0.521`) added
+a `45dvh` coarse-pointer scroll cap on `.thinking__body`, which on iPhone iOS
+Safari created a nested scroll trap inside `.chat__messages`: `overscroll-behavior:
+contain` blocked momentum chaining back to the thread, inner touch swipes bubbled
+up to `bindScrollIntent` and detached thread tail-follow, live streaming thinking
+tokens grew invisibly below the clipped bottom border because `pinToTail` scrolls
+`.chat__messages` only, and `45dvh` resized with Safari's toolbar/keyboard.
+Removed in `v2.0.533`; expanded thinking flows naturally in `.chat__messages` on
+both desktop and touch, and users collapse it from the 44 px `<summary>` header.
+
 ### A key a handler consumes is prevented
 
 The page hotkeys (`hotkeys.js`) listen on `document` and skip an event that is

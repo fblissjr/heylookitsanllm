@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.533] - 2026-12-19
+
+Remove the mobile/touch nested vertical scroll box on Chat thinking blocks (`frontend/applets/chat/chat.css`, `tests/e2e/frontend-fixes.test.mjs`, `docs/architecture/sharp_edges.md`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
+- **iOS thinking block scroll fix (`frontend/applets/chat/chat.css`):** Removed the coarse-pointer/no-hover `max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain` rule added to `.thinking__body` in `v2.0.521`. On iPhone iOS Safari it created a nested vertical scroll trap inside `.chat__messages` (blocking scroll chaining, detaching thread tail-follow when swiping inside an open thinking block, clipping live streaming thinking text below the fold without tail-following, and resizing on `dvh` bar/keyboard shifts). Expanded thinking blocks now flow naturally in `.chat__messages` on touch devices just like desktop, while keeping the 44 px `<summary>` touch target, rotating chevron, and monospace styling.
+- **Guard & rationale (`tests/e2e/frontend-fixes.test.mjs`, `docs/architecture/sharp_edges.md`):** Added a regression test pinning `.thinking__body` free of `overflow-y: auto|scroll` and `max-height` caps, and documented the iOS nested-scroll trap in `sharp_edges.md`.
+
 ## [2.0.532] - 2026-12-19
 
 Serve `/docs` from this server's own files and drop `/redoc`, so no page loads a script from another origin and one Content-Security-Policy covers every route; replace realistic private addresses and a real hostname in tracked fixtures with reserved values (`src/heylook_llm/{__init__,api,auth,frontend_static,openapi_doc}.py`, `frontend/{docs.html,js/swagger-init.js,js/vendor/*}`, `scripts/{vendor_frontend.py,README.md}`, `tests/{contract,unit,e2e}`, `heylook.example.toml`, `docs/`, `.claude/rules/{api-and-store,frontend}.md`).
