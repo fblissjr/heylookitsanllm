@@ -169,13 +169,33 @@ async def read_frame_async(reader: asyncio.StreamReader) -> tuple[int, bytes]:
 # Audio encoding / decoding helpers (pure numpy + scipy.io.wavfile/wave, no MLX)
 # ---------------------------------------------------------------------------
 
+def as_float32_audio_array(audio: Any) -> np.ndarray:
+    """Convert a waveform (NumPy, MLX, etc.) to float32 ndarray, promoting bfloat16.
+
+    NumPy cannot read MLX's ``bfloat16`` buffer interface directly (``mlx-audio#1322``).
+    Checks ``sys.modules`` instead of importing ``mlx.core`` so non-MLX callers stay
+    pure NumPy.
+    """
+    dtype = getattr(audio, "dtype", None)
+    if dtype is not None and "bfloat16" in str(dtype):
+        mx_mod = sys.modules.get("mlx.core")
+        if mx_mod is not None and isinstance(audio, mx_mod.array):
+            audio = audio.astype(mx_mod.float32)
+        elif hasattr(audio, "astype"):
+            try:
+                audio = audio.astype(np.float32)
+            except TypeError:
+                pass
+    return np.asarray(audio, dtype=np.float32)
+
+
 def float_to_pcm16_bytes(audio: Any) -> bytes:
     """Convert a 1D/2D float waveform (mx.array or ndarray) to raw int16le mono PCM.
 
     Produces containerless signed 16-bit little-endian PCM bytes with zero
     RIFF/WAV headers.
     """
-    arr = np.asarray(audio, dtype=np.float32)
+    arr = as_float32_audio_array(audio)
     if arr.ndim > 1:
         # Collapse multi-channel or batch dims to mono 1D.
         arr = arr.reshape(-1) if min(arr.shape) == 1 else arr.mean(axis=-1)
@@ -1027,7 +1047,7 @@ class AudioWorkerEngine:
                                     audio = getattr(res, "audio", None)
                                     if audio is None:
                                         continue
-                                    arr = np.asarray(audio, dtype=np.float32)
+                                    arr = as_float32_audio_array(audio)
                                     if arr.ndim > 1:
                                         arr = arr.reshape(-1) if min(arr.shape) == 1 else arr.mean(axis=-1)
                                     if arr.size:

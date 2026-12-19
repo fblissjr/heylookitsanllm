@@ -20,6 +20,67 @@ from fastapi import Request
 # (<= 0 disables stall reporting).
 DEFAULT_WORKER_STALL_SECONDS = 300.0
 
+# Time a single ASGI response send may stay blocked before a half-open client
+# that stopped reading TCP is treated as disconnected (omlx#6585). Override
+# with HEYLOOK_CLIENT_WRITE_STALL_SECONDS (<= 0 disables the timeout).
+CLIENT_WRITE_STALL_S = 60.0
+
+
+def _client_write_stall_seconds() -> float:
+    raw = os.environ.get("HEYLOOK_CLIENT_WRITE_STALL_SECONDS")
+    if raw is not None:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return CLIENT_WRITE_STALL_S
+
+
+class ClientWriteStallMiddleware:
+    """Treat a half-open HTTP client that stops reading as disconnected.
+
+    When a client (e.g. backgrounded mobile browser) stops reading TCP without
+    sending FIN/RST, ASGI ``send()`` blocks until the kernel send buffer drains.
+    Once a single write stays blocked past ``CLIENT_WRITE_STALL_S``, subsequent
+    ``receive()`` calls immediately yield ``{"type": "http.disconnect"}`` so
+    ``request.is_disconnected()`` trips and releases pinned worker threads.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        stalled = False
+
+        async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
+            return await receive()
+
+        async def tracked_send(message):
+            nonlocal stalled
+            if stalled:
+                return
+            timeout_s = _client_write_stall_seconds()
+            if timeout_s <= 0:
+                await send(message)
+                return
+            try:
+                async with asyncio.timeout(timeout_s):
+                    await send(message)
+            except TimeoutError:
+                stalled = True
+                logging.warning(
+                    "Client stopped reading for %.1fs; treating stream as disconnected",
+                    timeout_s,
+                )
+
+        await self.app(scope, tracked_receive, tracked_send)
+
 
 def strip_traceback(exc: BaseException) -> BaseException:
     """Drop Python traceback frames so failed worker steps cannot pin GPU arrays.
@@ -348,7 +409,9 @@ async def _async_generator_with_abort_impl(
             chunk_future = loop.run_in_executor(gen_executor, get_next)
 
             if http_request and abort_event:
+                polled_disconnect = False
                 while not chunk_future.done():
+                    polled_disconnect = True
                     if abort_on_disconnect and await http_request.is_disconnected():
                         logging.info(f"{log_prefix}Client disconnected during streaming")
                         abort_event.set()
@@ -382,6 +445,14 @@ async def _async_generator_with_abort_impl(
                     # quantize every chunk to the poll boundary (~10 chunks/s
                     # delivered and recorded, however fast the model decodes).
                     await asyncio.wait({chunk_future}, timeout=0.1)
+                if (
+                    not polled_disconnect
+                    and abort_on_disconnect
+                    and await http_request.is_disconnected()
+                ):
+                    logging.info(f"{log_prefix}Client disconnected during streaming")
+                    abort_event.set()
+                    return
 
             chunk = await chunk_future
             _stall_monitor.heartbeat(step_token)

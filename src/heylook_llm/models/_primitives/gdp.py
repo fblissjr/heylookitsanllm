@@ -22,11 +22,19 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .capabilities import env_enabled
-from .gated_delta import _gated_delta_ops, _make_gated_delta_kernel
+from .gated_delta import (
+    _gated_delta_ops,
+    _make_gated_delta_kernel,
+    _make_gated_delta_with_states_kernel,
+)
 
 
 def gdp_inverse_kernel_enabled() -> bool:
     return env_enabled("HEYLOOK_GDP_INVERSE_KERNEL", default=True)
+
+
+def gdp_snapshot_rollback_enabled() -> bool:
+    return env_enabled("HEYLOOK_GDP_SNAPSHOT_ROLLBACK", default=True)
 
 
 @lru_cache(maxsize=8)
@@ -286,35 +294,77 @@ def step_gdp_update(
     beta: mx.array,
     state: mx.array,
     mask: Optional[mx.array] = None,
-) -> tuple[mx.array, mx.array]:
-    """Run exact token-by-token Gated Delta recurrence for decode and short verify."""
+    *,
+    return_all_states: bool = False,
+) -> tuple[Any, ...]:
+    """Run exact token-by-token Gated Delta recurrence for decode and short verify.
+
+    When ``return_all_states=True``, returns ``(y, final_state, all_states)``
+    where ``all_states`` has shape ``(batch, seq_len, hv, dv, dk)`` so callers
+    can slice rollback states directly without replaying the verify block
+    (``omlx#6580``).
+    """
     batch, seq_len, hk, dk = q.shape
     hv, dv = int(v.shape[-2]), int(v.shape[-1])
-    if (
+    can_metal = (
         mx.default_device() == mx.gpu
         and mx.metal.is_available()
         and dk % 32 == 0
         and dv % 4 == 0
-    ):
+    )
+    if return_all_states:
+        if can_metal and g.ndim == 3:
+            kernel = _make_gated_delta_with_states_kernel(has_mask=mask is not None)
+            if kernel is not None:
+                inputs: list[Any] = [q, k, v, g, beta, state, seq_len]
+                if mask is not None:
+                    inputs.append(mask)
+                return tuple(
+                    kernel(
+                        inputs=inputs,
+                        template=[
+                            ("InT", q.dtype),
+                            ("StT", state.dtype),
+                            ("Dk", dk),
+                            ("Dv", dv),
+                            ("Hk", hk),
+                            ("Hv", hv),
+                            ("StateT", seq_len),
+                        ],
+                        grid=(32, dv, batch * hv),
+                        threadgroup=(32, 4, 1),
+                        output_shapes=[
+                            (batch, seq_len, hv, dv),
+                            state.shape,
+                            (batch, seq_len, hv, dv, dk),
+                        ],
+                        output_dtypes=[q.dtype, state.dtype, state.dtype],
+                    )
+                )
+        return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps=seq_len)
+
+    if can_metal:
         kernel = _make_gated_delta_kernel(has_mask=mask is not None, vectorized=g.ndim == 4)
         if kernel is not None:
-            inputs: list[Any] = [q, k, v, g, beta, state, seq_len]
+            inputs = [q, k, v, g, beta, state, seq_len]
             if mask is not None:
                 inputs.append(mask)
-            return kernel(
-                inputs=inputs,
-                template=[
-                    ("InT", q.dtype),
-                    ("StT", state.dtype),
-                    ("Dk", dk),
-                    ("Dv", dv),
-                    ("Hk", hk),
-                    ("Hv", hv),
-                ],
-                grid=(32, dv, batch * hv),
-                threadgroup=(32, 4, 1),
-                output_shapes=[(batch, seq_len, hv, dv), state.shape],
-                output_dtypes=[q.dtype, state.dtype],
+            return tuple(
+                kernel(
+                    inputs=inputs,
+                    template=[
+                        ("InT", q.dtype),
+                        ("StT", state.dtype),
+                        ("Dk", dk),
+                        ("Dv", dv),
+                        ("Hk", hk),
+                        ("Hv", hv),
+                    ],
+                    grid=(32, dv, batch * hv),
+                    threadgroup=(32, 4, 1),
+                    output_shapes=[(batch, seq_len, hv, dv), state.shape],
+                    output_dtypes=[q.dtype, state.dtype],
+                )
             )
     return _gated_delta_ops(q, k, v, g, beta, state, mask, state_steps=None)
 
@@ -363,7 +413,13 @@ class GatedDeltaProduct(nn.Module):
         self.o_norm = mx.ones((out_dim,))
         self.wo = linear_cls(out_dim, hidden_size, bias=False)
 
-    def __call__(self, x: mx.array, cache: Any = None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Any = None,
+        *,
+        gdn_states: Optional[list[Any]] = None,
+    ) -> mx.array:
         b, n, _ = x.shape
         mask = (
             cache.make_mask(n)
@@ -373,7 +429,8 @@ class GatedDeltaProduct(nn.Module):
         qkv = self.qkv(x)
         if mask is not None:
             qkv = mx.where(mask[..., None], qkv, 0)
-        history, state = cache.state if cache is not None else (None, None)
+        pre_history, pre_state = cache.state if cache is not None else (None, None)
+        history, state = pre_history, pre_state
         if history is None:
             history = mx.zeros((b, self.width - 1, qkv.shape[-1]), dtype=x.dtype)
         conv_input = mx.concatenate([history, qkv], axis=1)
@@ -416,9 +473,35 @@ class GatedDeltaProduct(nn.Module):
         q = mx.repeat(unit_l2_norm(q), self.r, axis=1)
         k = unit_l2_norm(k)
         padding = [(0, 0), (0, 0), (0, self.r - 1), (0, 0)]
+        capture_snapshot = (
+            gdn_states is not None
+            and cache is not None
+            and n <= 8
+            and gdp_snapshot_rollback_enabled()
+            and getattr(cache, "lengths", None) is None
+            and getattr(cache, "left_padding", None) is None
+        )
         if n > 8:
             g = mx.pad(log_g[:, :, None], padding).flatten(1, 2)
             y, state = grouped_gdp_update(q, k, v, g, beta, state, mask)
+            if gdn_states is not None:
+                gdn_states.append(("recompute", pre_history, pre_state, x))
+        elif capture_snapshot:
+            g = mx.pad(
+                mx.exp(log_g)[:, :, None], padding, constant_values=1
+            ).flatten(1, 2)
+            y, state, all_states = step_gdp_update(
+                q * (self.dk**-0.5),
+                k,
+                v,
+                g,
+                beta,
+                state,
+                mask,
+                return_all_states=True,
+            )
+            token_states = all_states[:, self.r - 1 :: self.r]
+            gdn_states.append(("snapshot", token_states, conv_input, self.width))
         else:
             g = mx.pad(
                 mx.exp(log_g)[:, :, None], padding, constant_values=1
@@ -426,6 +509,8 @@ class GatedDeltaProduct(nn.Module):
             y, state = step_gdp_update(
                 q * (self.dk**-0.5), k, v, g, beta, state, mask
             )
+            if gdn_states is not None:
+                gdn_states.append(("recompute", pre_history, pre_state, x))
         if cache is not None:
             cache[1] = state
         y = y[:, self.r - 1 :: self.r].reshape(b, n, -1)
@@ -441,6 +526,7 @@ __all__ = [
     "GatedDeltaProduct",
     "causal_silu",
     "gdp_inverse_kernel_enabled",
+    "gdp_snapshot_rollback_enabled",
     "grouped_gdp_update",
     "step_gdp_update",
     "unit_l2_norm",

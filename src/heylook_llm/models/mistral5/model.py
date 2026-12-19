@@ -30,6 +30,7 @@ from .language import Mistral5LanguageModel
 _VISION_PREFIXES = (
     "vision_encoder.",
     "vision_tower.",
+    "multi_modal_projector.",
     "patch_merger.",
     "vision_language_adapter.",
     "pre_mm_projector_norm.",
@@ -155,7 +156,9 @@ def sanitize_mistral5_weights(
 class Mistral5ModelWrapper(nn.Module):
     """Multimodal ``B=1`` Mistral 5 wrapper (Pixtral vision + GDP/DSA/MoE trunk)."""
 
-    def __init__(self, config: Mistral5ModelConfig) -> None:
+    def __init__(
+        self, config: Mistral5ModelConfig, *, skip_vision: bool = False
+    ) -> None:
         super().__init__()
         self.config = config
         self.model_type = config.model_type
@@ -164,7 +167,14 @@ class Mistral5ModelWrapper(nn.Module):
         self.pre_mm_projector_norm: Optional[nn.RMSNorm] = None
         self.patch_merger: Optional[PixtralPatchMerger] = None
         self.vision_language_adapter: Optional[PixtralMultiModalAdapter] = None
-        if config.vision_config is not None:
+        effective_skip_vision = bool(
+            skip_vision
+            or (
+                config.vision_config is not None
+                and getattr(config.vision_config, "skip_vision", False)
+            )
+        )
+        if config.vision_config is not None and not effective_skip_vision:
             vc = config.vision_config
             self.vision_tower = PixtralVisionTower(vc)
             self.pre_mm_projector_norm = nn.RMSNorm(
@@ -218,7 +228,11 @@ class Mistral5ModelWrapper(nn.Module):
         features = kwargs.get("cached_image_features")
         if features is None and vision_cache is not None:
             features = vision_cache.get(kwargs.get("_image_key"))
-        if features is None and pixel_values is not None and self.vision_tower is not None:
+        if features is None and pixel_values is not None:
+            if self.vision_tower is None:
+                raise RuntimeError(
+                    "Mistral 5 vision tower is skipped or not configured on this model."
+                )
             features = self.encode_image(pixel_values, **kwargs)
             if vision_cache is not None and kwargs.get("_image_key") is not None:
                 mx.eval(features)

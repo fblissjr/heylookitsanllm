@@ -298,11 +298,11 @@ class Mistral5DecoderLayer(nn.Module):
         gdn_states: Optional[list[Any]] = None,
     ) -> mx.array:
         x = self.attention_norm(self.attention_connection(streams))
-        if self.is_linear and gdn_states is not None:
-            # Snapshot pre-verify GDP recurrence state and normalized mixer
-            # input so rollback replays only GDP without touching FFN or KV.
-            gdn_states.append((cache[0], cache[1], x))
-        y = self.attention_connection.write(streams, self.attention(x, cache))
+        if self.is_linear:
+            attn_out = self.attention(x, cache, gdn_states=gdn_states)
+        else:
+            attn_out = self.attention(x, cache)
+        y = self.attention_connection.write(streams, attn_out)
         if self.ffn is None:
             return y
         x = self.ffn_norm(self.ffn_connection(y))
@@ -440,13 +440,38 @@ class Mistral5LanguageModel(nn.Module):
         states = iter(gdn_states)
         for layer, cache in zip(self.layers, caches, strict=True):
             if layer.is_linear:
-                history, state, x = next(states)
-                cache[0], cache[1] = history, state
-                cache.finalize()
-                if any(padding):
-                    cache.prepare(lengths=keep)
-                layer.attention(x[:, :width], cache)
-                cache.finalize()
+                entry = next(states)
+                if entry and entry[0] == "snapshot":
+                    _, token_states, conv_input, kernel_size = entry
+                    if not any(padding):
+                        cache[0] = mx.contiguous(
+                            conv_input[:, width : width + kernel_size - 1]
+                        )
+                        cache[1] = mx.contiguous(token_states[:, width - 1])
+                    else:
+                        keep_arr = mx.array(keep, dtype=mx.int32)
+                        conv_idx = keep_arr[:, None] + mx.arange(kernel_size - 1)
+                        cache[0] = mx.contiguous(
+                            mx.take_along_axis(
+                                conv_input, conv_idx[..., None], axis=1
+                            )
+                        )
+                        state_idx = (keep_arr - 1)[:, None, None, None, None]
+                        cache[1] = mx.contiguous(
+                            mx.take_along_axis(token_states, state_idx, axis=1)[:, 0]
+                        )
+                    cache.finalize()
+                else:
+                    if entry and entry[0] == "recompute":
+                        _, history, state, x = entry
+                    else:
+                        history, state, x = entry
+                    cache[0], cache[1] = history, state
+                    cache.finalize()
+                    if any(padding):
+                        cache.prepare(lengths=keep)
+                    layer.attention(x[:, :width], cache)
+                    cache.finalize()
             else:
                 cache.trim(block_size - width)
                 if any(padding):

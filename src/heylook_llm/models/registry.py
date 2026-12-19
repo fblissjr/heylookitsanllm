@@ -171,6 +171,7 @@ def load_model_and_processor(
     lazy: bool = False,
     strict: bool = True,
     skip_audio: bool = False,
+    skip_vision: bool = False,
     **kwargs: Any,
 ) -> tuple[Any, Any]:
     """Load an MLX model + processor via Heylook's native loader or ``mlx_vlm``."""
@@ -269,7 +270,7 @@ def load_model_and_processor(
         if canon_mt == "mistral5" and raw_cfg.get("vision_config"):
             cfg: Any = Mistral5ModelConfig.from_dict(raw_cfg)
             cfg.model_path = str(resolved_dir)
-            model: Any = Mistral5ModelWrapper(cfg)
+            model: Any = Mistral5ModelWrapper(cfg, skip_vision=skip_vision)
         else:
             cfg = Mistral5TextConfig.from_dict(raw_cfg)
             cfg.model_path = str(resolved_dir)

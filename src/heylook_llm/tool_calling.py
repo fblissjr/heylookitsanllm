@@ -225,8 +225,17 @@ def openai_tool_call_to_anthropic(call: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _canonicalize_json_value(value: Any) -> Any:
+    """Recursively sort dict keys so replayed tool arguments preserve KV prefixes."""
+    if isinstance(value, dict):
+        return {k: _canonicalize_json_value(value[k]) for k in sorted(value)}
+    if isinstance(value, list):
+        return [_canonicalize_json_value(item) for item in value]
+    return value
+
+
 def normalize_tool_calls_for_jinja(tool_calls: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
-    """Ensure ``tool_calls[].function.arguments`` are dicts for HF/MLX Jinja templates."""
+    """Ensure ``tool_calls[].function.arguments`` are canonically sorted dicts for Jinja."""
     if not tool_calls:
         return tool_calls
     out: list[dict[str, Any]] = []
@@ -238,16 +247,19 @@ def normalize_tool_calls_for_jinja(tool_calls: Optional[list[dict[str, Any]]]) -
             args = fn_copy.get("arguments", {})
             if isinstance(args, str):
                 try:
-                    fn_copy["arguments"] = json.loads(args) if args.strip() else {}
+                    parsed = json.loads(args) if args.strip() else {}
                 except json.JSONDecodeError:
-                    fn_copy["arguments"] = {}
+                    parsed = {}
+                fn_copy["arguments"] = _canonicalize_json_value(parsed)
+            else:
+                fn_copy["arguments"] = _canonicalize_json_value(args)
             tc_copy["function"] = fn_copy
         out.append(tc_copy)
     return out
 
 
 def normalize_tool_calls_for_openai_wire(tool_calls: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
-    """Ensure ``tool_calls[].function.arguments`` are JSON strings for llama-server."""
+    """Ensure ``tool_calls[].function.arguments`` are canonical JSON strings for llama-server."""
     if not tool_calls:
         return tool_calls
     out: list[dict[str, Any]] = []
@@ -258,7 +270,18 @@ def normalize_tool_calls_for_openai_wire(tool_calls: Optional[list[dict[str, Any
             fn_copy = dict(fn)
             args = fn_copy.get("arguments", {})
             if not isinstance(args, str):
-                fn_copy["arguments"] = json.dumps(args, ensure_ascii=False)
+                fn_copy["arguments"] = json.dumps(
+                    _canonicalize_json_value(args), ensure_ascii=False, sort_keys=True
+                )
+            else:
+                try:
+                    parsed = json.loads(args) if args.strip() else None
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    fn_copy["arguments"] = json.dumps(
+                        _canonicalize_json_value(parsed), ensure_ascii=False, sort_keys=True
+                    )
             tc_copy["function"] = fn_copy
         out.append(tc_copy)
     return out

@@ -197,6 +197,12 @@ class QuantizedMMapNGramEmbedding:
         self._tensor_names = tuple(name for name, _ in self._tensor_layout)
         self._group_size = int(self.quantization["group_size"])
         self._bits = int(self.quantization["bits"])
+        raw_global_scale = self.quantization.get("global_scale")
+        self._nvfp4_global_scale = (
+            mx.array(float(raw_global_scale), dtype=mx.float32)
+            if raw_global_scale is not None
+            else None
+        )
 
         source_root = Path(manifest["source_root"])
         if not source_root.is_absolute():
@@ -454,7 +460,14 @@ class QuantizedMMapNGramEmbedding:
         packed = mx.array(row_tensors[0], dtype=mx.uint32)
         if self.quantization["mode"] == "nvfp4":
             scales = mx.array(row_tensors[1], dtype=mx.uint8)
-            values = mx.dequantize(packed, scales, group_size=16, bits=4, mode="nvfp4")
+            values = mx.dequantize(
+                packed,
+                scales,
+                group_size=16,
+                bits=4,
+                mode="nvfp4",
+                global_scale=self._nvfp4_global_scale,
+            )
         else:
             scales = mx.array(_bfloat16_to_float32(row_tensors[1])).astype(mx.bfloat16)
             biases = mx.array(_bfloat16_to_float32(row_tensors[2])).astype(mx.bfloat16)

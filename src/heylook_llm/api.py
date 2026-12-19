@@ -331,6 +331,11 @@ app.add_middleware(HostCheckMiddleware)
 from heylook_llm.request_registry import RequestIdEchoMiddleware
 app.add_middleware(RequestIdEchoMiddleware)
 
+# Treat stalled half-open streaming clients that stop reading TCP as
+# disconnected so pinned MLX worker threads are released promptly (omlx#6585).
+from heylook_llm.streaming_utils import ClientWriteStallMiddleware
+app.add_middleware(ClientWriteStallMiddleware)
+
 from heylook_llm.auth_api import auth_router
 app.include_router(auth_router)
 

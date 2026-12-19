@@ -21,15 +21,15 @@ classifiers = [
     "Development Status :: 4 - Beta",
 ]
 
-# Current as of 2026-12-16. A floor is the version this repo actually resolves
+# Current as of 2026-12-19. A floor is the version this repo actually resolves
 # and runs its suite against, not the oldest one that might work -- an ancient
 # floor lets a fresh resolve elsewhere pick something never tested here. uv.lock
 # pins the exact versions. The MLX stack is darwin-only -- the sys_platform
 # markers keep a base install resolvable elsewhere.
 dependencies = [
     # MLX / model stack (darwin-only)
-    "mlx>=0.32.5; sys_platform == 'darwin'",
-    "mlx-metal>=0.32.5; sys_platform == 'darwin'",
+    "mlx>=0.33.0; sys_platform == 'darwin'",
+    "mlx-metal>=0.33.0; sys_platform == 'darwin'",
     "mlx-vlm>=0.8.5; sys_platform == 'darwin'",
     "mlx-audio>=0.6.12; sys_platform == 'darwin'",
     "python-multipart>=0.0.34",

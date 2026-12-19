@@ -15,7 +15,7 @@ from .._primitives.moe import (
     split_expert_projection,
     stack_expert_projection,
 )
-from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter
+from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter_mlx
 from .._primitives.vision_qwen import QwenVisionModel
 from .config import Qwen4ModelConfig, Qwen4TextConfig, sanitize_qwen_key
 from .language import Qwen4LanguageModel, Qwen4TextLanguageModel
@@ -176,13 +176,19 @@ def _merge_input_ids_with_image_features(
     video_token_index: int,
 ) -> tuple[mx.array, mx.array]:
     special_mask = (input_ids == image_token_index) | (input_ids == video_token_index)
-    expanded = mx.broadcast_to(special_mask[..., None], inputs_embeds.shape)
-    if expanded.sum() != image_features.size:
+    n_image_tokens = int(special_mask.sum().item())
+    flat_features = image_features.reshape(-1, image_features.shape[-1]).astype(
+        inputs_embeds.dtype
+    )
+    if n_image_tokens != int(flat_features.shape[0]) or int(
+        flat_features.shape[-1]
+    ) != int(inputs_embeds.shape[-1]):
         raise ValueError(
             f"Image features and image tokens do not match: "
-            f"tokens={special_mask.sum()}, features={image_features.shape[0]}"
+            f"tokens={n_image_tokens}, features={flat_features.shape[0]}"
         )
-    return masked_scatter(inputs_embeds, expanded, image_features), expanded
+    expanded = mx.broadcast_to(special_mask[..., None], inputs_embeds.shape)
+    return masked_scatter_mlx(inputs_embeds, special_mask, flat_features), expanded
 
 
 def _sanitize_qwen4_weights(

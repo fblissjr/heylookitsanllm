@@ -12,7 +12,7 @@ from .._primitives.moe import (
     split_expert_projection,
     stack_expert_projection,
 )
-from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter
+from .._primitives.protocol import InputEmbeddingsFeatures, masked_scatter_mlx
 from .audio import AudioEncoder
 from .config import Gemma4ModelConfig, Gemma4TextConfig
 from .language import Gemma4LanguageModel, RMSNormNoScale
@@ -188,16 +188,18 @@ class Gemma4ModelWrapper(nn.Module):
         token_index: int,
     ) -> mx.array:
         mask = input_ids == token_index
-        expanded = mx.broadcast_to(mask[..., None], inputs_embeds.shape)
         flat_features = features.reshape(-1, features.shape[-1]).astype(
             inputs_embeds.dtype
         )
-        if int(expanded.sum().item()) != int(flat_features.size):
+        n_tokens = int(mask.sum().item())
+        if n_tokens != int(flat_features.shape[0]) or int(flat_features.shape[-1]) != int(
+            inputs_embeds.shape[-1]
+        ):
             raise ValueError(
                 f"Multimodal features and placeholder tokens do not match: "
-                f"tokens={int(mask.sum().item())}, features={flat_features.shape[0]}"
+                f"tokens={n_tokens}, features={flat_features.shape[0]}"
             )
-        return masked_scatter(inputs_embeds, expanded, flat_features)
+        return masked_scatter_mlx(inputs_embeds, mask, flat_features)
 
     def get_input_embeddings(
         self,

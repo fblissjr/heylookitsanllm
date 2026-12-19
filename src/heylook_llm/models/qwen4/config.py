@@ -154,6 +154,14 @@ class Qwen4TextConfig(BaseModelConfig):
             if self.output_gate_type is None:
                 self.output_gate_type = self.hidden_act
 
+        if self.num_hidden_layers <= 0:
+            raise ValueError(
+                f"Qwen4 requires num_hidden_layers > 0, got {self.num_hidden_layers}"
+            )
+        if self.num_attention_heads <= 0:
+            raise ValueError(
+                f"Qwen4 requires num_attention_heads > 0, got {self.num_attention_heads}"
+            )
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_attention_heads
         if self.ple_embed_dim is None:
@@ -161,6 +169,11 @@ class Qwen4TextConfig(BaseModelConfig):
         self.ple_layer_ids = [] if self.is_dense else sorted(set(self.ple_layer_ids or []))
 
         if self.layer_types is None:
+            if self.full_attention_interval <= 0:
+                raise ValueError(
+                    "Qwen4 requires full_attention_interval > 0 when layer_types is omitted, "
+                    f"got {self.full_attention_interval}"
+                )
             self.layer_types = [
                 (
                     "linear_attention"
@@ -196,8 +209,13 @@ class Qwen4TextConfig(BaseModelConfig):
             raise ValueError("Qwen4 output_gate_type must be 'sigmoid' or 'silu'")
         if self.indexer_kv_heads != 1:
             raise ValueError("Qwen4 QSA requires indexer_kv_heads=1")
-        if self.indexer_budget % self.indexer_compress_ratio:
-            raise ValueError("indexer_budget must be divisible by indexer_compress_ratio")
+        if self.indexer_compress_ratio <= 0:
+            raise ValueError(
+                "Qwen4 requires indexer_compress_ratio > 0, "
+                f"got {self.indexer_compress_ratio}"
+            )
+        if self.indexer_budget <= 0 or self.indexer_budget % self.indexer_compress_ratio:
+            raise ValueError("indexer_budget must be a positive multiple of indexer_compress_ratio")
         ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
         if self.ple_layer_ids:
             if ngram_heads <= 0 or self.ple_embed_dim % ngram_heads:

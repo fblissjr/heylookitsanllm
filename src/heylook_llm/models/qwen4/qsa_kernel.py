@@ -10,6 +10,17 @@ import mlx.core as mx
 
 from .._primitives.attention import scaled_dot_product_attention
 from .._primitives.capabilities import env_enabled
+from .._primitives.sparse_attention import (
+    indexed_attention,
+    indexed_attention_supports,
+    sparse_attention_kernel_enabled,
+)
+
+
+# Minimum query length before routing QSA onto the head-grouped ``indexed_attention``
+# MMA kernel. Below this threshold each threadgroup covers ``G`` heads (fewer total
+# threadgroups on wide GPUs), so the per-head scalar kernel achieves higher occupancy.
+_QSA_FUSED_MIN_Q_LEN = 24
 
 
 def _qsa_sparse_enabled() -> bool:
@@ -262,6 +273,38 @@ def select_qsa_execution_plan(
     return QSAExecutionPlan.INDEXED_SPARSE_PREFILL
 
 
+def _expand_qsa_token_indices(
+    block_indices: mx.array,
+    query_ends: mx.array,
+    *,
+    block_size: int,
+    key_length: int,
+) -> mx.array:
+    """Expand ``[L, K]`` block indices + partial tail into ``[L, (K+1)*block_size]`` token IDs.
+
+    Invalid, out-of-range, and non-causal slots are set to ``-1`` for ``indexed_attention``.
+    """
+    seq_len = int(block_indices.shape[0])
+    sorted_blocks = mx.sort(block_indices.astype(mx.int32), axis=-1)
+    offsets = mx.arange(block_size, dtype=mx.int32)
+    q_end = query_ends.astype(mx.int32)[:, None]
+    tail_start = (q_end // block_size) * block_size
+
+    blk_pos = (sorted_blocks[..., None] * block_size + offsets).reshape(seq_len, -1)
+    blk_valid = (
+        mx.repeat(sorted_blocks >= 0, block_size, axis=-1)
+        & (blk_pos < key_length)
+        & (blk_pos < tail_start)
+    )
+    neg_one = mx.array(-1, dtype=mx.int32)
+    blk_pos = mx.where(blk_valid, blk_pos, neg_one)
+
+    tail_pos = tail_start + offsets[None, :]
+    tail_valid = (tail_pos < key_length) & (tail_pos < q_end)
+    tail_pos = mx.where(tail_valid, tail_pos, neg_one)
+    return mx.concatenate([blk_pos, tail_pos], axis=-1)
+
+
 def qsa_sparse_attention(
     queries: mx.array,
     keys: mx.array,
@@ -292,6 +335,35 @@ def qsa_sparse_attention(
     key_length = keys.shape[2]
     topk_blocks = block_indices.shape[-1]
     selected_length = topk_blocks * block_size
+
+    if (
+        batch == 1
+        and query_length >= _QSA_FUSED_MIN_Q_LEN
+        and sparse_attention_kernel_enabled()
+        and indexed_attention_supports(
+            q_heads,
+            d_size,
+            queries.dtype,
+            keys.dtype,
+            values.dtype,
+            kv_heads=kv_heads,
+        )
+    ):
+        token_indices = _expand_qsa_token_indices(
+            block_indices[0],
+            query_ends[0],
+            block_size=int(block_size),
+            key_length=int(key_length),
+        )
+        fused = indexed_attention(
+            queries[0],
+            keys[0],
+            values[0],
+            token_indices,
+            float(scale),
+        )
+        if fused is not None:
+            return fused[None]
 
     queries = mx.contiguous(queries)
     keys = mx.contiguous(keys)

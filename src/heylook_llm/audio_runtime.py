@@ -1369,8 +1369,9 @@ def _condition_speaker_embed_audio(audio: Any, sample_rate: int) -> Any:
     filterbank's trained energy range without boosting pure silence into hiss.
     """
     import numpy as np
+    from heylook_llm.audio_worker import as_float32_audio_array
 
-    arr = np.asarray(audio, dtype=np.float32)
+    arr = as_float32_audio_array(audio)
     if arr.ndim > 1:
         if arr.ndim == 2 and arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
             arr = arr.mean(axis=0, dtype=np.float32)
@@ -1751,8 +1752,9 @@ def bind_qwen3_tts_runtime(
         segments = _split_speaker_embed_segments(cond_np, sr)
         if logger.isEnabledFor(logging.DEBUG):
             import numpy as np
+            from heylook_llm.audio_worker import as_float32_audio_array
 
-            raw_np = np.asarray(ref_audio_mx, dtype=np.float32).reshape(-1)
+            raw_np = as_float32_audio_array(ref_audio_mx).reshape(-1)
             raw_s = float(raw_np.size) / float(sr) if sr > 0 else 0.0
             cond_s = float(cond_np.size) / float(sr) if sr > 0 else 0.0
             raw_rms = (
