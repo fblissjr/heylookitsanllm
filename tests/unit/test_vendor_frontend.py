@@ -57,13 +57,45 @@ class TestVendorFrontendIntegrity:
             assert row["expected_sha256"], f"{row['package']} missing pinned sha256"
 
     def test_frontend_vendor_query_pins_match_manifest(self):
+        """Every reference to a vendored file carries the manifest's version,
+        and every vendored file is referenced by a page the pin sync covers."""
+        import re
+
         manifest = vf.load_manifest(staged=False)
-        index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        markdown_js = (REPO_ROOT / "frontend" / "js" / "markdown.js").read_text(encoding="utf-8")
-        for pkg, entry in manifest["packages"].items():
-            expected_ref = f"vendor/{entry['dest']}?v={entry['version']}"
-            assert expected_ref in index_html, f"frontend/index.html missing {expected_ref} for {pkg}"
-            assert expected_ref in markdown_js, f"frontend/js/markdown.js missing {expected_ref} for {pkg}"
+        by_dest = {e["dest"]: e["version"] for e in manifest["packages"].values()}
+        seen: set[str] = set()
+        for path in vf.VENDOR_URL_TARGETS:
+            text = path.read_text(encoding="utf-8")
+            for dest, pin in re.findall(r"vendor/([\w.-]+?\.(?:m?js|css))(?:\?v=([^\"'\s>]+))?", text):
+                assert dest in by_dest, f"{path.name} loads vendor/{dest}, which vendor.json does not pin"
+                assert pin == by_dest[dest], f"{path.name}: vendor/{dest} pinned {pin!r}, manifest {by_dest[dest]}"
+                seen.add(dest)
+        assert seen == set(by_dest), f"vendored but loaded by no page: {sorted(set(by_dest) - seen)}"
+
+    def test_bannerless_file_is_held_by_sha256_and_two_entries_share_one_npm_package(self, tmp_path, monkeypatch):
+        vendor_dir = tmp_path / "vendor"
+        vendor_dir.mkdir()
+        (vendor_dir / "bundle.js").write_bytes(b"!function(){}();")
+        (vendor_dir / "bundle.css").write_bytes(b".x{}")
+        packages = {
+            "pkg": {"version": "1.2.3", "source": "bundle.js", "dest": "bundle.js",
+                    "sha256": vf.sha256_hex(b"!function(){}();")},
+            "pkg.css": {"npm": "pkg", "version": "1.2.3", "source": "bundle.css", "dest": "bundle.css"},
+        }
+        monkeypatch.setattr(vf, "VENDOR_DIR", vendor_dir)
+        rows = {r["package"]: r for r in vf.verify_packages({"packages": packages}, staged=False)}
+        assert rows["pkg"]["ok"], rows["pkg"]["errors"]
+        # No banner to read and no hash recorded: nothing identifies the file.
+        assert not rows["pkg.css"]["ok"]
+        (vendor_dir / "bundle.js").write_bytes(b"!function(){evil()}();")
+        assert not vf.verify_packages({"packages": packages}, staged=False)[0]["ok"]
+
+        asked: list[str] = []
+        monkeypatch.setattr(vf, "latest_meta", lambda name: (asked.append(name), ({"version": "1.2.3"}, None))[1])
+        monkeypatch.setattr(vf, "query_osv_advisories", lambda pairs: (asked.append(repr(pairs)), ({}, None))[1])
+        report = vf.run_check_report({"packages": packages})
+        assert asked == ["[('pkg', '1.2.3')]", "pkg"], asked
+        assert [p["latest"] for p in report["packages"]] == ["1.2.3", "1.2.3"]
 
     def test_body_tampering_past_banner_is_caught_by_sha256(self, tmp_path, monkeypatch):
         vendor_dir = tmp_path / "vendor"

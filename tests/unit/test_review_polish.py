@@ -82,7 +82,7 @@ def test_trusted_proxy_unwraps_ipv4_mapped_ipv6():
     scope_loopback = {"client": ("::ffff:127.0.0.1", 50000)}
     assert _is_trusted_proxy_peer(scope_loopback, allow_private_default=False) is True
 
-    scope_lan = {"client": ("::ffff:192.168.1.50", 50000)}
+    scope_lan = {"client": ("::ffff:172.16.0.50", 50000)}
     assert _is_trusted_proxy_peer(scope_lan, allow_private_default=True) is True
     assert _is_trusted_proxy_peer(scope_lan, allow_private_default=False) is False
 

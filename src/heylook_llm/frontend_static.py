@@ -296,6 +296,18 @@ def mount_frontend(app: FastAPI) -> None:
     def serve_frontend_index(request: Request):
         return _serve(FRONTEND_DIR / "index.html", request)
 
+    # The API reference: our own page over the vendored Swagger UI, not
+    # FastAPI's built-in one (docs_url=None in api.py). The built-in page loads
+    # its script and stylesheet from a CDN, on a floating version tag with no
+    # integrity hash, and starts it from an inline <script>, so it needed a
+    # weaker Content-Security-Policy than every other route. This one loads
+    # only this server's files (js/vendor/, pinned by vendor.json) and runs
+    # under the same policy as the app. There is no /redoc: it was a second
+    # viewer of the same schema with a second CDN script.
+    @app.api_route("/docs", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_api_docs(request: Request):
+        return _serve(FRONTEND_DIR / "docs.html", request)
+
     @app.api_route("/loom", methods=["GET", "HEAD"], include_in_schema=False)
     @app.api_route("/loom.html", methods=["GET", "HEAD"], include_in_schema=False)
     def serve_frontend_loom():

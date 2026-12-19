@@ -3436,6 +3436,45 @@ async function main() {
       await page.emulate({ width: 1280, height: 800, touch: false });
     });
 
+    // /docs is our own page over the vendored Swagger UI, under the same CSP
+    // as the app. A script the policy refuses, or a request that leaves the
+    // origin, shows only in a browser: the HTTP tests see a 200 either way.
+    // Its own tab, so the listener is in place before the first script runs.
+    await suite.check('/docs: the API reference renders and runs a request, same-origin, with no CSP violation', async () => {
+      const docs = await chrome.newPage();
+      try {
+        await docs.cdp('Page.addScriptToEvaluateOnNewDocument', {
+          source: "window.__csp = []; document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(`${e.violatedDirective} <- ${e.blockedURI || 'inline'}`));",
+        });
+        await docs.goto(`${base}/docs`);
+        await docs.waitFor(() => document.querySelectorAll('#swagger-ui .opblock').length > 0, 'Swagger UI to list the operations');
+        // "Try it out" on a route that needs no body: the request must go to
+        // this origin, not to the address the schema's `servers` names.
+        await docs.js(() => {
+          const block = [...document.querySelectorAll('#swagger-ui .opblock-get')]
+            .find((b) => b.querySelector('.opblock-summary-path')?.textContent.trim() === '/v1/ui/applets');
+          if (!block) throw new Error('no GET /v1/ui/applets operation listed');
+          block.id = 'e2e-docs-op';
+          block.querySelector('.opblock-summary-control').click();
+        });
+        await docs.waitFor(() => !!document.querySelector('#e2e-docs-op .try-out__btn'), 'the Try it out button');
+        await docs.js(() => document.querySelector('#e2e-docs-op .try-out__btn').click());
+        await docs.waitFor(() => !!document.querySelector('#e2e-docs-op .execute'), 'the Execute button');
+        await docs.js(() => document.querySelector('#e2e-docs-op .execute').click());
+        await docs.waitFor(() => !!document.querySelector('#e2e-docs-op .live-responses-table'), 'the live response');
+
+        const violations = await docs.js(() => window.__csp);
+        assert(violations.length === 0, `CSP violations: ${violations.join(' | ')}`);
+        const elsewhere = docs.requests.filter((r) => !r.url.startsWith(base) && !/^(data|blob):/.test(r.url));
+        assert(elsewhere.length === 0, `requests left the origin: ${elsewhere.map((r) => r.url).join(' | ')}`);
+        const tried = docs.requests.find((r) => r.url === `${base}/v1/ui/applets`);
+        assert(tried && tried.done && !tried.failed, 'Try it out did not reach /v1/ui/applets on this origin');
+        assert(docs.errors.length === 0, `page errors: ${docs.errors.join(' | ')}`);
+      } finally {
+        await docs.close();
+      }
+    });
+
     await suite.check('no page error across the whole run', async () => {
       assert(page.errors.length === 0, page.errors.join(' | '));
     });

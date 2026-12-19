@@ -16,7 +16,8 @@ authoritative contract, and this document deliberately does not restate it.
 Pydantic models at boot. There is no committed artifact and no sync script,
 so request and response *shapes* cannot drift from the code: every route
 carries its summary, description, field types, bounds and enum values.
-`GET /docs` is the Swagger UI over the same schema.
+`GET /docs` is the Swagger UI over the same schema, served from this server's
+own files (no CDN; there is no `/redoc` since v2.0.532).
 
 What it does not tell you is which endpoint you should be on and what will
 bite you when you get there. The hand-written narrative in the schema header
@@ -49,8 +50,8 @@ themselves.)
 ```
 
 `engine` (v2.0.73) is the same object on every engine: which library runs the
-model (`engine.runtime.value`: `mlx` since v2.0.527 — formerly `mlx-vlm`, `llama.cpp`, `mlx-audio`, or
-`coreai-ane`), its context
+model (`engine.runtime.value`: `mlx` (named `mlx-vlm` before v2.0.527), `llama.cpp`,
+`mlx-audio`, or `coreai-ane`), its context
 ceiling (`engine.context.length.value`), the template in force, and every
 setting with its value, the stored value, what auto would pick and why. Each
 value carries a `provenance`. It replaced the top-level `context_length`.
@@ -775,11 +776,13 @@ Three always-on browser defenses apply regardless of whether a key is set:
   `127.0.0.1` and passes `X-Forwarded-Host`, list your `.ts.net` hostname in
   `allowed_hosts`.)
 - **No CORS & security headers** (v2.0.123 / v2.0.264 / v2.0.319). The server
-  sends no CORS headers and sets `Content-Security-Policy: frame-ancestors 'self'`,
+  sends no CORS headers and sets one `Content-Security-Policy` for every route
+  (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'self'`; the full
+  value is in `api_contract.md`),
   `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and
   `Referrer-Policy: same-origin` on every response (plus `X-Accel-Buffering: no`
-  on SSE and streaming PCM routes). `POST /login` (10 failures in 60 s) and invalid `x-api-key` / `Authorization: Bearer` attempts (20 failures in 60 s) are rate-limited per client
-  (`429` + `Retry-After`): the socket peer, or the
+  on SSE and streaming PCM routes). Repeated failed `POST /login` attempts and repeated invalid `x-api-key` / `Authorization: Bearer` credentials are rate-limited per client,
+  on separate counts (`429` + `Retry-After`; wait what the header says, the thresholds are `auth.py`'s `*_RATE_LIMIT_*` constants): the socket peer, or the
   rightmost `X-Forwarded-For` hop when the peer is loopback or listed in top-level `trusted_proxies` in `heylook.toml`, and `/login` honours only safe
   same-origin `?next=` return paths (v2.0.333). Remote `http(s)` image URLs on
   `/v1/messages` refuse private/loopback/link-local IPs and embedded credentials

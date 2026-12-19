@@ -34,7 +34,7 @@ class FakeRequest:
     def __init__(
         self,
         headers: dict[str, str] | None = None,
-        host: str | None = "192.168.1.50",
+        host: str | None = "172.16.0.50",
     ):
         self._headers = _CaseInsensitiveHeaders(headers or {})
         self.client: _FakeClient | None = (

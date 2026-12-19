@@ -429,7 +429,7 @@ def test_forwarded_headers_rightmost_trusted_proxies_api_throttle_and_csp(monkey
     from heylook_llm.auth import (
         AccessGateMiddleware,
         _CSP_APP,
-        _CSP_FRAME_ANCESTORS,
+        _LAN_PROXY_NETS,
         check_request_origin,
         get_api_key_rate_limiter,
         is_https_transport,
@@ -448,9 +448,11 @@ def test_forwarded_headers_rightmost_trusted_proxies_api_throttle_and_csp(monkey
         )
         return {"scheme": "http", "client": (client_ip, 5000), "headers": headers, "app": app}
 
-    # Rightmost X-Forwarded-Proto honored for LAN/CGNAT proxy (e.g. nomjo) by default
-    s_lan = _scope("192.168.1.50", [(b"x-forwarded-proto", b"http, https")])
-    assert is_https_transport(s_lan) is True
+    # Rightmost X-Forwarded-Proto honored by default for a proxy in every range
+    # auth.py lists: the peers are derived from that list, not copied beside it.
+    for net in _LAN_PROXY_NETS:
+        s_lan = _scope(str(net[1]), [(b"x-forwarded-proto", b"http, https")])
+        assert is_https_transport(s_lan) is True, net
     s_cgnat = _scope("100.64.0.10", [(b"x-forwarded-proto", b"https, http")])
     assert is_https_transport(s_cgnat) is False
 
@@ -459,25 +461,25 @@ def test_forwarded_headers_rightmost_trusted_proxies_api_throttle_and_csp(monkey
     assert is_https_transport(s_pub) is False
 
     # Explicit trusted_proxies pins strictly to loopback + listed CIDRs
-    s_pin_miss = _scope("192.168.1.50", [(b"x-forwarded-proto", b"https")], trusted_proxies=["10.0.0.5"])
+    s_pin_miss = _scope("172.16.0.50", [(b"x-forwarded-proto", b"https")], trusted_proxies=["198.51.100.5"])
     assert is_https_transport(s_pin_miss) is False
     s_pin_hit = _scope("10.0.0.5", [(b"x-forwarded-proto", b"https")], trusted_proxies=["10.0.0.5"])
     assert is_https_transport(s_pin_hit) is True
 
     # X-Forwarded-Host uses rightmost value + trusted peer check
     s_xfh = _scope(
-        "192.168.1.50",
+        "172.16.0.50",
         [
             (b"host", b"127.0.0.1:8000"),
-            (b"origin", b"https://heylook.lab.grathias.com"),
+            (b"origin", b"https://llm.example.org"),
             (b"x-forwarded-proto", b"https"),
-            (b"x-forwarded-host", b"evil.example, heylook.lab.grathias.com"),
+            (b"x-forwarded-host", b"evil.example, llm.example.org"),
         ],
-        allowed_hosts=["heylook.lab.grathias.com"],
+        allowed_hosts=["llm.example.org"],
     )
     assert check_request_origin(s_xfh) == (True, "ok")
 
-    # API-key brute-force throttling + tightened CSP (and Swagger /docs exemption)
+    # API-key brute-force throttling + one CSP for every path, /docs included
     monkeypatch.setenv("HEYLOOK_API_KEY", "super-secret-key")
     limiter = get_api_key_rate_limiter()
     limiter.clear()
@@ -507,7 +509,7 @@ def test_forwarded_headers_rightmost_trusted_proxies_api_throttle_and_csp(monkey
             assert r429.status_code == 429
             assert "retry-after" in r429.headers
 
-            # Clear limiter and verify CSP on / vs /docs
+            # Clear limiter and verify / and /docs carry the same CSP
             limiter.clear()
             r_ok = c.get("/", headers={"x-api-key": "super-secret-key"})
             assert r_ok.status_code == 200
@@ -518,6 +520,6 @@ def test_forwarded_headers_rightmost_trusted_proxies_api_throttle_and_csp(monkey
 
             r_docs = c.get("/docs", headers={"x-api-key": "super-secret-key"})
             assert r_docs.status_code == 200
-            assert r_docs.headers["content-security-policy"] == _CSP_FRAME_ANCESTORS.decode("latin-1")
+            assert r_docs.headers["content-security-policy"] == csp
     finally:
         limiter.clear()

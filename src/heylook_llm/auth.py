@@ -815,25 +815,24 @@ async def _send_asgi_response(
     await send({"type": "http.response.body", "body": b"" if is_head else body})
 
 
-_CSP_FRAME_ANCESTORS = b"frame-ancestors 'self'"
+# One policy for every route. /docs used to get a weaker one because FastAPI's
+# built-in page needed a CDN and inline script; it is our own page now
+# (frontend_static.py), so nothing is exempt.
 _CSP_APP = (
     b"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     b"img-src 'self' data: blob:; media-src 'self' data: blob:; "
     b"connect-src 'self' blob: data:; object-src 'none'; base-uri 'self'; "
     b"frame-ancestors 'self'; form-action 'self'"
 )
-_CSP_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 _X_FRAME_OPTIONS = b"SAMEORIGIN"
 _X_CONTENT_TYPE_OPTIONS = b"nosniff"
 _REFERRER_POLICY = b"same-origin"
 
 
-def _ensure_framing_headers(
-    headers: list[tuple[bytes, bytes]], *, csp: bytes = _CSP_APP
-) -> list[tuple[bytes, bytes]]:
+def _ensure_framing_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
     present = {k.lower() for k, _ in headers}
     if b"content-security-policy" not in present:
-        headers.append((b"content-security-policy", csp))
+        headers.append((b"content-security-policy", _CSP_APP))
     if b"x-frame-options" not in present:
         headers.append((b"x-frame-options", _X_FRAME_OPTIONS))
     if b"x-content-type-options" not in present:
@@ -846,11 +845,8 @@ def _ensure_framing_headers(
 def _with_security_headers(
     send,
     *,
-    path: str = "",
     extra_response_headers: list[tuple[bytes, bytes]] | None = None,
 ):
-    csp = _CSP_FRAME_ANCESTORS if path in _CSP_DOCS_PATHS else _CSP_APP
-
     async def wrapped(message):
         if message["type"] == "http.response.start":
             hdrs = list(message.get("headers") or ())
@@ -859,7 +855,7 @@ def _with_security_headers(
                 for ek, ev in extra_response_headers:
                     if ek.lower() not in existing:
                         hdrs.append((ek, ev))
-            _ensure_framing_headers(hdrs, csp=csp)
+            _ensure_framing_headers(hdrs)
             message = {**message, "headers": hdrs}
         await send(message)
 
@@ -906,7 +902,7 @@ class AccessGateMiddleware:
             return await self.app(scope, receive, send)
 
         path = scope.get("path") or ""
-        send_out = _with_security_headers(send, path=path) if scope_type == "http" else send
+        send_out = _with_security_headers(send) if scope_type == "http" else send
         method = str(scope.get("method") or ("GET" if scope_type == "websocket" else "")).upper()
         is_state_changing = scope_type == "websocket" or method not in _SAFE_METHODS
 
@@ -1026,7 +1022,7 @@ class AccessGateMiddleware:
                         return await _send_csrf_403(send_out, scope, reason=csrf_reason)
                 if scope_type == "http":
                     send_session = _with_security_headers(
-                        send, path=path, extra_response_headers=[(b"x-heylook-session", b"1")],
+                        send, extra_response_headers=[(b"x-heylook-session", b"1")],
                     )
                     return await self.app(scope, receive, send_session)
                 return await self.app(scope, receive, send)

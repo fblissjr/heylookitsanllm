@@ -1,5 +1,5 @@
 {
-  "_comment": "Pinning record for the frontend's only external dependencies. The files beside this manifest are npm tarball contents, byte-for-byte. Managed by scripts/vendor_frontend.py -- do not hand-edit either the files or the versions here; they are checked against each other in pre-commit.",
+  "_comment": "Pinning record for the frontend's only external dependencies, one entry per vendored file. The key is the npm package name unless the entry sets npm (two files from one package). The files beside this manifest are npm tarball contents, byte-for-byte. Managed by scripts/vendor_frontend.py -- do not hand-edit either the files or the versions here; they are checked against each other in pre-commit.",
   "packages": {
     "marked": {
       "version": "18.4.2",
@@ -14,6 +14,19 @@
       "dest": "purify.es.mjs",
       "banner_re": "DOMPurify (\\d+\\.\\d+\\.\\d+)",
       "sha256": "28fc777156fb3fcd565e6cd6521743b8928191517ea795c8a86913bfd1c8b8d7"
+    },
+    "swagger-ui-dist": {
+      "version": "5.36.0",
+      "source": "swagger-ui-bundle.js",
+      "dest": "swagger-ui-bundle.js",
+      "sha256": "b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88"
+    },
+    "swagger-ui-dist.css": {
+      "npm": "swagger-ui-dist",
+      "version": "5.36.0",
+      "source": "swagger-ui.css",
+      "dest": "swagger-ui.css",
+      "sha256": "7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e"
     }
   }
 }

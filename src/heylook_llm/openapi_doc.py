@@ -182,7 +182,7 @@ response = client.messages.create(
   with LLM streaming.
 - Browser origin & framing guards are **always on** (independent of any key):
   every HTTP response carries `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
-  (`/docs`, `/docs/oauth2-redirect`, and `/redoc` use `frame-ancestors 'self'`),
+  (`/docs` included: it is served from this server's own files),
   and state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) with a mismatched
   `Origin` or `Sec-Fetch-Site` (`cross-site`/`same-site`) are refused with `403`
   (non-browser clients omit both headers and pass).

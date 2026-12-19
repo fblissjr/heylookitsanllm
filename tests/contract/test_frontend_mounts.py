@@ -67,6 +67,41 @@ def test_applet_discovery_and_mounts(client):
         assert client.get(bad).status_code == 404, bad
 
 
+def test_api_docs_page_loads_nothing_from_another_origin(client):
+    """/docs is our page over vendored files, under the app's own CSP.
+
+    FastAPI's built-in /docs and /redoc load their scripts from a CDN and start
+    them from an inline <script>, which is why those paths once had a weaker
+    Content-Security-Policy than every other route. Switching the built-ins
+    back on, or adding a CDN tag or an inline script to the page, fails here.
+    """
+    import re
+
+    from heylook_llm.api import app
+    from heylook_llm.auth import _CSP_APP
+
+    assert app.docs_url is None and app.redoc_url is None
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/docs/oauth2-redirect").status_code == 404
+
+    r = client.get("/docs")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    assert r.headers["content-security-policy"] == _CSP_APP.decode("latin-1")
+    assert client.head("/docs").status_code == 200
+
+    html = r.text
+    assert "//" not in html, "an absolute or protocol-relative URL"
+    scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.S)
+    assert scripts, "the page loads no script at all"
+    for attrs, body in scripts:
+        assert "src=" in attrs and not body.strip(), f"inline script: {body[:60]!r}"
+    refs = re.findall(r"""(?:src|href)=["']([^"']+)["']""", html)
+    assert any("swagger-ui-bundle.js" in ref for ref in refs)
+    for ref in refs:
+        assert ref.startswith("/") and client.get(ref).status_code == 200, ref
+
+
 def test_asset_served(client):
     r = client.get("/js/app.js")
     assert r.status_code == 200

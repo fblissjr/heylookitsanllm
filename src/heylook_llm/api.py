@@ -224,8 +224,10 @@ app = FastAPI(
     # editing THIS string changes nothing a client ever reads.
     description="See the generated description in custom_openapi().",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    # FastAPI's own docs pages are off: both load their scripts from a CDN.
+    # /docs is served by frontend_static.py from vendored files instead.
+    docs_url=None,
+    redoc_url=None,
     openapi_url="/openapi.json",
     openapi_tags=[
         {"name": "Audio", "description": "Native MLX speech-to-text (/v1/audio/transcriptions) and streaming text-to-speech (/v1/audio/speech) in an isolated non-evicting child worker"},

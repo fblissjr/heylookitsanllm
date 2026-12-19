@@ -1302,6 +1302,37 @@ The vendored libs are pinned by `js/vendor/vendor.json` +
 reported at release). They have no lockfile entry, and sat a major version
 behind for five months before v1.79.72.
 
+### The API reference page loaded its script from a CDN (v2.0.532)
+
+A review of the server behind a reverse proxy grepped `frontend/` and `apps/`
+for CDN tags and found none. The one external script was not in this tree at
+all: FastAPI's built-in `/docs` and `/redoc` pages load Swagger UI and ReDoc
+from a public CDN, on a floating major-version tag with no integrity hash, and
+the URLs live in the installed `fastapi/openapi/docs.py`. Because that page
+also starts from an inline `<script>`, `auth.py` carried a path exemption
+(`_CSP_DOCS_PATHS`) that gave those routes a Content-Security-Policy of
+`frame-ancestors 'self'` alone. So the one page that ran somebody else's
+script ran it with no script policy, on this server's origin, with the
+signed-in session.
+
+`/docs` is now `frontend/docs.html` over a vendored Swagger UI, started by
+`js/swagger-init.js`, and the exemption is deleted: one policy, every route.
+`/redoc` is gone (a second viewer of the same schema, a second CDN script).
+Two more things only a browser showed, both fixed in the init script:
+
+- Swagger UI's default `validatorUrl` asks a public validator for a badge
+  whenever the page is not on localhost, and the request carries the address
+  of the schema.
+- "Try it out" sent requests to the schema's `servers` entry, which names
+  localhost on the default port. Opened through a proxy or on another port,
+  that is a different machine. The page now sends to the origin it was loaded
+  from. The schema's own `servers` entry is unchanged.
+
+`tests/contract/test_frontend_mounts.py` holds the page's shape (built-ins
+off, no inline script, no absolute URL, the app's CSP); the `/docs` check in
+`tests/e2e/run.mjs` holds what only a browser can see (no CSP violation, no
+request leaving the origin, a live request reaching this server).
+
 ### Incremental streaming render
 
 A streaming message is rendered incrementally (`markdown-stream.js`, v1.79.9),

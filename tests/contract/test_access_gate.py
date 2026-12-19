@@ -119,7 +119,6 @@ class TestRoutePopulationGate:
             "/css/{rest:path}",
             "/openapi.json",
             "/docs",
-            "/redoc",
             "/login",
             "/logout",
             "/health",

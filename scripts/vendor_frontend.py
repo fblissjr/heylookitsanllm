@@ -10,8 +10,9 @@ files is the pinning record.
 
 THREE MODES, and the split is deliberate:
 
-  --verify   OFFLINE. Do the committed files match the manifest (both the
-             licence version banner and the recorded full-file SHA-256)? No
+  --verify   OFFLINE. Do the committed files match the manifest (the recorded
+             full-file SHA-256, and the licence version banner where the file
+             has one)? No
              network, so it can run in a pre-commit hook without breaking a
              commit made on a plane. A mismatch is a HARD failure: the files
              and the record must never disagree.
@@ -22,8 +23,15 @@ THREE MODES, and the split is deliberate:
              or --strict when running in an automated security gate.
   --update   Fetch npm metadata, verify the tarball SRI integrity hash
              (dist.integrity sha512) before extracting, verify the licence
-             banner, install the file, and update version + sha256 in the
-             manifest.
+             banner where the entry names one, install the file, and update
+             version + sha256 in the manifest.
+
+THE MANIFEST HAS ONE ENTRY PER VENDORED FILE. Its key is the npm package
+name, unless the entry carries ``npm``: a package that ships two files we serve
+(a script and its stylesheet) has two entries naming the same package, and
+they are fetched, compared and updated together. ``banner_re`` is optional: a
+bundle that carries no version banner is identified by its pinned SHA-256
+alone, which is then required.
 
 Stdlib only, on purpose: a pre-commit hook and scheduled watcher must not
 depend on the project venv being synced, and this has to keep working while
@@ -61,6 +69,20 @@ BANNER_BYTES = 8192
 HTTP_TIMEOUT = 15
 TARBALL_TIMEOUT = 60
 USER_AGENT = "heylook-vendor-frontend/2"
+# The pages and modules that load a vendored file. Each reference carries a
+# ?v=<version> pin (frontend_static.py caches a pinned URL as immutable), and
+# --update rewrites the pins here. tests/unit/test_vendor_frontend.py reads
+# this list, so a new page that loads a vendored file is added in one place.
+VENDOR_URL_TARGETS = (
+    REPO_ROOT / "frontend" / "index.html",
+    REPO_ROOT / "frontend" / "docs.html",
+    REPO_ROOT / "frontend" / "js" / "markdown.js",
+)
+
+
+def npm_name(key: str, entry: dict[str, Any]) -> str:
+    """The npm package an entry's file comes from: ``npm`` when set, else its key."""
+    return str(entry.get("npm") or key)
 
 
 def load_manifest(staged: bool = False) -> dict[str, Any]:
@@ -154,15 +176,22 @@ def verify_packages(manifest: dict[str, Any], staged: bool = False) -> list[dict
         if blob is None:
             continue
         want = entry["version"]
-        head = blob[:BANNER_BYTES].decode("utf-8", errors="replace")
-        got = banner_version(head, entry["banner_re"])
+        banner_re = entry.get("banner_re")
+        got = None
         got_sha = sha256_hex(blob)
         want_sha = entry.get("sha256")
         errors: list[str] = []
-        if got is None:
-            errors.append(f"no version banner in {entry['dest']}")
-        elif got != want:
-            errors.append(f"file says {got}, manifest says {want}")
+        if banner_re:
+            head = blob[:BANNER_BYTES].decode("utf-8", errors="replace")
+            got = banner_version(head, banner_re)
+            if got is None:
+                errors.append(f"no version banner in {entry['dest']}")
+            elif got != want:
+                errors.append(f"file says {got}, manifest says {want}")
+        elif not want_sha:
+            # No banner to read and no hash to compare: nothing ties this file
+            # to the manifest's version at all.
+            errors.append(f"{entry['dest']} has neither banner_re nor a pinned sha256")
         if want_sha and not hmac.compare_digest(got_sha, want_sha):
             errors.append(
                 f"sha256 mismatch in {entry['dest']} "
@@ -335,10 +364,16 @@ def fetch_file(pkg: str, version: str, member: str, meta: dict[str, Any] | None 
 
 def update(manifest: dict[str, Any], only: str | None) -> None:
     changed = False
+    metas: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
     for pkg, entry in manifest["packages"].items():
-        if only and pkg != only:
+        npm = npm_name(pkg, entry)
+        # --package takes the npm name as well as the key, so the entries of a
+        # two-file package cannot be moved to different versions.
+        if only and only not in (pkg, npm):
             continue
-        meta, err = latest_meta(pkg)
+        if npm not in metas:
+            metas[npm] = latest_meta(npm)
+        meta, err = metas[npm]
         if meta is None:
             print(f"  {pkg}: could not reach the registry ({err})")
             continue
@@ -357,19 +392,20 @@ def update(manifest: dict[str, Any], only: str | None) -> None:
                     print(f"  {pkg}: already at {newest} (sha256 ok)")
             else:
                 print(f"  {pkg}: already at {newest} (missing file -- re-fetching)")
-                content = fetch_file(pkg, newest, entry["source"], meta=meta)
+                content = fetch_file(npm, newest, entry["source"], meta=meta)
                 dest_path.write_bytes(content)
                 entry["sha256"] = sha256_hex(content)
                 changed = True
             continue
         print(f"  {pkg}: {entry['version']} -> {newest}")
-        content = fetch_file(pkg, newest, entry["source"], meta=meta)
-        head = content[:BANNER_BYTES].decode("utf-8", errors="replace")
-        got = banner_version(head, entry["banner_re"])
-        if got != newest:
-            # The registry said one thing and the artifact says another. Do
-            # not install a file that cannot identify itself.
-            die(f"{pkg}: downloaded {newest} but its banner says {got!r}")
+        content = fetch_file(npm, newest, entry["source"], meta=meta)
+        if entry.get("banner_re"):
+            head = content[:BANNER_BYTES].decode("utf-8", errors="replace")
+            got = banner_version(head, entry["banner_re"])
+            if got != newest:
+                # The registry said one thing and the artifact says another. Do
+                # not install a file that cannot identify itself.
+                die(f"{pkg}: downloaded {newest} but its banner says {got!r}")
         dest_path.write_bytes(content)
         entry["version"] = newest
         entry["sha256"] = sha256_hex(content)
@@ -380,12 +416,8 @@ def update(manifest: dict[str, Any], only: str | None) -> None:
 
 
 def sync_vendor_url_versions(manifest: dict[str, Any]) -> None:
-    """Keep ?v=<version> query pins in index.html and markdown.js synced with vendor.json."""
-    targets = [
-        REPO_ROOT / "frontend" / "index.html",
-        REPO_ROOT / "frontend" / "js" / "markdown.js",
-    ]
-    for path in targets:
+    """Keep the ?v=<version> query pins in VENDOR_URL_TARGETS synced with vendor.json."""
+    for path in VENDOR_URL_TARGETS:
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
@@ -407,8 +439,12 @@ def run_check_report(manifest: dict[str, Any]) -> dict[str, Any]:
     verified = verify_packages(manifest, staged=False)
     verified_by_pkg = {r["package"]: r for r in verified}
 
-    osv_pairs = [(pkg, entry["version"]) for pkg, entry in manifest["packages"].items()]
+    # One query per npm package and version, however many files come from it.
+    osv_pairs = list(dict.fromkeys(
+        (npm_name(pkg, entry), entry["version"]) for pkg, entry in manifest["packages"].items()
+    ))
     osv_map, osv_error = query_osv_advisories(osv_pairs)
+    metas: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
 
     packages_report: list[dict[str, Any]] = []
     network_errors: list[str] = []
@@ -417,12 +453,15 @@ def run_check_report(manifest: dict[str, Any]) -> dict[str, Any]:
 
     for pkg, entry in manifest["packages"].items():
         v = verified_by_pkg.get(pkg, {"ok": False, "errors": ["missing"]})
-        meta, npm_err = latest_meta(pkg)
+        npm = npm_name(pkg, entry)
+        if npm not in metas:
+            metas[npm] = latest_meta(npm)
+            if metas[npm][1]:
+                network_errors.append(f"npm/{npm} ({metas[npm][1]})")
+        meta, npm_err = metas[npm]
         newest = meta.get("version") if meta else None
         deprecated = meta.get("deprecated") if meta else None
-        if npm_err:
-            network_errors.append(f"npm/{pkg} ({npm_err})")
-        advisories = osv_map.get((pkg, entry["version"]), [])
+        advisories = osv_map.get((npm, entry["version"]), [])
         outdated = bool(newest and newest != entry["version"])
         packages_report.append({
             "package": pkg,
@@ -526,7 +565,7 @@ def main() -> None:
     mode.add_argument(
         "--verify",
         action="store_true",
-        help="offline: do the files match the manifest (banner + sha256)? (hook mode)",
+        help="offline: do the files match the manifest (sha256, and the banner where one exists)? (hook mode)",
     )
     mode.add_argument(
         "--check",
@@ -543,7 +582,7 @@ def main() -> None:
         action="store_true",
         help="with --verify, read staged blobs instead of the working tree",
     )
-    parser.add_argument("--package", help="limit --update to one package")
+    parser.add_argument("--package", help="limit --update to one npm package (or one manifest key)")
     parser.add_argument("--json", action="store_true", help="with --check, print JSON report")
     parser.add_argument(
         "--fail-on-vuln",

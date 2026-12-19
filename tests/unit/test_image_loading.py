@@ -45,7 +45,7 @@ def test_a_local_file_path_is_refused_even_when_readable(tmp_path):
     "url",
     [
         "http://127.0.0.1:8000/img.png",
-        "http://192.168.1.122/img.png",
+        "http://172.16.0.50/img.png",
         "http://10.0.0.5/img.png",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/img.png",

@@ -37,7 +37,7 @@ would just create churn.
 | `ram_report.py` | **Memory pre-flight.** What is holding RAM (rolled up by app) and the ceilings that actually refuse a load: available RAM, the Metal working-set limit (roughly 84% of RAM at the OS default -- well below total), and the per-allocation buffer cap. With `--model`/`--path` it sizes the model the way it is really loaded (whole shard SET, plus mmproj/drafter sidecars) and checks it against each. `dev_server.sh` calls it in `--quiet` form. | `uv run python scripts/ram_report.py [--model ID \| --path DIR] [--headroom N] [--quiet]` |
 | `export_openapi.py` | Exports the OpenAPI spec from the FastAPI app **without** running the server. | `uv run python scripts/export_openapi.py [--format yaml] [-o PATH] [--stats]` |
 | `heylook.py` | **Heylook CLI wrapper** (also exposed as `uv run heylook`). Manages presets (`list`, single/bulk `export` to JSON or Markdown, single/bulk `import` with before/after diff confirmation and combined bulk diff view, `sync` for idempotent manifest/directory/`--bundled` starter-preset sync, and `assist` to revise presets with a local tool-calling model behind diff confirmation). Talks to the running server over HTTP by default and falls back to local SQLite when offline (`--db` forces direct DB). | `uv run heylook presets list\|export\|import\|sync\|assist ...` · `uv run scripts/heylook.py presets ...` |
-| `vendor_frontend.py` | **Vendored frontend dependency manager** (marked, DOMPurify). `--verify` is offline (licence banner + full-file SHA-256) and wired into the git hook; `--check` also reports npm latest versions and OSV (GHSA/CVE) security advisories (`--json`, `--fail-on-vuln`, `--fail-on-outdated`, `--strict`); `--update` verifies npm tarball SRI (`dist.integrity` sha512) before extracting, installs the latest, and rewrites `version` + `sha256` in `vendor.json`. Stdlib only and run directly, NOT under `uv run` -- a pre-commit hook must not depend on the venv being synced. See "Vendored frontend libraries" below. | `scripts/vendor_frontend.py [--verify [--staged] \| --check [--json] [--strict] \| --update [--package NAME]]` |
+| `vendor_frontend.py` | **Vendored frontend dependency manager** (marked, DOMPurify, and Swagger UI for `/docs`). `--verify` is offline (full-file SHA-256, plus the licence banner where a file has one) and wired into the git hook; `--check` also reports npm latest versions and OSV (GHSA/CVE) security advisories (`--json`, `--fail-on-vuln`, `--fail-on-outdated`, `--strict`); `--update` verifies npm tarball SRI (`dist.integrity` sha512) before extracting, installs the latest, and rewrites `version` + `sha256` in `vendor.json`. Stdlib only and run directly, NOT under `uv run` -- a pre-commit hook must not depend on the venv being synced. See "Vendored frontend libraries" below. | `scripts/vendor_frontend.py [--verify [--staged] \| --check [--json] [--strict] \| --update [--package NAME]]` |
 | `js_security_watch.py` | **Scheduled JS dependency & security advisory watcher** (stdlib only). Audits vendored bundles via `vendor_frontend.py` plus any active non-archive `package.json` manifests against npm and OSV (GHSA/CVE), saves reports/history/alert dedup state under `~/.heylook/js-security-watch/`, optionally sends macOS Notification Center alerts (`--notify`), and manages a user-level macOS `launchd` LaunchAgent (`install`/`status`/`uninstall`, no `sudo`, default daily 09:00). | `scripts/js_security_watch.py [run [--notify] [--strict] \| status \| install [--hour 9] \| uninstall]` |
 | `syntax_check.py` | Fast `ast.parse` sweep over the source tree -- a cheap pre-flight for syntax errors. | `uv run python scripts/syntax_check.py` |
 
@@ -64,8 +64,9 @@ accident. Committing one of those blocked overrides requires
 
 ## Vendored frontend libraries
 
-The frontend has no build step, so its only two external dependencies -- `marked`
-and `DOMPurify` -- are committed files under `js/vendor/`, not lockfile entries.
+The frontend has no build step, so its external dependencies -- `marked` and
+`DOMPurify` for the app, Swagger UI for the `/docs` page -- are committed files
+under `js/vendor/`, not lockfile entries.
 Nothing about a committed file says where it came from, so before v1.79.72 the
 only way to answer "are we current?" was to read a version banner out of a
 minified bundle and hand-check npm. They had been a major version behind for
@@ -75,13 +76,13 @@ five months.
 keeps it and the files honest:
 
 ```bash
-scripts/vendor_frontend.py --verify    # offline: files vs manifest (banner + sha256)
+scripts/vendor_frontend.py --verify    # offline: files vs manifest (sha256, banner where there is one)
 scripts/vendor_frontend.py --check     # ... plus npm latest & OSV (GHSA/CVE) advisories
 scripts/vendor_frontend.py --update    # SRI-verified download, install latest, rewrite manifest
 ```
 
 The two halves are split on purpose. **Integrity is offline and fatal** -- full-file
-SHA-256 plus licence banner check, so the pre-commit hook can run it without a network
+SHA-256, plus the licence banner where a file has one, so the pre-commit hook can run it without a network
 and a mismatch blocks the commit, because the files and the record must never disagree.
 **Staleness and advisories need the network and are reported** -- an npm or OSV outage
 is not a broken repo, so `--check` prints what is behind or affected and still exits 0
