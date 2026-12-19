@@ -152,7 +152,7 @@ export function createServerStore(client = api) {
     else adminModels.push(row);
     if (row.loaded) loadedIds.add(row.id);
     else loadedIds.delete(row.id);
-    adminLoadedAt = Date.now();
+    if (adminLoadedAt > 0) adminLoadedAt = Date.now();
     emit('admin', { adminModels, loadedIds, updated: row });
   }
 

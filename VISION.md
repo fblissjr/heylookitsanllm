@@ -41,24 +41,28 @@ driver and a workbench at the same time.
    and one report, whichever engine is behind a model. First class does not
    mean lowest common denominator: a control one engine cannot honor is
    refused on that engine, and the report says so.
-6. **Build on upstream; own what you specialize.** mlx-vlm and llama.cpp are
-   the default home for day-0 models and kernels. heylook pins exact versions,
-   sends fixes back, and carries a fix only until upstream has it; each
-   carried fix has a test that says when to delete it. heylook owns outright
-   the pieces it chooses to specialize and tune for the models in daily use on
-   this machine: on MLX that includes the `B=1` runtime (scheduling, cache
-   policy, sampling and drafting policy), shared primitives and Metal kernels
-   (`src/heylook_llm/models/_primitives/`), and the five native model families
-   (`qwen4`, `gemma4`, `qwen3_5`, `mistral5`, and `muse_glimmer`, plus their drafters), while
-   keeping `mlx-vlm` behind `mlx_vlm_adapter.py` as the day-0 fallback zoo and
-   `HEYLOOK_NATIVE_MODELS=0` reference. The owner chooses when to
-   specialize, knowing the cost of owning it. Owned code is measured against
-   the upstream reference before it replaces it, and it is kept only while it
-   earns its place. heylook takes the best tool or artifact for a job from any
-   source rather than one dependency's defaults. The trusted places to look
-   first, and to port from, are Apple's own repos in the ml-explore
-   organization (mlx, mlx-lm and the rest of that org). It does not optimize
-   for users it does not have.
+6. **Build on upstream; own what you specialize.** heylook separates
+   *adopted* models from *owned* models with a hard process or dependency wall.
+   - **Adopted (day-0 / long-tail):** `llama.cpp` (`llama-server`) is the
+     default home for adopting new text, vision, and embedding models on day 0
+     without writing or patching model code. When an unoptimized MLX model is
+     adopted directly, it runs through Apple's `ml-explore/mlx-lm` or an
+     isolated out-of-process sidecar — never as an in-process monkey-patched
+     zoo inside the core server. Zero carried patches live on adopted engines.
+   - **Owned (daily-driver MLX):** heylook builds directly on Apple's `mlx`
+     and `mlx-metal` (not `mlx-vlm`) for the pieces it chooses to specialize
+     and tune on this machine: the `B=1` runtime (scheduling, cache policy,
+     sampling and drafting policy), shared primitives and Metal kernels
+     (`src/heylook_llm/models/_primitives/`), and the owned model families
+     (`qwen4`, `gemma4`, `qwen3_5`, `mistral5`, `muse_glimmer`, plus their
+     drafters). A family enters `models/` only when it earns daily-driver
+     specialization and is deleted cleanly when it stops earning its place.
+   Owned code and custom kernels are measured against upstream (`mlx`
+   primitives, `mlx-lm`, or `llama.cpp`) before replacing them, and kept only
+   while they earn their place. The trusted places to look first, and to port
+   from, are Apple's own repos in the `ml-explore` organization (`mlx`,
+   `mlx-lm`, and sibling repos). It does not optimize for users it does not
+   have.
 7. **Simple where it can be, with judgment.** Remove what is dead or
    duplicated. Keep what earns its place, even when removing it would be
    tidier.
@@ -77,8 +81,8 @@ means reusing what was already computed (multi-turn context, long system
 prompts, images) rather than chasing raw throughput. On MLX that means a thin
 `B=1` runtime and owned native implementations for the daily-driver families
 (`qwen4`, `gemma4`, `qwen3_5`, `mistral5`, `muse_glimmer`) over shared primitives, with
-`mlx-vlm` serving everything else on day 0, rather than waiting for upstream to
-schedule, cache or draft the way this machine needs. And toward a codebase small
+`llama.cpp` (and optional `mlx-lm` / out-of-process sidecars) serving
+day-0 adoption cleanly outside the core MLX runtime. And toward a codebase small
 and legible enough that one person, helped by agents, can keep it honest.
 
 ## Changing this document

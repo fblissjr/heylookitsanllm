@@ -137,7 +137,7 @@ function bindThinkingControl(bag, lookup, thinking, caps, idPrefix) {
   sel.addEventListener('change', () => {
     const v = sel.value;
     if (v === '') bag.setMany({ enable_thinking: null, reasoning_effort: null });
-    else if (v === 'off') bag.setMany({ enable_thinking: false });
+    else if (v === 'off') bag.setMany({ enable_thinking: false, reasoning_effort: null });
     else if (v === 'on') bag.setMany({ enable_thinking: true, reasoning_effort: defaultIsOff ? fallbackOnLevel : null });
     else bag.setMany({ ...(sw ? { enable_thinking: true } : {}), reasoning_effort: v.slice('level:'.length) });
   });

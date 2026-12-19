@@ -229,9 +229,14 @@ export function diffPreset(existing, incoming) {
 }
 
 export function planImport(incomingList, existingPresets) {
+  const byExternalKey = new Map(
+    existingPresets.filter((p) => p.external_key).map((p) => [p.external_key, p]),
+  );
   const byName = new Map(existingPresets.map((p) => [p.name, p]));
   const items = incomingList.map((incoming) => {
-    const existing = byName.get(incoming.name) ?? null;
+    const existing = (incoming.external_key && byExternalKey.get(incoming.external_key))
+      || byName.get(incoming.name)
+      || null;
     if (!existing) {
       return {
         incoming,

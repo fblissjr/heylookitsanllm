@@ -244,7 +244,8 @@ export function createPromptSection(ctx, adapter) {
     const value = currentValue();
     if (adapter.owner() === builtFor) adapter.set(value, builtFor);
     if (flushNow) {
-      schedulePersist.flush(value);
+      schedulePersist.cancel();
+      if (builtFor != null) adapter.persist(value, builtFor);
       schedulePreviewAndEdit.cancel();
       adapter.onEdit?.();
       paintPreview();
@@ -461,7 +462,12 @@ export function createPromptSection(ctx, adapter) {
         const reason = sheetDialog?.returnValue ?? '';
         if (sheetDialog) sheetDialog.returnValue = '';
         if (reason === 'cancel' && openSnapshot !== null) {
-          commitRaw(openSnapshot, { flushNow: true });
+          if (openSnapshot !== rawText) {
+            commitRaw(openSnapshot, { flushNow: true });
+          } else {
+            schedulePersist.cancel();
+            schedulePreviewAndEdit.cancel();
+          }
         } else {
           schedulePreviewAndEdit.flush();
           schedulePersist.flush(currentValue());

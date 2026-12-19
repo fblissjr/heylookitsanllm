@@ -155,9 +155,17 @@ export function createContextSelect({ currentModelId, adminRow, onChange }) {
     custom.select();
   });
 
-  // `change` covers blur and the phone keyboard's Done; Enter is bound too
-  // because a bare Enter in a lone number input submits nothing here and
-  // would otherwise feel dead. Escape abandons.
+  function parsedCustom(row) {
+    if (custom.hidden) return null;
+    const raw = Number.parseInt(custom.value, 10);
+    if (!Number.isFinite(raw)) return null;
+    return Math.min(Math.max(raw, CTX_ABS_MIN), ceilingFor(row));
+  }
+
+  // `input` notifies callers immediately so iOS WebKit button taps (which do
+  // not blur the focused input) still see live custom edits; `change` commits
+  // and folds the input back into the select. Enter commits; Escape abandons.
+  custom.addEventListener('input', () => { onChange?.(); });
   custom.addEventListener('change', commitCustom);
   custom.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); commitCustom(); }
@@ -210,9 +218,11 @@ export function createContextSelect({ currentModelId, adminRow, onChange }) {
   function changed() {
     const row = adminRow(currentModelId());
     if (row?.provider !== 'gguf' || element.hidden) return false;
-    // The sentinel is an open editor, not a choice.
-    if (select.value === CUSTOM) return false;
     const stored = row.config?.ctx_size ?? '';
+    if (select.value === CUSTOM) {
+      const live = parsedCustom(row);
+      return live !== null && String(stored) !== String(live);
+    }
     return String(stored) !== select.value;
   }
 
@@ -221,9 +231,16 @@ export function createContextSelect({ currentModelId, adminRow, onChange }) {
   function choiceToSend() {
     const row = adminRow(currentModelId());
     if (row?.provider !== 'gguf') return null;
-    // Same rule as changed(): mid-edit is not a choice, so send what is
-    // stored and leave the model where it is.
-    if (select.value === CUSTOM) return row.config?.ctx_size ?? 0;
+    if (select.value === CUSTOM) {
+      const live = parsedCustom(row);
+      if (live !== null) {
+        pending = live;
+        selectValue(live, row);
+        closeCustom();
+        return live;
+      }
+      return row.config?.ctx_size ?? 0;
+    }
     return select.value ? Number(select.value) : 0;
   }
 
@@ -234,9 +251,12 @@ export function createContextSelect({ currentModelId, adminRow, onChange }) {
 
   // Remembered on every user interaction with the select, so the sentinel is
   // never what Escape restores.
-  select.addEventListener('mousedown', () => { beforeCustom = select.value; });
-  select.addEventListener('keydown', () => { beforeCustom = select.value; });
-  select.addEventListener('focus', () => { beforeCustom = select.value; });
+  const rememberBeforeCustom = () => {
+    if (select.value !== CUSTOM) beforeCustom = select.value;
+  };
+  select.addEventListener('mousedown', rememberBeforeCustom);
+  select.addEventListener('keydown', rememberBeforeCustom);
+  select.addEventListener('focus', rememberBeforeCustom);
 
   return { element, refresh, changed, choiceToSend, setEnabled };
 }

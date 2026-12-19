@@ -65,6 +65,7 @@ export function mountHotkeysModal() {
     if (e.defaultPrevented) return;
     if (e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (isEditableTarget(document.activeElement)) return;
+      if (!dialogEl.open && isModalOpen()) return;
       e.preventDefault();
       if (dialogEl.open) dialogEl.close();
       else if (typeof dialogEl.showModal === 'function') dialogEl.showModal();

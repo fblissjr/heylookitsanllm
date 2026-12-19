@@ -275,6 +275,15 @@ function unmountOpenConfigPanel(ctx) {
 function syncConfigPanelInPlace(ctx) {
   const s = ctx.state;
   unmountOpenConfigPanel(ctx);
+  if (s.rowEls) {
+    for (const [id, rowEl] of s.rowEls) {
+      const cfgBtn = rowEl.querySelectorAll('.model-row__actions > button')[1];
+      if (!cfgBtn) continue;
+      const isOpen = id === s.configOpenId;
+      cfgBtn.textContent = isOpen ? 'Close' : 'Configure';
+      cfgBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    }
+  }
   if (!s.configOpenId) return;
   const model = s.models.find((m) => m.id === s.configOpenId);
   if (!model) return;
@@ -603,7 +612,11 @@ function buildConfigPanel(ctx, model) {
       // outcome via the stashed note. A full refetch would say nothing
       // this response doesn't already say.
       const idx = s.models.findIndex((m) => m.id === model.id);
-      if (idx >= 0 && updatedModel) s.models[idx] = { ...s.models[idx], ...updatedModel };
+      if (idx >= 0 && updatedModel) {
+        s.models[idx] = { ...s.models[idx], ...updatedModel };
+        ctx.server?.updateAdminRow?.(s.models[idx]);
+        ctx.server?.getModels?.({ force: true, signal: ctx.signal }).catch(() => {});
+      }
       s.configSaveNote = { id: model.id, text: noteText };
       renderModelList(ctx);
     },

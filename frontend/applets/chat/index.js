@@ -1453,7 +1453,13 @@ function renderConvList(ctx) {
     return;
   }
   s.convListEl.replaceChildren(...s.conversations.map((conv) => {
-    const title = createEl('span', { class: 'conv-item__title', title: conv.title }, [conv.title]);
+    const isActive = conv.id === s.activeId;
+    const title = createEl('button', {
+      type: 'button',
+      class: 'conv-item__title',
+      title: conv.title,
+      ...(isActive ? { 'aria-current': 'true' } : {}),
+    }, [conv.title]);
     title.addEventListener('dblclick', (e) => {
       e.stopPropagation();
       startRename(ctx, conv, title);

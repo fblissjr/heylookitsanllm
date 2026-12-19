@@ -27,8 +27,26 @@ class FakeNode {
     this.className = '';
     this.type = '';
     this.open = false;
+    this.returnValue = '';
     this.parentNode = null;
+    this._classes = new Set();
+    this.classList = {
+      add: (...cls) => cls.forEach((c) => this._classes.add(c)),
+      remove: (...cls) => cls.forEach((c) => this._classes.delete(c)),
+      toggle: (cls, force) => {
+        if (force === undefined) {
+          if (this._classes.has(cls)) this._classes.delete(cls);
+          else this._classes.add(cls);
+        } else if (force) this._classes.add(cls);
+        else this._classes.delete(cls);
+      },
+      contains: (cls) => this._classes.has(cls),
+    };
+    this.style = { setProperty() {} };
   }
+  showModal() { this.open = true; }
+  close(val = '') { this.returnValue = val; this.open = false; this.dispatch('close'); }
+  remove() {}
   get options() {
     return this.children.filter((c) => c.tagName === 'OPTION');
   }
@@ -81,6 +99,7 @@ class FakeNode {
 
 globalThis.Node = FakeNode;
 globalThis.document = {
+  body: new FakeNode('body'),
   createElement: (tag) => new FakeNode(tag),
   createTextNode: (text) => new FakeNode('#text', String(text)),
 };
@@ -94,6 +113,8 @@ globalThis.FileReader = class FakeFileReader {
 };
 
 const { ctxStepsFor } = await import('../../frontend/js/context-select.js');
+const { createEl } = await import('../../frontend/js/utils.js');
+const { createPromptSection } = await import('../../frontend/js/prompt-section.js');
 const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
@@ -366,4 +387,121 @@ test('perf helpers format cache occupancy, vision split, and metrics JSONL recor
   assert.match(line, /cache reused 1k\/2k/);
   assert.match(line, /v-hit 2\/2/);
   assert.match(line, /draft 40\/60 \(15r\)/);
+});
+
+test('Wave F1/F2: createEl skips undefined/null props; context-select commits on input without blur and keeps beforeCustom', () => {
+  const btn = createEl('button', { type: 'button', 'aria-pressed': undefined, role: null, title: 'ok' }, ['Go']);
+  assert.equal('aria-pressed' in btn.attrs, false);
+  assert.equal('role' in btn.attrs, false);
+  assert.equal(btn.title, 'ok');
+
+  const ggufRow = {
+    id: 'g2',
+    provider: 'gguf',
+    config: { ctx_size: 4096 },
+    engine: { context: { length: { value: 32768 }, running: { value: 4096 } } },
+  };
+  let changes = 0;
+  const panel = createLoadPanel({
+    currentModelId: () => 'g2',
+    adminRow: () => ggufRow,
+    loadFields: () => [{ name: 'ctx_size', load_setting: true }],
+    onChange: () => { changes++; },
+  });
+  panel.refresh();
+  const ctxSelect = panel.element.find((n) => n.className === 'chat__ctx-select');
+  const ctxCustom = panel.element.find((n) => n.className === 'chat__ctx-custom');
+
+  // Open Custom..., then re-focus select while Custom is active: Escape must restore '4096', not 'custom'.
+  ctxSelect.dispatch('focus');
+  ctxSelect.value = 'custom';
+  ctxSelect.dispatch('change');
+  ctxSelect.dispatch('focus');
+  ctxCustom.dispatch('keydown', { key: 'Escape' });
+  assert.equal(ctxSelect.value, '4096');
+
+  // WebKit blur-on-tap: typing into Custom fires input -> changed() true & choiceToSend() uses live value without blur.
+  ctxSelect.dispatch('focus');
+  ctxSelect.value = 'custom';
+  ctxSelect.dispatch('change');
+  const beforeChanges = changes;
+  ctxCustom.value = '12288';
+  ctxCustom.dispatch('input');
+  assert.ok(changes > beforeChanges, 'typing in custom context input must notify onChange');
+  assert.equal(panel.changed(), true);
+  assert.deepEqual(panel.choicesToSend(), { ctx_size: 12288 });
+  assert.equal(ctxCustom.hidden, true);
+  assert.equal(ctxSelect.value, '12288');
+});
+
+test('Wave F1: prompt-section Clear and post-debounce Cancel persist immediately to server', async () => {
+  const prevWin = globalThis.window;
+  globalThis.window = { innerHeight: 800 };
+  try {
+    let stored = 'Original prompt';
+    const persisted = [];
+    const ctx = {
+      alive: true,
+      onTeardown: () => () => {},
+      onHide: () => () => {},
+    };
+    const section = createPromptSection(ctx, {
+      owner: () => 'conv-1',
+      get: () => stored,
+      set: (v) => { stored = v ?? ''; },
+      persist: (v, docId) => { persisted.push({ docId, value: v }); },
+    });
+
+    // Open full-screen sheet via Edit button
+    const editBtn = section.element.find((n) => n.className.includes('sysprompt-card__edit'));
+    editBtn.dispatch('click');
+    const sheet = document.body.children.find((n) => n.className === 'sysprompt-sheet');
+    assert.ok(sheet?.open);
+
+    // 1. Untouched Cancel skips redundant PUT
+    const cancelBtn = sheet.find((n) => n.className.includes('sysprompt-sheet__cancel'));
+    cancelBtn.dispatch('click');
+    assert.equal(persisted.length, 0);
+
+    // 2. Clear with zero prior keystrokes (debounce timer === null) must persist null
+    editBtn.dispatch('click');
+    const clearBtn = sheet.find((n) => n.className.includes('sysprompt-clear'));
+    clearBtn.dispatch('click'); // arm
+    clearBtn.dispatch('click'); // confirm
+    assert.deepEqual(persisted, [{ docId: 'conv-1', value: null }]);
+
+    // 3. Cancel after Clear (when openSnapshot was 'Original prompt') must persist original back
+    cancelBtn.dispatch('click');
+    assert.deepEqual(persisted, [
+      { docId: 'conv-1', value: null },
+      { docId: 'conv-1', value: 'Original prompt' },
+    ]);
+    section.release();
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test('Wave F2: createServerStore.updateAdminRow on unloaded cache does not suppress full admin fetch', async () => {
+  let adminFetches = 0;
+  const store = createServerStore({
+    listModels: async () => ({ data: [] }),
+    adminListModels: async () => {
+      adminFetches++;
+      return {
+        models: [
+          { id: 'm1', loaded: true },
+          { id: 'm2', loaded: false },
+        ],
+      };
+    },
+    presetSchema: async () => ({ fields: [] }),
+  });
+
+  // Patching one row before initial adminListModels must not mark the cache fresh.
+  store.updateAdminRow({ id: 'm1', loaded: true });
+  const rows = await store.getAdminModels();
+  assert.equal(adminFetches, 1);
+  assert.equal(rows.length, 2);
 });

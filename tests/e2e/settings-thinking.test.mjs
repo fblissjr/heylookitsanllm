@@ -64,6 +64,7 @@ const {
   defaultOnDepthLevel,
   isThinkingOff,
   activeDepthLevel,
+  toMessagesParams,
 } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 
@@ -481,4 +482,87 @@ test('isThinkingOff and activeDepthLevel match depth-only (Muse-Glimmer 1.5), sw
   const plain = { caps: ['chat', 'vision'], thinking: null };
   assert.equal(isThinkingOff(plain, {}, { modelDefaults: { enable_thinking: false } }), true);
   assert.equal(activeDepthLevel(plain, {}, { modelDefaults: { enable_thinking: false } }), null);
+});
+
+test('Wave F2: switching thinking dropdown to Off clears stale reasoning_effort and toMessagesParams strips it', () => {
+  const bag = createSettingsBag();
+  const thinking = {
+    switch: true,
+    depth: {
+      variable: 'reasoning_effort',
+      values: ['low', 'medium', 'high'],
+      aliases: {},
+      default: 'medium',
+      off: [],
+    },
+  };
+  const caps = ['chat', 'thinking', 'reasoning_effort'];
+  const panel = createSettingsPanel({
+    bag,
+    caps,
+    thinking,
+    idPrefix: 'off-clear',
+  });
+  const sel = panel.find((n) => n.id === 'off-clear-enable_thinking');
+  assert.ok(sel);
+
+  // Pick a depth first, then switch to Off -> reasoning_effort must be cleared.
+  sel.value = 'level:high';
+  for (const fn of sel.listeners.change || []) fn({ target: sel });
+  assert.deepEqual(bag.snapshot(), { enable_thinking: true, reasoning_effort: 'high' });
+
+  sel.value = 'off';
+  for (const fn of sel.listeners.change || []) fn({ target: sel });
+  assert.deepEqual(bag.snapshot(), { enable_thinking: false });
+
+  // Defensive wire guard: even a stale stored pair strips reasoning_effort when enable_thinking is false.
+  assert.deepEqual(
+    toMessagesParams({ enable_thinking: false, reasoning_effort: 'high', temperature: 0.7 }),
+    { temperature: 0.7, thinking: false },
+  );
+});
+
+test('Wave F2: SettingsBag.bindDocument serializes PUTs and aborts in-flight PUT on hide keepalive flush', async () => {
+  const bag = createSettingsBag();
+  const calls = [];
+  const errors = [];
+  let onHideCb = null;
+
+  const teardown = bag.bindDocument({
+    activeId: () => 'doc-1',
+    delay: 1,
+    onHide: (cb) => { onHideCb = cb; return () => { onHideCb = null; }; },
+    onError: (err) => errors.push(err),
+    updateDoc: (id, body, opts) => {
+      calls.push({ id, params: body.params, keepalive: Boolean(opts?.keepalive), signal: opts?.signal });
+      if (!opts?.keepalive) {
+        return new Promise((_res, rej) => {
+          opts?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            rej(err);
+          });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    },
+  });
+
+  try {
+    bag.set('temperature', 0.5);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].keepalive, false);
+    assert.equal(calls[0].signal.aborted, false);
+
+    bag.set('temperature', 0.9);
+    await onHideCb();
+    assert.equal(calls[0].signal.aborted, true, 'in-flight non-keepalive PUT must be aborted on keepalive flush');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].keepalive, true);
+    assert.equal(calls[1].params.temperature, 0.9);
+    assert.deepEqual(errors, []);
+  } finally {
+    teardown();
+  }
 });

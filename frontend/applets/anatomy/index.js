@@ -7,6 +7,7 @@
 // Side-by-Side Run Diff. Uses tokens.css OKLCH variables only (zero literals).
 
 import { createApplet } from '../../core/applet.js';
+import { request } from '../../js/api.js';
 import { armedConfirm, createEl, debounce, wireDialogLightDismiss } from '../../js/utils.js';
 
 const METRICS = {
@@ -792,18 +793,7 @@ export default createApplet({
     const ref = (name) => root.querySelector(`[data-ref="${name}"]`);
 
     async function fetchJson(path) {
-      const res = await fetch(path, {
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-        signal: ctx.signal,
-      });
-      if (res.status === 401) {
-        location.assign('/login');
-        throw new Error('Authentication required');
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-      return data;
+      return request('GET', path, undefined, { signal: ctx.signal });
     }
 
     function syncHashUrl() {
@@ -1752,7 +1742,7 @@ export default createApplet({
 
       if (!needPrimary) {
         syncHashUrl();
-        renderHeaderStatus();
+        renderSummary();
         renderDiffPanel();
         return;
       }
@@ -1923,27 +1913,23 @@ export default createApplet({
       deleteRunBtn,
       async () => {
         const runId = s.runId;
-        if (!runId) return;
-        const res = await fetch(`/api/applets/anatomy/runs/${encodeURIComponent(runId)}`, {
-          method: 'DELETE',
-          credentials: 'same-origin',
-          headers: { Accept: 'application/json' },
-          signal: ctx.signal,
-        });
-        if (res.status === 401) {
-          location.assign('/login');
-          return;
-        }
-        const data = await res.json().catch(() => ({}));
-        if (!ctx.alive) return;
-        if (!res.ok) {
-          ref('status-pill').textContent = `Delete error: ${data.detail || `HTTP ${res.status}`}`;
+        if (!runId || deleteRunBtn.disabled) return;
+        deleteRunBtn.disabled = true;
+        try {
+          await request('DELETE', `/api/applets/anatomy/runs/${encodeURIComponent(runId)}`, undefined, {
+            signal: ctx.signal,
+          });
+          if (!ctx.alive) return;
+          if (s.compareId === runId) s.compareId = '';
+          s.runId = '';
+          await refreshRuns();
+        } catch (err) {
+          if (!ctx.alive || err?.name === 'AbortError') return;
+          ref('status-pill').textContent = `Delete error: ${err?.message || 'Delete failed'}`;
           ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
-          return;
+        } finally {
+          if (ctx.alive) deleteRunBtn.disabled = !s.runId;
         }
-        if (s.compareId === runId) s.compareId = '';
-        s.runId = '';
-        await refreshRuns();
       },
       'Confirm delete?',
       null,
@@ -2142,13 +2128,21 @@ export default createApplet({
       captureDlg.returnValue = '';
     });
     if (!('closedBy' in HTMLDialogElement.prototype)) {
-      captureDlg.addEventListener('click', (e) => {
-        if (e.target !== captureDlg) return;
+      let captureBackdropDown = false;
+      const isOutsideCapture = (e) => {
         const r = captureDlg.getBoundingClientRect();
-        const inside = r.top <= e.clientY && e.clientY <= r.top + r.height
-          && r.left <= e.clientX && e.clientX <= r.left + r.width;
-        if (!inside) cancelOrCloseCapture();
+        return !(r.top <= e.clientY && e.clientY <= r.top + r.height
+          && r.left <= e.clientX && e.clientX <= r.left + r.width);
+      };
+      captureDlg.addEventListener('pointerdown', (e) => {
+        captureBackdropDown = e.target === captureDlg && isOutsideCapture(e);
       });
+      captureDlg.addEventListener('pointerup', (e) => {
+        const shouldClose = captureBackdropDown && e.target === captureDlg && isOutsideCapture(e);
+        captureBackdropDown = false;
+        if (shouldClose) cancelOrCloseCapture();
+      });
+      captureDlg.addEventListener('pointercancel', () => { captureBackdropDown = false; });
     }
 
     captureForm.addEventListener('submit', async (e) => {
@@ -2184,46 +2178,35 @@ export default createApplet({
       setCaptureStatus('Running greedy rollout and trace on resident MLX model…');
 
       try {
-        const res = await fetch('/api/applets/anatomy/capture', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(body),
+        const data = await request('POST', '/api/applets/anatomy/capture', body, {
           signal: ctrl.signal,
         });
-        if (res.status === 401) {
-          location.assign('/login');
-          return;
-        }
-        const data = await res.json().catch(() => ({}));
         if (!ctx.alive) return;
-        if (!res.ok) {
-          const msg = data.detail || data.error?.message || `HTTP ${res.status}`;
-          setCaptureStatus(msg, 'error');
-          if (res.status === 409 || res.status === 503) {
-            refreshCaptureStatus();
-          }
-          return;
-        }
 
         captureTitleEl.value = '';
         setCaptureStatus(`Captured ${data.run_id} (${data.elapsed_s ?? '?'}s).`, 'good');
         if (captureDlg.open) captureDlg.close('captured');
-        await refreshRuns({
-          intent: {
-            run: data.run_id,
-            metric: data.mode === 'qwen4_full' ? 'ple_gate' : 'entropy',
-          },
-        });
+        try {
+          await refreshRuns({
+            intent: {
+              run: data.run_id,
+              metric: data.mode === 'qwen4_full' ? 'ple_gate' : 'entropy',
+            },
+          });
+        } catch (refreshErr) {
+          if (!ctx.alive || refreshErr?.name === 'AbortError') return;
+          ref('status-pill').textContent = `Refresh error: ${refreshErr?.message || 'Failed to reload captures'}`;
+          ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
+        }
       } catch (err) {
         if (!ctx.alive) return;
         if (err?.name === 'AbortError') {
           setCaptureStatus('Capture cancelled.', 'error');
         } else {
           setCaptureStatus(err?.message || 'Capture failed.', 'error');
+          if (err?.status === 409 || err?.status === 503) {
+            refreshCaptureStatus();
+          }
         }
       } finally {
         ctx.signal.removeEventListener('abort', onParentAbort);
@@ -2262,15 +2245,26 @@ export default createApplet({
       debouncedCircuitsFilter();
     });
 
-    try {
-      await refreshRuns({ intent: ctx.intent });
-      if (ctx.alive && ctx.intent?.capturePrompt) {
-        openCaptureDialog({ prefillPrompt: String(ctx.intent.capturePrompt) });
+    s.applyIntent = async (intent) => {
+      try {
+        await refreshRuns({ intent });
+        if (ctx.alive && intent?.capturePrompt) {
+          openCaptureDialog({ prefillPrompt: String(intent.capturePrompt) });
+        }
+      } catch (err) {
+        if (!ctx.alive || err?.name === 'AbortError') return;
+        ref('status-pill').textContent = `Init error: ${err.message}`;
+        ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
       }
-    } catch (err) {
-      if (!ctx.alive) return;
-      ref('status-pill').textContent = `Init error: ${err.message}`;
-      ref('status-pill').className = 'anatomy-pill anatomy-pill--bad';
+    };
+
+    await s.applyIntent(ctx.intent);
+  },
+
+  async activate(ctx, intent) {
+    if (!intent || (!intent.run && !intent.compare && !intent.prompt && !intent.metric && intent.token == null && !intent.capturePrompt)) {
+      return;
     }
+    await ctx.state.applyIntent?.(intent);
   },
 });

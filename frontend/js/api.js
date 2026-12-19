@@ -156,8 +156,8 @@ const ROUTES = {
   presetSchema:      ['GET', () => '/v1/presets/schema'],
   listPresets:       ['GET', () => '/v1/presets'],
   createPreset:      ['POST', () => '/v1/presets', true],
-  updatePreset:      ['PUT', (id) => `/v1/presets/${id}`, true],
-  deletePreset:          ['DELETE', (id) => `/v1/presets/${id}`],
+  updatePreset:      ['PUT', (id) => `/v1/presets/${encodeURIComponent(id)}`, true],
+  deletePreset:          ['DELETE', (id) => `/v1/presets/${encodeURIComponent(id)}`],
   resolvePresets:        ['POST', () => '/v1/presets/resolve', true],
   listPresetSnapshots:   ['GET', () => '/v1/presets/snapshots'],
   savePresetSnapshot:    ['POST', (id) => `/v1/presets/${encodeURIComponent(id)}/snapshot`, true],
@@ -276,9 +276,11 @@ export const api = {
     if (id != null && id !== '') qs.set('id', String(id));
     const res = await fetch(`/v1/presets/export?${qs.toString()}`, {
       method: 'GET',
+      headers: { 'X-Request-ID': requestId() },
       cache: 'no-store',
       signal,
     });
+    if (res.headers.get('X-Heylook-Session') === '1') markSession(true);
     if (!res.ok) throw await httpError(res);
     const fallback = `heylook-presets-${format === 'md' ? 'markdown' : 'json'}.zip`;
     const filename = parseContentDispositionFilename(res.headers.get('content-disposition'), fallback);
@@ -293,9 +295,11 @@ export const api = {
     });
     const res = await fetch(`/v1/presets/import?${qs.toString()}`, {
       method: 'POST',
+      headers: { 'X-Request-ID': requestId() },
       body: fd,
       signal,
     });
+    if (res.headers.get('X-Heylook-Session') === '1') markSession(true);
     if (!res.ok) throw await httpError(res);
     return res.json();
   },

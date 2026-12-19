@@ -26,9 +26,14 @@ import { requestId, httpError } from './api.js';
 const MAX_BUSY_RETRIES = 3;
 
 function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -66,9 +71,32 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
     const decoder = new TextDecoder();
     let buf = '';
 
+    const dispatchBlock = (eventText) => {
+      let eventType = null;
+      const dataLines = [];
+      for (const line of eventText.split(/\r?\n/)) {
+        if (line.startsWith('event:')) eventType = line.slice(6).trim();
+        else if (line.startsWith('data:')) {
+          const val = line.slice(5);
+          dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+        }
+        // ": keepalive" comment lines fall through both branches
+      }
+      if (!eventType || !dataLines.length) return;
+      const raw = dataLines.join('\n').trim();
+      if (!raw) return;
+      let data = null;
+      try { data = JSON.parse(raw); } catch { data = null; }
+      if (data !== null) onEvent(eventType, data);
+    };
+
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buf += decoder.decode();
+        if (buf.trim()) dispatchBlock(buf);
+        break;
+      }
       buf += decoder.decode(value, { stream: true });
 
       let sep, sepLen;
@@ -85,19 +113,7 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
         }
         const eventText = buf.slice(0, sep);
         buf = buf.slice(sep + sepLen);
-        let eventType = null;
-        let data = null;
-        for (const line of eventText.split(/\r?\n/)) {
-          if (line.startsWith('event:')) eventType = line.slice(6).trim();
-          else if (line.startsWith('data:')) {
-            const raw = line.slice(5).trim();
-            if (raw) {
-              try { data = JSON.parse(raw); } catch { data = null; }
-            }
-          }
-          // ": keepalive" comment lines fall through both branches
-        }
-        if (eventType && data !== null) onEvent(eventType, data);
+        dispatchBlock(eventText);
       }
     }
     return { aborted: false };

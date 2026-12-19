@@ -233,3 +233,41 @@ test('httpError formats FastAPI 422 arrays, preserves structured detail, parses 
     else globalThis.window = prevWindow;
   }
 });
+
+test('Wave F2: streamTypedSSE joins multi-line data, flushes trailing EOF frame, and exits immediately on pre-aborted retry', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => makeStreamResponse([
+      'event: content_block_delta\ndata: {"delta":\ndata: {"type":"text_delta","text":"Split"}}\n\n',
+      'event: message_stop\ndata: {"performance":{"generation_tps":77}}',
+    ]);
+    const seen = [];
+    const { aborted } = await streamTypedSSE('/v1/messages', {}, {
+      onEvent: (type, data) => seen.push([type, data]),
+    });
+    assert.equal(aborted, false);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0][1].delta.text, 'Split');
+    assert.equal(seen[1][0], 'message_stop');
+    assert.equal(seen[1][1].performance.generation_tps, 77);
+
+    // Pre-aborted signal during 503 httpError resolves immediately without sleeping 10s
+    const ac = new AbortController();
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: new Headers({ 'Retry-After': '10' }),
+      json: async () => {
+        ac.abort();
+        return { error: { code: 'model_overloaded', message: 'Busy' } };
+      },
+    });
+    const t0 = Date.now();
+    const res = await streamTypedSSE('/v1/messages', {}, { signal: ac.signal, onEvent: () => {} });
+    assert.equal(res.aborted, true);
+    assert.ok(Date.now() - t0 < 500, 'pre-aborted signal must not wait Retry-After');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

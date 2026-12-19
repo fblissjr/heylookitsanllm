@@ -65,20 +65,21 @@ export default createApplet({
       observability_level: s.obsLevelSelect.value,
     }));
     s.lastRetentionDays = null;
-    const commitRetention = (raw) => {
+    s.obsSaveSeq = 0;
+    const commitRetention = (raw, opts = {}) => {
       const days = Number.parseInt(raw, 10);
       if (Number.isNaN(days) || days < 0 || days === s.lastRetentionDays) return;
-      s.lastRetentionDays = days;
-      updateObsSetting(ctx, { observability_retention_days: days });
+      updateObsSetting(ctx, { observability_retention_days: days }, opts);
     };
-    const scheduleRetention = debounce((raw) => commitRetention(raw), 350);
+    const scheduleRetention = debounce((raw, opts) => commitRetention(raw, opts), 350);
     s.obsRetentionInput.addEventListener('input', () => {
       scheduleRetention(s.obsRetentionInput.value);
     });
     s.obsRetentionInput.addEventListener('change', () => {
       scheduleRetention.flush(s.obsRetentionInput.value);
     });
-    ctx.onTeardown(() => scheduleRetention.flush(s.obsRetentionInput.value));
+    ctx.onHide(() => scheduleRetention.flush(s.obsRetentionInput.value, { keepalive: true }));
+    ctx.onTeardown(() => scheduleRetention.flush(s.obsRetentionInput.value, { keepalive: true }));
 
     await Promise.all([
       loadMetrics(ctx, false),
@@ -419,8 +420,10 @@ async function loadProfile(ctx, range) {
     if (!ctx.alive || s.activeRange !== range) return;
     renderProfile(ctx, data);
   } catch (err) {
-    if (!ctx.alive || s.activeRange !== range) return;
-    renderProfileEmpty(ctx);
+    if (!ctx.alive || s.activeRange !== range || err?.name === 'AbortError') return;
+    s.profileBody.replaceChildren(createEl('div', { class: 'error-note', role: 'alert' }, [
+      `Could not load profiling data: ${err?.message || 'Request failed'}`,
+    ]));
   }
 }
 
@@ -716,18 +719,19 @@ function applyObsConfig(ctx, cfg) {
   s.logoutBtn.hidden = !hasActiveSession();
 }
 
-async function updateObsSetting(ctx, patch) {
+async function updateObsSetting(ctx, patch, { keepalive = false } = {}) {
   const s = ctx.state;
+  const seq = ++s.obsSaveSeq;
   s.obsStatusEl.textContent = 'Saving…';
   try {
     // Writes stay unaborted so navigating away mid-save does not cancel them (FB-28).
-    const cfg = await api.adminSetConfig(patch);
-    if (!ctx.alive) return;
+    const cfg = await api.adminSetConfig(patch, { keepalive });
+    if (!ctx.alive || seq !== s.obsSaveSeq) return;
     applyObsConfig(ctx, cfg);
     s.obsStatusEl.textContent = 'Saved';
     loadLogs(ctx, s.activeStream);
   } catch (err) {
-    if (ctx.alive) s.obsStatusEl.textContent = `Save failed: ${err.message}`;
+    if (ctx.alive && seq === s.obsSaveSeq) s.obsStatusEl.textContent = `Save failed: ${err.message}`;
   }
 }
 
@@ -743,8 +747,12 @@ async function loadLogs(ctx, stream) {
     const data = await api.adminGetLogs(stream, 25, { signal: ctx.signal });
     if (!ctx.alive || s.activeStream !== stream) return;
     renderObsLogs(ctx, data);
-  } catch {
-    if (ctx.alive && s.activeStream === stream) renderObsLogs(ctx, null);
+  } catch (err) {
+    if (!ctx.alive || s.activeStream !== stream || err?.name === 'AbortError') return;
+    s.obsStatusEl.textContent = `Could not load ${stream} logs: ${err?.message || 'Request failed'}`;
+    s.obsLogsBody.replaceChildren(createEl('div', { class: 'error-note', role: 'alert' }, [
+      `Could not load ${stream} records: ${err?.message || 'Request failed'}`,
+    ]));
   }
 }
 

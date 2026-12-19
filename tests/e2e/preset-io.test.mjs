@@ -253,3 +253,16 @@ test('runPresetAssist preserves prompt_mode, composition, tags, system_media, an
   assert.deepEqual(res.proposals[0].system_media, [{ type: 'image', media_id: 'm1' }]);
   assert.equal(res.proposals[0].external_key, 'app:lens');
 });
+
+test('Wave F2: planImport matches locally renamed presets by external_key before falling back to name', () => {
+  const existing = [
+    { id: 'p1', name: 'My Renamed Lens', external_key: 'app:lens', system_prompt: 'Old', params: {} },
+  ];
+  const incoming = [
+    { name: 'Original Lens Name', external_key: 'app:lens', system_prompt: 'Updated', params: {} },
+  ];
+  const plan = planImport(incoming, existing);
+  assert.equal(plan.newItems.length, 0);
+  assert.equal(plan.changedExistingItems.length, 1);
+  assert.equal(plan.changedExistingItems[0].existing.id, 'p1');
+});

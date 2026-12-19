@@ -58,18 +58,27 @@ export function mountDrawer({ triggerBtn = null } = {}) {
     bodyEl,
   ]);
 
-  // Backdrop tap dismissal: reliable across both Chrome and iOS Safari WebKit.
-  dialogEl.addEventListener('click', (event) => {
-    if (event.target !== dialogEl) return;
+  // Backdrop tap dismissal: require both pointerdown and pointerup outside
+  // the dialog box so drag-selecting text inside a field cannot dismiss it.
+  let backdropDown = false;
+  const isOutsideDrawer = (event) => {
     const rect = dialogEl.getBoundingClientRect();
-    const inside = (
+    return !(
       rect.top <= event.clientY
       && event.clientY <= rect.top + rect.height
       && rect.left <= event.clientX
       && event.clientX <= rect.left + rect.width
     );
-    if (!inside) closeSettings();
+  };
+  dialogEl.addEventListener('pointerdown', (event) => {
+    backdropDown = event.target === dialogEl && isOutsideDrawer(event);
   });
+  dialogEl.addEventListener('pointerup', (event) => {
+    const shouldClose = backdropDown && event.target === dialogEl && isOutsideDrawer(event);
+    backdropDown = false;
+    if (shouldClose) closeSettings();
+  });
+  dialogEl.addEventListener('pointercancel', () => { backdropDown = false; });
 
   // Intercept native cancel so Escape runs the exact same blur-flush and
   // body-clear sequence as Close, and never leaks Escape to page hotkeys.

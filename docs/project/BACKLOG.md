@@ -31,4 +31,4 @@ Parked designs, upstream watches, and lower-priority follow-ups (not read at ses
 - [ ] **CI/CD pipeline:** Add GitHub Actions workflows (`.github/workflows/test.yml`, `lint.yml`) if public CI is wanted.
 
 ### MLX Runtime Decoupling — Deferred Wave 3 Horizons (post-`v2.0.477`)
-- [ ] **Wave 3B (Blocked on explicit `VISION.md` edit):** Full removal of `mlx-vlm` from `pyproject.toml`. Do not start unless `VISION.md` Principle 6 ("not a model zoo") is explicitly revised by the owner.
+*(Wave 3B promoted to `docs/project/active/wave3b_mlx_vlm_exit.md` after explicit `VISION.md` Principle 6 update.)*

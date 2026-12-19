@@ -257,7 +257,8 @@
   @media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
     #shell-bar:has(#shell-header-slot:not(:empty)) {
       gap: var(--space-1);
-      padding-inline: var(--space-2);
+      padding-inline-start: calc(var(--space-2) + env(safe-area-inset-left, 0px));
+      padding-inline-end: calc(var(--space-2) + env(safe-area-inset-right, 0px));
     }
     #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn {
       padding: 0.2rem 0.4rem;

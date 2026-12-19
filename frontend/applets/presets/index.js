@@ -2355,6 +2355,9 @@ async function applyImportPlan(ctx, plan, { includeExisting, label = 'Import' })
         const savedRow = await api.updatePreset(item.existing.id, {
           system_prompt: item.incoming.system_prompt,
           params: item.incoming.params,
+          ...(item.incoming.external_key && !item.existing.external_key
+            ? { external_key: item.incoming.external_key }
+            : {}),
           ...(item.incoming.prompt_mode !== undefined
             ? { prompt_mode: item.incoming.prompt_mode }
             : {}),

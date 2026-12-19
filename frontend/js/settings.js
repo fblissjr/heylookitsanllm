@@ -247,6 +247,11 @@ export function documentScopeNote(noun, hasActive) {
 
 export function toMessagesParams(bagParams) {
   const { enable_thinking, thinking_budget_tokens, ...out } = bagParams;
+  if (enable_thinking === false) {
+    // Switching thinking off must never carry a stale reasoning_effort depth
+    // that off_rejects_depth templates refuse with 400.
+    delete out.reasoning_effort;
+  }
   if (thinking_budget_tokens !== undefined) {
     out.thinking = { budget_tokens: thinking_budget_tokens };
     if (enable_thinking !== undefined) out.thinking.type = enable_thinking ? 'enabled' : 'disabled';
@@ -306,14 +311,45 @@ export function createSettingsBag(initial = null) {
   function bindDocument({ activeId, updateDoc, onError, onHide, delay = 400 }) {
     let timer = null;
     let pending = null;
+    let chain = null;
+    let seq = 0;
+    const keepaliveSeqByDoc = new Map();
+    let activePut = null;
+    const dispatch = (id, params, { keepalive = false } = {}) => {
+      const mySeq = ++seq;
+      if (keepalive) {
+        keepaliveSeqByDoc.set(id, mySeq);
+        if (activePut && activePut.docId === id) {
+          activePut.ctrl.abort();
+          activePut = null;
+        }
+      }
+      const put = () => {
+        if (keepalive) return Promise.resolve(updateDoc(id, { params }, { keepalive: true }));
+        if ((keepaliveSeqByDoc.get(id) ?? 0) > mySeq) return Promise.resolve();
+        const ctrl = new AbortController();
+        const entry = { docId: id, ctrl };
+        activePut = entry;
+        return Promise.resolve(
+          updateDoc(id, { params }, { keepalive: false, signal: ctrl.signal }),
+        ).finally(() => {
+          if (activePut === entry) activePut = null;
+        });
+      };
+      const next = keepalive ? put() : (chain ?? Promise.resolve()).then(put);
+      chain = next.catch((err) => {
+        if (err?.name === 'AbortError') return;
+        (onError || (() => {}))(err);
+      });
+      return chain;
+    };
     const flush = (opts = {}) => {
       clearTimeout(timer);
       timer = null;
       if (!pending) return Promise.resolve();
       const { id, params } = pending;
       pending = null;
-      return Promise.resolve(updateDoc(id, { params }, opts))
-        .catch(onError || (() => {}));
+      return dispatch(id, params, opts);
     };
     const unsub = onChange(() => {
       const id = activeId();

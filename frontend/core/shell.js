@@ -14,21 +14,32 @@ import { createAppletSwitcher } from './switcher.js';
 import { server } from './server.js';
 
 const loadedStyles = new Set();
+const loadingStyles = new Map();
 
 function ensureStyle(href) {
   if (!href || loadedStyles.has(href)) return Promise.resolve();
+  if (loadingStyles.has(href)) return loadingStyles.get(href);
   if (document.querySelector(`link[rel="stylesheet"][href="${CSS.escape(href)}"]`)) {
     loadedStyles.add(href);
     return Promise.resolve();
   }
-  return new Promise((resolve) => {
+  const p = new Promise((resolve) => {
     const link = document.createElement('link');
     link.rel = 'stylesheet';
     link.href = href;
-    link.addEventListener('load', () => { loadedStyles.add(href); resolve(); }, { once: true });
-    link.addEventListener('error', () => resolve(), { once: true });
+    link.addEventListener('load', () => {
+      loadedStyles.add(href);
+      loadingStyles.delete(href);
+      resolve();
+    }, { once: true });
+    link.addEventListener('error', () => {
+      loadingStyles.delete(href);
+      resolve();
+    }, { once: true });
     document.head.append(link);
   });
+  loadingStyles.set(href, p);
+  return p;
 }
 
 const STALE_MODULE_HINT = 'This usually means the browser is serving a stale cached copy of one of the '
@@ -114,7 +125,7 @@ async function runTransition(updateDom, { animate = true, stageEl = null } = {})
 async function fetchApplets() {
   const res = await fetch('/v1/ui/applets', { credentials: 'same-origin', cache: 'no-cache' });
   if (res.status === 401) {
-    location.assign('/login');
+    location.assign(`/login${location.hash || ''}`);
     return [];
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -359,6 +370,7 @@ export async function mountShell() {
       delete main.dataset.mounted;
       activeEntry = cached;
       await runTransition(() => {
+        if (token !== navToken) return;
         cached.pane.hidden = false;
         cached.pane.inert = false;
         renderHeaderSlot(cached.headerNodes);
