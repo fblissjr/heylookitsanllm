@@ -27,7 +27,7 @@ import pytest
 
 
 def _make_kv_cache(mx, n_tokens: int, *, reserve: int = 0, dims: int = 2):
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     kv = KVCache()
     vals = mx.arange(1, n_tokens + 1, dtype=mx.float32).reshape(1, 1, n_tokens, 1)
@@ -141,98 +141,8 @@ def test_prefix_cache_refuses_insertion_when_headroom_stays_below_reserve():
 
 def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
     mx = pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common import (
-        gemma4_runtime,
-        gemma4_vision,
-        mlx_pipeline,
-        qwen3_5_runtime,
-    )
+    from heylook_llm.providers.common import mlx_pipeline
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
-
-    # 1. Gemma 4 text_masks + patch_embedder + logits/shared_kv/verify_hidden
-    class _Gemma4TextModel:
-        __module__ = "mlx_vlm.models.gemma4.language"
-
-        def __init__(self):
-            self.window_size = 4
-            self.layers = []
-            self.embed_tokens = SimpleNamespace(bits=4, as_linear=lambda h: h)
-
-        def _make_masks(self, h, cache, mm_token_type_ids):
-            return None
-
-        def _apply_blockwise_bidirectional_overlay(self, *args, **kwargs):
-            return None
-
-    class _Gemma4LM:
-        __module__ = "mlx_vlm.models.gemma4.language"
-
-        def __init__(self):
-            self.model = _Gemma4TextModel()
-            self.final_logit_softcapping = None
-
-        def logits_from_hidden(self, hidden):
-            return hidden
-
-        def shared_kv_from_cache(self, caches):
-            return {}
-
-        def speculative_verify_hidden(self, inputs, cache):
-            return inputs, {}, None
-
-    class _Gemma4PatchEmbedder:
-        __module__ = "mlx_vlm.models.gemma4.vision"
-
-        def __init__(self):
-            self.position_embedding_table = mx.zeros((2, 4, 4), dtype=mx.float32)
-
-        def _position_embeddings(self, patch_positions, padding_positions):
-            return patch_positions
-
-    class _Gemma4Wrapper:
-        def __init__(self):
-            self.language_model = _Gemma4LM()
-            self.vision_tower = SimpleNamespace(patch_embedder=_Gemma4PatchEmbedder())
-            self.config = SimpleNamespace(model_type="gemma4")
-
-    # 2. Qwen 3.5 verify binder (satisfies _qwen3_5_lm_looks_compatible)
-    class _Qwen35SelfAttn:
-        q_proj = staticmethod(lambda x: x)
-        k_proj = staticmethod(lambda x: x)
-        v_proj = staticmethod(lambda x: x)
-        o_proj = staticmethod(lambda x: x)
-        _prepare_projected_qkv = staticmethod(lambda x: x)
-        scale = 1.0
-        rotary_emb = staticmethod(lambda x: x)
-
-    class _Qwen35Layer:
-        is_linear = False
-        input_layernorm = staticmethod(lambda x: x)
-        post_attention_layernorm = staticmethod(lambda x: x)
-        mlp = staticmethod(lambda x: x)
-        self_attn = _Qwen35SelfAttn()
-
-    class _Qwen35LM:
-        __module__ = "mlx_vlm.models.qwen3_5.language"
-
-        def __init__(self):
-            self.args = SimpleNamespace(tie_word_embeddings=True)
-            self.model = SimpleNamespace(
-                layers=[_Qwen35Layer()],
-                fa_idx=0,
-                ssm_idx=0,
-                embed_tokens=lambda x: x,
-                norm=lambda x: x,
-            )
-
-        def speculative_verify_hidden(self, inputs, cache):
-            return inputs, {}, None
-
-        def speculative_logits_from_hidden(self, hidden):
-            return hidden
-
-        def speculative_argmax_from_hidden(self, hidden):
-            return hidden
 
     class _FakeGroup:
         def rank(self):
@@ -244,28 +154,6 @@ def test_weak_bound_methods_zero_cycle_teardown_with_gc_disabled():
     gc.collect()
     gc.disable()
     try:
-        # Gemma 4
-        wrapper = _Gemma4Wrapper()
-        lm_ref = weakref.ref(wrapper.language_model)
-        tm_ref = weakref.ref(wrapper.language_model.model)
-        emb_ref = weakref.ref(wrapper.vision_tower.patch_embedder)
-        assert gemma4_vision.bind_position_gather(wrapper) is True
-        assert gemma4_vision.bind_text_masks(wrapper) is True
-        assert gemma4_runtime._bind_logits_from_hidden(wrapper.language_model, min_out_rows=1) is True
-        assert gemma4_runtime._bind_shared_kv_from_cache(wrapper.language_model) is True
-        assert gemma4_runtime._bind_speculative_verify_hidden(wrapper.language_model) is True
-        del wrapper
-        assert lm_ref() is None, "Gemma4 LM leaked via reference cycle with gc disabled"
-        assert tm_ref() is None, "Gemma4 text_model leaked via reference cycle with gc disabled"
-        assert emb_ref() is None, "Gemma4 patch_embedder leaked via reference cycle with gc disabled"
-
-        # Qwen 3.5 verify binder
-        qwen_lm = _Qwen35LM()
-        qwen_ref = weakref.ref(qwen_lm)
-        assert qwen3_5_runtime._bind_qwen3_5_verify(qwen_lm) is True
-        del qwen_lm
-        assert qwen_ref() is None, "Qwen3.5 LM leaked via reference cycle with gc disabled"
-
         # Parakeet runtime binder (no strong reference to model in _pred_step/_joint_step closures)
         from heylook_llm import audio_runtime
 

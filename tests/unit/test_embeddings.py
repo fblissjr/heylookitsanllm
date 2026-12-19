@@ -150,7 +150,7 @@ def test_mlx_text_batches_keep_order_lengths_and_the_failing_index():
 
 def test_visual_padding_trims_to_the_longest_row_and_leaves_full_grids():
     mx = pytest.importorskip("mlx.core")
-    from heylook_llm.providers.common.gemma4_vision import trim_visual_padding
+    from heylook_llm.models._primitives.processor import trim_visual_padding
     from heylook_llm.providers.mlx_embeddings import trim_visual_padding as embed_trim
     assert embed_trim is trim_visual_padding
 
@@ -171,35 +171,6 @@ def test_visual_padding_trims_to_the_longest_row_and_leaves_full_grids():
     assert vout["video_position_ids"].shape == (1, 2, 4, 2)
     assert trim_visual_padding({"input_ids": mx.array([[1, 2, 3]])})["input_ids"].shape == (1, 3)
     assert trim_visual_padding(None) is None
-
-
-def test_bind_position_gather_stands_down_cleanly(caplog):
-    import logging
-    mx = pytest.importorskip("mlx.core")
-    from types import SimpleNamespace
-    from heylook_llm.providers.common.gemma4_vision import bind_position_gather
-
-    with caplog.at_level(logging.WARNING):
-        # Text-only / missing patch_embedder -> silent False
-        assert bind_position_gather(SimpleNamespace()) is False
-        # Non-Gemma embedder without _position_embeddings -> silent False
-        assert bind_position_gather(SimpleNamespace(vision_tower=SimpleNamespace(
-            patch_embedder=SimpleNamespace(position_embedding_table="other")))) is False
-        assert not caplog.records
-
-        # Gemma-shaped config/embedder with unexpected table -> warns and stands down
-        def _position_embeddings(self, patch_positions, padding_positions):
-            return patch_positions
-        bad_embedder = SimpleNamespace(
-            position_embedding_table=mx.zeros((4, 8)),
-            _position_embeddings=_position_embeddings.__get__(SimpleNamespace()),
-        )
-        gemma_model = SimpleNamespace(
-            config=SimpleNamespace(model_type="gemma4"),
-            vision_tower=SimpleNamespace(patch_embedder=bad_embedder),
-        )
-        assert bind_position_gather(gemma_model) is False
-        assert any("vision position gather stood down" in r.message for r in caplog.records)
 
 
 def test_mlx_load_materializes_private_buffers_across_workers():
@@ -321,19 +292,17 @@ def test_content_picker_keeps_anchors_and_finds_a_brief_event():
         )
 
 
-def test_embedding_gemma2_tf5_processor_shim_builds_processor_without_global_mutation(tmp_path):
-    pytest.importorskip("mlx_vlm")
-    from types import SimpleNamespace
+def test_embedding_gemma2_native_processor_loader_builds_without_global_mutation(tmp_path):
     from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-    from heylook_llm.providers.mlx_embeddings import _load_embedding_gemma2_tf5
-    from mlx_vlm.models.embedding_gemma2.image_processing_embedding_gemma2 import (
+    from heylook_llm.models.embedding_gemma2.image_processor import (
         EmbeddingGemma2ImageProcessor,
     )
-    from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
+    from heylook_llm.models.embedding_gemma2.processor import (
         EmbeddingGemma2Processor,
+        load_embedding_gemma2_processor,
     )
-    from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+    from heylook_llm.models.embedding_gemma2.video_processor import (
         EmbeddingGemma2VideoProcessor,
     )
 
@@ -356,13 +325,8 @@ def test_embedding_gemma2_tf5_processor_shim_builds_processor_without_global_mut
         def convert_tokens_to_ids(self, s):
             return 12
 
-    attached = []
-    fake_model = SimpleNamespace(attach_processor=lambda p: attached.append(p))
     before_dict_keys = set(EmbeddingGemma2Processor.__dict__.keys())
-
     with (
-        patch("mlx_vlm.utils.get_model_path", return_value=tmp_path),
-        patch("mlx_vlm.utils.load_model", return_value=fake_model),
         patch.object(
             EmbeddingGemma2Processor,
             "get_processor_dict",
@@ -379,12 +343,10 @@ def test_embedding_gemma2_tf5_processor_shim_builds_processor_without_global_mut
             ],
         ),
     ):
-        model, proc = _load_embedding_gemma2_tf5(str(tmp_path))
+        proc = load_embedding_gemma2_processor(tmp_path)
 
-    assert model is fake_model
     assert isinstance(proc, EmbeddingGemma2Processor)
     assert proc.chat_template == "{{ messages }}"
-    assert attached == [proc]
     assert set(EmbeddingGemma2Processor.__dict__.keys()) == before_dict_keys
 
 

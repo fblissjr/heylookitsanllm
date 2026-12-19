@@ -1,10 +1,10 @@
-"""Native mlx-vlm embeddings, executed only on a leased pinned worker."""
+"""Native MLX embeddings, executed only on a leased pinned worker."""
 from pathlib import Path
 
-from heylook_llm.embedding_models import EMBEDDING_GEMMA2, read_json
+from heylook_llm.models._primitives.processor import trim_visual_padding
+from heylook_llm.models.registry import load_embedding_model_and_processor
 from .base import InvalidGenerationRequest
 from .common.embedding import check_cancel
-from .common.gemma4_vision import bind_position_gather, trim_visual_padding
 
 
 def load(provider):
@@ -18,63 +18,16 @@ def load(provider):
         _executor_pool.release(executor)
 
 
-def _load_embedding_gemma2_tf5(model_path: str):
-    """Instantiate ``EmbeddingGemma2Processor`` under transformers >= 5.0 without global patches.
-
-    Upstream ``mlx_vlm``'s ``EmbeddingGemma2Processor`` implements transformers 4.x's
-    ``_get_arguments_from_pretrained`` hook, which transformers 5.x's ``ProcessorMixin.from_pretrained``
-    replaced with ``_resolve_subprocessors`` (failing on custom ``EmbeddingGemma2ImageProcessor``).
-    Stands down automatically once upstream ``EmbeddingGemma2Processor`` defines ``from_pretrained``
-    or ``_resolve_subprocessors`` directly.
-    """
-    from transformers.processing_utils import ProcessorMixin
-    from .common import mlx_vlm_adapter
-
-    load_vlm = mlx_vlm_adapter.load_model_and_processor
-    EmbeddingGemma2Processor = mlx_vlm_adapter.embedding_gemma2_processor_class()
-    get_model_path = mlx_vlm_adapter.get_model_path
-    load_weights = mlx_vlm_adapter.load_weights_only
-
-    if (
-        not hasattr(ProcessorMixin, "_resolve_subprocessors")
-        or "from_pretrained" in EmbeddingGemma2Processor.__dict__
-        or "_resolve_subprocessors" in EmbeddingGemma2Processor.__dict__
-    ):
-        return load_vlm(model_path)
-
-    resolved_path = get_model_path(model_path)
-    model = load_weights(resolved_path, False)
-    proc_dict, _ = EmbeddingGemma2Processor.get_processor_dict(resolved_path)
-    subprocs = EmbeddingGemma2Processor._get_arguments_from_pretrained(
-        resolved_path, processor_dict=proc_dict
-    )
-    init_kw = {
-        k: proc_dict[k]
-        for k in ("image_seq_length", "audio_seq_length", "audio_ms_per_token", "chat_template")
-        if k in proc_dict
-    }
-    if len(subprocs) >= 3:
-        init_kw.setdefault("chat_template", getattr(subprocs[2], "chat_template", None))
-    processor = EmbeddingGemma2Processor(*subprocs, **init_kw)
-    if hasattr(model, "attach_processor"):
-        model.attach_processor(processor)
-    return model, processor
-
-
 def _load(provider):
     import mlx.core as mx
-    from .common import mlx_vlm_adapter
     from .common.mlx_stream import generation_stream
 
-    load_model = mlx_vlm_adapter.load_model_and_processor
     model_path = provider.config["model_path"]
     with mx.stream(generation_stream):
-        if read_json(Path(model_path) / "config.json").get("model_type") == EMBEDDING_GEMMA2["mlx"]:
-            provider.model, provider.processor = _load_embedding_gemma2_tf5(model_path)
-        else:
-            provider.model, provider.processor = load_model(model_path)
+        provider.model, provider.processor = load_embedding_model_and_processor(
+            Path(model_path)
+        )
         materialize_state(provider.model)
-    bind_position_gather(provider.model)
     provider.context_length = provider.embedding["max_input_tokens"]
 
 

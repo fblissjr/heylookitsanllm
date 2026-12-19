@@ -25,8 +25,7 @@ from ...models.registry import (
 )
 from ...tool_calling import infer_tool_parser_name
 from ..base import GenerationFailed
-from . import mlx_vlm_adapter, mlx_vlm_patches, vlm_engine
-from .gemma4_vision import bind_position_gather, bind_vision_pooler_fp32
+from . import vlm_engine
 from .generation_core import detokenizer_source
 from .prefix_snapshots import preload_configured_snapshot
 from .samplers import build as build_sampler
@@ -77,18 +76,6 @@ def apply_transformers_patches() -> None:
         pu.ProcessorMixin.check_argument_for_proper_class = _lenient_check
     except Exception as exc:
         _log.debug("transformers patch 2 (ProcessorMixin) skipped: %s", exc)
-
-
-def detect_diffusion(model: Any, model_id: str) -> bool:
-    """Whether ``model`` needs the diffusion denoising engine."""
-    try:
-        return mlx_vlm_adapter.is_diffusion_model(model)
-    except Exception:
-        logging.debug(
-            f"diffusion detection failed for {model_id}; assuming autoregressive",
-            exc_info=True,
-        )
-        return False
 
 
 def load_vlm_with_fallback(
@@ -181,20 +168,15 @@ def load_mlx_drafter(provider: Any):
         return None
     try:
         from . import dflash_runtime
-        from .gemma4_runtime import bind_gemma4_drafter
 
-        dflash_runtime.install_dflash2_compat()
         drafter, kind = _registry_load_drafter(str(Path(str(path)).expanduser()))
         _registry_validate_drafter(provider.model, drafter, kind)
-        bind_gemma4_drafter(drafter)
-        if kind == "mtp":
-            mlx_vlm_patches.bind_mtp_drafter(drafter)
-        elif kind == "dflash":
+        if kind == "dflash":
             if not dflash_runtime.dflash_b1_supported(provider.model, drafter):
                 raise ValueError(f"dflash drafter {name} is not supported by b1_runner")
             dflash_runtime.maybe_quantize_dflash_drafter(drafter)
             dflash_runtime.bind_dflash_target(provider.model, drafter, kind)
-        else:
+        elif kind != "mtp":
             raise ValueError(f"drafter kind {kind!r} is not supported by b1_runner")
     except Exception as exc:  # noqa: BLE001 - any failure means serve without it
         provider.drafter_skipped = f"drafter {name} not used: {exc}"
@@ -204,12 +186,8 @@ def load_mlx_drafter(provider: Any):
     return drafter, kind
 
 
-def load_mlx_model(
-    provider: Any,
-    *,
-    bind_pos_gather: Callable = bind_position_gather,
-) -> None:
-    """Load MLX model, bind runtimes/templates/caches/drafters, and compile strategies."""
+def load_mlx_model(provider: Any) -> None:
+    """Load MLX model, bind templates/caches/drafters, and compile strategies."""
     apply_transformers_patches()
     if provider.embedding:
         from ..mlx_embeddings import load
@@ -221,18 +199,13 @@ def load_mlx_model(
     backend, canon_mt = resolve_loader_backend(model_path)
     if backend == "native":
         logging.info(f"Loading model with heylook native ({canon_mt}) from: {model_path}")
+    elif backend == "mlx_lm":
+        logging.info(f"Loading model with optional mlx-lm ({canon_mt}) from: {model_path}")
     else:
-        logging.info(f"Loading model with mlx-vlm from: {model_path}")
+        logging.info(f"Loading model from: {model_path} (backend={backend}, model_type={canon_mt})")
 
     try:
         provider.model, provider.processor = provider._load_vlm_with_fallback(model_path)
-        from .gemma4_runtime import bind_gemma4_runtime
-        from .qwen3_5_runtime import bind_qwen3_5_runtime
-
-        bind_pos_gather(provider.model)
-        bind_vision_pooler_fp32(provider.model)
-        bind_gemma4_runtime(provider.model)
-        bind_qwen3_5_runtime(provider.model)
 
         from .stop_tokens import extend_eos_from_generation_config, resolve_stop_tokens
 
@@ -308,28 +281,17 @@ def load_mlx_model(
 
             bind_zero_resample_fast_path(provider.processor)
 
-        provider.is_diffusion = provider._detect_diffusion()
-        if provider.is_diffusion:
-            logging.info(
-                "diffusion: %s is a masked-diffusion checkpoint "
-                "(canvas_length=%s) -- routing to the denoising engine, "
-                "not autoregressive generation",
-                provider.model_id,
-                getattr(provider.model.config, "canvas_length", "?"),
-            )
+        from .ple_guard import verify_qwen4_ple_constants
 
-        if not provider.is_diffusion:
-            from .ple_guard import verify_qwen4_ple_constants
+        verify_qwen4_ple_constants(provider.model)
+        provider._apc = vlm_engine.make_prefix_cache_store()
+        pipe_grp = getattr(provider, "_pipeline_group", None)
+        if pipe_grp is not None and int(pipe_grp.size()) > 1:
+            from .mlx_pipeline import install_rank0_apc_sync
 
-            verify_qwen4_ple_constants(provider.model)
-            provider._apc = vlm_engine.make_prefix_cache_store()
-            pipe_grp = getattr(provider, "_pipeline_group", None)
-            if pipe_grp is not None and int(pipe_grp.size()) > 1:
-                from .mlx_pipeline import install_rank0_apc_sync
-
-                install_rank0_apc_sync(provider._apc, group=pipe_grp)
-            provider._draft = provider._load_drafter()
-            provider._prefix_snapshot_report = preload_configured_snapshot(provider)
+            install_rank0_apc_sync(provider._apc, group=pipe_grp)
+        provider._draft = provider._load_drafter()
+        provider._prefix_snapshot_report = preload_configured_snapshot(provider)
 
         logging.info(f"Successfully loaded {'VLM' if provider.is_vlm else 'LLM'} model")
 
@@ -340,6 +302,7 @@ def load_mlx_model(
             ka.register_model()
             provider._keep_alive_registered = True
         ka.touch(provider._gen_gate)
+        provider._compile_strategies()
     except Exception as exc:
         pipe_grp = getattr(provider, "_pipeline_group", None)
         if pipe_grp is not None:
@@ -360,44 +323,6 @@ def load_mlx_model(
             provider._pipeline_group = None
         logging.error(f"Failed to load model: {exc}")
         raise
-
-    provider._compile_strategies()
-
-
-def warmup_diffusion(provider: Any, prompt_tokens: list) -> None:
-    """JIT-prime the denoising engine. Best-effort."""
-    stream_diffusion_generate = mlx_vlm_adapter.stream_diffusion_generate
-    vlm_generation_stream = mlx_vlm_adapter.diffusion_generation_stream()
-    vlm_wired_limit = mlx_vlm_adapter.diffusion_wired_limit
-
-    t0 = time.time()
-    try:
-        input_ids = mx.array([prompt_tokens])
-        stream = stream_diffusion_generate(
-            provider.model,
-            provider.processor,
-            provider.get_tokenizer(),
-            input_ids,
-            None,
-            None,
-            max_tokens=4,
-            skip_special_token_ids=[],
-            temperature=0.0,
-        )
-        try:
-            with vlm_wired_limit(provider.model, [vlm_generation_stream]):
-                for _ in stream:
-                    pass
-        finally:
-            stream.close()
-    except Exception:
-        logging.warning(
-            f"warmup: {provider.model_id} failed to prime the diffusion engine; "
-            f"first request will pay JIT compilation cost. Continuing without warmup.",
-            exc_info=True,
-        )
-        return
-    logging.info(f"warmup: {provider.model_id} primed (diffusion) in {(time.time() - t0) * 1000:.0f}ms")
 
 
 def warmup_mlx_provider(provider: Any, *, clear_cache_fn: Callable = mx.clear_cache) -> None:
@@ -422,10 +347,6 @@ def warmup_mlx_provider(provider: Any, *, clear_cache_fn: Callable = mx.clear_ca
         with provider.acquire_lease(op="warmup"):
             provider._gen_gate.acquire()
             try:
-                if provider.is_diffusion:
-                    provider._warmup_diffusion(prompt_tokens)
-                    return
-
                 t0 = time.time()
                 try:
                     ids = mx.array([prompt_tokens])

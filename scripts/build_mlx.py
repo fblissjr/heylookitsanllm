@@ -96,7 +96,7 @@ PYTHON_PRESETS: dict[str, dict[str, str]] = {
         "default_rev": "main",
     },
 }
-DEFAULT_PYTHON_PACKAGES: tuple[str, ...] = ("mlx-vlm",)
+DEFAULT_PYTHON_PACKAGES: tuple[str, ...] = ()
 
 _TTY = sys.stdout.isatty()
 

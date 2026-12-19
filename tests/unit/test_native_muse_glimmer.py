@@ -468,7 +468,6 @@ def test_stage1_engine_fixes(tmp_path):
     provider = MLXProvider("fake-upstream", {"model_path": str(tmp_path)}, verbose=False)
     provider.model = SimpleNamespace(language_model=fake_lm)
     provider.is_vlm = False
-    provider.is_diffusion = False
     provider._apc = None
     provider._strategies = {}
     obs = provider.describe_observed()

@@ -22,7 +22,7 @@ const signed = (n) => (n == null ? "–" : `${n < 0 ? "−" : "+"}${Math.abs(n).
 const fmtSec = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const fmtSpan = (r) => (r.start != null && r.end != null ? ` [${fmtSec(r.start)}–${fmtSec(r.end)}]` : "");
 const isAne = (m) => m?.engine?.runtime?.value === "coreai-ane" || m?.engine?.embedding?.compute === "ane";
-const isMlx = (m) => m?.engine?.runtime?.value === "mlx-vlm" || m?.provider === "mlx" || Boolean(m?.engine?.embedding?.video_windows);
+const isMlx = (m) => m?.engine?.runtime?.value === "mlx" || m?.engine?.runtime?.value === "mlx-vlm" || m?.provider === "mlx" || Boolean(m?.engine?.embedding?.video_windows);
 
 export default createApplet({
   async setup(ctx) {

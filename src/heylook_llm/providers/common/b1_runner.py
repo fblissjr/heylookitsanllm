@@ -15,10 +15,7 @@ from heylook_llm.models._primitives.caches import (
     min_rotating_window as _min_rotating_window,
     uniform_cache_offset as _uniform_cache_offset,
 )
-from heylook_llm.models._primitives.protocol import (
-    is_native_model,
-    model_runtime_capabilities,
-)
+from heylook_llm.models._primitives.protocol import model_runtime_capabilities
 
 from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecReport
 from .dflash_runtime import (
@@ -101,13 +98,8 @@ def _make_model_cache(lm: Any) -> list[Any]:
         return list(make_cache())
     layers = getattr(lm, "layers", None)
     if layers is not None:
-        if is_native_model(lm):
-            from heylook_llm.models._primitives.caches import KVCache
+        from heylook_llm.models._primitives.caches import KVCache
 
-            return [KVCache() for _ in range(len(layers))]
-        from . import mlx_vlm_adapter
-
-        KVCache = mlx_vlm_adapter.kv_cache_class()
         return [KVCache() for _ in range(len(layers))]
     raise ValueError("language_model exposes neither make_cache() nor layers")
 
@@ -246,37 +238,11 @@ def _buffer_rotating_size(draft_model: Any, draft_block_size: Optional[int]) -> 
 def _should_use_buffered_rotating(lm: Any, *, drafting: bool) -> bool:
     if drafting:
         return True
-    if model_runtime_capabilities(lm).prefers_buffered_rotating:
-        return True
-    if is_native_model(lm):
-        return False
-    from . import gemma4_vision as _gv
-
-    return (
-        _gv.mlx_sdpa_supports_window_size()
-        and getattr(
-            getattr(getattr(lm, "model", None), "_make_masks", None),
-            "__func__",
-            None,
-        )
-        is _gv.gemma4_make_masks
-    )
+    return bool(model_runtime_capabilities(lm).prefers_buffered_rotating)
 
 
 def _ensure_buffered_rotating_caches(prompt_cache: list[Any], buffer_size: int) -> None:
-    if all(callable(getattr(entry, "to_buffered_rotating", None)) for entry in prompt_cache if entry is not None):
-        ensure_buffered_rotating_caches(prompt_cache, buffer_size)
-        return
-    from . import mlx_vlm_adapter
-
-    _, UpRotating, UpBuffered, _, UpCacheList = mlx_vlm_adapter.cache_classes()
-    ensure_buffered_rotating_caches(
-        prompt_cache,
-        buffer_size,
-        upstream_rotating_cls=UpRotating,
-        upstream_buffered_cls=UpBuffered,
-        upstream_cache_list_cls=UpCacheList,
-    )
+    ensure_buffered_rotating_caches(prompt_cache, buffer_size)
 
 
 _SEQUENCE_ALIGNED_PROMPT_KWARGS = frozenset(

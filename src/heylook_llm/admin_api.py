@@ -670,11 +670,6 @@ async def export_prefix_snapshot(
             status_code=409,
             detail=f"Model '{model_id}' is not loaded; load it and run a prompt first",
         )
-    if getattr(provider, "is_diffusion", False):
-        raise HTTPException(
-            status_code=400,
-            detail="Prefix snapshots are not supported on diffusion checkpoints",
-        )
     from .busy_response import model_busy_response
     from .providers.base import GenerationFailed
     from .providers.common.generation_gate import ModelBusyError

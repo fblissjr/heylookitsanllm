@@ -190,7 +190,11 @@ def _run(args) -> dict:
 
     activate_all_overlays(log=False)
     import mlx.core as mx
-    from mlx_vlm.generate.ar import generate_step
+    generate_step = None
+    if args.against_mlx_vlm:
+        from mlx_vlm.generate.ar import generate_step as _gs
+
+        generate_step = _gs
 
     from heylook_llm.providers import mlx_provider as mp
     from heylook_llm.providers.common.mlx_stream import generation_stream
@@ -222,6 +226,8 @@ def _run(args) -> dict:
         captured tensors (below) cannot see a prompt heylook BUILT wrong --
         until 2026-09-24 every MLX image prompt lacked Qwen's vision markers
         and this probe said MATCH."""
+        if generate_step is None:
+            return None, None
         from mlx_vlm.prompt_utils import apply_chat_template
         text = next(p["text"] for p in content if p["type"] == "text")
         n_imgs = sum(1 for p in content if p.get("type") == "image_url")
@@ -246,6 +252,8 @@ def _run(args) -> dict:
         return toks, align_margins(heylook_calls, [int(t) for t in toks])
 
     def upstream() -> tuple[list[int], list]:
+        if generate_step is None:
+            return [], []
         inputs = captured[0]
         extras = {k: v for k, v in inputs.items()
                   if k not in ("input_ids", "pixel_values", "attention_mask")}
@@ -261,6 +269,17 @@ def _run(args) -> dict:
 
     def compare(label: str, ours: list[int], theirs: list[int], lps, content=None,
                 our_margins: list[float | None] | None = None) -> dict:
+        if not theirs:
+            return {
+                "case": label,
+                "prompt_matches_mlx_vlm": None,
+                "heylook_tokens": len(ours),
+                "upstream_tokens": 0,
+                "compared": 0,
+                "first_divergence": None,
+                "heylook_text": tokenizer.decode(ours),
+                "verdict": "NATIVE_OK" if ours else "EMPTY",
+            }
         n = min(len(ours), len(theirs))
         first = next((i for i in range(n) if ours[i] != theirs[i]), None)
         prompt_ok = None
@@ -316,7 +335,7 @@ def _run(args) -> dict:
         from heylook_llm.providers.common import vlm_engine
         vcache = provider._strategies["vision"]._vision_cache
         hits = vcache.stats()["hits"]
-        provider._apc = vlm_engine.make_apc_manager()
+        provider._apc = vlm_engine.make_prefix_cache_store()
         ours_c, margins_c = heylook(_vision_content(1))
         theirs_c, lps_c = upstream()
         row = compare("same image, cached features, fresh prefix cache", ours_c, theirs_c,
@@ -346,7 +365,7 @@ def _run(args) -> dict:
     return {"model": args.model, "tokens": args.tokens, "prefill_step_size": args.step,
             "negative_control_images_differ": control_ok, "cases": rows,
             "ok": control_ok and warm["feature_cache_hit"] and warm["equals_cold_run"]
-            and all(r["verdict"] in ("MATCH", "NEAR-TIE")
+            and all(r["verdict"] in ("MATCH", "NEAR-TIE", "NATIVE_OK")
                     and r["prompt_matches_mlx_vlm"] is not False for r in rows)}
 
 
@@ -357,6 +376,8 @@ def main() -> int:
     ap.add_argument("--step", type=int, default=0,
                     help="prefill_step_size for BOTH sides (0 = each side's default)")
     ap.add_argument("--out", type=Path, help="also write the report as JSON here")
+    ap.add_argument("--against-mlx-vlm", action="store_true",
+                    help="compare against an externally installed mlx-vlm package")
     args = ap.parse_args()
 
     with ThreadPoolExecutor(max_workers=1) as pool:

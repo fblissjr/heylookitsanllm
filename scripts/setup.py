@@ -646,12 +646,6 @@ def resolve_interactive_plan(
 
     # 2. Optional overlays / C++ builds / service (skip prompting for flags already set)
     if probe.is_apple_silicon:
-        if not plan.mlx_overlay and not plan.mlx_vlm_overlay:
-            plan.mlx_vlm_overlay = _prompt_yes_no(
-                "Track latest mlx-vlm main overlay? (fast, pure Python, no Xcode; PyPI mlx-vlm works without it)",
-                default=False,
-                input_fn=input_fn,
-            )
         if not plan.mlx_overlay:
             plan.mlx_overlay = _prompt_yes_no(
                 "Build compiled ml-explore/mlx C++/Metal overlay from source? (needs cmake + full Xcode + MetalToolchain; PyPI mlx works without it)",
@@ -1019,16 +1013,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # 4. Optional overlays & C++ builds (PEP 723 scripts run isolated; no --no-sync)
     if plan.mlx_overlay:
-        print(bold("\nBuilding MLX + mlx-vlm overlays"))
-        rc = _run_step(["uv", "run", "scripts/build_mlx.py"])
+        print(bold("\nBuilding MLX overlay"))
+        rc = _run_step(["uv", "run", "scripts/build_mlx.py", "--only", "mlx"])
         if rc != 0:
             print(red(f"scripts/build_mlx.py failed ({rc})."))
-            return rc
-    elif plan.mlx_vlm_overlay:
-        print(bold("\nSyncing pure-Python mlx-vlm overlay"))
-        rc = _run_step(["uv", "run", "scripts/build_mlx.py", "--only", "mlx-vlm"])
-        if rc != 0:
-            print(red(f"scripts/build_mlx.py --only mlx-vlm failed ({rc})."))
             return rc
 
     if plan.build_llama:

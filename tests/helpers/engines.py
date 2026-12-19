@@ -150,7 +150,7 @@ def classify(server: str, *, get_json=None) -> Coverage:
         runtime = ((row.get("engine") or {}).get("runtime") or {}).get("value")
         if runtime == "llama.cpp":
             cov.by_engine[mid] = "gguf"
-        elif runtime == "mlx-vlm":
+        elif runtime in ("mlx", "mlx-vlm"):
             cov.by_engine[mid] = "mlx-vision" if "vision" in caps else "mlx-text"
         elif runtime:
             cov.unclassified[mid] = f"engine.runtime {runtime!r} is no arm this harness knows"

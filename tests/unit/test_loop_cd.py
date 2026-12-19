@@ -200,7 +200,7 @@ class TestLoopContrastWiringAndGuards:
 
         provider = MLXProvider("plain-mlx", {"model_path": "/fake/plain"}, verbose=False)
         provider.is_vlm = False
-        provider.is_diffusion = False
+        provider.is_vlm = False
         provider.model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(loop=None)))
         provider.processor = object()
         provider._vendor_sampling = {}
@@ -223,7 +223,7 @@ class TestLoopContrastWiringAndGuards:
     def test_forward_loop_contrast_adaptive_alpha_and_post_coda_math(self):
         """Exercise real MLX forward_loop_contrast on a synthetic 3-pass looped model."""
         mx = pytest.importorskip("mlx.core")
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.loop_cd import forward_loop_contrast
 
         class _TinyLayer:
@@ -323,7 +323,7 @@ class TestLoopContrastWiringAndGuards:
         assert ids == frozenset({199998, 200004, 200006, 200010})
 
         mx = pytest.importorskip("mlx.core")
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.loop_cd import forward_loop_contrast
 
         class _DiffLM:

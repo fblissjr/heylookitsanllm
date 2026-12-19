@@ -241,8 +241,7 @@ class GenerationChunk:
 
     @classmethod
     def from_engine(cls, r: Any) -> "GenerationChunk":
-        """Duck-convert an engine chunk (an mlx-vlm diffusion chunk) --
-        absent attributes take the field defaults."""
+        """Duck-convert an engine chunk -- absent attributes take defaults."""
         return cls(
             text=getattr(r, "text", "") or "",
             token=getattr(r, "token", None),

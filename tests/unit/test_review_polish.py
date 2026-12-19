@@ -237,7 +237,7 @@ def test_pixel_budget_rejects_before_rgb_convert(monkeypatch):
 
 def test_prefix_cache_cow_sibling_reserve_accounting_and_rearm_compaction():
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
     def _kv(k, v, offset):

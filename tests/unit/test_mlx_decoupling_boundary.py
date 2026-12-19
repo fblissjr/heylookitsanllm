@@ -1,10 +1,8 @@
-"""Enforce the Wave 2 ``mlx_vlm`` import boundary via pure AST scanning.
+"""Enforce the zero-``mlx_vlm`` boundary via pure AST scanning.
 
-Generic Heylook runtime modules must route ``mlx_vlm`` calls through
-``providers/common/mlx_vlm_adapter.py`` (or owned helpers like ``mlx_stream.py``,
-``samplers.py``, ``audio_windows.py``, ``speculative_verify.py``). Only the
-adapter itself and explicitly scoped model-family / applet modules may directly
-import ``mlx_vlm``.
+All MLX model loading, processors, tool parsers, caches, speculative decoding,
+and embeddings run on native ``heylook_llm`` modules. Neither ``src/heylook_llm/``
+nor ``apps/steering-lab/src/`` nor ``pyproject.toml`` may depend on ``mlx_vlm``.
 
 This test is CPU-only (never imports ``mlx`` or ``mlx_vlm``).
 """
@@ -16,23 +14,11 @@ from pathlib import Path
 
 import pytest
 
-_SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "heylook_llm"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SRC_ROOT = _REPO_ROOT / "src" / "heylook_llm"
 
-# Exact set of modules permitted to import ``mlx_vlm`` directly.
-# Generic runtime files belong behind ``mlx_vlm_adapter.py``, not here.
-_ALLOWED_MLX_VLM_IMPORTERS = frozenset(
-    {
-        "providers/common/mlx_vlm_adapter.py",
-        # Model-family-specific monkeypatches & runtime kernels
-        "providers/common/gemma4_runtime.py",
-        "providers/common/gemma4_vision.py",
-        "providers/common/qwen3_5_runtime.py",
-        "providers/common/qwen4_moe_kernels.py",
-        "providers/common/dflash_runtime.py",
-        # Experimental / research applets with direct model-internals hooks
-        "providers/common/cartridge.py",
-    }
-)
+# Wave B3B completed the mlx-vlm exit: zero modules may import ``mlx_vlm``.
+_ALLOWED_MLX_VLM_IMPORTERS: frozenset[str] = frozenset()
 
 
 def _imports_mlx_vlm(path: Path) -> list[tuple[int, str]]:
@@ -61,8 +47,7 @@ def test_only_allowlisted_modules_import_mlx_vlm() -> None:
 
     unexpected = sorted(set(actual) - _ALLOWED_MLX_VLM_IMPORTERS)
     assert not unexpected, (
-        "Direct mlx_vlm imports found outside the Wave 2 adapter boundary "
-        "(route through providers/common/mlx_vlm_adapter.py instead): "
+        "Direct mlx_vlm imports are forbidden after Wave B3B: "
         + ", ".join(
             f"{rel} (lines {[ln for ln, _ in actual[rel]]})" for rel in unexpected
         )
@@ -139,8 +124,27 @@ def test_scripts_do_not_import_mlx_vlm_generate_common() -> None:
     )
 
 
-_STEERING_LAB_SRC = Path(__file__).resolve().parents[2] / "apps" / "steering-lab" / "src"
-_ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS = frozenset({"steering_lab/runtime.py"})
+_STEERING_LAB_SRC = _REPO_ROOT / "apps" / "steering-lab" / "src"
+_ALLOWED_STEERING_LAB_MLX_VLM_IMPORTERS: frozenset[str] = frozenset()
+
+
+@pytest.mark.unit
+def test_pyproject_excludes_mlx_vlm() -> None:
+    """``pyproject.toml`` must not declare ``mlx-vlm`` as a dependency."""
+    import tomllib
+
+    data = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = list(data.get("project", {}).get("dependencies", []))
+    opt = data.get("project", {}).get("optional-dependencies", {})
+    for group_deps in opt.values():
+        deps.extend(group_deps)
+    bad = [
+        d for d in deps
+        if d.lower().startswith(("mlx-vlm", "mlx_vlm"))
+        or d.lower().split(";")[0].split("[")[0].split(">")[0].split("=")[0].split("<")[0].strip()
+        in ("mlx-vlm", "mlx_vlm")
+    ]
+    assert not bad, f"mlx-vlm must not appear in pyproject.toml dependencies: {bad}"
 
 
 @pytest.mark.unit

@@ -418,6 +418,6 @@ class TestPurePythonOverlays:
         try:
             build = mlx_describe._engine_build()
             assert "mlx@27105c17 (#4890) (canonical)" in build
-            assert "mlx-vlm@0.8.0+11223344 (override)" in build
+            assert mlx_overlay._ACTIVE_DECISIONS.get("mlx-vlm") is d
         finally:
             mlx_describe._engine_build.cache_clear()

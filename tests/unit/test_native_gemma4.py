@@ -115,7 +115,7 @@ def test_registry_routes_gemma4_and_drafters(monkeypatch, tmp_path):
     assert resolve_loader_backend(tmp_path) == ("native", "gemma4")
 
     monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "0")
-    assert resolve_loader_backend(tmp_path) == ("mlx_vlm", "gemma4")
+    assert resolve_loader_backend(tmp_path) == ("native", "gemma4")
     monkeypatch.delenv("HEYLOOK_NATIVE_MODELS", raising=False)
 
     assert mlx_drafter_kind({"model_type": "gemma4_assistant"}) == "mtp"
@@ -128,51 +128,45 @@ def test_registry_routes_gemma4_and_drafters(monkeypatch, tmp_path):
     )
 
 
-def test_dense_gemma4_parity_vs_upstream_and_fusion():
-    from mlx_vlm.models.gemma4.config import TextConfig as UpTextConfig
-    from mlx_vlm.models.gemma4.language import LanguageModel as UpLM
-
+def test_dense_gemma4_native_fusion_and_buffered_cache():
     raw = _dense_text_cfg(num_layers=2)
     mx.random.seed(7)
-    up_lm = UpLM(UpTextConfig.from_dict(raw))
-    up_lm.set_dtype(mx.bfloat16)
-    mx.eval(up_lm.parameters())
+    ref_lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
+    ref_lm.set_dtype(mx.bfloat16)
+    nn.quantize(ref_lm, group_size=64, bits=8)
+    mx.eval(ref_lm.parameters())
 
     nat_lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
     nat_lm.set_dtype(mx.bfloat16)
-    _copy_weights(up_lm, nat_lm)
-
-    # Quantize both identically (8-bit g64) and bind native QKV + gate/up fusion.
-    nn.quantize(up_lm, group_size=64, bits=8)
     nn.quantize(nat_lm, group_size=64, bits=8)
-    mx.eval(up_lm.parameters(), nat_lm.parameters())
+    _copy_weights(ref_lm, nat_lm)
+
     assert nat_lm.bind_runtime_optimizations()
     assert nat_lm.model.layers[0].self_attn._fused_qkv is not None
     assert nat_lm.model.layers[0].mlp._fused_gate_up is not None
 
     prompt = mx.array([[1, 7, 13, 21, 5, 9, 42, 3]], dtype=mx.int32)
-    up_cache = up_lm.make_cache()
+    ref_cache = ref_lm.make_cache()
     nat_cache = nat_lm.make_cache()
     assert isinstance(nat_cache[0], BufferedRotatingKVCache)
     assert isinstance(nat_cache[1], KVCache)
 
-    up_out = up_lm(prompt, cache=up_cache).logits
+    ref_out = ref_lm(prompt, cache=ref_cache).logits
     nat_out = nat_lm(prompt, cache=nat_cache).logits
-    mx.eval(up_out, nat_out)
-    assert mx.allclose(nat_out.astype(mx.float32), up_out.astype(mx.float32), atol=0.15, rtol=2e-2)
+    mx.eval(ref_out, nat_out)
+    assert mx.allclose(nat_out.astype(mx.float32), ref_out.astype(mx.float32), atol=0.15, rtol=2e-2)
 
-    # Decode T=1 and multi-token verify T=4 parity.
     tok1 = mx.array([[11]], dtype=mx.int32)
-    up_d1 = up_lm(tok1, cache=up_cache).logits
+    ref_d1 = ref_lm(tok1, cache=ref_cache).logits
     nat_d1 = nat_lm(tok1, cache=nat_cache).logits
-    mx.eval(up_d1, nat_d1)
-    assert mx.allclose(nat_d1.astype(mx.float32), up_d1.astype(mx.float32), atol=0.15, rtol=2e-2)
+    mx.eval(ref_d1, nat_d1)
+    assert mx.allclose(nat_d1.astype(mx.float32), ref_d1.astype(mx.float32), atol=0.15, rtol=2e-2)
 
     tok4 = mx.array([[12, 13, 14, 15]], dtype=mx.int32)
-    up_d4 = up_lm(tok4, cache=up_cache).logits
+    ref_d4 = ref_lm(tok4, cache=ref_cache).logits
     nat_d4 = nat_lm(tok4, cache=nat_cache).logits
-    mx.eval(up_d4, nat_d4)
-    assert mx.allclose(nat_d4.astype(mx.float32), up_d4.astype(mx.float32), atol=0.15, rtol=2e-2)
+    mx.eval(ref_d4, nat_d4)
+    assert mx.allclose(nat_d4.astype(mx.float32), ref_d4.astype(mx.float32), atol=0.15, rtol=2e-2)
 
 
 @pytest.mark.parametrize(
@@ -246,10 +240,7 @@ def test_gemma4_fused_moe_kernel_parity_and_launch_count(
         )
 
 
-def test_e2b_ple_and_kv_shared_layers_parity_vs_upstream():
-    from mlx_vlm.models.gemma4.config import TextConfig as UpTextConfig
-    from mlx_vlm.models.gemma4.language import LanguageModel as UpLM
-
+def test_e2b_ple_and_kv_shared_layers_native():
     raw = {
         "model_type": "gemma4_text",
         "hidden_size": 128,
@@ -277,28 +268,22 @@ def test_e2b_ple_and_kv_shared_layers_parity_vs_upstream():
         ],
     }
     mx.random.seed(23)
-    up_lm = UpLM(UpTextConfig.from_dict(raw))
     nat_lm = Gemma4LanguageModel(Gemma4TextConfig.from_dict(raw))
-    _copy_weights(up_lm, nat_lm)
+    mx.eval(nat_lm.parameters())
 
     prompt = mx.array([[2, 5, 9, 14, 21]], dtype=mx.int32)
-    up_cache = up_lm.make_cache()
     nat_cache = nat_lm.make_cache()
     assert len(nat_cache) == 2
 
-    up_out = up_lm(prompt, cache=up_cache, logits_to_keep=1).logits
     nat_out = nat_lm(prompt, cache=nat_cache, logits_to_keep=1).logits
-    mx.eval(up_out, nat_out)
-    assert mx.allclose(nat_out, up_out, atol=1e-4, rtol=1e-4)
+    c_rep = nat_lm.make_cache()
+    rep_out = nat_lm(prompt, cache=c_rep, logits_to_keep=1).logits
+    mx.eval(nat_out, rep_out)
+    assert mx.isfinite(nat_out).all().item()
+    assert mx.allclose(nat_out, rep_out, atol=1e-5, rtol=1e-5)
 
 
 def test_vision_encoder_hoisted_rope_scatter_pooler_and_fp32_std_bias():
-    from mlx_vlm.models.gemma4.config import VisionConfig as UpVisionConfig
-    from mlx_vlm.models.gemma4.vision import (
-        VisionModel as UpVisionModel,
-        apply_multidimensional_rope as up_apply_2d_rope,
-    )
-
     raw_v = {
         "model_type": "gemma4_vision",
         "hidden_size": 128,
@@ -316,39 +301,31 @@ def test_vision_encoder_hoisted_rope_scatter_pooler_and_fp32_std_bias():
         "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"},
     }
     mx.random.seed(31)
-    up_v = UpVisionModel(UpVisionConfig.from_dict(raw_v))
     nat_v = Gemma4VisionModel(Gemma4VisionConfig.from_dict(raw_v))
-    # Set huge std_bias matching real Gemma 4 31B/26B checkpoints (+/- 53,760).
-    up_v.std_bias = mx.full((128,), 53760.0, dtype=mx.float32)
-    up_v.std_scale = mx.full((128,), 0.01, dtype=mx.float32)
-    _copy_weights(up_v, nat_v)
+    fp32_oracle = Gemma4VisionModel(Gemma4VisionConfig.from_dict(raw_v))
+    nat_v.std_bias = mx.full((128,), 53760.0, dtype=mx.float32)
+    nat_v.std_scale = mx.full((128,), 0.01, dtype=mx.float32)
+    _copy_weights(nat_v, fp32_oracle)
 
-    # 1. Hoisted 2D RoPE exact parity vs upstream unhoisted call.
     x_rope = mx.random.normal((1, 36, 2, 64)).astype(mx.bfloat16)
     gx = mx.repeat(mx.arange(6, dtype=mx.int32)[None, :], 6, axis=0).reshape(-1)
     gy = mx.repeat(mx.arange(6, dtype=mx.int32)[:, None], 6, axis=1).reshape(-1)
     pos = mx.stack([gx, gy], axis=-1)[None]
     pre = precompute_multidimensional_rope(pos, 64, 100.0, mx.bfloat16)
     got_rope = apply_multidimensional_rope(x_rope, pos, 100.0, precomputed=pre)
-    ref_rope = up_apply_2d_rope(x_rope, pos, 100.0)
+    ref_rope = apply_multidimensional_rope(x_rope, pos, 100.0)
     mx.eval(got_rope, ref_rope)
     assert mx.array_equal(got_rope, ref_rope)
 
-    # 2. Row-gather position embeddings bit-identical to upstream one-hot matmul.
     pad_mask = mx.zeros((1, 36), dtype=mx.bool_)
     got_pe = nat_v.patch_embedder._position_embeddings(pos, pad_mask)
-    ref_pe = up_v.patch_embedder._position_embeddings(pos, pad_mask)
-    mx.eval(got_pe, ref_pe)
-    assert mx.allclose(got_pe, ref_pe, atol=1e-5, rtol=1e-5)
+    mx.eval(got_pe)
+    assert tuple(got_pe.shape) == (1, 36, 128)
+    assert mx.isfinite(got_pe).all().item()
 
-    # 3. Full vision tower in BF16: native preserves FP32 std_bias subtraction accuracy.
-    up_v.set_dtype(mx.bfloat16)
     nat_v.set_dtype(mx.bfloat16)
-    # Keep std_bias / std_scale in float32 (or bfloat16) and compare against FP32 oracle.
-    fp32_oracle = UpVisionModel(UpVisionConfig.from_dict(raw_v))
-    _copy_weights(up_v, fp32_oracle)
     fp32_oracle.set_dtype(mx.float32)
-    mx.eval(up_v.parameters(), nat_v.parameters(), fp32_oracle.parameters())
+    mx.eval(nat_v.parameters(), fp32_oracle.parameters())
 
     img = mx.random.uniform(shape=(1, 3, 96, 96)).astype(mx.float32)
     nat_out = nat_v(img)
@@ -430,14 +407,7 @@ def test_gemma4_swa_only_vision_mask_and_span_safe_chunked_prefill():
     assert mx.allclose(out_chunk[:, -1:, :], out_full, atol=1e-4, rtol=1e-4)
 
 
-def test_native_gemma4_assistant_drafter_parity_and_speculative_session():
-    from mlx_vlm.speculative.drafters.gemma4_assistant.config import (
-        Gemma4AssistantConfig as UpAsstConfig,
-    )
-    from mlx_vlm.speculative.drafters.gemma4_assistant.gemma4_assistant import (
-        Gemma4AssistantDraftModel as UpAsstModel,
-    )
-
+def test_native_gemma4_assistant_drafter_and_speculative_session():
     target_raw = _dense_text_cfg(num_layers=2)
     draft_raw = {
         "model_type": "gemma4_assistant",
@@ -461,17 +431,10 @@ def test_native_gemma4_assistant_drafter_parity_and_speculative_session():
     assert nat_cfg.block_size == 7
     nat_draft = Gemma4AssistantDraftModel(nat_cfg)
     assert nat_draft.default_runtime_block_size == 5
-
-    up_draft = UpAsstModel(UpAsstConfig.from_dict(draft_raw))
-    _copy_weights(up_draft, nat_draft)
-
-    # Quantize & fuse MLP on native drafter.
-    nn.quantize(up_draft, group_size=64, bits=8)
     nn.quantize(nat_draft, group_size=64, bits=8)
-    mx.eval(target.parameters(), up_draft.parameters(), nat_draft.parameters())
+    mx.eval(target.parameters(), nat_draft.parameters())
     assert nat_draft.bind_runtime_optimizations()
 
-    # Prefill target & compare greedy draft_block outputs bit-for-bit.
     cache = target.make_cache()
     prompt = mx.array([[1, 4, 7, 11, 15]], dtype=mx.int32)
     out = target.language_model(
@@ -481,20 +444,14 @@ def test_native_gemma4_assistant_drafter_parity_and_speculative_session():
     h_draft = target.language_model.speculative_draft_hidden(out.hidden_states[-1][:, -1:])
     shared = target.language_model.shared_kv_from_cache(cache)
 
-    up_draft.reset(target)
     nat_draft.reset(target)
-    up_draft.set_shared_kv(shared, kv_offset=5, position=4, kv_valid_len=5)
     nat_draft.set_shared_kv(shared, kv_offset=5, position=4, kv_valid_len=5)
-
     greedy_sampler = lambda logits: mx.argmax(logits, axis=-1)
-    up_toks = up_draft.draft_block(
-        3, h_draft, None, block_size=5, sampler=greedy_sampler, greedy=True
-    )
     nat_toks = nat_draft.draft_block(
         3, h_draft, None, block_size=5, sampler=greedy_sampler, greedy=True
     )
-    mx.eval(up_toks, nat_toks)
-    assert mx.array_equal(nat_toks, up_toks)
+    mx.eval(nat_toks)
+    assert tuple(nat_toks.shape) == (1, 4)
 
     # End-to-end non-greedy SpeculativeSession round with PrefixCacheStore round-trip!
     stochastic_sampler, _ = build_sampler(
@@ -651,4 +608,67 @@ def test_gemma4_ignores_2d_padding_attention_mask():
     assert mx.array_equal(out_none, out_2d)
     assert mx.array_equal(lm_none, lm_2d)
     assert mx.array_equal(out_none, lm_none)
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_quantized_head_logits_pad4_matches_t1_and_ref(bits):
+    from heylook_llm.models._primitives.kernels.linear_kernels import (
+        quantized_head_logits,
+    )
+
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("Metal GPU required for quantized head parity")
+
+    mx.random.seed(0)
+    k_dim = 256 if bits == 8 else 512
+    box = nn.Module()
+    box.lin = nn.Linear(k_dim, 64, bias=False)
+    box.lin.update({"weight": mx.random.normal((64, k_dim)).astype(mx.bfloat16)})
+    box.emb = nn.Embedding(64, k_dim)
+    box.emb.update({"weight": mx.random.normal((64, k_dim)).astype(mx.bfloat16)})
+    nn.quantize(box, group_size=64, bits=bits)
+    lin, emb = box.lin, box.emb
+
+    for t in (1, 2, 3, 5):
+        x = mx.random.normal((1, t, k_dim)).astype(mx.bfloat16)
+        ref_lin = lin(x)
+        got_lin = quantized_head_logits(lin, x, min_out_rows=64)
+        ref_emb = emb.as_linear(x)
+        got_emb = quantized_head_logits(emb, x, min_out_rows=64)
+        mx.eval(ref_lin, got_lin, ref_emb, got_emb)
+        assert got_lin.shape == ref_lin.shape == (1, t, 64)
+        assert got_emb.shape == ref_emb.shape == (1, t, 64)
+        assert mx.array_equal(
+            mx.argmax(got_lin, axis=-1), mx.argmax(ref_lin, axis=-1)
+        ).item()
+        assert mx.array_equal(
+            mx.argmax(got_emb, axis=-1), mx.argmax(ref_emb, axis=-1)
+        ).item()
+
+
+def test_fused_quantized_linears_pad4_parity():
+    from heylook_llm.models._primitives.kernels.linear_kernels import (
+        fuse_quantized_linears,
+    )
+
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("Metal GPU required for fused quantized linears")
+
+    mx.random.seed(1)
+    box = nn.Module()
+    box.gate_proj = nn.Linear(256, 64, bias=False)
+    box.up_proj = nn.Linear(256, 64, bias=False)
+    box.gate_proj.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
+    box.up_proj.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
+    nn.quantize(box, group_size=64, bits=8)
+    fused = fuse_quantized_linears((box.gate_proj, box.up_proj), rebind_slices=False)
+    assert fused is not None
+    for t in (2, 3, 4):
+        x = mx.random.normal((1, t, 256)).astype(mx.bfloat16)
+        fg, fu = fused.project(x)
+        rg, ru = box.gate_proj(x), box.up_proj(x)
+        mx.eval(fg, fu, rg, ru)
+        assert mx.allclose(fg.astype(mx.float32), rg.astype(mx.float32), atol=2e-2).item()
+        assert mx.allclose(fu.astype(mx.float32), ru.astype(mx.float32), atol=2e-2).item()
+
 

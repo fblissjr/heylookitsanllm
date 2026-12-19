@@ -157,7 +157,7 @@ def test_dflash_session_seeded_draft_and_penalty_walk(monkeypatch):
     with seeded RequestRNG repeatability and gen_history=None penalty safety."""
     from types import SimpleNamespace
     import mlx.core as mx
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.providers.common import dflash_runtime, samplers
 
     fixed_draft_logits = mx.array(
@@ -323,3 +323,161 @@ def test_block_verify_dense_and_sparse_match_target_distribution_and_beat_leviat
     mean_lev = lev_acc_total / m
     assert mean_dense > mean_lev + 0.03
     assert abs(mean_dense - mean_sparse) < 0.06
+
+
+@pytest.mark.unit
+def test_leviathan_rejection_sampling_and_non_greedy_walk():
+    import mlx.core as mx
+    from heylook_llm.providers.common import samplers, speculative_verify
+
+    mx.random.seed(123)
+    greedy_s, _ = samplers.build({"temperature": 0.0, "top_p": 1.0, "top_k": 0})
+    assert getattr(greedy_s, "_heylook_greedy", None) is True
+    assert not hasattr(greedy_s, "_heylook_spec_probs")
+
+    sampler, _ = samplers.build(
+        {"temperature": 1.0, "top_p": 0.9, "top_k": 5, "min_p": 0.0}
+    )
+    assert getattr(sampler, "_heylook_greedy", None) is False
+    spec_probs = getattr(sampler, "_heylook_spec_probs", None)
+    assert callable(spec_probs)
+
+    target_logits = mx.array(
+        [
+            [2.4, 2.0, 1.4, 0.8, 0.2, -0.5, -1.2, -2.0],
+            [1.5, 2.1, 1.2, 0.4, -0.1, -0.8, -1.5, -2.5],
+            [0.9, 1.8, 2.0, 1.1, 0.3, -0.4, -1.0, -2.0],
+            [2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -2.0],
+        ],
+        dtype=mx.float32,
+    )
+    draft_logits = mx.array(
+        [
+            [2.1, 2.2, 1.3, 0.7, 0.1, -0.6, -1.1, -2.1],
+            [1.3, 2.0, 1.4, 0.5, 0.0, -0.7, -1.4, -2.4],
+            [1.0, 1.6, 1.9, 1.2, 0.2, -0.3, -1.1, -2.2],
+        ],
+        dtype=mx.float32,
+    )
+    lp_t = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
+    p_true, _ = spec_probs(lp_t, already_logprobs=True)
+    q_true, q_scaled = spec_probs(draft_logits, already_logprobs=False)
+    mx.eval(p_true, q_true, q_scaled)
+    p0 = p_true[0].tolist()
+    expected_accept0 = sum(min(a, b) for a, b in zip(p0, q_true[0].tolist()))
+    independent_match0 = sum(a * b for a, b in zip(p0, q_true[0].tolist()))
+    assert expected_accept0 > independent_match0 + 0.35
+
+    n_rounds = 4000
+    counts0 = [0] * 8
+    step0_accepts = 0
+    for _ in range(n_rounds):
+        drafts = mx.random.categorical(q_scaled)[None, :].astype(mx.int32)
+        mx.eval(drafts)
+        acc, toks = speculative_verify.verify_speculative_round(
+            target_logits,
+            drafts,
+            q_true,
+            sampler=sampler,
+            proxy_sampler=sampler,
+            greedy=False,
+            penalty_processors=[],
+            gen_history=[],
+            positioned=False,
+            use_block_verify=False,
+            budget=4,
+            base_position=0,
+        )
+        counts0[toks[0]] += 1
+        if acc >= 1:
+            step0_accepts += 1
+
+    empirical0 = [c / n_rounds for c in counts0]
+    assert max(abs(a - b) for a, b in zip(empirical0, p0)) < 0.03
+    assert abs((step0_accepts / n_rounds) - expected_accept0) < 0.035
+
+    sample_shapes = []
+
+    def non_greedy_no_spec(lp):
+        sample_shapes.append(tuple(lp.shape))
+        return mx.array([0] if len(sample_shapes) == 1 else [7])
+
+    non_greedy_no_spec._heylook_greedy = False
+    acc_fb, toks_fb = speculative_verify.verify_speculative_round(
+        target_logits,
+        mx.array([[0, 1, 2]]),
+        None,
+        sampler=non_greedy_no_spec,
+        proxy_sampler=non_greedy_no_spec,
+        greedy=False,
+        penalty_processors=[],
+        gen_history=[],
+        positioned=False,
+        use_block_verify=False,
+        budget=4,
+        base_position=0,
+    )
+    assert sample_shapes == [(1, 8), (1, 8)]
+    assert (acc_fb, toks_fb) == (1, [0, 7])
+
+
+@pytest.mark.unit
+def test_mtp_walk_applies_penalties_per_position_greedy_and_stochastic():
+    import mlx.core as mx
+    from heylook_llm.providers.common import samplers, speculative_verify
+
+    target_logits = mx.array(
+        [
+            [-5.0, 5.0, 4.2, -5.0, -5.0, -5.0],
+            [-5.0, -5.0, 5.0, 4.2, -5.0, -5.0],
+            [-5.0, -5.0, -5.0, 5.0, 4.2, -5.0],
+            [-5.0, -5.0, -5.0, -5.0, 5.0, 1.0],
+        ],
+        dtype=mx.float32,
+    )
+
+    sampler, procs = samplers.build(
+        {"temperature": 0.0, "presence_penalty": 2.0, "repetition_penalty": 1.5}
+    )
+    acc, toks = speculative_verify.verify_speculative_round(
+        target_logits,
+        mx.array([[2, 3, 0]], dtype=mx.int32),
+        None,
+        sampler=sampler,
+        proxy_sampler=sampler,
+        greedy=True,
+        penalty_processors=procs,
+        gen_history=[1],
+        positioned=False,
+        use_block_verify=False,
+        budget=8,
+        base_position=0,
+    )
+    assert (acc, toks) == (2, [2, 3, 4])
+
+    st_sampler, st_procs = samplers.build(
+        {"temperature": 0.05, "presence_penalty": 2.0, "repetition_penalty": 1.5}
+    )
+    q_probs = mx.array(
+        [
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=mx.float32,
+    )
+    acc_s, toks_s = speculative_verify.verify_speculative_round(
+        target_logits,
+        mx.array([[2, 3, 0]], dtype=mx.int32),
+        q_probs,
+        sampler=st_sampler,
+        proxy_sampler=st_sampler,
+        greedy=False,
+        penalty_processors=st_procs,
+        gen_history=[1],
+        positioned=False,
+        use_block_verify=False,
+        budget=8,
+        base_position=0,
+    )
+    assert (acc_s, toks_s) == (2, [2, 3, 4])

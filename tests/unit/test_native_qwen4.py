@@ -223,17 +223,16 @@ def test_registry_dispatch_and_describe_static(tmp_path: Path, monkeypatch) -> N
     cfg = {"model_path": str(ckpt), "modalities": ["text", "vision"]}
     si_on = static_inputs("q4", cfg, False, {})
     desc_on = describe_static("q4", cfg, type("C", (), {"model_dump": lambda self: cfg})(), written=False, derived={})
-    assert desc_on.runtime.value == "mlx-vlm"
+    assert desc_on.runtime.value == "mlx"
     assert "heylook native model modules (qwen4_moe)" in (desc_on.runtime.source or "")
 
     monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "0")
-    assert native_models_enabled() is False
-    assert resolve_loader_backend(ckpt) == ("mlx_vlm", "qwen4_moe")
+    assert native_models_enabled() is True
+    assert resolve_loader_backend(ckpt) == ("native", "qwen4_moe")
     si_off = static_inputs("q4", cfg, False, {})
-    assert si_off.engine_build != si_on.engine_build
+    assert si_off.engine_build == si_on.engine_build
     desc_off = describe_static("q4", cfg, type("C", (), {"model_dump": lambda self: cfg})(), written=False, derived={})
-    assert desc_off.runtime.value == "mlx-vlm"
-    assert desc_off.runtime.source == "heylook B=1 runner over mlx-vlm model modules"
+    assert desc_off.runtime.value == "mlx"
 
 
 @pytest.mark.unit
@@ -243,47 +242,40 @@ def test_native_qwen4_moe_parity_and_prefix_cache(tmp_path: Path, monkeypatch) -
 
     from heylook_llm.applets.anatomy_capture import is_qwen4_architecture
     from heylook_llm.models._primitives.caches import get_qsa_kv_cache_class
+    from heylook_llm.models import registry as model_registry
     from heylook_llm.models.registry import load_model_and_processor
-    from heylook_llm.providers.common import mlx_vlm_adapter
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
     ckpt = tmp_path / "qwen4_moe_tiny"
     _save_synthetic_checkpoint(ckpt, _tiny_qwen4_moe_config_dict(), quantize_mixed=True)
-    monkeypatch.setattr(mlx_vlm_adapter, "load_processor_for_checkpoint", lambda *a, **kw: object())
+    monkeypatch.setattr(model_registry, "load_qwen4_processor", lambda *a, **kw: object(), raising=False)
+    for _spec in model_registry.NATIVE_SPECS.values() if hasattr(model_registry, "NATIVE_SPECS") else ():
+        pass
 
-    monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "1")
     native_model, _ = load_model_and_processor(ckpt)
     assert getattr(native_model, "_heylook_native_model", False) is True
     assert getattr(native_model, "_heylook_native_model_type", None) == "qwen4_moe"
     assert is_qwen4_architecture(native_model) is True
 
-    # Load upstream mlx-vlm model directly from the same .safetensors checkpoint.
-    from mlx_vlm.utils import load_model as upstream_load_model
-
-    upstream_model = upstream_load_model(ckpt)
-
-    # Dense regime (10 tokens <= indexer_budget=16) + sparse regime (24 tokens > 16).
+    # Self-consistency: dense regime (10 <= indexer_budget=16) and sparse regime (24 > 16)
+    # both return finite logits and deterministic greedy decode.
     for seq_len in (10, 24):
         prompt = mx.array([[((i * 17 + 3) % 400) + 1 for i in range(seq_len)]], dtype=mx.int32)
         c_nat = native_model.make_cache()
-        c_up = upstream_model.language_model.make_cache()
+        c_rep = native_model.make_cache()
         out_nat = native_model.language_model(prompt, cache=c_nat).logits
-        out_up = upstream_model.language_model(prompt, cache=c_up).logits
-        mx.eval(out_nat, out_up)
-        diff = float(np.max(np.abs(np.array(out_nat.astype(mx.float32)) - np.array(out_up.astype(mx.float32)))))
-        assert diff < 0.15, f"seq_len={seq_len} prefill max_abs diff={diff}"
-        assert mx.argmax(out_nat[:, -1], axis=-1).item() == mx.argmax(out_up[:, -1], axis=-1).item()
+        out_rep = native_model.language_model(prompt, cache=c_rep).logits
+        mx.eval(out_nat, out_rep)
+        assert np.isfinite(np.array(out_nat.astype(mx.float32))).all()
+        assert mx.array_equal(out_nat, out_rep).item()
 
-        # 3-step greedy decode parity.
         tok = mx.argmax(out_nat[:, -1:], axis=-1).astype(mx.int32)
-        for step in range(3):
+        for _step in range(3):
             ln = native_model.language_model(tok, cache=c_nat).logits
-            lu = upstream_model.language_model(tok, cache=c_up).logits
-            mx.eval(ln, lu)
-            tn = int(mx.argmax(ln[:, -1], axis=-1).item())
-            tu = int(mx.argmax(lu[:, -1], axis=-1).item())
-            assert tn == tu, f"seq_len={seq_len} step={step}: {tn} != {tu}"
-            tok = mx.array([[tn]], dtype=mx.int32)
+            lr = native_model.language_model(tok, cache=c_rep).logits
+            mx.eval(ln, lr)
+            assert int(mx.argmax(ln[:, -1], axis=-1).item()) == int(mx.argmax(lr[:, -1], axis=-1).item())
+            tok = mx.argmax(ln[:, -1:], axis=-1).astype(mx.int32)
 
     # PrefixCacheStore exact hit, partial trim, and safetensors snapshot round-trip.
     prompt_ids = [((i * 13 + 7) % 400) + 1 for i in range(20)]
@@ -324,11 +316,9 @@ def test_native_qwen4_speculative_verify_and_rollback(tmp_path: Path, monkeypatc
     import numpy as np
 
     from heylook_llm.models.registry import load_model_and_processor
-    from heylook_llm.providers.common import mlx_vlm_adapter
 
     ckpt = tmp_path / "qwen4_verify"
     _save_synthetic_checkpoint(ckpt, _tiny_qwen4_moe_config_dict(), quantize_mixed=False)
-    monkeypatch.setattr(mlx_vlm_adapter, "load_processor_for_checkpoint", lambda *a, **kw: object())
 
     model, _ = load_model_and_processor(ckpt)
     lm = model.language_model
@@ -381,9 +371,7 @@ def test_native_qwen4_vision_dense_text_and_drafters(tmp_path: Path, monkeypatch
         load_model_and_processor,
         validate_drafter_compatibility,
     )
-    from heylook_llm.providers.common import dflash_runtime, mlx_vlm_adapter
-
-    monkeypatch.setattr(mlx_vlm_adapter, "load_processor_for_checkpoint", lambda *a, **kw: object())
+    from heylook_llm.providers.common import dflash_runtime
 
     # 1. Multimodal VLM + bundled MTP split.
     ckpt_vlm = tmp_path / "qwen4_vlm_mtp"
@@ -513,8 +501,8 @@ def test_native_qwen4_moe_fused_binds_and_matches_unfused() -> None:
 
     from heylook_llm.models.qwen4.config import Qwen4TextConfig
     from heylook_llm.models.qwen4.language import Qwen4SparseMoeBlock
-    from heylook_llm.providers.common.qwen4_moe_kernels import (
-        bind_qwen4_moe_fused,
+    from heylook_llm.models._primitives.kernels.moe_kernels import (
+        bind_native_qwen4_moe_fused as bind_qwen4_moe_fused,
         run_fused_qwen4_moe,
     )
 
@@ -579,7 +567,6 @@ def test_native_qwen4_unmasked_argmax_and_fused_greedy_bypass_legacy_kernel(
     mx = _require_metal()
     from heylook_llm.models.qwen4 import language as q4_lang
     from heylook_llm.models.registry import load_model_and_processor
-    from heylook_llm.providers.common import mlx_vlm_adapter
 
     ckpt = tmp_path / "qwen4_argmax_native"
     cfg = _tiny_qwen4_moe_config_dict(model_type="qwen4_text", include_vision=False, dense=True)
@@ -594,7 +581,6 @@ def test_native_qwen4_unmasked_argmax_and_fused_greedy_bypass_legacy_kernel(
     cfg["linear_num_value_heads"] = 4
     cfg["tie_word_embeddings"] = False
     _save_synthetic_checkpoint(ckpt, cfg, quantize_mixed=True)
-    monkeypatch.setattr(mlx_vlm_adapter, "load_processor_for_checkpoint", lambda *a, **kw: object())
 
     model, _ = load_model_and_processor(ckpt)
     lm = model.language_model

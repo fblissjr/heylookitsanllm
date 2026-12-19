@@ -2044,6 +2044,88 @@ def commit_speculative_round(
         model.rollback_speculative_cache(caches, state, accepted, block_size)
 
 
+def _clone_cache_entry(entry: Any) -> Any:
+    import copy
+
+    if entry is None:
+        return None
+    if isinstance(entry, CacheList):
+        cloned = CacheList(*(_clone_cache_entry(sub) for sub in entry.caches))
+        if hasattr(entry, "meta_state"):
+            cloned.meta_state = entry.meta_state
+        return cloned
+    if isinstance(entry, QSAKVCache):
+        cloned = QSAKVCache(
+            max_seq_len=entry.max_seq_len,
+            head_dim=entry.head_dim,
+            step=entry.step,
+        )
+        cloned.keys = mx.array(entry.keys) if entry.keys is not None else None
+        cloned.values = mx.array(entry.values) if entry.values is not None else None
+        cloned.offset = entry.offset
+        if getattr(entry, "index_keys", None) is not None:
+            cloned.index_keys = mx.array(entry.index_keys)
+        cloned.index_offset = getattr(entry, "index_offset", entry.offset)
+        return cloned
+    if isinstance(entry, BufferedRotatingKVCache):
+        cloned = BufferedRotatingKVCache(
+            max_size=entry.max_size,
+            keep=entry.keep,
+            buffer_size=getattr(entry, "buffer_size", 0),
+        )
+        cloned.keys = mx.array(entry.keys) if entry.keys is not None else None
+        cloned.values = mx.array(entry.values) if entry.values is not None else None
+        cloned.offset = entry.offset
+        cloned._idx = entry._idx
+        if hasattr(entry, "rotated"):
+            cloned.rotated = entry.rotated
+        return cloned
+    if isinstance(entry, RotatingKVCache):
+        cloned = RotatingKVCache(max_size=entry.max_size, keep=entry.keep)
+        cloned.keys = mx.array(entry.keys) if entry.keys is not None else None
+        cloned.values = mx.array(entry.values) if entry.values is not None else None
+        cloned.offset = entry.offset
+        cloned._idx = entry._idx
+        if hasattr(entry, "rotated"):
+            cloned.rotated = entry.rotated
+        return cloned
+    if isinstance(entry, KVCache):
+        cloned = KVCache()
+        cloned.keys = mx.array(entry.keys) if entry.keys is not None else None
+        cloned.values = mx.array(entry.values) if entry.values is not None else None
+        cloned.offset = entry.offset
+        return cloned
+    if isinstance(entry, QuantizedKVCache):
+        cloned = QuantizedKVCache(group_size=entry.group_size, bits=entry.bits)
+        cloned.keys = tree_map(mx.array, entry.keys) if entry.keys is not None else None
+        cloned.values = (
+            tree_map(mx.array, entry.values) if entry.values is not None else None
+        )
+        cloned.offset = entry.offset
+        return cloned
+    if isinstance(entry, ArraysCache):
+        cloned = ArraysCache(len(entry.cache))
+        cloned.cache = [mx.array(x) if x is not None else None for x in entry.cache]
+        if hasattr(entry, "offset"):
+            cloned.offset = entry.offset
+        if hasattr(entry, "left_padding"):
+            cloned.left_padding = entry.left_padding
+        return cloned
+    if hasattr(entry, "state") and hasattr(entry, "meta_state"):
+        cloned = copy.copy(entry)
+        cloned.state = tree_map(
+            lambda x: mx.array(x) if isinstance(x, mx.array) else x, entry.state
+        )
+        cloned.meta_state = entry.meta_state
+        return cloned
+    return copy.deepcopy(entry)
+
+
+def clone_prompt_cache(cache: Iterable[Any]) -> list[Any]:
+    """Deep-clone a per-layer prompt cache list for snapshot storage."""
+    return [_clone_cache_entry(entry) for entry in cache]
+
+
 __all__ = [
     "ArraysCache",
     "BufferedRotatingKVCache",
@@ -2058,6 +2140,7 @@ __all__ = [
     "abort_speculative_round",
     "cache_classes",
     "cache_kind_of",
+    "clone_prompt_cache",
     "commit_speculative_round",
     "create_attention_mask",
     "create_causal_mask",

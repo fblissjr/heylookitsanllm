@@ -299,7 +299,6 @@ def test_mlx_observed_key_parity_diffusion_cache_and_dropped_drafter(tmp_path: P
     prov = SimpleNamespace(
         model_id="diff-m",
         config=dict(cfg),
-        is_diffusion=True,
         is_vlm=False,
         model=SimpleNamespace(
             _pipeline_assignment=None,
@@ -319,12 +318,8 @@ def test_mlx_observed_key_parity_diffusion_cache_and_dropped_drafter(tmp_path: P
     for slot in ("settings", "cache", "speculative", "decoding"):
         assert set(getattr(static, slot)) == set(getattr(merged, slot)), f"slot {slot} drifted"
 
-    for key, fact in merged.cache.items():
-        assert fact.provenance == "not_applicable", (key, fact)
-        assert fact.value is None, (key, fact)
-
-    assert merged.decoding["runner"].value == "diffusion"
-    assert merged.decoding["continue_final_message"].provenance == "not_applicable"
+    assert merged.decoding["runner"].value == "b1_runner"
+    assert merged.decoding["continue_final_message"].value == "any_turn"
     assert merged.speculative["drafter"].value is None
     assert merged.speculative["drafter"].provenance == "observed"
     assert merged.speculative["type"].value is None

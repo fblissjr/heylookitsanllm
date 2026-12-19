@@ -112,7 +112,7 @@ test('activeDecodingSummary gates modifiers on capabilities and thinkingActive',
 
 test('engineSummary, renderEngine, and renderEngineCompact surface native backend, block size, and health warnings', () => {
   const engine = {
-    runtime: { value: 'mlx-vlm', provenance: 'observed', source: 'native pure-MLX' },
+    runtime: { value: 'mlx', provenance: 'observed', source: 'native pure-MLX' },
     context: { length: { value: 131072, provenance: 'derived', source: 'config.json' } },
     template: { origin: { value: 'tokenizer_config.json', provenance: 'derived', source: '' } },
     decoding: {
@@ -131,7 +131,7 @@ test('engineSummary, renderEngine, and renderEngineCompact surface native backen
   };
 
   const summary = engineSummary(engine);
-  assert.match(summary, /mlx-vlm \(native\)/);
+  assert.match(summary, /mlx \(native\)/);
   assert.match(summary, /spec decode on \(b=4, native\)/);
   assert.match(summary, /1 warning/);
 

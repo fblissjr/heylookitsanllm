@@ -222,7 +222,7 @@ test('buildPrefixSnapshotPanel hides on non-chat/diffusion/uncached MLX and fall
 
 test('renderEngine & renderEngineCompact surface thinking.budget and reuse_mode facts', () => {
   const engine = {
-    runtime: { value: 'mlx-vlm', provenance: 'runtime' },
+    runtime: { value: 'mlx', provenance: 'runtime' },
     context: { length: { value: 131072, provenance: 'model_files' } },
     cache: { reuse_mode: { value: 'cow_prefix', provenance: 'runtime' } },
     thinking: {

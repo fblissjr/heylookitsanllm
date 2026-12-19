@@ -66,17 +66,6 @@ GLOBAL_SAMPLER_FLOOR = {
 
 VENDOR_SAMPLING_KEYS = ('temperature', 'top_p', 'top_k')
 
-# The request fields DiffusionStrategy.generate reads: raw temperature and
-# max_tokens, plus the thinking switch and depth rendered into the prompt.
-# Canonical zero-MLX home so contract tests and mlx_describe can read it
-# without importing MLX.
-DIFFUSION_REQUEST_FIELDS = (
-    'temperature',
-    'max_tokens',
-    'enable_thinking',
-    'reasoning_effort',
-)
-
 
 # Model-config / request keys the cascade resolves. Providers whose config
 # class lacks a key simply never contribute it; unknown keys in the result

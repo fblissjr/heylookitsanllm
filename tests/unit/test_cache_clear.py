@@ -11,7 +11,7 @@ def test_clearing_the_cache_empties_prefix_cache_and_vision_features():
     mx = pytest.importorskip("mlx.core")
     if not mx.metal.is_available():
         pytest.skip("Metal device required")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.providers.common import vlm_engine
     from heylook_llm.providers.common.vision_feature_cache import VisionFeatureCache
     from heylook_llm.providers.mlx_provider import MLXProvider

@@ -281,32 +281,10 @@ def test_collect_mx_arrays_handles_cyclic_containers_and_nn_modules():
 
 
 @pytest.mark.unit
-def test_collect_runtime_bindings_reports_native_gdn_patches_and_env_toggle(monkeypatch):
-    import sys
-    import types
-
-    fake_q35_gd = types.ModuleType("mlx_vlm.models.qwen3_5.gated_delta")
-    fake_top_gd = types.ModuleType("mlx_vlm.models.gated_delta")
-
-    def _k1():
-        pass
-
-    def _k2():
-        pass
-
-    _k1._heylook_patch = "heylook#native-gated-delta"
-    _k2._heylook_patch = "heylook#native-gated-delta"
-    fake_q35_gd.gated_delta_kernel = _k1
-    fake_top_gd.gated_delta_kernel = _k2
-
-    monkeypatch.setitem(sys.modules, "mlx_vlm.models.qwen3_5.gated_delta", fake_q35_gd)
-    monkeypatch.setitem(sys.modules, "mlx_vlm.models.gated_delta", fake_top_gd)
+def test_collect_runtime_bindings_reports_native_gdn_env_toggle(monkeypatch):
     monkeypatch.setenv("HEYLOOK_NATIVE_GDN", "off")
-
     provider = SimpleNamespace(model=SimpleNamespace(), _draft=None, _apc=None, config={})
     b_off = _inproc.collect_runtime_bindings(provider)
-    assert "qwen3_5.gated_delta.gated_delta_kernel=heylook#native-gated-delta" in b_off["patches"]
-    assert "gated_delta.gated_delta_kernel=heylook#native-gated-delta" in b_off["patches"]
     assert b_off["root_stamps"]["runtime.native_gdn_enabled"] is False
 
     monkeypatch.setenv("HEYLOOK_NATIVE_GDN", "on")

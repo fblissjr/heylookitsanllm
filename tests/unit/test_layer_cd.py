@@ -304,7 +304,7 @@ class TestLayerContrastCapabilitiesAndGuards:
         provider.model = SimpleNamespace(language_model=_FakeLM(supports_capture=False))
         provider.processor = MagicMock()
         provider.is_vlm = False
-        provider.is_diffusion = False
+        provider.is_vlm = False
 
         req = ChatRequest(
             model="plain",
@@ -326,7 +326,7 @@ class TestLayerContrastRuntimeMLX:
 
     def test_standard_model_adaptive_alpha_plausibility_exempt_and_passthrough(self):
         mx = self._require_mlx()
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.layer_cd import forward_layer_contrast
 
         # Construct a synthetic model where final layer prefers token 0 & 1 closely
@@ -402,7 +402,7 @@ class TestLayerContrastRuntimeMLX:
 
     def test_qwen4_style_bypasses_batch_invariant_decode_and_restores_on_error(self):
         mx = self._require_mlx()
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.layer_cd import forward_layer_contrast
 
         events = []
@@ -459,7 +459,7 @@ class TestLayerContrastRuntimeMLX:
 
     def test_gemma4_style_tied_embed_and_softcap(self):
         mx = self._require_mlx()
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.layer_cd import _project_captured_hidden
 
         softcap = 30.0
@@ -494,7 +494,7 @@ class TestLayerContrastRuntimeMLX:
 
     def test_in_thinking_gating_bypasses_dola_during_cot_and_activates_after_close(self):
         mx = self._require_mlx()
-        from mlx_vlm.models.base import LanguageModelOutput
+        from heylook_llm.models._primitives.protocol import LanguageModelOutput
         from heylook_llm.providers.common.layer_cd import make_phase_session, wrap_language_model
 
         events = []

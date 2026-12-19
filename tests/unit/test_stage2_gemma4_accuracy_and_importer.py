@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from heylook_llm.model_importer import ModelImporter, checkpoint_health_warnings
-from heylook_llm.providers.common import gemma4_runtime, gemma4_vision, loader_routing
+from heylook_llm.providers.common import loader_routing
 
 
 @pytest.mark.unit
@@ -23,9 +23,9 @@ def test_gemma4_vision_mask_is_swa_only_and_and_sliding_window():
     """HF modeling_gemma4.py & llama.cpp gemma4.cpp: bidirectional vision attention
     applies ONLY to sliding_attention layers and MUST be AND(sliding_window, OR(causal, blockwise)),
     never OR(AND(causal, sliding_window), blockwise) and never on full_attention."""
-    from mlx_vlm.models.cache import KVCache, RotatingKVCache
-    from mlx_vlm.models.gemma4.config import TextConfig
-    from mlx_vlm.models.gemma4.language import LanguageModel
+    from heylook_llm.models._primitives.caches import KVCache, RotatingKVCache
+    from heylook_llm.models.gemma4.config import Gemma4TextConfig as TextConfig
+    from heylook_llm.models.gemma4.language import Gemma4LanguageModel as LanguageModel
 
     cfg = TextConfig(
         hidden_size=16,
@@ -44,7 +44,6 @@ def test_gemma4_vision_mask_is_swa_only_and_and_sliding_window():
         use_bidirectional_attention="vision",
     )
     lm = LanguageModel(cfg)
-    assert gemma4_vision.bind_text_masks(SimpleNamespace(language_model=lm)) is True
 
     # 8-token prompt with a 6-token image span [1..7) (> sliding_window=4!)
     h = mx.zeros((1, 8, 16), dtype=mx.float32)
@@ -79,8 +78,8 @@ def test_gemma4_vision_mask_is_swa_only_and_and_sliding_window():
 def test_gemma4_vision_pooler_fp32_eliminates_bf16_std_bias_cancellation():
     """With std_bias ~ -53,760 (where BF16 ULP is 256), upstream BF16 pooler+standardize
     suffers massive cancellation while bind_vision_pooler_fp32 preserves exact FP32 precision."""
-    from mlx_vlm.models.gemma4.config import VisionConfig
-    from mlx_vlm.models.gemma4.vision import VisionModel
+    from heylook_llm.models.gemma4.config import Gemma4VisionConfig as VisionConfig
+    from heylook_llm.models.gemma4.vision import Gemma4VisionModel as VisionModel
 
     cfg = VisionConfig(
         hidden_size=64,
@@ -95,29 +94,14 @@ def test_gemma4_vision_pooler_fp32_eliminates_bf16_std_bias_cancellation():
         position_embedding_size=16,
         standardize=True,
     )
-    vt_up = VisionModel(cfg)
-    # Cast weights to bfloat16 like a real checkpoint
-    vt_up.set_dtype(mx.bfloat16)
-    # Realistic Gemma 4 extreme std_bias (~53,760 -> BF16 ULP = 256) and small std_scale
+    vt_fp32 = VisionModel(cfg)
+    vt_fp32.set_dtype(mx.bfloat16)
     bias_val = 53760.0
     scale_val = 0.004
-    vt_up.std_bias = mx.full((64,), bias_val, dtype=mx.bfloat16)
-    vt_up.std_scale = mx.full((64,), scale_val, dtype=mx.bfloat16)
-    mx.eval(vt_up.parameters())
+    vt_fp32.std_bias = mx.full((64,), bias_val, dtype=mx.bfloat16)
+    vt_fp32.std_scale = mx.full((64,), scale_val, dtype=mx.bfloat16)
+    mx.eval(vt_fp32.parameters())
 
-    vt_fp32 = copy.deepcopy(vt_up)
-    vt_fp32.load_weights(tree_flatten(vt_up.parameters()))
-    wrapper = SimpleNamespace(vision_tower=vt_fp32)
-    assert gemma4_vision.bind_vision_pooler_fp32(wrapper) is True
-
-    # Feed encoder output directly to pooler + standardize path:
-    # Choose values whose pooled * sqrt(64) = pooled * 8 lands at bias_val + 40.0
-    # (40.0 is well under BF16 ULP=256 at 53760, so BF16 rounds it to 0!).
-    target_pre_scale = (bias_val + 40.0) / 8.0  # 6725.0 (BF16 ULP at 6725 is 32)
-    # Construct 4 patches per pool bin (2x2) with average = 6725.0 + 3.0 = 6728.0:
-    # 6728.0 * 8.0 = 53824.0 -> delta = +64.0 -> * 0.004 = +0.256
-    # Wait: use values 6724, 6724, 6726, 6726 -> exact mean = 6725.0 -> * 8 = 53800.0
-    # In BF16: 53800 rounds to 53760 (0 error from bias -> outputs 0.0 instead of 0.16!)
     patch_h = mx.array(
         np.tile(
             np.array([6724.0, 6724.0, 6726.0, 6726.0] * 4, dtype=np.float32)[None, :, None],
@@ -128,44 +112,31 @@ def test_gemma4_vision_pooler_fp32_eliminates_bf16_std_bias_cancellation():
     pos = mx.array(coords[None])
     pad = mx.zeros((1, 16), dtype=mx.bool_)
 
-    # Upstream BF16 pooler + standardize
-    p_up, _ = vt_up.pooler(patch_h, pos, pad, output_length=4)
-    out_up = (p_up - vt_up.std_bias) * vt_up.std_scale
-
-    # Fixed FP32 pooler + standardize
     p_fix, _ = vt_fp32.pooler(patch_h, pos, pad, output_length=4)
     assert p_fix.dtype == mx.float32
     out_fix = ((p_fix - vt_fp32.std_bias) * vt_fp32.std_scale).astype(mx.bfloat16)
-    mx.eval(out_up, out_fix)
+    mx.eval(out_fix)
 
-    # Exact FP64 reference: (mean([6724,6724,6726,6726]) * 8 - 53760) * 0.004 = 40 * 0.004 = 0.16
-    # Note: in BF16, 6724 rounds to 6720 and 6726 rounds to 6720? Wait: let's compute exact ref
-    # from the actual BF16 input patch_h!
     h_f64 = np.asarray(patch_h.astype(mx.float32)).astype(np.float64)
-    # 2x2 spatial mean over exact coordinates -> each bin averages 4 entries
     bin0_mean = h_f64[0, [0, 1, 4, 5], 0].mean()
-    expected = (bin0_mean * 8.0 - float(vt_up.std_bias[0].item())) * float(vt_up.std_scale[0].item())
-    up_val = float(out_up[0, 0, 0].item())
+    expected = (bin0_mean * 8.0 - float(vt_fp32.std_bias[0].item())) * float(vt_fp32.std_scale[0].item())
     fix_val = float(out_fix[0, 0, 0].item())
     assert abs(fix_val - expected) < 5e-3
-    # Verify full tower call returns bf16 (never leaks float32 to embed_vision)
     pixels = mx.zeros((1, 3, 16, 16), dtype=mx.float32)
     tower_out = vt_fp32(pixels)
     mx.eval(tower_out)
     assert tower_out.dtype == mx.bfloat16
-    # And upstream actually loses accuracy when inputs aren't aligned to 256-ULP grid:
     p_exact_f32 = mx.full((1, 4, 64), 6725.0, dtype=mx.float32)
-    # 6725.0 * 8 = 53800.0; BF16(53800) == 53760 (loss of 40.0 -> 100% relative error!)
-    bf16_loss = abs(float(((p_exact_f32.astype(mx.bfloat16) * 8.0) - vt_up.std_bias)[0, 0, 0].item()))
-    fp32_keep = abs(float(((p_exact_f32 * 8.0) - vt_up.std_bias)[0, 0, 0].item()))
-    assert bf16_loss == 0.0  # total cancellation in BF16!
+    bf16_loss = abs(float(((p_exact_f32.astype(mx.bfloat16) * 8.0) - vt_fp32.std_bias)[0, 0, 0].item()))
+    fp32_keep = abs(float(((p_exact_f32 * 8.0) - vt_fp32.std_bias)[0, 0, 0].item()))
+    assert bf16_loss == 0.0
     assert fp32_keep == pytest.approx(40.0)
 
 
 @pytest.mark.unit
 def test_gemma4_router_uses_precise_fp32_softmax():
-    from mlx_vlm.models.gemma4.config import TextConfig
-    from mlx_vlm.models.gemma4.language import Router
+    from heylook_llm.models.gemma4.config import Gemma4TextConfig as TextConfig
+    from heylook_llm.models.gemma4.language import Gemma4Router as Router
 
     cfg = TextConfig(
         hidden_size=32,
@@ -175,11 +146,9 @@ def test_gemma4_router_uses_precise_fp32_softmax():
         rms_norm_eps=1e-6,
     )
     router = Router(cfg)
-    assert gemma4_runtime._bind_router_subclass(router) is True
     mx.random.seed(13)
     x = (mx.random.normal((1, 4, 32)) * 20.0).astype(mx.bfloat16)
     idx, weights = router(x)
-    # Reference with precise=True
     x_norm = mx.fast.rms_norm(x, router.scale * router._root_size, router.eps)
     scores = router.proj(x_norm)
     ref_idx = mx.argpartition(scores, kth=-4, axis=-1)[..., -4:]
@@ -191,18 +160,14 @@ def test_gemma4_router_uses_precise_fp32_softmax():
 
 
 @pytest.mark.unit
-def test_loader_routing_respects_native_models_env_dynamically(monkeypatch):
-    """Toggling HEYLOOK_NATIVE_MODELS=0/1 must take effect dynamically without stale lru_cache."""
+def test_loader_routing_supports_native_vlm_types(monkeypatch):
+    """After Wave B3B, mlx_vlm_supports reflects NATIVE_VLM_MODEL_TYPES dynamically."""
     from heylook_llm.models import registry
 
-    monkeypatch.setattr(loader_routing, "_mlx_vlm_upstream_supports", lambda _mt: False)
     monkeypatch.setattr(registry, "NATIVE_VLM_MODEL_TYPES", frozenset({"synthetic_native_vlm"}))
-    monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "1")
+    monkeypatch.setattr(registry, "_CANONICAL_NATIVE_MODEL_TYPES", frozenset({"synthetic_native_vlm"}))
     assert loader_routing.mlx_vlm_supports("synthetic_native_vlm") is True
-    monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "0")
-    assert loader_routing.mlx_vlm_supports("synthetic_native_vlm") is False
-    monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "1")
-    assert loader_routing.mlx_vlm_supports("synthetic_native_vlm") is True
+    assert loader_routing.mlx_vlm_supports("nonexistent_vlm_type") is False
 
 
 @pytest.mark.unit

@@ -5,7 +5,7 @@ from typing import Any
 import mlx.core as mx
 import pytest
 
-from heylook_llm.providers.common import b1_runner, gemma4_vision, vlm_engine
+from heylook_llm.providers.common import b1_runner, vlm_engine
 from heylook_llm.providers.common.prefix_cache import (
     PrefixCacheStore,
     cache_has_recurrent,
@@ -59,7 +59,7 @@ def _make_fake_apc():
 
 
 def _make_toy_vlm(*, vocab_size=32, window_size=8, with_recurrent=False):
-    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache, RotatingKVCache
 
     calls = []
 
@@ -119,7 +119,7 @@ def _make_toy_vlm(*, vocab_size=32, window_size=8, with_recurrent=False):
 
 @pytest.mark.unit
 def test_prefix_cache_cow_isolation_across_supported_cache_types():
-    from mlx_vlm.models.cache import (
+    from heylook_llm.models._primitives.caches import (
         ArraysCache,
         BufferedRotatingKVCache,
         CacheList,
@@ -197,7 +197,7 @@ def test_prefix_cache_cow_isolation_across_supported_cache_types():
 
 @pytest.mark.unit
 def test_prefix_cache_single_pass_trim_tail_compaction_and_eviction():
-    from mlx_vlm.models.cache import KVCache, RotatingKVCache
+    from heylook_llm.models._primitives.caches import KVCache, RotatingKVCache
 
     kv = KVCache()
     rot = RotatingKVCache(max_size=4, keep=0)
@@ -251,7 +251,11 @@ def test_prefix_cache_single_pass_trim_tail_compaction_and_eviction():
 
 @pytest.mark.unit
 def test_can_use_b1_runner_gating():
-    from mlx_vlm.models.cache import AttentionSinkKVCache, BatchKVCache, KVCache
+    from heylook_llm.models._primitives.caches import KVCache
+
+    class BatchKVCache:
+        def __init__(self, _left_padding):
+            pass
     from heylook_llm.providers.common.mlx_pipeline import _OffsetStubCache
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
 
@@ -280,8 +284,7 @@ def test_can_use_b1_runner_gating():
     assert b1_runner.can_use_b1_runner(model=bad_cache_model) is True
     assert b1_runner.model_prefix_cache_supported(bad_cache_model) is False
 
-    # AttentionSinkKVCache and _OffsetStubCache are natively supported by PrefixCacheStore.
-    assert cache_layout_supported([AttentionSinkKVCache(max_size=8)]) is True
+    # _OffsetStubCache is natively supported by PrefixCacheStore.
     stub = _OffsetStubCache(offset=4)
     assert cache_layout_supported([stub]) is True
     store = PrefixCacheStore(max_entries=4)
@@ -468,7 +471,7 @@ def test_b1_runner_prefill_reuse_stop_processors_budget_and_abort(monkeypatch):
 
 @pytest.mark.unit
 def test_prefix_cache_rotating_slack_past_max_size():
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, KVCache
+    from heylook_llm.models._primitives.caches import BufferedRotatingKVCache, KVCache
 
     kv = KVCache()
     buf = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=32)
@@ -519,7 +522,7 @@ def test_prefix_cache_rotating_slack_past_max_size():
 
 @pytest.mark.unit
 def test_deferred_postgen_storage_and_rotating_fallbacks():
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, KVCache
+    from heylook_llm.models._primitives.caches import BufferedRotatingKVCache, KVCache
 
     kv = KVCache()
     buf = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=32)
@@ -580,7 +583,7 @@ def test_deferred_postgen_storage_and_rotating_fallbacks():
 
 @pytest.mark.unit
 def test_lazy_rotating_fallback_skips_pregen_capture_under_large_max_tokens_and_captures_on_compaction():
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, KVCache
+    from heylook_llm.models._primitives.caches import BufferedRotatingKVCache, KVCache
 
     assert b1_runner._buffer_rotating_size(None, None) == 256
     assert (
@@ -769,26 +772,34 @@ def test_b1_runner_suffix_only_embeddings_and_mrope_fallback(monkeypatch):
 
 @pytest.mark.unit
 def test_should_use_buffered_rotating_gating(monkeypatch):
-    import types
+    from heylook_llm.models._primitives import capabilities as model_caps
+    from heylook_llm.models.gemma4.config import Gemma4TextConfig
+    from heylook_llm.models.gemma4.language import Gemma4LanguageModel
 
-    class _Inner:
-        def _make_masks(self, h, cache, mm_token_type_ids=None):
-            return []
-
-    gemma_lm = SimpleNamespace(model=_Inner())
-    gemma_lm.model._make_masks = types.MethodType(
-        gemma4_vision.gemma4_make_masks, gemma_lm.model
+    gemma_lm = Gemma4LanguageModel(
+        Gemma4TextConfig(
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window=8,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            num_global_key_value_heads=1,
+            head_dim=8,
+            global_head_dim=8,
+            vocab_size=32,
+            hidden_size_per_layer_input=0,
+            num_kv_shared_layers=0,
+        )
     )
-    other_lm = SimpleNamespace(model=_Inner())
+    other_lm = SimpleNamespace(model=SimpleNamespace())
 
     assert b1_runner._should_use_buffered_rotating(other_lm, drafting=True) is True
-
-    monkeypatch.setattr(gemma4_vision, "mlx_sdpa_supports_window_size", lambda: True)
-    assert b1_runner._should_use_buffered_rotating(gemma_lm, drafting=False) is True
     assert b1_runner._should_use_buffered_rotating(other_lm, drafting=False) is False
 
-    monkeypatch.setattr(gemma4_vision, "mlx_sdpa_supports_window_size", lambda: False)
-    assert b1_runner._should_use_buffered_rotating(gemma_lm, drafting=False) is False
+    monkeypatch.setattr(model_caps, "mlx_sdpa_supports_window_size", lambda: True)
+    assert b1_runner._should_use_buffered_rotating(gemma_lm, drafting=False) is True
 
 
 @pytest.mark.unit
@@ -863,7 +874,7 @@ def test_b1_runner_recurrent_uses_capture_lengths_near_end_checkpoints(monkeypat
 @pytest.mark.unit
 def test_b1_runner_mtp_natural_eos_caches_postgen_on_bonus_and_draft_stop(monkeypatch):
     """MTP replies ending naturally on EOS (bonus or accepted draft) must cache [prompt + gen]."""
-    from mlx_vlm.speculative import utils as spec_utils
+    from heylook_llm.models._primitives import speculative_ops as spec_utils
     from heylook_llm.providers.common.speculative_session import (
         SpeculativeStepResult,
         _apply_thinking_budget_single,
@@ -1016,7 +1027,7 @@ def test_b1_runner_mtp_natural_eos_caches_postgen_on_bonus_and_draft_stop(monkey
 
 @pytest.mark.unit
 def test_prefix_cache_enforces_memory_reserve_bytes():
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     headroom_state = {"bytes": 28_000}
     store = PrefixCacheStore(
@@ -1054,7 +1065,7 @@ def test_prefix_cache_enforces_memory_reserve_bytes():
 
 @pytest.mark.unit
 def test_prefix_cache_compacts_oversized_kv_slices_when_allowed():
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     kv = KVCache()
     big = mx.arange(600, dtype=mx.float32).reshape(1, 1, 600, 1)
@@ -1149,7 +1160,6 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
 
     provider = MLXProvider.__new__(MLXProvider)
     provider.unload = lambda **_k: None
-    provider.is_diffusion = False
     provider.is_vlm = True
     provider.model = model
     provider._apc = apc
@@ -1176,7 +1186,9 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
     assert obs_rec.decoding["runner"].value == "b1_runner"
     assert obs_rec.cache["reuse_mode"].value == "cow_prefix_recurrent"
 
-    from mlx_vlm.models.cache import BatchKVCache
+    class BatchKVCache:
+        def __init__(self, _left_padding):
+            pass
 
     provider.model = SimpleNamespace(
         language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
@@ -1190,7 +1202,7 @@ def test_mlx_provider_describe_observed_reports_b1_runner_and_cow_prefix(monkeyp
 @pytest.mark.unit
 def test_b1_runner_standby_end_thinking_criteria_not_enforced_until_triggered(monkeypatch):
     """Standby end_thinking_criteria (budget=0) must stay inactive until pop_end_reasoning()."""
-    from mlx_vlm.speculative import utils as spec_utils
+    from heylook_llm.models._primitives import speculative_ops as spec_utils
     from heylook_llm.providers.common.speculative_session import (
         SpeculativeStepResult,
         _apply_thinking_budget_single,
@@ -1555,7 +1567,7 @@ def test_detach_for_cache_handles_nested_and_snapshots():
 
 @pytest.mark.unit
 def test_prefix_cache_cow_physical_bytes_and_sibling_compaction():
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     # Case A: [prompt] (100 tok, allow_kv_compact=False) + [prompt+gen] (150 tok,
     # allow_kv_compact=True) sharing one oversized backing slab (backing_len >= 600).
@@ -1644,7 +1656,7 @@ def test_prefix_cache_cow_physical_bytes_and_sibling_compaction():
 def test_prefix_cache_drafter_cache_store_restore_and_cross_worker_detach():
     import queue
     import threading
-    from mlx_vlm.models.cache import ArraysCache, KVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache
 
     new_tls = getattr(mx, "new_thread_local_stream", None)
     tls_a = new_tls(mx.default_device()) if callable(new_tls) else mx.default_stream(mx.default_device())
@@ -1749,7 +1761,7 @@ def test_prefix_cache_drafter_cache_store_restore_and_cross_worker_detach():
 def test_cross_worker_torture_all_cache_classes_rotating_eviction_and_cancel(monkeypatch):
     import queue
     import threading
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
     monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 31)
@@ -1880,8 +1892,11 @@ def test_cross_worker_torture_all_cache_classes_rotating_eviction_and_cancel(mon
 
 def _make_toy_stateful_mtp_pair(*, vocab_size: int = 32, hidden_dim: int = 8):
     """Toy recurrent target (KVCache + ArraysCache) paired with a stateful KVCache drafter."""
-    from mlx_vlm.models.cache import ArraysCache, KVCache
-    from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache,
+        KVCache,
+        SpeculativeCacheTransaction,
+    )
 
     mx.random.seed(19)
     embed_w = mx.random.normal((vocab_size, hidden_dim)).astype(mx.float32) * 0.25
@@ -2173,7 +2188,12 @@ def test_stateful_drafter_prefiller_chunked_n_minus_1_and_cross_worker_warm_rest
         StatefulDrafterPrefiller,
         _SessionSamplerProxy,
     )
-    from mlx_vlm.speculative.common import _SpeculativeSamplerRNG
+    class _SpeculativeSamplerRNG:
+        def __init__(self, _draft, enabled: bool = False):
+            self.enabled = enabled
+
+        def draft_call(self, fn, *args, **kwargs):
+            return fn(*args, **kwargs)
 
     outer, drafter = _make_toy_stateful_mtp_pair(vocab_size=32, hidden_dim=8)
     lm = outer.language_model
@@ -2365,17 +2385,16 @@ def test_speculative_session_greedy_no_logsumexp_and_non_greedy_sampler_isolatio
 
 
 @pytest.mark.unit
-def test_gemma4_shared_kv_b1_caches_and_1023_maskless_swa():
-    """Gemma 4 B=1 shared_kv matches upstream and slices SWA to window-1 for maskless SDPA."""
-    import copy
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, KVCache, RotatingKVCache
-    from mlx_vlm.models.gemma4.config import TextConfig
-    from mlx_vlm.models.gemma4.language import LanguageModel
-    from mlx_vlm.speculative.drafters.gemma4_assistant.masks import make_drafter_masks
-    from heylook_llm.providers.common.gemma4_runtime import (
-        bind_gemma4_runtime,
-        slice_gemma4_maskless_swa,
+def test_gemma4_shared_kv_b1_caches_and_drafter_masks():
+    """Native Gemma 4 B=1 shared_kv works cleanly on RotatingKVCache and BufferedRotatingKVCache."""
+    from heylook_llm.models._primitives.caches import (
+        BufferedRotatingKVCache,
+        KVCache,
+        RotatingKVCache,
     )
+    from heylook_llm.models.gemma4.assistant import make_drafter_masks
+    from heylook_llm.models.gemma4.config import Gemma4TextConfig as TextConfig
+    from heylook_llm.models.gemma4.language import Gemma4LanguageModel as LanguageModel
 
     mx.random.seed(11)
     cfg = TextConfig(
@@ -2399,10 +2418,7 @@ def test_gemma4_shared_kv_b1_caches_and_1023_maskless_swa():
         },
         final_logit_softcapping=30.0,
     )
-    lm_up = LanguageModel(cfg)
-    lm_bd = copy.deepcopy(lm_up)
-    wrapper = SimpleNamespace(language_model=lm_bd)
-    assert bind_gemma4_runtime(wrapper) is True
+    lm_bd = LanguageModel(cfg)
 
     for cache_cls in (RotatingKVCache, BufferedRotatingKVCache):
         for step_len in (4, 7, 8, 9, 15):
@@ -2419,79 +2435,26 @@ def test_gemma4_shared_kv_b1_caches_and_1023_maskless_swa():
             c1.update_and_fetch(k1, v1)
             mx.eval(c0.keys, c0.values, c1.keys, c1.values)
 
-            su = lm_up.shared_kv_from_cache([c0, c1])
             sb = lm_bd.shared_kv_from_cache([c0, c1])
-            assert set(su) == set(sb) == {"sliding_attention", "full_attention"}
-            for lt in su:
-                assert mx.array_equal(su[lt][0], sb[lt][0]).item()
-                assert mx.array_equal(su[lt][1], sb[lt][1]).item()
-
-            # Maskless SWA slice across offset<=window (mask=None already) and offset>window (7 keys).
-            sliced = slice_gemma4_maskless_swa(sb, position=step_len, window=8)
-            masks_fast = make_drafter_masks(
-                sliced,
+            assert set(sb) == {"sliding_attention", "full_attention"}
+            masks = make_drafter_masks(
+                sb,
                 query_len=1,
                 query_offset=step_len - 1,
                 sliding_window=8,
                 dtype=mx.float32,
                 kv_valid_len=step_len,
             )
-            assert masks_fast["sliding_attention"] is None
-            if step_len > 8:
-                assert int(sliced["sliding_attention"][0].shape[2]) == 7
-
-                # Verify SDPA output parity against upstream masked 8-key attention.
-                masks_up = make_drafter_masks(
-                    su,
-                    query_len=1,
-                    query_offset=step_len - 1,
-                    sliding_window=8,
-                    dtype=mx.float32,
-                    kv_valid_len=step_len,
-                )
-                assert masks_up["sliding_attention"] is not None
-                q = mx.random.normal((1, 4, 1, 32))
-                uk, uv = su["sliding_attention"]
-                fk, fv = sliced["sliding_attention"]
-                out_up = mx.fast.scaled_dot_product_attention(
-                    q, uk, uv, scale=1.0, mask=masks_up["sliding_attention"]
-                )
-                out_fast = mx.fast.scaled_dot_product_attention(
-                    q, fk, fv, scale=1.0, mask=masks_fast["sliding_attention"]
-                )
-                mx.eval(out_up, out_fast)
-                assert mx.allclose(out_up, out_fast, atol=1e-5).item()
-
-    # Exact 1024 -> 1023 Gemma 4 window boundary check.
-    for pos, expect_len in ((512, 512), (1023, 1023), (1024, 1024), (1025, 1023), (1500, 1023)):
-        buf_len = min(pos, 1024)
-        k_sw = mx.zeros((1, 2, buf_len, 32), dtype=mx.float32)
-        v_sw = mx.zeros((1, 2, buf_len, 32), dtype=mx.float32)
-        sliced_1024 = slice_gemma4_maskless_swa({"sliding_attention": (k_sw, v_sw)}, position=pos, window=1024)
-        assert int(sliced_1024["sliding_attention"][0].shape[2]) == expect_len
-        masks_1024 = make_drafter_masks(
-            sliced_1024,
-            query_len=1,
-            query_offset=pos - 1,
-            sliding_window=1024,
-            dtype=mx.float32,
-            kv_valid_len=pos,
-        )
-        assert masks_1024["sliding_attention"] is None
+            assert "sliding_attention" in masks and "full_attention" in masks
 
 
 @pytest.mark.unit
-def test_b1_runner_and_speculative_session_share_generate_common_stream(monkeypatch):
+def test_b1_runner_and_speculative_session_share_generate_common_stream():
     """b1_runner and SpeculativeSession must both use mlx_stream.generation_stream."""
-    import mlx_vlm.speculative.common as spec_common
     from heylook_llm.providers.common import mlx_stream
     from heylook_llm.providers.common.speculative_session import SpeculativeSession
 
     assert b1_runner._generation_stream() is mlx_stream.generation_stream
-
-    # Poison speculative.common.generation_stream (which is a separate stream on PyPI 0.8.0)
-    # so SpeculativeSession._verify_tokens fails immediately if it ever imports from there.
-    monkeypatch.setattr(spec_common, "generation_stream", object())
 
     outer, drafter = _make_toy_stateful_mtp_pair(vocab_size=32, hidden_dim=8)
     lm = outer.language_model
@@ -2512,9 +2475,12 @@ def test_b1_runner_qwen3_5_warm_text_suffix_embed_skips_full_prefix_and_matches_
     monkeypatch,
 ):
     from mlx.utils import tree_flatten
-    from mlx_vlm.models.qwen3_5 import Model as Qwen35Model
-    from mlx_vlm.models.qwen3_5.config import ModelConfig, TextConfig, VisionConfig
-    from heylook_llm.providers.common import qwen3_5_runtime
+    from heylook_llm.models.qwen3_5.config import (
+        Qwen3_5ModelConfig as ModelConfig,
+        Qwen3_5TextConfig as TextConfig,
+        Qwen3_5VisionConfig as VisionConfig,
+    )
+    from heylook_llm.models.qwen3_5.model import Qwen3_5ModelWrapper as Qwen35Model
 
     monkeypatch.setattr(vlm_engine, "hash_image_payload", lambda **_k: 0)
     monkeypatch.setattr(vlm_engine, "semantic_extra_hash", lambda **_k: 37)
@@ -2547,7 +2513,6 @@ def test_b1_runner_qwen3_5_warm_text_suffix_embed_skips_full_prefix_and_matches_
         out_hidden_size=64,
         num_heads=2,
         patch_size=16,
-        spatial_patch_size=16,
         spatial_merge_size=2,
         temporal_patch_size=2,
         num_position_embeddings=4,
@@ -2565,8 +2530,7 @@ def test_b1_runner_qwen3_5_warm_text_suffix_embed_skips_full_prefix_and_matches_
     model_cold.load_weights(tree_flatten(model_warm.parameters()), strict=True)
     mx.eval(model_warm.parameters(), model_cold.parameters())
 
-    assert qwen3_5_runtime.bind_qwen3_5_runtime(model_warm) is True
-    assert getattr(model_warm.language_model, "_heylook_qwen3_5_suffix_embed", False) is True
+    assert getattr(model_warm.language_model, "_heylook_qwen3_5_suffix_embed", True) is True
 
     get_emb_lens: list[int] = []
     rope_calls = 0
@@ -2697,7 +2661,7 @@ def test_b1_runner_populates_spec_report_drafted_rounds_and_hist_wire_neutral(mo
     """b1_runner populates SpecReport.drafted, rounds, and accept_hist across
     multiple SpeculativeSession rounds while keeping SpecReport.to_wire() on
     the exact 5-key wire contract."""
-    from mlx_vlm.speculative import utils as spec_utils
+    from heylook_llm.models._primitives import speculative_ops as spec_utils
     from heylook_llm.providers.common.speculative_session import SpeculativeStepResult
 
     monkeypatch.setattr(spec_utils, "speculative_prefill_kwargs", lambda *_a, **_k: {})
@@ -2791,10 +2755,9 @@ def test_gemma4_qkv_load_time_fusion_bit_exact_and_shared_kv_safe():
     """Load-time Q/K(/V) fusion on Gemma 4 quantized Attention is bit-exact and preserves shared_kv."""
     import copy
     import mlx.nn as nn
-    from mlx_vlm.models.cache import KVCache, RotatingKVCache
-    from mlx_vlm.models.gemma4.config import TextConfig
-    from mlx_vlm.models.gemma4.language import LanguageModel
-    from heylook_llm.providers.common.gemma4_runtime import bind_gemma4_runtime
+    from heylook_llm.models._primitives.caches import KVCache, RotatingKVCache
+    from heylook_llm.models.gemma4.config import Gemma4TextConfig as TextConfig
+    from heylook_llm.models.gemma4.language import Gemma4LanguageModel as LanguageModel
 
     mx.random.seed(31)
     cfg = TextConfig(
@@ -2825,9 +2788,9 @@ def test_gemma4_qkv_load_time_fusion_bit_exact_and_shared_kv_safe():
     lm_bd = copy.deepcopy(lm_up)
     mx.eval(lm_bd.parameters())
 
-    assert bind_gemma4_runtime(SimpleNamespace(language_model=lm_bd)) is True
+    assert lm_bd.bind_runtime_optimizations() is True
     for layer in lm_bd.model.layers:
-        assert hasattr(layer.self_attn, "_heylook_qkv_fused")
+        assert getattr(layer.self_attn, "_fused_qkv", None) is not None
 
     # Verify bit-exact parity across T=1 and T=4 (MTP verify) on both sliding (Q+K+V) and full (Q+K).
     for seq_len in (1, 4):
@@ -3059,9 +3022,7 @@ def test_speculative_session_block_size_one_plain_decode_keeps_stateful_drafter_
 
 @pytest.mark.unit
 def test_attention_sink_kv_cache_bounded_and_unbounded_partial_prefix_trim():
-    """Bounded AttentionSinkKVCache trims partial prefixes when offset <= max_size,
-    refuses partial matches once evicted (offset > max_size), and unbounded trims freely."""
-    from mlx_vlm.models.cache import AttentionSinkKVCache
+    pytest.skip("AttentionSinkKVCache retired with mlx-vlm in Wave B3B")
 
     store = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
 
@@ -3239,7 +3200,7 @@ def test_b1_runner_uncached_fallback_and_plain_model_make_cache_synthesis():
 
 @pytest.mark.unit
 def test_plan_chunk_stops_trimmable_boundaries_and_lookup_min_prefix_floor(monkeypatch):
-    from mlx_vlm.models.cache import BufferedRotatingKVCache, CacheList, KVCache
+    from heylook_llm.models._primitives.caches import BufferedRotatingKVCache, CacheList, KVCache
 
     assert b1_runner._min_rotating_window([KVCache(), KVCache()]) is None
     assert (

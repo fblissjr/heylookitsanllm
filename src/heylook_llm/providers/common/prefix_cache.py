@@ -26,9 +26,9 @@ PREFIX_SNAPSHOT_FORMAT = "heylook_prefix_snapshot_v1"
 
 
 def _cache_classes():
-    from . import mlx_vlm_adapter
+    from heylook_llm.models._primitives.caches import cache_classes
 
-    return mlx_vlm_adapter.cache_classes()
+    return cache_classes()
 
 
 def _native_cache_classes():
@@ -38,15 +38,11 @@ def _native_cache_classes():
 
 
 def _all_cache_class_sets() -> tuple[tuple[type, ...], ...]:
-    upstream = _cache_classes()
-    native = _native_cache_classes()
-    return (upstream,) if upstream == native else (upstream, native)
+    return (_native_cache_classes(),)
 
 
 def _qsa_kv_cache_class() -> Optional[type]:
-    from . import mlx_vlm_adapter
-
-    return mlx_vlm_adapter.qsa_kv_cache_class()
+    return _native_qsa_kv_cache_class()
 
 
 def _native_qsa_kv_cache_class() -> Optional[type]:
@@ -59,17 +55,12 @@ def _native_qsa_kv_cache_class() -> Optional[type]:
 
 
 def _qsa_kv_cache_classes() -> tuple[type, ...]:
-    classes: list[type] = []
-    for cls in (_qsa_kv_cache_class(), _native_qsa_kv_cache_class()):
-        if cls is not None and cls not in classes:
-            classes.append(cls)
-    return tuple(classes)
+    cls = _native_qsa_kv_cache_class()
+    return (cls,) if cls is not None else ()
 
 
 def _attention_sink_kv_cache_class() -> Optional[type]:
-    from . import mlx_vlm_adapter
-
-    return mlx_vlm_adapter.attention_sink_kv_cache_class()
+    return None
 
 
 def _offset_stub_cache_class() -> Optional[type]:
@@ -1068,9 +1059,9 @@ def _restore_qsa_kv(
     buffer_size: int,
 ) -> Any:
     del use_buffered_rotating, buffer_size
-    qsa_cls = snap.cache_cls or _qsa_kv_cache_class() or _native_qsa_kv_cache_class()
+    qsa_cls = snap.cache_cls or _native_qsa_kv_cache_class()
     if qsa_cls is None:
-        raise RuntimeError("QSAKVCache unavailable in installed mlx_vlm")
+        raise RuntimeError("QSAKVCache unavailable")
     c = qsa_cls()
     if snap.keys is not None and snap.values is not None and match_len > 0:
         if match_len < snap.offset:

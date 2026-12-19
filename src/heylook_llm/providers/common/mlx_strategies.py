@@ -1,5 +1,5 @@
 # src/heylook_llm/providers/common/mlx_strategies.py
-"""Generation strategies for MLX models: text, vision/video VLM, and diffusion.
+"""Generation strategies for MLX models: text and vision/video VLM.
 
 Extracted from ``mlx_provider.py`` so request orchestration, prompt rendering,
 and engine invocation live separately from provider lifecycle and loading.
@@ -13,10 +13,9 @@ import mlx.core as mx
 from PIL import Image
 
 from ...config import ChatRequest
-from ...samplers import DIFFUSION_REQUEST_FIELDS
 from ..abort import AbortEvent
-from ..base import GenerationChunk, InvalidGenerationRequest
-from . import mlx_vlm_adapter, vlm_engine
+from ..base import InvalidGenerationRequest
+from . import vlm_engine
 from .batch_vision import BatchVisionProcessor
 from .samplers import build as build_sampler
 from .vision_feature_cache import VisionFeatureCache, per_image_content_keys
@@ -35,8 +34,6 @@ from .vlm_inputs import (
 )
 
 __all__ = [
-    "DIFFUSION_REQUEST_FIELDS",
-    "DiffusionStrategy",
     "UnifiedTextStrategy",
     "VLMVisionStrategy",
 ]
@@ -777,109 +774,6 @@ class VLMVisionStrategy:
         )
 
 
-class DiffusionStrategy:
-    """Strategy for masked-diffusion LMs (diffusion_gemma and friends)."""
-
-    def __init__(self, model_config=None, template_info=None):
-        self.model_config = model_config or {}
-        self.template_info = template_info
-        self._batch_vision_processor = None
-
-    def generate(
-        self,
-        request: ChatRequest,
-        effective_request: dict,
-        model,
-        processor,
-        abort_event: AbortEvent | None = None,
-    ) -> Generator:
-        stream_diffusion_generate = mlx_vlm_adapter.stream_diffusion_generate
-        vlm_generation_stream = mlx_vlm_adapter.diffusion_generation_stream()
-        vlm_wired_limit = mlx_vlm_adapter.diffusion_wired_limit
-
-        tokenizer = getattr(processor, "tokenizer", processor)
-
-        if self._batch_vision_processor is None:
-            self._batch_vision_processor = BatchVisionProcessor(max_workers=4)
-
-        from .vlm_inputs import (
-            prepare_vlm_inputs_parallel,
-            protect_messages_special_tokens,
-            splice_protected_vlm_inputs,
-            tokenize_protected_prompt,
-        )
-
-        safe_messages, protected_spans = protect_messages_special_tokens(
-            request.messages, tokenizer
-        )
-        images, formatted_prompt, _has_images, _ = prepare_vlm_inputs_parallel(
-            safe_messages,
-            processor,
-            model.config,
-            self._batch_vision_processor,
-            vlm_apply_chat_template,
-            enable_thinking=_resolve_enable_thinking(effective_request),
-            depth=_depth_kwargs(effective_request, self.template_info),
-            template_info=self.template_info,
-        )
-
-        prep_fn = _resolve_vlm_prepare_inputs()
-        if not images and protected_spans:
-            tok_ids = tokenize_protected_prompt(formatted_prompt, protected_spans, tokenizer)
-            inputs = {"input_ids": mx.array([tok_ids])}
-        else:
-            inputs = prep_fn(
-                processor,
-                images=images if images else None,
-                prompts=formatted_prompt,
-                image_token_index=getattr(model.config, "image_token_index", None),
-            )
-            if protected_spans:
-                inputs = splice_protected_vlm_inputs(inputs, protected_spans, tokenizer)
-        input_ids = inputs["input_ids"]
-        if input_ids.ndim == 1:
-            input_ids = input_ids[None, :]
-
-        temperature = request.temperature if request.temperature is not None else 0.0
-        max_tokens = request.max_tokens if request.max_tokens is not None else 0
-
-        logging.info(
-            "[MLX DIFFUSION] canvas=%s images=%d temp=%s max_tokens=%s | Model: %s",
-            getattr(model.config, "canvas_length", "?"),
-            len(images) if images else 0,
-            temperature,
-            max_tokens or "checkpoint",
-            getattr(model.config, "model_type", "unknown"),
-        )
-
-        mx.reset_peak_memory()
-
-        stream = stream_diffusion_generate(
-            model,
-            processor,
-            tokenizer,
-            input_ids,
-            inputs.get("pixel_values"),
-            inputs.get("attention_mask"),
-            max_tokens=max_tokens,
-            skip_special_token_ids=[],
-            temperature=temperature,
-            mm_token_type_ids=inputs.get("mm_token_type_ids"),
-        )
-
-        try:
-            with vlm_wired_limit(model, [vlm_generation_stream]):
-                for chunk in stream:
-                    if abort_event and abort_event.is_set():
-                        logging.info("Generation aborted during diffusion denoising")
-                        return
-                    if chunk.is_draft:
-                        continue
-                    yield GenerationChunk.from_engine(chunk)
-        finally:
-            stream.close()
-
-
 def apply_mlx_model_defaults_with_sampling(
     provider: Any, request: ChatRequest
 ) -> tuple[dict, Any]:
@@ -925,47 +819,30 @@ def apply_mlx_model_defaults_with_sampling(
         sampling_values["max_tokens"] = 0
         sampling_sources["max_tokens"] = "request"
 
-    if provider.is_diffusion:
-        kept_keys = {"enable_thinking", "reasoning_effort"}
-        if request.temperature is not None:
-            kept_keys.add("temperature")
-        if request.warm_only or request.max_tokens is not None:
-            kept_keys.add("max_tokens")
-        for key in list(sampling_values):
-            if key not in kept_keys:
-                drop_sampling_key(
-                    sampling_values,
-                    sampling_sources,
-                    dropped,
-                    key,
-                    "unsupported_capability",
-                    record_sources=("model", "request"),
-                )
-    else:
-        thinking_on = bool(merged_config.get("enable_thinking")) or request.resumes_thinking()
-        if "thinking_budget_tokens" in sampling_values:
-            reason = (
-                "unsupported_capability"
-                if thinking_budget_capable is False
-                else ("thinking_disabled" if not thinking_on else None)
+    thinking_on = bool(merged_config.get("enable_thinking")) or request.resumes_thinking()
+    if "thinking_budget_tokens" in sampling_values:
+        reason = (
+            "unsupported_capability"
+            if thinking_budget_capable is False
+            else ("thinking_disabled" if not thinking_on else None)
+        )
+        if reason is not None:
+            drop_sampling_key(
+                sampling_values, sampling_sources, dropped, "thinking_budget_tokens", reason
             )
-            if reason is not None:
-                drop_sampling_key(
-                    sampling_values, sampling_sources, dropped, "thinking_budget_tokens", reason
-                )
-        if (
-            "thinking_loop_guard" in sampling_values
-            and merged_config.get("thinking_loop_guard") in ("standard", "strict")
-        ):
-            reason = (
-                "unsupported_capability"
-                if thinking_budget_capable is False
-                else ("thinking_disabled" if not thinking_on else None)
+    if (
+        "thinking_loop_guard" in sampling_values
+        and merged_config.get("thinking_loop_guard") in ("standard", "strict")
+    ):
+        reason = (
+            "unsupported_capability"
+            if thinking_budget_capable is False
+            else ("thinking_disabled" if not thinking_on else None)
+        )
+        if reason is not None:
+            drop_sampling_key(
+                sampling_values, sampling_sources, dropped, "thinking_loop_guard", reason
             )
-            if reason is not None:
-                drop_sampling_key(
-                    sampling_values, sampling_sources, dropped, "thinking_loop_guard", reason
-                )
 
     return merged_config, SamplingReport(
         values=sampling_values, sources=sampling_sources, dropped=tuple(dropped)
@@ -978,7 +855,7 @@ def validate_mlx_request_capabilities(
     effective_request: dict,
     sampling_report: Any,
 ) -> tuple[bool, bool, Any]:
-    """Pre-generation admission checks for media roles, tools, diffusion, and decoding flags."""
+    """Pre-generation admission checks for media roles, tools, and decoding flags."""
     from ...samplers import drop_sampling_key
     from ...tool_calling import validate_tool_choice, validate_tools_request
     from ..base import InvalidGenerationRequest, SamplingReport
@@ -1036,19 +913,7 @@ def validate_mlx_request_capabilities(
             f"(the image would be silently moved to the latest user message). "
             f"Use a gguf model or place the image on a user turn."
         )
-    if request.warm_only and provider.is_diffusion:
-        raise InvalidGenerationRequest(
-            "POST /v1/cache/warm is not supported on diffusion models -- "
-            "denoising models do not keep an autoregressive KV prefix cache."
-        )
-    if request.is_continuation() and provider.is_diffusion:
-        raise InvalidGenerationRequest(
-            "continue_final_message is not supported on "
-            "diffusion models -- a denoising engine has no open turn to continue."
-        )
     if request.tools or request.tool_choice is not None:
-        if request.tools and provider.is_diffusion:
-            raise InvalidGenerationRequest("Tool calling is not supported on diffusion models.")
         if request.tools and getattr(provider, "_tool_parser_name", None):
             validate_tool_choice(request.tools, request.tool_choice)
         else:
@@ -1066,12 +931,12 @@ def validate_mlx_request_capabilities(
     for key, supported, err_detail in (
         (
             "loop_contrast",
-            not provider.is_diffusion and model_supports_loop_contrast(provider.model),
+            model_supports_loop_contrast(provider.model),
             "loop_contrast decoding (requires a looped-transformer MLX model)",
         ),
         (
             "layer_contrast",
-            not provider.is_diffusion and model_supports_layer_contrast(provider.model),
+            model_supports_layer_contrast(provider.model),
             "layer_contrast decoding (requires a non-looped MLX transformer supporting layer capture)",
         ),
     ):
@@ -1091,7 +956,7 @@ def validate_mlx_request_capabilities(
     loop_guard = effective_request.get("thinking_loop_guard")
     if loop_guard in ("standard", "strict"):
         markers_ok = thinking_budget_markers(provider._template_info) is not None
-        if provider.is_diffusion or not markers_ok:
+        if not markers_ok:
             if request.thinking_loop_guard in ("standard", "strict"):
                 raise InvalidGenerationRequest(
                     f"Model '{provider.model_id}' does not support thinking_loop_guard "

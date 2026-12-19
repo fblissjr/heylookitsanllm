@@ -718,7 +718,6 @@ def test_load_route_warm_vision_on_vlm_and_noop_on_audio(audio_env):
     class _FakeVLMProvider:
         is_vlm = True
         embedding = False
-        is_diffusion = False
 
         def create_chat_completion(self, req):
             vision_requests.append(req)

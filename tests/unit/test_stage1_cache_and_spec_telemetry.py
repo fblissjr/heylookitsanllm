@@ -10,7 +10,7 @@ import pytest
 
 from heylook_llm.providers.base import SpecReport
 from heylook_llm.providers.common import b1_runner, vlm_engine
-from heylook_llm.providers.common.gemma4_vision import trim_visual_padding
+from heylook_llm.models._primitives.processor import trim_visual_padding
 from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 from heylook_llm.providers.common.turn_checkpoints import (
     next_turn_checkpoint_positions_from_suffix,
@@ -63,7 +63,7 @@ def test_tensor_content_hash_and_gemma4_ragged_multi_image_salt_invariant():
 def test_prepare_multimodal_inputs_forwards_add_special_tokens_on_kwargs_processor():
     """**kwargs processors (Gemma4Processor, Muse, etc.) must receive add_special_tokens=False
     through mlx_vlm.utils.prepare_inputs so multimodal turns never emit double <bos>."""
-    from mlx_vlm.utils import prepare_inputs as upstream_prepare_inputs
+    from heylook_llm.models._primitives.processor import prepare_inputs as upstream_prepare_inputs
 
     class _FakeTokenizer:
         bos_token = "<bos>"
@@ -236,7 +236,7 @@ def test_gemma4_vision_feature_cache_uses_compute_dtype_for_quantized_embeddings
 
 @pytest.mark.unit
 def test_prefix_cache_store_granular_miss_reasons_and_cow_headroom():
-    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache, RotatingKVCache
 
     def _kv(n: int) -> list[KVCache]:
         c = KVCache()

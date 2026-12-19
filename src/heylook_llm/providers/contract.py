@@ -128,7 +128,7 @@ class Setting(BaseModel):
 
 class EngineDescription(BaseModel):
     """What one model runs on, with what, and why. Same keys on every engine."""
-    runtime: Fact[str] = Field(description="The engine library: mlx-vlm, mlx, llama.cpp, mlx-audio, or coreai-ane.")
+    runtime: Fact[str] = Field(description="The engine library: mlx, llama.cpp, mlx-audio, or coreai-ane.")
     embedding: Optional[Dict[str, Any]] = Field(default=None, description="Embedding operation metadata; null for generation models.")
     audio: Optional[Dict[str, Any]] = Field(default=None, description="Audio STT/TTS metadata; null for generation and embedding models.")
     context: ContextFacts
@@ -161,17 +161,14 @@ class EngineDescription(BaseModel):
                     "Null for text-only models.")
     decoding: Optional[Dict[str, Fact]] = Field(
         default=None,
-        description="How the model generates: `mode` (autoregressive, or "
-                    "diffusion for a masked-diffusion checkpoint, which MLX "
-                    "decides at load) and `request_fields` (the request "
-                    "fields that engine path reads; null = every sampler "
-                    "field). A client hides a control whose field is not listed.")
+        description="How the model generates: `mode` (autoregressive) and "
+                    "`request_fields` (null = every sampler field reaches the sampler).")
     speculative: Optional[Dict[str, Fact]] = Field(
         default=None,
         description="Speculative decoding: `drafter` (the file, the built-in "
                     "MTP head, or none, and where discovery found it), `type` "
                     "(the draft type llama.cpp runs), `drafter_backend` "
-                    "(`native` or `mlx-vlm`), `block_size`, and `in_force` "
+                    "(`native` or `unsupported`), `block_size`, and `in_force` "
                     "(whether the running process drafts, and why not when it does not).")
     health_warnings: Optional[List[Dict[str, str]]] = Field(
         default=None,

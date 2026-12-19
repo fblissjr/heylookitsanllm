@@ -126,34 +126,7 @@ def test_thinking_fsm_disables_cleanly_on_multitoken_marker():
     assert crit.pop_forced_token_id() is None
 
 
-def test_diffusion_checkpoint_excluded_from_thinking_budget_and_loop_guard(tmp_path):
-    from heylook_llm.capabilities import (
-        _is_diffusion_checkpoint,
-        infer_model_capabilities,
-        template_supports_thinking_budget,
-    )
-    from heylook_llm.config import MLXModelConfig, ModelConfig
-
-    diff_dir = tmp_path / "diff-think"
-    diff_dir.mkdir()
-    (diff_dir / "config.json").write_text(
-        json.dumps({"model_type": "llada", "canvas_length": 1024}), encoding="utf-8"
-    )
-    (diff_dir / "chat_template.jinja").write_text(
-        "{% if enable_thinking %}<think>{% endif %}{{ messages[-1].content }}</think>",
-        encoding="utf-8",
-    )
-    _is_diffusion_checkpoint.cache_clear()
-
-    assert template_supports_thinking_budget(str(diff_dir)) is False
-    mc = ModelConfig(
-        id="diff-think",
-        provider="mlx",
-        config=MLXModelConfig(model_path=str(diff_dir), enable_thinking=True),
-    )
-    caps = infer_model_capabilities(mc)
-    assert "thinking_budget" not in caps
-    assert "thinking_loop_guard" not in caps
+# test_diffusion_checkpoint_excluded_from_thinking_budget_and_loop_guard removed in Wave B3B (diffusion retired).
 
 
 def test_mlx_provider_sampling_receipt_resumes_thinking_and_dedupes_diffusion_drops():
@@ -163,7 +136,6 @@ def test_mlx_provider_sampling_receipt_resumes_thinking_and_dedupes_diffusion_dr
     p = MLXProvider.__new__(MLXProvider)
     p.model_id = "test-mlx"
     p.config = {"thinking_budget_tokens": 512, "enable_thinking": False}
-    p.is_diffusion = False
     p._vendor_sampling = {}
     p._strategies = {}
     p._apc = None

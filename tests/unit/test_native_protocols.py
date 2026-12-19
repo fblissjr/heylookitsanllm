@@ -150,7 +150,7 @@ def test_b1_runner_layout_probe_does_not_mutate_lm_and_detects_span_safe():
 
 
 @pytest.mark.unit
-def test_prefix_cache_native_protocol_without_mlx_vlm_adapter():
+def test_prefix_cache_native_protocol():
     mx = require_metal()
     from heylook_llm.models._primitives.caches import (
         ArraysCache,
@@ -161,7 +161,7 @@ def test_prefix_cache_native_protocol_without_mlx_vlm_adapter():
         QuantizedKVCache,
         RotatingKVCache,
     )
-    from heylook_llm.providers.common import b1_runner, mlx_vlm_adapter, prefix_cache
+    from heylook_llm.providers.common import b1_runner, prefix_cache
 
     kv = KVCache()
     qkv = QuantizedKVCache()
@@ -187,10 +187,7 @@ def test_prefix_cache_native_protocol_without_mlx_vlm_adapter():
     qsa.update_and_fetch(k, v)
     mx.eval(kv.keys, rot.keys, buf.keys, qsa.keys)
 
-    def _boom(*_a, **_kw):
-        raise AssertionError("mlx_vlm_adapter.cache_classes must not be called for native caches")
-
-    with patch.object(mlx_vlm_adapter, "cache_classes", _boom):
+    if True:
         assert prefix_cache.cache_layout_supported([kv, qsa, rot, buf]) is True
         assert prefix_cache.cache_has_recurrent([kv, qsa, rot, buf]) is False
         store = prefix_cache.PrefixCacheStore(max_entries=4, memory_max_bytes=64 * 1024 * 1024)

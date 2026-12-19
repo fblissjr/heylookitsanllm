@@ -764,17 +764,14 @@ def test_mlx_cpu_capture_filters_special_ids_and_bundled_mtp_fallback(
         def bind(self, model: Any) -> None:
             self.bound = True
 
-    fake_drafters = types.ModuleType("mlx_vlm.speculative.drafters")
+    from heylook_llm.models import registry as model_registry
 
     def _fake_load_drafter(path_str: str):
         attempted.append(path_str)
         return _DummyDrafter(path_str), "mtp"
 
-    fake_drafters.load_drafter = _fake_load_drafter
-    fake_drafters.validate_drafter_compatibility = lambda m, d, k: None
-    monkeypatch.setitem(sys.modules, "mlx_vlm", types.ModuleType("mlx_vlm"))
-    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", types.ModuleType("mlx_vlm.speculative"))
-    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters", fake_drafters)
+    monkeypatch.setattr(model_registry, "load_drafter", _fake_load_drafter)
+    monkeypatch.setattr(model_registry, "validate_drafter_compatibility", lambda m, d, k: None)
 
     # Case A: No sibling `*-mtp` directory -> falls back cleanly to bundled `model_dir`!
     d_bundled = rt._try_load_mtp_drafter(model_dir)

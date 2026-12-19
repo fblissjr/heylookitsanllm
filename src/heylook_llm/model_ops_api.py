@@ -290,7 +290,6 @@ async def load_and_warm(
         warm_vision
         and bool(getattr(provider, "is_vlm", False))
         and not getattr(provider, "embedding", False)
-        and not getattr(provider, "is_diffusion", False)
     ):
         from heylook_llm.config import ChatMessage, ChatRequest, ImageUrl, ImageContentPart, TextContentPart
 

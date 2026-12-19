@@ -916,8 +916,10 @@ def prepare_multimodal_inputs(
 
 def vlm_prepare_inputs(*args: Any, **kwargs: Any) -> dict[str, Any]:
     """Prepare VLM inputs with add_special_tokens forwarding and visual-padding trim."""
-    from .gemma4_vision import trim_visual_padding
-    from .mlx_vlm_adapter import prepare_inputs as _vlm_prepare_inputs
+    from heylook_llm.models._primitives.processor import (
+        prepare_inputs as _vlm_prepare_inputs,
+        trim_visual_padding,
+    )
 
     if args:
         proc, rest = args[0], args[1:]
@@ -1121,7 +1123,9 @@ def vlm_apply_chat_template(
     """Apply chat template for VLM messages while preserving media & reasoning extras."""
     import logging as _logging
 
-    from .mlx_vlm_adapter import apply_chat_template as mlx_vlm_apply_chat_template
+    from heylook_llm.models._primitives.processor import (
+        apply_chat_template as _native_apply_chat_template,
+    )
 
     num_images = num_images or 0
     num_videos = num_videos or 0
@@ -1165,7 +1169,7 @@ def vlm_apply_chat_template(
         mlx_vlm_kwargs: dict[str, Any] = {"num_images": num_images, "return_messages": True}
         if num_videos > 0:
             mlx_vlm_kwargs["num_videos"] = num_videos
-        formatted_messages = mlx_vlm_apply_chat_template(
+        formatted_messages = _native_apply_chat_template(
             processor, config, messages, **mlx_vlm_kwargs
         )
         formatted_messages = carry_message_extras(messages, formatted_messages)

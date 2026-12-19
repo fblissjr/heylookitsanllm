@@ -28,13 +28,12 @@ class _Chunk:
 
 
 def _stand_in_engines(monkeypatch, provider, **generate):
-    """Replace the engine behind each named path ("text", "vision",
-    "diffusion") with a generator function, give the provider a model and a
-    processor, and compile its paths the way load does. Unnamed paths answer
-    with their own name, so a test can see which engine served a request."""
+    """Replace the engine behind each named path ("text", "vision") with a
+    generator function, give the provider a model and a processor, and compile
+    its paths the way load does. Unnamed paths answer with their own name, so a
+    test can see which engine served a request."""
     mod = _engine_module(provider)
-    classes = {"text": mod.UnifiedTextStrategy, "vision": mod.VLMVisionStrategy,
-               "diffusion": mod.DiffusionStrategy}
+    classes = {"text": mod.UnifiedTextStrategy, "vision": mod.VLMVisionStrategy}
     for name, cls in classes.items():
         fn = generate.get(name)
         if fn is None:
@@ -57,48 +56,23 @@ def _until(cond, timeout=5.0):
 class TestRequestRouting:
     """Each request reaches the engine that can serve it, through
     create_chat_completion: text on any model -> the text engine, an image on
-    a vision model -> the vision engine, and anything on a masked-diffusion
-    checkpoint -> the denoising engine (images included: it takes them
-    inline, so it must win over the vision split).
+    a vision model -> the vision engine."""
 
-    The diffusion rows guard a silent empty-response bug, not a crash: a
-    masked-diffusion checkpoint driven by the autoregressive loop emits ZERO
-    tokens (it samples one meaningless token from the last prompt position,
-    which lands on EOS). An image on a text-only model is a 400
-    (TestCreateChatCompletion::test_text_model_rejects_images); the
-    advertised vision capability matching ``is_vlm`` is
-    test_vision_capability.py.
-    """
-
-    @pytest.mark.parametrize("provider_fixture, diffusion, with_image, served_by", [
-        ("mock_mlx_provider", False, False, "text"),
-        ("mock_vlm_provider", False, False, "text"),
-        ("mock_vlm_provider", False, True, "vision"),
-        ("mock_vlm_provider", True, True, "diffusion"),
-        ("mock_vlm_provider", True, False, "diffusion"),
+    @pytest.mark.parametrize("provider_fixture, with_image, served_by", [
+        ("mock_mlx_provider", False, "text"),
+        ("mock_vlm_provider", False, "text"),
+        ("mock_vlm_provider", True, "vision"),
     ], ids=["text_model_text_request", "vision_model_text_request",
-            "vision_model_image_request", "diffusion_wins_over_vision_routing",
-            "diffusion_serves_text_too"])
+            "vision_model_image_request"])
     def test_the_request_reaches_its_engine(self, request, monkeypatch, provider_fixture,
-                                            diffusion, with_image, served_by):
+                                            with_image, served_by):
         provider = request.getfixturevalue(provider_fixture)
-        if diffusion:
-            provider.is_diffusion = True   # what load decides from the checkpoint
         _stand_in_engines(monkeypatch, provider)
         req = (request.getfixturevalue("sample_multimodal_request") if with_image
                else ChatRequest(messages=[ChatMessage(role="user", content="hi")]))
 
         chunks = list(provider.create_chat_completion(req))
         assert [c.text for c in chunks] == [served_by]
-
-
-@pytest.mark.unit
-class TestDiffusionDetection:
-    def test_detect_returns_false_when_predicate_unavailable(self, mock_mlx_provider):
-        """Detection is best-effort: a predicate failure degrades to the AR path
-        (see TestStrategyCompilation for why that path matters)."""
-        mock_mlx_provider.model = object()  # no config, no language_model
-        assert mock_mlx_provider._detect_diffusion() is False
 
 
 def _text_parts_only(request):

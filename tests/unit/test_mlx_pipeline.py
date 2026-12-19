@@ -267,7 +267,7 @@ def test_apply_asymmetric_pipeline_2rank_forward_and_cache_sync(
 def test_offset_stub_cache_prefix_cache_store_contract() -> None:
     """_OffsetStubCache integrates with PrefixCacheStore across store, trim_tail, and partial restore."""
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     kv = KVCache()
     kv.update_and_fetch(mx.zeros((1, 2, 8, 4)), mx.zeros((1, 2, 8, 4)))
@@ -804,7 +804,7 @@ def test_final_stage_recv_anchored_to_boundary_cache_on_chunked_prefill_and_apc_
     Rank 0's boundary Send and final-stage Recv anchored on c[end_layer - 1]
     for both fresh make_cache() lists and PrefixCacheStore-restored caches."""
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     recv_tokens: list[int] = []
     dep_edges: list[tuple[Any, Any]] = []
@@ -931,8 +931,9 @@ def test_post_pipeline_load_failure_sends_unload_to_rank1(
 
     monkeypatch.setattr(p, "_load_vlm_with_fallback", _fake_load)
     monkeypatch.setattr(
-        "heylook_llm.providers.mlx_provider.bind_position_gather",
-        lambda _m: (_ for _ in ()).throw(RuntimeError("boom after pipeline init")),
+        p,
+        "_compile_strategies",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom after pipeline init")),
     )
 
     with pytest.raises(RuntimeError, match="boom after pipeline init"):
@@ -954,7 +955,7 @@ def test_install_rank0_apc_sync_real_prefix_store_trim_tail_and_lru_parity(
     """Real PrefixCacheStore + install_rank0_apc_sync sends L = len - trim_tail on
     CMD_SAVE_SNAPSHOT, trims Rank 1's stored snapshot to L, and respects LRU eviction."""
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     sent_headers: list[list[int]] = []
     monkeypatch.setattr(

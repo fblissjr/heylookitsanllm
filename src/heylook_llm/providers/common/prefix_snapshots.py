@@ -146,8 +146,6 @@ def warm_and_export_prefix_snapshot(
     with provider.acquire_lease(op="warm_and_export_prefix_snapshot"):
         if getattr(provider, "model", None) is None or provider._apc is None:
             raise KeyError("prefix snapshot warm: model or APC store not initialized")
-        if provider.is_diffusion:
-            raise ValueError("Prefix snapshots are not supported on diffusion checkpoints")
 
         tok = provider.get_tokenizer()
         if tok is None:

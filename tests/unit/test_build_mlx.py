@@ -313,9 +313,8 @@ class TestUnifiedBuildMlx:
         assert missing == ["definitely-not-installed-xyz"]
 
     def test_resolve_targets_and_mlx_prs(self):
-        assert build_mlx.resolve_targets() == ["mlx-vlm", "mlx"]
+        assert build_mlx.resolve_targets() == ["mlx"]
         assert build_mlx.resolve_targets(with_pkgs=["transformers", "mlx"]) == [
-            "mlx-vlm",
             "transformers",
             "mlx",
         ]

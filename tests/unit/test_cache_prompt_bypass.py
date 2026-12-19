@@ -41,7 +41,7 @@ def test_message_create_request_cache_prompt_converts_to_chat_request() -> None:
 @pytest.mark.unit
 def test_b1_runner_cache_prompt_false_bypasses_without_mutating_prefix_store() -> None:
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     from heylook_llm.providers.common import b1_runner
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore

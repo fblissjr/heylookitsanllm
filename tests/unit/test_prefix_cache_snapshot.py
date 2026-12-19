@@ -7,7 +7,7 @@ import pytest
 
 def test_prefix_cache_snapshot_export_import_roundtrip(tmp_path):
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import (
+    from heylook_llm.models._primitives.caches import (
         ArraysCache,
         CacheList,
         KVCache,
@@ -97,8 +97,7 @@ def test_prefix_cache_snapshot_export_import_roundtrip(tmp_path):
 
 
 def test_prefix_cache_snapshot_with_attention_sink_roundtrip(tmp_path):
-    mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import ArraysCache, AttentionSinkKVCache, CacheList
+    pytest.skip("AttentionSinkKVCache retired with mlx-vlm in Wave B3B")
     from heylook_llm.providers.common.prefix_cache import (
         PrefixCacheStore,
         cache_layout_supported,
@@ -188,7 +187,7 @@ def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch)
 
     class _FakeProvider:
         def __init__(self, *, empty=False):
-            self.is_diffusion = False
+            self.is_vlm = False
             self.empty = empty
 
         def export_prefix_snapshot(self, out_path):
@@ -287,7 +286,7 @@ def test_admin_prefix_snapshot_endpoint_guards_and_export(tmp_path, monkeypatch)
 
 def test_prefix_cache_snapshot_fail_closed_identity_checks(tmp_path):
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.preset_snapshots import compute_checkpoint_identity, inspect_snapshot_file
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
@@ -380,7 +379,7 @@ def test_prefix_cache_snapshot_fail_closed_identity_checks(tmp_path):
 
 def test_export_snapshot_refuses_non_snapshot_overwrite_and_writes_atomically(tmp_path, monkeypatch):
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 
     store = PrefixCacheStore(max_entries=4)

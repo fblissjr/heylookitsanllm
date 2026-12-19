@@ -1,17 +1,17 @@
-"""Two-tier MLX model & drafter registry (native ``B=1`` modules + ``mlx_vlm`` fallback).
+"""Native MLX model & drafter registry with optional ``mlx-lm`` text-only seam.
 
 This module intentionally avoids importing ``mlx`` or concrete model modules at
 import time so ``mlx_describe.py`` and CPU-only / mocked-MLX unit tests can query
 ``resolve_loader_backend``, ``native_models_enabled``, and ``has_bundled_native_mtp``
-without touching Metal or ``mlx_vlm``.
+without touching Metal.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+import importlib.util
 import json
-import os
 from pathlib import Path
 import struct
 from typing import Any, Optional
@@ -38,6 +38,7 @@ class NativeModelSpec:
     flatten_text_config_for_text: bool = True
     custom_processor_loader: Optional[str] = None
     custom_processor_sentinel: Optional[str] = None
+    vlm_processor_loader: Optional[str] = None
     bundled_mtp_module: Optional[str] = None
     bundled_mtp_probe: Optional[str] = None
     bundled_mtp_loader: Optional[str] = None
@@ -69,6 +70,7 @@ NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
         text_config="Gemma4TextConfig",
         text_model="Gemma4TextModelWrapper",
         passes_skip_audio=True,
+        vlm_processor_loader="gemma4.processor:load_gemma4_processor",
     ),
     NativeModelSpec(
         family="qwen3_5",
@@ -79,6 +81,7 @@ NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
         vlm_model="Qwen3_5ModelWrapper",
         text_config="Qwen3_5TextConfig",
         text_model="Qwen3_5TextModelWrapper",
+        vlm_processor_loader="qwen3_5.processor:load_qwen3_5_processor",
         bundled_mtp_module="qwen3_5.mtp",
         bundled_mtp_probe="has_bundled_qwen3_5_mtp",
         bundled_mtp_loader="load_bundled_qwen3_5_mtp",
@@ -93,6 +96,7 @@ NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
         vlm_model="Qwen4ModelWrapper",
         text_config="Qwen4TextConfig",
         text_model="Qwen4TextModelWrapper",
+        vlm_processor_loader="qwen4.processor:load_qwen4_processor",
         bundled_mtp_module="qwen4.mtp",
         bundled_mtp_probe="has_bundled_qwen4_mtp",
         bundled_mtp_loader="load_bundled_qwen4_mtp",
@@ -131,6 +135,7 @@ NATIVE_MODEL_SPECS: tuple[NativeModelSpec, ...] = (
         text_config="MuseGlimmerTextConfig",
         text_model="MuseGlimmerTextModelWrapper",
         require_vision_config_for_vlm=True,
+        vlm_processor_loader="muse_glimmer.processor:load_muse_glimmer_processor",
     ),
 )
 
@@ -144,7 +149,7 @@ NATIVE_DRAFTER_SPECS: tuple[NativeDrafterSpec, ...] = (
         default_runtime_block_size=5,
     ),
     NativeDrafterSpec(
-        model_types=("gemma4_dspark",),
+        model_types=("gemma4_dspark", "dspark"),
         kind="dflash",
         module="gemma4.dspark",
         config_cls="Gemma4DSparkConfig",
@@ -210,6 +215,7 @@ _CANONICAL_NATIVE_MODEL_TYPES: frozenset[str] = (
 NATIVE_MODEL_TYPES: frozenset[str] = _CANONICAL_NATIVE_MODEL_TYPES | frozenset(
     NATIVE_MODEL_TYPE_ALIASES
 )
+NATIVE_EMBEDDING_MODEL_TYPES: frozenset[str] = frozenset({"embedding_gemma2"})
 NATIVE_DRAFTER_KIND_BY_MODEL_TYPE: dict[str, str] = {
     mt: spec.kind
     for spec in NATIVE_DRAFTER_SPECS
@@ -242,11 +248,8 @@ def get_native_drafter_spec(model_type: Optional[str]) -> Optional[NativeDrafter
 
 
 def native_models_enabled() -> bool:
-    """Whether native ``src/heylook_llm/models/`` loaders are active (default True)."""
-    raw = os.environ.get("HEYLOOK_NATIVE_MODELS")
-    if raw is None:
-        return True
-    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
+    """Native ``src/heylook_llm/models/`` loaders are always active (``mlx-vlm`` retired)."""
+    return True
 
 
 def canonical_native_model_type(model_type: Optional[str]) -> Optional[str]:
@@ -283,16 +286,41 @@ def read_checkpoint_model_type(path_or_repo: str | Path) -> Optional[str]:
     return None
 
 
+def _checkpoint_has_vision_config(path_or_repo: str | Path) -> bool:
+    if not path_or_repo:
+        return False
+    try:
+        path = Path(str(path_or_repo)).expanduser()
+    except Exception:
+        return False
+    if not path.is_dir():
+        return False
+    from heylook_llm.modality_detect import read_model_config_json
+
+    cfg = read_model_config_json(path)
+    return isinstance(cfg, dict) and bool(cfg.get("vision_config"))
+
+
+def _mlx_lm_available() -> bool:
+    try:
+        return importlib.util.find_spec("mlx_lm") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def resolve_loader_backend(
     path_or_repo: str | Path, *, model_type: Optional[str] = None
 ) -> tuple[str, Optional[str]]:
-    """Return ``("native", canonical_mt)`` or ``("mlx_vlm", raw_mt)``."""
+    """Return ``("native", canon_mt)``, ``("mlx_lm", raw_mt)``, or ``("unsupported", raw_mt)``."""
     mt = model_type or read_checkpoint_model_type(path_or_repo)
-    if native_models_enabled():
-        canon = canonical_native_model_type(mt)
-        if canon is not None:
-            return "native", canon
-    return "mlx_vlm", mt
+    canon = canonical_native_model_type(mt)
+    if canon is not None:
+        return "native", canon
+    if isinstance(mt, str) and mt.strip().lower() in NATIVE_EMBEDDING_MODEL_TYPES:
+        return "native", mt.strip().lower()
+    if _mlx_lm_available() and not _checkpoint_has_vision_config(path_or_repo):
+        return "mlx_lm", mt
+    return "unsupported", mt
 
 
 def has_bundled_native_mtp(
@@ -460,6 +488,115 @@ def _load_standalone_drafter(
     return drafter, spec.kind
 
 
+class _MlxLmModelWrapper:
+    """Thin wrapper exposing ``.language_model`` and ``.config`` over optional ``mlx-lm`` text models."""
+
+    def __init__(self, lm: Any, config: Any = None) -> None:
+        self.language_model = lm
+        self.config = config if config is not None else getattr(lm, "args", None)
+        self.is_native_model = False
+        self.native_model_type = None
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.language_model(*args, **kwargs)
+
+    def parameters(self) -> Any:
+        return self.language_model.parameters()
+
+    def eval(self) -> Any:
+        if hasattr(self.language_model, "eval"):
+            self.language_model.eval()
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.language_model, name)
+
+
+def _supported_native_families_label() -> str:
+    return ", ".join(
+        sorted(spec.family for spec in NATIVE_MODEL_SPECS)
+        + sorted(NATIVE_EMBEDDING_MODEL_TYPES)
+    )
+
+
+def _unsupported_model_error(path_or_repo: str | Path, model_type: Optional[str]) -> ValueError:
+    mt_label = model_type or "<unknown>"
+    return ValueError(
+        f"Unsupported MLX model_type {mt_label!r} for {path_or_repo}. "
+        f"Heylook's native MLX engine serves: {_supported_native_families_label()}. "
+        "Serve other architectures via GGUF (llama.cpp), or install the optional "
+        "`mlx-lm` package for unsupported text-only MLX checkpoints."
+    )
+
+
+def _load_text_tokenizer_processor(resolved_dir: Path, eos_token_ids: Any) -> Any:
+    from transformers import AutoTokenizer
+
+    from ._primitives.processor import attach_processor_detokenizer, load_chat_template
+
+    tokenizer = AutoTokenizer.from_pretrained(str(resolved_dir), local_files_only=True)
+    load_chat_template(tokenizer, resolved_dir)
+    if getattr(tokenizer, "chat_template", None) is None and (resolved_dir / "tokenizer-compat").is_dir():
+        load_chat_template(tokenizer, resolved_dir / "tokenizer-compat")
+    return attach_processor_detokenizer(
+        tokenizer,
+        resolved_dir,
+        eos_token_ids=eos_token_ids,
+    )
+
+
+def load_embedding_model_and_processor(
+    path_or_repo: str | Path,
+    *,
+    lazy: bool = False,
+) -> tuple[Any, Any]:
+    """Load a native MLX multimodal embedding model + processor (``embedding_gemma2``)."""
+    from ._primitives.loader import (
+        install_model_weights,
+        load_checkpoint_config,
+        load_checkpoint_weights,
+    )
+    from ._primitives.processor import resolve_model_path
+
+    resolved_dir = resolve_model_path(path_or_repo)
+    raw_cfg = load_checkpoint_config(resolved_dir)
+    mt = str(raw_cfg.get("model_type") or "").strip().lower()
+    if mt != "embedding_gemma2":
+        raise _unsupported_model_error(resolved_dir, mt or None)
+
+    from .embedding_gemma2 import (
+        EmbeddingGemma2Model,
+        EmbeddingGemma2ModelConfig,
+        load_embedding_gemma2_processor,
+    )
+
+    cfg = EmbeddingGemma2ModelConfig.from_dict(raw_cfg)
+    model = EmbeddingGemma2Model(cfg)
+    weights, declared_keys = load_checkpoint_weights(resolved_dir)
+    weights = model.sanitize(weights)
+    install_model_weights(
+        model,
+        raw_cfg,
+        weights,
+        resolved_dir,
+        lazy=lazy,
+        strict=True,
+        declared_keys=declared_keys,
+    )
+    weights.clear()
+    del weights
+    import mlx.core as mx
+
+    mx.clear_cache()
+
+    model.is_native_model = True
+    model.native_model_type = "embedding_gemma2"
+    model._heylook_native_model = True
+    model._heylook_native_model_type = "embedding_gemma2"
+    processor = load_embedding_gemma2_processor(resolved_dir)
+    return model, processor
+
+
 def load_model_and_processor(
     path_or_repo: str | Path,
     *,
@@ -470,30 +607,29 @@ def load_model_and_processor(
     skip_vision: bool = False,
     **kwargs: Any,
 ) -> tuple[Any, Any]:
-    """Load an MLX model + processor via Heylook's native loader or ``mlx_vlm``."""
-    from heylook_llm.providers.common import mlx_vlm_adapter
+    """Load an MLX model + processor via Heylook's native registry or optional ``mlx-lm``."""
+    del kwargs
+    from ._primitives.processor import attach_processor_detokenizer, resolve_model_path
 
     resolved_dir = _resolve_local_dir(path_or_repo)
     if resolved_dir is None:
-        return mlx_vlm_adapter.load_model_and_processor(
-            str(path_or_repo),
-            adapter_path=adapter_path,
-            lazy=lazy,
-            strict=strict,
-            skip_audio=skip_audio,
-            **kwargs,
-        )
+        resolved_dir = resolve_model_path(path_or_repo)
+
     backend, canon_mt = resolve_loader_backend(resolved_dir)
+    if backend == "native" and canon_mt == "embedding_gemma2":
+        return load_embedding_model_and_processor(resolved_dir, lazy=lazy)
+
     spec = get_native_model_spec(canon_mt) if backend == "native" else None
     if spec is None or canon_mt is None:
-        return mlx_vlm_adapter.load_model_and_processor(
-            str(path_or_repo),
-            adapter_path=adapter_path,
-            lazy=lazy,
-            strict=strict,
-            skip_audio=skip_audio,
-            **kwargs,
-        )
+        if backend == "mlx_lm" and _mlx_lm_available():
+            import mlx_lm
+
+            raw_model, tokenizer = mlx_lm.load(
+                str(resolved_dir), adapter_path=adapter_path, lazy=lazy
+            )
+            processor = attach_processor_detokenizer(tokenizer, resolved_dir)
+            return _MlxLmModelWrapper(raw_model), processor
+        raise _unsupported_model_error(resolved_dir, canon_mt)
 
     from ._primitives.loader import (
         install_model_weights,
@@ -531,7 +667,9 @@ def load_model_and_processor(
     mx.clear_cache()
 
     if adapter_path:
-        model = mlx_vlm_adapter.apply_lora_layers(model, adapter_path)
+        from ._primitives.lora import apply_lora_layers
+
+        model = apply_lora_layers(model, adapter_path)
         model.eval()
 
     model.is_native_model = True
@@ -546,6 +684,10 @@ def load_model_and_processor(
     if not lazy and callable(getattr(model.language_model, "bind_runtime_optimizations", None)):
         model.language_model.bind_runtime_optimizations()
 
+    use_vlm = canon_mt in spec.vlm_types and (
+        not spec.require_vision_config_for_vlm or bool(raw_cfg.get("vision_config"))
+    )
+    eos_ids = getattr(cfg, "eos_token_id", None)
     if (
         spec.custom_processor_loader
         and spec.custom_processor_sentinel
@@ -554,83 +696,90 @@ def load_model_and_processor(
         mod_path, fn_name = spec.custom_processor_loader.split(":", 1)
         loader_fn = _import_attr(mod_path, fn_name)
         processor = loader_fn(resolved_dir)
-        processor = mlx_vlm_adapter.attach_processor_detokenizer(
+        processor = attach_processor_detokenizer(
             processor,
             resolved_dir,
-            eos_token_ids=getattr(cfg, "eos_token_id", None),
+            eos_token_ids=eos_ids,
+        )
+    elif use_vlm and spec.vlm_processor_loader:
+        mod_path, fn_name = spec.vlm_processor_loader.split(":", 1)
+        loader_fn = _import_attr(mod_path, fn_name)
+        processor = loader_fn(resolved_dir)
+        processor = attach_processor_detokenizer(
+            processor,
+            resolved_dir,
+            eos_token_ids=eos_ids,
         )
     else:
-        processor = mlx_vlm_adapter.load_processor_for_checkpoint(
-            resolved_dir,
-            model_type=canon_mt,
-            eos_token_ids=getattr(cfg, "eos_token_id", None),
-        )
+        processor = _load_text_tokenizer_processor(resolved_dir, eos_ids)
     return model, processor
 
 
 def load_drafter(path_or_repo: str | Path, *, lazy: bool = False) -> tuple[Any, str]:
-    """Load an MTP or DFlash drafter natively when supported, else via ``mlx_vlm``."""
-    from heylook_llm.providers.common import mlx_vlm_adapter
-
+    """Load an MTP or DFlash drafter via Heylook's native registry."""
     resolved_dir = _resolve_local_dir(path_or_repo)
-    if native_models_enabled() and resolved_dir is not None:
-        from ._primitives.loader import load_checkpoint_config
+    if resolved_dir is None:
+        raise ValueError(
+            f"Unsupported drafter path {path_or_repo!r}: local directory not found."
+        )
+    from ._primitives.loader import load_checkpoint_config
 
-        raw_cfg = load_checkpoint_config(resolved_dir)
-        drafter_spec = _match_drafter_spec(raw_cfg)
-        if drafter_spec is not None:
-            return _load_standalone_drafter(
-                drafter_spec, raw_cfg, resolved_dir, lazy=lazy
+    raw_cfg = load_checkpoint_config(resolved_dir)
+    drafter_spec = _match_drafter_spec(raw_cfg)
+    if drafter_spec is not None:
+        return _load_standalone_drafter(
+            drafter_spec, raw_cfg, resolved_dir, lazy=lazy
+        )
+
+    mt = str(raw_cfg.get("model_type") or "")
+    model_spec = get_native_model_spec(mt)
+    if (
+        model_spec is not None
+        and model_spec.bundled_mtp_module
+        and model_spec.bundled_mtp_probe
+        and model_spec.bundled_mtp_loader
+    ):
+        probe_fn = _import_attr(
+            model_spec.bundled_mtp_module, model_spec.bundled_mtp_probe
+        )
+        if probe_fn(resolved_dir):
+            load_fn = _import_attr(
+                model_spec.bundled_mtp_module, model_spec.bundled_mtp_loader
             )
+            drafter = load_fn(resolved_dir, lazy=lazy)
+            drafter.is_native_drafter = True
+            drafter._heylook_native_drafter = True
+            return drafter, "mtp"
 
-        mt = str(raw_cfg.get("model_type") or "")
-        model_spec = get_native_model_spec(mt)
-        if (
-            model_spec is not None
-            and model_spec.bundled_mtp_module
-            and model_spec.bundled_mtp_probe
-            and model_spec.bundled_mtp_loader
-        ):
-            probe_fn = _import_attr(
-                model_spec.bundled_mtp_module, model_spec.bundled_mtp_probe
-            )
-            if probe_fn(resolved_dir):
-                load_fn = _import_attr(
-                    model_spec.bundled_mtp_module, model_spec.bundled_mtp_loader
-                )
-                drafter = load_fn(resolved_dir, lazy=lazy)
-                drafter.is_native_drafter = True
-                drafter._heylook_native_drafter = True
-                return drafter, "mtp"
-
-    if lazy:
-        return mlx_vlm_adapter.load_drafter(str(path_or_repo), lazy=True)
-    return mlx_vlm_adapter.load_drafter(str(path_or_repo))
+    raise ValueError(
+        f"Unsupported MLX drafter model_type {mt!r} at {resolved_dir}. "
+        f"Supported native drafter types: {', '.join(sorted(_DRAFTER_SPEC_BY_TYPE))}."
+    )
 
 
 def validate_drafter_compatibility(target_model: Any, drafter: Any, kind: str) -> None:
     """Validate that ``drafter`` fits ``target_model``."""
-    from heylook_llm.providers.common import mlx_vlm_adapter
-
-    if is_native_model(target_model) or is_native_drafter(drafter):
-        validate_fn = getattr(drafter, "validate_target_compatibility", None)
-        if callable(validate_fn):
-            validate_fn(target_model)
-        target_args = getattr(
-            getattr(target_model, "language_model", target_model), "args", None
+    if not (is_native_model(target_model) or is_native_drafter(drafter)):
+        raise ValueError(
+            f"Unsupported non-native target/drafter pair ({type(target_model).__name__}, "
+            f"{type(drafter).__name__}, kind={kind!r})."
         )
-        t_hidden = getattr(target_args, "hidden_size", None)
-        if kind == "mtp":
-            d_hidden = getattr(getattr(drafter, "args", None), "hidden_size", None)
-            if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
-                raise ValueError(
-                    f"MTP hidden_size ({d_hidden}) does not match target ({t_hidden})."
-                )
-        elif kind == "dflash":
-            d_hidden = getattr(getattr(drafter, "config", None), "hidden_size", None)
-            if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
-                raise ValueError(
-                    f"DFlash hidden_size ({d_hidden}) does not match target ({t_hidden})."
-                )
-        return
-    mlx_vlm_adapter.validate_drafter_compatibility(target_model, drafter, kind)
+    validate_fn = getattr(drafter, "validate_target_compatibility", None)
+    if callable(validate_fn):
+        validate_fn(target_model)
+    target_args = getattr(
+        getattr(target_model, "language_model", target_model), "args", None
+    )
+    t_hidden = getattr(target_args, "hidden_size", None)
+    if kind == "mtp":
+        d_hidden = getattr(getattr(drafter, "args", None), "hidden_size", None)
+        if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
+            raise ValueError(
+                f"MTP hidden_size ({d_hidden}) does not match target ({t_hidden})."
+            )
+    elif kind == "dflash":
+        d_hidden = getattr(getattr(drafter, "config", None), "hidden_size", None)
+        if t_hidden is not None and d_hidden is not None and int(t_hidden) != int(d_hidden):
+            raise ValueError(
+                f"DFlash hidden_size ({d_hidden}) does not match target ({t_hidden})."
+            )

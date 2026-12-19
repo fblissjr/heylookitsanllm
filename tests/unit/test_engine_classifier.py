@@ -35,7 +35,7 @@ def _cov(*rows_caps):
 
 class TestArms:
     def test_runtime_and_vision_decide_the_arm(self):
-        cov = _cov((_row("t", "mlx-vlm"), ["chat"]),
+        cov = _cov((_row("t", "mlx"), ["chat"]),
                    (_row("v", "mlx-vlm"), ["chat", "vision"]),
                    (_row("g", "llama.cpp"), ["chat", "vision"]))
         assert cov.by_engine == {"t": "mlx-text", "v": "mlx-vision", "g": "gguf"}
@@ -53,13 +53,13 @@ class TestArms:
     def test_residency_is_carried_through(self):
         # The only cheapness signal a live harness has when choosing an arm's
         # model; losing it makes the smoke run cost a cold load it did not need.
-        cov = _cov((_row("a", "mlx-vlm", loaded=True), []), (_row("b", "mlx-vlm"), []))
+        cov = _cov((_row("a", "mlx", loaded=True), []), (_row("b", "mlx"), []))
         assert cov.resident == {"a"}
 
 
 class TestCoverageReport:
     def test_every_arm_is_reported_and_an_empty_one_is_never_green(self):
-        cov = _cov((_row("t", "mlx-vlm"), []), (_row("v", "mlx-vlm"), ["vision"]))
+        cov = _cov((_row("t", "mlx"), []), (_row("v", "mlx"), ["vision"]))
         text = format_coverage(cov, spanned=["mlx-text"])
         for arm in ARMS:
             assert arm in text

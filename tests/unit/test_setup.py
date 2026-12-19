@@ -303,7 +303,7 @@ class TestInteractivePlanAndMain:
     def test_interactive_prompts_populate_plan(self, tmp_path: Path):
         probe = _make_probe(tmp_path, config_exists=False)
         args = setup_mod.build_parser().parse_args(["--config", str(probe.config_path)])
-        answers = iter([str(tmp_path / "models"), "y", "n", "n", "y"])
+        answers = iter([str(tmp_path / "models"), "n", "n", "y"])
 
         with (
             patch.object(sys.stdin, "isatty", return_value=True),
@@ -313,7 +313,7 @@ class TestInteractivePlanAndMain:
 
         assert plan.update_config is True
         assert plan.models_dirs == [str(tmp_path / "models")]
-        assert plan.mlx_vlm_overlay is True
+        assert plan.mlx_vlm_overlay is False
         assert plan.mlx_overlay is False
         assert plan.build_llama is False
         assert plan.install_service is True
@@ -352,7 +352,6 @@ class TestInteractivePlanAndMain:
         assert ran == [
             ["uv", "sync", "--no-dev"],
             ["uv", "run", "--no-sync", "heylook", "presets", "sync", "--bundled", "--apply"],
-            ["uv", "run", "scripts/build_mlx.py", "--only", "mlx-vlm"],
         ]
 
     def test_main_check_only_writes_nothing(self, tmp_path: Path):

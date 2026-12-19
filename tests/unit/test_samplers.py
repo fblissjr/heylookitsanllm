@@ -176,8 +176,27 @@ class TestSparseTopKSamplerAndLeviathan:
     def test_sparse_top_k_matches_full_vocab_truncation_exactly(
         self, temp, top_p, min_p, top_k
     ):
-        from mlx_vlm.sample_utils import apply_min_p, apply_top_k, apply_top_p
         from heylook_llm.providers.common.samplers import build
+
+        def _ref_top_p(lp: mx.array, p: float) -> mx.array:
+            probs = mx.exp(lp)
+            order = mx.argsort(-probs, axis=-1)
+            sorted_probs = mx.take_along_axis(probs, order, axis=-1)
+            cumsum = mx.cumsum(sorted_probs, axis=-1)
+            drop_sorted = (cumsum - sorted_probs) > p
+            drop = mx.put_along_axis(mx.zeros_like(drop_sorted), order, drop_sorted, axis=-1)
+            return mx.where(drop, mx.full(lp.shape, -mx.inf, dtype=lp.dtype), lp)
+
+        def _ref_min_p(lp: mx.array, min_p: float) -> mx.array:
+            log_max = mx.max(lp, axis=-1, keepdims=True)
+            thresh = log_max + mx.log(mx.array(min_p, dtype=lp.dtype))
+            return mx.where(lp < thresh, mx.full(lp.shape, -mx.inf, dtype=lp.dtype), lp)
+
+        def _ref_top_k(lp: mx.array, k: int) -> mx.array:
+            order = mx.argsort(-lp, axis=-1)
+            keep_k = mx.arange(lp.shape[-1])[None, :] < k
+            keep = mx.put_along_axis(mx.zeros_like(keep_k), order, mx.broadcast_to(keep_k, lp.shape), axis=-1)
+            return mx.where(keep, lp, mx.full(lp.shape, -mx.inf, dtype=lp.dtype))
 
         mx.random.seed(99)
         logits = mx.random.normal((3, 64), dtype=mx.float32) * 2.5
@@ -188,10 +207,10 @@ class TestSparseTopKSamplerAndLeviathan:
         ref = logits * (1.0 / temp)
         if 0.0 < top_p < 1.0:
             ref = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
-            ref = apply_top_p(ref, top_p)
+            ref = _ref_top_p(ref, top_p)
         if min_p != 0.0:
-            ref = apply_min_p(ref, min_p, 1)
-        ref = apply_top_k(ref, top_k)
+            ref = _ref_min_p(ref, min_p)
+        ref = _ref_top_k(ref, top_k)
         ref_probs = mx.softmax(ref, axis=-1)
 
         sampler, _ = build(
@@ -460,25 +479,10 @@ class TestResolveEffectiveSamplingTrace:
             for d in report.dropped
         )
 
-        # MLX diffusion constrains SamplingReport to thinking + explicit temp/max_tokens
-        mlx = MLXProvider("diff-1", {"model_path": "", "top_p": 0.9}, verbose=False)
+        # MLX AR drops inactive thinking_budget_tokens from receipt while keeping merged_config intact
+        mlx = MLXProvider("ar-1", {"model_path": "", "top_p": 0.9}, verbose=False)
         mlx._vendor_sampling = {}
         mlx._template_info = SimpleNamespace(chat_template=None, supports_enable_thinking=False)
-        mlx.is_diffusion = True
-        req_diff = ChatRequest.model_validate({
-            "model": "diff-1",
-            "messages": [{"role": "user", "content": "hi"}],
-            "temperature": 0.7,
-            "top_k": 40,
-        })
-        _, diff_report = mlx._apply_model_defaults_with_sampling(req_diff)
-        assert set(diff_report.values.keys()) == {"temperature", "enable_thinking"}
-        diff_dropped = {d["key"]: d["reason"] for d in diff_report.dropped}
-        assert diff_dropped["top_p"] == "unsupported_capability"
-        assert diff_dropped["top_k"] == "unsupported_capability"
-
-        # MLX AR drops inactive thinking_budget_tokens from receipt while keeping merged_config intact
-        mlx.is_diffusion = False
         mlx.config["enable_thinking"] = True
         req_mlx = ChatRequest.model_validate({
             "model": "diff-1",

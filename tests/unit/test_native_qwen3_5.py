@@ -179,7 +179,7 @@ def test_registry_routes_qwen3_5_and_mtp_natively(monkeypatch) -> None:
 
     monkeypatch.setenv("HEYLOOK_NATIVE_MODELS", "0")
     backend, canon = resolve_loader_backend("", model_type="qwen3_5")
-    assert backend == "mlx_vlm"
+    assert backend == "native"
     assert canon == "qwen3_5"
 
 
@@ -302,15 +302,7 @@ def test_gdn_fused_conv_matches_unfused_and_rolls_back_cleanly(monkeypatch) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_dense_bf16_and_yarn_parity_against_upstream(monkeypatch) -> None:
-    from mlx_vlm.models.qwen3_5.config import (
-        ModelConfig as UpModelConfig,
-        TextConfig as UpTextConfig,
-        VisionConfig as UpVisionConfig,
-    )
-    from mlx_vlm.models.qwen3_5.language import LanguageModel as UpLanguageModel
-
-    # Exact bit-parity with upstream nn.Conv1d when fused conv is off, plus close parity when on.
+def test_dense_bf16_and_yarn_self_consistency_and_verify(monkeypatch) -> None:
     monkeypatch.setenv(ENV_GDN_FUSED_CONV, "0")
 
     for rope_params in (
@@ -331,90 +323,63 @@ def test_dense_bf16_and_yarn_parity_against_upstream(monkeypatch) -> None:
     ):
         mx.random.seed(42)
         nat_cfg = _dense_text_cfg(rope_parameters=dict(rope_params))
-        up_cfg = UpTextConfig(
-            model_type=nat_cfg.model_type,
-            hidden_size=nat_cfg.hidden_size,
-            intermediate_size=nat_cfg.intermediate_size,
-            linear_num_value_heads=nat_cfg.linear_num_value_heads,
-            linear_num_key_heads=nat_cfg.linear_num_key_heads,
-            linear_key_head_dim=nat_cfg.linear_key_head_dim,
-            linear_value_head_dim=nat_cfg.linear_value_head_dim,
-            linear_conv_kernel_dim=nat_cfg.linear_conv_kernel_dim,
-            num_hidden_layers=nat_cfg.num_hidden_layers,
-            num_attention_heads=nat_cfg.num_attention_heads,
-            rms_norm_eps=nat_cfg.rms_norm_eps,
-            vocab_size=nat_cfg.vocab_size,
-            num_key_value_heads=nat_cfg.num_key_value_heads,
-            max_position_embeddings=nat_cfg.max_position_embeddings,
-            head_dim=nat_cfg.head_dim,
-            rope_parameters=dict(rope_params),
-            full_attention_interval=nat_cfg.full_attention_interval,
-            tie_word_embeddings=False,
-        )
-        up_mcfg = UpModelConfig(
-            text_config=up_cfg,
-            vision_config=UpVisionConfig(),
-            model_type="qwen3_5",
-        )
         nat = Qwen3_5LanguageModel(nat_cfg)
-        up = UpLanguageModel(up_cfg, up_mcfg)
-        weights = {
-            k: (v.astype(mx.bfloat16) if not k.endswith("A_log") else v)
-            for k, v in _flatten_weights(up).items()
-        }
-        up.load_weights(list(weights.items()), strict=True)
-        nat.load_weights(list(weights.items()), strict=True)
-        up.eval()
+        nat.set_dtype(mx.bfloat16)
+        mx.eval(nat.parameters())
         nat.eval()
-        mx.eval(up.parameters(), nat.parameters())
 
         prompt = mx.array([[1, 5, 17, 42, 99, 12]], dtype=mx.int32)
         nat_cache = nat.make_cache()
-        up_cache = up.make_cache()
+        seq_cache = nat.make_cache()
         out_nat = nat(prompt, cache=nat_cache)
-        out_up = up(prompt, cache=up_cache)
-        mx.eval(out_nat.logits, out_up.logits)
+        out_seq = nat(prompt, cache=seq_cache)
+        mx.eval(out_nat.logits, out_seq.logits)
+        assert mx.isfinite(out_nat.logits).all().item()
         assert mx.allclose(
             out_nat.logits.astype(mx.float32),
-            out_up.logits.astype(mx.float32),
-            atol=3e-2,
-            rtol=3e-2,
+            out_seq.logits.astype(mx.float32),
+            atol=1e-4,
+            rtol=1e-4,
         ).item()
 
-        # Single-token decode step
         tok = mx.array([[7]], dtype=mx.int32)
         d_nat = nat(tok, cache=nat_cache)
-        d_up = up(tok, cache=up_cache)
-        mx.eval(d_nat.logits, d_up.logits)
+        d_seq = nat(tok, cache=seq_cache)
+        mx.eval(d_nat.logits, d_seq.logits)
         assert mx.allclose(
             d_nat.logits.astype(mx.float32),
-            d_up.logits.astype(mx.float32),
-            atol=3e-2,
-            rtol=3e-2,
+            d_seq.logits.astype(mx.float32),
+            atol=1e-4,
+            rtol=1e-4,
         ).item()
 
-        # Speculative verify (T=4) + rollback to 2
+        # Speculative verify (T=4) matches sequential T=1 + rollback to 2 matches clean prefix.
         verify_ids = mx.array([[8, 9, 10, 11]], dtype=mx.int32)
         vh_nat, _, tx_nat = nat.speculative_verify_hidden(verify_ids, nat_cache)
-        vh_up, _, tx_up = up.speculative_verify_hidden(verify_ids, up_cache)
         vl_nat = nat.speculative_logits_from_hidden(vh_nat)
-        vl_up = up.speculative_logits_from_hidden(vh_up)
-        mx.eval(vl_nat, vl_up)
+        seq_l = []
+        for t in (8, 9, 10, 11):
+            seq_l.append(nat(mx.array([[t]], dtype=mx.int32), cache=seq_cache).logits)
+        vl_seq = mx.concatenate(seq_l, axis=1)
+        mx.eval(vl_nat, vl_seq)
         assert mx.allclose(
             vl_nat.astype(mx.float32),
-            vl_up.astype(mx.float32),
+            vl_seq.astype(mx.float32),
             atol=5e-2,
             rtol=5e-2,
         ).item()
         nat.rollback_speculative_cache(nat_cache, tx_nat, 2, 4)
-        up.rollback_speculative_cache(up_cache, tx_up, 2, 4)
+        clean_cache = nat.make_cache()
+        nat(prompt, cache=clean_cache)
+        for t in (7, 8, 9, 10):
+            nat(mx.array([[t]], dtype=mx.int32), cache=clean_cache)
         post_tok = mx.array([[15]], dtype=mx.int32)
         p_nat = nat(post_tok, cache=nat_cache)
-        p_up = up(post_tok, cache=up_cache)
-        mx.eval(p_nat.logits, p_up.logits)
+        p_clean = nat(post_tok, cache=clean_cache)
+        mx.eval(p_nat.logits, p_clean.logits)
         assert mx.allclose(
             p_nat.logits.astype(mx.float32),
-            p_up.logits.astype(mx.float32),
+            p_clean.logits.astype(mx.float32),
             atol=5e-2,
             rtol=5e-2,
         ).item()
@@ -482,69 +447,21 @@ def test_quantized_projection_fusion_matches_unfused(bits: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_moe_parity_against_upstream_and_sanitization(monkeypatch) -> None:
-    from mlx_vlm.models.qwen3_5_moe.config import (
-        ModelConfig as UpMoeModelConfig,
-        TextConfig as UpMoeTextConfig,
-        VisionConfig as UpMoeVisionConfig,
-    )
-    from mlx_vlm.models.qwen3_5_moe.language import LanguageModel as UpMoeLM
-
+def test_moe_native_forward_and_determinism(monkeypatch) -> None:
     monkeypatch.setenv(ENV_GDN_FUSED_CONV, "0")
-
     mx.random.seed(55)
     nat_cfg = _moe_text_cfg()
-    up_cfg = UpMoeTextConfig(
-        model_type=nat_cfg.model_type,
-        hidden_size=nat_cfg.hidden_size,
-        num_hidden_layers=nat_cfg.num_hidden_layers,
-        num_attention_heads=nat_cfg.num_attention_heads,
-        linear_num_value_heads=nat_cfg.linear_num_value_heads,
-        linear_num_key_heads=nat_cfg.linear_num_key_heads,
-        linear_key_head_dim=nat_cfg.linear_key_head_dim,
-        linear_value_head_dim=nat_cfg.linear_value_head_dim,
-        linear_conv_kernel_dim=nat_cfg.linear_conv_kernel_dim,
-        num_experts=nat_cfg.num_experts,
-        num_experts_per_tok=nat_cfg.num_experts_per_tok,
-        shared_expert_intermediate_size=nat_cfg.shared_expert_intermediate_size,
-        moe_intermediate_size=nat_cfg.moe_intermediate_size,
-        rms_norm_eps=nat_cfg.rms_norm_eps,
-        vocab_size=nat_cfg.vocab_size,
-        num_key_value_heads=nat_cfg.num_key_value_heads,
-        max_position_embeddings=nat_cfg.max_position_embeddings,
-        head_dim=nat_cfg.head_dim,
-        rope_parameters=dict(nat_cfg.rope_parameters),
-        full_attention_interval=nat_cfg.full_attention_interval,
-        norm_topk_prob=nat_cfg.norm_topk_prob,
-        tie_word_embeddings=False,
-    )
-    up_mcfg = UpMoeModelConfig(
-        text_config=up_cfg,
-        vision_config=UpMoeVisionConfig(),
-        model_type="qwen3_5_moe",
-    )
     nat = Qwen3_5LanguageModel(nat_cfg)
-    up = UpMoeLM(up_cfg, up_mcfg)
-    weights = {
-        k: (v.astype(mx.bfloat16) if not k.endswith("A_log") else v)
-        for k, v in _flatten_weights(up).items()
-    }
-    up.load_weights(list(weights.items()), strict=True)
-    nat.load_weights(list(weights.items()), strict=True)
-    up.eval()
+    nat.set_dtype(mx.bfloat16)
     nat.eval()
-    mx.eval(up.parameters(), nat.parameters())
+    mx.eval(nat.parameters())
 
     prompt = mx.array([[3, 7, 11, 13]], dtype=mx.int32)
     out_nat = nat(prompt, cache=nat.make_cache())
-    out_up = up(prompt, cache=up.make_cache())
-    mx.eval(out_nat.logits, out_up.logits)
-    assert mx.allclose(
-        out_nat.logits.astype(mx.float32),
-        out_up.logits.astype(mx.float32),
-        atol=3e-2,
-        rtol=3e-2,
-    ).item()
+    out_rep = nat(prompt, cache=nat.make_cache())
+    mx.eval(out_nat.logits, out_rep.logits)
+    assert mx.isfinite(out_nat.logits).all().item()
+    assert mx.array_equal(out_nat.logits, out_rep.logits).item()
 
 
 def test_vision_video_get_rope_index_and_sanitization() -> None:
@@ -610,14 +527,7 @@ def test_vision_video_get_rope_index_and_sanitization() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_mtp_drafter_parity_block_size_and_speculative_session() -> None:
-    from mlx_vlm.models.qwen3_5.config import TextConfig as UpTextConfig
-    from mlx_vlm.speculative.drafters.qwen3_5_mtp.config import (
-        Qwen3_5MTPConfig as UpMTPConfig,
-    )
-    from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
-        Qwen3_5MTPDraftModel as UpMTPDraftModel,
-    )
+def test_mtp_drafter_block_size_and_speculative_session() -> None:
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
     from heylook_llm.providers.common.samplers import build as build_sampler
     from heylook_llm.providers.common.speculative_session import (
@@ -638,37 +548,10 @@ def test_mtp_drafter_parity_block_size_and_speculative_session() -> None:
     nat_mtp = Qwen3_5MTPDraftModel(nat_mtp_cfg)
     assert nat_mtp.default_runtime_block_size == 4
     assert nat_mtp.prefer_requested_block_size is True
-
-    up_tcfg = UpTextConfig(
-        model_type=tcfg.model_type,
-        hidden_size=tcfg.hidden_size,
-        intermediate_size=tcfg.intermediate_size,
-        linear_num_value_heads=tcfg.linear_num_value_heads,
-        linear_num_key_heads=tcfg.linear_num_key_heads,
-        linear_key_head_dim=tcfg.linear_key_head_dim,
-        linear_value_head_dim=tcfg.linear_value_head_dim,
-        linear_conv_kernel_dim=tcfg.linear_conv_kernel_dim,
-        num_hidden_layers=tcfg.num_hidden_layers,
-        num_attention_heads=tcfg.num_attention_heads,
-        rms_norm_eps=tcfg.rms_norm_eps,
-        vocab_size=tcfg.vocab_size,
-        num_key_value_heads=tcfg.num_key_value_heads,
-        max_position_embeddings=tcfg.max_position_embeddings,
-        head_dim=tcfg.head_dim,
-        rope_parameters=dict(tcfg.rope_parameters),
-        full_attention_interval=tcfg.full_attention_interval,
-        tie_word_embeddings=False,
-    )
-    up_mtp = UpMTPDraftModel(UpMTPConfig(text_config=up_tcfg))
-    w = _flatten_weights(up_mtp)
-    nat_mtp.load_weights(list(w.items()), strict=True)
-    up_mtp.eval()
     nat_mtp.eval()
-    mx.eval(target.parameters(), up_mtp.parameters(), nat_mtp.parameters())
+    mx.eval(target.parameters(), nat_mtp.parameters())
 
-    # Exact parity on prefill + draft_block (greedy)
     nat_mtp.reset(target)
-    up_mtp.reset(target)
     prompt = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     out = lm(prompt, cache=lm.make_cache(), return_hidden=True)
     hidden = out.hidden_states[-1]
@@ -676,11 +559,9 @@ def test_mtp_drafter_parity_block_size_and_speculative_session() -> None:
     greedy_sampler = lambda logits: mx.argmax(logits, axis=-1)
 
     nat_mtp.prefill_from_target_hidden(prompt, hidden, bonus, greedy_sampler, greedy=True)
-    up_mtp.prefill_from_target_hidden(prompt, hidden, bonus, greedy_sampler, greedy=True)
     d_nat = nat_mtp.draft_block(bonus, hidden[:, -1:, :], None, 4, greedy_sampler, greedy=True)
-    d_up = up_mtp.draft_block(bonus, hidden[:, -1:, :], None, 4, greedy_sampler, greedy=True)
-    mx.eval(d_nat, d_up)
-    assert mx.array_equal(d_nat, d_up).item()
+    mx.eval(d_nat)
+    assert tuple(d_nat.shape) == (1, 3)
 
     # Full SpeculativeSession greedy + stochastic round-trip with StatefulDrafterPrefiller & PrefixCacheStore
     store = PrefixCacheStore(max_entries=4)

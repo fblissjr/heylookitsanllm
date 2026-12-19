@@ -20,7 +20,6 @@ import mlx.core as mx
 from .. import json_codec
 from ..config import ChatRequest, ModelMetrics
 from ..models.registry import load_model_and_processor as vlm_load
-from ..samplers import DIFFUSION_REQUEST_FIELDS as DIFFUSION_REQUEST_FIELDS
 from ..tool_calling import (
     AtemToolStreamFilter,
     Qwen4ToolStreamFilter,
@@ -35,9 +34,7 @@ from .base import (
     SamplingReport,
     describe_oom_headroom,
 )
-from .common import mlx_vlm_adapter
 from .common.embedding import is_oom_error
-from .common.gemma4_vision import bind_position_gather
 from .common.generation_core import continuation_detokenizer, detokenizer_source
 from .common.generation_gate import GenerationCancelled, get_process_gate
 from .common.loader_routing import (
@@ -49,16 +46,13 @@ from .common.mlx_loader import (
     apply_transformers_patches,
     clear_mlx_cache,
     collect_mlx_metrics,
-    detect_diffusion,
     load_mlx_drafter,
     load_mlx_model,
     load_vlm_with_fallback,
     unload_mlx_provider,
-    warmup_diffusion,
     warmup_mlx_provider,
 )
 from .common.mlx_strategies import (
-    DiffusionStrategy,
     UnifiedTextStrategy,
     VLMVisionStrategy,
     apply_mlx_model_defaults_with_sampling,
@@ -93,7 +87,7 @@ apply_transformers_patches()
 
 
 class MLXProvider(BaseProvider):
-    """MLX inference provider over native ``B=1`` modules and ``mlx-vlm``."""
+    """MLX inference provider over native ``B=1`` modules and optional ``mlx-lm``."""
 
     provider_name = "mlx"
 
@@ -110,7 +104,6 @@ class MLXProvider(BaseProvider):
         self.is_vlm = resolve_serves_vision(
             self.config, lambda: read_model_type(self.config.get("model_path", ""))
         )
-        self.is_diffusion = False
         self._strategies: Dict[str, Any] = {}
         self._vendor_sampling = None
         self._gen_gate = get_process_gate(int(self.config.get("max_queue_depth", 8)))
@@ -132,13 +125,10 @@ class MLXProvider(BaseProvider):
         return _describe_spec_in_force(self)
 
     def load_model(self):
-        load_mlx_model(self, bind_pos_gather=bind_position_gather)
+        load_mlx_model(self)
 
     def _load_drafter(self):
         return load_mlx_drafter(self)
-
-    def _detect_diffusion(self) -> bool:
-        return detect_diffusion(self.model, self.model_id)
 
     def _load_vlm_with_fallback(self, model_path):
         return load_vlm_with_fallback(self, model_path, vlm_load_fn=vlm_load)
@@ -161,10 +151,6 @@ class MLXProvider(BaseProvider):
                 context_length=self.context_length,
                 owner=self,
             )
-        if self.is_diffusion:
-            self._strategies["diffusion"] = DiffusionStrategy(
-                model_config=self.config, template_info=tinfo
-            )
 
     def _supports_system_media(self) -> bool:
         if not self.is_vlm:
@@ -180,7 +166,7 @@ class MLXProvider(BaseProvider):
         return False
 
     def _serves_video(self) -> bool:
-        if not self.is_vlm or self.is_diffusion:
+        if not self.is_vlm:
             return False
         if not serves_video_for_config("mlx", self.config):
             return False
@@ -245,12 +231,15 @@ class MLXProvider(BaseProvider):
             return Qwen4ToolStreamFilter(tools)
         if parser_name == "atem":
             return AtemToolStreamFilter(tools)
-        tool_module = mlx_vlm_adapter.load_tool_module(parser_name)
-        if tool_module is None:
+        from ..tool_parsers import load_tool_module, process_tool_calls
+
+        try:
+            tool_module = load_tool_module(parser_name)
+        except ValueError:
             return None
 
         def _extract(span: str):
-            res = mlx_vlm_adapter.process_tool_calls(span, tool_module, tools)
+            res = process_tool_calls(span, tool_module, tools)
             return res.calls, res.remaining_text
 
         return ToolCallStreamFilter(
@@ -295,12 +284,7 @@ class MLXProvider(BaseProvider):
                     has_images, has_videos, sampling_report = validate_mlx_request_capabilities(
                         self, request, effective_request, sampling_report
                     )
-                    if self.is_diffusion:
-                        strategy = self._strategies["diffusion"]
-                        logging.info(
-                            f"[MLX STRATEGY] Diffusion path (images={has_images}) | Model: {self.model_id}"
-                        )
-                    elif self.is_vlm and (has_images or has_videos):
+                    if self.is_vlm and (has_images or has_videos):
                         strategy = self._strategies["vision"]
                         logging.info(
                             f"[MLX STRATEGY] Vision path (images={has_images}, videos={has_videos}) | Model: {self.model_id}"
@@ -378,9 +362,6 @@ class MLXProvider(BaseProvider):
 
     def warmup(self) -> None:
         warmup_mlx_provider(self, clear_cache_fn=mx.clear_cache)
-
-    def _warmup_diffusion(self, prompt_tokens: list) -> None:
-        warmup_diffusion(self, prompt_tokens)
 
     def get_metrics(self) -> ModelMetrics:
         return collect_mlx_metrics(self)

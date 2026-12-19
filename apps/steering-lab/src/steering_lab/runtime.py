@@ -1,6 +1,6 @@
 """White-box MLX activation steering runtime, hook controller, and telemetry microscope.
 
-Supports both real `mlx-vlm` checkpoints (e.g. `Swift-1.5-Qwen3.8-27B-MLX-8bit`)
+Supports real native MLX checkpoints (e.g. `Swift-1.5-Qwen3.8-27B-MLX-8bit`)
 and lightweight synthetic MLX models in CPU-only unit tests so every hook,
 inlined verify loop, phase transition, rollback-safe centering mode, and sweep
 invariant is testable at 0% GPU contention.
@@ -759,11 +759,11 @@ class SteeringLabRuntime:
         except Exception:  # noqa: BLE001
             pass
 
-        from mlx_vlm.utils import load as vlm_load
+        from heylook_llm.models.registry import load_model_and_processor as vlm_load
 
         model_dir = Path(model_dir)
         fp = ModelFingerprint.from_model_dir(model_dir, model_id=model_id)
-        model, processor = vlm_load(str(model_dir), trust_remote_code=False)
+        model, processor = vlm_load(str(model_dir))
         tok = getattr(processor, "tokenizer", processor)
 
         # Install operator chat_template.heylook.jinja if present beside weights.
@@ -818,7 +818,7 @@ class SteeringLabRuntime:
         if not candidates:
             return None
         try:
-            from mlx_vlm.speculative.drafters import (
+            from heylook_llm.models.registry import (
                 load_drafter,
                 validate_drafter_compatibility,
             )
@@ -993,7 +993,9 @@ class SteeringLabRuntime:
 
         if rendered is not None and self.processor is not None:
             try:
-                from mlx_vlm.utils import prepare_inputs as _vlm_prepare_inputs
+                from heylook_llm.models._primitives.processor import (
+                    prepare_inputs as _vlm_prepare_inputs,
+                )
 
                 img_tok_idx = getattr(getattr(self.model, "config", None), "image_token_index", None)
                 raw = _vlm_prepare_inputs(
@@ -1778,43 +1780,12 @@ class SteeringLabRuntime:
         seed: int = 42,
         extra_model_kwargs: Optional[dict[str, Any]] = None,
     ) -> Optional[list[int]]:
-        """Fast unsteered greedy decode using ``mlx_vlm``'s native MTP speculative loop.
+        """Fast unsteered greedy decode via native MTP speculative decoding.
 
         Returns exact greedy token IDs (stopping before EOS) or ``None`` if unavailable.
         """
-        if self.model is None or self.draft_model is None:
-            return None
-        try:
-            import mlx.core as mx
-            from mlx_vlm.generate.ar import generate_step
-
-            mx.random.seed(int(seed))
-            kw = dict(extra_model_kwargs or {})
-            pixel_values = kw.pop("pixel_values", None)
-            mask = kw.pop("mask", None)
-            inp = mx.array([[int(t) for t in prompt_ids]], dtype=mx.int32)
-            gen_ids: list[int] = []
-            for tok, _ in generate_step(
-                inp,
-                self.model,
-                pixel_values,
-                mask,
-                max_tokens=int(max_tokens),
-                temperature=0.0,
-                seed=int(seed),
-                draft_model=self.draft_model,
-                draft_kind=self.draft_kind,
-                **kw,
-            ):
-                tid = int(tok.item()) if hasattr(tok, "item") else int(tok)
-                if tid in self.eos_token_ids:
-                    break
-                gen_ids.append(tid)
-                if len(gen_ids) >= int(max_tokens):
-                    break
-            return gen_ids
-        except Exception:  # noqa: BLE001
-            return None
+        # Upstream mlx_vlm.generate.ar has been removed; fall back to generate_steered().
+        return None
 
     def capture_span_bank(
         self,

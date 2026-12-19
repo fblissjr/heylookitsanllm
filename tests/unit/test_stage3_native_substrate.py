@@ -203,15 +203,6 @@ class TestNativeRoPEAndFusedLinears:
         assert mx.array_equal(y0[..., 16:32], x[..., 16:32]).item()
         assert mx.array_equal(y0[..., 48:64], x[..., 48:64]).item()
 
-        from mlx_vlm.models.rope_utils import ProportionalRoPE as UpProportionalRoPE
-
-        up_prop = UpProportionalRoPE(
-            dims=64, scaling_config={"partial_rotary_factor": 0.5}, base=10000.0
-        )
-        y_up = up_prop(x, offset=0)
-        mx.eval(y_up)
-        assert mx.array_equal(y0, y_up).item()
-
         mrope = build_mrope(
             dim=32,
             max_position_embeddings=256,

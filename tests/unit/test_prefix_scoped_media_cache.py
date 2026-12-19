@@ -8,7 +8,7 @@ import mlx.core as mx
 import pytest
 from PIL import Image
 
-from heylook_llm.providers.common import b1_runner, gemma4_vision, vlm_engine
+from heylook_llm.providers.common import b1_runner, vlm_engine
 from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
 from heylook_llm.providers.common.vision_feature_cache import (
     VisionFeatureCache,
@@ -51,7 +51,7 @@ def _make_fake_apc():
 
 def _make_qwen_like_vlm(*, with_recurrent: bool, hidden_dim: int = 4, vocab_size: int = 64):
     """Toy Qwen4/Qwen3.5-like VLM tracking ViT calls and LM prefill lengths."""
-    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache, RotatingKVCache
 
     lm_calls: list[dict] = []
     vit_calls: list[list[list[int]]] = []
@@ -596,6 +596,8 @@ def test_gemma4_padding_invariant_hash_per_image_cache_and_offset_bidirectional_
 
     # 3. Offset-aware bidirectional vision mask overlay when cache.offset > 0 (k_len > q_len).
     class _FakeTextModel:
+        window_size = 0
+
         def _block_sequence_ids_for_mask(self, mm_ids):
             # Mark contiguous runs of == 1 with block id 0, text with -1.
             row = mm_ids[0].tolist()
@@ -612,7 +614,9 @@ def test_gemma4_padding_invariant_hash_per_image_cache_and_offset_bidirectional_
     ]
     base_mask = mx.array([[base_rows]], dtype=mx.bool_)
     mm_ids = mx.array([[0, 1, 1, 0]], dtype=mx.int32)
-    overlaid = gemma4_vision._apply_bidirectional_vision_overlay(
+    from heylook_llm.models.gemma4.language import Gemma4TextModel
+
+    overlaid = Gemma4TextModel._apply_bidirectional_vision_overlay(
         _FakeTextModel(), base_mask, mm_ids
     )
     mx.eval(overlaid)
@@ -649,7 +653,7 @@ def test_per_image_content_keys_matches_image_content_key_and_video_fails_closed
 
 @pytest.mark.unit
 def test_prefix_cache_store_lookup_respects_extra_hash_fn_and_ranges():
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     store = PrefixCacheStore(memory_max_bytes=64 * 1024 * 1024, max_entries=16)
     kv = KVCache()
@@ -721,7 +725,7 @@ def test_short_recurrent_suffix_skips_periodic_checkpoint_but_keeps_explicit_bou
 def test_qwen4_media_prefix_pure_text_suffix_skips_get_input_embeddings():
     """Restoring past all prefix media spans on Qwen4/Qwen3.5 uses suffix-only
     embed_tokens + restored rope_deltas and still reports v-hit X/X."""
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
 
     get_emb_calls: list[int] = []
     lm_calls: list[tuple[int, Optional[int]]] = []

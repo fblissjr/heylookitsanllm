@@ -9,14 +9,19 @@ import pytest
 
 def _import_qsa():
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import ArraysCache, CacheList, KVCache
-    from mlx_vlm.models.qwen4_exp.language import (
-        BatchQSAKVCache,
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache,
+        CacheList,
+        KVCache,
         QSAKVCache,
-        QSAQuantizedKVCache,
+        QuantizedKVCache,
     )
 
-    return mx, ArraysCache, CacheList, KVCache, QSAKVCache, BatchQSAKVCache, QSAQuantizedKVCache
+    class BatchQSAKVCache:
+        def __init__(self, _left_padding):
+            pass
+
+    return mx, ArraysCache, CacheList, KVCache, QSAKVCache, BatchQSAKVCache, QuantizedKVCache
 
 
 def _make_qsa_cache(

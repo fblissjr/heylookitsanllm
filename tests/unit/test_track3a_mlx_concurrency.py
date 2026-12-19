@@ -94,7 +94,7 @@ def test_mlx_provider_warmup_acquires_gen_gate_and_respects_drain(monkeypatch):
     p.config = {}
     p.verbose = False
     p._embedding = None
-    p.is_diffusion = False
+    p.is_vlm = False
     p._stop_tokens = set()
     p.model = SimpleNamespace()
     p.processor = SimpleNamespace()
@@ -258,7 +258,7 @@ def test_mlx_provider_snapshot_warm_import_lease_gated_and_unload_skips_clear_wh
     p.config = {}
     p.verbose = False
     p._embedding = None
-    p.is_diffusion = False
+    p.is_vlm = False
     p._stop_tokens = set()
     p.model = SimpleNamespace()
     p.processor = SimpleNamespace()

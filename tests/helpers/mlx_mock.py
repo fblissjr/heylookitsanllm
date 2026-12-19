@@ -28,7 +28,6 @@ def real_mlx_available() -> bool:
     """
     try:
         import mlx.core  # noqa: F401
-        import mlx_vlm  # noqa: F401
     except Exception:
         return False
     return True
@@ -58,7 +57,6 @@ def create_mlx_module_mocks() -> dict:
 
     Covers:
     - mlx, mlx.core, mlx.nn
-    - mlx_vlm (utils, generate, generate.common, prompt_utils, sample_utils)
     - PIL / PIL.Image
     - transformers (PreTrainedTokenizer)
     """
@@ -70,14 +68,6 @@ def create_mlx_module_mocks() -> dict:
     mock_mx.core.new_thread_local_stream.return_value = MagicMock()
     mock_mx.core.default_device.return_value = MagicMock()
 
-    # mlx_vlm tree
-    mock_mlx_vlm = MagicMock()
-    mock_mlx_vlm.utils = MagicMock()
-    mock_mlx_vlm.generate = MagicMock()
-    mock_mlx_vlm.generate.common = MagicMock()
-    mock_mlx_vlm.prompt_utils = MagicMock()
-    mock_mlx_vlm.prompt_utils.apply_chat_template = MagicMock(return_value="formatted prompt")
-
     mock_pil = MagicMock()
     mock_transformers = MagicMock()
 
@@ -86,12 +76,6 @@ def create_mlx_module_mocks() -> dict:
         "mlx": mock_mx,
         "mlx.core": mock_mx.core,
         "mlx.nn": mock_mx.nn,
-        # mlx_vlm
-        "mlx_vlm": mock_mlx_vlm,
-        "mlx_vlm.utils": mock_mlx_vlm.utils,
-        "mlx_vlm.generate": mock_mlx_vlm.generate,
-        "mlx_vlm.generate.common": mock_mlx_vlm.generate.common,
-        "mlx_vlm.prompt_utils": mock_mlx_vlm.prompt_utils,
         # PIL
         "PIL": mock_pil,
         "PIL.Image": mock_pil.Image,

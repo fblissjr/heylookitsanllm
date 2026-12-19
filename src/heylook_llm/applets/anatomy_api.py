@@ -381,8 +381,6 @@ class AnatomyCaptureRequest(BaseModel):
 def _is_resident_mlx_generative(provider: Any) -> bool:
     if provider is None:
         return False
-    if getattr(provider, "is_diffusion", False):
-        return False
     if getattr(provider, "model", None) is None or getattr(provider, "processor", None) is None:
         return False
     cfg = getattr(provider, "config", None)

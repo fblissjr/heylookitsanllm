@@ -58,7 +58,12 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 
-from . import mlx_vlm_adapter
+from heylook_llm.models._primitives.caches import (
+    KVCache as _NativeKVCache,
+    clone_prompt_cache as _native_clone_prompt_cache,
+    create_attention_mask as _native_create_attention_mask,
+)
+from heylook_llm.models._primitives.processor import resolve_model_path as _resolve_model_path
 
 _log = logging.getLogger(__name__)
 
@@ -1141,7 +1146,7 @@ class _OffsetStubCache:
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs: Any) -> Any:
         window_size = kwargs.get("window_size")
-        return mlx_vlm_adapter.create_attention_mask(N, self._idx, return_array, window_size)
+        return _native_create_attention_mask(N, self._idx, return_array, window_size)
 
     @property
     def state(self) -> list[Any]:
@@ -1536,7 +1541,7 @@ def apply_asymmetric_pipeline(
                 if hasattr(target_obj, attr) and getattr(target_obj, attr) is not None:
                     setattr(target_obj, attr, _IdentityEmbed())
     if not hasattr(lm, "make_cache"):
-        KVCache = mlx_vlm_adapter.kv_cache_class()
+        KVCache = _NativeKVCache
 
         def _default_make_cache(_lm=lm) -> list[Any]:
             return [KVCache() for _ in range(len(_lm.layers))]
@@ -1678,7 +1683,7 @@ def selective_pipeline_load(
     from heylook_llm.models.registry import load_model_and_processor as vlm_load
 
     enable_fast_metal_synch()
-    resolved_dir = mlx_vlm_adapter.get_model_path(str(model_path))
+    resolved_dir = _resolve_model_path(str(model_path))
 
     effective_peers = peers if peers is not None else os.environ.get("HEYLOOK_MLX_PEERS")
     if effective_peers and int(rank) == 0 and group is None:
@@ -1944,7 +1949,7 @@ def install_rank0_step_coordinator(
 def _clone_worker_cache(cache: Sequence[Any]) -> list[Any]:
     """Deep-clone a worker rank's prompt cache for bounded LRU snapshot storage."""
     try:
-        cloned = mlx_vlm_adapter.clone_prompt_cache(cache)
+        cloned = _native_clone_prompt_cache(cache)
         if cloned is not None:
             return cloned
     except Exception:

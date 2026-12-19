@@ -213,7 +213,7 @@ def test_mlx_provider_warm_and_export_prefix_snapshot_real_method(tmp_path):
     import pytest
 
     mx = pytest.importorskip("mlx.core")
-    from mlx_vlm.models.cache import KVCache
+    from heylook_llm.models._primitives.caches import KVCache
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
     from heylook_llm.providers.common.template_info import ModelTemplateInfo
     from heylook_llm.providers.mlx_provider import MLXProvider

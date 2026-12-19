@@ -32,65 +32,43 @@ from heylook_llm.providers.contract import (
 
 @lru_cache(maxsize=1)
 def _engine_build() -> str:
-    """The active ``mlx`` and ``mlx-vlm`` builds (including local overlays).
-
-    Read from active overlay decisions and each distribution's own install
-    record (direct_url.json / METADATA), never from uv.lock: the lock can say
-    one thing while local overlays or the venv hold another. Constant for the
-    life of the process, since the libraries are imported once.
-    """
+    """The active ``mlx`` build (including canonical local overlays)."""
     from importlib import metadata
     from heylook_llm.mlx_overlay import (
+        _installed_venv_version,
         active_overlay_decisions,
         read_overlay_version,
-        read_package_overlay_version,
     )
 
     decisions = active_overlay_decisions()
-    parts = []
-    for dist in ("mlx", "mlx-vlm"):
-        dec = decisions.get(dist)
-        if dec is not None and dec.action in ("canonical", "override", "pythonpath"):
-            ov_ver = (
-                read_overlay_version(dec.path)
-                if dist == "mlx" and dec.path is not None
-                else (
-                    read_package_overlay_version(dec.path, dist)
-                    if dec.path is not None
-                    else None
-                )
-            )
-            tag = dec.label or ov_ver or dec.action
-            if ov_ver and dec.label:
-                sha_head = dec.label.split(" ", 1)[0]
-                if sha_head and sha_head in ov_ver:
-                    rest = dec.label[len(sha_head):].strip()
-                    tag = f"{ov_ver} {rest}".strip()
-                else:
-                    tag = f"{ov_ver}+{dec.label}"
-            parts.append(f"{dist}@{tag} ({dec.action})")
-            continue
-        from ..mlx_overlay import _installed_venv_version
-
-        venv_ver = _installed_venv_version(dist)
-        if venv_ver is not None:
-            parts.append(f"{dist}@{venv_ver}")
-            continue
-        try:
-            d = metadata.distribution(dist)
-        except metadata.PackageNotFoundError:
-            parts.append(f"{dist}@absent")
-            continue
-        label = d.version
-        try:
-            direct = json.loads(d.read_text("direct_url.json") or "{}")
-            commit = (direct.get("vcs_info") or {}).get("commit_id")
-            if commit:
-                label = commit[:10]
-        except (ValueError, TypeError):
-            pass
-        parts.append(f"{dist}@{label}")
-    return " ".join(parts)
+    dec = decisions.get("mlx")
+    if dec is not None and dec.action in ("canonical", "override", "pythonpath"):
+        ov_ver = read_overlay_version(dec.path) if dec.path is not None else None
+        tag = dec.label or ov_ver or dec.action
+        if ov_ver and dec.label:
+            sha_head = dec.label.split(" ", 1)[0]
+            if sha_head and sha_head in ov_ver:
+                rest = dec.label[len(sha_head):].strip()
+                tag = f"{ov_ver} {rest}".strip()
+            else:
+                tag = f"{ov_ver}+{dec.label}"
+        return f"mlx@{tag} ({dec.action})"
+    venv_ver = _installed_venv_version("mlx")
+    if venv_ver is not None:
+        return f"mlx@{venv_ver}"
+    try:
+        d = metadata.distribution("mlx")
+    except metadata.PackageNotFoundError:
+        return "mlx@absent"
+    label = d.version
+    try:
+        direct = json.loads(d.read_text("direct_url.json") or "{}")
+        commit = (direct.get("vcs_info") or {}).get("commit_id")
+        if commit:
+            label = commit[:10]
+    except (ValueError, TypeError):
+        pass
+    return f"mlx@{label}"
 
 
 # Context-length keys in transformers' priority order: max_position_embeddings
@@ -220,7 +198,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
                            else "config.json declares no context length")
 
     settings = config_settings(MLXModelConfig, config_obj, written=written,
-                               derived=derived, engine_default="mlx-vlm")
+                               derived=derived, engine_default="mlx")
     import os
     from heylook_llm.providers.common.metal_keep_alive import (
         DEFAULT_MLX_METAL_KEEP_ALIVE_S,
@@ -241,11 +219,12 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     from heylook_llm.models.registry import resolve_loader_backend
 
     _backend, _canon_mt = resolve_loader_backend(cfg.get("model_path", "") or "")
-    _runtime_source = (
-        f"heylook B=1 runner over heylook native model modules ({_canon_mt})"
-        if _backend == "native"
-        else "heylook B=1 runner over mlx-vlm model modules"
-    )
+    if _backend == "native":
+        _runtime_source = f"heylook B=1 runner over heylook native model modules ({_canon_mt})"
+    elif _backend == "mlx_lm":
+        _runtime_source = "heylook B=1 runner over optional mlx-lm text loader"
+    else:
+        _runtime_source = f"unsupported MLX model_type ({_canon_mt or 'unknown'})"
     tpl_view = chat_template_files.view(model_id, "mlx", cfg)
     thinking = _thinking(model_id, cfg, tpl_view=tpl_view)
     vision = _vision(model_id, cfg, config_obj, tpl_view=tpl_view)
@@ -300,7 +279,7 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
     return EngineDescription(
         speculative=spec,
         cache=_cache_static(is_vision=(vision is not None)),
-        runtime=Fact(value="mlx-vlm", provenance="derived", source=_runtime_source),
+        runtime=Fact(value="mlx", provenance="derived", source=_runtime_source),
         context=ContextFacts(
             length=length_fact,
             running=Fact(provenance="not_applicable",
@@ -312,22 +291,33 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
         vision=vision,
         health_warnings=health_warnings,
         decoding={
-            "mode": Fact(provenance="unknown",
-                         source="decided at load: mlx-vlm's own diffusion check on the loaded model"),
-            "request_fields": Fact(provenance="unknown", source="decided at load, with the mode"),
+            "mode": Fact(
+                value="autoregressive",
+                provenance="derived",
+                source="heylook B=1 autoregressive runner",
+            ),
+            "request_fields": Fact(
+                value=None,
+                provenance="derived",
+                source="every sampler field reaches the sampler",
+            ),
             "model_backend": Fact(
-                value="native" if _backend == "native" else "mlx-vlm",
+                value=_backend,
                 provenance="derived",
                 source=(
                     f"heylook native pure-MLX model family ({_canon_mt})"
                     if _backend == "native"
-                    else "mlx-vlm model loader"
+                    else (
+                        "optional mlx-lm text-only loader"
+                        if _backend == "mlx_lm"
+                        else f"unsupported MLX model_type ({_canon_mt or 'unknown'})"
+                    )
                 ),
             ),
             "mlx_build": Fact(
                 value=_engine_build(),
                 provenance="derived",
-                source="active mlx and mlx-vlm distributions (including local overlays)",
+                source="active mlx distribution (including canonical local overlays)",
             ),
             "sdpa_window_size": Fact(
                 provenance="unknown",
@@ -342,13 +332,14 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
                 source="resolved at load from active native fusion and Metal kernel bindings",
             ),
             "runner": Fact(
-                provenance="unknown",
-                source="decided at load (b1_runner for autoregressive models, diffusion denoiser otherwise)",
+                value="b1_runner",
+                provenance="derived",
+                source="heylook thin B=1 autoregressive runner with zero-copy CoW prefix cache",
             ),
             "continue_final_message": Fact(
                 value="any_turn",
                 provenance="derived",
-                source="MLX autoregressive templates can continue any trailing turn (diffusion checkpoints refuse)",
+                source="MLX autoregressive templates can continue any trailing turn",
             ),
             "pipeline": pipeline_fact,
             "prefix_snapshot": prefix_snapshot_fact,
@@ -401,12 +392,12 @@ def _speculative(cfg: dict, derived: dict, written) -> dict:
                 drafter_spec = match_native_drafter_spec(dcfg)
                 is_native_drafter = drafter_spec is not None
         drafter_backend = Fact(
-            value="native" if is_native_drafter else "mlx-vlm",
+            value="native" if is_native_drafter else "unsupported",
             provenance="derived",
             source=(
                 "heylook native pure-MLX drafter"
                 if is_native_drafter
-                else "mlx-vlm drafter loader"
+                else "no native MLX drafter loader matches this checkpoint"
             ),
         )
 
@@ -763,9 +754,7 @@ def observe_mlx_provider(provider: Any):
     )
     from heylook_llm.providers.common import b1_runner, vlm_engine
     from heylook_llm.providers.contract import Observed, Setting
-    from heylook_llm.samplers import DIFFUSION_REQUEST_FIELDS
 
-    is_diffusion = bool(getattr(provider, "is_diffusion", False))
     model = getattr(provider, "model", None)
     _is_native = is_native_model(model)
     _native_mt = native_model_type(model)
@@ -873,32 +862,28 @@ def observe_mlx_provider(provider: Any):
 
     decoding: dict[str, Fact] = {
         "mode": Fact(
-            value="diffusion" if is_diffusion else "autoregressive",
+            value="autoregressive",
             provenance="observed",
-            source="mlx-vlm's diffusion check on the loaded model",
+            source="heylook B=1 autoregressive runner",
         ),
         "request_fields": Fact(
-            value=list(DIFFUSION_REQUEST_FIELDS) if is_diffusion else None,
+            value=None,
             provenance="observed",
-            source=(
-                "the denoising loop reads only these; every other sampler field is ignored"
-                if is_diffusion
-                else "every sampler field reaches the sampler"
-            ),
+            source="every sampler field reaches the sampler",
         ),
         "model_backend": Fact(
-            value="native" if _is_native else "mlx-vlm",
+            value="native" if _is_native else "mlx_lm",
             provenance="observed",
             source=(
                 f"heylook native pure-MLX model family ({_native_mt})"
                 if _is_native and _native_mt
-                else ("heylook native pure-MLX model family" if _is_native else "mlx-vlm model loader")
+                else ("heylook native pure-MLX model family" if _is_native else "optional mlx-lm text loader")
             ),
         ),
         "mlx_build": Fact(
             value=_engine_build(),
             provenance="observed",
-            source="active mlx and mlx-vlm distributions in this server process",
+            source="active mlx distribution in this server process",
         ),
         "sdpa_window_size": Fact(
             value=_sdpa_win,
@@ -915,134 +900,98 @@ def observe_mlx_provider(provider: Any):
             provenance="observed",
             source="active load-time projection fusions and Metal fast paths on this loaded model",
         ),
-        "runner": (
-            Fact(
-                value="diffusion",
-                provenance="observed",
-                source="mlx-vlm masked-diffusion denoising loop",
-            )
-            if is_diffusion
-            else Fact(
-                value="b1_runner",
-                provenance="observed",
-                source=(
-                    "heylook thin B=1 runner over heylook native model modules with zero-copy CoW prefix cache"
-                    if _is_native
-                    else "heylook thin B=1 runner with zero-copy CoW prefix cache"
-                ),
-            )
+        "runner": Fact(
+            value="b1_runner",
+            provenance="observed",
+            source=(
+                "heylook thin B=1 runner over heylook native model modules with zero-copy CoW prefix cache"
+                if _is_native
+                else "heylook thin B=1 runner with zero-copy CoW prefix cache"
+            ),
         ),
-        "continue_final_message": (
-            Fact(
-                value=None,
-                provenance="not_applicable",
-                source="diffusion checkpoints have no open turn to continue",
-            )
-            if is_diffusion
-            else Fact(
-                value="any_turn",
-                provenance="observed",
-                source="MLX autoregressive templates continue any trailing turn via continue_final_message",
-            )
+        "continue_final_message": Fact(
+            value="any_turn",
+            provenance="observed",
+            source="MLX autoregressive templates continue any trailing turn via continue_final_message",
         ),
         "pipeline": pipeline_fact,
         "prefix_snapshot": prefix_snapshot_fact,
     }
 
     cache: dict[str, Fact] = {}
-    if is_diffusion:
-        diff_na = Fact(
-            value=None,
-            provenance="not_applicable",
-            source="diffusion checkpoints do not keep an autoregressive KV prefix cache",
-        )
-        for key in (
-            "reuse",
-            "reuse_mode",
-            "image_reuse",
-            "checkpoint_interval",
-            "checkpoint_captures",
-            "checkpoint_entries",
-            "memory_budget_bytes",
-            "vision_cache_budget_bytes",
-            "disk",
-            "warm_open_user_turn",
-        ):
-            cache[key] = diff_na
-    else:
-        cache["warm_open_user_turn"] = Fact(
-            value=True,
-            provenance="observed",
-            source="POST /v1/cache/warm supports open_final_user_turn on this autoregressive MLX model",
-        )
-        vision_strategy = provider._strategies.get("vision") if hasattr(provider, "_strategies") else None
-        vc = getattr(vision_strategy, "_vision_cache", None)
-        if provider._apc is not None:
-            if b1_runner.model_prefix_cache_supported(model):
-                has_rec = b1_runner.model_has_recurrent_cache(model)
-                cache["reuse_mode"] = Fact(
-                    value="cow_prefix_recurrent" if has_rec else "cow_prefix",
-                    provenance="observed",
-                    source=(
-                        "heylook CoW prefix cache with interval checkpoints for non-trimmable recurrent layers"
-                        if has_rec
-                        else "heylook zero-copy CoW prefix cache (deferred post-gen storage + lazy rotating fallback)"
-                    ),
-                )
-                cache["image_reuse"] = (
-                    Fact(
-                        value=True,
-                        provenance="observed",
-                        source="heylook CoW prefix cache reuses image turns via semantic hash salt",
-                    )
-                    if provider.is_vlm
-                    else Fact(
-                        value=None,
-                        provenance="not_applicable",
-                        source="text-only model (no vision tower)",
-                    )
-                )
-            else:
-                cache["reuse_mode"] = Fact(
-                    value="uncached",
-                    provenance="observed",
-                    source="model cache layout is not snapshottable by CoW PrefixCacheStore",
-                )
-                cache["image_reuse"] = (
-                    Fact(
-                        value=False,
-                        provenance="observed",
-                        source="prefix cache snapshots are inactive for this cache layout",
-                    )
-                    if provider.is_vlm
-                    else Fact(
-                        value=None,
-                        provenance="not_applicable",
-                        source="text-only model (no vision tower)",
-                    )
-                )
-            cache["memory_budget_bytes"] = Fact(
-                value=int(provider._apc.memory_max_bytes),
+    cache["warm_open_user_turn"] = Fact(
+        value=True,
+        provenance="observed",
+        source="POST /v1/cache/warm supports open_final_user_turn on this autoregressive MLX model",
+    )
+    vision_strategy = provider._strategies.get("vision") if hasattr(provider, "_strategies") else None
+    vc = getattr(vision_strategy, "_vision_cache", None)
+    if provider._apc is not None:
+        if b1_runner.model_prefix_cache_supported(model):
+            has_rec = b1_runner.model_has_recurrent_cache(model)
+            cache["reuse_mode"] = Fact(
+                value="cow_prefix_recurrent" if has_rec else "cow_prefix",
                 provenance="observed",
-                source=vlm_engine.APC_MEMORY_SOURCE,
+                source=(
+                    "heylook CoW prefix cache with interval checkpoints for non-trimmable recurrent layers"
+                    if has_rec
+                    else "heylook zero-copy CoW prefix cache (deferred post-gen storage + lazy rotating fallback)"
+                ),
             )
-            if provider.is_vlm:
-                from heylook_llm.providers.common.vision_feature_cache import (
-                    default_vision_cache_max_bytes,
-                )
-
-                vc_budget = int(vc._max_bytes) if vc is not None else int(default_vision_cache_max_bytes())
-                cache["vision_cache_budget_bytes"] = Fact(
-                    value=vc_budget,
+            cache["image_reuse"] = (
+                Fact(
+                    value=True,
                     provenance="observed",
-                    source="per-image VisionFeatureCache byte ceiling on this loaded VLM",
+                    source="heylook CoW prefix cache reuses image turns via semantic hash salt",
                 )
-            else:
-                cache["vision_cache_budget_bytes"] = Fact(
+                if provider.is_vlm
+                else Fact(
                     value=None,
                     provenance="not_applicable",
                     source="text-only model (no vision tower)",
                 )
+            )
+        else:
+            cache["reuse_mode"] = Fact(
+                value="uncached",
+                provenance="observed",
+                source="model cache layout is not snapshottable by CoW PrefixCacheStore",
+            )
+            cache["image_reuse"] = (
+                Fact(
+                    value=False,
+                    provenance="observed",
+                    source="prefix cache snapshots are inactive for this cache layout",
+                )
+                if provider.is_vlm
+                else Fact(
+                    value=None,
+                    provenance="not_applicable",
+                    source="text-only model (no vision tower)",
+                )
+            )
+        cache["memory_budget_bytes"] = Fact(
+            value=int(provider._apc.memory_max_bytes),
+            provenance="observed",
+            source=vlm_engine.APC_MEMORY_SOURCE,
+        )
+        if provider.is_vlm:
+            from heylook_llm.providers.common.vision_feature_cache import (
+                default_vision_cache_max_bytes,
+            )
+
+            vc_budget = int(vc._max_bytes) if vc is not None else int(default_vision_cache_max_bytes())
+            cache["vision_cache_budget_bytes"] = Fact(
+                value=vc_budget,
+                provenance="observed",
+                source="per-image VisionFeatureCache byte ceiling on this loaded VLM",
+            )
+        else:
+            cache["vision_cache_budget_bytes"] = Fact(
+                value=None,
+                provenance="not_applicable",
+                source="text-only model (no vision tower)",
+            )
 
     settings_observed: dict[str, Setting] = {}
     spec_observed: dict[str, Fact] = {"in_force": _spec_in_force(provider)}
@@ -1050,9 +999,9 @@ def observe_mlx_provider(provider: Any):
         drafter, _kind = provider._draft
         native_draft = is_native_drafter(drafter)
         spec_observed["drafter_backend"] = Fact(
-            value="native" if native_draft else "mlx-vlm",
+            value="native" if native_draft else "unsupported",
             provenance="observed",
-            source="heylook native pure-MLX drafter" if native_draft else "mlx-vlm drafter",
+            source="heylook native pure-MLX drafter" if native_draft else "non-native drafter",
         )
         eff_bs = b1_runner._resolve_draft_block_size(
             drafter, provider.config.get("draft_block_size")

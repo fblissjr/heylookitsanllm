@@ -217,7 +217,7 @@ def test_mlx_trainable_caches_and_sparse_kl_autograd():
     from helpers.metal import require_metal
 
     mx = require_metal("Metal device unavailable")
-    from mlx_vlm.models.cache import ArraysCache, KVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache
 
     kv = KVCache()
     kv.keys = mx.random.normal((1, 2, 4, 8)).astype(mx.bfloat16) * 0.06
@@ -269,8 +269,7 @@ def test_cartridge_rejects_qsa_kv_subclass_and_non_2_slot_arrays_cache():
     from helpers.metal import require_metal
 
     mx = require_metal("Metal device unavailable")
-    from mlx_vlm.models.cache import ArraysCache, KVCache
-    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+    from heylook_llm.models._primitives.caches import ArraysCache, KVCache, QSAKVCache
 
     qsa = QSAKVCache()
     qsa.update_and_fetch(

@@ -419,8 +419,7 @@ class TestGemma4AndDiffusionGuards:
         and mlx-vlm's inkling extractor (start/end = the frame tokens) parses
         it, through the same filter the provider builds."""
         from types import SimpleNamespace
-        from mlx_vlm.tools.extractor import process_tool_calls
-        from mlx_vlm.tools.registry import load_tool_module
+        from heylook_llm.tool_parsers import load_tool_module, process_tool_calls
         from heylook_llm.reasoning_parser import parse_reasoning, parser_factory_for
         from heylook_llm.tool_calling import ToolCallStreamFilter
 
@@ -463,19 +462,6 @@ class TestGemma4AndDiffusionGuards:
         assert (prose + tail).strip() == ""
         assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == [
             ("get_weather", {"city": "Paris"})]
-
-    def test_diffusion_checkpoint_does_not_advertise_tools(self, tmp_path):
-        from heylook_llm.capabilities import template_supports_tools
-
-        (tmp_path / "config.json").write_text(
-            json.dumps({"model_type": "diffusion_gemma", "canvas_length": 256}),
-            encoding="utf-8",
-        )
-        (tmp_path / "tokenizer_config.json").write_text(
-            json.dumps({"chat_template": "{% if tools %}<|tool_call>{% endif %}"}),
-            encoding="utf-8",
-        )
-        assert template_supports_tools(str(tmp_path)) is False
 
     def test_gemma4_post_tool_response_starts_inside_thinking(self):
         from types import SimpleNamespace

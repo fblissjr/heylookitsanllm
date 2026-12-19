@@ -63,10 +63,7 @@ class ModelRouter:
         if HAS_MLX:
             logging.debug("MLX provider is available")
         else:
-            if 'MLX_IMPORT_ERROR' in globals() and 'mlx_vlm' in MLX_IMPORT_ERROR:
-                logging.warning("MLX provider not available: mlx-vlm not installed. Run: uv sync")
-            else:
-                logging.debug("MLX provider not available. Install with: uv sync")
+            logging.debug("MLX provider not available. Install with: uv sync")
 
         self.log_level = log_level
 

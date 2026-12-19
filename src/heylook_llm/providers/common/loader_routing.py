@@ -20,7 +20,6 @@ when those were two libraries; the second spelling outlived the dependency.
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -28,60 +27,34 @@ from typing import Callable, Optional
 _logged_degradations: set[str] = set()
 
 
-@lru_cache(maxsize=None)
-def _mlx_vlm_upstream_supports(model_type_lower: str) -> bool:
-    try:
-        from . import mlx_vlm_adapter
-
-        mt = mlx_vlm_adapter.model_remapping().get(model_type_lower, model_type_lower)
-        mlx_vlm_adapter.import_model_module(mt)
-        return True
-    except Exception:
-        return False
+def _noop_cache_clear() -> None:
+    return None
 
 
 def mlx_vlm_supports(model_type: str) -> bool:
-    """Whether the active MLX stack (native registry when enabled, else mlx-vlm)
-    registers a dedicated model class for ``model_type`` (i.e. can load it as a
-    real VLM). Any failure (mlx-vlm absent, unknown type) is a clean False.
+    """Whether Heylook's native MLX registry serves ``model_type`` as a VLM.
 
-    We intentionally do NOT call ``mlx_vlm.utils.get_model_and_args`` here: it
-    falls back to a ``text_only`` module (and resolves speculator/dflash aliases)
-    rather than raising, so "it resolved" does not mean "loadable as a VLM" -- the
-    direct module-import probe is the honest gate signal this router needs.
-
-    Upstream module probes are ``lru_cache``-d while ``native_models_enabled()`` is
-    checked dynamically so toggling ``HEYLOOK_NATIVE_MODELS`` takes effect
-    immediately without poisoning the cache."""
+    Retains historical name ``mlx_vlm_supports`` for call-site compatibility.
+    """
     if not model_type:
         return False
-    mt_low = model_type.lower()
     try:
         from heylook_llm.models.registry import (
             NATIVE_VLM_MODEL_TYPES,
-            native_models_enabled,
+            canonical_native_model_type,
         )
 
-        if native_models_enabled() and mt_low in NATIVE_VLM_MODEL_TYPES:
-            return True
+        canon = canonical_native_model_type(model_type)
+        return canon is not None and canon in NATIVE_VLM_MODEL_TYPES
     except Exception:
-        pass
-    return _mlx_vlm_upstream_supports(mt_low)
+        return False
 
 
-mlx_vlm_supports.cache_clear = _mlx_vlm_upstream_supports.cache_clear  # type: ignore[attr-defined]
+mlx_vlm_supports.cache_clear = _noop_cache_clear  # type: ignore[attr-defined]
 
 
 def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
-    """The speculative kind (``"mtp"``, ``"dflash"``, ...) mlx-vlm runs this
-    checkpoint as, when it is a standalone drafter, else None.
-
-    A drafter is a ``model_type`` mlx-vlm's own drafter map names that
-    mlx-vlm does not also serve as a model: ``laguna`` is in the map (its
-    dflash drafter) and is a real model too, so the map alone would hide
-    every laguna model. This is the folder ``mlx_vlm.convert --mtp`` or
-    ``mlx_vlm.split_mtp`` writes (``qwen3_5_mtp``, no ``architectures``).
-    Any failure, a mocked mlx-vlm included, is None."""
+    """The speculative kind (``"mtp"``, ``"dflash"``, ...) for a standalone drafter, else None."""
     cfg = config_data or {}
     if isinstance(cfg.get("dflash_config"), dict):
         return "dflash"
@@ -94,27 +67,14 @@ def mlx_drafter_kind(config_data: Optional[dict]) -> Optional[str]:
         from heylook_llm.models.registry import (
             NATIVE_DRAFTER_KIND_BY_MODEL_TYPE,
             NATIVE_MODEL_TYPES,
-            native_models_enabled,
         )
 
-        if native_models_enabled():
-            native_kind = NATIVE_DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
-            if native_kind is not None and mt not in NATIVE_MODEL_TYPES:
-                return native_kind
-    except Exception:
-        pass
-    try:
-        from . import mlx_vlm_adapter
-
-        drafter_map = mlx_vlm_adapter.drafter_kind_by_model_type()
+        native_kind = NATIVE_DRAFTER_KIND_BY_MODEL_TYPE.get(mt)
+        if native_kind is not None and mt not in NATIVE_MODEL_TYPES:
+            return native_kind
     except Exception:
         return None
-    if not isinstance(drafter_map, dict):
-        return None
-    kind = drafter_map.get(mt)
-    if not isinstance(kind, str) or mlx_vlm_supports(mt):
-        return None
-    return kind
+    return None
 
 
 def hidden_size(config_data: Optional[dict]) -> Optional[int]:
@@ -152,27 +112,11 @@ def has_bundled_mlx_mtp(path: Path, config_data: Optional[dict] = None) -> bool:
     if not isinstance(config_data, dict) or not config_data:
         return False
     try:
-        from heylook_llm.models.registry import (
-            has_bundled_native_mtp,
-            native_models_enabled,
-        )
+        from heylook_llm.models.registry import has_bundled_native_mtp
 
-        if native_models_enabled() and has_bundled_native_mtp(path, config_data):
-            return True
-    except Exception:
-        pass
-    try:
-        from . import mlx_vlm_adapter
-
-        splitter = mlx_vlm_adapter.get_mtp_splitter(source_config=config_data)
-        if splitter is None:
-            return False
-        tc = splitter.read_text_config(config_data)
-        for _ in splitter.iter_selected(path, tc):
-            return True
+        return bool(has_bundled_native_mtp(path, config_data))
     except Exception:
         return False
-    return False
 
 
 def read_model_type(model_path: str) -> Optional[str]:

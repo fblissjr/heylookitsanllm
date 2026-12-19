@@ -479,11 +479,11 @@ class _TrainableKVCache:
         return k_full, v_full
 
     def make_mask(self, N: int, return_array: bool = False, window_size: int | None = None):
-        from mlx_vlm.models.cache import create_attention_mask
+        from heylook_llm.models._primitives.caches import create_attention_mask
 
         return create_attention_mask(
             N,
-            offset=self.offset,
+            cache=self.offset,
             return_array=return_array,
             window_size=window_size,
         )
@@ -664,7 +664,7 @@ def _inspect_cache_structure(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build RMS-normalized residual params `x = x0 + delta_u * rms(x0)`."""
     import mlx.core as mx
-    from mlx_vlm.models.cache import (
+    from heylook_llm.models._primitives.caches import (
         ArraysCache,
         BufferedRotatingKVCache,
         KVCache,
@@ -812,7 +812,11 @@ def _materialize_real_caches(
     freeze_recurrent: bool = False,
 ) -> list[Any]:
     import mlx.core as mx
-    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache,
+        KVCache,
+        RotatingKVCache,
+    )
 
     real_caches: list[Any] = []
     for spec in layer_specs:
@@ -1250,7 +1254,7 @@ def build_cartridge(
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """End-to-end Cartridge build (Stage 1 -> Stage 2 -> Stage 3 -> safetensors)."""
-    from mlx_vlm import load as vlm_load
+    from heylook_llm.models.registry import load_model_and_processor as vlm_load
 
     build_cfg = cfg or CartridgeBuildConfig()
     resolved_model = Path(model_path).expanduser().resolve()

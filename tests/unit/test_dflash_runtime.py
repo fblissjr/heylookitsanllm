@@ -15,7 +15,7 @@ def _require_mlx_metal() -> None:
 
 
 def _tiny_qwen4_text_config():
-    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from heylook_llm.models.qwen4.config import Qwen4TextConfig as TextConfig
 
     return TextConfig(
         model_type="qwen4_moe_text",
@@ -122,7 +122,7 @@ def _tiny_dflash2_params(
 
 class TestDFlash2ConfigCompat:
     def test_causal_sliding_window_config_loads(self):
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+        from heylook_llm.models._primitives.dflash import DFlash2Config
         from heylook_llm.providers.common.dflash_runtime import install_dflash2_compat
 
         assert install_dflash2_compat() is True
@@ -133,7 +133,7 @@ class TestDFlash2ConfigCompat:
         assert cfg.block_size == 4
 
     def test_causal_non_sliding_config_rejected(self):
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+        from heylook_llm.models._primitives.dflash import DFlash2Config
         from heylook_llm.providers.common.dflash_runtime import install_dflash2_compat
 
         install_dflash2_compat()
@@ -145,8 +145,7 @@ class TestDFlash2ConfigCompat:
     def test_causal_default_runtime_block_size_and_quantize_switch(self, monkeypatch):
         import mlx.core as mx
         import mlx.nn as nn
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-        from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+        from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common.dflash_runtime import (
             install_dflash2_compat,
             maybe_quantize_dflash_drafter,
@@ -178,9 +177,8 @@ class TestDFlash2ConfigCompat:
 class TestQwen4DFlashCaptureAndVerify:
     def test_prefill_one_token_tail_and_verify_capture_next_attn_input(self, monkeypatch):
         import mlx.core as mx
-        from mlx_vlm.models.qwen4_exp import language as q4
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-        from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+        from heylook_llm.models.qwen4 import language as q4
+        from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common.dflash_runtime import (
             bind_dflash_target,
             install_dflash2_compat,
@@ -189,7 +187,7 @@ class TestQwen4DFlashCaptureAndVerify:
         install_dflash2_compat()
         mx.random.seed(11)
         tcfg = _tiny_qwen4_text_config()
-        lm = q4.LanguageModel(tcfg, _tiny_qwen4_outer_config(tcfg))
+        lm = q4.Qwen4LanguageModel(tcfg)
         lm.eval()
         wrapper = SimpleNamespace(language_model=lm)
 
@@ -203,8 +201,8 @@ class TestQwen4DFlashCaptureAndVerify:
 
         # Record the exact mixed input passed into layers 1 (linear+PLE) and 3 (full attn).
         recorded_attn_inputs: dict[int, list[mx.array]] = {1: [], 3: []}
-        orig_gdn_call = q4.Qwen4ExpGatedDeltaNet.__call__
-        orig_attn_call = q4.Qwen4ExpAttention.__call__
+        orig_gdn_call = q4.Qwen4GatedDeltaNet.__call__
+        orig_attn_call = q4.Qwen4Attention.__call__
 
         def _spy_gdn(self_gdn, x, *args, **kwargs):
             if lm.model.layers[1].linear_attn is self_gdn:
@@ -216,8 +214,8 @@ class TestQwen4DFlashCaptureAndVerify:
                 recorded_attn_inputs[3].append(x)
             return orig_attn_call(self_attn, x, *args, **kwargs)
 
-        monkeypatch.setattr(q4.Qwen4ExpGatedDeltaNet, "__call__", _spy_gdn)
-        monkeypatch.setattr(q4.Qwen4ExpAttention, "__call__", _spy_attn)
+        monkeypatch.setattr(q4.Qwen4GatedDeltaNet, "__call__", _spy_gdn)
+        monkeypatch.setattr(q4.Qwen4Attention, "__call__", _spy_attn)
 
         cache = lm.make_cache()
         # 1. Multi-token prefill
@@ -269,9 +267,8 @@ class TestQwen4DFlashCaptureAndVerify:
 class TestDFlashSessionAndSlidingMask:
     def test_causal_sliding_window_mask_matches_exact_positions_after_wrap(self, monkeypatch):
         import mlx.core as mx
-        from mlx_vlm.models.qwen4_exp import language as q4
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-        from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+        from heylook_llm.models.qwen4 import language as q4
+        from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common.dflash_runtime import (
             DFlashPrefiller,
             _dflash_draft_hidden,
@@ -281,7 +278,7 @@ class TestDFlashSessionAndSlidingMask:
         install_dflash2_compat()
         mx.random.seed(19)
         tcfg = _tiny_qwen4_text_config()
-        lm = q4.LanguageModel(tcfg, _tiny_qwen4_outer_config(tcfg))
+        lm = q4.Qwen4LanguageModel(tcfg)
         wrapper = SimpleNamespace(language_model=lm)
         dcfg = DFlash2Config.from_dict(
             _tiny_dflash2_params(target_layer_ids=[0, 2], sliding_window=4, is_causal=True)
@@ -323,9 +320,8 @@ class TestDFlashSessionAndSlidingMask:
 
     def test_dflash_session_greedy_matches_serial_and_nongreedy_runs_block_verify(self, monkeypatch):
         import mlx.core as mx
-        from mlx_vlm.models.qwen4_exp import language as q4
-        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-        from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+        from heylook_llm.models.qwen4 import language as q4
+        from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common import samplers as hl_samplers
         from heylook_llm.providers.common.dflash_runtime import (
             DFlashPrefiller,
@@ -337,7 +333,7 @@ class TestDFlashSessionAndSlidingMask:
         install_dflash2_compat()
         mx.random.seed(23)
         tcfg = _tiny_qwen4_text_config()
-        lm = q4.LanguageModel(tcfg, _tiny_qwen4_outer_config(tcfg))
+        lm = q4.Qwen4LanguageModel(tcfg)
         lm.eval()
         wrapper = SimpleNamespace(language_model=lm)
         dcfg = DFlash2Config.from_dict(
@@ -435,7 +431,7 @@ class TestDFlashSessionAndSlidingMask:
 
     def test_dflash2_conv_metal_kernel_matches_upstream_and_respects_env_off(self, monkeypatch):
         import mlx.core as mx
-        from mlx_vlm.speculative.drafters.dflash2.dflash2 import GroupedDynamicCausalConv
+        from heylook_llm.models._primitives.dflash import GroupedDynamicCausalConv
         from heylook_llm.providers.common.dflash_runtime import (
             _dflash2_conv_finish,
             _dflash2_conv_prepare,
@@ -519,7 +515,7 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     """dflash_b1_supported rejects targets lacking rollback_speculative_cache or d2t drafters,
     and MLXProvider._load_drafter fails closed with drafter_skipped on unsupported drafters."""
     from types import SimpleNamespace
-    from heylook_llm.providers.common import dflash_runtime, mlx_vlm_adapter
+    from heylook_llm.providers.common import dflash_runtime, mlx_loader
     from heylook_llm.providers.mlx_provider import MLXProvider
 
     def _make_attn(*, with_project_kv: bool = True, is_sliding: bool = False, is_causal: bool = False, sliding_window=None):
@@ -589,12 +585,12 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
 
     # MLXProvider._load_drafter fails closed on unknown kind and unsupported dflash target
     # BEFORE invoking maybe_quantize_dflash_drafter or bind_dflash_target.
-    monkeypatch.setattr(mlx_vlm_adapter, "validate_drafter_compatibility", lambda *a, **k: None)
+    monkeypatch.setattr(mlx_loader, "_registry_validate_drafter", lambda *a, **k: None)
 
     p_unknown = MLXProvider("test-model", {"draft_model_path": "/tmp/fake-eagle"}, verbose=False)
     p_unknown.model = good_model
     p_unknown.drafter_skipped = None
-    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (object(), "eagle3"))
+    monkeypatch.setattr(mlx_loader, "_registry_load_drafter", lambda _p: (object(), "eagle3"))
     assert p_unknown._load_drafter() is None
     assert p_unknown.drafter_skipped and "not supported by b1_runner" in p_unknown.drafter_skipped
 
@@ -605,7 +601,7 @@ def test_dflash_b1_supported_and_load_drafter_fail_closed(monkeypatch):
     p_dflash = MLXProvider("test-inkling", {"draft_model_path": "/tmp/fake-dflash"}, verbose=False)
     p_dflash.model = good_model
     p_dflash.drafter_skipped = None
-    monkeypatch.setattr(mlx_vlm_adapter, "load_drafter", lambda _p: (no_proj_kv, "dflash"))
+    monkeypatch.setattr(mlx_loader, "_registry_load_drafter", lambda _p: (no_proj_kv, "dflash"))
     assert p_dflash._load_drafter() is None
     assert p_dflash.drafter_skipped and "not supported by b1_runner" in p_dflash.drafter_skipped
     assert quant_or_bind_called == []

@@ -309,10 +309,8 @@ def forward_loop_contrast(
         )
 
     import mlx.core as mx
-    from . import mlx_vlm_adapter
-
-    LanguageModelOutput = mlx_vlm_adapter.language_model_output_class()
-    start_speculative_cache = mlx_vlm_adapter.start_speculative_cache
+    from heylook_llm.models._primitives.caches import start_speculative_cache
+    from heylook_llm.models._primitives.protocol import LanguageModelOutput
 
     text_model = lm.model
     loop = text_model.loop

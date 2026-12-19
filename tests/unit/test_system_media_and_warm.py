@@ -660,7 +660,7 @@ def test_multiturn_hoisted_first_user_image_stays_on_turn_one():
     """mlx_vlm.prompt_utils.apply_chat_template must preserve explicit Turn-1
     hoisted image blocks on Turn 1 across multi-turn conversations (never
     relocating them onto the latest user turn)."""
-    from mlx_vlm.prompt_utils import apply_chat_template
+    from heylook_llm.models._primitives.processor import apply_chat_template
 
     messages = [
         {"role": "system", "content": "Be terse."},

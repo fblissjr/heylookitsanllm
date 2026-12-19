@@ -319,7 +319,6 @@ def _make_fake_mlx_provider(
     return SimpleNamespace(
         model=_make_fake_qwen4_model() if qwen4 else SimpleNamespace(language_model=SimpleNamespace()),
         processor=SimpleNamespace(tokenizer=object()),
-        is_diffusion=False,
         config={"provider": "mlx", **(config or {})},
         thinking_capable=True,
         _template_info=SimpleNamespace(
@@ -333,8 +332,8 @@ def _make_fake_mlx_provider(
 
 def test_anatomy_status_and_capture_guards(anatomy_env: Path, monkeypatch: pytest.MonkeyPatch):
     # Router with only a gguf provider (no model/processor) and an embedding MLX provider
-    gguf_prov = SimpleNamespace(is_diffusion=False, config={"provider": "gguf"})
-    emb_prov = SimpleNamespace(model=object(), processor=object(), is_diffusion=False, config={"embedding": True})
+    gguf_prov = SimpleNamespace(config={"provider": "gguf"})
+    emb_prov = SimpleNamespace(model=object(), processor=object(), config={"embedding": True})
     fake_router = _FakeRouter({"llama-gguf": gguf_prov, "embed-mlx": emb_prov})
     monkeypatch.setattr(app.state, "router_instance", fake_router, raising=False)
 

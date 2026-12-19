@@ -30,21 +30,18 @@ dependencies = [
     # MLX / model stack (darwin-only)
     "mlx>=0.33.0; sys_platform == 'darwin'",
     "mlx-metal>=0.33.0; sys_platform == 'darwin'",
-    "mlx-vlm>=0.8.5; sys_platform == 'darwin'",
     "mlx-audio>=0.6.12; sys_platform == 'darwin'",
+    "opencv-python>=5.1.0.95",
+    "jinja2>=3.1.6",
     "python-multipart>=0.0.34",
     "transformers>=5.27.1",    # Floor only; the real constraint is the [tool.uv] override below
     # REQUIRED, and deliberately NOT derivable from the declared dep graph -- do
-    # not "clean this up" because `uv tree` shows nothing depending on it
-    # (checked 2026-08-18, ~505MB of venv, tempting to cut for exactly that
-    # reason). transformers declares torch only under `extra == "torch"`, but
+    # not "clean this up" because `uv tree` shows nothing depending on it.
+    # transformers declares torch only under `extra == "torch"`, yet
     # transformers/generation/logits_process.py does a BARE module-level
-    # `import torch`, reached eagerly by `import mlx_vlm` -> AutoProcessor ->
-    # configuration_utils -> generation.configuration_utils. So `import mlx_vlm`
-    # imports torch, and without it the MLX provider will not import at all.
+    # `import torch`, reached eagerly by AutoProcessor / AutoTokenizer imports.
     # Verify by TRACING the import (a meta_path hook on "torch"), never by
-    # reading dependency metadata. Also needed by four mlx-vlm per-model modules
-    # (falcon_ocr, lfm2_vl, glm_ocr, sam3d_body).
+    # reading dependency metadata.
     "torch>=2.15.0",
     # Web framework + server
     "fastapi>=0.168.1",
@@ -103,16 +100,13 @@ version = { attr = "heylook_llm.__version__" }
 
 # ── uv resolver config ──────────────────────────────────────────────────────
 [tool.uv]
-# Replaces every transformers constraint in the graph (strips the upper bounds
-# mlx-vlm pins). Keep equal to the [project.dependencies] floor.
+# Replaces every transformers constraint in the graph (strips upper bounds
+# pinned by transitive deps). Keep equal to the [project.dependencies] floor.
 override-dependencies = ["transformers>=5.27.1"]
 # Packages never installed even when pulled transitively by upstream deps
 # (any future eager import fails loudly at test/import time):
 exclude-dependencies = [
     "orjson",        # dropped 2026-12-11 (unpatched loads/dumps CVEs; v2.0.390)
-    "llguidance",    # lazy in mlx-vlm; /v1/messages response_format removed in v2.0.469
-    "datasets",      # mlx-vlm train/eval only; pulls pyarrow + pandas + multiprocess (~174 MiB)
-    "cryptography",  # mlx-vlm.server Fernet only; unused by heylook (OpenSSL/Rust surface)
     "hf-xet",        # optional HF Hub Xet binary; heylook loads local Storage/llms/
     "kernels",       # optional transformers remote Hub kernel loader; unwanted on local server
     "sounddevice",   # mlx-audio CLI PortAudio playback only; heylook is a headless server
