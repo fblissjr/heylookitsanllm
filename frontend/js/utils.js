@@ -112,10 +112,10 @@ const beforeUnloadGuard = {
 // bookkeeping forgets.
 //
 // This is for work only the USER can commit (a button they have not pressed).
-// Where a page owns a debounced writer with a server home -- notebook's
-// scheduleSave, the prompt sections, bindDocumentParams -- the flush-on-hide
-// path is the better answer and a dialog would be a regression: it asks a
-// question the app can just answer by saving.
+// Where a page owns a debounced writer with a server home -- the prompt
+// sections, bindDocumentParams -- the flush-on-hide path is the better answer
+// and a dialog would be a regression: it asks a question the app can just
+// answer by saving.
 export function createUnloadGuard(ctx) {
   let armed = false;
   let disposed = false;
@@ -213,7 +213,7 @@ export function autoGrow(textarea, maxPx = 200) {
   textarea.style.height = `${Math.min(textarea.scrollHeight, maxPx)}px`;
 }
 
-// Mobile: a slide-in list pane (chat conversations, notebook list) covers most
+// Mobile: a slide-in list pane (e.g. chat conversations) covers most
 // of the page; a tap on the visible content outside the pane and its toggle
 // dismisses it. Wire on the page root; `insideSelectors` are the elements a
 // click must NOT dismiss on (the pane itself, its toggle button).

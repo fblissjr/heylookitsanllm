@@ -1,11 +1,5 @@
-// The per-document write path, shared by chat (conversations) and notebook
-// (notebooks). One implementation, one place to fix.
-//
-// Chat and notebook each carried their own copy of this, byte-identical apart
-// from which api function they called -- and notebook's said "same shape as
-// chat's putSystemPrompt" in a comment, which is the tell. What the copies
-// were duplicating is not boilerplate: it is the keepalive ordering rule
-// below, an invariant that was hand-maintained in two files.
+// The per-document write path (conversations). One implementation, one place
+// to fix, keeping the keepalive ordering invariant below centralized.
 
 export function createDocumentWriter({ update, onError }) {
   // The PUT chain, owned here rather than parked on a page's state object.

@@ -7,9 +7,9 @@ the old decode loop the engine still uses, because they are heylook's
 contract rather than an engine's:
 
 - ``detokenizer_source`` / ``continuation_detokenizer``: the streaming
-  detokenizer the engine streams through (mlx-lm's, vendored in
-  ``lm_detokenizer``: mlx-vlm's BPE one holds space-free text until the end)
-  with a continuation's first-token space kept;
+  detokenizer the engine streams through (native
+  ``models._primitives.detokenizer``) with a continuation's first-token space
+  kept;
 - ``generated_only``: logits processors scoped to the tokens this reply has
   generated (owner decision 2026-09-21), whatever the engine prefilled.
 """
@@ -19,7 +19,10 @@ import logging
 from contextlib import contextmanager
 from functools import lru_cache
 
-from .lm_detokenizer import NaiveStreamingDetokenizer, detokenizer_class_for
+from heylook_llm.models._primitives.detokenizer import (
+    NaiveStreamingDetokenizer,
+    detokenizer_class_for,
+)
 
 
 class DetokenizerSource:

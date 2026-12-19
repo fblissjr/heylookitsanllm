@@ -286,7 +286,30 @@ def plan_unloaded(
         if max_tokens < 16 or max_tokens > 16384:
             raise InvalidGenerationRequest("max_tokens must be between 16 and 16384")
 
-    engine, geom = _static_vision_geometry_from_config(model_id, config or {})
+    cfg = config or {}
+    provider_kind = str(cfg.get("provider") or "").strip().lower()
+    if provider_kind == "gguf":
+        if not cfg.get("mmproj_path"):
+            raise InvalidGenerationRequest(
+                f"{model_id} is served as text; image planning does not apply"
+            )
+    elif provider_kind in ("", "mlx"):
+        mods = cfg.get("modalities")
+        if cfg.get("vision") is False or (
+            isinstance(mods, (list, tuple)) and mods and "vision" not in mods
+        ):
+            raise InvalidGenerationRequest(
+                f"{model_id} is served as text; image planning does not apply"
+            )
+        if mods is not None or "vision" in cfg:
+            from .providers.common.loader_routing import serves_vision_for_config
+
+            if serves_vision_for_config("mlx", cfg) is False:
+                raise InvalidGenerationRequest(
+                    f"{model_id} is served as text; image planning does not apply"
+                )
+
+    engine, geom = _static_vision_geometry_from_config(model_id, cfg)
     align = geom.get("patch_align_px")
     if not align:
         raise UnloadedPlanUnavailable(

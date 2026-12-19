@@ -197,11 +197,12 @@ class TestUpstreamAttributionAssumption:
     the stub and is green no matter what upstream does.
     """
 
+class TestNativePromptUtilsContract:
+    """Confirm native ``models._primitives.processor.apply_chat_template`` keeps
+    block-form media attached to the message that owns it."""
+
     def test_block_form_content_is_attributed_to_its_own_message(self):
-        import pytest
-        prompt_utils = pytest.importorskip(
-            "mlx_vlm.prompt_utils",
-            reason="real mlx-vlm not importable here")
+        from heylook_llm.models._primitives import processor as prompt_utils
 
         messages = [
             {"role": "user", "content": [{"type": "image"},
@@ -264,15 +265,12 @@ class TestNonUserImageGuard:
             assert _non_user_image_roles(request.messages) == flagged
 
 
-def test_reasoning_content_survives_mlx_vlms_message_rebuild():
-    """mlx-vlm's apply_chat_template(return_messages=True) rebuilds each
-    message as role + content only. heylook's wrapper must put the rest back,
-    or `reasoning_content` never reaches the template on the VLM path (found
+def test_reasoning_content_survives_message_rebuild():
+    """Native apply_chat_template(return_messages=True) rebuilds each message
+    as role + content only. heylook's wrapper must put the rest back, or
+    `reasoning_content` never reaches the template on the VLM path (found
     2026-09-24: gemma-4's continued turn lost its thought and degenerated).
-    Driven through the REAL mlx-vlm rebuild with a recording tokenizer."""
-    import pytest
-
-    pytest.importorskip("mlx_vlm.prompt_utils")
+    Driven through the real native rebuild with a recording tokenizer."""
     from heylook_llm.providers.mlx_provider import vlm_apply_chat_template
 
     config = {"model_type": "gemma4"}

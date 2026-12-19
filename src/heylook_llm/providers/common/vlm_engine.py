@@ -31,69 +31,28 @@ from ..base import CacheReport, DecodingReport, GenerationChunk
 
 _SEED_PARENT_HASH = 0
 
-# The spike's settings (2026-09-23, measured): at mlx-vlm's defaults a
-# checkpoint model keeps only its prompt end and one 2048-aligned boundary,
-# so a follow-up that diverges at the previous reply finds nothing. CAPTURES
-# is how many of those near-end states one request snapshots (the prompt end
-# plus the aligned boundaries before it).
-APC_CHECKPOINT_INTERVAL_TOKENS = 64
-APC_CHECKPOINT_CAPTURES = 3
-# How many snapshots the store keeps across requests. mlx-vlm spends one
-# number on both (its checkpoint_entries), so at the spike's setting every
-# request evicted the last conversation's states and a new chat never found
-# its system prompt. The store's byte budget (APC_MEMORY_SHARE) also bounds
-# it. 64 entries keep multi-image conversations (4-10 checkpoints/turn) and
-# pinned system/reference-image prefixes warm while still bounded by
-# APC_MEMORY_SHARE and live Metal headroom.
-APC_CHECKPOINT_ENTRIES = 64
-# Coarse interior checkpoints so long user_only prompts or shared user-side
-# preambles (without a system boundary) hit on the second request instead of
-# waiting for the third. Power-of-2 stride doubling keeps interior points
-# aligned across prompts of different lengths while bounding snapshot count.
-APC_INTERIOR_STRIDE_TOKENS = 1024
-APC_INTERIOR_MAX_CAPTURES = 4
-# The store's byte budget, as a share of the Metal working set. mlx-vlm's own
-# is min(8 GiB, a tenth of the working set) for every model, but a snapshot
-# is a copy of every layer's cache, so its size follows the model's KV layout:
-# on a dense model with four times the KV per token of a MoE one (gemma-4 31B
-# vs 26B-A4B) the 8 GiB held about one request's snapshots, and going back to
-# an earlier chat re-prefilled it on the dense model only (measured
-# 2026-11-19, internal/claude/perf/apc_budget_gemma4_2026-11-19/). At this
-# share APC_CHECKPOINT_ENTRIES binds first at ordinary prompt lengths. A
-# larger budget cannot run the machine out of memory: APC still checks live
-# headroom against its reserve before every store and restore and evicts to
-# keep it (APCManager._make_room). What it costs is what an idle store holds.
-# Never below mlx-vlm's own default, since the share exceeds a tenth.
-APC_MEMORY_SHARE = 0.25
-# mlx-vlm's own override; when it is set, heylook leaves the budget to it.
-APC_MEMORY_ENV = "APC_MEMORY_MAX_GB"
-# Where engine.cache.memory_budget_bytes comes from (both describers).
-APC_MEMORY_SOURCE = (f"vlm_engine.APC_MEMORY_SHARE ({APC_MEMORY_SHARE:g}) of the Metal "
-                     f"working set; {APC_MEMORY_ENV} in the environment overrides it")
-
-
-def apc_memory_budget_gb(working_set_bytes: Any) -> Optional[float]:
-    """The byte budget heylook gives a model's prefix cache, in GiB, or None
-    to leave it to mlx-vlm: when ``APC_MEMORY_MAX_GB`` is set in the
-    environment (an operator's override) or the working set is unknown."""
-    if os.environ.get(APC_MEMORY_ENV) is not None:
-        return None
-    if not isinstance(working_set_bytes, int) or working_set_bytes <= 0:
-        return None
-    return working_set_bytes * APC_MEMORY_SHARE / 2**30
+from .cache_policy import (  # noqa: F401
+    APC_CHECKPOINT_CAPTURES,
+    APC_CHECKPOINT_ENTRIES,
+    APC_CHECKPOINT_INTERVAL_TOKENS,
+    APC_DEFAULT_BLOCK_SIZE,
+    APC_EXACT_MIN_TOKENS,
+    APC_INTERIOR_MAX_CAPTURES,
+    APC_INTERIOR_STRIDE_TOKENS,
+    APC_MEMORY_ENV,
+    APC_MEMORY_RESERVE_ENV,
+    APC_MEMORY_SHARE,
+    APC_MEMORY_SOURCE,
+    apc_memory_budget_gb,
+)
 
 
 def _metal_working_set_bytes() -> Optional[int]:
-    """The working set mlx-vlm sizes its own budget from."""
+    """The Metal recommended working set used to size prefix/vision caches."""
     try:
         return int(mx.device_info()["max_recommended_working_set_size"])
     except (AttributeError, RuntimeError, KeyError, TypeError, ValueError):
         return None
-
-
-APC_MEMORY_RESERVE_ENV = "APC_MEMORY_RESERVE_GB"
-APC_DEFAULT_BLOCK_SIZE = 16
-APC_EXACT_MIN_TOKENS = 16
 
 
 def _parse_env_gb(env_name: str, default_bytes: int) -> int:
@@ -196,19 +155,6 @@ def shared_prefix_len(prompt: list[int], prefixes: Iterable[list[int]]) -> list[
             n += 1
         out.append(n)
     return out
-
-
-def refresh_snapshots(apc_manager, prompt: list[int], boundaries: Iterable[int],
-                      extra_hash: int) -> None:
-    """Mark the snapshots at ``boundaries`` of this prompt as most recently used."""
-    from .prefix_cache import PrefixCacheStore
-
-    if isinstance(apc_manager, PrefixCacheStore):
-        apc_manager.touch(prompt, list(boundaries), extra_hash=extra_hash)
-        return
-    b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
-    if b1_cache is not None:
-        b1_cache.touch(prompt, list(boundaries), extra_hash=extra_hash)
 
 
 _MEDIA_TOKEN_ID_ATTRS = (
@@ -650,9 +596,6 @@ def apc_is_empty(apc_manager) -> bool:
     is_empty = getattr(apc_manager, "is_empty", None)
     if callable(is_empty):
         return bool(is_empty())
-    b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
-    if b1_cache is not None:
-        return bool(b1_cache.is_empty())
     return False
 
 
@@ -1034,9 +977,6 @@ def apc_memory_pressure(apc_manager, *, consume: bool = True) -> Optional[str]:
     """
     try:
         count = int(apc_manager.stats_snapshot().get("memory_evictions") or 0)
-        b1_cache = getattr(apc_manager, "_heylook_b1_cache", None)
-        if b1_cache is not None and b1_cache is not apc_manager:
-            count += int(b1_cache.stats_snapshot().get("memory_evictions") or 0)
         seen = int(getattr(apc_manager, "_heylook_evictions_seen", 0) or 0)
         if seen > count:
             seen = 0

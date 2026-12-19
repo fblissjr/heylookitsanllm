@@ -375,8 +375,9 @@ def test_spec_report_tokens_per_round_excludes_prefill_bonus_and_tracks_hit_cap(
     assert wire["tokens_per_round"] == pytest.approx(3.0)
     assert wire["hit_cap_rate"] == pytest.approx(0.667, abs=1e-3)
     assert wire["rounds_per_second"] == pytest.approx(25.0)
-    # Derive check: b1_runner uses vlm_engine.APC_CHECKPOINT_ENTRIES (64)
+    # Derive check: make_prefix_cache_store uses vlm_engine.APC_CHECKPOINT_ENTRIES (64)
     assert vlm_engine.APC_CHECKPOINT_ENTRIES == 64
-    stub_apc = SimpleNamespace(memory_max_bytes=0, memory_reserve_bytes=0)
-    store = b1_runner.get_or_create_b1_cache(stub_apc)
+    store = vlm_engine.make_prefix_cache_store()
     assert store is not None and store.max_entries == 64
+    assert b1_runner.get_or_create_b1_cache(store) is store
+    assert b1_runner.get_or_create_b1_cache(None) is None

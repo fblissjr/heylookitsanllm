@@ -367,8 +367,7 @@ class MemoryManager:
             for provider in (self.router.get_loaded_models() if self.router else {}).values():
                 apc = getattr(provider, "_apc", None)
                 if apc is not None:
-                    cache = getattr(apc, "_heylook_b1_cache", None) or apc
-                    snap = cache.stats_snapshot()
+                    snap = apc.stats_snapshot()
                     total += int(snap.get("total_bytes", snap.get("resident_bytes", 0)) or 0)
         except Exception:
             return {"total_bytes": 0}

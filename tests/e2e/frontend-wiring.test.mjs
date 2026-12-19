@@ -193,11 +193,10 @@ test('createContextSelect & createLoadPanel handle Custom clamp/Escape, changed(
   assert.ok(changes >= 2);
 });
 
-test('buildPrefixSnapshotPanel hides on non-chat/diffusion/uncached MLX and falls back to observed prefix_snapshot', () => {
+test('buildPrefixSnapshotPanel hides on non-chat/uncached MLX and falls back to observed prefix_snapshot', () => {
   assert.equal(buildPrefixSnapshotPanel({ model: { id: 'g', provider: 'gguf', engine: {} }, onSaved() {}, onError() {} }), null);
   assert.equal(buildPrefixSnapshotPanel({ model: { id: 'e', provider: 'mlx', engine: { embedding: { dimensions: [768] } } }, onSaved() {}, onError() {} }), null);
   assert.equal(buildPrefixSnapshotPanel({ model: { id: 'a', provider: 'mlx', engine: { audio: { kind: 'tts' } } }, onSaved() {}, onError() {} }), null);
-  assert.equal(buildPrefixSnapshotPanel({ model: { id: 'd', provider: 'mlx', engine: { decoding: { mode: { value: 'diffusion' } } } }, onSaved() {}, onError() {} }), null);
   assert.equal(buildPrefixSnapshotPanel({ model: { id: 'u', provider: 'mlx', engine: { cache: { reuse_mode: { value: 'uncached' } } } }, onSaved() {}, onError() {} }), null);
 
   // Cached b1_runner MLX model with observed prefix_snapshot filename fallback

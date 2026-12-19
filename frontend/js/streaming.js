@@ -124,8 +124,7 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
   }
 }
 
-// POST /v1/messages, streaming (Phase 3b: the wire notebook speaks; chat
-// has its conversation-scoped sibling below).
+// POST /v1/messages, streaming (chat uses its conversation-scoped sibling below).
 //
 // Callbacks:
 //   onToken(delta, full)     -- text deltas

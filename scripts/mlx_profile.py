@@ -319,7 +319,7 @@ class SpecPhaseTracer:
         mtp_mod = self._mtp_module
         if mtp_mod is None:
             try:
-                from mlx_vlm.speculative import mtp as mtp_mod
+                from heylook_llm.providers.common import speculative_session as mtp_mod
             except ImportError:
                 mtp_mod = None
 
@@ -387,8 +387,13 @@ class SpecPhaseTracer:
 
             self._patch(draft_cls, "accept_verified_tokens", _timed_accept)
 
-        if mtp_mod is not None and callable(getattr(mtp_mod, "_mtp_verify_target", None)):
-            orig_verify = mtp_mod._mtp_verify_target
+        verify_attr = (
+            "mtp_verify_target"
+            if mtp_mod is not None and callable(getattr(mtp_mod, "mtp_verify_target", None))
+            else "_mtp_verify_target"
+        )
+        if mtp_mod is not None and callable(getattr(mtp_mod, verify_attr, None)):
+            orig_verify = getattr(mtp_mod, verify_attr)
 
             @functools.wraps(orig_verify)
             def _timed_verify(*args, **kwargs):
@@ -411,7 +416,7 @@ class SpecPhaseTracer:
                     verify.commit = _timed_commit
                 return verify
 
-            self._patch(mtp_mod, "_mtp_verify_target", _timed_verify)
+            self._patch(mtp_mod, verify_attr, _timed_verify)
 
         return self
 

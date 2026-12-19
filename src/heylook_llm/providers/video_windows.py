@@ -1,18 +1,18 @@
 """Windowed video embeddings on MLX: one vector per window of a long video.
 
-heylook-owned runtime over mlx-vlm (VISION principle 6). The model trained on
+heylook-owned runtime on native MLX (VISION principle 6). The model trained on
 at most ``max_frames`` frames at ``fps`` (EmbeddingGemma 2: 32 at 1 fps, report
-arXiv 2610.37364 §2.2); mlx-vlm's own sampler spreads 32 frames over the whole
-clip, so a long video's brief moments fall between frames. Windows keep every
-vector inside the trained regime. Inside a window, ``content`` sampling decodes
-candidates at ``CONTENT_CANDIDATE_FPS`` and keeps half the budget as evenly
-spaced anchors plus the frames farthest from the anchors' per-pixel median;
-``fps`` takes frames at the model's own rate. Evidence for the picker and its
-decode cost: internal/claude/embeddinggemma2_probes/video_events/ (results_v3).
+arXiv 2610.37364 §2.2); spreading 32 frames over a whole long clip lets brief
+moments fall between frames. Windows keep every vector inside the trained
+regime. Inside a window, ``content`` sampling decodes candidates at
+``CONTENT_CANDIDATE_FPS`` and keeps half the budget as evenly spaced anchors
+plus the frames farthest from the anchors' per-pixel median; ``fps`` takes
+frames at the model's own rate. Evidence for the picker and its decode cost:
+internal/claude/embeddinggemma2_probes/video_events/ (results_v3).
 
 The decoder hook (``video_processor._decode_video(path, sampler)``) and the
 pre-decoded frames path (``do_sample_frames=False`` with ``video_metadata``)
-are mlx-vlm internals; tests/contract/test_mlxvlm_surface.py pins them.
+are pinned by ``tests/contract/test_native_mlx_surface.py``.
 """
 import copy
 import logging

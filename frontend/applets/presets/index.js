@@ -307,7 +307,6 @@ async function load(ctx) {
       && m.provider === 'mlx'
       && !m.engine?.embedding
       && !m.engine?.audio
-      && readFact(m.engine?.decoding?.mode) !== 'diffusion'
     ));
     const chatModels = (modelRows ?? []).filter((m) => !m.engine?.embedding && !m.engine?.audio);
     s.chatModelId = s.loadedMlxModels[0]?.id ?? chatModels[0]?.id ?? null;

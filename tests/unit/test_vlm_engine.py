@@ -15,7 +15,6 @@ from heylook_llm.providers.common.vlm_engine import (
     hash_image_payload,
     multimodal_token_ids,
     multimodal_token_ids_from_config,
-    refresh_snapshots,
     semantic_extra_hash,
 )
 
@@ -125,19 +124,6 @@ def test_cold_reads_prefix_cache_store_emptiness():
     assert apc_is_empty(SimpleNamespace(is_empty=lambda: False)) is False
     assert apc_is_empty(SimpleNamespace()) is False    # unknown stores never read as cold
     assert apc_is_empty(None) is False
-
-
-@pytest.mark.unit
-def test_refresh_snapshots_touches_prefix_cache_store():
-    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
-
-    touched: list[tuple[list[int], list[int], int]] = []
-    store = PrefixCacheStore(max_entries=4)
-    store.touch = lambda prompt, boundaries, *, extra_hash=0: touched.append(
-        (list(prompt), list(boundaries), int(extra_hash))
-    )
-    refresh_snapshots(store, [1, 2, 3, 4], [2], 7)
-    assert touched == [([1, 2, 3, 4], [2], 7)]
 
 
 @pytest.mark.unit

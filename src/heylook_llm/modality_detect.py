@@ -168,3 +168,17 @@ def is_decision_checkpoint(config_data: Optional[dict]) -> bool:
     architectures = config_data.get("architectures") or ()
     auto_model = str((config_data.get("auto_map") or {}).get("AutoModel", ""))
     return "D1Model" in architectures or auto_model.endswith("D1Model")
+
+
+_DIFFUSION_MODEL_TYPES = frozenset({"diffusion_gemma", "diffusion_gemma_text"})
+
+
+def is_diffusion_checkpoint(config_data: Optional[dict]) -> bool:
+    """True for retired text-diffusion MLX checkpoints (e.g. DiffusionGemma)."""
+    if not isinstance(config_data, dict):
+        return False
+    mt = str(config_data.get("model_type") or "").strip().lower()
+    if mt in _DIFFUSION_MODEL_TYPES:
+        return True
+    architectures = config_data.get("architectures") or ()
+    return any("diffusion" in str(a).lower() for a in architectures)

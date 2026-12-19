@@ -4,7 +4,7 @@
 Mirrors ``LlamaServerProvider.DEFAULT_BUILD`` (``~/.heylook/llama.cpp/...``) for:
 - the compiled MLX C++/Metal backend built out-of-repo by ``scripts/build_mlx.py``
   at ``~/.heylook/mlx/overlay`` (``$HEYLOOK_MLX_DIR/overlay``); and
-- pure-Python upstream overlays (e.g. ``mlx-vlm``, ``transformers``) staged
+- pure-Python upstream overlays (e.g. ``transformers``) staged
   out-of-repo by ``scripts/build_mlx.py`` at ``~/.heylook/overlays/<pkg>``
   (``$HEYLOOK_OVERLAYS_DIR/<pkg>``).
 
@@ -488,7 +488,7 @@ def canonical_overlays_dir(environ: Optional[Mapping[str, str]] = None) -> Path:
 
 
 def package_overlay_env_var(dist_name: str) -> str:
-    """Per-package override env var, e.g. ``mlx-vlm`` -> ``HEYLOOK_MLX_VLM_OVERLAY``."""
+    """Per-package override env var, e.g. ``transformers`` -> ``HEYLOOK_TRANSFORMERS_OVERLAY``."""
     norm = re.sub(r"[^A-Za-z0-9]+", "_", dist_name.strip()).strip("_").upper()
     return f"HEYLOOK_{norm}_OVERLAY"
 

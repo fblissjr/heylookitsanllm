@@ -35,17 +35,12 @@ class _DummyDetok:
 
 
 def _make_fake_apc():
-    return SimpleNamespace(
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    return PrefixCacheStore(
         memory_max_bytes=64 * 1024 * 1024,
-        checkpoint_entries=32,
-        checkpoint_interval_tokens=64,
-        block_size=16,
-        exact_cache_min_tokens=4,
+        max_entries=32,
         memory_reserve_bytes=0,
-        _exact_cache={},
-        hash_table={},
-        stats_snapshot=lambda: {"memory_evictions": 0},
-        _memory_headroom=lambda: 1024 * 1024 * 1024,
     )
 
 

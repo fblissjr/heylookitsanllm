@@ -303,3 +303,28 @@ def test_every_mx_compile_in_models_is_shapeless() -> None:
         "Non-shapeless mx.compile found under src/heylook_llm/models/ "
         "(use @partial(mx.compile, shapeless=True)): " + ", ".join(offenders)
     )
+
+
+@pytest.mark.unit
+def test_unloaded_mlx_describe_does_not_import_mlx() -> None:
+    """Static ``describe()`` on an unloaded MLX chat/VLM model must stay strictly zero-MLX."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+from heylook_llm.config import ModelConfig
+from heylook_llm.providers.contract import describe
+
+mc = ModelConfig(
+    id="unloaded-vlm-probe",
+    provider="mlx",
+    config={"model_path": "/nonexistent/probe", "modalities": ["text", "vision"]},
+)
+ed = describe(mc)
+assert ed.runtime.value == "mlx", ed.runtime
+assert "mlx" not in sys.modules, f"mlx imported: {[k for k in sys.modules if k.startswith('mlx')]}"
+assert "mlx.core" not in sys.modules
+"""
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"

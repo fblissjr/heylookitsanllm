@@ -32,7 +32,7 @@ Server version **{__version__}**. Default base URL `http://localhost:{DEFAULT_PO
 
 ## Providers
 
-- **mlx** (`mlx-vlm`) -- text, vision, video, and embeddings on Apple Silicon
+- **mlx** -- text, vision, video, and embeddings on Apple Silicon
   Metal.
 - **gguf** (`llama.cpp`) -- one `llama-server` subprocess per loaded model.
   Adds audio input on `/v1/messages`; MLX rejects audio blocks (400), because

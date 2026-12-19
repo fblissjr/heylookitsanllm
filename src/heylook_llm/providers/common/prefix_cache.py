@@ -73,10 +73,6 @@ def _qsa_kv_cache_classes() -> tuple[type, ...]:
     return (cls,) if cls is not None else ()
 
 
-def _attention_sink_kv_cache_class() -> Optional[type]:
-    return None
-
-
 def _offset_stub_cache_class() -> Optional[type]:
     try:
         from .mlx_pipeline import _OffsetStubCache
@@ -98,7 +94,6 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
     arr_classes = tuple(s[3] for s in class_sets)
     list_classes = tuple(s[4] for s in class_sets)
     qsa_classes = _qsa_kv_cache_classes()
-    attn_sink_cls = _attention_sink_kv_cache_class()
     stub_cls = _offset_stub_cache_class()
 
     def _ok(c: Any) -> bool:
@@ -109,8 +104,6 @@ def cache_layout_supported(caches: Sequence[Any]) -> bool:
         if t in kv_classes:
             return True
         if t in qsa_classes:
-            return True
-        if attn_sink_cls is not None and t is attn_sink_cls:
             return True
         if stub_cls is not None and t is stub_cls:
             return True
@@ -368,7 +361,7 @@ class _LayerSnapshot:
 
     @property
     def logical_bytes(self) -> int:
-        if self.kind in ("kv", "rotating", "attention_sink"):
+        if self.kind in ("kv", "rotating"):
             return _nbytes(self.keys) + _nbytes(self.values)
         if self.kind == "qsa_kv":
             return (
@@ -807,54 +800,6 @@ def _snapshot_cache_list(
     )
 
 
-def _snapshot_attention_sink(
-    c: Any,
-    *,
-    trim_tail: int = 0,
-    target_len: int = 0,
-    slack_cap: int = _ROTATING_SLACK_TOKENS,
-    allow_kv_compact: bool = True,
-    backing_tracker: Optional[_BackingTracker] = None,
-) -> Optional[_LayerSnapshot]:
-    if trim_tail != 0:
-        return None
-    offset = int(getattr(c, "offset", 0) or 0)
-    raw_max = getattr(c, "max_size", None)
-    max_size = int(raw_max) if raw_max is not None else 0
-    state_k, state_v = c.state
-    if state_k is None or state_v is None or offset == 0:
-        if offset != 0:
-            return None
-        return _LayerSnapshot(
-            kind="attention_sink",
-            keys=None,
-            values=None,
-            offset=0,
-            idx=0,
-            max_size=max_size,
-            min_offset=0,
-            needs_compact=False,
-            backing_token=None,
-            backing_len=0,
-        )
-    k_view = _array_view(state_k)
-    v_view = _array_view(state_v)
-    valid = int(k_view.shape[2]) if k_view is not None and k_view.ndim >= 3 else 0
-    min_offset = offset if (max_size > 0 and offset > max_size) else 0
-    return _LayerSnapshot(
-        kind="attention_sink",
-        keys=k_view,
-        values=v_view,
-        offset=offset,
-        idx=valid,
-        max_size=max_size,
-        min_offset=min_offset,
-        needs_compact=False,
-        backing_token=None,
-        backing_len=valid,
-    )
-
-
 def _snapshot_offset_stub(
     c: Any,
     *,
@@ -892,9 +837,6 @@ def _snapshot_handlers() -> dict[type, Callable[..., Optional[_LayerSnapshot]]]:
         handlers[RotatingKVCache] = _snapshot_rotating
         handlers[ArraysCache] = _snapshot_arrays
         handlers[CacheList] = _snapshot_cache_list
-    attn_sink_cls = _attention_sink_kv_cache_class()
-    if attn_sink_cls is not None:
-        handlers[attn_sink_cls] = _snapshot_attention_sink
     for qsa_cls in _qsa_kv_cache_classes():
         handlers[qsa_cls] = _snapshot_qsa_kv
     stub_cls = _offset_stub_cache_class()
@@ -910,7 +852,6 @@ _SNAPSHOT_HANDLERS_BY_KIND: dict[str, Callable[..., Optional[_LayerSnapshot]]] =
     "rotating": _snapshot_rotating,
     "arrays": _snapshot_arrays,
     "cache_list": _snapshot_cache_list,
-    "attention_sink": _snapshot_attention_sink,
     "offset_stub": _snapshot_offset_stub,
 }
 
@@ -1243,32 +1184,6 @@ def _restore_cache_list(
     )
 
 
-def _restore_attention_sink(
-    snap: _LayerSnapshot,
-    *,
-    match_len: int,
-    use_buffered_rotating: bool,
-    buffer_size: int = 64,
-) -> Any:
-    AttentionSinkKVCache = _attention_sink_kv_cache_class()
-    assert AttentionSinkKVCache is not None
-
-    max_size = int(snap.max_size) if snap.max_size > 0 else None
-    c = AttentionSinkKVCache(max_size=max_size)
-    if snap.keys is not None and snap.values is not None and snap.offset > 0:
-        k = snap.keys
-        v = snap.values
-        if (max_size is None or snap.offset <= max_size) and 0 < match_len < snap.offset:
-            k = k[..., :match_len, :]
-            v = v[..., :match_len, :]
-            eff_offset = int(match_len)
-        else:
-            eff_offset = int(snap.offset)
-        c.state = (mx.contiguous(k), mx.contiguous(v))
-        c.meta_state = (str(max_size), str(eff_offset))
-    return c
-
-
 def _restore_offset_stub(
     snap: _LayerSnapshot,
     *,
@@ -1286,7 +1201,6 @@ _RESTORE_HANDLERS: dict[str, Callable[..., Any]] = {
     "kv": _restore_kv,
     "qsa_kv": _restore_qsa_kv,
     "rotating": _restore_rotating,
-    "attention_sink": _restore_attention_sink,
     "offset_stub": _restore_offset_stub,
     "arrays": _restore_arrays,
     "cache_list": _restore_cache_list,
@@ -2255,7 +2169,7 @@ class PrefixCacheStore:
                     "keep": int(snap.keep),
                     "min_offset": int(snap.min_offset),
                 }
-                if snap.kind in ("kv", "rotating", "attention_sink"):
+                if snap.kind in ("kv", "rotating"):
                     if snap.keys is not None and snap.values is not None:
                         k_name = f"{prefix}.k"
                         v_name = f"{prefix}.v"
@@ -2467,7 +2381,7 @@ class PrefixCacheStore:
 
         def _unpack_layer(node: dict[str, Any]) -> _LayerSnapshot:
             kind = str(node["kind"])
-            if kind in ("kv", "rotating", "attention_sink"):
+            if kind in ("kv", "rotating"):
                 k_name = node.get("keys")
                 v_name = node.get("values")
                 k_arr = tensors[k_name] if k_name is not None else None

@@ -712,7 +712,7 @@ def _conditions() -> dict:
 
     versions = {}
     from importlib.metadata import distribution
-    for dist in ("mlx", "mlx-vlm", "transformers"):
+    for dist in ("mlx", "transformers"):
         try:
             d = distribution(dist)
             versions[dist] = d.version

@@ -753,7 +753,6 @@ function buildFitMeter({ model, overrides, onGate }) {
 export function buildPrefixSnapshotPanel({ model, onSaved, onError }) {
   if (model.provider !== 'mlx') return null;
   if (model.engine?.embedding || model.engine?.audio) return null;
-  if (readFact(model.engine?.decoding?.mode) === 'diffusion') return null;
   if (readFact(model.engine?.cache?.reuse_mode) === 'uncached') return null;
   const observedSnap = readFact(model.engine?.decoding?.prefix_snapshot);
   const pinnedRaw = model.config?.prefix_snapshot_path

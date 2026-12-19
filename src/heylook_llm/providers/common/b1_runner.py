@@ -21,7 +21,6 @@ from ..base import CacheReport, GenerationChunk, InvalidGenerationRequest, SpecR
 from .dflash_runtime import (
     DFlashPrefiller,
     DFlashSession,
-    dflash_b1_supported,
 )
 from .prefix_cache import (
     PrefixCacheStore,
@@ -115,50 +114,6 @@ def model_prefix_cache_supported(model: Any) -> bool:
     return layout_ok
 
 
-def b1_runner_blocker(
-    *,
-    model: Any,
-    apc_manager: Any = None,
-    draft: Any = None,
-) -> Optional[str]:
-    """Reason this request cannot run on ``b1_runner``, or ``None`` when eligible."""
-    del apc_manager
-    if draft is not None:
-        if not isinstance(draft, tuple) or len(draft) < 2:
-            return f"unsupported drafter ({type(draft).__name__})"
-        kind = draft[1]
-        if kind == "dflash":
-            if not dflash_b1_supported(model, draft[0]):
-                return "unsupported DFlash drafter"
-        elif kind != "mtp":
-            return f"unsupported drafter kind ({kind})"
-    if _is_mock_or_none(model):
-        return "no loaded model"
-    lm = getattr(model, "language_model", None)
-    if _is_mock_or_none(lm):
-        return "no language_model"
-    if not callable(getattr(lm, "make_cache", None)) and getattr(lm, "layers", None) is None:
-        return "language_model exposes neither make_cache() nor layers"
-    return None
-
-
-def can_use_b1_runner(
-    *,
-    model: Any,
-    apc_manager: Any = None,
-    draft: Any = None,
-) -> bool:
-    """True when this request can execute on ``b1_runner``."""
-    return (
-        b1_runner_blocker(
-            model=model,
-            apc_manager=apc_manager,
-            draft=draft,
-        )
-        is None
-    )
-
-
 def model_has_recurrent_cache(model: Any) -> bool:
     """True when ``model.language_model`` cache contains recurrent ``ArraysCache`` layers."""
     lm = getattr(model, "language_model", None)
@@ -169,27 +124,10 @@ def model_has_recurrent_cache(model: Any) -> bool:
 
 
 def get_or_create_b1_cache(apc_manager: Any) -> Optional[PrefixCacheStore]:
-    """Return the model-scoped CoW :class:`PrefixCacheStore`."""
-    if apc_manager is None:
-        return None
+    """Return the model-scoped CoW :class:`PrefixCacheStore`, or ``None``."""
     if isinstance(apc_manager, PrefixCacheStore):
         return apc_manager
-    store = getattr(apc_manager, "_heylook_b1_cache", None)
-    if store is None:
-        from . import vlm_engine as _ve
-
-        max_entries = int(
-            getattr(apc_manager, "checkpoint_entries", 0) or _ve.APC_CHECKPOINT_ENTRIES
-        )
-        store = PrefixCacheStore(
-            memory_max_bytes=int(getattr(apc_manager, "memory_max_bytes", 0) or 0),
-            max_entries=max_entries,
-            memory_reserve_bytes=int(
-                getattr(apc_manager, "memory_reserve_bytes", 0) or 0
-            ),
-        )
-        apc_manager._heylook_b1_cache = store
-    return store
+    return None
 
 
 def _generation_stream():
@@ -688,7 +626,9 @@ def generate_b1(
         )
     detok = detokenizer
     if detok is None:
-        from .lm_detokenizer import NaiveStreamingDetokenizer
+        from heylook_llm.models._primitives.detokenizer import (
+            NaiveStreamingDetokenizer,
+        )
 
         tok = getattr(processor, "tokenizer", processor)
         detok = NaiveStreamingDetokenizer(tok)

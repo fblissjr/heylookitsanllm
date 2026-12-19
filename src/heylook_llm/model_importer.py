@@ -239,6 +239,9 @@ class ModelImporter:
             elif self._is_decision_checkpoint(config_data):
                 logging.info(f"Skipping decision checkpoint (not a chat model): {rel_path}")
                 dirs.clear()
+            elif self._is_diffusion_checkpoint(config_data):
+                logging.info(f"Skipping retired diffusion checkpoint (not supported): {rel_path}")
+                dirs.clear()
             elif self._is_audio_checkpoint(root_path):
                 logging.info(f"Found MLX audio model in: {rel_path}")
                 model = self._create_mlx_entry(root_path, config_data, is_audio=True)
@@ -479,6 +482,11 @@ class ModelImporter:
         """LiquidAI d1 decision checkpoints (D1Model)."""
         from .modality_detect import is_decision_checkpoint
         return is_decision_checkpoint(config_data)
+
+    def _is_diffusion_checkpoint(self, config_data: Optional[dict]) -> bool:
+        """Retired text-diffusion checkpoints (e.g. DiffusionGemma)."""
+        from .modality_detect import is_diffusion_checkpoint
+        return is_diffusion_checkpoint(config_data)
 
     def _is_gguf_model(self, path: Path) -> bool:
         """Dir containing >=1 PRIMARY .gguf file (root level only).

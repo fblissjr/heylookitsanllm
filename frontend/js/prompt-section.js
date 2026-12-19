@@ -26,10 +26,10 @@
 //             textarea AND re-anchors which document new edits target
 //   flush     force any pending debounced persist to fire now -- call before
 //             switching the active document out from under a long-lived
-//             instance (see notebook.js's selectNotebook)
+//             instance
 //   release   flush + drop the hide hook. A page that builds a NEW section
 //             per drawer render (chat) releases the one it replaces; a page
-//             that keeps one for the mount (notebook) never calls it
+//             that keeps one for the mount never calls it
 
 import { createEl, debounce, armedConfirm } from './utils.js';
 import { prepareImage, blobToBase64 } from './image-prep.js';

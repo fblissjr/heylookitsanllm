@@ -47,14 +47,12 @@ class _AbortSignal:
 
 
 def _make_fake_apc():
-    return SimpleNamespace(
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    return PrefixCacheStore(
         memory_max_bytes=64 * 1024 * 1024,
-        checkpoint_entries=8,
+        max_entries=8,
         memory_reserve_bytes=0,
-        _exact_cache={},
-        hash_table={},
-        stats_snapshot=lambda: {"memory_evictions": 0},
-        _memory_headroom=lambda: 1024 * 1024 * 1024,
     )
 
 
@@ -250,7 +248,7 @@ def test_prefix_cache_single_pass_trim_tail_compaction_and_eviction():
 
 
 @pytest.mark.unit
-def test_can_use_b1_runner_gating():
+def test_b1_runner_cache_layout_and_synthesis():
     from heylook_llm.models._primitives.caches import KVCache
 
     class BatchKVCache:
@@ -259,29 +257,18 @@ def test_can_use_b1_runner_gating():
     from heylook_llm.providers.common.mlx_pipeline import _OffsetStubCache
     from heylook_llm.providers.common.prefix_cache import PrefixCacheStore, cache_layout_supported
 
-    good_model, _ = _make_toy_vlm()
-    assert b1_runner.can_use_b1_runner(model=good_model, draft=None) is True
-    assert (
-        b1_runner.can_use_b1_runner(model=good_model, draft=("d", "mtp")) is True
-    )
-    assert (
-        b1_runner.can_use_b1_runner(model=good_model, draft=("d", "dflash")) is False
-    )
-
     # Plain model without make_cache() synthesizes KVCache from lm.layers.
     layers_only_model = SimpleNamespace(
         language_model=SimpleNamespace(layers=[object(), object()])
     )
-    assert b1_runner.can_use_b1_runner(model=layers_only_model) is True
     assert b1_runner.model_prefix_cache_supported(layers_only_model) is True
     synth = b1_runner._make_model_cache(layers_only_model.language_model)
     assert len(synth) == 2 and all(isinstance(c, KVCache) for c in synth)
 
-    # Unsupported cache layout still runs on b1_runner (uncached) rather than blocking.
+    # Unsupported cache layout reports prefix caching unsupported.
     bad_cache_model = SimpleNamespace(
         language_model=SimpleNamespace(make_cache=lambda: [BatchKVCache([0])])
     )
-    assert b1_runner.can_use_b1_runner(model=bad_cache_model) is True
     assert b1_runner.model_prefix_cache_supported(bad_cache_model) is False
 
     # _OffsetStubCache is natively supported by PrefixCacheStore.
@@ -3018,55 +3005,6 @@ def test_speculative_session_block_size_one_plain_decode_keeps_stateful_drafter_
     assert session.position == len(prompt) + 4
     assert cache[0].offset == len(prompt) + 4
     assert session.draft._cache[0].offset == len(prompt) + 4
-
-
-@pytest.mark.unit
-def test_attention_sink_kv_cache_bounded_and_unbounded_partial_prefix_trim():
-    pytest.skip("AttentionSinkKVCache retired with mlx-vlm in Wave B3B")
-
-    store = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
-
-    # 1. Bounded, offset=6 <= max_size=8 -> partial prefix of 4 trims K/V to 4
-    c_bounded_fit = AttentionSinkKVCache(max_size=8)
-    k6 = mx.arange(1 * 2 * 6 * 4, dtype=mx.float32).reshape(1, 2, 6, 4)
-    v6 = k6 + 100.0
-    c_bounded_fit.update_and_fetch(k6, v6)
-    mx.eval(c_bounded_fit.state)
-    toks6 = [10, 11, 12, 13, 14, 15]
-    assert store.store(toks6, [c_bounded_fit]) is True
-    hit4 = store.lookup_full([10, 11, 12, 13, 99, 98])
-    assert hit4.matched_tokens == 4
-    assert hit4.layers is not None
-    assert hit4.layers[0].offset == 4
-    assert tuple(hit4.layers[0].state[0].shape) == (1, 2, 4, 4)
-    assert mx.array_equal(hit4.layers[0].state[0], k6[..., :4, :]).item()
-
-    # 2. Bounded, offset=12 > max_size=8 -> partial query misses, exact query hits
-    store2 = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
-    c_evicted = AttentionSinkKVCache(max_size=8)
-    k12 = mx.zeros((1, 2, 12, 4), dtype=mx.float32)
-    c_evicted.update_and_fetch(k12, k12)
-    mx.eval(c_evicted.state)
-    toks12 = list(range(100, 112))
-    assert store2.store(toks12, [c_evicted]) is True
-    assert store2.lookup_full(toks12[:10] + [999, 998]).matched_tokens == 0
-    hit12 = store2.lookup_full(toks12 + [999])
-    assert hit12.matched_tokens == 12
-    assert hit12.layers is not None and hit12.layers[0].offset == 12
-
-    # 3. Unbounded (max_size=None) -> partial prefix of 6 trims K/V from 10 to 6
-    store3 = PrefixCacheStore(max_entries=8, memory_max_bytes=1 << 24)
-    c_unbounded = AttentionSinkKVCache(max_size=None)
-    k10 = mx.ones((1, 2, 10, 4), dtype=mx.float32)
-    c_unbounded.update_and_fetch(k10, k10)
-    mx.eval(c_unbounded.state)
-    toks10 = list(range(200, 210))
-    assert store3.store(toks10, [c_unbounded]) is True
-    hit6 = store3.lookup_full(toks10[:6] + [888, 887])
-    assert hit6.matched_tokens == 6
-    assert hit6.layers is not None
-    assert hit6.layers[0].offset == 6
-    assert tuple(hit6.layers[0].state[0].shape) == (1, 2, 6, 4)
 
 
 @pytest.mark.unit

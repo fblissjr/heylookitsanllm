@@ -219,3 +219,29 @@ def test_model_importer_dflash2_suffix_and_checkpoint_health_warnings(tmp_path: 
     )
     (clean_dir / "chat_template.heylook.jinja").write_text("{{ reasoning_effort | default('medium') }}")
     assert checkpoint_health_warnings(clean_dir) == []
+
+
+def test_model_importer_skips_retired_diffusion_checkpoint(tmp_path):
+    from heylook_llm.model_importer import ModelImporter
+
+    importer = ModelImporter()
+    diff_dir = tmp_path / "google_diffusiongemma-26B-A4B-it-mlx"
+    diff_dir.mkdir(parents=True)
+    (diff_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "diffusion_gemma",
+                "architectures": ["DiffusionGemmaForBlockDiffusion"],
+            }
+        )
+    )
+    (diff_dir / "model.safetensors").write_bytes(b"\x00" * 1024)
+
+    ok_dir = tmp_path / "gemma-4-test"
+    ok_dir.mkdir(parents=True)
+    (ok_dir / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+    (ok_dir / "model.safetensors").write_bytes(b"\x00" * 1024)
+
+    found = [e["id"] for e in importer.scan_directory(str(tmp_path))]
+    assert "google_diffusiongemma-26B-A4B-it-mlx" not in found
+    assert "gemma-4-test" in found

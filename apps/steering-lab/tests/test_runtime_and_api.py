@@ -908,3 +908,33 @@ def test_steering_lab_heylook_access_gate_and_login_flow(tmp_path: Path, monkeyp
     # Rebound Host header is rejected by HostCheckMiddleware.
     r_rebind = client.get("/health", headers={"Host": "evil.example"})
     assert r_rebind.status_code == 403
+
+
+def test_generate_unsteered_ids_mtp_uses_native_b1_runner(monkeypatch):
+    from types import SimpleNamespace
+
+    from heylook_llm.providers.common import b1_runner
+
+    rt = SteeringLabRuntime()
+    rt.eos_token_ids = {EOS_ID}
+    assert rt._generate_unsteered_ids_mtp([5, 6], max_tokens=4) is None
+
+    rt.model = object()
+    rt.processor = object()
+    rt.draft_model = object()
+    rt.draft_kind = "mtp"
+    captured: dict[str, Any] = {}
+
+    def _fake_generate_b1(**kwargs):
+        captured.update(kwargs)
+        yield SimpleNamespace(token=10)
+        yield SimpleNamespace(token=11)
+        yield SimpleNamespace(token=EOS_ID)
+        yield SimpleNamespace(token=12)
+
+    monkeypatch.setattr(b1_runner, "generate_b1", _fake_generate_b1)
+    out = rt._generate_unsteered_ids_mtp([5, 6], max_tokens=5, seed=7)
+    assert out == [10, 11]
+    assert captured["greedy"] is True
+    assert captured["draft"] == (rt.draft_model, "mtp")
+    assert captured["stop_tokens"] == {EOS_ID}

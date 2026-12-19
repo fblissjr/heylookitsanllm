@@ -123,9 +123,7 @@ def _tiny_dflash2_params(
 class TestDFlash2ConfigCompat:
     def test_causal_sliding_window_config_loads(self):
         from heylook_llm.models._primitives.dflash import DFlash2Config
-        from heylook_llm.providers.common.dflash_runtime import install_dflash2_compat
 
-        assert install_dflash2_compat() is True
         cfg = DFlash2Config.from_dict(_tiny_dflash2_params(is_causal=True))
         assert cfg.is_causal is True
         assert cfg.layer_types == ["sliding_attention", "sliding_attention"]
@@ -134,9 +132,7 @@ class TestDFlash2ConfigCompat:
 
     def test_causal_non_sliding_config_rejected(self):
         from heylook_llm.models._primitives.dflash import DFlash2Config
-        from heylook_llm.providers.common.dflash_runtime import install_dflash2_compat
 
-        install_dflash2_compat()
         params = _tiny_dflash2_params(is_causal=True)
         params["layer_types"] = ["full_attention", "full_attention"]
         with pytest.raises(ValueError, match="sliding_attention"):
@@ -147,11 +143,9 @@ class TestDFlash2ConfigCompat:
         import mlx.nn as nn
         from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common.dflash_runtime import (
-            install_dflash2_compat,
             maybe_quantize_dflash_drafter,
         )
 
-        install_dflash2_compat()
         cfg_default = DFlash2Config.from_dict(_tiny_dflash2_params(is_causal=True, block_size=8))
         assert cfg_default.runtime_block_size == 4
 
@@ -181,10 +175,8 @@ class TestQwen4DFlashCaptureAndVerify:
         from heylook_llm.models._primitives.dflash import DFlash2Config, DFlash2DraftModel
         from heylook_llm.providers.common.dflash_runtime import (
             bind_dflash_target,
-            install_dflash2_compat,
         )
 
-        install_dflash2_compat()
         mx.random.seed(11)
         tcfg = _tiny_qwen4_text_config()
         lm = q4.Qwen4LanguageModel(tcfg)
@@ -272,10 +264,8 @@ class TestDFlashSessionAndSlidingMask:
         from heylook_llm.providers.common.dflash_runtime import (
             DFlashPrefiller,
             _dflash_draft_hidden,
-            install_dflash2_compat,
         )
 
-        install_dflash2_compat()
         mx.random.seed(19)
         tcfg = _tiny_qwen4_text_config()
         lm = q4.Qwen4LanguageModel(tcfg)
@@ -327,10 +317,8 @@ class TestDFlashSessionAndSlidingMask:
             DFlashPrefiller,
             DFlashSession,
             bind_dflash_target,
-            install_dflash2_compat,
         )
 
-        install_dflash2_compat()
         mx.random.seed(23)
         tcfg = _tiny_qwen4_text_config()
         lm = q4.Qwen4LanguageModel(tcfg)
@@ -424,10 +412,10 @@ class TestDFlashSessionAndSlidingMask:
         assert len(restored.drafter_layers) == 2
         assert all(int(c.offset) == session_ng.position for c in restored.drafter_layers)
 
-        # b1_runner gating accepts real DFlash2 drafters on rollback-capable targets.
-        from heylook_llm.providers.common import b1_runner
+        # dflash_b1_supported accepts real DFlash2 drafters on rollback-capable targets.
+        from heylook_llm.providers.common.dflash_runtime import dflash_b1_supported
 
-        assert b1_runner.can_use_b1_runner(model=wrapper, draft=(drafter, "dflash")) is True
+        assert dflash_b1_supported(wrapper, drafter) is True
 
     def test_dflash2_conv_metal_kernel_matches_upstream_and_respects_env_off(self, monkeypatch):
         import mlx.core as mx

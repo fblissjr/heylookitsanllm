@@ -89,7 +89,7 @@ In multimodal VLM conversations, re-evaluating high-resolution images across mul
 - **Protocol-driven vision caching (`VisionFeatureEncoderProtocol`)**: All native VLM families implement `plan_vision_cache_items` / `encode_vision_item` / `assemble_vision_features` directly so per-image caching and prefix-image ViT skipping work uniformly without per-family runtime branches.
 
 ### 2.3. Streaming Detokenizer
-The engine streams through owned streaming detokenizers ([`models/_primitives/detokenizer.py`](../../src/heylook_llm/models/_primitives/detokenizer.py) and [`lm_detokenizer.py`](../../src/heylook_llm/providers/common/lm_detokenizer.py); neither `mlx-vlm` nor `mlx-lm` is a dependency), flushing BPE and SPM tokens incrementally even across space-free runs (code, counts, CJK).
+The engine streams through owned streaming detokenizers ([`models/_primitives/detokenizer.py`](../../src/heylook_llm/models/_primitives/detokenizer.py); neither `mlx-vlm` nor `mlx-lm` is a dependency), flushing BPE and SPM tokens incrementally even across space-free runs (code, counts, CJK).
 - `MLXProvider.load_model` primes it with `model_path` (`generation_core.detokenizer_source`), so the class comes from tokenizer.json's decoder -- SPM or BPE -- instead of the naive one, which re-decodes the whole current line on every token.
 - A continuation keeps its first token's leading space: `continuation_detokenizer` seeds a class with a settable `text`, and only such a class.
 

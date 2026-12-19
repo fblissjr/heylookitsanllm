@@ -1784,8 +1784,41 @@ class SteeringLabRuntime:
 
         Returns exact greedy token IDs (stopping before EOS) or ``None`` if unavailable.
         """
-        # Upstream mlx_vlm.generate.ar has been removed; fall back to generate_steered().
-        return None
+        if self.model is None or self.draft_model is None:
+            return None
+        try:
+            import mlx.core as mx
+            from heylook_llm.providers.common.b1_runner import generate_b1
+
+            mx.random.seed(int(seed))
+            inp = mx.array([[int(t) for t in prompt_ids]], dtype=mx.int32)
+            raw_inputs = {"input_ids": inp, **dict(extra_model_kwargs or {})}
+            gen_ids: list[int] = []
+            for chunk in generate_b1(
+                model=self.model,
+                processor=self.processor,
+                apc_manager=None,
+                input_ids=inp,
+                raw_inputs=raw_inputs,
+                sampler=lambda logits: mx.argmax(logits, axis=-1),
+                processors=[],
+                stop_tokens=set(self.eos_token_ids),
+                max_tokens=int(max_tokens),
+                greedy=True,
+                draft=(self.draft_model, self.draft_kind),
+            ):
+                tok = getattr(chunk, "token", None)
+                if tok is None:
+                    continue
+                tid = int(tok.item()) if hasattr(tok, "item") else int(tok)
+                if tid in self.eos_token_ids:
+                    break
+                gen_ids.append(tid)
+                if len(gen_ids) >= int(max_tokens):
+                    break
+            return gen_ids
+        except Exception:  # noqa: BLE001
+            return None
 
     def capture_span_bank(
         self,

@@ -56,15 +56,20 @@ def test_plan_unloaded_gguf_vlm_reads_mmproj_geometry():
 
 
 def test_plan_unloaded_refuses_text_only_and_missing_geometry():
-    with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
+    with pytest.raises(InvalidGenerationRequest, match="served as text"):
         image_plan.plan_unloaded("text-mlx", {"provider": "mlx", "vision": False}, [[448, 448]])
 
-    with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
+    with pytest.raises(InvalidGenerationRequest, match="served as text"):
+        image_plan.plan_unloaded("text-mlx-mods", {"provider": "mlx", "modalities": ["text"]}, [[448, 448]])
+
+    with pytest.raises(InvalidGenerationRequest, match="served as text"):
         image_plan.plan_unloaded("text-gguf", {"provider": "gguf"}, [[448, 448]])
 
     with patch("heylook_llm.providers.mlx_describe._vision", return_value=None):
         with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
             image_plan.plan_unloaded("unknown-mlx", {"provider": "mlx", "model_path": "/missing"}, [[448, 448]])
+        with pytest.raises(image_plan.UnloadedPlanUnavailable, match="never loads"):
+            image_plan.plan_unloaded("vlm-no-geom", {"provider": "mlx", "model_path": "/fake/vlm", "vision": True}, [[448, 448]])
 
 
 def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry():
@@ -77,6 +82,10 @@ def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry()
         provider="mlx",
         config={"model_path": "/fake/vlm", "vision": True},
     )
+    text_mc = SimpleNamespace(
+        provider="mlx",
+        config={"model_path": "/fake/text", "vision": False},
+    )
     stub_mc = SimpleNamespace(
         provider="mlx",
         config={"model_path": "/missing"},
@@ -84,7 +93,11 @@ def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry()
     router = SimpleNamespace(
         get_loaded_models=lambda: {},
         app_config=SimpleNamespace(
-            get_model_config=lambda mid: {"qwen-vlm": vlm_mc, "no-geom": stub_mc}.get(mid)
+            get_model_config=lambda mid: {
+                "qwen-vlm": vlm_mc,
+                "text-only": text_mc,
+                "no-geom": stub_mc,
+            }.get(mid)
         ),
     )
     app = FastAPI()
@@ -106,6 +119,10 @@ def test_image_plan_route_serves_unloaded_vlm_and_returns_409_without_geometry()
         assert body["engine"] == "mlx"
         assert body["estimated"] is True
         assert body["images"][0]["recommended_tokens"] <= 256
+
+    r400 = client.post("/v1/models/text-only/image-plan", json={"sizes": [[448, 448]]})
+    assert r400.status_code == 400
+    assert "served as text" in r400.text
 
     with patch("heylook_llm.providers.mlx_describe._vision", return_value=None):
         r409 = client.post("/v1/models/no-geom/image-plan", json={"sizes": [[448, 448]]})

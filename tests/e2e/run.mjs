@@ -2002,7 +2002,7 @@ async function main() {
         const el = document.querySelector('.chat__readout');
         const panel = document.getElementById('chat-engine-panel');
         const origText = el.textContent;
-        el.textContent = 'mlx-vlm · ctx 262k · cache 12.4k/24.8k · 63.1 tok/s · preset: Long Custom Preset Name · System prompt: Detailed instructions that would otherwise wrap across three lines on a phone';
+        el.textContent = 'mlx · ctx 262k · cache 12.4k/24.8k · 63.1 tok/s · preset: Long Custom Preset Name · System prompt: Detailed instructions that would otherwise wrap across three lines on a phone';
         const csCollapsed = getComputedStyle(el);
         const lineHeight = parseFloat(csCollapsed.lineHeight) || 18;
         const collapsedRect = el.getBoundingClientRect();

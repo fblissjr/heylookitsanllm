@@ -69,7 +69,6 @@ UPDATABLE_CONVERSATION_FIELDS: frozenset[str] = frozenset(
 )
 
 UPDATABLE_MESSAGE_FIELDS: frozenset[str] = frozenset({"content", "thinking"})
-_UPDATABLE_MESSAGE_FIELDS: frozenset[str] = UPDATABLE_MESSAGE_FIELDS
 
 
 def _updatable(fields: dict, allowed: frozenset[str]) -> dict:
@@ -1550,7 +1549,7 @@ async def update_message(
     ``content`` accepts a string or a content-block list. Raises ``ValueError``
     if no recognized fields are provided.
     """
-    updates = _updatable(fields, _UPDATABLE_MESSAGE_FIELDS)
+    updates = _updatable(fields, UPDATABLE_MESSAGE_FIELDS)
 
     now = _now_iso()
     col_updates = dict(updates)

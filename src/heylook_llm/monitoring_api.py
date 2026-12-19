@@ -249,7 +249,7 @@ Clear prompt caches for a specific model or all models.
 )
 async def clear_caches(request: Request, body: CacheClearRequest | None = Body(default=None)):
     """Clear the prefix cache of one loaded model, or of every loaded model.
-    Each provider owns its cache (MLX: mlx-vlm's prefix cache per model), so
+    Each provider owns its cache (MLX: Heylook's CoW prefix cache per model), so
     this asks the providers; a model that is not loaded has no cache."""
     router: ModelRouter = request.app.state.router_instance
     loaded = router.get_loaded_models()

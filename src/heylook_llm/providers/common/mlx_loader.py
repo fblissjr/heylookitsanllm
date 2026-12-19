@@ -281,7 +281,7 @@ def load_mlx_model(provider: Any) -> None:
 
             bind_zero_resample_fast_path(provider.processor)
 
-        from .ple_guard import verify_qwen4_ple_constants
+        from heylook_llm.models._primitives.ple import verify_qwen4_ple_constants
 
         verify_qwen4_ple_constants(provider.model)
         provider._apc = vlm_engine.make_prefix_cache_store()
@@ -580,9 +580,7 @@ def collect_mlx_metrics(provider: Any) -> Any:
         context_capacity = provider._get_context_capacity() or None
         prefix_cache_mb: Optional[float] = None
         prefix_cache_entries: Optional[int] = None
-        b1_cache = None
-        if provider._apc is not None:
-            b1_cache = getattr(provider._apc, "_heylook_b1_cache", None) or provider._apc
+        b1_cache = provider._apc
         if b1_cache is not None and callable(getattr(b1_cache, "stats_snapshot", None)):
             snap = b1_cache.stats_snapshot()
             if "total_bytes" in snap:

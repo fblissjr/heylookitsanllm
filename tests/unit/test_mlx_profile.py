@@ -264,6 +264,35 @@ def test_spec_phase_tracer_times_all_phases_and_restores_hooks():
 
 
 @pytest.mark.unit
+def test_spec_phase_tracer_defaults_to_native_speculative_session(monkeypatch):
+    from heylook_llm.providers.common import speculative_session
+
+    called = []
+
+    class _Verify:
+        def commit(self):
+            called.append("commit")
+
+    def _fake_verify(*_args, **_kwargs):
+        called.append("verify")
+        return _Verify()
+
+    monkeypatch.setattr(speculative_session, "mtp_verify_target", _fake_verify)
+
+    class _StubDraft:
+        pass
+
+    with mlx_profile.SpecPhaseTracer(_StubDraft(), sync_fn=lambda _o: None) as tracer:
+        assert speculative_session.mtp_verify_target is not _fake_verify
+        v = speculative_session.mtp_verify_target()
+        v.commit()
+    assert speculative_session.mtp_verify_target is _fake_verify
+    assert called == ["verify", "commit"]
+    assert tracer.totals_s["verify_target"] >= 0.0
+    assert tracer.totals_s["verify_commit"] >= 0.0
+
+
+@pytest.mark.unit
 def test_collect_mx_arrays_handles_cyclic_containers_and_nn_modules():
     import mlx.core as mx
     import mlx.nn as nn

@@ -2,7 +2,7 @@
 
 Single source of truth for Qwen4-Exp / Qwen4-MoE Per-Layer Embedding (PLE)
 n-gram hash multipliers, prime vocab sizes, and head offsets. Used by both
-``models/qwen4/language.py`` at construction time and ``providers/common/ple_guard.py``
+``models/qwen4/language.py`` at construction time and ``providers/common/mlx_loader.py``
 at load-verification time.
 """
 

@@ -205,7 +205,7 @@ class TestContinuationKeepsTheSeamSpace:
         import json
         from heylook_llm.providers.common.generation_core import (
             continuation_detokenizer, detokenizer_source)
-        from heylook_llm.providers.common.lm_detokenizer import SPMStreamingDetokenizer
+        from heylook_llm.models._primitives.detokenizer import SPMStreamingDetokenizer
 
         (tmp_path / "tokenizer.json").write_text(json.dumps({"decoder": _SPM_DECODER}))
         source = detokenizer_source(_FakeSpmTokenizer(), tmp_path)
@@ -232,7 +232,7 @@ class TestContinuationKeepsTheSeamSpace:
         output."""
         from heylook_llm.providers.common.generation_core import (
             continuation_detokenizer, detokenizer_source)
-        from heylook_llm.providers.common.lm_detokenizer import NaiveStreamingDetokenizer
+        from heylook_llm.models._primitives.detokenizer import NaiveStreamingDetokenizer
 
         wrapper = detokenizer_source(_FakeHfForDetok())
         assert type(wrapper.detokenizer) is NaiveStreamingDetokenizer

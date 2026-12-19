@@ -161,7 +161,7 @@ def _model_config_to_response(mc, loaded_ids: set[str], router=None,
 
     ``engine`` is the engine contract (providers/contract.py), the same
     object /v1/models carries. Its ``runtime`` names the library that runs the
-    model (mlx-vlm or llama.cpp) and is derived from the config, so it
+    model (mlx or llama.cpp) and is derived from the config, so it
     answers for UNLOADED models: a harness choosing arms needs the answer
     before loading. The
     router is passed for every row, loaded or not, because the contract reads

@@ -1,15 +1,16 @@
 """Is an MLX model served with vision? One resolver, two readers.
 
-Every MLX model loads with mlx-vlm (plan W10), so this no longer picks a
-library. It decides whether a model is SERVED WITH VISION: the template path
-it renders on (``MLXProvider.is_vlm``) and the ``vision`` capability
-``/v1/models`` advertises, which the provider's image guard reads through the
-same answer, so the two cannot disagree.
+Every MLX model loads through Heylook's native MLX registry (or optional
+``mlx-lm`` text fallback), so this no longer picks a library. It decides
+whether a model is SERVED WITH VISION: the template path it renders on
+(``MLXProvider.is_vlm``) and the ``vision`` capability ``/v1/models``
+advertises, which the provider's image guard reads through the same answer, so
+the two cannot disagree.
 
-The rule is library-aware: a model is served with vision only if it declares
-vision AND mlx-vlm actually registers its ``model_type``; otherwise it is
-served as text. That degrades a vision model mlx-vlm can't run as a VLM to
-text instead of crashing at load.
+The rule is registry-aware: a model is served with vision only if it declares
+vision AND Heylook's native MLX registry actually registers its ``model_type``;
+otherwise it is served as text. That degrades a vision model without native VLM
+support to text instead of crashing at load.
 
 Description lives in the registry; this resolution is deliberately separate --
 modality detection has no library dependency, this does.
@@ -170,7 +171,7 @@ def resolve_serves_vision(
     if model_type not in _logged_degradations:
         _logged_degradations.add(model_type)
         logging.info(
-            "model_type %r declares vision but mlx-vlm has no vision model for "
+            "model_type %r declares vision but Heylook's native MLX registry has no vision model for "
             "it; serving it as text", model_type)
     return False
 

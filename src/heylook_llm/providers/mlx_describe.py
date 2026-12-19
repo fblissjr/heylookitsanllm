@@ -645,10 +645,28 @@ def _cache_static(*, is_vision: bool = True) -> dict:
     """Heylook's in-memory CoW prefix cache, as far as is knowable before load.
     Mode, image reuse and the byte budget depend on the loaded model and the
     machine; observe_mlx_provider fills them in."""
-    from heylook_llm.providers.common import vlm_engine
-    from heylook_llm.providers.common.vision_feature_cache import (
-        default_vision_cache_max_bytes,
-    )
+    from heylook_llm.providers.common import cache_policy
+
+    if is_vision:
+        vc_override = cache_policy.vision_cache_env_override_bytes()
+        vision_cache_budget = (
+            Fact(
+                value=vc_override,
+                provenance="derived",
+                source=cache_policy.VISION_CACHE_BUDGET_SOURCE,
+            )
+            if vc_override is not None
+            else Fact(
+                provenance="unknown",
+                source=cache_policy.VISION_CACHE_BUDGET_SOURCE + ", sized at load",
+            )
+        )
+    else:
+        vision_cache_budget = Fact(
+            value=None,
+            provenance="not_applicable",
+            source="text-only model (no vision tower)",
+        )
 
     return {
         "reuse": Fact(value="prefix cache across requests", provenance="derived",
@@ -660,28 +678,20 @@ def _cache_static(*, is_vision: bool = True) -> dict:
             if is_vision
             else Fact(value=None, provenance="not_applicable", source="text-only model (no vision tower)")
         ),
-        "checkpoint_interval": Fact(value=vlm_engine.APC_CHECKPOINT_INTERVAL_TOKENS, provenance="derived",
+        "checkpoint_interval": Fact(value=cache_policy.APC_CHECKPOINT_INTERVAL_TOKENS, provenance="derived",
                                     source="vlm_engine.APC_CHECKPOINT_INTERVAL_TOKENS"),
-        "checkpoint_captures": Fact(value=vlm_engine.APC_CHECKPOINT_CAPTURES, provenance="derived",
+        "checkpoint_captures": Fact(value=cache_policy.APC_CHECKPOINT_CAPTURES, provenance="derived",
                                     source=("vlm_engine.APC_CHECKPOINT_CAPTURES: snapshots per request "
                                             "near the prompt end, plus coarse interior checkpoints "
                                             "(vlm_engine.APC_INTERIOR_STRIDE_TOKENS / APC_INTERIOR_MAX_CAPTURES) "
                                             "and one where a leading system prompt ends, found from the template in force")),
-        "checkpoint_entries": Fact(value=vlm_engine.APC_CHECKPOINT_ENTRIES, provenance="derived",
+        "checkpoint_entries": Fact(value=cache_policy.APC_CHECKPOINT_ENTRIES, provenance="derived",
                                    source=("vlm_engine.APC_CHECKPOINT_ENTRIES: snapshots kept across "
                                            "requests; on long prompts the byte budget can evict "
                                            "before this count")),
         "memory_budget_bytes": Fact(provenance="unknown",
-                                    source=vlm_engine.APC_MEMORY_SOURCE + ", sized at load"),
-        "vision_cache_budget_bytes": (
-            Fact(
-                value=int(default_vision_cache_max_bytes()),
-                provenance="derived",
-                source="per-image VisionFeatureCache byte ceiling (HEYLOOK_VISION_CACHE_MAX_MB / 8 GiB default)",
-            )
-            if is_vision
-            else Fact(value=None, provenance="not_applicable", source="text-only model (no vision tower)")
-        ),
+                                    source=cache_policy.APC_MEMORY_SOURCE + ", sized at load"),
+        "vision_cache_budget_bytes": vision_cache_budget,
         "disk": Fact(value=False, provenance="derived",
                      source="the prefix cache's disk tier is off: it would write prompt-derived state to disk"),
         "warm_open_user_turn": Fact(

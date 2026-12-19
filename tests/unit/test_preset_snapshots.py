@@ -82,7 +82,7 @@ def test_preset_snapshot_api_lifecycle_and_auto_cleanup(tmp_path, monkeypatch):
                 "preset_id": preset_id,
                 "model_id": "Inkling-2-Mini",
                 "token_ids": list(range(42)),
-                "layers": [{"kind": "attention_sink"}],
+                "layers": [{"kind": "kv"}],
                 "prompt_sha256": prompt_sha256,
                 "snapshot_backend": "apc_exact",
             }
@@ -253,8 +253,7 @@ def test_mlx_provider_warm_and_export_prefix_snapshot_real_method(tmp_path):
 
     prov = MLXProvider("fake-qwen4", {"model_path": str(model_dir), "reasoning_effort": "low"}, False)
     prov.model = SimpleNamespace(language_model=_FakeLM())
-    prov._apc = SimpleNamespace()
-    prov._apc._heylook_b1_cache = PrefixCacheStore(max_entries=4, memory_max_bytes=16 * 1024 * 1024)
+    prov._apc = PrefixCacheStore(max_entries=4, memory_max_bytes=16 * 1024 * 1024)
     prov._draft = None
     fake_tok = _FakeTokenizer()
     prov.get_tokenizer = lambda: fake_tok  # type: ignore[method-assign]

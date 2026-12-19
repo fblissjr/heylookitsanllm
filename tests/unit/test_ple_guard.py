@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from heylook_llm.providers.common.ple_guard import (
+from heylook_llm.models._primitives.ple import (
     rebuild_layer_multipliers,
     rebuild_ngram_head_layout,
     verify_qwen4_ple_constants,

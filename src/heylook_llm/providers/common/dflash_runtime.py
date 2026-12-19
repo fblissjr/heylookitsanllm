@@ -57,11 +57,6 @@ def _dflash_capture_mode() -> str:
     return raw if raw in ("next_attn", "layer_out") else "next_attn"
 
 
-def install_dflash2_compat() -> bool:
-    """No-op retained for callers; native ``DFlash2Config`` supports causal SWA directly."""
-    return True
-
-
 def maybe_quantize_dflash_drafter(drafter: Any) -> int:
     """Affine-quantize ``nn.Linear`` layers of an unquantized DFlash drafter.
 
@@ -904,6 +899,5 @@ __all__ = [
     "bind_dflash_target",
     "detach_drafter_target_refs",
     "dflash_b1_supported",
-    "install_dflash2_compat",
     "maybe_quantize_dflash_drafter",
 ]

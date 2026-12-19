@@ -84,14 +84,12 @@ class _DummyDetok:
 
 
 def _make_fake_apc():
-    return SimpleNamespace(
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    return PrefixCacheStore(
         memory_max_bytes=64 * 1024 * 1024,
-        checkpoint_entries=8,
+        max_entries=8,
         memory_reserve_bytes=0,
-        _exact_cache={},
-        hash_table={},
-        stats_snapshot=lambda: {"memory_evictions": 0},
-        _memory_headroom=lambda: 1024 * 1024 * 1024,
     )
 
 
@@ -501,7 +499,6 @@ def test_b1_runner_end_to_end_with_qsa_hybrid_cache():
 
     model = _ToyOuterModel()
     apc = _make_fake_apc()
-    assert b1_runner.can_use_b1_runner(model=model, apc_manager=apc) is True
 
     prompt1 = [1, 2, 3, 4, 5, 6, 7, 8]
     chunks1 = list(

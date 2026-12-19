@@ -428,7 +428,6 @@ export function createPresetBar(ctx, {
       const leadingId = res.system_segments?.[0]?.preset_id ?? null;
       const fullRow = activeModelId ? (ctx?.server?.modelsById?.get(activeModelId) ?? null) : null;
       const isMlxModel = fullRow?.engine?.runtime?.value === 'mlx'
-        || fullRow?.engine?.runtime?.value === 'mlx-vlm'
         || (fullRow?.provider ?? activeModel?.provider) === 'mlx';
       const reuseMode = readFact(fullRow?.engine?.cache?.reuse_mode)
         ?? readFact(activeModel?.engine?.cache?.reuse_mode);

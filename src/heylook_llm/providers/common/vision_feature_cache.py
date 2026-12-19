@@ -23,8 +23,6 @@ Thread-safe via lock for concurrent request handling.
 import hashlib
 import inspect
 import logging
-import math
-import os
 import threading
 from collections import OrderedDict
 from typing import Any, Optional, Sequence
@@ -38,23 +36,22 @@ from heylook_llm.models._primitives.protocol import (
 
 from .prefix_cache import detach_for_cache
 
-VISION_CACHE_MAX_ENV = "HEYLOOK_VISION_CACHE_MAX_GB"
-_VISION_CACHE_WORKING_SET_SHARE = 0.05
-_VISION_CACHE_MIN_BYTES = 256 * (1 << 20)  # 256 MiB
-_VISION_CACHE_MAX_BYTES = 4 * (1 << 30)  # 4 GiB
-_VISION_CACHE_FALLBACK_BYTES = 1 * (1 << 30)  # 1 GiB
+from .cache_policy import (  # noqa: F401
+    VISION_CACHE_MAX_ENV,
+    _VISION_CACHE_FALLBACK_BYTES,
+    _VISION_CACHE_MAX_BYTES,
+    _VISION_CACHE_MIN_BYTES,
+    _VISION_CACHE_WORKING_SET_SHARE,
+    compute_vision_cache_max_bytes,
+    vision_cache_env_override_bytes,
+)
 
 
 def default_vision_cache_max_bytes(working_set_bytes: Optional[int] = None) -> int:
     """Derive a RAM-headroom-aware byte ceiling for ``VisionFeatureCache``."""
-    raw = os.environ.get(VISION_CACHE_MAX_ENV)
-    if raw is not None:
-        try:
-            gb = float(raw)
-            if math.isfinite(gb) and gb > 0:
-                return int(gb * (1 << 30))
-        except ValueError:
-            pass
+    override = vision_cache_env_override_bytes()
+    if override is not None:
+        return override
     ws = working_set_bytes
     if ws is None:
         try:
@@ -63,12 +60,7 @@ def default_vision_cache_max_bytes(working_set_bytes: Optional[int] = None) -> i
             ws = vlm_engine._metal_working_set_bytes()
         except Exception:
             ws = None
-    if isinstance(ws, int) and ws > 0:
-        return min(
-            _VISION_CACHE_MAX_BYTES,
-            max(_VISION_CACHE_MIN_BYTES, int(ws * _VISION_CACHE_WORKING_SET_SHARE)),
-        )
-    return _VISION_CACHE_FALLBACK_BYTES
+    return compute_vision_cache_max_bytes(ws)
 
 
 def _feature_nbytes(obj: Any, *, _seen: Optional[set[int]] = None) -> int:
