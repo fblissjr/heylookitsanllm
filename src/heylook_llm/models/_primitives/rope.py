@@ -16,9 +16,15 @@ from typing import Any, Optional, Sequence, Union
 import mlx.core as mx
 import mlx.nn as nn
 
+from .capabilities import env_enabled
+
 _HAS_METAL = mx.metal.is_available()
 _HALF_SPLIT = "half_split"
 _EVEN_ODD = "even_odd"
+
+
+def mrope_kernel_enabled() -> bool:
+    return env_enabled("HEYLOOK_MROPE_KERNEL", default=True)
 
 
 def rotate_half(x: mx.array) -> mx.array:
@@ -870,6 +876,7 @@ class MRoPERotaryEmbedding(nn.Module):
     ) -> tuple[mx.array, mx.array]:
         if (
             self.fused_apply
+            and mrope_kernel_enabled()
             and unsqueeze_dim == 1
             and position_ids.ndim in (2, 3)
             and q.ndim == 4
@@ -980,6 +987,7 @@ def apply_mrope_single(
     """Apply M-RoPE to a single 4-D tensor without launching a throwaway second operand."""
     if (
         rotary_emb is not None
+        and mrope_kernel_enabled()
         and getattr(rotary_emb, "fused_apply", False)
         and getattr(position_ids, "ndim", 0) in (2, 3)
         and getattr(x, "ndim", 0) == 4
@@ -1013,6 +1021,7 @@ __all__ = [
     "build_mrope",
     "compute_inv_freq",
     "compute_mrope_frequencies",
+    "mrope_kernel_enabled",
     "get_mrope_section",
     "initialize_rope",
     "mrope_position_selector",

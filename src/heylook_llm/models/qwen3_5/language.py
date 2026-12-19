@@ -33,13 +33,8 @@ from .._primitives.caches import (
 from .._primitives.gated_delta import GatedDeltaNetBase
 from .._primitives.kernels.linear_kernels import (
     FusedQuantizedLinears,
-    MAX_VERIFY_T,
-    MIN_QMV_OUT_ROWS,
-    MIN_VERIFY_T,
     fuse_quantized_linears,
-    native_8bit_qmv_beats_hoisted_for_t,
-    qmv_fused,
-    qmv_multi,
+    quantized_head_logits,
 )
 from .._primitives.kernels.moe_kernels import (
     bind_native_qwen4_moe_fused,
@@ -82,36 +77,6 @@ def _project_logits(
     return projection(hidden[:, logits_to_keep, :])
 
 
-def _should_use_hoisted_qmv(mod: Any, seq_len: int) -> bool:
-    if getattr(mod, "bits", None) == 8:
-        return not native_8bit_qmv_beats_hoisted_for_t(mod, seq_len)
-    return False
-
-
-def _project_linear(mod: Any, x: mx.array) -> mx.array:
-    seq_len = int(x.shape[1]) if x.ndim == 3 else 0
-    if (
-        MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T
-        and isinstance(mod, nn.QuantizedLinear)
-        and _should_use_hoisted_qmv(mod, seq_len)
-    ):
-        qmv = qmv_multi(mod, x, min_out_rows=1)
-        if qmv is not None:
-            return qmv
-    return mod(x)
-
-
-def _project_fused(fused: FusedQuantizedLinears, x: mx.array) -> list[mx.array]:
-    seq_len = int(x.shape[1]) if x.ndim == 3 else 0
-    if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T and _should_use_hoisted_qmv(
-        fused, seq_len
-    ):
-        qmv = qmv_multi(fused, x, min_out_rows=1)
-        if qmv is not None:
-            return list(mx.split(qmv, fused.splits, axis=-1))
-    return list(fused.project(x))
-
-
 class Qwen3_5MLP(nn.Module):
     def __init__(self, dim: int, hidden_dim: int) -> None:
         super().__init__()
@@ -129,24 +94,9 @@ class Qwen3_5MLP(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         if self._fused_gate_up is not None:
-            gate, up = _project_fused(self._fused_gate_up, x)
-            return _project_linear(self.down_proj, swiglu(gate, up))
-
-        seq_len = int(x.shape[1]) if x.ndim == 3 else 0
-        if (
-            MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T
-            and isinstance(self.gate_proj, nn.QuantizedLinear)
-            and _should_use_hoisted_qmv(self.gate_proj, seq_len)
-        ):
-            fused_qmv = qmv_fused((self.gate_proj, self.up_proj), x, min_out_rows=1)
-            if fused_qmv is not None:
-                return _project_linear(
-                    self.down_proj, swiglu(fused_qmv[0], fused_qmv[1])
-                )
-
-        return _project_linear(
-            self.down_proj, swiglu(self.gate_proj(x), self.up_proj(x))
-        )
+            gate, up = self._fused_gate_up.project(x)
+            return self.down_proj(swiglu(gate, up))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
 class Qwen3_5SparseMoeBlock(nn.Module):
@@ -217,24 +167,24 @@ class Qwen3_5GatedDeltaNet(GatedDeltaNetBase):
         return self._fused_qkv_z is not None or self._fused_b_a is not None
 
     def _project_output(self, x: mx.array) -> mx.array:
-        return _project_linear(self.out_proj, x)
+        return self.out_proj(x)
 
     def _project_inputs(
         self, inputs: mx.array
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         if self._fused_in_proj_4 is not None:
-            qkv, z, b, a = _project_fused(self._fused_in_proj_4, inputs)
+            qkv, z, b, a = self._fused_in_proj_4.project(inputs)
             return qkv, z, b, a
         if self._fused_qkv_z is not None:
-            qkv, z = _project_fused(self._fused_qkv_z, inputs)
+            qkv, z = self._fused_qkv_z.project(inputs)
         else:
-            qkv = _project_linear(self.in_proj_qkv, inputs)
-            z = _project_linear(self.in_proj_z, inputs)
+            qkv = self.in_proj_qkv(inputs)
+            z = self.in_proj_z(inputs)
         if self._fused_b_a is not None:
-            b, a = _project_fused(self._fused_b_a, inputs)
+            b, a = self._fused_b_a.project(inputs)
         else:
-            b = _project_linear(self.in_proj_b, inputs)
-            a = _project_linear(self.in_proj_a, inputs)
+            b = self.in_proj_b(inputs)
+            a = self.in_proj_a(inputs)
         return qkv, z, b, a
 
 
@@ -298,11 +248,11 @@ class Qwen3_5Attention(nn.Module):
     ) -> mx.array:
         batch, seq_len, _ = x.shape
         if self._fused_qkv is not None:
-            q_proj_output, keys, values = _project_fused(self._fused_qkv, x)
+            q_proj_output, keys, values = self._fused_qkv.project(x)
         else:
-            q_proj_output = _project_linear(self.q_proj, x)
-            keys = _project_linear(self.k_proj, x)
-            values = _project_linear(self.v_proj, x)
+            q_proj_output = self.q_proj(x)
+            keys = self.k_proj(x)
+            values = self.v_proj(x)
 
         queries, gate = mx.split(
             q_proj_output.reshape(batch, seq_len, self.num_attention_heads, -1),
@@ -348,7 +298,7 @@ class Qwen3_5Attention(nn.Module):
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, seq_len, -1)
-        return _project_linear(self.o_proj, _apply_attn_gate(output, gate))
+        return self.o_proj(_apply_attn_gate(output, gate))
 
 
 class Qwen3_5DecoderLayer(nn.Module):
@@ -869,19 +819,12 @@ class Qwen3_5LanguageModel(nn.Module):
         self, hidden: mx.array, *, logits_to_keep: Any = None
     ) -> mx.array:
         if logits_to_keep is None:
-            seq_len = int(hidden.shape[1]) if hidden.ndim == 3 else 0
-            if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T:
-                head = (
-                    self.model.embed_tokens
-                    if self.args.tie_word_embeddings
-                    else self.lm_head
-                )
-                if isinstance(
-                    head, (nn.QuantizedLinear, nn.QuantizedEmbedding)
-                ) and _should_use_hoisted_qmv(head, seq_len):
-                    qmv = qmv_multi(head, hidden, min_out_rows=MIN_QMV_OUT_ROWS)
-                    if qmv is not None:
-                        return qmv
+            head = (
+                self.model.embed_tokens
+                if self.args.tie_word_embeddings
+                else self.lm_head
+            )
+            return quantized_head_logits(head, hidden)
         projection = (
             self.model.embed_tokens.as_linear
             if self.args.tie_word_embeddings

@@ -772,11 +772,8 @@ def test_bundled_qwen3_5_mtp_detection_and_load(tmp_path: Path) -> None:
     assert loaded.default_runtime_block_size == 4
 
 
-def test_fused_quantized_linears_project_raw_and_adaptive_qmv_dispatch() -> None:
-    from heylook_llm.models._primitives.kernels import (
-        fuse_quantized_linears,
-        native_8bit_qmv_beats_hoisted_for_t,
-    )
+def test_fused_quantized_linears_project_raw_and_pad4_dispatch() -> None:
+    from heylook_llm.models._primitives.kernels import fuse_quantized_linears
 
     mx.random.seed(93)
     a = nn.Linear(128, 64, bias=False)
@@ -793,22 +790,18 @@ def test_fused_quantized_linears_project_raw_and_adaptive_qmv_dispatch() -> None
     fused4 = fuse_quantized_linears([a4, b4])
     assert fused8 is not None and fused4 is not None
 
-    x = mx.random.normal((1, 4, 128), dtype=mx.bfloat16)
-    raw = fused8.project_raw(x)
-    split_cat = mx.concatenate(fused8.project(x), axis=-1)
-    mx.eval(raw, split_cat)
-    assert mx.array_equal(raw, split_cat).item()
-
-    # 4-bit is never an 8-bit QMV candidate; 8-bit FusedQuantizedLinears is accepted by the probe.
-    assert native_8bit_qmv_beats_hoisted_for_t(fused4, verify_t=4) is False
-    res8 = native_8bit_qmv_beats_hoisted_for_t(fused8, verify_t=4)
-    assert isinstance(res8, bool)
+    for fused in (fused8, fused4):
+        for t in (2, 3, 4):
+            x = mx.random.normal((1, t, 128), dtype=mx.bfloat16)
+            raw = fused.project_raw(x)
+            split_cat = mx.concatenate(fused.project(x), axis=-1)
+            mx.eval(raw, split_cat)
+            assert mx.array_equal(raw, split_cat).item()
 
 
-def test_4bit_skips_hoisted_qmv_and_unmasked_argmax_uses_native(monkeypatch) -> None:
+def test_native_quantized_argmax_masked_and_unmasked_with_pad4() -> None:
     from heylook_llm.models._primitives import verify_linear
     from heylook_llm.models._primitives.kernels import quantized_head_logits
-    from heylook_llm.models.qwen3_5.language import _should_use_hoisted_qmv
 
     mx.random.seed(101)
     lin4 = nn.QuantizedLinear.from_linear(
@@ -819,27 +812,31 @@ def test_4bit_skips_hoisted_qmv_and_unmasked_argmax_uses_native(monkeypatch) -> 
     )
     mx.eval(lin4.parameters(), lin8.parameters())
 
-    assert _should_use_hoisted_qmv(lin4, 4) is False
-    assert _should_use_hoisted_qmv(lin4, 8) is False
-
-    def _boom(*_a, **_kw):
-        raise AssertionError("legacy quantized argmax kernel must not run when unmasked")
-
-    monkeypatch.setattr(verify_linear, "target_verify_quantized_argmax", _boom)
-    x = mx.random.normal((1, 5, 512), dtype=mx.bfloat16)
+    words = (512 + 31) // 32
     for head in (lin4, lin8):
-        got = verify_linear.decode_quantized_argmax(head, x, token_mask=None)
-        ref = mx.argmax(head(x), axis=-1).astype(mx.int32)
-        mx.eval(got, ref)
-        assert got.dtype == mx.int32
-        assert mx.array_equal(got, ref).item()
-        for t in (2, 3):
+        for t in (2, 3, 5):
             xt = mx.random.normal((1, t, 512), dtype=mx.bfloat16)
+            ref_logits = head(xt)
+            ref_arg = mx.argmax(ref_logits, axis=-1).astype(mx.int32)
+            got_dec = verify_linear.decode_quantized_argmax(head, xt, token_mask=None)
+            got_ver = verify_linear.target_verify_quantized_argmax(head, xt, token_mask=None)
             got_pad = quantized_head_logits(head, xt, min_out_rows=64)
-            ref_pad = head(xt)
-            mx.eval(got_pad, ref_pad)
+            mx.eval(ref_arg, got_dec, got_ver, got_pad)
+            assert got_dec.dtype == mx.int32 and got_ver.dtype == mx.int32
+            assert mx.array_equal(got_dec, ref_arg).item()
+            assert mx.array_equal(got_ver, ref_arg).item()
             assert got_pad.shape == (1, t, 512)
-            assert mx.array_equal(
-                mx.argmax(got_pad, axis=-1), mx.argmax(ref_pad, axis=-1)
-            ).item()
+            assert mx.array_equal(mx.argmax(got_pad, axis=-1).astype(mx.int32), ref_arg).item()
+
+            # Mask out first 32 tokens with packed int32 bitmask.
+            mask = mx.full((t, words), -1, dtype=mx.int32)
+            mask = mx.concatenate([mx.zeros((t, 1), dtype=mx.int32), mask[:, 1:]], axis=1)
+            got_masked = verify_linear.target_verify_quantized_argmax(head, xt, token_mask=mask)
+            bad = mx.full((1, t, 32), -float("inf"), dtype=ref_logits.dtype)
+            ref_masked = mx.argmax(
+                mx.concatenate([bad, ref_logits[..., 32:]], axis=-1), axis=-1
+            ).astype(mx.int32)
+            mx.eval(got_masked, ref_masked)
+            assert got_masked.dtype == mx.int32
+            assert mx.array_equal(got_masked, ref_masked).item()
 

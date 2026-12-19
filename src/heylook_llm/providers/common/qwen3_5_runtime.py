@@ -4,10 +4,9 @@ Speeds up dense and MoE Qwen 3.5/3.8 checkpoints (with or without MTP) without
 maintaining a fork of mlx-vlm:
 - Fast B=1 speculative verify path: replaces upstream's ``T``-step SDPA
   concat loop with a single batched ``mask="causal"`` SDPA call (`sdpa_split`
-  on Metal) and dispatches 8-bit affine projections adaptively per ``T`` via
-  ``native_8bit_qmv_beats_hoisted_for_t`` (`_hoisted_8bit_qmv_kernel` when it
-  beats native ``quantized_matmul``, native ``qmv_mma`` once ``T`` crosses the
-  hardware threshold).
+  on Metal) and runs unbiased 8-bit affine projections directly through native
+  MLX ``quantized_matmul`` (with ``pad4`` on wide heads via
+  ``quantized_head_logits``).
 - Vision tower fast path (`qwen3_vl` / `qwen3_5`): keeps grid interpolation on
   GPU instead of 8 host ``.tolist()`` round-trips per call, precomputes rotary
   ``cos``/``sin`` and ``cu_seqlens`` splits once outside the 27-block loop, and
@@ -67,13 +66,14 @@ from heylook_llm.models._primitives.kernels.hc_verify import (
     run_qwen4_hc_fused as _primitives_run_qwen4_hc_fused,
 )
 
+from heylook_llm.models._primitives.kernels.linear_kernels import (
+    quantized_head_logits,
+)
+
 from .gemma4_runtime import (
     MAX_VERIFY_T,
     MIN_VERIFY_T,
     _has_additive_bias,
-    gemma4_qmv_fused,
-    gemma4_qmv_multi,
-    native_8bit_qmv_beats_hoisted_for_t,
 )
 
 _PATCH_VERIFY = "heylook#qwen3_5-verify"
@@ -144,23 +144,15 @@ def _is_8bit_affine_unbiased(linear, x_dtype) -> bool:
     )
 
 
-def _verify_linear(verifier, linear, x, *, native_wins: bool):
+def _verify_linear(verifier, linear, x):
     if _is_8bit_affine_unbiased(linear, x.dtype):
-        if native_wins:
-            return linear(x)
-        out = gemma4_qmv_multi(linear, x, min_out_rows=1)
-        if out is not None:
-            return out
+        return linear(x)
     return verifier._linear(linear, x)
 
 
-def _verify_linears(verifier, linears, x, *, native_wins: bool):
+def _verify_linears(verifier, linears, x):
     if len(linears) <= 4 and all(_is_8bit_affine_unbiased(l, x.dtype) for l in linears):
-        if native_wins:
-            return tuple(l(x) for l in linears)
-        out = gemma4_qmv_fused(tuple(linears), x, min_out_rows=1)
-        if out is not None:
-            return out
+        return tuple(l(x) for l in linears)
     return verifier._linears(linears, x)
 
 
@@ -324,16 +316,6 @@ def _bind_qwen3_5_verify(lm) -> bool:
             pos_ids = mx.broadcast_to(pos_ids[None, ...], (3, 1, seq_len))
         return pos_ids
 
-    def _pick_probe_module(lm_self):
-        head = getattr(lm_self, "lm_head", None)
-        if isinstance(head, nn.QuantizedLinear) and getattr(head, "bits", None) == 8:
-            return head
-        first_mlp = getattr(lm_self.model.layers[0], "mlp", None)
-        gate_proj = getattr(first_mlp, "gate_proj", None)
-        if isinstance(gate_proj, nn.QuantizedLinear) and getattr(gate_proj, "bits", None) == 8:
-            return gate_proj
-        return None
-
     def speculative_verify_hidden(self, inputs, cache):
         if not _can_run_fast_b1(self, inputs, cache):
             return (
@@ -345,13 +327,6 @@ def _bind_qwen3_5_verify(lm) -> bool:
         seq_len = int(inputs.shape[1])
         fa_cache = cache[self.model.fa_idx]
         position_ids = _compute_verify_position_ids(self, seq_len, fa_cache)
-
-        probe_mod = _pick_probe_module(self)
-        native_wins = (
-            native_8bit_qmv_beats_hoisted_for_t(probe_mod, seq_len)
-            if probe_mod is not None
-            else False
-        )
 
         tx = start_speculative_cache(cache, seq_len)
         try:
@@ -371,7 +346,6 @@ def _bind_qwen3_5_verify(lm) -> bool:
                         verifier,
                         (la.in_proj_qkv, la.in_proj_z, la.in_proj_b, la.in_proj_a),
                         normed,
-                        native_wins=native_wins,
                     )
                     z = z.reshape(1, seq_len, -1, la.head_v_dim)
                     if layer_cache is not None and layer_cache[0] is not None:
@@ -417,16 +391,13 @@ def _bind_qwen3_5_verify(lm) -> bool:
                         layer_cache.advance(seq_len)
                         advance_lengths_info(layer_cache, seq_len)
                     normed_gdn = la.norm(gdn_out, z).reshape(1, seq_len, -1)
-                    residual = _verify_linear(
-                        verifier, la.out_proj, normed_gdn, native_wins=native_wins
-                    )
+                    residual = _verify_linear(verifier, la.out_proj, normed_gdn)
                 else:
                     sa = layer.self_attn
                     q_proj_out, keys, values = _verify_linears(
                         verifier,
                         (sa.q_proj, sa.k_proj, sa.v_proj),
                         normed,
-                        native_wins=native_wins,
                     )
                     queries, keys, values, gate, _ = sa._prepare_projected_qkv(
                         q_proj_out,
@@ -450,7 +421,6 @@ def _bind_qwen3_5_verify(lm) -> bool:
                         verifier,
                         sa.o_proj,
                         attn_out * mx.sigmoid(gate),
-                        native_wins=native_wins,
                     )
 
                 h = h + residual
@@ -463,10 +433,10 @@ def _bind_qwen3_5_verify(lm) -> bool:
                     and hasattr(mlp, "down_proj")
                 ):
                     gate_out, up_out = _verify_linears(
-                        verifier, (mlp.gate_proj, mlp.up_proj), mlp_in, native_wins=native_wins
+                        verifier, (mlp.gate_proj, mlp.up_proj), mlp_in
                     )
                     mlp_out = _verify_linear(
-                        verifier, mlp.down_proj, swiglu(gate_out, up_out), native_wins=native_wins
+                        verifier, mlp.down_proj, swiglu(gate_out, up_out)
                     )
                 else:
                     mlp_out = verifier._feed_forward(mlp, mlp_in)
@@ -488,10 +458,7 @@ def _bind_qwen3_5_verify(lm) -> bool:
         head = getattr(lm_self, "lm_head", None)
         if not _is_8bit_affine_unbiased(head, hidden.dtype):
             return None
-        seq_len = int(hidden.shape[1])
-        if native_8bit_qmv_beats_hoisted_for_t(head, seq_len):
-            return head(hidden)
-        return gemma4_qmv_multi(head, hidden, min_out_rows=1)
+        return quantized_head_logits(head, hidden)
 
     def speculative_logits_from_hidden(self, hidden):
         logits = _head_logits_b1_8bit(self, hidden)

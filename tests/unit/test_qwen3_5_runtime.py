@@ -129,8 +129,7 @@ def test_bind_qwen3_5_verify_parity_both_hoisted_and_native(monkeypatch):
         mx.eval(o_up.logits, o_bd.logits)
         return c_up, c_bd
 
-    # Case 1: hoisted 8-bit QMV branch (native_wins=False) at T=3 + commit(2) + post-commit decode.
-    monkeypatch.setattr(qwen3_5_runtime, "native_8bit_qmv_beats_hoisted_for_t", lambda *_a, **_kw: False)
+    # Case 1: native verify at T=3 + commit(2) + post-commit decode.
     cache_up, cache_bd = _fresh_prefilled_caches()
     draft3 = mx.array([[11, 12, 13]], dtype=mx.int32)
     h_up, _, tx_up = lm_up.speculative_verify_hidden(draft3, cache_up)
@@ -155,8 +154,7 @@ def test_bind_qwen3_5_verify_parity_both_hoisted_and_native(monkeypatch):
     mx.eval(dec_up.logits, dec_bd.logits)
     assert mx.allclose(dec_bd.logits.astype(mx.float32), dec_up.logits.astype(mx.float32), atol=8e-2, rtol=5e-2)
 
-    # Case 2: native qmv_mma branch (native_wins=True) at T=4 + abort rollback + re-verify parity.
-    monkeypatch.setattr(qwen3_5_runtime, "native_8bit_qmv_beats_hoisted_for_t", lambda *_a, **_kw: True)
+    # Case 2: native verify at T=4 + abort rollback + re-verify parity.
     cache_up2, cache_bd2 = _fresh_prefilled_caches()
     draft4 = mx.array([[14, 15, 16, 17]], dtype=mx.int32)
     h2_up, _, tx2_up = lm_up.speculative_verify_hidden(draft4, cache_up2)
@@ -349,22 +347,6 @@ def test_bind_qwen3_5_vision_parity_single_and_multi_image(monkeypatch):
     mx.eval(q4_out_up, q4_out_bd)
     assert mx.allclose(q4_out_bd, q4_out_up, atol=1e-4, rtol=1e-4)
     assert q4_ds_bd == q4_ds_up == []
-
-
-@pytest.mark.unit
-def test_native_8bit_qmv_for_t_env_overrides(monkeypatch):
-    lin = nn.Linear(512, 512, bias=False)
-    nn.quantize(lin, group_size=64, bits=8)
-    assert gemma4_runtime.native_8bit_qmv_beats_hoisted_for_t(lin, 1) is False
-
-    gemma4_runtime._NATIVE_8BIT_QMV_FOR_T_CACHE.clear()
-    monkeypatch.setenv("HEYLOOK_8BIT_QMV", "0")
-    assert gemma4_runtime.native_8bit_qmv_beats_hoisted_for_t(lin, 4) is True
-    gemma4_runtime._NATIVE_8BIT_QMV_FOR_T_CACHE.clear()
-    monkeypatch.setenv("HEYLOOK_8BIT_QMV", "1")
-    assert gemma4_runtime.native_8bit_qmv_beats_hoisted_for_t(lin, 4) is False
-    monkeypatch.delenv("HEYLOOK_8BIT_QMV")
-    gemma4_runtime._NATIVE_8BIT_QMV_FOR_T_CACHE.clear()
 
 
 @pytest.mark.unit

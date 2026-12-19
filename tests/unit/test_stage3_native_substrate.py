@@ -226,6 +226,60 @@ class TestNativeRoPEAndFusedLinears:
         mx.eval(q_rot, k_rot, q_single)
         assert mx.array_equal(q_rot, q_single).item()
 
+    def test_mrope_kernel_4bar_parity_launch_count_and_offswitch(self, monkeypatch):
+        import mlx.core as mx
+        from heylook_llm.models._primitives import rope as rope_mod
+
+        if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+            pytest.skip("Metal GPU required for mrope kernel")
+
+        mx.random.seed(21)
+        mrope = rope_mod.build_mrope(
+            dim=32,
+            max_position_embeddings=256,
+            base=10000.0,
+            mrope_section=[6, 5, 5],
+        )
+        q = mx.random.normal((1, 4, 5, 64)).astype(mx.bfloat16)
+        k = mx.random.normal((1, 2, 5, 64)).astype(mx.bfloat16)
+        pos_2d = mx.arange(5, dtype=mx.int32)[None, :]
+        pos_3d = mx.broadcast_to(pos_2d[None, :, :], (3, 1, 5))
+
+        for pos in (pos_2d, pos_3d):
+            monkeypatch.setenv("HEYLOOK_MROPE_KERNEL", "0")
+            q_ref, k_ref = mrope.apply_rotary(q, k, pos)
+            q_s_ref = rope_mod.apply_mrope_single(mrope, q, pos)
+            mx.eval(q_ref, k_ref, q_s_ref)
+
+            calls = 0
+            real_kernel_fn = rope_mod._mrope_apply_kernel
+
+            def _spy_kernel(*args, **kwargs):
+                nonlocal calls
+                kobj = real_kernel_fn(*args, **kwargs)
+                if kobj is None:
+                    return None
+
+                def _wrap(*ka, **kkw):
+                    nonlocal calls
+                    calls += 1
+                    return kobj(*ka, **kkw)
+
+                return _wrap
+
+            monkeypatch.setenv("HEYLOOK_MROPE_KERNEL", "1")
+            monkeypatch.setattr(rope_mod, "_mrope_apply_kernel", _spy_kernel)
+            q_k, k_k = mrope.apply_rotary(q, k, pos)
+            assert calls == 2
+            q_s_k = rope_mod.apply_mrope_single(mrope, q, pos)
+            assert calls == 3
+            mx.eval(q_k, k_k, q_s_k)
+            monkeypatch.setattr(rope_mod, "_mrope_apply_kernel", real_kernel_fn)
+
+            assert mx.allclose(q_k.astype(mx.float32), q_ref.astype(mx.float32), atol=2e-2).item()
+            assert mx.allclose(k_k.astype(mx.float32), k_ref.astype(mx.float32), atol=2e-2).item()
+            assert mx.allclose(q_s_k.astype(mx.float32), q_s_ref.astype(mx.float32), atol=2e-2).item()
+
     def test_fuse_quantized_linears_and_switch_linear_to_quantized(self):
         import mlx.core as mx
         import mlx.nn as nn

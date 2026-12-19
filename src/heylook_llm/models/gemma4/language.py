@@ -38,13 +38,8 @@ from .._primitives.caches import (
 from .._primitives.capabilities import mlx_sdpa_supports_window_size
 from .._primitives.kernels.linear_kernels import (
     FusedQuantizedLinears,
-    MAX_VERIFY_T,
-    MIN_QMV_OUT_ROWS,
-    MIN_VERIFY_T,
     fuse_quantized_linears,
-    native_8bit_qmv_beats_hoisted_for_t,
-    qmv_fused,
-    qmv_multi,
+    quantized_head_logits,
 )
 from .._primitives.kernels.moe_kernels import (
     bind_native_gemma4_moe_fused,
@@ -130,27 +125,6 @@ class Gemma4MLP(nn.Module):
         return fused is not None
 
     def __call__(self, x: mx.array) -> mx.array:
-        seq_len = int(x.shape[1]) if x.ndim == 3 else 0
-        if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T and isinstance(
-            self.gate_proj, nn.QuantizedLinear
-        ):
-            bits = getattr(self.gate_proj, "bits", None)
-            total_n = int(self.gate_proj.weight.shape[0]) + int(
-                self.up_proj.weight.shape[0]
-            )
-            if total_n >= MIN_QMV_OUT_ROWS:
-                use_hoisted = bits == 8 and not native_8bit_qmv_beats_hoisted_for_t(
-                    self.gate_proj, seq_len
-                )
-                if use_hoisted:
-                    fused_qmv = qmv_fused(
-                        (self.gate_proj, self.up_proj),
-                        x,
-                        min_out_rows=MIN_QMV_OUT_ROWS,
-                    )
-                    if fused_qmv is not None:
-                        return self.down_proj(geglu(fused_qmv[0], fused_qmv[1]))
-
         if self._fused_gate_up is not None:
             gate, up = self._fused_gate_up.project(x)
             return self.down_proj(geglu(gate, up))
@@ -975,20 +949,7 @@ class Gemma4LanguageModel(nn.Module):
         return bound
 
     def logits_from_hidden(self, hidden: mx.array) -> mx.array:
-        embed = self.model.embed_tokens
-        seq_len = int(hidden.shape[1]) if hidden.ndim == 3 else 0
-        logits: Optional[mx.array] = None
-        if MIN_VERIFY_T <= seq_len <= MAX_VERIFY_T and isinstance(
-            embed, nn.QuantizedEmbedding
-        ):
-            bits = getattr(embed, "bits", None)
-            use_hoisted = bits == 8 and not native_8bit_qmv_beats_hoisted_for_t(
-                embed, seq_len
-            )
-            if use_hoisted:
-                logits = qmv_multi(embed, hidden, min_out_rows=MIN_QMV_OUT_ROWS)
-        if logits is None:
-            logits = embed.as_linear(hidden)
+        logits = quantized_head_logits(self.model.embed_tokens, hidden)
         if self.final_logit_softcapping is not None:
             logits = logit_softcap(self.final_logit_softcapping, logits)
         return logits

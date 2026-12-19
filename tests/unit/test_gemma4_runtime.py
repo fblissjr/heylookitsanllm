@@ -73,13 +73,15 @@ class TestOwnedGemma4Runtime:
         return TextConfig(**defaults)
 
     @pytest.mark.parametrize("bits", [8, 4])
-    def test_qmv_multi_matches_t1_qmv_and_stands_down(self, bits):
+    def test_quantized_head_logits_pad4_matches_t1_and_ref(self, bits):
         import mlx.core as mx
         import mlx.nn as nn
-        from heylook_llm.providers.common.gemma4_runtime import gemma4_qmv_multi
+        from heylook_llm.models._primitives.kernels.linear_kernels import (
+            quantized_head_logits,
+        )
 
         if not mx.metal.is_available() or mx.default_device() != mx.gpu:
-            pytest.skip("Metal GPU required for affine QMV kernel")
+            pytest.skip("Metal GPU required for quantized head parity")
 
         mx.random.seed(0)
         k_dim = 256 if bits == 8 else 512
@@ -90,94 +92,49 @@ class TestOwnedGemma4Runtime:
         box.emb.update({"weight": mx.random.normal((64, k_dim)).astype(mx.bfloat16)})
         nn.quantize(box, group_size=64, bits=bits)
         lin, emb = box.lin, box.emb
-        x = mx.random.normal((1, 5, k_dim)).astype(mx.bfloat16)
 
-        ref_lin = mx.concatenate([lin(x[:, t : t + 1, :]) for t in range(5)], axis=1)
-        got_lin = gemma4_qmv_multi(lin, x, min_out_rows=64)
-        mx.eval(ref_lin)
-        if bits == 4:
-            # 4-bit layers stand down from legacy split-K QMV onto native mx.quantized_matmul.
-            assert got_lin is None
-            assert gemma4_qmv_multi(emb, x, min_out_rows=64) is None
-            from heylook_llm.providers.common.gemma4_runtime import gemma4_qmv_fused
+        for t in (1, 2, 3, 5):
+            x = mx.random.normal((1, t, k_dim)).astype(mx.bfloat16)
+            ref_lin = lin(x)
+            got_lin = quantized_head_logits(lin, x, min_out_rows=64)
+            ref_emb = emb.as_linear(x)
+            got_emb = quantized_head_logits(emb, x, min_out_rows=64)
+            mx.eval(ref_lin, got_lin, ref_emb, got_emb)
+            assert got_lin.shape == ref_lin.shape == (1, t, 64)
+            assert got_emb.shape == ref_emb.shape == (1, t, 64)
+            assert mx.array_equal(
+                mx.argmax(got_lin, axis=-1), mx.argmax(ref_lin, axis=-1)
+            ).item()
+            assert mx.array_equal(
+                mx.argmax(got_emb, axis=-1), mx.argmax(ref_emb, axis=-1)
+            ).item()
 
-            assert gemma4_qmv_fused((lin, lin), x, min_out_rows=64) is None
-            return
-        mx.eval(got_lin)
-        assert got_lin is not None and mx.array_equal(got_lin, ref_lin).item()
-
-        ref_emb = mx.concatenate(
-            [emb.as_linear(x[:, t : t + 1, :]) for t in range(5)], axis=1
-        )
-        got_emb = gemma4_qmv_multi(emb, x, min_out_rows=64)
-        mx.eval(ref_emb, got_emb)
-        assert got_emb is not None and mx.array_equal(got_emb, ref_emb).item()
-
-        biased_box = nn.Module()
-        biased_box.lin = nn.Linear(k_dim, 64, bias=True)
-        biased_box.lin.update(
-            {
-                "weight": mx.random.normal((64, k_dim)).astype(mx.bfloat16),
-                "bias": mx.random.normal((64,)).astype(mx.bfloat16),
-            }
-        )
-        nn.quantize(biased_box, group_size=64, bits=bits)
-        b_lin = biased_box.lin
-        ref_biased = mx.concatenate([b_lin(x[:, t : t + 1, :]) for t in range(5)], axis=1)
-        got_biased = gemma4_qmv_multi(b_lin, x, min_out_rows=64)
-        mx.eval(ref_biased, got_biased)
-        assert got_biased is not None and mx.array_equal(got_biased, ref_biased).item()
-
-        # Default threshold stands down on narrow matrices, unaligned 4-bit K, and float32 scales.
-        assert gemma4_qmv_multi(lin, x) is None
-        if bits == 4:
-            short_box = nn.Module()
-            short_box.lin = nn.Linear(256, 64, bias=False)
-            short_box.lin.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
-            nn.quantize(short_box, group_size=64, bits=4)
-            assert gemma4_qmv_multi(short_box.lin, x[:, :, :256], min_out_rows=64) is None
-        f32_lin = nn.QuantizedLinear(k_dim, 64, group_size=64, bits=bits, bias=False)
-        assert gemma4_qmv_multi(f32_lin, x, min_out_rows=64) is None
-
-    def test_qmv_fused_and_mlp_dynamic_subclass(self):
-        import copy
+    def test_fused_quantized_linears_pad4_parity(self):
         import mlx.core as mx
         import mlx.nn as nn
-        from mlx_vlm.models.gemma4.language import MLP
-        from heylook_llm.providers.common.gemma4_runtime import (
-            _bind_mlp_subclass,
-            gemma4_qmv_fused,
+        from heylook_llm.models._primitives.kernels.linear_kernels import (
+            fuse_quantized_linears,
         )
 
         if not mx.metal.is_available() or mx.default_device() != mx.gpu:
-            pytest.skip("Metal GPU required for fused affine QMV kernel")
+            pytest.skip("Metal GPU required for fused quantized linears")
 
         mx.random.seed(1)
-        cfg = self._tiny_config(hidden_size=256, intermediate_size=64)
-        mlp_up = MLP(cfg)
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            proj = getattr(mlp_up, name)
-            proj.update(
-                {"weight": mx.random.normal(proj.weight.shape).astype(mx.bfloat16)}
-            )
-        nn.quantize(mlp_up, group_size=64, bits=8)
-        mlp_bd = copy.deepcopy(mlp_up)
-        assert _bind_mlp_subclass(mlp_bd, min_out_rows=128) is True
-
-        x = mx.random.normal((1, 5, 256)).astype(mx.bfloat16)
-        fg, fu = gemma4_qmv_fused((mlp_up.gate_proj, mlp_up.up_proj), x, min_out_rows=128)
-        rg = mx.concatenate([mlp_up.gate_proj(x[:, t : t + 1, :]) for t in range(5)], axis=1)
-        ru = mx.concatenate([mlp_up.up_proj(x[:, t : t + 1, :]) for t in range(5)], axis=1)
-        mx.eval(fg, fu, rg, ru)
-        assert mx.array_equal(fg, rg).item() and mx.array_equal(fu, ru).item()
-
-        # Verify nn.Module __call__ special-method dispatch hits the subclass on mlp(x).
-        from mlx_vlm.models.gemma4.language import geglu
-
-        out_bd = mlp_bd(x)
-        ref_out = mlp_up.down_proj(geglu(rg, ru))
-        mx.eval(out_bd, ref_out)
-        assert mx.array_equal(out_bd, ref_out).item()
+        box = nn.Module()
+        box.gate_proj = nn.Linear(256, 64, bias=False)
+        box.up_proj = nn.Linear(256, 64, bias=False)
+        box.gate_proj.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
+        box.up_proj.update({"weight": mx.random.normal((64, 256)).astype(mx.bfloat16)})
+        nn.quantize(box, group_size=64, bits=8)
+        fused = fuse_quantized_linears((box.gate_proj, box.up_proj), rebind_slices=False)
+        assert fused is not None
+        for t in (2, 3, 4):
+            x = mx.random.normal((1, t, 256)).astype(mx.bfloat16)
+            fg, fu = fused.project(x)
+            rg, ru = box.gate_proj(x), box.up_proj(x)
+            mx.eval(fg, fu, rg, ru)
+            assert mx.allclose(fg.astype(mx.float32), rg.astype(mx.float32), atol=2e-2).item()
+            assert mx.allclose(fu.astype(mx.float32), ru.astype(mx.float32), atol=2e-2).item()
 
     def test_attention_scalar_rope_offset_and_cache_lifecycle(self):
         import copy
@@ -1058,44 +1015,21 @@ class TestOwnedGemma4Runtime:
 
         monkeypatch.setattr(gemma4_runtime, "MIN_QMV_OUT_ROWS", 64)
 
-        # Native probe wins -> skip 8-bit MLP & LM head hoisted kernels while keeping
-        # attention/shared_kv/verify_hidden/masks and _heylook_gemma4_runtime=True.
-        lm_native = copy.deepcopy(base_lm)
-        monkeypatch.setattr(gemma4_runtime, "_native_8bit_qmv_beats_hoisted", lambda embed=None: True)
+        # Bindings attach attention, router, shared_kv, verify_hidden, and pad4 logits_from_hidden.
+        lm_bound = copy.deepcopy(base_lm)
         assert (
             gemma4_runtime.bind_gemma4_runtime(
-                type("M", (), {"language_model": lm_native})(),
+                type("M", (), {"language_model": lm_bound})(),
                 min_out_rows=64,
             )
             is True
         )
-        assert lm_native._heylook_gemma4_runtime is True
-        assert getattr(lm_native.model.layers[0].self_attn, "_heylook_gemma4_attn", False) is True
-        assert getattr(lm_native.model.layers[0].mlp, "_heylook_gemma4_mlp", False) is False
+        assert lm_bound._heylook_gemma4_runtime is True
+        assert getattr(lm_bound.model.layers[0].self_attn, "_heylook_gemma4_attn", False) is True
+        assert getattr(lm_bound.model.layers[0].mlp, "_heylook_gemma4_mlp", False) is False
         assert (
             getattr(
-                getattr(lm_native.logits_from_hidden, "__func__", None),
-                "_heylook_patch",
-                None,
-            )
-            is None
-        )
-
-        # Native probe slower -> bind hoisted 8-bit MLP & LM head kernels as usual.
-        lm_hoisted = copy.deepcopy(base_lm)
-        monkeypatch.setattr(gemma4_runtime, "_native_8bit_qmv_beats_hoisted", lambda embed=None: False)
-        assert (
-            gemma4_runtime.bind_gemma4_runtime(
-                type("M", (), {"language_model": lm_hoisted})(),
-                min_out_rows=64,
-            )
-            is True
-        )
-        assert lm_hoisted._heylook_gemma4_runtime is True
-        assert getattr(lm_hoisted.model.layers[0].mlp, "_heylook_gemma4_mlp", False) is True
-        assert (
-            getattr(
-                getattr(lm_hoisted.logits_from_hidden, "__func__", None),
+                getattr(lm_bound.logits_from_hidden, "__func__", None),
                 "_heylook_patch",
                 None,
             )

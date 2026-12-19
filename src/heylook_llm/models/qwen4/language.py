@@ -45,7 +45,11 @@ from .._primitives.kernels.hc_verify import (
     qwen4_hc_split_gates,
     qwen4_qsa_attentions,
 )
-from .._primitives.kernels.linear_kernels import quantized_head_logits
+from .._primitives.kernels.linear_kernels import (
+    FusedQuantizedLinears,
+    fuse_quantized_linears,
+    quantized_head_logits,
+)
 from .._primitives.kernels.moe_kernels import (
     bind_native_qwen4_moe_fused,
     run_fused_qwen4_moe,
@@ -67,9 +71,7 @@ from .._primitives.verify_linear import (
     supports_optimized_affine_head,
     target_verify_embedding_as_linear,
     target_verify_linear,
-    target_verify_linears,
     target_verify_quantized_argmax,
-    target_verify_quantized_linear,
 )
 from .config import Qwen4ModelConfig, Qwen4TextConfig
 from .qsa_kernel import dispatch_qsa_attention
@@ -171,6 +173,23 @@ class Qwen4GatedDeltaNet(GatedDeltaNetBase):
             eps=config.rms_norm_eps,
             activation=config.output_gate_type or config.hidden_act,
         )
+        self._fused_in_proj_4: Optional[FusedQuantizedLinears] = None
+
+    def try_fuse_inputs(self) -> bool:
+        fused = fuse_quantized_linears(
+            (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a),
+            rebind_slices=True,
+        )
+        self._fused_in_proj_4 = fused
+        return fused is not None
+
+    def _project_inputs(
+        self, inputs: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        if self._fused_in_proj_4 is not None:
+            qkv, z, b, a = self._fused_in_proj_4.project(inputs)
+            return qkv, z, b, a
+        return super()._project_inputs(inputs)
 
     def _normalize_qk(self, q: mx.array, k: mx.array) -> tuple[mx.array, mx.array]:
         return _qwen4_normalize_gated_delta_qk(q, k)
@@ -437,6 +456,14 @@ class Qwen4Attention(nn.Module):
         self.indexer = Qwen4QSAIndexer(config, self.rotary_emb)
         self._heylook_qsa_sdpa_rows = 0
         self._heylook_qsa_sdpa_dtype: Any = None
+        self._fused_qkv: Optional[FusedQuantizedLinears] = None
+
+    def try_fuse_qkv(self) -> bool:
+        fused = fuse_quantized_linears(
+            (self.q_proj, self.k_proj, self.v_proj), rebind_slices=True
+        )
+        self._fused_qkv = fused
+        return fused is not None
 
     def _prepare_projected_qkv(
         self,
@@ -491,7 +518,10 @@ class Qwen4Attention(nn.Module):
     ) -> mx.array:
         batch, seq_len, _ = x.shape
         selection = self.indexer.select(x, cache, position_ids)
-        q_proj_out, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        if self._fused_qkv is not None:
+            q_proj_out, keys, values = self._fused_qkv.project(x)
+        else:
+            q_proj_out, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         if selection is None:
             queries, keys, values, gate, mask = self._prepare_projected_qkv(
                 q_proj_out, keys, values, cache, position_ids, position_embeddings, mask
@@ -645,8 +675,19 @@ class Qwen4MLP(nn.Module):
         self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
         self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self._fused_gate_up: Optional[FusedQuantizedLinears] = None
+
+    def try_fuse_gate_up(self) -> bool:
+        fused = fuse_quantized_linears(
+            (self.gate_proj, self.up_proj), rebind_slices=True
+        )
+        self._fused_gate_up = fused
+        return fused is not None
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._fused_gate_up is not None:
+            gate, up = self._fused_gate_up.project(x)
+            return self.down_proj(swiglu(gate, up))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -1129,11 +1170,11 @@ class Qwen4BatchInvariantForward:
 
     @staticmethod
     def _linear(linear: Any, x: mx.array) -> mx.array:
-        return target_verify_linear(linear, x)
+        return quantized_head_logits(linear, x)
 
     @staticmethod
     def _linears(linears: Sequence[Any], x: mx.array) -> tuple[mx.array, ...]:
-        return target_verify_linears(linears, x)
+        return tuple(linear(x) for linear in linears)
 
     @staticmethod
     def _embedding_as_linear(embedding: Any, x: mx.array) -> mx.array:
@@ -1144,11 +1185,11 @@ class Qwen4BatchInvariantForward:
             module.hc_count, module.hidden_size
         )
         normed = module.hc_norm(hidden_states)
-        mix = activate(self._linear(module.input_mix_weight_down, normed))
-        mixed = mix_streams(self._linear(module.input_mix_weight_up, mix), normed)
+        mix = activate(target_verify_linear(module.input_mix_weight_down, normed))
+        mixed = mix_streams(target_verify_linear(module.input_mix_weight_up, mix), normed)
         if "block_inject_weight" not in module:
             return mixed
-        injection = injection_gate(self._linear(module.block_inject_weight, normed))
+        injection = injection_gate(target_verify_linear(module.block_inject_weight, normed))
         return mixed, hidden_states, injection
 
     def _hyper_connection(self, module: Qwen4GatedResidual, hidden_states: mx.array):
@@ -1227,9 +1268,12 @@ class Qwen4BatchInvariantForward:
         self, layer: Qwen4GatedDeltaNet, inputs: mx.array, mask: Any, cache: Any
     ) -> mx.array:
         batch, seq_len, _ = inputs.shape
-        mixed_qkv, z, b, a = self._linears(
-            (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a), inputs
-        )
+        if layer._fused_in_proj_4 is not None:
+            mixed_qkv, z, b, a = layer._fused_in_proj_4.project(inputs)
+        else:
+            mixed_qkv, z, b, a = self._linears(
+                (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a), inputs
+            )
         z = z.reshape(batch, seq_len, -1, layer.head_v_dim)
         if cache is not None and cache[0] is not None and cache[0].shape[0] == batch:
             conv_state = cache[0]
@@ -1292,9 +1336,12 @@ class Qwen4BatchInvariantForward:
         position_embeddings: Optional[tuple[mx.array, mx.array]],
     ) -> mx.array:
         batch, seq_len, _ = x.shape
-        q_proj_out, keys, values = self._linears(
-            (attention.q_proj, attention.k_proj, attention.v_proj), x
-        )
+        if attention._fused_qkv is not None:
+            q_proj_out, keys, values = attention._fused_qkv.project(x)
+        else:
+            q_proj_out, keys, values = self._linears(
+                (attention.q_proj, attention.k_proj, attention.v_proj), x
+            )
         queries, keys, values, gate, mask = attention._prepare_projected_qkv(
             q_proj_out, keys, values, cache, position_ids, position_embeddings, mask
         )
@@ -1395,9 +1442,12 @@ class Qwen4BatchInvariantForward:
             return self._attention(attention, hidden_states, mask, cache, position_ids, None)
 
         batch, length, _ = hidden_states.shape
-        q_proj, keys, values = self._linears(
-            (attention.q_proj, attention.k_proj, attention.v_proj), hidden_states
-        )
+        if attention._fused_qkv is not None:
+            q_proj, keys, values = attention._fused_qkv.project(hidden_states)
+        else:
+            q_proj, keys, values = self._linears(
+                (attention.q_proj, attention.k_proj, attention.v_proj), hidden_states
+            )
         queries, keys, values, gate, mask = attention._prepare_projected_qkv(
             q_proj, keys, values, cache, position_ids, None, None
         )
@@ -1426,7 +1476,10 @@ class Qwen4BatchInvariantForward:
             if out is not None:
                 return out
         if isinstance(mlp, Qwen4MLP):
-            gate, up = self._linears((mlp.gate_proj, mlp.up_proj), x)
+            if mlp._fused_gate_up is not None:
+                gate, up = mlp._fused_gate_up.project(x)
+            else:
+                gate, up = self._linears((mlp.gate_proj, mlp.up_proj), x)
             return self._linear(mlp.down_proj, swiglu(gate, up))
         if isinstance(mlp, Qwen4SparseMoeBlock):
             gates = mx.softmax(self._linear(mlp.gate, x), axis=-1, precise=True)
@@ -1436,10 +1489,14 @@ class Qwen4BatchInvariantForward:
             if mlp.norm_topk_prob:
                 scores = scores / scores.sum(axis=-1, keepdims=True)
             y = (mlp.switch_mlp(x, inds) * scores[..., None]).sum(axis=-2)
-            sg, su, sgate = self._linears(
-                (mlp.shared_expert.gate_proj, mlp.shared_expert.up_proj, mlp.shared_expert_gate),
-                x,
-            )
+            if mlp.shared_expert._fused_gate_up is not None:
+                sg, su = mlp.shared_expert._fused_gate_up.project(x)
+                sgate = self._linear(mlp.shared_expert_gate, x)
+            else:
+                sg, su, sgate = self._linears(
+                    (mlp.shared_expert.gate_proj, mlp.shared_expert.up_proj, mlp.shared_expert_gate),
+                    x,
+                )
             shared_y = self._linear(mlp.shared_expert.down_proj, swiglu(sg, su))
             return y + mx.sigmoid(sgate) * shared_y
         return mlp(x)
@@ -1620,6 +1677,28 @@ class Qwen4LanguageModel(nn.Module):
         if not self.args.is_dense and bind_native_qwen4_moe_fused(self):
             bound = True
 
+        for idx, layer in enumerate(self.model.layers):
+            layer_fused = False
+            if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn"):
+                if layer.linear_attn.try_fuse_inputs():
+                    bound = True
+                    layer_fused = True
+            elif hasattr(layer, "self_attn") and hasattr(layer.self_attn, "try_fuse_qkv"):
+                if layer.self_attn.try_fuse_qkv():
+                    bound = True
+                    layer_fused = True
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4MLP) and mlp.try_fuse_gate_up():
+                bound = True
+                layer_fused = True
+            elif isinstance(mlp, Qwen4SparseMoeBlock) and mlp.shared_expert.try_fuse_gate_up():
+                bound = True
+                layer_fused = True
+            if layer_fused and (idx + 1) % 4 == 0:
+                mx.clear_cache()
+        if bound:
+            mx.clear_cache()
+
         vc = getattr(self.config, "vision_config", None)
         if not getattr(vc, "deepstack_visual_indexes", None):
             self._heylook_qwen4_suffix_embed = True
@@ -1738,10 +1817,12 @@ class Qwen4LanguageModel(nn.Module):
 
     def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
         h = self._mtp_logits_hidden(hidden)
-        if self.args.tie_word_embeddings:
-            return self.model.embed_tokens.as_linear(h)
-        out = target_verify_quantized_linear(self.lm_head, h)
-        return self.lm_head(h) if out is None else out
+        head = (
+            self.model.embed_tokens
+            if self.args.tie_word_embeddings
+            else self.lm_head
+        )
+        return quantized_head_logits(head, h)
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
         h = self._mtp_logits_hidden(hidden)

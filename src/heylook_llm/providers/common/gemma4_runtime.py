@@ -2,13 +2,8 @@
 
 Speeds up both Gemma 4 31B-Dense and 26B-A4B MoE (with or without MTP) without
 maintaining a fork of mlx-vlm:
-- ``gemma4_qmv_multi`` / ``gemma4_qmv_fused``: dispatches multi-token
-  verification projections (2 <= T <= 8) with wide output matrices (N >= 32768)
-  through ``quantized_verifier``'s split-K QMV Metal kernels for both
-  ``K=2816`` (26B) and ``K=5376`` (31B), bypassing upstream's ``K % 512 == 0``
-  and ``QuantizedEmbedding`` exclusions. Fires on both models' 262k LM head
-  and on 31B's 60 fused ``gate_proj + up_proj`` MLP pairs (43008 rows), while
-  leaving narrow matrices on MLX's faster ``qmm`` path.
+- Pure-MLX ``quantized_head_logits`` on tied 262k LM head (zero-padding ``T in (2, 3)``
+  to 4 so MLX 0.33.0 hits ``affine_qmv_mma`` without custom Metal kernels).
 - Scalar RoPE offset on ``Attention`` layers: avoids per-layer
   ``mx.array(cache.offset)`` construction and CPU-GPU syncs for single-row
   unpadded caches, including transaction-safe delta tracking on
@@ -26,27 +21,12 @@ import logging
 from typing import Any, Optional
 
 from heylook_llm.models._primitives.kernels.linear_kernels import (
-    ENV_8BIT_QMV,  # noqa: F401
-    ENV_GEMMA4_8BIT_QMV,  # noqa: F401
     MAX_VERIFY_T,  # noqa: F401
     MIN_QMV_OUT_ROWS,
     MIN_VERIFY_T,  # noqa: F401
-    N_TILE_ALIGNMENT,  # noqa: F401
-    SUPPORTED_AFFINE_BITS,  # noqa: F401
-    SUPPORTED_GROUP_SIZES,  # noqa: F401
-    _NATIVE_8BIT_QMV_FASTER_CACHE,  # noqa: F401
-    _NATIVE_8BIT_QMV_FOR_T_CACHE,  # noqa: F401
-    _can_run_qmv,  # noqa: F401
     _has_additive_bias,  # noqa: F401
-    _hoisted_8bit_qmv_kernel,  # noqa: F401
-    _parse_8bit_qmv_override,  # noqa: F401
-    _probe_8bit_qmv_min_ms,  # noqa: F401
-    _quantized_module_spec,  # noqa: F401
     fuse_quantized_linears,
-    native_8bit_qmv_beats_hoisted as _native_8bit_qmv_beats_hoisted,
-    native_8bit_qmv_beats_hoisted_for_t,  # noqa: F401
-    qmv_fused as gemma4_qmv_fused,
-    qmv_multi as gemma4_qmv_multi,
+    quantized_head_logits,
     verified_one_expert_view as _verified_one_expert_view,  # noqa: F401
 )
 
@@ -58,7 +38,6 @@ from .gemma4_vision import (
 from .prefix_cache import detach_for_cache
 
 _ATTENTION_CLASSES: dict[type, type] = {}
-_MLP_CLASSES: dict[type, type] = {}
 _ROUTER_CLASSES: dict[type, type] = {}
 _DRAFTER_CLASSES: dict[type, type] = {}
 
@@ -316,65 +295,6 @@ def _bind_attention_subclass(attn, *, window_size: Optional[int] = None) -> bool
     return True
 
 
-def _bind_mlp_subclass(
-    mlp, *, min_out_rows: int, skip_8bit_qmv: bool = False
-) -> bool:
-    import mlx.nn as nn
-
-    gate_proj = getattr(mlp, "gate_proj", None)
-    up_proj = getattr(mlp, "up_proj", None)
-    down_proj = getattr(mlp, "down_proj", None)
-    if not (
-        isinstance(gate_proj, nn.QuantizedLinear)
-        and isinstance(up_proj, nn.QuantizedLinear)
-        and down_proj is not None
-    ):
-        return False
-    if (
-        skip_8bit_qmv
-        and getattr(gate_proj, "bits", None) == 8
-        and getattr(up_proj, "bits", None) == 8
-    ):
-        return False
-    total_n = int(gate_proj.weight.shape[0]) + int(up_proj.weight.shape[0])
-    if total_n < min_out_rows:
-        return False
-
-    mlp._heylook_mlp_min_out_rows = min_out_rows
-    if getattr(mlp, "_heylook_gemma4_mlp", False):
-        return True
-
-    try:
-        from mlx_vlm.models.gemma4.language import geglu
-    except ImportError:
-        return False
-
-    base_cls = type(mlp)
-    sub_cls = _MLP_CLASSES.get(base_cls)
-    if sub_cls is None:
-
-        class _HeylookGemma4MLP(base_cls):
-            def __call__(self, x):
-                threshold = getattr(self, "_heylook_mlp_min_out_rows", MIN_QMV_OUT_ROWS)
-                fused = gemma4_qmv_fused(
-                    (self.gate_proj, self.up_proj), x, min_out_rows=threshold
-                )
-                if fused is not None:
-                    gate, up = fused
-                    return self.down_proj(geglu(gate, up))
-                return super().__call__(x)
-
-        _HeylookGemma4MLP.__name__ = base_cls.__name__
-        _HeylookGemma4MLP.__qualname__ = base_cls.__qualname__
-        _HeylookGemma4MLP.__module__ = base_cls.__module__
-        _MLP_CLASSES[base_cls] = _HeylookGemma4MLP
-        sub_cls = _HeylookGemma4MLP
-
-    mlp.__class__ = sub_cls
-    mlp._heylook_gemma4_mlp = True
-    return True
-
-
 def _bind_router_subclass(router) -> bool:
     if getattr(router, "_heylook_gemma4_router", False):
         return True
@@ -434,9 +354,9 @@ def bind_gemma4_text_layers(
     text_model,
     *,
     min_out_rows: int = MIN_QMV_OUT_ROWS,
-    skip_8bit_qmv: bool = False,
 ) -> bool:
-    """Bind per-layer Gemma 4 Attention, wide MLP, and Router fast paths."""
+    """Bind per-layer Gemma 4 Attention and Router fast paths."""
+    del min_out_rows
     if _is_mock(text_model):
         return False
     layers = getattr(text_model, "layers", None)
@@ -454,12 +374,6 @@ def bind_gemma4_text_layers(
                 logging.warning(
                     "gemma4 attention fast path stood down: unexpected Attention shape"
                 )
-        mlp = getattr(layer, "mlp", None)
-        if mlp is not None and ".gemma4." in type(mlp).__module__:
-            if _bind_mlp_subclass(
-                mlp, min_out_rows=min_out_rows, skip_8bit_qmv=skip_8bit_qmv
-            ):
-                bound_any = True
         router = getattr(layer, "router", None)
         if router is not None and ".gemma4." in type(router).__module__:
             if _bind_router_subclass(router):
@@ -471,15 +385,11 @@ def bind_gemma4_text_layers(
     return bound_any
 
 
-def _bind_logits_from_hidden(
-    lm, *, min_out_rows: int, skip_8bit_qmv: bool = False
-) -> bool:
+def _bind_logits_from_hidden(lm, *, min_out_rows: int) -> bool:
     text_model = getattr(lm, "model", None)
     embed = getattr(text_model, "embed_tokens", None)
     if embed is None:
         return False
-    if skip_8bit_qmv and getattr(embed, "bits", None) == 8:
-        return True
 
     lm._heylook_min_out_rows = min_out_rows
     current = getattr(lm, "logits_from_hidden", None)
@@ -494,11 +404,9 @@ def _bind_logits_from_hidden(
 
     def logits_from_hidden(self, hidden):
         threshold = getattr(self, "_heylook_min_out_rows", MIN_QMV_OUT_ROWS)
-        logits = gemma4_qmv_multi(
+        logits = quantized_head_logits(
             self.model.embed_tokens, hidden, min_out_rows=threshold
         )
-        if logits is None:
-            logits = self.model.embed_tokens.as_linear(hidden)
         if self.final_logit_softcapping is not None:
             logits = logit_softcap(self.final_logit_softcapping, logits)
         return logits
@@ -827,22 +735,8 @@ def bind_gemma4_runtime(
     if ".gemma4." not in type(text_model).__module__:
         return False
 
-    embed = getattr(text_model, "embed_tokens", None)
-    skip_8bit_qmv = (
-        min_out_rows == MIN_QMV_OUT_ROWS and _native_8bit_qmv_beats_hoisted(embed=embed)
-    )
-    if skip_8bit_qmv:
-        logging.info(
-            "gemma4 runtime: native MLX 8-bit quantized_matmul beat hoisted QMV on T=5 probe; "
-            "using native path for 8-bit wide MLPs and LM head"
-        )
-
-    layers_ok = bind_gemma4_text_layers(
-        text_model, min_out_rows=min_out_rows, skip_8bit_qmv=skip_8bit_qmv
-    )
-    logits_ok = _bind_logits_from_hidden(
-        lm, min_out_rows=min_out_rows, skip_8bit_qmv=skip_8bit_qmv
-    )
+    layers_ok = bind_gemma4_text_layers(text_model, min_out_rows=min_out_rows)
+    logits_ok = _bind_logits_from_hidden(lm, min_out_rows=min_out_rows)
     kv_ok = _bind_shared_kv_from_cache(lm)
     verify_ok = _bind_speculative_verify_hidden(lm)
     if not (logits_ok and kv_ok):

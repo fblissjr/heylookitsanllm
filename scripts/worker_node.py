@@ -54,10 +54,9 @@ def detect_thunderbolt_bridge_ip() -> Optional[str]:
 
 
 def find_rpc_server_binary() -> Optional[Path]:
-    """Locate `ggml-rpc-server` in `~/.heylook/llama.cpp/build/bin` or `coderef/llama.cpp/build/bin`."""
+    """Locate `ggml-rpc-server` in `~/.heylook/llama.cpp/build/bin`."""
     candidates = [
         Path("~/.heylook/llama.cpp/build/bin/ggml-rpc-server").expanduser(),
-        Path(__file__).resolve().parents[1] / "coderef/llama.cpp/build/bin/ggml-rpc-server",
     ]
     for c in candidates:
         if c.is_file() and c.stat().st_mode & 0o111:
