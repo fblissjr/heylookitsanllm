@@ -38,6 +38,7 @@ from functools import lru_cache
 from typing import Any, Optional
 
 SWITCH = "enable_thinking"
+PRESERVE_THINKING = "preserve_thinking"
 # Names a depth variable has carried on the templates seen so far:
 # reasoning_effort (Qwen3.8, DeepSeek, gpt-oss), reasoning_strength (Muse),
 # thinking_mode (MiniMax). History variables (reasoning_content,
@@ -58,15 +59,59 @@ _CONVERSATION = (
     {"role": "assistant", "content": "FIRST-REPLY"},
     {"role": "user", "content": "SECOND-USER-TURN"},
 )
+_PRESERVE_THOUGHT = "OLD-THOUGHT-SENTINEL"
+_PRESERVE_CONVERSATION = (
+    {"role": "system", "content": "SYSTEM-PROMPT"},
+    {"role": "user", "content": "FIRST-USER-TURN"},
+    {"role": "assistant", "reasoning_content": _PRESERVE_THOUGHT, "content": "FIRST-REPLY"},
+    {"role": "user", "content": "SECOND-USER-TURN"},
+)
+_PRESERVE_TOOL_CONVERSATION = (
+    {"role": "system", "content": "SYSTEM-PROMPT"},
+    {"role": "user", "content": "FIRST-USER-TURN"},
+    {
+        "role": "assistant",
+        "reasoning_content": _PRESERVE_THOUGHT,
+        "content": "",
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": {}}}],
+    },
+    {"role": "tool", "name": "ping", "tool_call_id": "call_1", "content": "pong"},
+    {"role": "user", "content": "SECOND-USER-TURN"},
+)
 
 
-def _render(template, **kw) -> Optional[str]:
+def _render(template, messages=_CONVERSATION, **kw) -> Optional[str]:
     try:
-        return template.render(messages=[dict(m) for m in _CONVERSATION],
+        return template.render(messages=[dict(m) for m in messages],
                                add_generation_prompt=True, bos_token="",
                                eos_token="", **kw)
     except Exception:
         return None
+
+
+def _preserve_thinking(template, reads: set[str], switch_on: dict) -> Optional[dict]:
+    """Detect whether the template honors ``preserve_thinking`` by rendering."""
+    if PRESERVE_THINKING not in reads:
+        return None
+    for scope, msgs in (("all", _PRESERVE_CONVERSATION), ("tool_calls", _PRESERVE_TOOL_CONVERSATION)):
+        out_true = _render(template, msgs, **switch_on, **{PRESERVE_THINKING: True})
+        out_false = _render(template, msgs, **switch_on, **{PRESERVE_THINKING: False})
+        if out_true is None or out_false is None or out_true == out_false:
+            continue
+        absent = _render(template, msgs, **switch_on)
+        default: Optional[bool]
+        if absent == out_true:
+            default = True
+        elif absent == out_false:
+            default = False
+        else:
+            default = None
+        return {
+            "variable": PRESERVE_THINKING,
+            "default": default,
+            "scope": scope,
+        }
+    return None
 
 
 def _associated_literals(ast, variable: str) -> list[str]:
@@ -255,8 +300,9 @@ def _depth(template, ast, body: str, variable: str, switch_on: dict) -> Optional
 
 @lru_cache(maxsize=128)
 def detect(body: Optional[str]) -> Optional[dict]:
-    """``{"switch": str|None, "depth": dict|None}`` for a template body, or
-    None when there is no body to judge (unknown, not "no controls")."""
+    """``{"switch": str|None, "depth": dict|None, "preserve_thinking": dict|None}``
+    for a template body, or None when there is no body to judge (unknown, not
+    "no controls")."""
     if not body:
         return None
     from .chat_template_files import _engine_environment
@@ -276,13 +322,14 @@ def detect(body: Optional[str]) -> Optional[dict]:
 
     depth = None
     for variable in sorted(reads, key=lambda v: body.find(v)):
-        if variable == SWITCH or not _DEPTH_NAME.search(variable):
+        if variable in (SWITCH, PRESERVE_THINKING) or not _DEPTH_NAME.search(variable):
             continue
         found = _depth(template, ast, body, variable, switch_on)
         if found is not None and (found["values"] or found["unknown"] == "verbatim"):
             depth = found
             break
-    return {"switch": switch, "depth": depth}
+    preserve = _preserve_thinking(template, reads, switch_on)
+    return {"switch": switch, "depth": depth, "preserve_thinking": preserve}
 
 
 def check_depth(

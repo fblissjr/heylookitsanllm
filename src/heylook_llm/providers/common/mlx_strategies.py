@@ -369,7 +369,11 @@ class UnifiedTextStrategy:
         shared = _system_prefixes(
             self._system_prefixes,
             eff_req,
-            (_resolve_enable_thinking(effective_request), effective_request.get("reasoning_effort")),
+            (
+                _resolve_enable_thinking(effective_request),
+                effective_request.get("reasoning_effort"),
+                effective_request.get("preserve_thinking"),
+            ),
             lambda msgs: self._render_template(msgs, tokenizer, processor, model, effective_request),
             processor,
             protected_spans=protected_spans,
@@ -456,6 +460,7 @@ class UnifiedTextStrategy:
         if resume_thinking is not None:
             enable_thinking = True
         depth = _depth_kwargs(effective_request, self.template_info)
+        preserve_thinking = effective_request.get("preserve_thinking")
 
         def render(msgs, cont):
             if self.is_vlm:
@@ -463,12 +468,13 @@ class UnifiedTextStrategy:
                     processor, model.config, msgs, num_images=0,
                     enable_thinking=enable_thinking,
                     depth=depth,
+                    preserve_thinking=preserve_thinking,
                     continue_final_message=cont, model_id=self.model_id,
                     tools=tools,
                 )
             return _apply_chat_template(
                 tokenizer, msgs, enable_thinking=enable_thinking,
-                depth=depth, continuing=cont,
+                depth=depth, preserve_thinking=preserve_thinking, continuing=cont,
                 model_id=self.model_id, tools=tools,
             )
 
@@ -537,12 +543,14 @@ class VLMVisionStrategy:
         source_messages, protected_spans = protect_messages_special_tokens(
             raw_source_messages, tokenizer
         )
+        preserve_thinking = effective_request.get("preserve_thinking")
         images, formatted_prompt, _, _ = self._prepare_vlm_inputs_parallel(
             source_messages,
             processor,
             model.config,
             enable_thinking=True if resume is not None else _resolve_enable_thinking(effective_request),
             depth=depth,
+            preserve_thinking=preserve_thinking,
             continue_final_message=request.is_continuation() and resume is None,
             tools=request.tools,
             tool_choice=request.tool_choice,
@@ -641,10 +649,11 @@ class VLMVisionStrategy:
         shared = _system_prefixes(
             self._system_prefixes,
             eff_prefix_req,
-            (enable_thinking, reasoning_effort),
+            (enable_thinking, reasoning_effort, preserve_thinking),
             lambda msgs: vlm_apply_chat_template(
                 processor, model.config, msgs, num_images=n_sys_images,
                 enable_thinking=enable_thinking, depth=depth,
+                preserve_thinking=preserve_thinking,
                 model_id=self.model_id,
             ),
             processor,
@@ -657,10 +666,11 @@ class VLMVisionStrategy:
             shared = shared + _leading_user_image_prefixes(
                 self._system_prefixes,
                 eff_prefix_req,
-                (enable_thinking, reasoning_effort),
+                (enable_thinking, reasoning_effort, preserve_thinking),
                 lambda msgs, n_img: vlm_apply_chat_template(
                     processor, model.config, msgs, num_images=n_img,
                     enable_thinking=enable_thinking, depth=depth,
+                    preserve_thinking=preserve_thinking,
                     model_id=self.model_id,
                 ),
                 processor,
@@ -712,6 +722,7 @@ class VLMVisionStrategy:
                     num_images=num_images,
                     enable_thinking=enable_thinking,
                     depth=depth,
+                    preserve_thinking=preserve_thinking,
                     continue_final_message=False,
                     model_id=self.model_id,
                     **turn_extra,
@@ -749,6 +760,7 @@ class VLMVisionStrategy:
         config,
         enable_thinking=None,
         depth=None,
+        preserve_thinking=None,
         continue_final_message: bool = False,
         tools=None,
         tool_choice=None,
@@ -765,6 +777,7 @@ class VLMVisionStrategy:
             vlm_apply_chat_template,
             enable_thinking=enable_thinking,
             depth=depth,
+            preserve_thinking=preserve_thinking,
             template_info=self.template_info,
             continue_final_message=continue_final_message,
             tools=tools,

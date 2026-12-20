@@ -368,6 +368,13 @@ def resolve_effective_sampling_trace(
                 "source": prev_source,
                 "reason": drop_reason,
             })
+    if (
+        thinking is not None
+        and not thinking.get("preserve_thinking")
+        and getattr(request, "preserve_thinking", None) is None
+        and "preserve_thinking" in merged
+    ):
+        drop_sampling_key(merged, sources, dropped, "preserve_thinking", "unsupported_capability")
     return SamplingTrace(values=merged, sources=sources, dropped=tuple(dropped))
 
 

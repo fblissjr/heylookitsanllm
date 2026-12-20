@@ -210,9 +210,10 @@ const ROUTES = {
   // config write at all); DELETE removes it and the model falls back to
   // its own template. Both bind at LOAD, so the response's `stale` is what
   // says a reload is owed.
-  adminChatTemplate:    ['GET', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
-  adminSetChatTemplate: ['PUT', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`, true],
-  adminDelChatTemplate: ['DELETE', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
+  adminChatTemplate:        ['GET', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
+  adminPreviewChatTemplate: ['POST', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template/preview`, true],
+  adminSetChatTemplate:     ['PUT', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`, true],
+  adminDelChatTemplate:     ['DELETE', (id) => `/v1/admin/models/${encodeURIComponent(id)}/chat-template`],
   // Export the active cached prefix from a loaded MLX model to a .safetensors
   // file beside the weights (and optionally pin prefix_snapshot_path in
   // model.heylook.toml so it preloads on next load).

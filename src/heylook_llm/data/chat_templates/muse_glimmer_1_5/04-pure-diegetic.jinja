@@ -1,6 +1,7 @@
-{#- Muse Glimmer 1.5 -- 04: Pure diegetic history (drops prior to=self reasoning traces).
-    Prior turns replay only visible assistant prose so creative brainstorming stays anchored
-    to what landed on the page instead of dragging old meta-planning across turns.
+{#- Muse Glimmer 1.5 -- 04: Pure diegetic history (defaults preserve_thinking=false).
+    Prior turns replay only visible assistant prose by default so creative brainstorming stays
+    anchored to what landed on the page instead of dragging old meta-planning across turns.
+    Pass preserve_thinking=true to re-enable replay without swapping templates.
     Note: after any turn that emitted thinking, the next turn re-prefills from that assistant
     turn onward (KV cache miss trade-off for cleaner context).
     to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed. -#}
@@ -11,6 +12,7 @@
 {%- if enable_thinking and not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
     {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: off, low, medium, high, xhigh.') -}}
 {%- endif -%}
+{%- set preserve_thinking = false if (preserve_thinking is undefined or preserve_thinking is none) else (preserve_thinking is true) -%}
 
 {%- macro esc(value) -%}
     {{- value | string
@@ -59,7 +61,14 @@
     {%- if role in ['system', 'developer', 'user'] -%}
         {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
     {%- elif role == 'assistant' -%}
-        {{- '<|start|>assistant to=user<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
+        {%- if reasoning and preserve_thinking -%}
+            {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}
+        {%- endif -%}
+        {%- set body = render_content(message.get('content')) -%}
+        {%- if body or not (reasoning and preserve_thinking) -%}
+            {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}
+        {%- endif -%}
     {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}

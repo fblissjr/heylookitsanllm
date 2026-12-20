@@ -26,6 +26,8 @@ from heylook_llm.config import (
     AdminModelListResponse,
     AdminModelResponse,
     AdminValidationResult,
+    ChatTemplatePreviewRequest,
+    ChatTemplatePreviewResponse,
     ChatTemplateResponse,
     ChatTemplateUpdateRequest,
     PrefixSnapshotExportRequest,
@@ -550,6 +552,63 @@ def _template_view(request: Request, model_id: str):
     return ChatTemplateResponse(**asdict(view), prefix_stable=stable, prefix_note=note,
                                 engine_gaps=None if gaps is None else list(gaps),
                                 sources=sources)
+
+
+_NON_BASELINE_PROVENANCES = frozenset({
+    "heylook override",
+    "heylook variant",
+    "bundled variant",
+})
+
+
+def _resolve_preview_baseline(sources: list[dict]) -> tuple[str | None, str | None]:
+    """Pick the shipped vendor/embedded template as preview baseline, if present."""
+    for src in sources:
+        if src.get("provenance") not in _NON_BASELINE_PROVENANCES and src.get("provenance") != "explicit path":
+            return src.get("template"), src.get("source")
+    for src in sources:
+        if src.get("provenance") not in _NON_BASELINE_PROVENANCES:
+            return src.get("template"), src.get("source")
+    return None, None
+
+
+@admin_router.post(
+    "/{model_id:path}/chat-template/preview",
+    summary="Preview Chat Template",
+    description=(
+        "CPU-render a fixed multi-turn sample conversation through a candidate "
+        "or in-force chat template inside the engine-mirroring Jinja environment. "
+        "Returns off/on rendered prompts, char/token deltas and unified diffs "
+        "against the model's shipped template, and derived behavior badges."
+    ),
+    response_model=ChatTemplatePreviewResponse,
+)
+def preview_chat_template(
+    model_id: str,
+    request: Request,
+    body: ChatTemplatePreviewRequest = Body(default_factory=ChatTemplatePreviewRequest),
+):
+    model = _resolve_config(request, model_id)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+    cfg = config_dict(model.config)
+    provider = _loaded_provider(request, model_id)
+    view = chat_template_files.view(
+        model_id, model.provider, cfg,
+        loaded_template=getattr(provider, "loaded_chat_template", None),
+    )
+    sources = chat_template_files.template_sources(model_id, model.provider, cfg, view.template)
+    baseline, baseline_source = _resolve_preview_baseline(sources)
+    candidate = body.template if body.template is not None else view.template
+    result = chat_template_files.preview_template(
+        candidate,
+        baseline=baseline,
+        baseline_source=baseline_source,
+        model_path=str(cfg.get("model_path") or ""),
+        provider=model.provider,
+        preserve_thinking=body.preserve_thinking,
+    )
+    return ChatTemplatePreviewResponse(**result)
 
 
 @admin_router.get(

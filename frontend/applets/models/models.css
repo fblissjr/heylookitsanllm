@@ -218,6 +218,61 @@
       border-radius: var(--r-ctl);
       padding: 0.35rem var(--space-2);
     }
+    .cfg-tmpl__preview {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      padding: var(--space-2) 0.65rem;
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      background: var(--surface);
+    }
+    .cfg-tmpl__preview-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .cfg-tmpl__preview-tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 0.25rem;
+    }
+    .cfg-tmpl__preview-tabs .btn[aria-pressed="true"] {
+      border-color: var(--accent);
+      color: var(--ink);
+    }
+    .cfg-tmpl__preview-preserve {
+      width: auto;
+      font-size: var(--text-sm);
+    }
+    .cfg-tmpl__badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+    }
+    .cfg-tmpl__badges:empty { display: none; }
+    .cfg-tmpl__badge {
+      display: inline-block;
+      padding: 0.1rem 0.45rem;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      font-size: var(--text-xs);
+      color: var(--ink-muted);
+    }
+    .cfg-tmpl__preview-pre {
+      margin: 0;
+      padding: var(--space-2);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctl);
+      font-family: var(--mono);
+      font-size: var(--text-xs);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: var(--ink);
+    }
+    .cfg-tmpl__preview-pre:empty { display: none; }
     .cfg-note { min-height: 1.2rem; flex: 1; min-width: 12rem; }
 
     /* ---- scan panel ---- */
@@ -279,7 +334,8 @@
       .models__section-head .btn,
       .models__danger .btn,
       .cfg-actions .btn,
-      .cfg-tmpl__source .btn {
+      .cfg-tmpl__source .btn,
+      .cfg-tmpl__preview-head .btn {
         padding: 0.55rem 0.9rem;
       }
     }

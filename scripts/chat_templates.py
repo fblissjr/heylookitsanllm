@@ -115,11 +115,12 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
         header=(
             "Muse Glimmer 1.5 -- 01: Clean baseline + real enable_thinking / off toggle.\n"
             "    Drops tools/ATEM, response_format, timestamps, Meta identity, dates, and \"commentary\".\n"
-            "    Keeps \"self\" + \"user\" recipients, image/video markers, escaping, and history reasoning replay.\n"
+            "    Keeps \"self\" + \"user\" recipients, image/video markers, escaping, and history reasoning replay\n"
+            "    (controlled dynamically via preserve_thinking, default true).\n"
             "    When thinking is off (enable_thinking=false or reasoning_effort='off'), omits Reasoning strength\n"
             "    and recipient prose and prefills <|start|>assistant to=user<|message|> for direct replies."
         ),
-        summary="Clean baseline: no identity/dates/tools/commentary, real Off + to=user prefill, keeps reasoning history.",
+        summary="Clean baseline: no identity/dates/tools/commentary, real Off + to=user prefill, preserve_thinking=true.",
         mode="toggle",
     ),
     MuseSpec(
@@ -128,10 +129,10 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
             "Muse Glimmer 1.5 -- 02: Verbatim numeric/named reasoning strength (free-text UI input).\n"
             "    Accepts named shortcuts (low=8, medium=32, high=256, xhigh=512) OR any raw word/number\n"
             "    such as 0, 2, 4, 16, 48, 96, 1024. Drops tools/ATEM, Meta identity, dates, and \"commentary\".\n"
-            "    Because no thinking toggle is defined and unknown values pass through verbatim, heylook renders\n"
-            "    a free-text box with autocomplete suggestions instead of a fixed dropdown."
+            "    Supports preserve_thinking (default true). Because no thinking toggle is defined and unknown\n"
+            "    values pass through verbatim, heylook renders a free-text box with autocomplete suggestions."
         ),
-        summary="Free-text strength box: accepts low/medium/high/xhigh or any raw number (0, 2, 12, 48, 512).",
+        summary="Free-text strength box: accepts low/medium/high/xhigh or any raw number (0, 2, 12, 48, 512), preserve_thinking=true.",
         mode="verbatim",
     ),
     MuseSpec(
@@ -139,8 +140,8 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
         header=(
             "Muse Glimmer 1.5 -- 03: Simulator persona + clean enable_thinking / off toggle.\n"
             "    Keeps \"You are a simulator.\" framing ahead of any system prompt, strips tools/ATEM,\n"
-            "    Meta identity, dates, and \"commentary\". Prefills <|start|>assistant to=user<|message|>\n"
-            "    when thinking is off so the model enters prose immediately."
+            "    Meta identity, dates, and \"commentary\". Supports preserve_thinking (default true).\n"
+            "    Prefills <|start|>assistant to=user<|message|> when thinking is off so the model enters prose immediately."
         ),
         summary="Same as 01, with \"You are a simulator.\" ahead of your system prompt.",
         mode="toggle",
@@ -149,14 +150,15 @@ MUSE_GLIMMER_1_5_SPECS: tuple[MuseSpec, ...] = (
     MuseSpec(
         name="04-pure-diegetic",
         header=(
-            "Muse Glimmer 1.5 -- 04: Pure diegetic history (drops prior to=self reasoning traces).\n"
-            "    Prior turns replay only visible assistant prose so creative brainstorming stays anchored\n"
-            "    to what landed on the page instead of dragging old meta-planning across turns.\n"
+            "Muse Glimmer 1.5 -- 04: Pure diegetic history (defaults preserve_thinking=false).\n"
+            "    Prior turns replay only visible assistant prose by default so creative brainstorming stays\n"
+            "    anchored to what landed on the page instead of dragging old meta-planning across turns.\n"
+            "    Pass preserve_thinking=true to re-enable replay without swapping templates.\n"
             "    Note: after any turn that emitted thinking, the next turn re-prefills from that assistant\n"
             "    turn onward (KV cache miss trade-off for cleaner context).\n"
             "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed."
         ),
-        summary="Same as 01, but drops prior to=self reasoning traces (prose-only history; cache miss after thinking).",
+        summary="Same as 01, defaulting preserve_thinking=false (prose-only history; cache miss after thinking).",
         mode="toggle",
         replay_reasoning=False,
     ),
@@ -209,21 +211,22 @@ MUSE_GLIMMER_1_0_SPECS: tuple[MuseSpec, ...] = (
         header=(
             "Muse Glimmer 1.0 -- 01: Clean baseline + enable_thinking toggle over verbatim reasoning_strength.\n"
             "    Drops tools/ATEM, Meta identity, and dates. Keeps \"self\" + \"user\" recipients, escaping,\n"
-            "    and image/video markers. When thinking is off, omits Reasoning strength and recipient prose\n"
-            "    and prefills <|start|>assistant to=user<|message|> for direct replies."
+            "    image/video markers, and preserve_thinking (default true). When thinking is off, omits\n"
+            "    Reasoning strength and recipient prose and prefills <|start|>assistant to=user<|message|> for direct replies."
         ),
-        summary="Clean baseline: no identity/dates/tools, Off toggle + verbatim reasoning_strength when on.",
+        summary="Clean baseline: no identity/dates/tools, Off toggle + verbatim reasoning_strength, preserve_thinking=true.",
         mode="strength_toggle",
         default_effort="high",
     ),
     MuseSpec(
         name="02-pure-diegetic",
         header=(
-            "Muse Glimmer 1.0 -- 02: Pure diegetic history (drops prior to=self reasoning traces).\n"
-            "    Same as 01-clean-toggle, except assistant history replays visible prose only.\n"
+            "Muse Glimmer 1.0 -- 02: Pure diegetic history (defaults preserve_thinking=false).\n"
+            "    Same as 01-clean-toggle, except assistant history replays visible prose by default.\n"
+            "    Pass preserve_thinking=true to re-enable replay without swapping templates.\n"
             "    to=self<|message|> is retained in this comment so heylook keeps RecipientChannelParser armed."
         ),
-        summary="Same as 01, dropping prior to=self reasoning traces (prose-only multi-turn history).",
+        summary="Same as 01, defaulting preserve_thinking=false (prose-only multi-turn history).",
         mode="strength_toggle",
         replay_reasoning=False,
         default_effort="high",
@@ -288,6 +291,14 @@ def build_muse_template(spec: MuseSpec) -> str:
             "    {%- set strength = reasoning_strength | string -%}",
             "{%- endif -%}",
         ])
+
+    if spec.mode in ("toggle", "verbatim", "strength_toggle"):
+        default_preserve = "true" if spec.replay_reasoning else "false"
+        lines.append(
+            f"{{%- set preserve_thinking = {default_preserve} "
+            "if (preserve_thinking is undefined or preserve_thinking is none) "
+            "else (preserve_thinking is true) -%}"
+        )
 
     lines.append("")
     lines.append(_MUSE_MACROS.replace("__EXTRA_MACROS__", extra_macros))
@@ -363,19 +374,16 @@ def build_muse_template(spec: MuseSpec) -> str:
         "        {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}",
         "    {%- elif role == 'assistant' -%}",
     ])
-    if spec.replay_reasoning:
-        lines.extend([
-            "        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}",
-            "        {%- if reasoning -%}",
-            "            {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}",
-            "        {%- endif -%}",
-            "        {%- set body = render_content(message.get('content')) -%}",
-            "        {%- if body or not reasoning -%}",
-            "            {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}",
-            "        {%- endif -%}",
-        ])
-    else:
-        lines.append("        {{- '<|start|>assistant to=user<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}")
+    lines.extend([
+        "        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}",
+        "        {%- if reasoning and preserve_thinking -%}",
+        "            {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}",
+        "        {%- endif -%}",
+        "        {%- set body = render_content(message.get('content')) -%}",
+        "        {%- if body or not (reasoning and preserve_thinking) -%}",
+        "            {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}",
+        "        {%- endif -%}",
+    ])
     lines.extend([
         "    {%- endif -%}",
         "{%- endfor -%}",

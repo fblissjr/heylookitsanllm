@@ -566,3 +566,50 @@ test('Wave F2: SettingsBag.bindDocument serializes PUTs and aborts in-flight PUT
     teardown();
   }
 });
+
+test('preserve_thinking is capability-gated, stays visible when thinking is off, and sends tri-state booleans', () => {
+  const bag = createSettingsBag();
+  const plainPanel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking'],
+    modelDefaults: { enable_thinking: true },
+  });
+  assert.equal(plainPanel.find((n) => n.id === 'set-preserve_thinking'), null);
+
+  const thinking = {
+    switch: 'enable_thinking',
+    depth: null,
+    preserve_thinking: { variable: 'preserve_thinking', default: false, scope: 'tool_calls' },
+  };
+  bag.set('enable_thinking', false);
+  const panel = createSettingsPanel({
+    bag,
+    caps: ['chat', 'thinking', 'preserve_thinking'],
+    thinking,
+    modelDefaults: { enable_thinking: true },
+  });
+  const sel = panel.find((n) => n.id === 'set-preserve_thinking');
+  assert.ok(sel, 'expected #set-preserve_thinking select');
+  const row = panel.find(
+    (n) => n.className.includes('settings-row') && n.find?.((c) => c.id === 'set-preserve_thinking'),
+  );
+  assert.equal(row.hidden, false, 'preserve_thinking stays visible even when thinking is off');
+  assert.equal(sel.children[0].children[0].textContent, 'auto (off)');
+  const rowText = JSON.stringify(row);
+  assert.ok(rowText.includes('tool-call turns'), 'expected tool-call scope note');
+
+  // Auto omits preserve_thinking; on/off send booleans directly
+  const model = { caps: ['chat', 'thinking', 'preserve_thinking'], thinking };
+  assert.equal(bag.messagesParams(model).preserve_thinking, undefined);
+  sel.value = 'true';
+  for (const fn of sel.listeners.change || []) fn({ target: sel });
+  assert.equal(bag.snapshot().preserve_thinking, true);
+  assert.equal(bag.messagesParams(model).preserve_thinking, true);
+  sel.value = 'false';
+  for (const fn of sel.listeners.change || []) fn({ target: sel });
+  assert.equal(bag.messagesParams(model).preserve_thinking, false);
+
+  const dropped = bag.reconcile({ caps: ['chat', 'thinking'], thinking: null });
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].key, 'preserve_thinking');
+});

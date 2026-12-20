@@ -2191,6 +2191,10 @@ class LlamaServerProvider(BaseProvider):
         if reasoning_effort:
             # Named by the in-force template's own depth variable (plan W2).
             template_kwargs[depth_variable(self.thinking_controls)] = str(reasoning_effort)
+        preserve_thinking = merged.get("preserve_thinking")
+        if preserve_thinking is not None:
+            # must be a JSON bool -- llama-server rejects string values
+            template_kwargs["preserve_thinking"] = bool(preserve_thinking)
         if template_kwargs:
             payload["chat_template_kwargs"] = template_kwargs
         if request.tools or request.tool_choice is not None:
@@ -2208,7 +2212,7 @@ class LlamaServerProvider(BaseProvider):
                 payload["tools"] = request.tools
                 if request.tool_choice is not None:
                     payload["tool_choice"] = request.tool_choice
-        sent_keys = {"max_tokens", "enable_thinking", "reasoning_effort"} | {
+        sent_keys = {"max_tokens", "enable_thinking", "reasoning_effort", "preserve_thinking"} | {
             src for src, _ in _PAYLOAD_KEY_MAP
         }
         s_vals = {k: v for k, v in trace.values.items() if k in sent_keys}

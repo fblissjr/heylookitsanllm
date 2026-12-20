@@ -154,3 +154,65 @@ def test_off_rejects_depth_detected_and_enforced_in_cascade():
             thinking_capable=True,
             thinking=controls,
         )
+
+
+@pytest.mark.unit
+def test_preserve_thinking_detection_and_cascade():
+    from types import SimpleNamespace
+    from heylook_llm.samplers import resolve_effective_sampling, resolve_effective_sampling_trace
+
+    plain_on = (
+        "{%- set preserve_thinking = true if (preserve_thinking is undefined or preserve_thinking is none) else preserve_thinking -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' and m.reasoning_content and preserve_thinking %}<think>{{ m.reasoning_content }}</think>{% endif -%}"
+        "{{ m.role }}: {{ m.content }}\n"
+        "{%- endfor -%}"
+    )
+    plain_off = plain_on.replace("true if (preserve_thinking", "false if (preserve_thinking")
+    tool_only = (
+        "{%- set preserve_thinking = false if (preserve_thinking is undefined or preserve_thinking is none) else preserve_thinking -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' and m.reasoning_content and m.tool_calls and preserve_thinking %}<think>{{ m.reasoning_content }}</think>{% endif -%}"
+        "{{ m.role }}: {{ m.content }}\n"
+        "{%- endfor -%}"
+    )
+    none_tpl = "{%- for m in messages %}{{ m.role }}: {{ m.content }}{% endfor -%}"
+
+    assert detect(plain_on)["preserve_thinking"] == {
+        "variable": "preserve_thinking", "default": True, "scope": "all",
+    }
+    assert detect(plain_off)["preserve_thinking"] == {
+        "variable": "preserve_thinking", "default": False, "scope": "all",
+    }
+    assert detect(tool_only)["preserve_thinking"] == {
+        "variable": "preserve_thinking", "default": False, "scope": "tool_calls",
+    }
+    assert detect(none_tpl)["preserve_thinking"] is None
+
+    # Unset stays absent (never materializes a fallback constant)
+    unset = resolve_effective_sampling(
+        SimpleNamespace(enable_thinking=None, preserve_thinking=None),
+        {},
+        thinking_capable=True,
+        thinking=detect(plain_on),
+    )
+    assert "preserve_thinking" not in unset
+
+    # Explicit request value wins when supported
+    kept = resolve_effective_sampling(
+        SimpleNamespace(enable_thinking=None, preserve_thinking=False),
+        {"preserve_thinking": True},
+        thinking_capable=True,
+        thinking=detect(plain_on),
+    )
+    assert kept["preserve_thinking"] is False
+
+    # Stored default is dropped cleanly when template lacks preserve_thinking
+    trace = resolve_effective_sampling_trace(
+        SimpleNamespace(enable_thinking=None, preserve_thinking=None),
+        {"preserve_thinking": False},
+        thinking_capable=True,
+        thinking=detect(none_tpl),
+    )
+    assert "preserve_thinking" not in trace.values
+    assert any(d["key"] == "preserve_thinking" and d["reason"] == "unsupported_capability" for d in trace.dropped)

@@ -9,6 +9,7 @@
 {%- if enable_thinking and not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
     {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: off, low, medium, high, xhigh.') -}}
 {%- endif -%}
+{%- set preserve_thinking = true if (preserve_thinking is undefined or preserve_thinking is none) else (preserve_thinking is true) -%}
 
 {%- macro esc(value) -%}
     {{- value | string
@@ -57,11 +58,11 @@
         {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
     {%- elif role == 'assistant' -%}
         {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
-        {%- if reasoning -%}
+        {%- if reasoning and preserve_thinking -%}
             {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}
         {%- endif -%}
         {%- set body = render_content(message.get('content')) -%}
-        {%- if body or not reasoning -%}
+        {%- if body or not (reasoning and preserve_thinking) -%}
             {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}
         {%- endif -%}
     {%- endif -%}

@@ -1,7 +1,7 @@
 {#- Muse Glimmer 1.0 -- 01: Clean baseline + enable_thinking toggle over verbatim reasoning_strength.
     Drops tools/ATEM, Meta identity, and dates. Keeps "self" + "user" recipients, escaping,
-    and image/video markers. When thinking is off, omits Reasoning strength and recipient prose
-    and prefills <|start|>assistant to=user<|message|> for direct replies. -#}
+    image/video markers, and preserve_thinking (default true). When thinking is off, omits
+    Reasoning strength and recipient prose and prefills <|start|>assistant to=user<|message|> for direct replies. -#}
 {%- set add_generation_prompt = add_generation_prompt | default(false) -%}
 {%- set enable_thinking = enable_thinking | default(false) -%}
 {%- set reasoning_strength = reasoning_strength | default('high', true) -%}
@@ -14,6 +14,7 @@
 {%- else -%}
     {%- set strength = reasoning_strength | string -%}
 {%- endif -%}
+{%- set preserve_thinking = true if (preserve_thinking is undefined or preserve_thinking is none) else (preserve_thinking is true) -%}
 
 {%- macro esc(value) -%}
     {{- value | string
@@ -67,11 +68,11 @@
         {{- '<|start|>' ~ role ~ '<|message|>' ~ render_content(message.get('content')) ~ '<|eot|>' -}}
     {%- elif role == 'assistant' -%}
         {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
-        {%- if reasoning -%}
+        {%- if reasoning and preserve_thinking -%}
             {{- '<|start|>assistant to=self<|message|>' ~ esc(reasoning) ~ '<|eom|>' -}}
         {%- endif -%}
         {%- set body = render_content(message.get('content')) -%}
-        {%- if body or not reasoning -%}
+        {%- if body or not (reasoning and preserve_thinking) -%}
             {{- '<|start|>assistant to=user<|message|>' ~ body ~ '<|eot|>' -}}
         {%- endif -%}
     {%- endif -%}

@@ -221,6 +221,13 @@ def _has_depth(model_config) -> bool:
     return bool(controls and controls.get("depth"))
 
 
+def _has_preserve_thinking(model_config) -> bool:
+    from heylook_llm.providers.contract import thinking_controls
+
+    controls = thinking_controls(model_config)
+    return bool(controls and controls.get("preserve_thinking"))
+
+
 def gguf_thinking_capable(model_config) -> bool:
     """A gguf model thinks when its in-force template reads the thinking
     switch. `supports_thinking` (read from the EMBEDDED template at
@@ -293,6 +300,8 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         # depth, gpt-oss the reverse.
         if _has_depth(model_config):
             capabilities.append("reasoning_effort")
+        if _has_preserve_thinking(model_config):
+            capabilities.append("preserve_thinking")
 
         if getattr(config, "model_path", None) and template_supports_tools(
             str(config.model_path), tpl_source
@@ -328,6 +337,8 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
                 capabilities.append("system_media")
         if _has_depth(model_config):
             capabilities.append("reasoning_effort")
+        if _has_preserve_thinking(model_config):
+            capabilities.append("preserve_thinking")
         if projector and "audio" in modalities:
             # gguf only: MLX strips audio towers at load, so the mlx branch
             # above must never emit this cap even when the model declares

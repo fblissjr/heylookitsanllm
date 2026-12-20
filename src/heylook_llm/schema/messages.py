@@ -171,6 +171,11 @@ class MessageCreateRequest(BaseModel):
                     "A value the model does not offer is a 400. Absent = the "
                     "template's own default.",
     )
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description="Whether multi-turn chat templates replay prior assistant "
+                    "thinking/reasoning blocks. Absent = the model/template default.",
+    )
     thinking_loop_guard: Optional[ThinkingLoopGuard] = Field(
         default=None,
         description="Online repeating-loop breaker inside `<think>` blocks "
@@ -343,6 +348,10 @@ class CacheWarmRequest(BaseModel):
     reasoning_effort: Optional[ThinkingDepth] = Field(
         default=None,
         description="Thinking depth matching the subsequent `/v1/messages` request.",
+    )
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description="Prior-thinking replay flag matching the subsequent `/v1/messages` request.",
     )
     tools: Optional[List[ToolDefinition]] = Field(
         default=None,

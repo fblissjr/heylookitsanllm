@@ -116,8 +116,48 @@ class TestChatTemplateRoutes:
     def test_unknown_model_is_404_on_every_verb(self, client):
         missing = "/v1/admin/models/no-such-model/chat-template"
         assert client.get(missing).status_code == 404
+        assert client.post(f"{missing}/preview", json={}).status_code == 404
         assert client.put(missing, json={"template": OVERRIDE}).status_code == 404
         assert client.delete(missing).status_code == 404
+
+    def test_preview_route_renders_candidate_diff_and_invalid_jinja(self, client, model_dir):
+        preview_url = f"{URL}/preview"
+        # Default body previews the in-force vendor template (zero diff vs itself)
+        in_force = client.post(preview_url, json={})
+        assert in_force.status_code == 200, in_force.text
+        data = in_force.json()
+        assert data["error"] is None
+        assert data["baseline_source"] == "chat_template.jinja beside the .gguf"
+        assert data["delta_off_chars"] == 0
+        assert data["diff_off"] == ""
+
+        # Candidate draft previews without touching disk
+        cand = (
+            "{%- set preserve_thinking = false if (preserve_thinking is undefined or preserve_thinking is none) else preserve_thinking -%}"
+            "{%- if enable_thinking %}THINK {% endif -%}"
+            "{% for m in messages %}"
+            "{% if m.role == 'assistant' and m.reasoning_content and preserve_thinking %}[T:{{ m.reasoning_content }}]{% endif %}"
+            "{{ m.content }}{% endfor %}<end_of_turn>"
+        )
+        r = client.post(preview_url, json={"template": cand})
+        assert r.status_code == 200, r.text
+        cand_data = r.json()
+        assert cand_data["preserve_thinking_supported"] is True
+        assert cand_data["preserve_thinking_default"] is False
+        assert "drops old thinking" in cand_data["badges"]
+        assert cand_data["on"].startswith("THINK ")
+        assert not (model_dir / HEYLOOK_TEMPLATE_FILENAME).exists()
+
+        # Flipping preserve_thinking=true keeps the old thought live
+        r_on = client.post(preview_url, json={"template": cand, "preserve_thinking": True})
+        assert r_on.status_code == 200, r_on.text
+        assert "keeps old thinking" in r_on.json()["badges"]
+        assert "Anchor on sound and light" in r_on.json()["on"]
+
+        # Unparseable candidate reports `error` cleanly instead of 500
+        bad = client.post(preview_url, json={"template": "{% for m in messages %}"})
+        assert bad.status_code == 200, bad.text
+        assert bad.json()["error"] and "jinja" in bad.json()["error"].lower()
 
 
 def test_a_read_only_instance_refuses_the_write_with_409(client, model_dir, monkeypatch):

@@ -966,6 +966,275 @@ def template_handles_media(text: str) -> bool:
     )
 
 
+_PREVIEW_THOUGHT = "Anchor on sound and light before introducing a character."
+_PREVIEW_SAMPLE = (
+    {"role": "system", "content": "You write sharp, vivid scenes."},
+    {"role": "user", "content": "Give me a two-line opening in a rain-soaked train station."},
+    {
+        "role": "assistant",
+        "reasoning_content": _PREVIEW_THOUGHT,
+        "content": "Sodium lamps bled across the wet slate while the midnight express exhaled steam.",
+    },
+    {"role": "user", "content": "Now introduce the stationmaster."},
+)
+_PREVIEW_NO_SYSTEM_SAMPLE = ({"role": "user", "content": "HELLO-SENTINEL"},)
+_PREVIEW_DIFF_MAX_LINES = 120
+
+
+@lru_cache(maxsize=8)
+def _load_fast_tokenizer(tokenizer_json_path: str, mtime_ns: int):
+    del mtime_ns  # cache-busting key only
+    try:
+        from tokenizers import Tokenizer
+
+        return Tokenizer.from_file(tokenizer_json_path)
+    except Exception:
+        return None
+
+
+def _count_tokens(model_path: str, text: Optional[str]) -> Optional[int]:
+    if not model_path or text is None:
+        return None
+    directory = model_directory(model_path)
+    if directory is None:
+        return None
+    tok_path = directory / "tokenizer.json"
+    if not tok_path.is_file():
+        return None
+    try:
+        mtime_ns = tok_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    tok = _load_fast_tokenizer(str(tok_path), mtime_ns)
+    if tok is None:
+        return None
+    try:
+        return len(tok.encode(text, add_special_tokens=False).ids)
+    except Exception:
+        return None
+
+
+def _render_preview_variant(template, messages, *, enable_thinking: bool, preserve_thinking: Optional[bool]):
+    kw = {
+        "messages": [dict(m) for m in messages],
+        "add_generation_prompt": True,
+        "bos_token": "",
+        "eos_token": "",
+        "enable_thinking": enable_thinking,
+    }
+    if preserve_thinking is not None:
+        kw["preserve_thinking"] = bool(preserve_thinking)
+    return template.render(**kw)
+
+
+def _preview_diff(base_text: Optional[str], cand_text: Optional[str], *, label: str) -> Optional[str]:
+    if base_text is None or cand_text is None:
+        return None
+    if base_text == cand_text:
+        return ""
+    import difflib
+
+    lines = list(difflib.unified_diff(
+        base_text.splitlines(),
+        cand_text.splitlines(),
+        fromfile=f"vendor ({label})",
+        tofile=f"draft ({label})",
+        lineterm="",
+    ))
+    if len(lines) > _PREVIEW_DIFF_MAX_LINES:
+        omitted = len(lines) - _PREVIEW_DIFF_MAX_LINES
+        lines = [*lines[:_PREVIEW_DIFF_MAX_LINES], f"... ({omitted} more diff lines truncated)"]
+    return "\n".join(lines)
+
+
+def _preview_badges(
+    body: str,
+    *,
+    provider: str,
+    controls: Optional[dict],
+    off_text: Optional[str],
+    on_text: Optional[str],
+    bare_on_text: Optional[str],
+) -> list[str]:
+    badges: list[str] = []
+    if controls:
+        if controls.get("switch"):
+            badges.append("supports Off")
+        else:
+            badges.append("no Off toggle")
+        depth = controls.get("depth")
+        if depth:
+            var = depth["variable"]
+            if depth.get("unknown") == "verbatim":
+                badges.append(f"verbatim {var}")
+            else:
+                vals = depth.get("values") or []
+                if vals:
+                    shown = ", ".join(vals) if len(vals) <= 6 else f"{', '.join(vals[:5])}, ..."
+                    suffix = f" ({shown})"
+                else:
+                    suffix = ""
+                badges.append(f"depth: {var}{suffix}")
+        pt = controls.get("preserve_thinking")
+        if pt:
+            d = pt.get("default")
+            d_label = "on" if d is True else ("off" if d is False else "auto")
+            scope = " (tool turns)" if pt.get("scope") == "tool_calls" else ""
+            badges.append(f"keep-thinking default: {d_label}{scope}")
+    sample_text = on_text if on_text is not None else off_text
+    if sample_text is not None:
+        badges.append("keeps old thinking" if _PREVIEW_THOUGHT in sample_text else "drops old thinking")
+    if off_text is not None:
+        tail = off_text.rstrip()
+        if (
+            tail.endswith("to=user<|message|>")
+            or tail.endswith("<think>\n\n</think>")
+            or tail.endswith("<|channel>thought\n<channel|>")
+        ):
+            badges.append("prefills reply opener")
+    if bare_on_text is not None:
+        # Compare length beyond the user sentinel + typical role markers to catch default personas.
+        lower = bare_on_text.lower()
+        if "you are " in lower or "trained by " in lower or "helpful assistant" in lower:
+            badges.append("injects default persona")
+        elif "reasoning strength:" in lower or "reasoning effort:" in lower:
+            badges.append("no persona (adds strength)")
+        else:
+            badges.append("no default persona")
+    if template_supports_system_media(body):
+        badges.append("system media")
+    stable, _why = prefix_stability(body)
+    if stable is False:
+        badges.append("breaks prefix cache")
+    if provider == "gguf":
+        gaps = llama_engine_gaps(body)
+        if gaps:
+            badges.append(f"{len(gaps)} llama.cpp gap{'s' if len(gaps) != 1 else ''}")
+    return badges
+
+
+def preview_template(
+    body: Optional[str],
+    *,
+    baseline: Optional[str] = None,
+    baseline_source: Optional[str] = None,
+    model_path: str = "",
+    provider: str = "mlx",
+    preserve_thinking: Optional[bool] = None,
+) -> dict:
+    """CPU-render a sample conversation in the engine-mirroring Jinja environment.
+
+    Never raises on invalid templates: returns ``error`` / ``off_error`` / ``on_error``
+    so the UI can preview broken drafts cleanly while keeping Save disabled or warning.
+    """
+    if not body:
+        return {"error": "No template body to preview.", "badges": []}
+    env = _engine_environment()
+    if env is None:
+        return {"error": "jinja2 is unavailable; cannot render preview.", "badges": []}
+    try:
+        template = env.from_string(body)
+    except Exception as exc:
+        return {
+            "error": f"Template does not parse as jinja: {type(exc).__name__}: {exc}",
+            "badges": [],
+        }
+
+    from .thinking_controls import detect
+
+    controls = detect(body)
+    pt_info = controls.get("preserve_thinking") if controls else None
+
+    off_text = on_text = bare_on_text = None
+    off_err = on_err = None
+    try:
+        off_text = _render_preview_variant(
+            template, _PREVIEW_SAMPLE, enable_thinking=False, preserve_thinking=preserve_thinking
+        )
+    except Exception as exc:
+        off_err = f"{type(exc).__name__}: {exc}"
+    try:
+        on_text = _render_preview_variant(
+            template, _PREVIEW_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+        )
+    except Exception as exc:
+        on_err = f"{type(exc).__name__}: {exc}"
+    try:
+        bare_on_text = _render_preview_variant(
+            template, _PREVIEW_NO_SYSTEM_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+        )
+    except Exception:
+        bare_on_text = None
+
+    off_chars = len(off_text) if off_text is not None else None
+    on_chars = len(on_text) if on_text is not None else None
+    off_tokens = _count_tokens(model_path, off_text)
+    on_tokens = _count_tokens(model_path, on_text)
+
+    base_off = base_on = None
+    diff_off = diff_on = None
+    delta_off_chars = delta_on_chars = None
+    delta_off_tokens = delta_on_tokens = None
+    if baseline:
+        try:
+            base_tpl = env.from_string(baseline)
+            try:
+                base_off = _render_preview_variant(
+                    base_tpl, _PREVIEW_SAMPLE, enable_thinking=False, preserve_thinking=preserve_thinking
+                )
+            except Exception:
+                base_off = None
+            try:
+                base_on = _render_preview_variant(
+                    base_tpl, _PREVIEW_SAMPLE, enable_thinking=True, preserve_thinking=preserve_thinking
+                )
+            except Exception:
+                base_on = None
+        except Exception:
+            base_off = base_on = None
+        if base_off is not None and off_text is not None:
+            delta_off_chars = off_chars - len(base_off)
+            base_off_tok = _count_tokens(model_path, base_off)
+            if off_tokens is not None and base_off_tok is not None:
+                delta_off_tokens = off_tokens - base_off_tok
+            diff_off = _preview_diff(base_off, off_text, label="thinking off")
+        if base_on is not None and on_text is not None:
+            delta_on_chars = on_chars - len(base_on)
+            base_on_tok = _count_tokens(model_path, base_on)
+            if on_tokens is not None and base_on_tok is not None:
+                delta_on_tokens = on_tokens - base_on_tok
+            diff_on = _preview_diff(base_on, on_text, label="thinking on")
+
+    return {
+        "off": off_text,
+        "on": on_text,
+        "off_chars": off_chars,
+        "on_chars": on_chars,
+        "off_tokens": off_tokens,
+        "on_tokens": on_tokens,
+        "baseline_source": baseline_source if baseline else None,
+        "delta_off_chars": delta_off_chars,
+        "delta_on_chars": delta_on_chars,
+        "delta_off_tokens": delta_off_tokens,
+        "delta_on_tokens": delta_on_tokens,
+        "diff_off": diff_off,
+        "diff_on": diff_on,
+        "badges": _preview_badges(
+            body,
+            provider=provider,
+            controls=controls,
+            off_text=off_text,
+            on_text=on_text,
+            bare_on_text=bare_on_text,
+        ),
+        "preserve_thinking_supported": bool(pt_info),
+        "preserve_thinking_default": pt_info.get("default") if pt_info else None,
+        "off_error": off_err,
+        "on_error": on_err,
+        "error": None,
+    }
+
+
 def _read(path: Path) -> Optional[str]:
     try:
         return path.read_text(encoding="utf-8", errors="replace")

@@ -15,10 +15,10 @@ uv run python scripts/chat_templates.py install <model-dir> <family>/<variant>
 
 | Variant | What it changes |
 | :--- | :--- |
-| `01-clean-toggle.jinja` | Clean baseline: no identity/dates/tools/commentary, real Off + to=user prefill, keeps reasoning history. |
-| `02-verbatim-strength.jinja` | Free-text strength box: accepts low/medium/high/xhigh or any raw number (0, 2, 12, 48, 512). |
+| `01-clean-toggle.jinja` | Clean baseline: no identity/dates/tools/commentary, real Off + to=user prefill, preserve_thinking=true. |
+| `02-verbatim-strength.jinja` | Free-text strength box: accepts low/medium/high/xhigh or any raw number (0, 2, 12, 48, 512), preserve_thinking=true. |
 | `03-simulator-frame.jinja` | Same as 01, with "You are a simulator." ahead of your system prompt. |
-| `04-pure-diegetic.jinja` | Same as 01, but drops prior to=self reasoning traces (prose-only history; cache miss after thinking). |
+| `04-pure-diegetic.jinja` | Same as 01, defaulting preserve_thinking=false (prose-only history; cache miss after thinking). |
 | `05-bare-minimal.jinja` | Zero default persona and zero recipient prose; system prompt owns 100% of slot (+ strength when on). |
 | `06-direct-prefill.jinja` | Always-direct prose: no thinking controls, no reasoning history, always prefills to=user<|message|>. |
 | `07-meta-lite.jinja` | A/B control: keeps Meta identity + recipient phrasing (no commentary/tools/dates), adds Off toggle. |
@@ -27,8 +27,8 @@ uv run python scripts/chat_templates.py install <model-dir> <family>/<variant>
 
 | Variant | What it changes |
 | :--- | :--- |
-| `01-clean-toggle.jinja` | Clean baseline: no identity/dates/tools, Off toggle + verbatim reasoning_strength when on. |
-| `02-pure-diegetic.jinja` | Same as 01, dropping prior to=self reasoning traces (prose-only multi-turn history). |
+| `01-clean-toggle.jinja` | Clean baseline: no identity/dates/tools, Off toggle + verbatim reasoning_strength, preserve_thinking=true. |
+| `02-pure-diegetic.jinja` | Same as 01, defaulting preserve_thinking=false (prose-only multi-turn history). |
 | `03-direct-prefill.jinja` | Always-direct prose: no thinking controls, no reasoning history, always prefills to=user<|message|>. |
 
 ## `gemma4` -- Gemma 4 (26B-A4B MoE & 31B Dense)

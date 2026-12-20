@@ -275,6 +275,7 @@ def prepare_vlm_inputs_parallel(
     vlm_apply_chat_template_fn,
     enable_thinking=None,
     depth=None,
+    preserve_thinking=None,
     template_info=None,
     continue_final_message: bool = False,
     tools=None,
@@ -1056,6 +1057,7 @@ def _apply_chat_template(
     *,
     enable_thinking: Any,
     depth: Any,
+    preserve_thinking: Any = None,
     continuing: bool,
     model_id: Any = None,
     tools: Any = None,
@@ -1078,6 +1080,8 @@ def _apply_chat_template(
     )
     if depth:
         template_kwargs.update(depth)
+    if preserve_thinking is not None:
+        template_kwargs["preserve_thinking"] = bool(preserve_thinking)
 
     try:
         try:
@@ -1115,6 +1119,7 @@ def vlm_apply_chat_template(
     num_images: Any = None,
     enable_thinking: Any = None,
     depth: Any = None,
+    preserve_thinking: Any = None,
     continue_final_message: bool = False,
     model_id: Any = None,
     tools: Any = None,
@@ -1182,6 +1187,7 @@ def vlm_apply_chat_template(
             msgs,
             enable_thinking=enable_thinking,
             depth=depth,
+            preserve_thinking=preserve_thinking,
             continuing=continue_final_message,
             model_id=model_id,
             tools=tools,

@@ -184,7 +184,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
 - Body: `{model?, messages:[{role:"user"|"assistant", content}], system?,
   max_tokens?, temperature?, top_p?, top_k?, min_p?, repetition_penalty?,
   repetition_context_size?, presence_penalty?, loop_contrast?, layer_contrast?, seed?, thinking?,
-  thinking_loop_guard?, reasoning_effort?, stream?}`. `seed` is an integer `0..4294967294` (`config.SEED_MAX`; llama-server reserves `4294967295` for a random seed, so a seed means the same on both engines); outside it is `422`. `system` is TOP-LEVEL (no system role in the array) and accepts either a plain string or an ordered list of `{type:"text", text}` and `{type:"image", source:{...}}` blocks (`v2.0.347`, preserving exact interleaved text/image order). `system` image blocks require the `"system_media"` capability (`engine.vision.supports_system_media == true`, runtime-probed from the active chat template on both MLX and GGUF); sending system images to a model whose template does not render structured system media is a loud **400** before streaming. User messages also accept `video` content blocks (`v2.0.349`, gated on the `"video"` capability / `engine.vision.supports_video == true` on video-capable MLX VLMs): `{type:"video", source:{type:"frames", frames:[{media_type:"image/...", data:"<b64>"} | {url:"..."}], fps?:2.0}}` (zero-MP4 frame bursts, 1..64 frames, aligned cleanly to `temporal_patch_size`), `{type:"video", source:{type:"base64", media_type:"video/...", data:"<b64>", fps?}}`, or `{type:"video", source:{type:"url", url:"https://...", media_type?, fps?}}` (SSRF-validated, bounded to 64 MiB). Non-user video turns, unsupported MLX models, and GGUF models fail loudly with HTTP **400**. `thinking`
+  thinking_loop_guard?, reasoning_effort?, preserve_thinking?, stream?}`. `seed` is an integer `0..4294967294` (`config.SEED_MAX`; llama-server reserves `4294967295` for a random seed, so a seed means the same on both engines); outside it is `422`. `system` is TOP-LEVEL (no system role in the array) and accepts either a plain string or an ordered list of `{type:"text", text}` and `{type:"image", source:{...}}` blocks (`v2.0.347`, preserving exact interleaved text/image order). `system` image blocks require the `"system_media"` capability (`engine.vision.supports_system_media == true`, runtime-probed from the active chat template on both MLX and GGUF); sending system images to a model whose template does not render structured system media is a loud **400** before streaming. User messages also accept `video` content blocks (`v2.0.349`, gated on the `"video"` capability / `engine.vision.supports_video == true` on video-capable MLX VLMs): `{type:"video", source:{type:"frames", frames:[{media_type:"image/...", data:"<b64>"} | {url:"..."}], fps?:2.0}}` (zero-MP4 frame bursts, 1..64 frames, aligned cleanly to `temporal_patch_size`), `{type:"video", source:{type:"base64", media_type:"video/...", data:"<b64>", fps?}}`, or `{type:"video", source:{type:"url", url:"https://...", media_type?, fps?}}` (SSRF-validated, bounded to 64 MiB). Non-user video turns, unsupported MLX models, and GGUF models fail loudly with HTTP **400**. `thinking`
   is the Messages spelling of `enable_thinking` (same tri-state — v3 derives
   the rename in `messagesParams()`, settings.js, never a second bag). It also
   takes Anthropic's object form `{type?: "enabled"|"disabled", budget_tokens?}`
@@ -268,7 +268,7 @@ Phase 3b; chat uses its conversation-scoped sibling below; the OpenAI-compatible
   metadata PUTs. Clients may skip re-fetching the body when it is unchanged
   (v3's resume sync does, v1.79.3).
 - **Prefill-only cache warm (`POST /v1/cache/warm`, added v2.0.347):**
-  `{model, system?, messages?:[], tools?, tool_choice?, thinking?, reasoning_effort?, open_final_user_turn?:false}` -> `{status:"warmed"|"aborted", model, prompt_tokens, cached_tokens, processed_tokens, outcome, open_final_user_turn, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on unsupported GGUF open-turn/empty-message shapes.
+  `{model, system?, messages?:[], tools?, tool_choice?, thinking?, reasoning_effort?, preserve_thinking?, open_final_user_turn?:false}` -> `{status:"warmed"|"aborted", model, prompt_tokens, cached_tokens, processed_tokens, outcome, open_final_user_turn, vision_cached_images?, vision_total_images?, elapsed_ms, request_id}`. Prefills the prefix without emitting tokens (`max_tokens: 0`) and stores the KV/recurrent checkpoint for immediate reuse on the next `/v1/messages` turn. Supports both system-only warm (`messages: []`, `open_final_user_turn: false`) and open trailing user-turn warm (`open_final_user_turn: true`, with `messages[-1].role == "user"` e.g. a pending webcam image before speech transcription finishes, snapshotting right before `<|im_end|>` so the live `/v1/messages` turn appends text as a pure suffix restore). Honors `X-Request-ID` and `DELETE /v1/requests/{id}` cancellation, returns immediately on exact cache hits (`PrefixCacheStore.has_exact`), and returns HTTP `400` on unsupported GGUF open-turn/empty-message shapes.
 - `POST /` (201) `{title,model_id?,system_prompt?,system_media?,params?,applied_preset_id?,applied_preset_ids?}` → full conv incl `messages:[]`, `system_media:[]`, `applied_preset_id`, and `applied_preset_ids:[]`.
   `applied_preset_id` (added v1.59.0) / `applied_preset_ids` (added v2.0.433) at create is the new-document preset
   inheritance: the document explicitly STARTS as that preset stack, which counts as
@@ -828,6 +828,21 @@ breaks every request to that model at its next load. Both engines bind the templ
 LOAD, so a successful write still needs a reload; that is what `stale` says.
 Harnesses: this writes a real file into the model directory, so an E2E check must point
 the model at a temp dir or intercept the PUT.
+
+`POST .../chat-template/preview` (v2.0.541) body `{template?:str, preserve_thinking?:bool}` →
+`{off, on, off_chars, on_chars, off_tokens, on_tokens, baseline_source, delta_off_chars,
+delta_on_chars, delta_off_tokens, delta_on_tokens, diff_off, diff_on, badges,
+preserve_thinking_supported, preserve_thinking_default, off_error, on_error, error}`.
+CPU-renders a fixed multi-turn sample conversation inside the engine-mirroring Jinja
+environment without modifying disk or loading a model; diffs and char/token deltas compare
+against the model's shipped vendor/embedded template when present (fast pure-Rust
+`tokenizers.Tokenizer.from_file` token counts when `tokenizer.json` exists). Unparseable
+templates return HTTP `200` with `error` set.
+
+`preserve_thinking` (v2.0.541) is detected by rendering (`engine.thinking.preserve_thinking:
+{variable, default, scope}` where `scope` is `"all"` or `"tool_calls"`, or `null`). Models
+whose in-force template honors it advertise the `"preserve_thinking"` capability; when unset
+in both request and model config, nothing is sent so the template's own default stands.
 
 **Prefix snapshots (MLX, v2.0.295).** `POST /v1/admin/models/{id}/prefix-snapshot` body
 `{filename?: "prefix_snapshot.safetensors", pin?: true}` →

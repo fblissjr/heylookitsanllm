@@ -24,6 +24,9 @@ export const PARAM_META = {
   // off the model row (`engine.thinking.depth`), in the template's spelling.
   reasoning_effort:        { label: 'Thinking depth', type: 'depth', section: 'thinking', requiresCap: 'reasoning_effort',
                              foldedInto: 'enable_thinking' },
+  preserve_thinking:       { label: 'Keep prior thinking', type: 'tristate', section: 'thinking',
+                             requiresCap: 'preserve_thinking',
+                             note: 'Replays earlier turns\' reasoning blocks in multi-turn prompts (auto follows the template).' },
   // Hard cap on thinking tokens (plan W7), enforced by the engine (0 = uncap).
   thinking_budget_tokens:  { label: 'Thinking token cap', type: 'number', min: 0, max: 65536, step: 1, section: 'thinking',
                              requiresCap: 'thinking_budget', sub: true, blank: 'no cap' },
@@ -94,7 +97,7 @@ function valid(key, v) {
   const meta = PARAM_META[key];
   if (!meta) return false;
   if (meta.type === 'number') return typeof v === 'number' && Number.isFinite(v);
-  if (meta.type === 'thinking') return v === true || v === false;
+  if (meta.type === 'thinking' || meta.type === 'tristate') return v === true || v === false;
   if (meta.type === 'select') return meta.options.includes(v);
   if (meta.type === 'depth') return typeof v === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(v);
   if (meta.type === 'checkbox') return typeof v === 'boolean';

@@ -180,3 +180,49 @@ def test_template_sources_discover_local_and_bundled_variants(tmp_path):
         rows_other = template_sources("x", "mlx", {"model_path": str(tmp_path)}, vendor)
         assert not any(r["provenance"] == "bundled variant" for r in rows_other)
 
+
+def test_preview_template_renders_off_on_diff_badges_and_errors():
+    """`preview_template` renders off/on samples inside the engine-mirroring
+    Jinja env, honors `preserve_thinking`, diffs against baseline, derives
+    concise badges, and reports broken Jinja via `error` without raising."""
+    from heylook_llm.chat_template_files import preview_template
+
+    vendor = (
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' and m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif -%}"
+        "<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt %}<|start|>assistant{% endif -%}"
+    )
+    cand = (
+        "{%- set enable_thinking = enable_thinking | default(false) -%}"
+        "{%- set preserve_thinking = true if (preserve_thinking is undefined or preserve_thinking is none) else preserve_thinking -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' and m.reasoning_content and preserve_thinking %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif -%}"
+        "<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt %}{{ '<|start|>assistant' if enable_thinking else '<|start|>assistant to=user<|message|>' }}{% endif -%}"
+    )
+
+    res = preview_template(cand, baseline=vendor, baseline_source="chat_template.jinja")
+    assert res["error"] is None
+    assert res["preserve_thinking_supported"] is True
+    assert res["preserve_thinking_default"] is True
+    assert res["off"].endswith("to=user<|message|>")
+    assert res["on"].endswith("<|start|>assistant")
+    assert "Anchor on sound and light" in res["on"]
+    assert res["delta_off_chars"] > 0
+    assert "--- vendor (thinking off)" in res["diff_off"]
+    assert "supports Off" in res["badges"]
+    assert "keeps old thinking" in res["badges"]
+    assert "prefills reply opener" in res["badges"]
+    assert "no default persona" in res["badges"]
+
+    dropped = preview_template(cand, baseline=vendor, baseline_source="chat_template.jinja", preserve_thinking=False)
+    assert "Anchor on sound and light" not in dropped["on"]
+    assert "drops old thinking" in dropped["badges"]
+
+    broken = preview_template("{% for m in messages %}{{ m.content }}")
+    assert broken["error"] and "jinja" in broken["error"].lower()
+    assert broken.get("off") is None and broken.get("on") is None
+

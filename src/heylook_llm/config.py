@@ -149,6 +149,12 @@ class ChatRequest(BaseModel):
                     "own default.",
         json_schema_extra={"sampler": {"capability": "reasoning_effort", "providers": None, "wire_target": "reasoning_effort", "depends_on": None}},
     )
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description="Whether multi-turn chat templates replay prior assistant "
+                    "thinking/reasoning blocks. Absent = the template's own default.",
+        json_schema_extra={"sampler": {"capability": "preserve_thinking", "providers": None, "wire_target": "preserve_thinking", "depends_on": None}},
+    )
 
     # A hard cap on thinking tokens (plan W7). Enforced by the ENGINE, not by
     # the template: llama-server's per-request `reasoning_budget_tokens`, and
@@ -713,6 +719,14 @@ class MLXModelConfig(BaseModel):
             "variable name whenever set -- gpt-oss/harmony reads depth with "
             "no enable_thinking at all. A value the template does not offer "
             "is not sent (logged). Unset = the template's own default."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Per-model default for whether multi-turn prompts replay prior "
+            "assistant thinking/reasoning blocks. Sent as chat_template_kwargs "
+            "preserve_thinking when supported by the in-force template. "
+            "Unset = the template's own default."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
     thinking_budget_tokens: Optional[int] = Field(
         default=None, ge=1,
@@ -1657,6 +1671,15 @@ class GGUFModelConfig(BaseModel):
             "template does not offer is not sent (logged), so it can never "
             "become llama-server's 500. Unset = the template's own default."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Per-model default for whether multi-turn prompts replay prior "
+            "assistant thinking/reasoning blocks, mirroring the MLX field of "
+            "the same name. Sent as chat_template_kwargs.preserve_thinking "
+            "when supported by the in-force template. Unset = the template's "
+            "own default."),
+        json_schema_extra={"effect": EFFECT_PER_REQUEST})
     thinking_budget_tokens: Optional[int] = Field(
         default=None, ge=1,
         description=(
@@ -2320,6 +2343,39 @@ class ChatTemplateUpdateRequest(BaseModel):
     """Write a model's chat-template override."""
     template: str = Field(
         description="The jinja body. Validated before anything touches disk.")
+
+
+class ChatTemplatePreviewRequest(BaseModel):
+    """CPU-render a sample conversation through a candidate or in-force template."""
+    template: Optional[str] = Field(
+        default=None,
+        description="Candidate jinja body to preview. Omit to preview the in-force template.")
+    preserve_thinking: Optional[bool] = Field(
+        default=None,
+        description="Optional preserve_thinking override for the sample preview.")
+
+
+class ChatTemplatePreviewResponse(BaseModel):
+    """Rendered sample prompt (thinking off/on), token/char deltas, diff vs vendor, and badges."""
+    off: Optional[str] = None
+    on: Optional[str] = None
+    off_chars: Optional[int] = None
+    on_chars: Optional[int] = None
+    off_tokens: Optional[int] = None
+    on_tokens: Optional[int] = None
+    baseline_source: Optional[str] = None
+    delta_off_chars: Optional[int] = None
+    delta_on_chars: Optional[int] = None
+    delta_off_tokens: Optional[int] = None
+    delta_on_tokens: Optional[int] = None
+    diff_off: Optional[str] = None
+    diff_on: Optional[str] = None
+    badges: List[str] = Field(default_factory=list)
+    preserve_thinking_supported: bool = False
+    preserve_thinking_default: Optional[bool] = None
+    off_error: Optional[str] = None
+    on_error: Optional[str] = None
+    error: Optional[str] = None
 
 
 class PrefixSnapshotExportRequest(BaseModel):

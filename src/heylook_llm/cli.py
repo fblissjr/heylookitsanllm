@@ -232,7 +232,7 @@ class _SQLitePresetStore:
             new_params = updated.get("params") or {}
             thinking_changed = any(
                 prev_params.get(k) != new_params.get(k)
-                for k in ("enable_thinking", "reasoning_effort")
+                for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
             )
             if (
                 prev is None

@@ -325,6 +325,12 @@ function thinkingParts(thinking) {
   } else {
     parts.push('no depth control');
   }
+  const pt = thinking.preserve_thinking;
+  if (pt) {
+    const dLabel = pt.default === true ? 'on' : (pt.default === false ? 'off' : 'auto');
+    const scope = pt.scope === 'tool_calls' ? ', tool turns only' : '';
+    parts.push(`keep prior thinking (default ${dLabel}${scope})`);
+  }
   return parts;
 }
 
@@ -360,12 +366,51 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
   const saveBtn = createEl('button', { class: 'btn btn--sm', disabled: true }, ['Save template']);
   const revertBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Revert to model default']);
   const actions = createEl('div', { class: 'cfg-actions' }, [saveBtn, revertBtn]);
+  // Rendered sample preview (CPU-rendered server-side in the engine-mirroring
+  // Jinja env so the browser never reimplements Jinja).
+  const previewTitleEl = createEl('span', { class: 'cfg-tmpl__preview-title muted small' },
+    ['Sample preview']);
+  const previewBackBtn = createEl('button', {
+    class: 'btn btn--sm btn--ghost', type: 'button', hidden: true,
+  }, ['Back to editor']);
+  const previewOffBtn = createEl('button', {
+    class: 'btn btn--sm btn--ghost', type: 'button', 'aria-pressed': 'true',
+  }, ['Off']);
+  const previewOnBtn = createEl('button', {
+    class: 'btn btn--sm btn--ghost', type: 'button', 'aria-pressed': 'false',
+  }, ['On']);
+  const previewDiffBtn = createEl('button', {
+    class: 'btn btn--sm btn--ghost', type: 'button', 'aria-pressed': 'false',
+  }, ['Diff vs vendor']);
+  const previewPreserveSel = createEl('select', {
+    class: 'input cfg-tmpl__preview-preserve',
+    'aria-label': 'Preview preserve_thinking setting',
+    hidden: true,
+  }, [
+    createEl('option', { value: '' }, ['Keep thinking: auto']),
+    createEl('option', { value: 'true' }, ['Keep thinking: on']),
+    createEl('option', { value: 'false' }, ['Keep thinking: off']),
+  ]);
+  const previewMetaEl = createEl('div', { class: 'cfg-tmpl__preview-meta muted small' });
+  const previewBadgesEl = createEl('div', { class: 'cfg-tmpl__badges' });
+  const previewPreEl = createEl('pre', { class: 'cfg-tmpl__preview-pre' });
+  const previewBox = createEl('div', { class: 'cfg-tmpl__preview' }, [
+    createEl('div', { class: 'cfg-tmpl__preview-head' }, [
+      previewTitleEl,
+      previewBackBtn,
+      createEl('div', { class: 'cfg-tmpl__preview-tabs' }, [previewOffBtn, previewOnBtn, previewDiffBtn]),
+      previewPreserveSel,
+    ]),
+    previewBadgesEl,
+    previewMetaEl,
+    previewPreEl,
+  ]);
   // Plan W2 + W3: what the in-force template offers for thinking, and every
   // copy of the template present, with where it came from. Filled by render().
   const thinkingEl = createEl('div', { class: 'cfg-tmpl__thinking muted small' });
   const sourcesEl = createEl('ul', { class: 'cfg-tmpl__sources' });
   const body = createEl('div', { class: 'cfg-tmpl__inner' },
-    [originEl, thinkingEl, sourcesEl, label, area, actions, statusEl]);
+    [originEl, thinkingEl, sourcesEl, label, area, actions, statusEl, previewBox]);
 
   const el = createEl('details', { class: 'cfg-section cfg-tmpl' }, [
     createEl('summary', { class: 'cfg-section__title' }, ['Chat template']),
@@ -375,6 +420,135 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
   let loaded = false;
   let serverText = '';
   let busy = false;
+  let previewMode = 'off';
+  let previewData = null;
+  let previewTarget = null; // null = editor draft; else { label, template }
+  let previewTimer = null;
+  let previewCtl = null;
+  let previewSeq = 0;
+
+  const fmtDelta = (n, unit) => {
+    if (n == null) return null;
+    if (n === 0) return `±0 ${unit}`;
+    return `${n > 0 ? '+' : ''}${n} ${unit}`;
+  };
+
+  const paintPreview = () => {
+    previewOffBtn.setAttribute('aria-pressed', previewMode === 'off' ? 'true' : 'false');
+    previewOnBtn.setAttribute('aria-pressed', previewMode === 'on' ? 'true' : 'false');
+    previewDiffBtn.setAttribute('aria-pressed', previewMode === 'diff' ? 'true' : 'false');
+    previewBackBtn.hidden = !previewTarget;
+    previewTitleEl.textContent = previewTarget
+      ? `Previewing: ${previewTarget.label}`
+      : 'Sample preview (editor)';
+    if (!previewData) {
+      previewBadgesEl.replaceChildren();
+      previewMetaEl.textContent = 'Preview not loaded yet.';
+      previewPreEl.textContent = '';
+      previewPreserveSel.hidden = true;
+      return;
+    }
+    if (previewData.error) {
+      previewBadgesEl.replaceChildren();
+      previewMetaEl.textContent = previewData.error;
+      previewPreEl.textContent = '';
+      previewPreserveSel.hidden = true;
+      return;
+    }
+    previewPreserveSel.hidden = !previewData.preserve_thinking_supported;
+    const autoOpt = previewPreserveSel.querySelector('option[value=""]');
+    if (autoOpt) {
+      const def = previewData.preserve_thinking_default;
+      autoOpt.textContent = def === true
+        ? 'Keep thinking: auto (on)'
+        : (def === false ? 'Keep thinking: auto (off)' : 'Keep thinking: auto');
+    }
+    previewBadgesEl.replaceChildren(...(previewData.badges ?? []).map((b) =>
+      createEl('span', { class: 'cfg-tmpl__badge' }, [b])));
+    if (previewMode === 'diff') {
+      const parts = [];
+      if (previewData.baseline_source) parts.push(`vs ${previewData.baseline_source}`);
+      const dOffTok = fmtDelta(previewData.delta_off_tokens, 'tok off');
+      const dOnTok = fmtDelta(previewData.delta_on_tokens, 'tok on');
+      if (dOffTok) parts.push(dOffTok);
+      if (dOnTok) parts.push(dOnTok);
+      if (!dOffTok && !dOnTok) {
+        const dOffCh = fmtDelta(previewData.delta_off_chars, 'ch off');
+        const dOnCh = fmtDelta(previewData.delta_on_chars, 'ch on');
+        if (dOffCh) parts.push(dOffCh);
+        if (dOnCh) parts.push(dOnCh);
+      }
+      previewMetaEl.textContent = parts.join(' · ') || 'No vendor baseline to diff against.';
+      if (!previewData.baseline_source) {
+        previewPreEl.textContent = 'No shipped vendor/embedded template found for diff.';
+      } else {
+        const diffOff = previewData.diff_off;
+        const diffOn = previewData.diff_on;
+        const chunks = [];
+        if (diffOff) chunks.push(diffOff);
+        if (diffOn) chunks.push(diffOn);
+        previewPreEl.textContent = chunks.length
+          ? chunks.join('\n\n')
+          : 'Identical to vendor template on this sample.';
+      }
+      return;
+    }
+    const isOn = previewMode === 'on';
+    const text = isOn ? previewData.on : previewData.off;
+    const err = isOn ? previewData.on_error : previewData.off_error;
+    const chars = isOn ? previewData.on_chars : previewData.off_chars;
+    const toks = isOn ? previewData.on_tokens : previewData.off_tokens;
+    const dChars = isOn ? previewData.delta_on_chars : previewData.delta_off_chars;
+    const dToks = isOn ? previewData.delta_on_tokens : previewData.delta_off_tokens;
+    const stats = [];
+    if (toks != null) stats.push(`${toks} tok`);
+    if (chars != null) stats.push(`${chars} chars`);
+    const delta = dToks != null ? fmtDelta(dToks, 'tok vs vendor') : fmtDelta(dChars, 'chars vs vendor');
+    if (delta) stats.push(delta);
+    previewMetaEl.textContent = err ? `Render error: ${err}` : stats.join(' · ');
+    previewPreEl.textContent = err ? '' : (text ?? '');
+  };
+
+  async function refreshPreview() {
+    clearTimeout(previewTimer);
+    previewTimer = null;
+    if (previewCtl) {
+      previewCtl.abort();
+      previewCtl = null;
+    }
+    const candidate = previewTarget ? previewTarget.template : area.value;
+    if (!candidate || !candidate.trim()) {
+      previewData = null;
+      paintPreview();
+      return;
+    }
+    const mySeq = ++previewSeq;
+    const ctl = new AbortController();
+    previewCtl = ctl;
+    const pv = previewPreserveSel.value;
+    const payload = { template: candidate };
+    if (pv === 'true') payload.preserve_thinking = true;
+    else if (pv === 'false') payload.preserve_thinking = false;
+    previewMetaEl.textContent = 'Rendering sample…';
+    try {
+      const data = await api.adminPreviewChatTemplate(model.id, payload, { signal: ctl.signal });
+      if (mySeq !== previewSeq) return;
+      previewData = data;
+      paintPreview();
+    } catch (e) {
+      if (e?.name === 'AbortError' || mySeq !== previewSeq) return;
+      previewData = { error: `Could not render preview: ${e.message}`, badges: [] };
+      paintPreview();
+    } finally {
+      if (previewCtl === ctl) previewCtl = null;
+    }
+  }
+
+  const schedulePreview = () => {
+    previewTarget = null;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(refreshPreview, 350);
+  };
 
   const say = (text, kind = '') => {
     statusEl.textContent = text || '';
@@ -456,6 +630,8 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
       say('');
     }
     syncDirty();
+    previewTarget = null;
+    refreshPreview();
   }
 
   // One row per copy: which it is, where it came from, a short hash, whether
@@ -476,13 +652,22 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
       // GGUF's embedded template under a jinja beside it) are visible too.
       if (src.thinking) facts.push(`thinking: ${thinkingParts(src.thinking).join('; ')}`);
       const inEditor = src.in_force && !overridePresent;
+      const previewBtn = !inEditor
+        ? createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button' }, ['Preview'])
+        : null;
+      previewBtn?.addEventListener('click', () => {
+        previewTarget = { label: src.source, template: src.template };
+        refreshPreview();
+      });
       const copy = inEditor
         ? createEl('span', { class: 'muted small' }, ['shown in the editor below; edit it to make an override'])
         : createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button',
           disabled: area.disabled }, ['Start an override from this']);
       if (!inEditor) copy.addEventListener('click', () => {
         area.value = src.template;
+        previewTarget = null;
         syncDirty();
+        refreshPreview();
         say(eol(src.template) === eol(serverText)
           ? `${src.source} is identical to what the editor holds; change it to save an override.`
           : `Editing a copy of ${src.source}. Save to make it this model's override.`);
@@ -491,6 +676,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
         createEl('span', { class: 'cfg-tmpl__source-name' },
           [src.source + (src.in_force ? ' (in force)' : '')]),
         createEl('span', { class: 'muted small' }, [` ${facts.join(' · ')} `]),
+        previewBtn,
         src.source === 'heylook override' ? null : copy,
       ]);
     }));
@@ -551,7 +737,15 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
   // assigning `el.open` programmatically does not fire `toggle`, so setting it
   // earlier reopened the panel onto a blank box that never loaded.
   if (draft[TMPL_OPEN]) { el.open = true; load(); }
-  area.addEventListener('input', syncDirty);
+  area.addEventListener('input', () => {
+    syncDirty();
+    schedulePreview();
+  });
+  previewOffBtn.addEventListener('click', () => { previewMode = 'off'; paintPreview(); });
+  previewOnBtn.addEventListener('click', () => { previewMode = 'on'; paintPreview(); });
+  previewDiffBtn.addEventListener('click', () => { previewMode = 'diff'; paintPreview(); });
+  previewPreserveSel.addEventListener('change', () => { refreshPreview(); });
+  previewBackBtn.addEventListener('click', () => { previewTarget = null; refreshPreview(); });
   saveBtn.addEventListener('click', () =>
     commit(() => api.adminSetChatTemplate(model.id, { template: area.value }),
            'Saving…'));
@@ -562,7 +756,14 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
     () => commit(() => api.adminDelChatTemplate(model.id), 'Reverting…'),
     'Discard your override?');
 
-  return { el, dispose: () => tmplCtl.abort() };
+  return {
+    el,
+    dispose: () => {
+      clearTimeout(previewTimer);
+      previewCtl?.abort();
+      tmplCtl.abort();
+    },
+  };
 }
 
 function buildFitMeter({ model, overrides, onGate }) {

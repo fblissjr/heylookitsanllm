@@ -147,6 +147,21 @@ function bindThinkingControl(bag, lookup, thinking, caps, idPrefix) {
 function bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix) {
   if (meta.type === 'thinking') return bindThinkingControl(bag, lookup, thinking, caps, idPrefix);
   if (meta.type === 'depth') return bindDepthControl(bag, key, lookup, thinking, idPrefix);
+  if (meta.type === 'tristate') {
+    const rawFallback = lookup(key) ?? (key === 'preserve_thinking' ? thinking?.preserve_thinking?.default ?? null : null);
+    const shown = defaultText(rawFallback);
+    const sel = createEl('select', { id: `${idPrefix}-${key}`, class: 'input' }, [
+      createEl('option', { value: '' }, [shown ? `auto (${shown})` : 'auto']),
+      createEl('option', { value: 'true' }, ['on']),
+      createEl('option', { value: 'false' }, ['off']),
+    ]);
+    const stored = bag.get(key);
+    sel.value = stored === true ? 'true' : (stored === false ? 'false' : '');
+    sel.addEventListener('change', () => {
+      bag.set(key, sel.value === 'true' ? true : (sel.value === 'false' ? false : null));
+    });
+    return sel;
+  }
   if (meta.type === 'select') {
     const shown = describe(key);
     const sel = createEl('select', { id: `${idPrefix}-${key}`, class: 'input' }, [
@@ -210,7 +225,10 @@ export function createSettingsPanel({
     if (Array.isArray(requestFields) && !keys.some((k) => requestFields.includes(k))) continue;
     const control = bindControl(bag, key, meta, lookup, thinking, caps, describe, idPrefix);
     const noteText = meta.type === 'thinking' ? () => thinkingNote(thinking)
-      : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key), lookup(key)) : () => meta.note ?? null;
+      : key === 'thinking_budget_tokens' ? () => budgetNote(thinking, bag.get(key), lookup(key))
+      : key === 'preserve_thinking' && thinking?.preserve_thinking?.scope === 'tool_calls'
+        ? () => `${meta.note} This template only toggles replay on tool-call turns.`
+      : () => meta.note ?? null;
     const noteEl = createEl('span', { class: 'settings-row__note muted small' });
     const sourceEl = createEl('span', { class: 'settings-row__note muted small' });
     const reset = createEl('button', {
@@ -278,8 +296,9 @@ export function createSettingsPanel({
   function syncDefaults() {
     for (const { key, meta, control } of controls) {
       if (meta.type === 'number') control.placeholder = describe(key) ?? meta.blank ?? 'auto';
-      else if (meta.type === 'select') {
-        const shown = describe(key);
+      else if (meta.type === 'select' || meta.type === 'tristate') {
+        const rawFallback = lookup(key) ?? (key === 'preserve_thinking' ? thinking?.preserve_thinking?.default ?? null : null);
+        const shown = defaultText(rawFallback);
         const blank = control.querySelector('option[value=""]');
         if (blank) blank.textContent = shown ? `auto (${shown})` : 'auto';
       }
