@@ -7,6 +7,7 @@ Session-start dashboard: active multi-day mini-projects, live operational caveat
 ## Active Mini-Projects
 
 - [gemma4-31b-optimization.md](./active/gemma4-31b-optimization.md) — **Active** (started 2026-12-20, baseline `v2.0.533` / `86afb164`): Wave 1 drafter SWA fix (`v2.0.537`), Wave 2 native converter (`v2.0.539`), Wave 3 `D=512` verify SDPA chunking (`v2.0.542`), and Wave 4 native `oQe` / general `compressed-tensors` / microscale / offline Hadamard converter upgrades (`v2.0.544`) landed; remaining 26B-A4B swap & track closeout next.
+- [template-sampling-diversity.md](./active/template-sampling-diversity.md) — **Active** (started 2026-12-20, baseline `v2.0.543` / `cc3bc404`): 2025–2026 engine sampler/template research synthesis and Waves 0–4 plan for `probe --vision`, `thinking_prefix`, Muse multi-token channel-hop thinking budget/loop guard, and reply-scoped deterministic `SS_XTC` / `Top-NSigma`.
 
 Wave 3B & Architectural Hardening (`v2.0.519`–`v2.0.528`, Track A Frontend Waves `F1`–`F4` + Track B Backend Waves `B0`–`B4` + `B3B` full `mlx-vlm` removal) completed and closed at `v2.0.528`.
 
