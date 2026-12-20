@@ -3,6 +3,7 @@
 // cross-applet handoffs (Chat -> Loom, Chat -> Anatomy, Embeddings/Anatomy -> Chat).
 
 import { createApplet } from '../../core/applet.js';
+import { COMPACT_LAYOUT_QUERY } from '../../core/shell.js';
 import * as drawer from '../../core/drawer.js';
 import { createEl, autoGrow, armedConfirm, createUnloadGuard, debounce, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../../js/utils.js';
 import { STORAGE_KEYS, lsRead, lsWrite } from '../../js/storage.js';
@@ -71,10 +72,6 @@ function restoreComposerDraft(ctx) {
   autoGrow(s.textarea);
 }
 
-const COMPACT_BAR_MQ = typeof matchMedia === 'function'
-  ? matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))')
-  : { matches: false };
-
 function readDraftPrompt() { return lsRead(DRAFT_PROMPT_KEY); }
 function writeDraftPrompt(value) { lsWrite(DRAFT_PROMPT_KEY, value); }
 const scheduleDraftPromptWrite = debounce((value) => writeDraftPrompt(value), 250);
@@ -120,9 +117,6 @@ export default createApplet({
     s.appliedPresetIds = [];
     s.stream = null;
     s.editingId = null;
-    s.scrollTouchActive = false;
-    s.scrollTouchStartY = null;
-    s.scrollUserDetached = false;
     s.msgNodes = new Map();
     s.composerDrafts = new Map();
     s.settingsBag = createSettingsBag();
@@ -245,6 +239,8 @@ export default createApplet({
       scheduleDraftPromptWrite.flush();
       clearTimeout(s.recoveryTimer);
       clearTimeout(s.resyncTimer);
+      clearTimeout(s.thinkEchoTimer);
+      s.thinkEchoTimer = null;
       cleanupActiveEditor(ctx);
       clearPendingAttachments(ctx);
       cleanupChatAudio(ctx);
@@ -274,6 +270,8 @@ export default createApplet({
       s.recoveryTimer = null;
       clearTimeout(s.resyncTimer);
       s.resyncTimer = null;
+      clearTimeout(s.thinkEchoTimer);
+      s.thinkEchoTimer = null;
       if (ctx.state.micRecorder) cancelChatRecording(ctx);
       if (ctx.state.ttsPlayer && !ctx.state.ttsPlayer.isPlaying()) {
         ctx.state.ttsPlayer.suspend();
@@ -543,14 +541,12 @@ function buildSkeleton(ctx) {
   s.attachBtn.innerHTML = ICON_IMAGE;
   s.attachBtn.addEventListener('click', () => s.fileInput.click());
 
-  s.thinkLabel = createEl('span', { class: 'chat__think-label' }, ['Think']);
   s.thinkBtn = createEl('button', {
     type: 'button',
-    class: 'btn btn--sm chat__think-chip', title: 'Thinking', 'aria-label': 'Toggle thinking',
+    class: 'btn btn--icon chat__think-btn', title: 'Thinking', 'aria-label': 'Toggle thinking',
     'aria-pressed': 'false', hidden: true,
   });
   s.thinkBtn.innerHTML = ICON_THINK;
-  s.thinkBtn.append(s.thinkLabel);
   s.thinkBtn.addEventListener('click', () => {
     const thinking = currentThinking(ctx);
     const caps = currentCaps(ctx);
@@ -560,6 +556,19 @@ function buildSkeleton(ctx) {
     const canDisable = caps.includes(PARAM_META.enable_thinking.requiresCap)
       || depths.some((d) => isOffDepth(thinking, d));
 
+    const flash = () => {
+      if (!s.stream && !s.remoteGenerating) {
+        const label = thinkingLabelText(ctx);
+        clearTimeout(s.thinkEchoTimer);
+        s.thinkEchoText = label;
+        showStatus(ctx, label);
+        s.thinkEchoTimer = setTimeout(() => {
+          s.thinkEchoTimer = null;
+          if (ctx.alive && s.statusEl?.textContent === label) showStatus(ctx, '');
+        }, 1800);
+      }
+    };
+
     if (onDepths.length > 1 && caps.includes('reasoning_effort')) {
       const isOn = effectiveThinking(ctx);
       if (!isOn) {
@@ -567,6 +576,7 @@ function buildSkeleton(ctx) {
           ...(caps.includes('thinking') ? { enable_thinking: true } : {}),
           reasoning_effort: onDepths[0],
         });
+        flash();
         return;
       }
       const rawCur = s.settingsBag.get('reasoning_effort') ?? rowDefaults?.reasoning_effort ?? defaultOnDepthLevel(thinking);
@@ -578,6 +588,7 @@ function buildSkeleton(ctx) {
           ...(caps.includes('thinking') ? { enable_thinking: true } : {}),
           reasoning_effort: onDepths[nextIdx],
         });
+        flash();
         return;
       }
       if (canDisable) {
@@ -587,9 +598,11 @@ function buildSkeleton(ctx) {
         } else if (offDepth) {
           s.settingsBag.set('reasoning_effort', offDepth);
         }
+        flash();
         return;
       }
       s.settingsBag.set('reasoning_effort', onDepths[0]);
+      flash();
       return;
     }
 
@@ -602,6 +615,7 @@ function buildSkeleton(ctx) {
     } else {
       s.settingsBag.set('enable_thinking', true);
     }
+    flash();
   });
   ctx.onTeardown(s.settingsBag.onChange(ctx.guard(() => refreshThinkBtn(ctx))));
 
@@ -720,6 +734,9 @@ function buildSkeleton(ctx) {
     createEl('div', { class: 'chat__bar-spacer' }),
   ]);
 
+  const composerActions = createEl('div', { class: 'chat__composer-actions' }, [
+    s.attachBtn, s.thinkBtn, s.promptBtn, s.micBtn, s.sendBtn,
+  ]);
   const thread = createEl('section', { class: 'chat__thread' }, [
     s.barEl,
     s.enginePanelEl,
@@ -729,7 +746,7 @@ function buildSkeleton(ctx) {
     s.switchWarnEl,
     s.attachStrip,
     s.promptPreviewEl,
-    createEl('div', { class: 'chat__composer' }, [s.attachBtn, s.thinkBtn, s.promptBtn, s.micBtn, s.fileInput, s.textarea, s.sendBtn]),
+    createEl('div', { class: 'chat__composer' }, [s.textarea, composerActions, s.fileInput]),
   ]);
 
   s.threadEl = thread;
@@ -742,7 +759,10 @@ function buildSkeleton(ctx) {
   // Move Chats + Model + New into the 48px #shell-bar header slot on narrow /
   // coarse-landscape screens so mobile Chat collapses from 3 stacked bars to 2
   // (~50px reclaimed), while desktop keeps #shell-quick-nav and full .chat__bar.
-  const compactBarQuery = matchMedia('(max-width: 767px), ((max-height: 500px) and (pointer: coarse))');
+  const compactBarQuery = typeof matchMedia === 'function'
+    ? matchMedia(COMPACT_LAYOUT_QUERY)
+    : { matches: false, addEventListener() {}, removeEventListener() {} };
+  s.compactBarQuery = compactBarQuery;
   const syncHeaderPlacement = () => {
     if (!ctx.alive) return;
     if (compactBarQuery.matches) {
@@ -891,7 +911,7 @@ function paintEngineChip(ctx) {
   s.engineChip.hidden = !runtime;
   if (runtime) {
     s.engineChip.textContent = runtime;
-  } else if (!COMPACT_BAR_MQ.matches) {
+  } else if (!s.compactBarQuery?.matches) {
     setBarPanelOpen(ctx, false);
   }
   if (!s.enginePanelEl.hidden) paintEnginePanel(ctx);
@@ -1179,6 +1199,25 @@ function commitModelSwitch(ctx, to) {
   renderMessages(ctx);
 }
 
+function thinkingLabelText(ctx) {
+  const s = ctx.state;
+  const caps = currentCaps(ctx);
+  const thinking = currentThinking(ctx);
+  const hasDepth = caps.includes('reasoning_effort') && (thinking?.depth?.values?.length ?? 0) > 0;
+  const on = effectiveThinking(ctx);
+  const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
+  const activeDepth = activeDepthLevel(currentModel(ctx), s.settingsBag.raw(), {
+    modelDefaults: { enable_thinking: currentThinkingDefault(ctx) },
+    samplerDefaults: rowDefaults ?? null,
+  });
+  const fmtDepth = (d) => (d ? `${d[0].toUpperCase()}${d.slice(1)}` : '');
+  if (!on) return 'Thinking: Off';
+  if (hasDepth && activeDepth && !isOffDepth(thinking, activeDepth)) {
+    return `Thinking: ${fmtDepth(activeDepth)}`;
+  }
+  return 'Thinking: On';
+}
+
 function refreshThinkBtn(ctx) {
   const s = ctx.state;
   const caps = currentCaps(ctx);
@@ -1188,19 +1227,9 @@ function refreshThinkBtn(ctx) {
   s.thinkBtn.hidden = !(hasSwitch || hasDepth);
   const explicit = s.settingsBag.get('enable_thinking');
   const on = effectiveThinking(ctx);
-  const rowDefaults = currentModelRow(ctx)?.sampler_defaults;
-  const activeDepth = activeDepthLevel(currentModel(ctx), s.settingsBag.raw(), {
-    modelDefaults: { enable_thinking: currentThinkingDefault(ctx) },
-    samplerDefaults: rowDefaults ?? null,
-  });
-  const fmtDepth = (d) => (d ? `${d[0].toUpperCase()}${d.slice(1)}` : '');
-  const label = !on
-    ? 'Think: Off'
-    : (hasDepth && activeDepth && !isOffDepth(thinking, activeDepth))
-      ? `Think: ${fmtDepth(activeDepth)}`
-      : 'Think';
-  if (s.thinkLabel) s.thinkLabel.textContent = label;
+  const label = thinkingLabelText(ctx);
   s.thinkBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  s.thinkBtn.setAttribute('aria-label', label);
   s.thinkBtn.title = explicit == null && !s.settingsBag.get('reasoning_effort')
     ? `${label} (model default) — click to change`
     : `${label} — click to change`;
@@ -1404,7 +1433,13 @@ function buildPromptSection(ctx) {
 }
 
 function showStatus(ctx, text, isError = false) {
-  setStatus(ctx.state.statusEl, text, isError);
+  const s = ctx.state;
+  if (text !== s.thinkEchoText) {
+    clearTimeout(s.thinkEchoTimer);
+    s.thinkEchoTimer = null;
+    s.thinkEchoText = null;
+  }
+  setStatus(s.statusEl, text, isError);
 }
 
 function refuseWhileStreaming(ctx) {

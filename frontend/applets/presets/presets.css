@@ -157,9 +157,6 @@
       display: flex;
       flex-wrap: wrap;
       gap: 0.35rem;
-      max-height: 8rem;
-      overflow-y: auto;
-      overscroll-behavior: contain;
       padding: var(--space-2);
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
@@ -200,6 +197,7 @@
       padding: var(--space-3) var(--space-4);
       overflow-y: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
       display: flex;
       flex-direction: column;
       gap: var(--space-3);
@@ -268,9 +266,7 @@
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
       overflow-x: auto;
-      max-height: 16rem;
-      overflow-y: auto;
-      overscroll-behavior: contain;
+      overscroll-behavior-x: contain;
     }
     .preset-diff__line {
       padding: 0.1rem 0.5rem;
@@ -415,12 +411,12 @@
     .preset-comp__step-btns { display: inline-flex; gap: 0.2rem; margin-left: auto; }
     .preset-comp__add { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
     .preset-comp__select { flex: 1 1 12rem; min-width: 0; }
-    /* The preset's own prompt, read-only and bounded: one preset may hold tens of
-       thousands of characters, and the list has to stay a list. */
+    /* The preset's own prompt, read-only and clamped (zero nested scroll). */
     .preset-card__prompt {
-      max-height: 9rem;
-      overflow-y: auto;
-      overscroll-behavior: contain;
+      display: -webkit-box;
+      -webkit-line-clamp: 5;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       font-size: var(--text-sm);
@@ -478,8 +474,8 @@
       .preset-assist__instruction {
         field-sizing: content;
       }
-      .preset-edit__prompt { max-height: 480px; }
-      .preset-assist__instruction { max-height: 320px; }
+      .preset-edit__prompt { max-height: min(480px, calc(var(--vvh, 100dvh) * 0.45)); }
+      .preset-assist__instruction { max-height: min(320px, calc(var(--vvh, 100dvh) * 0.35)); }
     }
 
     @container applet (max-width: 767px) {
@@ -498,24 +494,18 @@
       .preset-import__foot .btn,
       .preset-assist__target-btns .btn,
       .preset-card__rename-row .btn,
-      .preset-edit__buttons .btn { min-height: var(--ctrl-h-touch); padding: 0.55rem 0.9rem; }
+      .preset-edit__buttons .btn { padding: 0.55rem 0.9rem; }
+      .preset-kind-pill,
+      .preset-edit__comp-summary,
+      .preset-assist__target {
+        min-height: var(--ctrl-h-touch);
+      }
       .preset-edit__comp-summary,
       .preset-assist__target {
         display: inline-flex;
         align-items: center;
-        min-height: var(--ctrl-h-touch);
       }
-      .preset-card__rename,
-      .preset-edit__mode-select,
-      .preset-edit__row .input,
-      .presets__search,
-      .presets__ns,
-      .presets__new-preset .input,
-      .presets__new-recipe .input,
-      .preset-comp__select { min-height: var(--ctrl-h-touch); }
-      .presets__new-preset .btn,
-      .preset-comp__add .btn { min-height: var(--ctrl-h-touch); }
-      .preset-comp__step-btns .btn { min-height: var(--ctrl-h-touch); min-width: var(--ctrl-h-touch); }
+      .preset-comp__step-btns .btn { min-width: var(--ctrl-h-touch); }
     }
   }
 }

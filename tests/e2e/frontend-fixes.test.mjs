@@ -10,6 +10,8 @@ import { createServerStore } from '../../frontend/core/server.js';
 import { createApplet } from '../../frontend/core/applet.js';
 import { releaseCanvas } from '../../frontend/js/utils.js';
 import { paintPromptPreview } from '../../frontend/js/prompt-preview.js';
+import { createTailFollower } from '../../frontend/js/tail-follow.js';
+import { throttleToInterval } from '../../frontend/js/utils.js';
 
 test('FB-35: keepalive putSystemPrompt aborts an in-flight non-keepalive PUT without firing onError', async () => {
   const calls = [];
@@ -389,5 +391,84 @@ test('iOS chat: .thinking__body does not create a nested vertical scroll contain
   for (const body of blocks) {
     assert.doesNotMatch(body, /\boverflow-y\s*:\s*(auto|scroll)\b/, '.thinking__body must flow in .chat__messages instead of nesting a vertical scroller');
     assert.doesNotMatch(body, /\bmax-height\s*:/, '.thinking__body must not cap height and clip streaming thinking on iOS');
+  }
+});
+
+test('createTailFollower ignores horizontal drags, detaches on vertical swipe, and honors upward flick momentum', () => {
+  const listeners = new Map();
+  const el = {
+    scrollHeight: 1000,
+    clientHeight: 400,
+    scrollTop: 600,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  const emit = (type, evt = {}) => listeners.get(type)?.(evt);
+  const follower = createTailFollower(el, { momentumGraceMs: 180 });
+  follower.forceToBottom();
+  assert.equal(follower.following(), true);
+
+  // Horizontal swipe with slight vertical drift must NOT detach.
+  emit('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+  emit('touchmove', { touches: [{ clientX: 160, clientY: 212 }] });
+  emit('touchend', { touches: [] });
+  assert.equal(follower.following(), true, 'horizontal swipe inside code/table must keep tail-follow active');
+
+  // Predominantly vertical pull-down swipe MUST detach and stay detached after liftoff.
+  emit('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+  emit('touchmove', { touches: [{ clientX: 104, clientY: 220 }] });
+  el.scrollTop = 550;
+  assert.equal(follower.following(), false);
+  emit('touchend', { touches: [] });
+  assert.equal(follower.following(), false);
+
+  // Scrolling back to bottom re-engages tail-follow on liftoff.
+  emit('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+  el.scrollTop = 600;
+  emit('touchend', { touches: [] });
+  assert.equal(follower.following(), true);
+
+  // Re-pin, then simulate short (<8px) upward flick followed by momentum scroll.
+  follower.forceToBottom();
+  assert.equal(follower.following(), true);
+  emit('touchstart', { touches: [{ clientX: 100, clientY: 200 }] });
+  emit('touchmove', { touches: [{ clientX: 100, clientY: 204 }] });
+  emit('touchend', { touches: [] });
+  el.scrollHeight = 1050;
+  el.scrollTop = 594; // 6px upward during momentum grace (< default 8px threshold)
+  emit('scroll');
+  assert.equal(follower.following(), false, 'upward momentum scroll must detach tail-follow');
+  follower.pin();
+  assert.equal(el.scrollTop, 594, 'pin() must not snap back a user who flicked upward');
+  follower.dispose();
+  assert.equal(listeners.size, 0);
+});
+
+test('throttleToInterval schedules leading-edge paint directly on rAF without setTimeout', () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  let timeoutCalls = 0;
+  let rafCalls = 0;
+  const rafQueue = [];
+  let painted = 0;
+  globalThis.setTimeout = (...args) => { timeoutCalls += 1; return origSetTimeout(...args); };
+  globalThis.clearTimeout = (id) => origClearTimeout(id);
+  globalThis.requestAnimationFrame = (fn) => { rafCalls += 1; rafQueue.push(fn); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    const paint = throttleToInterval(() => { painted += 1; }, 66);
+    paint();
+    assert.equal(timeoutCalls, 0, 'leading-edge call must not wait on setTimeout(0)');
+    assert.equal(rafCalls, 1, 'leading-edge call must queue requestAnimationFrame directly');
+    rafQueue.shift()();
+    assert.equal(painted, 1);
+    paint.cancel();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
   }
 });

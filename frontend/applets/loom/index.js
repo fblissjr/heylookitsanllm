@@ -4,6 +4,8 @@
 
 import { createApplet } from '../../core/applet.js';
 import { armedConfirm, createEl, downloadBlob, fillOptions, setStatus } from '../../js/utils.js';
+import { appendPlainText } from '../../js/markdown-stream.js';
+import { createTailFollower } from '../../js/tail-follow.js';
 import { api } from '../../js/api.js';
 import {
   createSettingsBag, rowModel, rowThinking, droppedNote,
@@ -735,6 +737,11 @@ function buildShell(ctx) {
     s.startersEl,
   ]);
   s.docScrollEl = createEl('div', { class: 'loom-doc' }, [docInner]);
+  s.tailFollower = createTailFollower(s.docScrollEl, { stickSlackPx: 120, onSuspend: ctx.onSuspend });
+  ctx.onTeardown(() => {
+    s.tailFollower?.dispose();
+    s.tailFollower = null;
+  });
 
   // Clicking empty paper anywhere in the Right Pane focuses the live editable tail.
   s.docScrollEl.addEventListener('click', (e) => {
@@ -1698,6 +1705,8 @@ function renderDocument(ctx) {
     : null;
   if (ghostNode && ghostNode.parentId === activeNode.parentId) {
     s.tailEl = null;
+    s.tailWrittenLen = 0;
+    s.tailWrittenNodeId = null;
     proseChildren.push(
       createEl('span', { class: 'loom-ghost' }, [nodeText(ghostNode) || '(empty branch)']),
     );
@@ -1728,6 +1737,8 @@ function renderDocument(ctx) {
       const next = readEditableText(tailEl);
       if (!next && tailEl.childNodes.length) tailEl.replaceChildren();
       setNodeText(s.weave, activeNode.id, next);
+      s.tailWrittenLen = next.length;
+      s.tailWrittenNodeId = activeNode.id;
       markWeaveDirty(ctx);
       tailEl.classList.toggle('loom-tail--empty', ancestors.length === 0 && next.length === 0);
       s.startersEl.hidden = hasWeaveContent(s.weave) || Boolean(s.running);
@@ -1747,6 +1758,8 @@ function renderDocument(ctx) {
     });
 
     s.tailEl = tailEl;
+    s.tailWrittenLen = activeText.length;
+    s.tailWrittenNodeId = activeNode.id;
     proseChildren.push(tailEl);
   }
 
@@ -1781,24 +1794,14 @@ function syncStreamingTail(ctx) {
   if (s.tailEl && s.tailEl.dataset.nodeId === activeNode.id) {
     // Measure follow-tail BEFORE writing DOM so >120px paint jumps never strand
     // scroll-follow and we avoid a forced post-write synchronous layout.
-    const scroller = s.docScrollEl;
-    const shouldFollow = Boolean(
-      scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120,
-    );
+    const shouldFollow = s.tailFollower ? s.tailFollower.following() : false;
     const text = nodeText(activeNode);
-    const cur = s.tailEl.textContent ?? '';
-    if (cur !== text) {
-      if (text.startsWith(cur) && s.tailEl.lastChild?.nodeType === 3) {
-        s.tailEl.lastChild.appendData(text.slice(cur.length));
-      } else {
-        s.tailEl.textContent = text;
-      }
-    }
+    const prevLen = s.tailWrittenNodeId === activeNode.id ? (s.tailWrittenLen ?? 0) : (s.tailEl.textContent?.length ?? 0);
+    s.tailWrittenLen = appendPlainText(s.tailEl, text, prevLen);
+    s.tailWrittenNodeId = activeNode.id;
     s.tailEl.classList.toggle('loom-tail--empty', false);
     s.tailEl.classList.toggle('loom-tail--streaming', s.streamingNodeIds.has(activeNode.id));
-    if (shouldFollow) {
-      scroller.scrollTop = scroller.scrollHeight;
-    }
+    if (shouldFollow) s.tailFollower?.pin();
   } else {
     renderDocument(ctx);
   }

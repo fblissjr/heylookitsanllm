@@ -53,7 +53,9 @@
       color: var(--ink);
       font-weight: 550;
     }
-    .perf__range-btn--active:hover { background: var(--brand-tint); }
+    @media (hover: hover) {
+      .perf__range-btn--active:hover { background: var(--brand-tint); }
+    }
 
     /* ---- system rows ---- */
 
@@ -187,14 +189,6 @@
 
     @container applet (max-width: 767px) {
       .perf { padding: var(--space-4) var(--space-4) var(--space-10); }
-    }
-    @media (pointer: coarse), (hover: none) {
-      .perf__range-buttons .btn,
-      .perf__header-actions .btn,
-      .perf__obs-select,
-      .perf__obs-retention {
-        min-height: var(--ctrl-h-touch);
-      }
     }
 
     @container applet (max-width: 480px) {

@@ -208,6 +208,7 @@
       max-height: calc(100dvh - 7.5rem);
       overflow-y: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
     }
 
     .prompt-groups {
@@ -243,9 +244,11 @@
       font-size: var(--text-sm);
       cursor: pointer;
     }
-    .prompt-btn:where(:hover) {
-      border-color: var(--line-strong);
-      background: var(--surface-2);
+    @media (hover: hover) {
+      .prompt-btn:where(:hover) {
+        border-color: var(--line-strong);
+        background: var(--surface-2);
+      }
     }
     .prompt-btn[aria-pressed="true"] {
       border-color: var(--accent);
@@ -356,7 +359,9 @@
     .anat-tok[data-heat-tone="s2"]        { --heat-color: var(--s2-color); }
     .anat-tok[data-heat-tone="s3"]        { --heat-color: var(--s3-color); }
 
-    .anat-tok:where(:hover) { border-color: var(--line-strong); }
+    @media (hover: hover) {
+      .anat-tok:where(:hover) { border-color: var(--line-strong); }
+    }
     .anat-tok[aria-pressed="true"] {
       border-color: var(--accent);
       box-shadow: 0 0 0 2px var(--accent);
@@ -490,8 +495,8 @@
     }
     .inspector-details pre {
       margin: var(--space-2) 0 0;
-      max-height: 14rem;
-      overflow: auto;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
       font-family: var(--mono);
       font-size: 0.72rem;
       white-space: pre-wrap;
@@ -561,7 +566,11 @@
     .chart-grid { stroke: var(--line); stroke-width: 0.75; stroke-dasharray: 2 3; }
     .chart-label { fill: var(--ink-muted); font-size: 10px; }
     .chart-hit { fill: transparent; cursor: crosshair; }
-    .chart-hit:hover,
+    @media (hover: hover) {
+      .chart-hit:hover {
+        fill: color-mix(in oklch, var(--accent) 16%, transparent);
+      }
+    }
     .chart-hit:focus {
       fill: color-mix(in oklch, var(--accent) 16%, transparent);
     }
@@ -617,10 +626,9 @@
     }
 
     .table-wrapper {
-      overflow: auto;
-      overscroll-behavior: contain;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
       max-inline-size: 100%;
-      max-block-size: min(28rem, 60dvh);
       border: 1px solid var(--line);
       border-radius: var(--r-ctl);
       background: var(--bg);
@@ -666,7 +674,9 @@
     .circuits-table th[aria-sort="descending"] > button .sort-icon::after { content: "▼"; }
     .circuits-table th:not([aria-sort]) > button .sort-icon::after        { content: "⇅"; }
     .circuits-table th[aria-sort] > button .sort-icon { opacity: 1; color: var(--accent); }
-    .circuits-table tbody tr:where(:hover) { background: var(--surface-2); }
+    @media (hover: hover) {
+      .circuits-table tbody tr:where(:hover) { background: var(--surface-2); }
+    }
 
     .num-cell {
       font-family: var(--mono);
@@ -683,9 +693,11 @@
       font-size: var(--text-xs);
       cursor: pointer;
     }
-    .copy-tag-btn:where(:hover) {
-      border-color: var(--accent);
-      color: var(--accent);
+    @media (hover: hover) {
+      .copy-tag-btn:where(:hover) {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
     }
 
     /* ================= Panel 4: Side-by-Side Diff ================= */
@@ -765,6 +777,7 @@
     .capture-dialog {
       width: min(38rem, calc(100dvw - 24px));
       overflow-y: auto;
+      overflow-anchor: none;
     }
     .raw-json-dialog:modal,
     .capture-dialog:modal {
@@ -788,6 +801,8 @@
       background: var(--bg);
       max-height: 65dvh;
       overflow: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
       font-family: var(--mono);
       font-size: var(--text-xs);
       line-height: 1.45;
@@ -941,12 +956,9 @@
       }
     }
 
-    @media (hover: none) {
+    @media (pointer: coarse), (hover: none) {
       .prompt-btn,
-      .tablist [role="tab"],
-      .copy-tag-btn,
-      .anatomy-bar .btn,
-      .capture-dialog .btn {
+      .copy-tag-btn {
         min-height: var(--ctrl-h-touch);
       }
     }
@@ -958,7 +970,6 @@
       .capture-label input,
       .capture-label textarea {
         height: auto;
-        min-height: var(--ctrl-h-touch);
         font-size: max(16px, 1rem);
       }
     }

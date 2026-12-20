@@ -56,9 +56,11 @@
     white-space: nowrap;
     transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
   }
-  .shell-switcher-btn:where(:hover) {
-    background: var(--surface-2);
-    border-color: var(--line-strong);
+  @media (hover: hover) {
+    .shell-switcher-btn:where(:hover) {
+      background: var(--surface-2);
+      border-color: var(--line-strong);
+    }
   }
   .shell-switcher-btn__sep {
     color: var(--ink-muted);
@@ -124,10 +126,12 @@
     white-space: nowrap;
     transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
   }
-  .shell-quick-nav__link:where(:hover) {
-    background: var(--surface-2);
-    color: var(--ink);
-    text-decoration: none;
+  @media (hover: hover) {
+    .shell-quick-nav__link:where(:hover) {
+      background: var(--surface-2);
+      color: var(--ink);
+      text-decoration: none;
+    }
   }
   .shell-quick-nav__link[aria-current="page"] {
     background: var(--brand-tint);
@@ -223,10 +227,12 @@
     box-shadow: 0 0 0 2px var(--surface);
     pointer-events: none;
   }
-  .shell-gear-btn:where(:hover) {
-    background: var(--surface-2);
-    border-color: var(--line-strong);
-    color: var(--ink);
+  @media (hover: hover) {
+    .shell-gear-btn:where(:hover) {
+      background: var(--surface-2);
+      border-color: var(--line-strong);
+      color: var(--ink);
+    }
   }
   .shell-gear-btn__label {
     display: none;
@@ -254,29 +260,26 @@
     #shell-bar:has(#shell-header-slot:not(:empty)) .shell-quick-nav { display: none; }
   }
 
-  @media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
-    #shell-bar:has(#shell-header-slot:not(:empty)) {
-      gap: var(--space-1);
-      padding-inline-start: calc(var(--space-2) + env(safe-area-inset-left, 0px));
-      padding-inline-end: calc(var(--space-2) + env(safe-area-inset-right, 0px));
-    }
-    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn {
-      padding: 0.2rem 0.4rem;
-      gap: 0.2rem;
-    }
-    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn .brand,
-    #shell-bar:has(#shell-header-slot:not(:empty)) .shell-switcher-btn__sep {
-      display: none;
-    }
+  #app[data-compact]:has(#shell-header-slot:not(:empty)) .shell-bar {
+    gap: var(--space-1);
+    padding-inline-start: calc(var(--space-2) + env(safe-area-inset-left, 0px));
+    padding-inline-end: calc(var(--space-2) + env(safe-area-inset-right, 0px));
+  }
+  #app[data-compact]:has(#shell-header-slot:not(:empty)) .shell-switcher-btn {
+    padding: 0.2rem 0.4rem;
+    gap: 0.2rem;
+  }
+  #app[data-compact]:has(#shell-header-slot:not(:empty)) .shell-switcher-btn .brand,
+  #app[data-compact]:has(#shell-header-slot:not(:empty)) .shell-switcher-btn__sep {
+    display: none;
   }
 
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (hover: none) {
     .shell-switcher-btn,
     .shell-gear-btn {
       min-height: var(--ctrl-h-touch);
       min-width: var(--ctrl-h-touch);
     }
-    .shell-bar__slot > select,
     .shell-bar__slot .chat__convs-toggle,
     .shell-bar__slot .chat__new-btn {
       min-height: var(--ctrl-h-touch);
@@ -382,6 +385,7 @@
     box-shadow: 4px 0 18px var(--shadow-ink);
     overflow-y: auto;
     overscroll-behavior: contain;
+    overflow-anchor: none;
     scroll-snap-align: start;
     padding-bottom: max(var(--space-4), env(safe-area-inset-bottom, 0px));
     padding-inline-start: env(safe-area-inset-left, 0px);
@@ -475,9 +479,11 @@
     text-decoration: none;
     transition: background var(--t-fast) var(--ease);
   }
-  .switcher__item:where(:hover) {
-    background: var(--surface-2);
-    text-decoration: none;
+  @media (hover: hover) {
+    .switcher__item:where(:hover) {
+      background: var(--surface-2);
+      text-decoration: none;
+    }
   }
   .switcher__item[aria-current="page"] {
     background: var(--brand-tint);
@@ -540,7 +546,7 @@
     border-top: 1px solid var(--line);
   }
 
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (hover: none) {
     .switcher__item { min-height: var(--ctrl-h-touch); }
   }
 
@@ -567,6 +573,7 @@
     flex-direction: column;
     overflow-y: auto;
     overscroll-behavior: contain;
+    overflow-anchor: none;
     transform: translateX(0);
     transition: transform var(--t-fast) var(--ease),
                 overlay var(--t-fast),
@@ -641,7 +648,7 @@
     background: var(--brand-tint);
     color: var(--accent);
   }
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (hover: none) {
     .drawer__tab { min-height: var(--ctrl-h-touch); }
   }
   .drawer__tabpanel {

@@ -13,6 +13,9 @@ import * as drawer from './drawer.js';
 import { createAppletSwitcher } from './switcher.js';
 import { server } from './server.js';
 
+export const COMPACT_LAYOUT_QUERY = '(max-width: 767px), ((max-height: 500px) and (pointer: coarse))';
+export const PHONE_LANDSCAPE_QUERY = '(max-height: 500px) and (pointer: coarse)';
+
 const loadedStyles = new Set();
 const loadingStyles = new Map();
 
@@ -139,6 +142,7 @@ async function fetchApplets() {
 export async function mountShell() {
   sweepRetiredStorage();
 
+  const appEl = document.getElementById('app');
   const main = document.getElementById('main');
   const switcherBtn = document.getElementById('shell-switcher-btn');
   const switcherLabel = document.getElementById('shell-switcher-applet');
@@ -146,6 +150,46 @@ export async function mountShell() {
   const quickNav = document.getElementById('shell-quick-nav');
   const headerSlot = document.getElementById('shell-header-slot');
   const gearBtn = document.getElementById('shell-gear-btn');
+
+  // Track visual viewport height once on :root so keyboard-aware caps share one
+  // rAF-throttled listener instead of per-widget visualViewport listeners.
+  let vvhRaf = null;
+  const syncVvh = () => {
+    const h = Math.round(window.visualViewport?.height || window.innerHeight || 640);
+    document.documentElement.style.setProperty('--vvh', `${h}px`);
+  };
+  const scheduleVvh = () => {
+    if (vvhRaf !== null) return;
+    vvhRaf = requestAnimationFrame(() => {
+      vvhRaf = null;
+      syncVvh();
+    });
+  };
+  syncVvh();
+  window.visualViewport?.addEventListener('resize', scheduleVvh);
+  window.addEventListener('resize', scheduleVvh);
+
+  // Publish compact / phone-landscape layout truth on #app and every
+  // .applet-pane so @scope applet stylesheets match via :scope[data-compact]
+  // without duplicating media/container queries.
+  const compactMq = typeof matchMedia === 'function' ? matchMedia(COMPACT_LAYOUT_QUERY) : { matches: false, addEventListener() {} };
+  const landscapeMq = typeof matchMedia === 'function' ? matchMedia(PHONE_LANDSCAPE_QUERY) : { matches: false, addEventListener() {} };
+  const applyLayoutFlags = (el) => {
+    if (!el) return;
+    if (compactMq.matches) el.dataset.compact = 'true';
+    else delete el.dataset.compact;
+    if (landscapeMq.matches) el.dataset.phoneLandscape = 'true';
+    else delete el.dataset.phoneLandscape;
+  };
+  const syncLayoutFlags = () => {
+    applyLayoutFlags(appEl);
+    if (main) {
+      for (const pane of main.querySelectorAll(':scope > .applet-pane')) applyLayoutFlags(pane);
+    }
+  };
+  syncLayoutFlags();
+  compactMq.addEventListener('change', syncLayoutFlags);
+  landscapeMq.addEventListener('change', syncLayoutFlags);
 
   drawer.mountDrawer({ triggerBtn: gearBtn });
   const hotkeysDialog = mountHotkeysModal();
@@ -406,6 +450,7 @@ export async function mountShell() {
         class: 'applet-pane applet',
         dataset: { applet: manifest.id, layout: manifest.layout || 'workspace' },
       });
+      applyLayoutFlags(pane);
       const entry = {
         id: manifest.id,
         manifest,

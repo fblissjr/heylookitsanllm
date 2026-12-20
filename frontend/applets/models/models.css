@@ -280,13 +280,7 @@
       .models__danger .btn,
       .cfg-actions .btn,
       .cfg-tmpl__source .btn {
-        min-height: var(--ctrl-h-touch);
         padding: 0.55rem 0.9rem;
-      }
-      .scan-controls .input,
-      .cfg-field > .input,
-      .cfg-field > select {
-        min-height: var(--ctrl-h-touch);
       }
     }
   }

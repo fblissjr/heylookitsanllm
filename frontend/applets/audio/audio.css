@@ -276,11 +276,6 @@
     }
     @media (hover: none), (pointer: coarse) {
       .audio-page { padding-top: var(--space-4); }
-      .audio-page .btn,
-      .audio-page .input,
-      .audio-page select,
-      .audio__subdetails > summary,
-      .audio__voices > summary,
       .audio__check-row {
         min-height: var(--ctrl-h-touch);
       }

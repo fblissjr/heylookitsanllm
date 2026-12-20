@@ -481,7 +481,7 @@ async function finishGenerate(ctx, stream, { content, thinking, usage, aborted, 
       const delta = afterAnchorTop - beforeAnchorTop;
       if (Math.abs(delta) >= 0.5) {
         s.messagesEl.scrollTop += delta;
-        s.pinnedTop = null;
+        s.tailFollower?.clearPin();
       }
     }
   }

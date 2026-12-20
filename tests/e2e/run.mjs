@@ -893,6 +893,29 @@ async function main() {
       assert(ok, 'a split-free document did not survive incremental rendering');
     });
 
+    await suite.check('open fenced code block preserves node identity and matches whole render on close', async () => {
+      const result = await page.js(async () => {
+        const { MarkdownStream } = await import('/js/markdown-stream.js');
+        const { renderMarkdown } = await import('/js/markdown.js');
+        const el = document.createElement('div');
+        const ms = new MarkdownStream(el);
+        ms.render('Intro\n\n```js\nconst a = 1;\n');
+        const firstPre = el.querySelector('pre');
+        const firstCode = el.querySelector('pre > code');
+        if (!firstPre || !firstCode) return { ok: false, reason: 'missing pre/code' };
+        firstPre.scrollLeft = 42;
+        ms.render('Intro\n\n```js\nconst a = 1;\nconst b = a < 2 && true;\n');
+        const samePre = el.querySelector('pre') === firstPre;
+        const sameCode = el.querySelector('pre > code') === firstCode;
+        ms.render('Intro\n\n```js\nconst a = 1;\nconst b = a < 2 && true;\n```\n\nDone.');
+        const closedDoc = 'Intro\n\n```js\nconst a = 1;\nconst b = a < 2 && true;\n```\n\nDone.';
+        const ref = document.createElement('div');
+        ref.innerHTML = renderMarkdown(closedDoc);
+        return { ok: samePre && sameCode && el.innerHTML === ref.innerHTML, samePre, sameCode, got: el.innerHTML, want: ref.innerHTML };
+      });
+      assert(result.ok, `open-fence fast path mismatch: ${JSON.stringify(result)}`);
+    });
+
     // renderMarkdown is the only text -> HTML path. These three hold what it
     // must do with raw HTML and with URLs, and they are the only checks that
     // can see a vendored marked or DOMPurify update break either: the

@@ -1424,6 +1424,19 @@ tokens grew invisibly below the clipped bottom border because `pinToTail` scroll
 Removed in `v2.0.533`; expanded thinking flows naturally in `.chat__messages` on
 both desktop and touch, and users collapse it from the 44 px `<summary>` header.
 
+In `v2.0.534`, the same class was closed across the entire frontend with
+`tests/unit/test_frontend_css_invariants.py`: only allowlisted pane/dialog
+scrollers and textareas may scroll vertically (and non-textarea scrollers must
+set `overflow-anchor: none`), every `:hover` rule sits inside `@media (hover:
+hover)` so iOS taps never stick, and `primitives.css` enforces the 44 px
+`@media (pointer: coarse), (hover: none)` floor on base interactive controls.
+Chat and Loom share `frontend/js/tail-follow.js` (`createTailFollower`) so
+diagonal horizontal drags inside code/tables never detach tail-follow and short
+upward iOS flicks are honored during a 180 ms momentum grace window.
+Chat's thinking button is now icon-only inside a non-wrapping
+`.chat__composer-actions` row so long reasoning-effort names never wrap or
+overflow the mobile composer.
+
 ### A key a handler consumes is prevented
 
 The page hotkeys (`hotkeys.js`) listen on `document` and skip an event that is

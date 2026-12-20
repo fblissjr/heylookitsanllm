@@ -50,9 +50,11 @@
   visibility: hidden;
 }
 .settings-row__reset--on { visibility: visible; }
-.settings-row__reset--on:hover { background: var(--accent-tint); }
+@media (hover: hover) {
+  .settings-row__reset--on:hover { background: var(--accent-tint); }
+}
 .settings-row__reset--on:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-@media (hover: none) {
+@media (pointer: coarse), (hover: none) {
   /* A real tap target on the phone. The box is reserved whether or not the
      key is overridden, so growing it costs the input its width once and the
      control never moves under the reader's finger. */
@@ -215,7 +217,9 @@ dialog::backdrop {
   font-size: var(--text-ui);
   line-height: 1;
 }
-.preset-stack__rm:hover { color: var(--danger); }
+@media (hover: hover) {
+  .preset-stack__rm:hover { color: var(--danger); }
+}
 
 /* Top-layer Role Picker <dialog> (Base / Lenses / Knobs) */
 .preset-picker-dialog {
@@ -277,6 +281,7 @@ dialog::backdrop {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   scroll-padding-top: var(--space-3);
   scroll-padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
   display: flex;
@@ -299,9 +304,10 @@ dialog::backdrop {
 
 .preset-option__head .btn { margin-left: auto; }
 .preset-option__prompt {
-  max-height: 7rem;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: var(--text-sm);
@@ -359,8 +365,10 @@ dialog::backdrop {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.sysprompt-card__preview:where(:hover) {
-  border-color: var(--line-strong);
+@media (hover: hover) {
+  .sysprompt-card__preview:where(:hover) {
+    border-color: var(--line-strong);
+  }
 }
 .sysprompt-card__preview--empty {
   color: var(--ink-muted);
@@ -412,7 +420,9 @@ dialog::backdrop {
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-.sysprompt__thumb:hover .sysprompt__thumb-rm,
+@media (hover: hover) {
+  .sysprompt__thumb:hover .sysprompt__thumb-rm { opacity: 1; }
+}
 .sysprompt__thumb:focus-within .sysprompt__thumb-rm,
 .sysprompt__thumb-rm:focus-visible {
   opacity: 1;
@@ -436,9 +446,9 @@ dialog::backdrop {
   position: fixed;
   inset: 0;
   width: 100dvw;
-  height: var(--sheet-vh, 100dvh);
+  height: var(--sheet-vh, var(--vvh, 100dvh));
   max-width: 100dvw;
-  max-height: var(--sheet-vh, 100dvh);
+  max-height: var(--sheet-vh, var(--vvh, 100dvh));
   margin: 0;
   padding: 0;
   border: 0;
@@ -488,6 +498,7 @@ dialog::backdrop {
   line-height: 1.55;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   scroll-padding-top: var(--space-3);
   scroll-padding-bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
 }
@@ -532,6 +543,7 @@ dialog::backdrop {
   max-height: calc(100dvh - 2 * var(--space-6));
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
 }
 .hotkeys-dialog::backdrop {
   background: var(--scrim);
@@ -626,8 +638,8 @@ dialog::backdrop {
 .engine-row--not_applicable .engine-row__value,
 .engine-prov--unknown,
 .engine-prov--not_applicable { color: var(--ink-muted); }
-@media (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
-  .engine-row__label { min-width: 6.5rem; }
+#app[data-compact] .engine-row__label {
+  min-width: 6.5rem;
 }
 
 /* Shared collapsible config/drawer section chrome (used in Models config
@@ -739,25 +751,6 @@ details.cfg-section[open] summary.cfg-section__title { margin-bottom: 0.45rem; }
 }
 
 @media (pointer: coarse), (hover: none), (max-width: 767px), ((max-height: 500px) and (pointer: coarse)) {
-  .auth-form__input,
-  .auth-form__toggle,
-  .auth-form__submit,
-  .drawer__logout,
-  .preset-slot__btn,
-  .preset-picker-dialog__new,
-  .preset-picker-dialog__done,
-  .preset-picker-dialog__search,
-  .preset-picker-dialog__ns,
-  .sysprompt-card__edit,
-  .sysprompt-sheet__cancel,
-  .sysprompt-sheet__done,
-  .preset-row .btn--sm,
-  .preset-save__role,
-  .preset-option__head .btn--sm,
-  .preset-save__update,
-  .chat-voice-panel__body > .btn {
-    min-height: var(--ctrl-h-touch);
-  }
   .preset-manage {
     display: inline-flex;
     align-items: center;

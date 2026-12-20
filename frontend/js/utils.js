@@ -69,7 +69,9 @@ export function throttleToInterval(fn, ms) {
     lastArgs = args;
     pending = true;
     if (timer !== null || raf !== null) return;
-    timer = setTimeout(schedule, Math.max(0, ms - (performance.now() - lastRun)));
+    const wait = ms - (performance.now() - lastRun);
+    if (wait <= 0) schedule();
+    else timer = setTimeout(schedule, wait);
   };
   wrapped.cancel = () => {
     clearTimeout(timer);

@@ -33,6 +33,7 @@
     .chat__convs-list {
       overflow-y: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
       flex: 1;
       padding: var(--space-2) var(--space-2) var(--space-3);
     }
@@ -47,7 +48,9 @@
       font-size: var(--text-ui);
       color: var(--ink-muted);
     }
-    .conv-item:where(:hover) { background: var(--surface-2); }
+    @media (hover: hover) {
+      .conv-item:where(:hover) { background: var(--surface-2); }
+    }
     .conv-item--active { background: var(--brand-tint); color: var(--ink); }
     .conv-item__title {
       flex: 1;
@@ -83,9 +86,11 @@
       font-size: var(--text-sm);
     }
     .conv-item .btn--icon svg { width: 14px; height: 14px; }
-    .conv-item:hover .conv-item__delete,
-    .conv-item:hover .conv-item__clone,
-    .conv-item:hover .conv-item__edit,
+    @media (hover: hover) {
+      .conv-item:hover .conv-item__delete,
+      .conv-item:hover .conv-item__clone,
+      .conv-item:hover .conv-item__edit { visibility: visible; }
+    }
     .conv-item:focus-within .conv-item__delete,
     .conv-item:focus-within .conv-item__clone,
     .conv-item:focus-within .conv-item__edit,
@@ -96,9 +101,6 @@
       .conv-item__delete,
       .conv-item__clone,
       .conv-item__edit { visibility: visible; }
-      /* §7 touch floor wins over the compact desktop size above (the pane is
-         full-width on a phone, so three 44px targets still leave the title room) */
-      .conv-item .btn--icon { min-width: var(--ctrl-h-touch); min-height: var(--ctrl-h-touch); }
     }
 
     .chat__thread {
@@ -349,11 +351,7 @@
       font-size: var(--text-xs);
     }
     @media (pointer: coarse), (hover: none) {
-      .thinking summary {
-        min-height: var(--ctrl-h-touch);
-      }
       .thinking__end {
-        min-height: var(--ctrl-h-touch);
         padding: 0.25rem var(--space-2);
       }
     }
@@ -373,7 +371,9 @@
       visibility: hidden;
     }
     .message__actions .btn { white-space: nowrap; }
-    .message:hover .message__actions,
+    @media (hover: hover) {
+      .message:hover .message__actions { visibility: visible; }
+    }
     .message__actions:focus-within,
     .message__actions:has(.btn--armed) { visibility: visible; }
     @media (hover: none) {
@@ -418,11 +418,18 @@
       max-height: 40dvh;
       overflow: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       font-family: var(--mono);
       font-size: var(--text-sm);
       line-height: 1.45;
+    }
+    .message-edit__preview .prompt-preview__text {
+      max-height: none;
+      overflow-y: visible;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
     }
     .prompt-preview__tok {
       background: color-mix(in oklch, var(--accent) 22%, transparent);
@@ -453,7 +460,6 @@
         left: auto;
         right: var(--space-3);
         transform: none;
-        min-height: var(--ctrl-h-touch);
         padding-inline: var(--space-3);
       }
     }
@@ -495,11 +501,6 @@
       align-items: center;
       gap: 0.3rem;
       min-height: 1.5rem;
-    }
-    @media (pointer: coarse), (hover: none) {
-      .message-stats-details > summary.message-stats {
-        min-height: var(--ctrl-h-touch);
-      }
     }
     .message-stats-details > summary.message-stats::-webkit-details-marker { display: none; }
     .message-stats-details > summary.message-stats::after {
@@ -721,14 +722,12 @@
       background: var(--surface);
     }
 
-    /* Capsule composer (Phase 4 step 4): one shared rounded border around two
-       rows -- the textarea field across the top row, and the tool buttons plus
-       the Send icon button along the bottom row. */
+    /* Capsule composer: one shared rounded border around two rows -- the
+       textarea across the top row, and a non-wrapping icon action row below. */
     .chat__composer {
       display: flex;
-      flex-wrap: wrap;
-      gap: var(--space-1) var(--space-2);
-      align-items: center;
+      flex-direction: column;
+      gap: var(--space-1);
       padding: var(--space-2) var(--space-3);
       max-width: 44rem;
       width: calc(100% - 2 * var(--space-4));
@@ -744,8 +743,7 @@
       outline-offset: 0;
     }
     .chat__composer textarea {
-      flex: 1 0 100%;
-      order: -1;
+      width: 100%;
       resize: none;
       border: none;
       border-radius: calc(var(--r-big) - 4px);
@@ -753,48 +751,38 @@
       padding: var(--space-1);
       font-size: var(--text-body);
       line-height: 1.5;
-      max-height: 200px;
+      max-height: min(200px, calc(var(--vvh, 100dvh) * 0.32));
     }
     .chat__composer textarea:focus-visible {
       outline: none;
     }
-    .chat__composer .btn--icon:not(.btn--primary):not([aria-pressed="true"]) {
+    .chat__composer-actions {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: var(--space-1);
+      min-width: 0;
+    }
+    .chat__composer-actions .btn--icon {
+      flex: 0 0 auto;
+    }
+    .chat__composer-actions .btn--icon:not(.btn--primary):not([aria-pressed="true"]) {
       border-color: transparent;
       background: transparent;
     }
-    .chat__composer .btn--icon:not(.btn--primary):not([aria-pressed="true"]):where(:hover) {
-      background: var(--surface-2);
+    @media (hover: hover) {
+      .chat__composer-actions .btn--icon:not(.btn--primary):not([aria-pressed="true"]):where(:hover) {
+        background: var(--surface-2);
+      }
     }
-    .chat__composer .btn--primary {
+    .chat__composer-actions .btn--primary {
       margin-left: auto;
       border-radius: 999px;
     }
-    .chat__think-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.3rem;
-      min-height: 36px;
-      padding: 0 0.65rem;
-      border-radius: 999px;
-      border: 1px solid var(--line);
-      background: transparent;
-      color: var(--ink-muted);
-      font-size: var(--text-sm);
-      font-weight: 500;
-      white-space: nowrap;
-    }
-    .chat__think-chip svg {
-      width: 15px;
-      height: 15px;
+    .chat__think-btn svg {
+      width: 18px;
+      height: 18px;
       flex-shrink: 0;
-    }
-    .chat__think-chip[aria-pressed="true"] {
-      background: var(--brand-tint);
-      border-color: var(--accent);
-      color: var(--ink);
-    }
-    @media (pointer: coarse), (hover: none) {
-      .chat__think-chip { min-height: var(--ctrl-h-touch); }
     }
     .message__actions-extra {
       display: inline-flex;
@@ -819,332 +807,202 @@
       .message-edit textarea.message-edit__thinking {
         field-sizing: content;
       }
+      .chat__composer textarea { max-height: min(200px, calc(var(--vvh, 100dvh) * 0.32)); }
       .message-edit textarea { max-height: var(--edit-max-h, min(400px, 45dvh)); }
       .message-edit textarea.message-edit__thinking { max-height: var(--edit-think-max-h, min(180px, 24dvh)); }
     }
 
-    @container applet (max-width: 767px) {
-      .chat { grid-template-columns: 1fr; }
-      /* Positioned inside .chat (below #shell-bar) so #main's view-transition
-         stacking context never lets #shell-bar cover .chat__convs-head / New. */
-      .chat__convs {
-        display: none;
-        position: absolute;
-        inset: 0 20% 0 0;
-        z-index: var(--z-drawer);
-        border-right: 1px solid var(--line-strong);
-      }
-      .chat--convs-open .chat__convs { display: flex; }
-      /* The pane leaves a strip of the page showing, and that strip was live: the
-         tap that closed the pane also pressed whatever was under the finger, and
-         Send sits there. The scrim takes the tap instead. It is the page root's own
-         pseudo-element, so the click lands on the root and the existing
-         outside-click listener (utils.js dismissPaneOnOutsideClick) closes the
-         pane; nothing beneath it is reached. */
-      .chat--convs-open::before {
-        content: '';
-        position: absolute;
-        inset: 0;
-        z-index: calc(var(--z-drawer) - 1);
-        background: var(--scrim);
-      }
-      .chat__convs-head {
-        padding: var(--space-2) var(--space-3);
-      }
-      .message-bubble { max-width: 92%; }
-      /* §7 touch targets for the bar's selects, Load button + the switch-warning actions. */
-      .chat__bar select { min-height: var(--ctrl-h-touch); }
-      .chat__load-btn,
-      .chat__switch-actions .btn {
-        min-height: var(--ctrl-h-touch);
-        padding: 0.35rem var(--space-3);
-      }
-      /* Two tiers on a phone: Tier 1 lives in the 48px #shell-bar (via
-         ctx.shell.setHeader: Chats + Model + New). Tier 2 here is just the
-         slim single-line mono readout (.chat__readout), expanding into
-         .chat__bar-detail + #chat-engine-panel on tap (or auto-showing Load
-         when a cold model is selected). */
-      .chat__bar {
-        flex-wrap: wrap;
-        min-height: 0;
-        row-gap: var(--space-1);
-        column-gap: 0.4rem;
-        padding: 0.15rem 0.6rem 0.2rem;
-      }
-      .chat__bar-spacer { display: none; }
-      .chat__readout {
-        position: relative;
-        display: block;
-        flex: 1 0 100%;
-        width: 100%;
-        min-width: 0;
-        min-height: var(--ctrl-h-sm);
-        padding: 4px var(--space-1);
-        margin: 0;
-        background: transparent;
-        border: 1px solid transparent;
-        border-radius: var(--r-ctl);
-        font-family: var(--mono);
-        font-size: var(--text-sm);
-        line-height: 1.35;
-        color: var(--ink-muted);
-        text-align: left;
-        cursor: pointer;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .chat__readout[aria-expanded="true"] {
+    :scope[data-compact] .chat { grid-template-columns: 1fr; }
+    /* Positioned inside .chat (below #shell-bar) so #main's view-transition
+       stacking context never lets #shell-bar cover .chat__convs-head / New. */
+    :scope[data-compact] .chat__convs {
+      display: none;
+      position: absolute;
+      inset: 0 20% 0 0;
+      z-index: var(--z-drawer);
+      border-right: 1px solid var(--line-strong);
+    }
+    :scope[data-compact] .chat--convs-open .chat__convs { display: flex; }
+    /* The pane leaves a strip of the page showing, and that strip was live: the
+       tap that closed the pane also pressed whatever was under the finger, and
+       Send sits there. The scrim takes the tap instead. It is the page root's own
+       pseudo-element, so the click lands on the root and the existing
+       outside-click listener (utils.js dismissPaneOnOutsideClick) closes the
+       pane; nothing beneath it is reached. */
+    :scope[data-compact] .chat--convs-open::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: calc(var(--z-drawer) - 1);
+      background: var(--scrim);
+    }
+    :scope[data-compact] .chat__convs-head {
+      padding: var(--space-2) var(--space-3);
+    }
+    :scope[data-compact] .message-bubble { max-width: 92%; }
+    /* §7 touch floor padding for the bar's Load button + switch-warning actions. */
+    :scope[data-compact] .chat__load-btn,
+    :scope[data-compact] .chat__switch-actions .btn {
+      padding: 0.35rem var(--space-3);
+    }
+    /* Two tiers on a phone: Tier 1 lives in the 48px #shell-bar (via
+       ctx.shell.setHeader: Chats + Model + New). Tier 2 here is just the
+       slim single-line mono readout (.chat__readout), expanding into
+       .chat__bar-detail + #chat-engine-panel on tap (or auto-showing Load
+       when a cold model is selected). */
+    :scope[data-compact] .chat__bar {
+      flex-wrap: wrap;
+      min-height: 0;
+      row-gap: var(--space-1);
+      column-gap: 0.4rem;
+      padding: 0.15rem 0.6rem 0.2rem;
+    }
+    :scope[data-compact] .chat__bar-spacer { display: none; }
+    :scope[data-compact] .chat__readout {
+      position: relative;
+      display: block;
+      flex: 1 0 100%;
+      width: 100%;
+      min-width: 0;
+      min-height: var(--ctrl-h-sm);
+      padding: 4px var(--space-1);
+      margin: 0;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--r-ctl);
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      line-height: 1.35;
+      color: var(--ink-muted);
+      text-align: left;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    :scope[data-compact] .chat__readout[aria-expanded="true"] {
+      background: var(--surface-2);
+      color: var(--ink);
+      border-color: var(--line);
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    @media (hover: hover) {
+      :scope[data-compact] .chat__readout:where(:hover) {
         background: var(--surface-2);
         color: var(--ink);
         border-color: var(--line);
-        white-space: normal;
-        overflow-wrap: anywhere;
-      }
-      @media (hover: hover) {
-        .chat__readout:where(:hover) {
-          background: var(--surface-2);
-          color: var(--ink);
-          border-color: var(--line);
-        }
-      }
-      .chat__bar:not(.chat__bar--panel-open):not(.chat__bar--load-offered) .chat__bar-detail {
-        display: none;
-      }
-      /* Also shown, without a tap, whenever a load is on offer (chat.js
-         refreshLoadBtn): a cold model's Load used to sit behind the readout line
-         while the status line said to press it. */
-      .chat__bar--panel-open .chat__bar-detail,
-      .chat__bar--load-offered .chat__bar-detail {
-        display: flex;
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        scrollbar-width: none;
-        overscroll-behavior-x: contain;
-        align-items: center;
-        gap: 0.35rem;
-        flex: 1 0 100%;
-        min-width: 0;
-        order: 1;   /* after the readout line */
-        padding: var(--space-1) 0 0.05rem;
-        border-top: 1px solid var(--line);
-      }
-      .chat__bar-detail::-webkit-scrollbar {
-        display: none;
-      }
-      .chat__bar-load {
-        display: flex;
-        align-items: center;
-        gap: 0.35rem;
-        flex: 0 0 auto;
-        max-width: 100%;
-        min-width: 0;
-      }
-      .chat__load,
-      .chat__load-extras,
-      .chat__ctx { display: contents; }
-      .chat__load-select,
-      .chat__ctx-select,
-      .chat__ctx-custom {
-        flex: 0 1 auto;
-        min-width: 4rem;
-        min-height: var(--ctrl-h-touch);
-        padding: var(--space-1) var(--space-2);
-        font-size: var(--text-sm);
-        text-overflow: ellipsis;
-      }
-      .chat__ctx-select { flex: 0 1 auto; min-width: 7.25rem; }
-      .chat__load-select { flex: 1 1 8.5rem; min-width: 6.5rem; }
-      .chat__ctx-custom { max-width: 6rem; }
-      .message__branch-loom-prefix { display: none; }
-      .chat__load-btn {
-        flex: 0 0 auto;
-        min-height: var(--ctrl-h-touch);
-        padding: var(--space-1) var(--space-3);
-        font-size: var(--text-sm);
-      }
-      .chat__preset-chip,
-      .chat__sysprompt-chip,
-      .chat__decoding-chip,
-      .chat__engine-chip {
-        flex: 0 0 auto;
-        min-height: var(--ctrl-h);
-        padding: var(--space-1) 0.65rem;
-        font-size: var(--text-sm);
-        border-radius: 999px;
-        max-width: 14rem;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      @media (pointer: coarse), (hover: none) {
-        .chat__readout::after {
-          content: '';
-          position: absolute;
-          inset-inline: 0;
-          inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
-        }
-        .chat__preset-chip,
-        .chat__sysprompt-chip,
-        .chat__decoding-chip,
-        .chat__engine-chip {
-          min-height: var(--ctrl-h-touch);
-        }
-      }
-      .chat__messages { padding: var(--space-4) var(--space-3) var(--space-2); }
-      .chat__composer {
-        width: calc(100% - 2 * var(--space-3));
-        margin: 0 auto var(--space-1);
-        padding: 2px var(--space-2);
-        gap: 2px var(--space-2);
-      }
-      .chat__composer textarea {
-        min-height: var(--ctrl-h-touch);
-        padding: var(--space-1);
       }
     }
-
-    @media (max-height: 500px) and (pointer: coarse) {
-      .chat { grid-template-columns: 1fr; }
-      .chat__convs {
-        display: none;
-        position: absolute;
-        inset: 0 20% 0 0;
-        z-index: var(--z-drawer);
-        border-right: 1px solid var(--line-strong);
-      }
-      .chat--convs-open .chat__convs { display: flex; }
-      .chat--convs-open::before {
-        content: '';
-        position: absolute;
-        inset: 0;
-        z-index: calc(var(--z-drawer) - 1);
-        background: var(--scrim);
-      }
-      .chat__bar {
-        flex-wrap: wrap;
-        min-height: 0;
-        row-gap: var(--space-1);
-        column-gap: 0.4rem;
-        padding: 0.15rem 0.6rem 0.2rem;
-      }
-      .chat__bar-spacer { display: none; }
-      .chat__bar select { min-height: var(--ctrl-h-touch); }
-      .chat__readout {
-        position: relative;
-        display: block;
-        flex: 1 0 100%;
-        width: 100%;
-        min-width: 0;
-        min-height: var(--ctrl-h-sm);
-        padding: 4px var(--space-1);
-        margin: 0;
-        background: transparent;
-        border: 1px solid transparent;
-        border-radius: var(--r-ctl);
-        font-family: var(--mono);
-        font-size: var(--text-sm);
-        line-height: 1.35;
-        color: var(--ink-muted);
-        text-align: left;
-        cursor: pointer;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .chat__readout[aria-expanded="true"] {
-        background: var(--surface-2);
-        color: var(--ink);
-        border-color: var(--line);
-        white-space: normal;
-        overflow-wrap: anywhere;
-      }
-      .chat__readout::after {
+    :scope[data-compact] .chat__bar:not(.chat__bar--panel-open):not(.chat__bar--load-offered) .chat__bar-detail {
+      display: none;
+    }
+    /* Also shown, without a tap, whenever a load is on offer (chat.js
+       refreshLoadBtn): a cold model's Load used to sit behind the readout line
+       while the status line said to press it. */
+    :scope[data-compact] .chat__bar--panel-open .chat__bar-detail,
+    :scope[data-compact] .chat__bar--load-offered .chat__bar-detail {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      overscroll-behavior-x: contain;
+      align-items: center;
+      gap: 0.35rem;
+      flex: 1 0 100%;
+      min-width: 0;
+      order: 1;   /* after the readout line */
+      padding: var(--space-1) 0 0.05rem;
+      border-top: 1px solid var(--line);
+    }
+    :scope[data-compact] .chat__bar-detail::-webkit-scrollbar {
+      display: none;
+    }
+    :scope[data-compact] .chat__bar-load {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      flex: 0 0 auto;
+      max-width: 100%;
+      min-width: 0;
+    }
+    :scope[data-compact] .chat__load,
+    :scope[data-compact] .chat__load-extras,
+    :scope[data-compact] .chat__ctx { display: contents; }
+    :scope[data-compact] .chat__load-select,
+    :scope[data-compact] .chat__ctx-select,
+    :scope[data-compact] .chat__ctx-custom {
+      flex: 0 1 auto;
+      min-width: 4rem;
+      padding: var(--space-1) var(--space-2);
+      font-size: var(--text-sm);
+      text-overflow: ellipsis;
+    }
+    :scope[data-compact] .chat__ctx-select { flex: 0 1 auto; min-width: 7.25rem; }
+    :scope[data-compact] .chat__load-select { flex: 1 1 8.5rem; min-width: 6.5rem; }
+    :scope[data-compact] .chat__ctx-custom { max-width: 6rem; }
+    :scope[data-compact] .message__branch-loom-prefix { display: none; }
+    :scope[data-compact] .chat__load-btn {
+      flex: 0 0 auto;
+      padding: var(--space-1) var(--space-3);
+      font-size: var(--text-sm);
+    }
+    :scope[data-compact] .chat__preset-chip,
+    :scope[data-compact] .chat__sysprompt-chip,
+    :scope[data-compact] .chat__decoding-chip,
+    :scope[data-compact] .chat__engine-chip {
+      flex: 0 0 auto;
+      min-height: var(--ctrl-h);
+      padding: var(--space-1) 0.65rem;
+      font-size: var(--text-sm);
+      border-radius: 999px;
+      max-width: 14rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    @media (pointer: coarse), (hover: none) {
+      :scope[data-compact] .chat__readout::after {
         content: '';
         position: absolute;
         inset-inline: 0;
         inset-block: min(0px, calc((100% - var(--ctrl-h-touch)) / 2));
       }
-      .chat__bar:not(.chat__bar--panel-open):not(.chat__bar--load-offered) .chat__bar-detail {
-        display: none;
-      }
-      .chat__bar--panel-open .chat__bar-detail,
-      .chat__bar--load-offered .chat__bar-detail {
-        display: flex;
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        scrollbar-width: none;
-        overscroll-behavior-x: contain;
-        align-items: center;
-        gap: 0.35rem;
-        flex: 1 0 100%;
-        min-width: 0;
-        order: 1;
-        padding: var(--space-1) 0 0.05rem;
-        border-top: 1px solid var(--line);
-      }
-      .chat__bar--load-offered:not(.chat__bar--panel-open) {
-        flex-wrap: nowrap;
-        align-items: center;
-      }
-      .chat__bar--load-offered:not(.chat__bar--panel-open) .chat__readout {
-        flex: 1 1 12rem;
-        width: auto;
-      }
-      .chat__bar--load-offered:not(.chat__bar--panel-open) .chat__bar-detail {
-        flex: 0 1 auto;
-        order: 0;
-        padding: 0;
-        border-top: 0;
-      }
-      .chat__bar-detail::-webkit-scrollbar { display: none; }
-      .chat__bar-load {
-        display: flex;
-        align-items: center;
-        gap: 0.35rem;
-        flex: 0 0 auto;
-        max-width: 100%;
-        min-width: 0;
-      }
-      .chat__load,
-      .chat__load-extras,
-      .chat__ctx { display: contents; }
-      .chat__load-select,
-      .chat__ctx-select,
-      .chat__ctx-custom,
-      .chat__load-btn,
-      .chat__switch-actions .btn,
-      .chat__preset-chip,
-      .chat__sysprompt-chip,
-      .chat__decoding-chip,
-      .chat__engine-chip {
+      :scope[data-compact] .chat__preset-chip,
+      :scope[data-compact] .chat__sysprompt-chip,
+      :scope[data-compact] .chat__decoding-chip,
+      :scope[data-compact] .chat__engine-chip {
         min-height: var(--ctrl-h-touch);
-      }
-      .chat__preset-chip,
-      .chat__sysprompt-chip,
-      .chat__decoding-chip,
-      .chat__engine-chip {
-        flex: 0 0 auto;
-        padding: var(--space-1) 0.65rem;
-        font-size: var(--text-sm);
-        border-radius: 999px;
-        max-width: 14rem;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .chat__messages { padding: var(--space-2) var(--space-3); }
-      .chat__composer {
-        width: calc(100% - 2 * var(--space-3));
-        margin: 0 auto var(--space-1);
-        padding: 2px var(--space-2);
-        gap: 2px var(--space-2);
-      }
-      .chat__composer textarea {
-        min-height: var(--ctrl-h-touch);
-        padding: var(--space-1);
       }
     }
+    :scope[data-compact] .chat__messages { padding: var(--space-4) var(--space-3) var(--space-2); }
+    :scope[data-compact] .chat__composer {
+      width: calc(100% - 2 * var(--space-3));
+      margin: 0 auto var(--space-1);
+      padding: 2px var(--space-2);
+      gap: 2px;
+    }
+    :scope[data-compact] .chat__composer textarea {
+      min-height: var(--ctrl-h-touch);
+      padding: var(--space-1);
+    }
+
+    /* Landscape phone delta: keep Load inline with the readout to reclaim vertical space. */
+    :scope[data-phone-landscape] .chat__bar--load-offered:not(.chat__bar--panel-open) {
+      flex-wrap: nowrap;
+      align-items: center;
+    }
+    :scope[data-phone-landscape] .chat__bar--load-offered:not(.chat__bar--panel-open) .chat__readout {
+      flex: 1 1 12rem;
+      width: auto;
+    }
+    :scope[data-phone-landscape] .chat__bar--load-offered:not(.chat__bar--panel-open) .chat__bar-detail {
+      flex: 0 1 auto;
+      order: 0;
+      padding: 0;
+      border-top: 0;
+    }
+    :scope[data-phone-landscape] .chat__messages { padding: var(--space-2) var(--space-3); }
 
 
     .message-edit--dragover {
@@ -1175,6 +1033,7 @@
       max-height: 40dvh;
       overflow-y: auto;
       overscroll-behavior: contain;
+      overflow-anchor: none;
     }
     .chat__engine-panel-foot {
       display: flex;
@@ -1200,7 +1059,9 @@
           padding: 0.375rem var(--space-2);
           border-radius: var(--r-ctl);
         }
-        .chat__bar > select option:hover { background: var(--surface-2); }
+        @media (hover: hover) {
+          .chat__bar > select option:hover { background: var(--surface-2); }
+        }
         .chat__bar > select option:checked { background: var(--brand-tint); }
       }
     }

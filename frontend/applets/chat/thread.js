@@ -4,6 +4,7 @@
 import { createEl, autoGrow, armedConfirm, causeWords, formatTokens } from '../../js/utils.js';
 import { api } from '../../js/api.js';
 import { renderMarkdown } from '../../js/markdown.js';
+import { createTailFollower } from '../../js/tail-follow.js';
 import {
   canReadClipboardMedia,
   readClipboardMediaFiles,
@@ -25,11 +26,6 @@ import {
   blockSourceUrl,
   editedContentBlocks,
 } from './attachments.js';
-
-const STICK_SLACK_PX = 36;
-const REENGAGE_SLACK_PX = 24;
-const TOUCH_DETACH_PX = 8;
-const SCROLL_UP_DETACH_PX = 8;
 
 const STATS_SIG_CACHE = new WeakMap();
 
@@ -895,111 +891,50 @@ export function bindScrollIntent(ctx) {
   const s = ctx.state;
   const el = s.messagesEl;
   if (!el) return () => {};
-
-  const onTouchStart = (e) => {
-    s.scrollTouchActive = true;
-    s.scrollTouchStartY = e.touches?.[0]?.clientY ?? null;
-  };
-  const onTouchMove = (e) => {
-    if (s.scrollTouchStartY != null && e.touches?.[0]) {
-      const dy = e.touches[0].clientY - s.scrollTouchStartY;
-      // Finger pulling down scrolls content up toward earlier messages.
-      if (dy > TOUCH_DETACH_PX) {
-        s.scrollUserDetached = true;
-        s.pinnedTop = null;
-      }
-    }
-  };
-  const onTouchEnd = (e) => {
-    if (e.touches && e.touches.length > 0) return;
-    s.scrollTouchActive = false;
-    s.scrollTouchStartY = null;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (s.scrollUserDetached && dist <= REENGAGE_SLACK_PX) {
-      s.scrollUserDetached = false;
-      s.pinnedTop = el.scrollTop;
-    }
-    syncJumpBottomBtn(ctx, dist);
-  };
-  const onWheel = (e) => {
-    if (e.deltaY < 0) {
-      s.scrollUserDetached = true;
-      s.pinnedTop = null;
-    }
-  };
-  // Modern WebKit/Chrome already vsync-coalesce scroll events to one per frame;
-  // running directly (rather than deferring another frame via rAF) ensures
-  // scrollUserDetached and the jump-to-bottom button react before the next
-  // streaming pinToTail() tick can fight a user's upward scroll.
-  const onScroll = () => {
-    const top = el.scrollTop;
-    const dist = el.scrollHeight - top - el.clientHeight;
-    if (!s.scrollUserDetached && s.pinnedTop != null && top < s.pinnedTop - SCROLL_UP_DETACH_PX) {
-      s.scrollUserDetached = true;
-      s.pinnedTop = null;
-    } else if (s.scrollUserDetached && !s.scrollTouchActive && dist <= REENGAGE_SLACK_PX) {
-      s.scrollUserDetached = false;
-      s.pinnedTop = top;
-    }
-    syncJumpBottomBtn(ctx, dist);
-  };
-
-  const passive = { passive: true };
-  el.addEventListener('touchstart', onTouchStart, passive);
-  el.addEventListener('touchmove', onTouchMove, passive);
-  el.addEventListener('touchend', onTouchEnd, passive);
-  el.addEventListener('touchcancel', onTouchEnd, passive);
-  el.addEventListener('wheel', onWheel, passive);
-  el.addEventListener('scroll', onScroll, passive);
-
-  if (ctx.onSuspend) {
-    ctx.onSuspend(() => {
-      s.scrollTouchActive = false;
-      s.scrollTouchStartY = null;
-    });
-  }
-
+  const follower = createTailFollower(el, {
+    onDistanceChange: (dist) => syncJumpBottomBtn(ctx, dist),
+    onSuspend: ctx.onSuspend,
+  });
+  s.tailFollower = follower;
   return () => {
-    el.removeEventListener('touchstart', onTouchStart);
-    el.removeEventListener('touchmove', onTouchMove);
-    el.removeEventListener('touchend', onTouchEnd);
-    el.removeEventListener('touchcancel', onTouchEnd);
-    el.removeEventListener('wheel', onWheel);
-    el.removeEventListener('scroll', onScroll);
+    follower.dispose();
+    if (s.tailFollower === follower) s.tailFollower = null;
   };
 }
 
 export function scrollMessages(ctx, force = false) {
   const s = ctx.state;
-  const el = s.messagesEl;
+  const follower = s.tailFollower;
   if (force) {
-    s.scrollUserDetached = false;
-    s.scrollTouchActive = false;
-    s.scrollTouchStartY = null;
-  } else if (!followingTail(ctx)) return;
-  el.scrollTop = el.scrollHeight;
-  s.pinnedTop = el.scrollTop;
-  syncJumpBottomBtn(ctx, 0);
+    if (follower) follower.forceToBottom();
+    else if (s.messagesEl) {
+      s.messagesEl.scrollTop = s.messagesEl.scrollHeight;
+      syncJumpBottomBtn(ctx, 0);
+    }
+    return;
+  }
+  if (!followingTail(ctx)) return;
+  pinToTail(ctx);
 }
 
 export function followingTail(ctx) {
-  const s = ctx.state;
-  const el = s.messagesEl;
-  if (s.scrollTouchActive || s.scrollUserDetached) return false;
-  if (s.pinnedTop != null && Math.abs(el.scrollTop - s.pinnedTop) < 2) return true;
-  return el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLACK_PX;
+  const follower = ctx.state.tailFollower;
+  if (follower) return follower.following();
+  const el = ctx.state.messagesEl;
+  return el ? el.scrollHeight - el.scrollTop - el.clientHeight < 36 : false;
 }
 
 export function pinToTail(ctx) {
-  const s = ctx.state;
-  if (s.scrollTouchActive || s.scrollUserDetached) {
-    syncJumpBottomBtn(ctx);
+  const follower = ctx.state.tailFollower;
+  if (follower) {
+    follower.pin();
     return;
   }
-  const el = s.messagesEl;
-  el.scrollTop = el.scrollHeight;
-  s.pinnedTop = el.scrollTop;
-  syncJumpBottomBtn(ctx, 0);
+  const el = ctx.state.messagesEl;
+  if (el) {
+    el.scrollTop = el.scrollHeight;
+    syncJumpBottomBtn(ctx, 0);
+  }
 }
 
 function keepRowInView(ctx, msg) {

@@ -74,9 +74,11 @@
       background: var(--bg);
     }
 
-    .loom-weave-trigger:hover {
-      color: var(--ink);
-      border-color: var(--line-strong);
+    @media (hover: hover) {
+      .loom-weave-trigger:hover {
+        color: var(--ink);
+        border-color: var(--line-strong);
+      }
     }
 
     .loom-weave-trigger[data-save-state="saved"] {
@@ -101,7 +103,12 @@
       height: var(--ctrl-h-sm);
     }
 
-    .loom-title-input:hover,
+    @media (hover: hover) {
+      .loom-title-input:hover {
+        border-color: var(--line-strong);
+        background: var(--bg);
+      }
+    }
     .loom-title-input:focus {
       border-color: var(--line-strong);
       background: var(--bg);
@@ -140,8 +147,10 @@
       transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
     }
 
-    .loom-seg__btn:hover {
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-seg__btn:hover {
+        color: var(--ink);
+      }
     }
 
     .loom-seg__btn--active {
@@ -282,6 +291,8 @@
       gap: 4px;
       max-block-size: 200px;
       overflow-y: auto;
+      overscroll-behavior: contain;
+      overflow-anchor: none;
     }
 
     .loom-saved-empty {
@@ -360,8 +371,10 @@
       transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), scale var(--t-fast) var(--ease);
     }
 
-    .loom-lens-chip:hover {
-      border-color: var(--accent);
+    @media (hover: hover) {
+      .loom-lens-chip:hover {
+        border-color: var(--accent);
+      }
     }
 
     .loom-lens-chip:active {
@@ -451,7 +464,12 @@
       transition: background var(--t-fast) var(--ease), inline-size var(--t-fast) var(--ease);
     }
 
-    .loom-splitter:hover::before,
+    @media (hover: hover) {
+      .loom-splitter:hover::before {
+        inline-size: 2px;
+        background: var(--accent);
+      }
+    }
     .loom-splitter:focus-visible::before,
     .loom-split--dragging .loom-splitter::before {
       inline-size: 2px;
@@ -571,8 +589,10 @@
       transition: scale var(--t-fast) var(--ease);
     }
 
-    .loom-reticle:hover {
-      scale: 1.12;
+    @media (hover: hover) {
+      .loom-reticle:hover {
+        scale: 1.12;
+      }
     }
 
     .loom-stage-thumbs {
@@ -634,8 +654,10 @@
       background: var(--line-strong);
     }
 
-    .loom-stage-splitter:hover::before {
-      background: var(--accent);
+    @media (hover: hover) {
+      .loom-stage-splitter:hover::before {
+        background: var(--accent);
+      }
     }
 
     /* --- Left Pane Tab Bar (Tree | Canvas | Compare) --- */
@@ -673,9 +695,11 @@
       transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
     }
 
-    .loom-pane-tab:hover {
-      background: var(--surface-2);
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-pane-tab:hover {
+        background: var(--surface-2);
+        color: var(--ink);
+      }
     }
 
     .loom-pane-tab--active {
@@ -758,9 +782,11 @@
       background: var(--accent);
     }
 
-    .loom-trow:hover {
-      background: var(--surface-2);
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-trow:hover {
+        background: var(--surface-2);
+        color: var(--ink);
+      }
     }
 
     .loom-trow--path {
@@ -827,7 +853,9 @@
       transition: opacity var(--t-fast) var(--ease);
     }
 
-    .loom-trow:hover .loom-trow__actions,
+    @media (hover: hover) {
+      .loom-trow:hover .loom-trow__actions { opacity: 1; }
+    }
     .loom-trow:focus-within .loom-trow__actions,
     .loom-trow--active .loom-trow__actions,
     .loom-trow--starred .loom-trow__actions {
@@ -845,9 +873,11 @@
       cursor: pointer;
     }
 
-    .loom-icon-btn:hover {
-      background: var(--bg);
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-icon-btn:hover {
+        background: var(--bg);
+        color: var(--ink);
+      }
     }
 
     .loom-icon-btn--starred {
@@ -938,9 +968,11 @@
       transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
     }
 
-    .loom-cnode:hover {
-      border-color: var(--accent);
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-cnode:hover {
+        border-color: var(--accent);
+        color: var(--ink);
+      }
     }
 
     .loom-cnode--path {
@@ -1043,8 +1075,10 @@
       transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
     }
 
-    .loom-compare-card:hover {
-      border-color: var(--line-strong);
+    @media (hover: hover) {
+      .loom-compare-card:hover {
+        border-color: var(--line-strong);
+      }
     }
 
     .loom-compare-card--active {
@@ -1087,8 +1121,6 @@
       line-height: 1.55;
       white-space: pre-wrap;
       word-break: break-word;
-      max-block-size: 380px;
-      overflow-y: auto;
       color: var(--ink);
     }
 
@@ -1198,9 +1230,11 @@
       cursor: pointer;
     }
 
-    .loom-voice-chip:hover {
-      border-color: var(--accent);
-      color: var(--accent);
+    @media (hover: hover) {
+      .loom-voice-chip:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
     }
 
     /* Document scroller & continuous inline-flow prose */
@@ -1245,8 +1279,8 @@
       word-break: break-word;
       font-family: var(--mono);
       font-size: var(--text-xs);
-      max-block-size: 220px;
-      overflow-y: auto;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
     }
 
     .loom-split-bar {
@@ -1300,8 +1334,10 @@
       transition: background var(--t-fast) var(--ease);
     }
 
-    .loom-seg-anc:hover {
-      background: color-mix(in oklch, var(--brand-tint) 65%, transparent);
+    @media (hover: hover) {
+      .loom-seg-anc:hover {
+        background: color-mix(in oklch, var(--brand-tint) 65%, transparent);
+      }
     }
 
     .loom-seg-anc--selected {
@@ -1326,9 +1362,11 @@
       user-select: none;
     }
 
-    .loom-inline-fork:hover {
-      background: var(--brand-tint);
-      border-color: var(--accent);
+    @media (hover: hover) {
+      .loom-inline-fork:hover {
+        background: var(--brand-tint);
+        border-color: var(--accent);
+      }
     }
 
     .loom-tail {
@@ -1421,9 +1459,11 @@
       transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), scale var(--t-fast) var(--ease);
     }
 
-    .loom-starter-btn:hover {
-      border-color: var(--accent);
-      background: var(--brand-tint);
+    @media (hover: hover) {
+      .loom-starter-btn:hover {
+        border-color: var(--accent);
+        background: var(--brand-tint);
+      }
     }
 
     .loom-starter-btn:active {
@@ -1475,9 +1515,11 @@
       transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
     }
 
-    .loom-arm-pill:hover {
-      border-color: var(--accent);
-      background: var(--brand-tint);
+    @media (hover: hover) {
+      .loom-arm-pill:hover {
+        border-color: var(--accent);
+        background: var(--brand-tint);
+      }
     }
 
     .loom-arm-pill--custom {
@@ -1571,9 +1613,11 @@
       cursor: pointer;
     }
 
-    .loom-footer__help:hover {
-      border-color: var(--accent);
-      color: var(--ink);
+    @media (hover: hover) {
+      .loom-footer__help:hover {
+        border-color: var(--accent);
+        color: var(--ink);
+      }
     }
 
     /* ================= phone companion mode (<= 768px) ================= */
@@ -1690,24 +1734,17 @@
       }
       .loom-seg__btn,
       .loom-pane-tab,
-      .loom-weave-trigger,
       .loom-arm-pill,
-      .loom-actionbar .btn,
       .loom-starter-btn,
-      .loom-canvas-hud .btn,
       .loom-lens-chip,
       .loom-voice-chip,
-      .loom-star-filter,
       .loom-icon-btn,
       .loom-trow__fold,
       .loom-inline-fork,
       .loom-saved-row__open,
-      .loom-saved-row__del,
       .loom-footer__help,
       .loom-stage-thumb,
-      .loom-slot__lock,
-      .loom-popover__actions .btn,
-      .loom-split-bar__actions .btn {
+      .loom-slot__lock {
         min-block-size: var(--ctrl-h-touch);
       }
       .loom-trow { touch-action: manipulation; }

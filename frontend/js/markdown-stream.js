@@ -96,11 +96,17 @@ export class MarkdownStream {
     this.boundary = 0;
     this.unsafe = false;
     this.prefixNodes = 0;
+    this.fenceStart = -1;
+    this.fenceIndent = 0;
+    this.fenceBodyStart = null;
+    this.fenceCodeEl = null;
+    this.fenceRenderedLen = 0;
   }
 
   // Render `text` (the full accumulated message) into the container.
   render(text) {
     if (text === this.text) return;
+    const prevText = this.text;
     const prevBoundary = this.boundary;
     this.text = text;
     if (!this.unsafe) this.scan(text);
@@ -110,11 +116,46 @@ export class MarkdownStream {
       // split can be shown safe. Fall back to the whole-document render --
       // correctness over speed, and rare enough in model output to be worth
       // paying for outright rather than approximating.
+      this.fenceCodeEl = null;
+      this.fenceRenderedLen = 0;
       this.el.innerHTML = renderMarkdown(text);
       this.prefixNodes = 0;
       this.boundary = 0;
       return;
     }
+
+    // Open-fence fast path: while streaming inside an unclosed zero-indent
+    // fenced code block that starts at `this.boundary`, append deltas directly
+    // into its live <code> text node so long code blocks stay O(delta) and keep
+    // horizontal scroll position and text selection intact.
+    const canFastAppendFence = this.inFence
+      && this.boundary === this.fenceStart
+      && this.fenceIndent === 0
+      && this.fenceBodyStart != null
+      && text.length >= prevText.length
+      && text.startsWith(prevText.slice(0, this.fenceBodyStart))
+      && !/^ {0,3}[`~]/.test(text.slice(this.scanPos));
+
+    if (canFastAppendFence && this.fenceCodeEl && this.fenceCodeEl.isConnected
+        && this.boundary === prevBoundary) {
+      const start = this.fenceBodyStart + this.fenceRenderedLen;
+      const delta = text.slice(start);
+      if (!delta.includes('\r')) {
+        if (delta.length > 0) {
+          const node = this.fenceCodeEl.firstChild;
+          if (node && node.nodeType === 3 && node.length === this.fenceRenderedLen) {
+            node.appendData(delta);
+          } else {
+            this.fenceCodeEl.textContent = text.slice(this.fenceBodyStart);
+          }
+          this.fenceRenderedLen += delta.length;
+        }
+        return;
+      }
+    }
+
+    this.fenceCodeEl = null;
+    this.fenceRenderedLen = 0;
 
     if (this.boundary > prevBoundary) {
       // Commit [prevBoundary, boundary) as prefix. Both ends are safe splits,
@@ -125,6 +166,15 @@ export class MarkdownStream {
       this.prefixNodes += nodes.length;
     }
     this.replaceTail(parseNodes(renderMarkdown(text.slice(this.boundary))));
+
+    if (canFastAppendFence && !text.slice(this.fenceBodyStart).includes('\r')) {
+      const codeEl = this.el.lastElementChild?.querySelector?.('pre > code') ?? null;
+      const expected = text.slice(this.fenceBodyStart);
+      if (codeEl && codeEl.textContent === expected) {
+        this.fenceCodeEl = codeEl;
+        this.fenceRenderedLen = expected.length;
+      }
+    }
   }
 
   // Swap everything after the committed prefix for `nodes`. Prefix nodes are
@@ -146,15 +196,19 @@ export class MarkdownStream {
       if (nl === -1) break;
       let end = nl;
       if (end > i && text[end - 1] === '\r') end--;
-      this.consumeLine(text.slice(i, end), i);
+      this.consumeLine(text.slice(i, end), i, nl + 1);
       i = nl + 1;
     }
     this.scanPos = i;
   }
 
-  consumeLine(line, start) {
+  consumeLine(line, start, nextPos = start + line.length + 1) {
     if (this.inFence) {
-      if (this.closesFence(line)) this.inFence = false;
+      if (this.closesFence(line)) {
+        this.inFence = false;
+        this.fenceStart = -1;
+        this.fenceBodyStart = null;
+      }
       // A blank line INSIDE a fence is content, not a block break.
       this.prevBlank = false;
       return;
@@ -170,6 +224,9 @@ export class MarkdownStream {
       this.inFence = true;
       this.fenceChar = fence[1][0];
       this.fenceLen = fence[1].length;
+      this.fenceStart = start;
+      this.fenceIndent = line.length - line.trimStart().length;
+      this.fenceBodyStart = nextPos;
     }
     this.prevBlank = false;
   }
