@@ -271,3 +271,26 @@ test('Wave F2: streamTypedSSE joins multi-line data, flushes trailing EOF frame,
     globalThis.fetch = origFetch;
   }
 });
+
+test('streamTypedSSE cursor scanner parses mixed CRLF/LF multi-frame chunk and split tail in order', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => makeStreamResponse([
+      'event: content_block_delta\r\ndata: {"i":1}\r\n\r\nevent: content_block_delta\ndata: {"i":2}\n\nevent: content_block_delta\r\ndata: {"i":',
+      '3}\r\n\r\nevent: message_stop\ndata: {"done":true}\n\n',
+    ]);
+    const seen = [];
+    const { aborted } = await streamTypedSSE('/v1/messages', {}, {
+      onEvent: (type, data) => seen.push([type, data]),
+    });
+    assert.equal(aborted, false);
+    assert.deepEqual(seen, [
+      ['content_block_delta', { i: 1 }],
+      ['content_block_delta', { i: 2 }],
+      ['content_block_delta', { i: 3 }],
+      ['message_stop', { done: true }],
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -13,6 +13,7 @@
 import { api, hasActiveSession, onSessionChange } from '../js/api.js';
 
 const FRESH_MS = 5000;
+const RESUME_STALE_MS = 15000;
 
 function raceAbort(promise, signal) {
   if (!signal) return promise;
@@ -46,12 +47,14 @@ export function createServerStore(client = api) {
   let modelsById = new Map();
   let modelsLoadedAt = 0;
   let modelsInFlight = null;
+  let lastModelsSig = null;
 
   let adminModels = [];
   let adminById = new Map();
   let loadedIds = new Set();
   let adminLoadedAt = 0;
   let adminInFlight = null;
+  let lastAdminSig = null;
 
   let presets = [];
   let presetsLoadedAt = 0;
@@ -70,18 +73,26 @@ export function createServerStore(client = api) {
   }
 
   function applyModels(rows) {
-    models = Array.isArray(rows) ? rows : [];
+    const next = Array.isArray(rows) ? rows : [];
+    const sig = JSON.stringify(next);
+    const changed = sig !== lastModelsSig;
+    models = next;
     modelsById = new Map(models.map((m) => [m.id, m]));
     modelsLoadedAt = Date.now();
-    emit('models', { models });
+    lastModelsSig = sig;
+    if (changed) emit('models', { models });
   }
 
   function applyAdminModels(rows) {
-    adminModels = Array.isArray(rows) ? rows : [];
+    const next = Array.isArray(rows) ? rows : [];
+    const sig = JSON.stringify(next);
+    const changed = sig !== lastAdminSig;
+    adminModels = next;
     adminById = new Map(adminModels.map((m) => [m.id, m]));
     loadedIds = new Set(adminModels.filter((m) => m.loaded).map((m) => m.id));
     adminLoadedAt = Date.now();
-    emit('admin', { adminModels, loadedIds });
+    lastAdminSig = sig;
+    if (changed) emit('admin', { adminModels, loadedIds });
   }
 
   async function getModels({ force = false, signal } = {}) {
@@ -153,6 +164,7 @@ export function createServerStore(client = api) {
     if (row.loaded) loadedIds.add(row.id);
     else loadedIds.delete(row.id);
     if (adminLoadedAt > 0) adminLoadedAt = Date.now();
+    lastAdminSig = JSON.stringify(adminModels);
     emit('admin', { adminModels, loadedIds, updated: row });
   }
 
@@ -201,17 +213,27 @@ export function createServerStore(client = api) {
       emit('session', { hasSession: session });
     });
     let lastResumeAt = 0;
-    const onResume = () => {
+    let hiddenAt = 0;
+    const onResume = ({ persisted = false } = {}) => {
       const now = Date.now();
       if (now - lastResumeAt < 250) return;
       lastResumeAt = now;
+      const awayMs = hiddenAt > 0 ? now - hiddenAt : Infinity;
+      hiddenAt = 0;
+      if (!persisted && awayMs < RESUME_STALE_MS && modelsLoadedAt > 0 && adminLoadedAt > 0) {
+        return;
+      }
       refresh({ force: true, models: true, admin: true }).catch(() => {});
     };
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') onResume();
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        onResume({ persisted: false });
+      }
     });
     window.addEventListener('pageshow', (e) => {
-      if (e.persisted) onResume();
+      if (e.persisted) onResume({ persisted: true });
     });
   }
 

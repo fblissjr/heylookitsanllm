@@ -472,3 +472,27 @@ test('throttleToInterval schedules leading-edge paint directly on rAF without se
     globalThis.cancelAnimationFrame = origCancelRaf;
   }
 });
+
+test('v2.0.535: orphan cursor, static Loom streaming edge, and --vvh full-height dialogs', () => {
+  const chatCss = readFileSync(new URL('../../frontend/applets/chat/chat.css', import.meta.url), 'utf8');
+  assert.match(chatCss, /\.message--streaming\s+\.message-content:not\(:empty\)::after/);
+  assert.doesNotMatch(chatCss, /\.message--streaming\s+\.message-content::after/);
+
+  const loomCss = readFileSync(new URL('../../frontend/applets/loom/loom.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(loomCss, /loom-edge-pulse/);
+
+  const shellCss = readFileSync(new URL('../../frontend/css/shell.css', import.meta.url), 'utf8');
+  const switcherBlock = shellCss.match(/\.switcher-sheet\s*\{[^}]*\}/);
+  const drawerBlock = shellCss.match(/dialog\.drawer\s*\{[^}]*\}/);
+  assert.ok(switcherBlock && /height:\s*var\(--vvh,\s*100dvh\)/.test(switcherBlock[0]), '.switcher-sheet must use var(--vvh, 100dvh)');
+  assert.ok(drawerBlock && /height:\s*var\(--vvh,\s*100dvh\)/.test(drawerBlock[0]), 'dialog.drawer must use var(--vvh, 100dvh)');
+  assert.ok(drawerBlock && /max-height:\s*var\(--vvh,\s*100dvh\)/.test(drawerBlock[0]), 'dialog.drawer max-height must use var(--vvh, 100dvh)');
+
+  const appCss = readFileSync(new URL('../../frontend/css/app.css', import.meta.url), 'utf8');
+  const pickerBlock = appCss.match(/\.preset-picker-dialog\s*\{[^}]*\}/);
+  const sheetBlock = appCss.match(/\.sysprompt-sheet\s*\{[^}]*\}/);
+  assert.ok(pickerBlock && /height:\s*var\(--vvh,\s*100dvh\)/.test(pickerBlock[0]), '.preset-picker-dialog must use var(--vvh, 100dvh)');
+  assert.ok(pickerBlock && /max-height:\s*var\(--vvh,\s*100dvh\)/.test(pickerBlock[0]), '.preset-picker-dialog max-height must use var(--vvh, 100dvh)');
+  assert.ok(sheetBlock && /height:\s*var\(--vvh,\s*100dvh\)/.test(sheetBlock[0]), '.sysprompt-sheet must use var(--vvh, 100dvh)');
+  assert.ok(sheetBlock && !/--sheet-vh/.test(sheetBlock[0]), '.sysprompt-sheet must not depend on --sheet-vh');
+});

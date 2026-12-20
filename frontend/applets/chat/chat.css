@@ -303,7 +303,7 @@
     }
     .message-content th { background: var(--surface-2); font-weight: 600; }
 
-    .message--streaming .message-content::after {
+    .message--streaming .message-content:not(:empty)::after {
       content: "";
       display: inline-block;
       width: 2px;
@@ -314,7 +314,7 @@
       animation: blink 1s steps(1) infinite;
     }
     @media (prefers-reduced-motion: reduce) {
-      .message--streaming .message-content::after { animation: none; opacity: 0.6; }
+      .message--streaming .message-content:not(:empty)::after { animation: none; opacity: 0.6; }
     }
 
     .thinking {
@@ -381,12 +381,12 @@
     }
 
     .message-edit { display: flex; flex-direction: column; gap: 0.4rem; width: 100%; }
-    .message-edit textarea { width: 100%; min-height: 4rem; resize: vertical; font-size: var(--text-body); }
+    .message-edit textarea { width: 100%; min-height: 4rem; max-height: clamp(120px, calc(var(--vvh, 100dvh) * 0.38), 480px); resize: vertical; font-size: var(--text-body); }
     .message-edit__buttons { display: flex; flex-wrap: wrap; gap: 0.4rem; justify-content: flex-end; }
     /* Two-box editor (thinking + response): captions tell them apart; the
        thinking box is visually secondary (mono, like the rendered block). */
     .message-edit__label { text-transform: uppercase; letter-spacing: 0.04em; }
-    .message-edit textarea.message-edit__thinking { font-family: var(--mono); min-height: 3rem; }
+    .message-edit textarea.message-edit__thinking { font-family: var(--mono); min-height: 3rem; max-height: clamp(96px, calc(var(--vvh, 100dvh) * 0.22), 220px); }
 
     /* Prompt preview (v1.79.62): the exact string the model is fed, special
        tokens marked. Lives in the editor (Save & Continue's view) and above the
@@ -808,8 +808,6 @@
         field-sizing: content;
       }
       .chat__composer textarea { max-height: min(200px, calc(var(--vvh, 100dvh) * 0.32)); }
-      .message-edit textarea { max-height: var(--edit-max-h, min(400px, 45dvh)); }
-      .message-edit textarea.message-edit__thinking { max-height: var(--edit-think-max-h, min(180px, 24dvh)); }
     }
 
     :scope[data-compact] .chat { grid-template-columns: 1fr; }

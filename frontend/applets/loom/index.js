@@ -150,6 +150,11 @@ export default createApplet({
       renderPhoneSwitch(ctx);
     }, 120);
 
+    ctx.onHide(() => {
+      s.paint?.cancel?.();
+      s.syncEditMirrors?.cancel?.();
+    });
+
     const onKeyDown = (e) => { if (ctx.alive && ctx.active) handleGlobalKey(ctx, e); };
     document.addEventListener('keydown', onKeyDown);
     ctx.onTeardown(() => document.removeEventListener('keydown', onKeyDown));

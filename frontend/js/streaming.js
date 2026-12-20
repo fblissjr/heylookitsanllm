@@ -99,10 +99,11 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
       }
       buf += decoder.decode(value, { stream: true });
 
+      let cursor = 0;
       let sep, sepLen;
       while (true) {
-        const crlfSep = buf.indexOf('\r\n\r\n');
-        const lfSep = buf.indexOf('\n\n');
+        const crlfSep = buf.indexOf('\r\n\r\n', cursor);
+        const lfSep = buf.indexOf('\n\n', cursor);
         if (crlfSep === -1 && lfSep === -1) break;
         if (crlfSep !== -1 && (lfSep === -1 || crlfSep < lfSep)) {
           sep = crlfSep;
@@ -111,10 +112,11 @@ export async function streamTypedSSE(url, body, { signal, requestId: reqId, onRe
           sep = lfSep;
           sepLen = 2;
         }
-        const eventText = buf.slice(0, sep);
-        buf = buf.slice(sep + sepLen);
+        const eventText = buf.slice(cursor, sep);
+        cursor = sep + sepLen;
         dispatchBlock(eventText);
       }
+      if (cursor > 0) buf = buf.slice(cursor);
     }
     return { aborted: false };
   } catch (err) {

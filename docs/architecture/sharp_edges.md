@@ -1770,6 +1770,28 @@ entry's teardown deleted `mountedEntries[id]` unconditionally, evicting a
 newer mount of the same applet that had cached itself meanwhile, so it now
 deletes only its own entry.
 
+### Dialog viewport height, wake sync, and idle animation hygiene (v2.0.535)
+
+- **Full-height dialogs must use `var(--vvh, 100dvh)`, not bare `100dvh`.** On
+  iOS Safari, `100dvh` does not shrink when the virtual keyboard opens, which
+  traps the lower scroll region of `.switcher-sheet`, `dialog.drawer`, and
+  `.preset-picker-dialog` behind the keyboard. `core/shell.js` maintains `--vvh`
+  once on `:root`; widgets should consume it in CSS instead of attaching
+  duplicate `visualViewport` listeners (`prompt-section.js` and `thread.js`
+  dropped theirs).
+- **Brief visibility wakes must not force uncached refetches or duplicate emits.**
+  On iOS, Notification Center, share sheets, and fast app switches emit
+  `visibilitychange -> visible`. `core/server.js` skips forced wake refreshes
+  under `RESUME_STALE_MS` (15 s) when both caches are warm (unless `pageshow`
+  reports `persisted`), and suppresses `'models'`/`'admin'` emits when the
+  serialized payload signature is unchanged.
+- **Avoid continuous smooth infinite animations during streaming.** Smooth
+  composited animations like Loom's old `loom-edge-pulse` keep ProMotion
+  displays paced at 120 Hz for the full run; keep streaming edges static
+  (dashed accent) and gate Chat's streaming cursor on
+  `.message-content:not(:empty)::after` so cold loads and thinking-only phases
+  do not blink an orphan cursor.
+
 ## MLX engine
 
 ### Media placement

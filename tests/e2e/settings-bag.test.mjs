@@ -313,3 +313,37 @@ test('toMessagesParams export and Loom sanitizeParamsForModel honor depthOffered
   assert.equal(params.reasoning_effort, undefined);
   assert.equal(params.thinking, undefined);
 });
+
+test('createServerStore skips re-emitting models/admin when forced refreshes return unchanged payloads', async () => {
+  let modelsPayload = [{ id: 'm1', capabilities: ['chat'], engine: {} }];
+  let adminPayload = [{ id: 'm1', provider: 'mlx', loaded: false }];
+  const store = createServerStore({
+    async listModels() { return { data: modelsPayload }; },
+    async adminListModels() { return { models: adminPayload }; },
+  });
+  let modelEvents = 0;
+  let adminEvents = 0;
+  store.on('models', () => { modelEvents += 1; });
+  store.on('admin', () => { adminEvents += 1; });
+
+  await store.refresh({ force: true });
+  assert.equal(modelEvents, 1);
+  assert.equal(adminEvents, 1);
+
+  await store.refresh({ force: true });
+  assert.equal(modelEvents, 1);
+  assert.equal(adminEvents, 1);
+
+  adminPayload = [{ id: 'm1', provider: 'mlx', loaded: true }];
+  await store.refresh({ force: true });
+  assert.equal(modelEvents, 1);
+  assert.equal(adminEvents, 2);
+
+  modelsPayload = [
+    { id: 'm1', capabilities: ['chat'], engine: {} },
+    { id: 'm2', capabilities: ['chat'], engine: {} },
+  ];
+  await store.refresh({ force: true });
+  assert.equal(modelEvents, 2);
+  assert.equal(adminEvents, 2);
+});

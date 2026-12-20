@@ -523,3 +523,25 @@ test('Wave F3/F4: attachableFiles accepts empty-MIME HEIC/HEIF photos and armedC
   btn.disarm();
   assert.equal(btn.attrs['aria-label'], 'Delete conversation');
 });
+
+test('audio and video attachment prepare() do not allocate unused previewUrl Blob URLs', async () => {
+  const audioFile = { name: 'clip.wav', type: 'audio/wav', size: 128 };
+  const videoFile = { name: 'clip.mp4', type: 'video/mp4', size: 1024 };
+  const origCreate = URL.createObjectURL;
+  let createCalls = 0;
+  URL.createObjectURL = () => {
+    createCalls += 1;
+    return 'blob:unexpected';
+  };
+  try {
+    const audioEntry = await ATTACH_KINDS.audio.prepare(audioFile);
+    const videoEntry = await ATTACH_KINDS.video.prepare(videoFile);
+    assert.equal(createCalls, 0);
+    assert.equal('previewUrl' in audioEntry, false);
+    assert.equal('previewUrl' in videoEntry, false);
+    assert.equal(audioEntry.name, 'clip.wav');
+    assert.equal(videoEntry.sizeBytes, 1024);
+  } finally {
+    URL.createObjectURL = origCreate;
+  }
+});

@@ -159,6 +159,8 @@ export function createCanvasController({
 
   // 1-pointer drag-to-pan (including over cards past a 6px slop) + 2-pointer pinch-to-zoom & midpoint pan
   const activePointers = new Map();
+  let windowEndListeners = false;
+  let hoveredNodeId = null;
   let panState = null;
   let pinchState = null;
   let suppressNextClick = false;
@@ -193,6 +195,20 @@ export function createCanvasController({
     }
   }, true);
 
+  function attachWindowEndListeners() {
+    if (windowEndListeners) return;
+    window.addEventListener('pointerup', endPointer);
+    window.addEventListener('pointercancel', endPointer);
+    windowEndListeners = true;
+  }
+
+  function detachWindowEndListeners() {
+    if (!windowEndListeners) return;
+    window.removeEventListener('pointerup', endPointer);
+    window.removeEventListener('pointercancel', endPointer);
+    windowEndListeners = false;
+  }
+
   wrap.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (e.target.closest('.loom-canvas-hud')) return;
@@ -203,6 +219,7 @@ export function createCanvasController({
       y: e.clientY,
       startedOnNode,
     });
+    attachWindowEndListeners();
 
     if (activePointers.size === 1) {
       suppressNextClick = false;
@@ -295,12 +312,46 @@ export function createCanvasController({
 
     panState = null;
     wrap.classList.remove('loom-canvas-wrap--panning');
+    if (activePointers.size === 0) detachWindowEndListeners();
   };
   wrap.addEventListener('pointerup', endPointer);
   wrap.addEventListener('pointercancel', endPointer);
   wrap.addEventListener('lostpointercapture', endPointer);
-  window.addEventListener('pointerup', endPointer);
-  window.addEventListener('pointercancel', endPointer);
+
+  nodesLayer.addEventListener('click', (e) => {
+    const card = e.target.closest('.loom-cnode[data-node-id]');
+    if (!card) return;
+    if (e.target.closest('.loom-icon-btn')) {
+      e.stopPropagation();
+      onToggleStar?.(card.dataset.nodeId);
+      return;
+    }
+    onSelect?.(card.dataset.nodeId);
+  });
+  nodesLayer.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button')) return;
+    const card = e.target.closest('.loom-cnode[data-node-id]');
+    if (!card) return;
+    e.preventDefault();
+    onSelect?.(card.dataset.nodeId);
+  });
+  nodesLayer.addEventListener('pointerover', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const nextId = e.target.closest('.loom-cnode[data-node-id]')?.dataset.nodeId ?? null;
+    if (nextId !== hoveredNodeId) {
+      hoveredNodeId = nextId;
+      onHover?.(nextId);
+    }
+  });
+  nodesLayer.addEventListener('pointerout', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const nextId = e.relatedTarget?.closest?.('.loom-cnode[data-node-id]')?.dataset.nodeId ?? null;
+    if (nextId !== hoveredNodeId) {
+      hoveredNodeId = nextId;
+      onHover?.(nextId);
+    }
+  });
 
   wrap.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -360,10 +411,6 @@ export function createCanvasController({
         'aria-label': starred ? 'Unstar branch' : 'Star branch',
         title: starred ? 'Unstar branch' : 'Star branch',
       }, [starred ? '★' : '☆']);
-      starBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        onToggleStar?.(item.id);
-      });
 
       const footLeft = [];
       if (streaming) {
@@ -397,22 +444,6 @@ export function createCanvasController({
         ]),
       ]);
 
-      card.addEventListener('click', () => onSelect?.(item.id));
-      card.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect?.(item.id);
-        }
-      });
-      card.addEventListener('pointerenter', (e) => {
-        if (e.pointerType !== 'mouse') return;
-        onHover?.(item.id);
-      });
-      card.addEventListener('pointerleave', (e) => {
-        if (e.pointerType !== 'mouse') return;
-        onHover?.(null);
-      });
-
       cardEls.push(card);
     }
     nodesLayer.replaceChildren(...cardEls);
@@ -436,8 +467,8 @@ export function createCanvasController({
       cancelAnimationFrame(transformRaf);
       transformRaf = null;
     }
-    window.removeEventListener('pointerup', endPointer);
-    window.removeEventListener('pointercancel', endPointer);
+    detachWindowEndListeners();
+    hoveredNodeId = null;
     activePointers.clear();
     panState = null;
     pinchState = null;

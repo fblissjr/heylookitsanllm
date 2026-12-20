@@ -378,7 +378,7 @@
   .switcher-sheet {
     display: flex;
     flex-direction: column;
-    height: 100dvh;
+    height: var(--vvh, 100dvh);
     contain: layout style;
     background: var(--surface);
     border-inline-end: 1px solid var(--line-strong);
@@ -559,8 +559,8 @@
     inset-inline-end: 0;
     width: min(26rem, 100dvw);
     max-width: 100dvw;
-    height: 100dvh;
-    max-height: 100dvh;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
     margin: 0;
     padding: 0;
     padding-inline-end: env(safe-area-inset-right, 0px);

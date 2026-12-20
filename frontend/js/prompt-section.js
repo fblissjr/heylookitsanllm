@@ -221,7 +221,6 @@ export function createPromptSection(ctx, adapter) {
   let sheetDialog = null;
   let sheetArea = null;
   let sheetClearBtn = null;
-  let detachSheetVv = null;
   let openSnapshot = null;
 
   function paintPreview() {
@@ -453,11 +452,8 @@ export function createPromptSection(ctx, adapter) {
         sheetArea,
       ]);
 
-      // Always clean up visualViewport listener & reset returnValue on close
-      // (covers Done, Cancel, and Escape equally).
+      // Reset returnValue on close (covers Done, Cancel, and Escape equally).
       sheetDialog.addEventListener('close', () => {
-        detachSheetVv?.();
-        detachSheetVv = null;
         sheetClearBtn?.disarm();
         const reason = sheetDialog?.returnValue ?? '';
         if (sheetDialog) sheetDialog.returnValue = '';
@@ -479,27 +475,6 @@ export function createPromptSection(ctx, adapter) {
 
     sheetArea.value = rawText;
     sheetClearBtn.disabled = !normalize(rawText);
-    let vvRaf = null;
-    const syncVv = () => {
-      const h = Math.round(window.visualViewport?.height || window.innerHeight || 640);
-      sheetDialog?.style.setProperty('--sheet-vh', `${h}px`);
-    };
-    const scheduleVv = () => {
-      if (vvRaf !== null) return;
-      vvRaf = requestAnimationFrame(() => {
-        vvRaf = null;
-        syncVv();
-      });
-    };
-    syncVv();
-    detachSheetVv?.();
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', scheduleVv);
-      detachSheetVv = () => {
-        if (vvRaf !== null) { cancelAnimationFrame(vvRaf); vvRaf = null; }
-        window.visualViewport?.removeEventListener('resize', scheduleVv);
-      };
-    }
     if (!sheetDialog.open && typeof sheetDialog.showModal === 'function') {
       sheetDialog.showModal();
     }
@@ -581,8 +556,6 @@ export function createPromptSection(ctx, adapter) {
   }
 
   const cleanupSheet = () => {
-    detachSheetVv?.();
-    detachSheetVv = null;
     if (sheetDialog?.open) sheetDialog.close('done');
     sheetDialog?.remove();
     sheetDialog = null;

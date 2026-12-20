@@ -972,13 +972,22 @@ export default createApplet({
       setStatus(sttTelemetry, 'Cancelled.');
     });
 
+    let sttCopyTimer = null;
+    ctx.onTeardown(() => {
+      clearTimeout(sttCopyTimer);
+      sttCopyTimer = null;
+    });
     sttCopyBtn.addEventListener('click', async () => {
       if (!sttTranscript.value) return;
       try {
         await navigator.clipboard.writeText(sttTranscript.value);
         if (!ctx.alive) return;
         sttCopyBtn.textContent = 'Copied';
-        setTimeout(() => { if (ctx.alive) sttCopyBtn.textContent = 'Copy transcript'; }, 1500);
+        clearTimeout(sttCopyTimer);
+        sttCopyTimer = setTimeout(() => {
+          sttCopyTimer = null;
+          if (ctx.alive) sttCopyBtn.textContent = 'Copy transcript';
+        }, 1500);
       } catch (err) {
         if (ctx.alive) setStatus(sttTelemetry, `Copy failed: ${err.message}`, true);
       }

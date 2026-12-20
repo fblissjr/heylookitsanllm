@@ -40,7 +40,7 @@ export const ATTACH_KINDS = {
     key: 'audio',
     mime: 'audio/', cap: 'audio', stateKey: 'pendingAudio', max: MAX_ATTACH_AUDIO,
     label: 'audio clip',
-    prepare: async (f) => ({ blob: f, previewUrl: URL.createObjectURL(f), mediaType: f.type, name: f.name }),
+    prepare: async (f) => ({ blob: f, mediaType: f.type, name: f.name }),
   },
   video: {
     key: 'video',
@@ -49,7 +49,6 @@ export const ATTACH_KINDS = {
     label: 'video clip',
     prepare: async (f) => ({
       blob: f,
-      previewUrl: URL.createObjectURL(f),
       mediaType: f.type || 'video/mp4',
       name: f.name,
       sizeBytes: f.size,

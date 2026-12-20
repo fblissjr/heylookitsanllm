@@ -524,22 +524,15 @@ function buildEditEl(ctx, msg) {
   const s = ctx.state;
   const textarea = createEl('textarea', { value: msg.content, 'aria-label': 'Edit message' });
   // FB-04: cap editor height from visualViewport (which shrinks when the iOS
-  // software keyboard rises) and sync CSS custom properties so field-sizing:
-  // content and JS autoGrow stay in lockstep, keeping Save & Cancel above the
-  // keyboard.
+  // software keyboard rises); CSS max-height tracks the shell's global --vvh
+  // token while JS autoGrow keeps fallback browsers in lockstep.
   const viewportHeight = () => Math.round(window.visualViewport?.height || window.innerHeight || 640);
   const growCap = () => Math.max(120, Math.min(480, Math.floor(viewportHeight() * 0.38)));
   const thinkCap = () => Math.max(96, Math.min(220, Math.floor(viewportHeight() * 0.22)));
   let thinkArea = null;
   const syncEditCaps = () => {
-    const cap = growCap();
-    textarea.style.setProperty('--edit-max-h', `${cap}px`);
-    autoGrow(textarea, cap);
-    if (thinkArea) {
-      const tCap = thinkCap();
-      thinkArea.style.setProperty('--edit-think-max-h', `${tCap}px`);
-      autoGrow(thinkArea, tCap);
-    }
+    autoGrow(textarea, growCap());
+    if (thinkArea) autoGrow(thinkArea, thinkCap());
   };
   textarea.addEventListener('input', () => autoGrow(textarea, growCap()));
   if (msg.role === 'assistant' && msg.thinking) {
@@ -549,22 +542,8 @@ function buildEditEl(ctx, msg) {
     });
     thinkArea.addEventListener('input', () => autoGrow(thinkArea, thinkCap()));
   }
-  const vv = window.visualViewport;
-  let editCapsRaf = null;
-  const scheduleEditCaps = () => {
-    if (editCapsRaf !== null) return;
-    editCapsRaf = requestAnimationFrame(() => {
-      editCapsRaf = null;
-      syncEditCaps();
-    });
-  };
-  vv?.addEventListener('resize', scheduleEditCaps);
-  window.addEventListener('resize', scheduleEditCaps);
   let offTeardown = () => {};
   const cleanupEdit = () => {
-    if (editCapsRaf !== null) { cancelAnimationFrame(editCapsRaf); editCapsRaf = null; }
-    vv?.removeEventListener('resize', scheduleEditCaps);
-    window.removeEventListener('resize', scheduleEditCaps);
     offTeardown();
   };
   offTeardown = ctx.onTeardown(() => {

@@ -934,18 +934,10 @@
       opacity: 1;
     }
 
-    @media (prefers-reduced-motion: no-preference) {
-      .loom-edge--streaming {
-        stroke-dasharray: 6 5;
-        /* Composited opacity pulse instead of non-composited stroke-dashoffset
-           so iPhone 17 Pro 120Hz ProMotion doesn't re-rasterize SVG edges every frame. */
-        animation: loom-edge-pulse 1.3s ease-in-out infinite alternate;
-      }
-    }
-
-    @keyframes loom-edge-pulse {
-      from { opacity: 0.42; }
-      to { opacity: 1; }
+    .loom-edge--streaming {
+      stroke: var(--accent);
+      stroke-dasharray: 6 5;
+      opacity: 0.9;
     }
 
     .loom-cnode {

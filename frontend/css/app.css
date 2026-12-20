@@ -226,9 +226,9 @@ dialog::backdrop {
   position: fixed;
   inset: 0;
   width: 100dvw;
-  height: 100dvh;
+  height: var(--vvh, 100dvh);
   max-width: 100dvw;
-  max-height: 100dvh;
+  max-height: var(--vvh, 100dvh);
   margin: 0;
   padding: 0;
   border: 0;
@@ -446,9 +446,9 @@ dialog::backdrop {
   position: fixed;
   inset: 0;
   width: 100dvw;
-  height: var(--sheet-vh, var(--vvh, 100dvh));
+  height: var(--vvh, 100dvh);
   max-width: 100dvw;
-  max-height: var(--sheet-vh, var(--vvh, 100dvh));
+  max-height: var(--vvh, 100dvh);
   margin: 0;
   padding: 0;
   border: 0;
