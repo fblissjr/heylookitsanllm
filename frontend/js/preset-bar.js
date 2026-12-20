@@ -20,7 +20,7 @@ import { createEl, armedConfirm, debounce } from './utils.js';
 import { openModalDialog } from '../core/ui/dialog.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
-import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
+import { createSettingsBag, withoutInapplicable, PARAM_META, derivePresetDraftingPill } from './settings.js';
 import { paramValuesEqual, PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
 import { isFinePointer } from '../core/shell.js';
@@ -831,6 +831,16 @@ export function createPresetBar(ctx, {
     if (inStack && !current?.composed && current?.modified) {
       marks.push(createEl('span', { class: 'preset-option__mark preset-option__mark--applied' }, ['modified']));
     }
+    const draftPill = derivePresetDraftingPill({ ...preset, kind });
+    if (draftPill) {
+      marks.push(createEl('span', {
+        class: `preset-option__mark preset-draft-pill preset-draft-pill--${draftPill.kind}`,
+      }, [draftPill.label]));
+    }
+    const descText = typeof preset.description === 'string' ? preset.description.trim() : '';
+    const descNode = descText
+      ? createEl('div', { class: 'preset-option__desc muted small' }, [descText])
+      : null;
 
     let previewNode;
     if (kind === 'recipe') {
@@ -855,6 +865,7 @@ export function createPresetBar(ctx, {
         ...marks,
         applyBtn,
       ]),
+      descNode,
       previewNode,
     ]);
   }
@@ -885,7 +896,7 @@ export function createPresetBar(ctx, {
       if (pickerState.namespace !== '__all__' && pickerState.namespace !== '__personal__'
           && p.namespace !== pickerState.namespace) return false;
       if (q) {
-        const hay = `${p.name} ${p.external_key ?? ''} ${(p.tags ?? []).join(' ')} ${p.system_prompt ?? ''}`.toLowerCase();
+        const hay = `${p.name} ${p.description ?? ''} ${p.external_key ?? ''} ${(p.tags ?? []).join(' ')} ${p.system_prompt ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;

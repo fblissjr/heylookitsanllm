@@ -46,6 +46,7 @@ ALLOWED_VERTICAL_SCROLLERS = frozenset({
     ".preset-picker-dialog__list",
     ".sysprompt-sheet__input",  # <textarea>
     ".hotkeys-dialog",
+    ".knob-help-sheet",
     ".switcher-sheet",
     "dialog.drawer",
 })
@@ -192,6 +193,7 @@ BODY_MOUNTED_DIALOG_CLASSES = (
     "cfg-tmpl-sheet",
     "preset-picker-dialog",
     "hotkeys-dialog",
+    "knob-help-sheet",
     "switcher-dialog",
     "drawer",
 )

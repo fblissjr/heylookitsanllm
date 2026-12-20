@@ -77,6 +77,7 @@ globalThis.document = {
 const {
   createSettingsBag, hydratePresetSchema, keyOffered, rowModel, PARAM_META,
   carrySamplerParamsForNewDoc, createCarriedBar,
+  HELP_BADGE_LABELS, formatHelpBadges, derivePresetDraftingPill,
 } = await import('../../frontend/js/settings.js');
 const { createSettingsPanel } = await import('../../frontend/core/ui/settings-panel.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
@@ -482,4 +483,63 @@ test('carrySamplerParamsForNewDoc reconciles, diffs against preset base, and cre
   bar.element.children[2].dispatch('click'); // Dismiss
   assert.equal(resets, 1);
   assert.equal(bar.element.hidden, true);
+});
+
+test('Wave 2B: hydratePresetSchema preserves help/description, formatHelpBadges maps enum, and derivePresetDraftingPill classifies presets', () => {
+  const prevTemp = { ...PARAM_META.temperature };
+  const prevTopP = { ...PARAM_META.top_p };
+  try {
+    const sampleHelp = {
+      summary: 'Controls sampling randomness.',
+      when_to_use: 'Drop for code, raise for brainstorming.',
+      watch_out: 'Very high values cause drift.',
+      sweet_spot: { code: '0.0–0.2', general: '0.7', creative: '1.0–1.3' },
+      badges: ['drafting_lossless', 'cache_preserved'],
+    };
+    hydratePresetSchema({
+      sampler_fields: {
+        temperature: { type: 'number', min: 0, max: 2, description: 'Sampling temperature', help: sampleHelp },
+        top_p: { type: 'number', min: 0, max: 1 },
+        unknown_future_knob: { type: 'number', help: { summary: 'ignored' } },
+      },
+    });
+    assert.equal(PARAM_META.temperature.description, 'Sampling temperature');
+    assert.deepEqual(PARAM_META.temperature.help, sampleHelp);
+    assert.equal('help' in PARAM_META.top_p, false);
+    assert.equal('unknown_future_knob' in PARAM_META, false);
+
+    // Panel renders `?` trigger with aria-expanded for knobs carrying help/description,
+    // and omits it for knobs with neither.
+    const panel = createSettingsPanel({
+      bag: createSettingsBag(),
+      idPrefix: 'help-test',
+      caps: [],
+    });
+    const helpBtns = panel.querySelectorAll('.knob-help-btn');
+    const tempBtn = helpBtns.find((b) => b.getAttribute('aria-label') === 'Help for Temperature');
+    const topPBtn = helpBtns.find((b) => b.getAttribute('aria-label') === 'Help for Top-p');
+    assert.ok(tempBtn, 'expected `?` trigger for Temperature');
+    assert.equal(tempBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(topPBtn, undefined, 'expected no `?` trigger when help and description are absent');
+
+    // Badge mapper covers all 9 canonical enum keys + unknown fallback.
+    const allKeys = Object.keys(HELP_BADGE_LABELS);
+    assert.equal(allKeys.length, 9);
+    const mapped = formatHelpBadges([...allKeys, 'custom_flag']);
+    assert.equal(mapped.length, 10);
+    assert.equal(mapped[0].label, 'Drafting: Lossless');
+    assert.equal(mapped[9].label, 'custom flag');
+
+    // Drafting pill derivation.
+    assert.deepEqual(derivePresetDraftingPill({ params: { temperature: 0.7 } }), { kind: 'fast', label: 'Fast draft' });
+    assert.deepEqual(derivePresetDraftingPill({ params: { layer_contrast: 0.8 } }), { kind: 'off', label: 'Drafting off' });
+    assert.deepEqual(derivePresetDraftingPill({ params: { adaptive_target: 0.5 } }), { kind: 'off', label: 'Drafting off' });
+    assert.deepEqual(derivePresetDraftingPill({ params: { layer_contrast: 0 } }), { kind: 'fast', label: 'Fast draft' });
+    assert.equal(derivePresetDraftingPill({ kind: 'base', params: {} }), null);
+  } finally {
+    Object.keys(PARAM_META.temperature).forEach((k) => delete PARAM_META.temperature[k]);
+    Object.assign(PARAM_META.temperature, prevTemp);
+    Object.keys(PARAM_META.top_p).forEach((k) => delete PARAM_META.top_p[k]);
+    Object.assign(PARAM_META.top_p, prevTopP);
+  }
 });

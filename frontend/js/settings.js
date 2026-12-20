@@ -58,9 +58,53 @@ export const PARAM_META = {
   seed:                    { label: 'Seed', type: 'number', min: 0, max: 4294967294, step: 1, section: 'advanced' },
 };
 
-// Merge server-authoritative capability, dependency, and numeric bound rules
-// from GET /v1/presets/schema onto PARAM_META without clobbering local UI
-// presentation hints (label, section, step, note, blank).
+export const HELP_BADGE_LABELS = Object.freeze({
+  drafting_lossless: Object.freeze({ label: 'Drafting: Lossless', tone: 'good' }),
+  drafting_verify_hook: Object.freeze({ label: 'Drafting: Active', tone: 'neutral' }),
+  drafting_disables: Object.freeze({ label: 'Disables Drafting', tone: 'warn' }),
+  cache_preserved: Object.freeze({ label: 'Cache: Preserved', tone: 'good' }),
+  cache_changes_prefix: Object.freeze({ label: 'Re-prefills Cache', tone: 'warn' }),
+  reply_only: Object.freeze({ label: 'Reply-only (skips thinking)', tone: 'neutral' }),
+  mlx_only: Object.freeze({ label: 'MLX-only', tone: 'neutral' }),
+  gguf_prompt_tail: Object.freeze({ label: 'GGUF: scans prompt tail', tone: 'neutral' }),
+  mlx_det_gguf_coin: Object.freeze({ label: 'MLX deterministic · GGUF coin-flip', tone: 'neutral' }),
+});
+
+export function formatHelpBadges(badges) {
+  if (!Array.isArray(badges)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of badges) {
+    if (typeof raw !== 'string') continue;
+    const key = raw.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const known = HELP_BADGE_LABELS[key];
+    out.push(known ? { key, label: known.label, tone: known.tone } : { key, label: key.replace(/_/g, ' '), tone: 'neutral' });
+  }
+  return out;
+}
+
+export function derivePresetDraftingPill(preset) {
+  const params = preset?.params;
+  const hasParams = Boolean(params && typeof params === 'object' && Object.keys(params).length > 0);
+  const lc = params?.layer_contrast;
+  if (lc !== null && lc !== undefined && lc !== '' && Number(lc) > 0) {
+    return { kind: 'off', label: 'Drafting off' };
+  }
+  const at = params?.adaptive_target;
+  if (at !== null && at !== undefined && at !== '' && Number.isFinite(Number(at)) && Number(at) >= 0) {
+    return { kind: 'off', label: 'Drafting off' };
+  }
+  if (hasParams || preset?.kind === 'knobs' || preset?.kind === 'both' || preset?.kind === 'sampler') {
+    return { kind: 'fast', label: 'Fast draft' };
+  }
+  return null;
+}
+
+// Merge server-authoritative capability, dependency, numeric bound, description,
+// and contextual help rules from GET /v1/presets/schema onto PARAM_META without
+// clobbering local UI presentation hints (label, section, step, note, blank).
 export function hydratePresetSchema(schema) {
   const fields = schema?.sampler_fields;
   if (!fields || typeof fields !== 'object') return false;
@@ -73,6 +117,20 @@ export function hydratePresetSchema(schema) {
       else delete meta.requiresCap;
     }
     if ('depends_on' in spec) meta.dependsOn = spec.depends_on ? { ...spec.depends_on } : null;
+    if ('description' in spec) {
+      if (typeof spec.description === 'string' && spec.description.trim()) {
+        meta.description = spec.description.trim();
+      } else if (spec.description === null) {
+        delete meta.description;
+      }
+    }
+    if ('help' in spec) {
+      if (spec.help && typeof spec.help === 'object' && !Array.isArray(spec.help)) {
+        meta.help = { ...spec.help };
+      } else if (spec.help === null) {
+        delete meta.help;
+      }
+    }
     if (meta.type === 'number') {
       if (typeof spec.min === 'number' && Number.isFinite(spec.min)) {
         meta.min = spec.min;

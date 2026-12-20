@@ -100,7 +100,7 @@ export function mountDrawer({ triggerBtn = null } = {}) {
   // event so page-level Escape actions (like Chat stop-generation) do not run.
   document.addEventListener('keydown', (e) => {
     if (isOpen && e.key === 'Escape') {
-      if (hasNestedOpenDialog()) return;
+      if (e.defaultPrevented || hasNestedOpenDialog()) return;
       e.preventDefault();
       closeSettings();
     }
@@ -139,6 +139,9 @@ export function requestRebuild({ force = false } = {}) {
 function hasNestedOpenDialog() {
   for (const dlg of document.querySelectorAll('dialog[open]')) {
     if (dlg !== dialogEl) return true;
+  }
+  if (document.querySelector('[popover]:popover-open, .knob-help-popover:not([hidden])')) {
+    return true;
   }
   return false;
 }
@@ -196,6 +199,8 @@ function buildSamplersPanel(current) {
     samplerSources: current?.samplerSources?.() ?? null,
     thinking: current?.thinking?.() ?? null,
     requestFields: current?.requestFields?.() ?? null,
+    presets: current?.presets?.() ?? null,
+    onApplyPreset: current?.onApplyPreset ?? null,
     disabled: samplers === 'disabled',
   });
 }

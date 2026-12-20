@@ -5,6 +5,7 @@
 // module-global state crosstalk.
 
 import { createEl } from '../../js/utils.js';
+import { createKnobHelpTrigger } from './knob-help.js';
 import {
   PARAM_META,
   createSettingsBag,
@@ -14,6 +15,15 @@ import {
   defaultOnDepthLevel,
   isThinkingOff,
 } from '../../js/settings.js';
+
+const STARTER_PRESET_SLUGS = [
+  'vendor-default',
+  'vision-extract-direct',
+  'precise-code-json',
+  'creative-polished-fast',
+  'creative-anti-cliche-xtc',
+  'creative-storyteller-capped',
+];
 
 const SMALL_THINKING_CAP = 64;
 const SOURCE_LABEL = {
@@ -202,6 +212,8 @@ export function createSettingsPanel({
   samplerSources = null,
   thinking = null,
   requestFields = null,
+  presets = null,
+  onApplyPreset = null,
   disabled = false,
   idPrefix = 'set',
 } = {}) {
@@ -237,8 +249,12 @@ export function createSettingsPanel({
       title: 'Back to the model default',
       'aria-label': `Reset ${meta.label} to the model default`,
     }, ['\u21ba']);
+    const helpBtn = createKnobHelpTrigger(meta, { key });
+    const labelContent = helpBtn
+      ? createEl('span', { class: 'settings-row__label-line' }, [meta.label, helpBtn])
+      : meta.label;
     const row = createEl('div', { class: `settings-row${meta.sub ? ' settings-row--sub' : ''}` }, [
-      createEl('label', { for: control.id || `${idPrefix}-${key}` }, [meta.label, sourceEl, noteEl]),
+      createEl('label', { for: control.id || `${idPrefix}-${key}` }, [labelContent, sourceEl, noteEl]),
       createEl('div', { class: 'settings-row__control' }, [control, control.suggestions ?? null, reset]),
     ]);
     const sync = () => {
@@ -316,9 +332,33 @@ export function createSettingsPanel({
     syncDefaults();
   });
 
+  let quickGuide = null;
+  if (Array.isArray(presets) && presets.length && typeof onApplyPreset === 'function') {
+    const starterMatches = STARTER_PRESET_SLUGS
+      .map((slug) => presets.find((p) => p?.external_key === `bundled:${slug}` || p?.name === slug))
+      .filter(Boolean)
+      .slice(0, 6);
+    if (starterMatches.length) {
+      quickGuide = createEl('details', { class: 'settings-quick-guide' }, [
+        createEl('summary', {}, ['Quick Guide · Starter presets']),
+        createEl('div', { class: 'settings-quick-guide__grid' },
+          starterMatches.map((preset) => {
+            const btn = createEl('button', {
+              type: 'button',
+              class: 'btn btn--sm btn--ghost settings-quick-guide__btn',
+              title: preset.description || `Apply ${preset.name}`,
+            }, [preset.name]);
+            btn.addEventListener('click', () => onApplyPreset(preset));
+            return btn;
+          })),
+      ]);
+    }
+  }
+
   const panel = createEl('div', { class: 'settings-panel' }, [
     createEl('h3', {}, ['Generation']),
     scope ? createEl('div', { class: 'settings-note muted small' }, [scope]) : null,
+    quickGuide,
     ...rows.thinking,
     ...rows.core,
     advanced,

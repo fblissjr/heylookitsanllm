@@ -32,10 +32,11 @@
 import { createApplet } from '../../core/applet.js';
 import { openModalDialog } from '../../core/ui/dialog.js';
 import { createModelPicker } from '../../core/ui/model-picker.js';
+import { createKnobHelpTrigger } from '../../core/ui/knob-help.js';
 import { api } from '../../js/api.js';
 import { createEl, debounce, downloadBlob, setStatus, armedConfirm, autoGrow, createUnloadGuard, formatBytes } from '../../js/utils.js';
 import { readFact } from '../../js/engine.js';
-import { PARAM_META } from '../../js/settings.js';
+import { PARAM_META, derivePresetDraftingPill } from '../../js/settings.js';
 import { registerPageHotkeys } from '../../js/hotkeys.js';
 import { createSystemMediaStrip, systemMediaPreviewSrc } from '../../js/prompt-section.js';
 import {
@@ -585,6 +586,13 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     placeholder: 'Optional tags (comma-separated), e.g. json, contract',
     'aria-label': 'Optional comma-separated tags',
   });
+  const descInput = createEl('input', {
+    id: 'new-preset-description',
+    type: 'text',
+    class: 'input',
+    placeholder: 'Optional short description shown in pickers',
+    'aria-label': 'Optional preset description',
+  });
 
   const promptId = 'new-preset-prompt';
   const promptEl = createEl('textarea', {
@@ -635,8 +643,12 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     const id = `new-preset-knob-${key}`;
     const control = knobControl(key, meta, null, id);
     readers[key] = control.read;
+    const helpBtn = createKnobHelpTrigger(meta, { key });
+    const labelEl = helpBtn
+      ? createEl('span', { class: 'settings-row__label-line' }, [createEl('label', { for: id }, [meta.label]), helpBtn])
+      : createEl('label', { for: id }, [meta.label]);
     return createEl('div', { class: 'preset-edit__row' }, [
-      createEl('label', { for: id }, [meta.label]),
+      labelEl,
       control.el,
     ]);
   });
@@ -739,6 +751,10 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
     if (tags.length) {
       payload.tags = tags;
     }
+    const desc = descInput.value.trim();
+    if (desc) {
+      payload.description = desc;
+    }
 
     createBtn.disabled = true;
     try {
@@ -765,7 +781,7 @@ function toggleNewPresetForm(ctx, initialRole = 'addon', { forceOpen = false } =
       previewTag,
     ]),
     roleGroup,
-    createEl('div', { class: 'presets__new-preset-fields' }, [nameInput, externalKeyInput, tagsInput]),
+    createEl('div', { class: 'presets__new-preset-fields' }, [nameInput, descInput, externalKeyInput, tagsInput]),
     promptTextWrap,
     mediaWrap,
     knobsBlock,
@@ -921,6 +937,13 @@ function buildCard(ctx, preset) {
       title: `Prompt composition mode when chained: ${preset.prompt_mode}`,
     }, [preset.prompt_mode])
     : null;
+  const draftPill = derivePresetDraftingPill({ ...preset, kind });
+  const draftTag = draftPill
+    ? createEl('span', {
+      class: `preset-card__tag preset-draft-pill preset-draft-pill--${draftPill.kind}`,
+      title: draftPill.kind === 'off' ? 'This preset disables speculative drafting while active' : 'Compatible with fast speculative drafting',
+    }, [draftPill.label])
+    : null;
   const keyTag = preset.external_key
     ? createEl('span', {
       class: 'preset-card__tag preset-card__tag--key',
@@ -967,7 +990,7 @@ function buildCard(ctx, preset) {
   ]);
 
   const head = createEl('header', { class: 'preset-card__head' }, [
-    createEl('div', { class: 'preset-card__title' }, [nameEl, kindTag, tag, modeTag, keyTag, ...userTags].filter(Boolean)),
+    createEl('div', { class: 'preset-card__title' }, [nameEl, kindTag, draftTag, tag, modeTag, keyTag, ...userTags].filter(Boolean)),
     actions,
   ]);
   const body = createEl('div', { class: 'preset-card__body' }, buildReadout(ctx, preset));
@@ -999,6 +1022,9 @@ function buildReadout(ctx, preset) {
   const media = preset.system_media ?? [];
   const comp = preset.composition ?? [];
   const nodes = [];
+  if (typeof preset.description === 'string' && preset.description.trim()) {
+    nodes.push(createEl('p', { class: 'preset-card__desc muted small' }, [preset.description.trim()]));
+  }
 
   if (comp.length) {
     const chips = [];
@@ -1235,6 +1261,8 @@ function buildEditor(ctx, preset) {
   const storedMedia = [...(preset.system_media ?? [])];
   const storedComp = [...(preset.composition ?? [])];
   const storedTags = [...(preset.tags ?? [])];
+  const hasDescField = Object.prototype.hasOwnProperty.call(preset, 'description');
+  const storedDesc = typeof preset.description === 'string' && preset.description.trim() ? preset.description.trim() : null;
   let draftMedia = [...storedMedia];
   let mediaDirty = false;
   let compDirty = false;
@@ -1278,7 +1306,21 @@ function buildEditor(ctx, preset) {
   });
   const tagsValue = () => parseTagsInput(tagsInput.value);
 
+  const descId = `preset-desc-${preset.id}`;
+  const descInput = createEl('input', {
+    id: descId,
+    type: 'text',
+    class: 'input',
+    value: preset.description ?? '',
+    placeholder: 'Short note shown in preset pickers (optional)',
+  });
+  const descValue = () => descInput.value.trim() || null;
+
   const modeRow = createEl('div', { class: 'preset-edit__meta' }, [
+    createEl('div', { class: 'preset-edit__mode-row' }, [
+      createEl('label', { for: descId }, ['Description']),
+      descInput,
+    ]),
     createEl('div', { class: 'preset-edit__mode-row' }, [
       createEl('label', { for: modeId }, ['Prompt mode']),
       modeSelect,
@@ -1318,8 +1360,12 @@ function buildEditor(ctx, preset) {
     const control = knobControl(key, meta, preset.params?.[key] ?? null, id);
     readers[key] = control.read;
     for (const ev of ['input', 'change']) control.el.addEventListener(ev, () => touched.add(key));
+    const helpBtn = createKnobHelpTrigger(meta, { key });
+    const labelEl = helpBtn
+      ? createEl('span', { class: 'settings-row__label-line' }, [createEl('label', { for: id }, [meta.label]), helpBtn])
+      : createEl('label', { for: id }, [meta.label]);
     return createEl('div', { class: 'preset-edit__row' }, [
-      createEl('label', { for: id }, [meta.label]),
+      labelEl,
       control.el,
     ]);
   });
@@ -1352,6 +1398,7 @@ function buildEditor(ctx, preset) {
           system_prompt: promptValue(),
           prompt_mode: modeSelect.value || 'replace',
           tags: tagsValue(),
+          ...((hasDescField || descValue() !== null) && descValue() !== storedDesc ? { description: descValue() } : {}),
           ...(mediaDirty ? { system_media: draftMedia } : {}),
           ...(compDirty ? { composition: compEditor.getRefs() } : {}),
           params: paramsValue(),
@@ -1371,6 +1418,7 @@ function buildEditor(ctx, preset) {
     promptValue() !== stored
     || (modeSelect.value || 'replace') !== storedMode
     || JSON.stringify(tagsValue()) !== JSON.stringify(storedTags)
+    || descValue() !== storedDesc
     || mediaDirty
     || compDirty
     || touched.size > 0
@@ -1421,7 +1469,7 @@ function buildEditor(ctx, preset) {
   return editorEl;
 }
 
-async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, tags, system_media, composition, params }) {
+async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, tags, description, system_media, composition, params }) {
   try {
     // Re-read FIRST: the write keeps no history, so it must not land on a row
     // that changed after this editor opened on it.
@@ -1445,6 +1493,7 @@ async function save(ctx, preset, { openedAt, system_prompt, prompt_mode, tags, s
     // cached name would revert a rename made on another device.
     const body = { system_prompt, params, prompt_mode };
     if (tags !== undefined) body.tags = tags;
+    if (description !== undefined) body.description = description;
     if (system_media !== undefined) body.system_media = system_media;
     if (composition !== undefined) body.composition = composition.length ? composition : null;
     const saved = await api.updatePreset(preset.id, body);
