@@ -226,3 +226,84 @@ def test_preview_template_renders_off_on_diff_badges_and_errors():
     assert broken["error"] and "jinja" in broken["error"].lower()
     assert broken.get("off") is None and broken.get("on") is None
 
+
+def test_preview_badges_cover_qwen4_and_tool_call_preserve_scope():
+    """Qwen 4's compact `<think></think>` opener and `Reasoning effort is set to`
+    header, plus stock Gemma 4's tool-call-only `preserve_thinking` scope, must
+    emit truthful badges instead of silently falling through."""
+    from heylook_llm.chat_template_files import preview_template
+
+    qwen4 = (
+        "{%- set enable_thinking = enable_thinking | default(false) -%}"
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' ~ ('low' if enable_thinking else 'off') ~ '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\\n<think>' if enable_thinking else '<|im_start|>assistant\\n<think></think>' }}{%- endif -%}"
+    )
+    q4_res = preview_template(qwen4)
+    assert "prefills reply opener" in q4_res["badges"]
+    assert "no persona (adds strength)" in q4_res["badges"]
+
+    tool_only = (
+        "{%- set enable_thinking = enable_thinking | default(false) -%}"
+        "{%- set preserve_thinking = preserve_thinking | default(false) -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' and m.reasoning_content and preserve_thinking and m.get('tool_calls') %}<|channel>thought\n{{ m.reasoning_content }}\n<channel|>{% endif -%}"
+        "<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt %}<|turn>model\n{% if not enable_thinking %}<|channel>thought\n<channel|>{% endif %}{% endif -%}"
+    )
+    t_off = preview_template(tool_only, preserve_thinking=False)
+    assert "drops old thinking" in t_off["badges"]
+    t_on = preview_template(tool_only, preserve_thinking=True)
+    assert "drops old thinking (plain chat; tool turns only)" in t_on["badges"]
+
+
+def test_chat_template_probe_analyzers_flag_leaks_preambles_and_diversity():
+    """`scripts/chat_templates.py` probe helpers detect leaked control markers,
+    assistant-slop preambles, opening collapse, and distinct-n lexical diversity
+    purely on CPU without loading weights."""
+    import importlib.util
+    from pathlib import Path
+    import sys
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "chat_templates.py"
+    spec = importlib.util.spec_from_file_location("chat_templates_script", script)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    assert mod.find_leaked_markers("Clean prose with no markers.") == []
+    assert "to=commentary" in mod.find_leaked_markers("Wait to=commentary oops <|eot|>")
+    assert "<|eot|>" in mod.find_leaked_markers("Wait to=commentary oops <|eot|>")
+
+    assert mod.has_assistant_preamble("Sure, here is a noir opening:")
+    assert mod.has_assistant_preamble("Here's your list:")
+    assert not mod.has_assistant_preamble("Sodium lamps bled across wet slate.")
+
+    div = mod.compute_diversity_metrics([
+        "Lint drifted across the glass drum while Spin Cycle 4 groaned.",
+        "Lint drifted across the glass drum while Spin Cycle 9 hummed.",
+        "Sure, here's a dark opening in zero-g.",
+    ])
+    assert div["n_samples"] == 3
+    assert div["unique_openings"] == 2
+    assert div["preamble_hits"] == 1
+    assert 0.0 < div["distinct_2"] < 1.0
+
+    summary = mod._summarize_probe_variant(
+        "01-clean-creative",
+        direct={"reply": "umbrella, puddle, ticket", "thinking": None, "finish_reason": "stop", "prompt_tokens": 42},
+        turn1={"reply": "Storm hit.", "thinking": "keep sharp", "finish_reason": "stop", "cache": {"outcome": "miss"}},
+        turn2={"reply": "Keeper woke.", "thinking": "add face", "finish_reason": "stop", "cache": {"outcome": "reused", "cached_tokens": 50, "prompt_tokens": 60}},
+        samples=[{"reply": "Coins spun in zero-g.", "thinking": None, "finish_reason": "stop"}],
+    )
+    assert summary["off_clean"] is True
+    assert summary["eos_ok"] is True
+    assert summary["leaked_markers"] == []
+    assert summary["t2_cache_outcome"] == "reused"
+    table = mod._format_probe_table([summary])
+    assert "01-clean-creative" in table and "reused" in table
+

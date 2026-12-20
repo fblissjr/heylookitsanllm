@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.543] - 2026-12-20
+
+Chat-template follow-up fixes, one-click Apply + inline Reload in **Models -> Configure -> Chat template**, and live OOD/diversity probe (`src/heylook_llm/providers/common/mlx_strategies.py`, `src/heylook_llm/chat_template_files.py`, `frontend/js/model-config.js`, `scripts/chat_templates.py`, `tests/unit/test_chat_template_files.py`, `docs/wiki/frontend/models-and-config.md`).
+- **System-prefix cache key fix (`mlx_strategies.py`):** Removed `preserve_thinking` from `_system_prefixes` and `_leading_user_image_prefixes` cache key tuples (`preserve_thinking` only affects prior assistant turns, not system or leading-image prefixes), preventing unnecessary system/vision KV prefix invalidation when toggling `preserve_thinking` mid-session.
+- **Preview badge accuracy (`chat_template_files.py`):** Recognized Qwen 4's compact `<think></think>` opener and `Reasoning effort is set to ...` header in `_preview_badges`, and clarified tool-call-only `preserve_thinking` scope (`drops old thinking (plain chat; tool turns only)`) when toggled on templates like stock Gemma 4.
+- **One-click Apply & inline Reload (`frontend/js/model-config.js`):** Added a direct `Apply` button on non-active template variant rows (alongside `Preview` and `Edit copy`) and an armed inline `Reload now` button in the Chat template actions bar whenever a resident model's template is `stale`.
+- **Live template OOD & diversity probe (`scripts/chat_templates.py probe`):** Added reusable `probe` subcommand supporting zero-reload in-process MLX multi-variant sweeps (via `scripts/_inproc.py`) and `--server URL [--swap]` HTTP sweeps (for GGUF or live MLX, always restoring the prior override). Reports prompt tokens, direct-off cleanliness, leaked markers, EOS stop rate, turn-2 KV reuse, thinking char length, and multi-sample creative diversity (`unique_openings`, `distinct_2`, `distinct_3`, preamble hits) with optional `--out` JSON transcripts.
+- **Checks:** `scripts/syntax_check.py` (231/231), `scripts/chat_templates.py check` (22/22), `node --check frontend/js/model-config.js` + `node --test tests/e2e/*.test.mjs` (102/102), `scripts/vendor_frontend.py --verify`, `scripts/check_version_sync.py`, `pytest` template/thinking/contract/invariant/docs-hygiene suites (57/57, incl. new Qwen 4/tool-scope badge and probe analyzer tests; live GPU probe not run in this CPU-only pass).
+
 ## [2.0.542] - 2026-12-20
 
 Chunked `D=512` causal verify SDPA for M1/M2-class GPUs (`src/heylook_llm/models/_primitives/{attention,capabilities}.py`, `tests/unit/test_native_gemma4.py`, `docs/wiki/performance_optimizations.md`, `docs/architecture/sharp_edges.md`, `docs/project/active/gemma4-31b-optimization.md`).

@@ -343,7 +343,7 @@ function thinkingSummary(thinking) {
   return `Thinking controls${from}: ${thinkingParts(thinking).join('; ')}.`;
 }
 
-function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
+function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onReload }) {
   const statusEl = createEl('div', { class: 'cfg-tmpl__status', role: 'status' });
   const originEl = createEl('div', { class: 'cfg-tmpl__origin muted small' });
   const areaId = `cfg-tmpl-${model.id}`.replace(/[^a-zA-Z0-9_-]/g, '-');
@@ -364,8 +364,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
   const label = createEl('label', { class: 'cfg-tmpl__label', for: areaId },
     ['Template body']);
   const saveBtn = createEl('button', { class: 'btn btn--sm', disabled: true }, ['Save template']);
+  const tmplReloadBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Reload now']);
   const revertBtn = createEl('button', { class: 'btn btn--sm', hidden: true }, ['Revert to model default']);
-  const actions = createEl('div', { class: 'cfg-actions' }, [saveBtn, revertBtn]);
+  const actions = createEl('div', { class: 'cfg-actions' }, [saveBtn, tmplReloadBtn, revertBtn]);
   // Rendered sample preview (CPU-rendered server-side in the engine-mirroring
   // Jinja env so the browser never reimplements Jinja).
   const previewTitleEl = createEl('span', { class: 'cfg-tmpl__preview-title muted small' },
@@ -582,6 +583,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
     serverText = (view.override_present ? view.override_template : view.template) || '';
     area.value = draft[TMPL_DRAFT] ?? serverText;
     area.disabled = !view.writable;
+    tmplReloadBtn.hidden = !(view.stale && model.loaded && onReload);
     revertBtn.hidden = !view.override_present;
 
     const bits = [`In force: ${view.origin}`];
@@ -659,10 +661,17 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
         previewTarget = { label: src.source, template: src.template };
         refreshPreview();
       });
+      const canApply = src.source !== 'heylook override' && !src.in_force && !area.disabled;
+      const applyBtn = canApply
+        ? createEl('button', { class: 'btn btn--sm', type: 'button' }, ['Apply'])
+        : null;
+      applyBtn?.addEventListener('click', () =>
+        commit(() => api.adminSetChatTemplate(model.id, { template: src.template }),
+          `Applying ${src.source}…`));
       const copy = inEditor
         ? createEl('span', { class: 'muted small' }, ['shown in the editor below; edit it to make an override'])
         : createEl('button', { class: 'btn btn--sm btn--ghost', type: 'button',
-          disabled: area.disabled }, ['Start an override from this']);
+          disabled: area.disabled }, ['Edit copy']);
       if (!inEditor) copy.addEventListener('click', () => {
         area.value = src.template;
         previewTarget = null;
@@ -677,6 +686,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
           [src.source + (src.in_force ? ' (in force)' : '')]),
         createEl('span', { class: 'muted small' }, [` ${facts.join(' · ')} `]),
         previewBtn,
+        applyBtn,
         src.source === 'heylook override' ? null : copy,
       ]);
     }));
@@ -749,6 +759,9 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged }) {
   saveBtn.addEventListener('click', () =>
     commit(() => api.adminSetChatTemplate(model.id, { template: area.value }),
            'Saving…'));
+  if (onReload) {
+    armedConfirm(tmplReloadBtn, () => { tmplReloadBtn.hidden = true; onReload(); }, 'Confirm reload?');
+  }
   // Armed: reverting discards an override that may be the only copy of work
   // typed here. (What it CANNOT lose is the model's own template -- the
   // override is a separate file and the vendor's was never written.)
@@ -1144,7 +1157,7 @@ export function createModelConfigEditor({ model, fields: allFields, draft, initi
     return overrides;
   };
   const fitMeter = buildFitMeter({ model, overrides: fitOverrides, onGate: onFitGate });
-  const chatTemplate = buildChatTemplatePanel({ model, draft, onDraftChange, onChanged: onTemplateChanged });
+  const chatTemplate = buildChatTemplatePanel({ model, draft, onDraftChange, onChanged: onTemplateChanged, onReload });
 
   const onEdit = (name, rawValue) => {
     draft[name] = rawValue;

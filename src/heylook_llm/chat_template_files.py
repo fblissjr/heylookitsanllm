@@ -1055,6 +1055,7 @@ def _preview_badges(
     off_text: Optional[str],
     on_text: Optional[str],
     bare_on_text: Optional[str],
+    preserve_thinking: Optional[bool] = None,
 ) -> list[str]:
     badges: list[str] = []
     if controls:
@@ -1083,12 +1084,24 @@ def _preview_badges(
             badges.append(f"keep-thinking default: {d_label}{scope}")
     sample_text = on_text if on_text is not None else off_text
     if sample_text is not None:
-        badges.append("keeps old thinking" if _PREVIEW_THOUGHT in sample_text else "drops old thinking")
+        pt = (controls or {}).get("preserve_thinking")
+        if _PREVIEW_THOUGHT in sample_text:
+            badges.append("keeps old thinking")
+        elif pt and pt.get("scope") == "tool_calls":
+            eff_keep = pt.get("default") if preserve_thinking is None else bool(preserve_thinking)
+            badges.append(
+                "drops old thinking (plain chat; tool turns only)"
+                if eff_keep
+                else "drops old thinking"
+            )
+        else:
+            badges.append("drops old thinking")
     if off_text is not None:
         tail = off_text.rstrip()
         if (
             tail.endswith("to=user<|message|>")
             or tail.endswith("<think>\n\n</think>")
+            or tail.endswith("<think></think>")
             or tail.endswith("<|channel>thought\n<channel|>")
         ):
             badges.append("prefills reply opener")
@@ -1097,7 +1110,11 @@ def _preview_badges(
         lower = bare_on_text.lower()
         if "you are " in lower or "trained by " in lower or "helpful assistant" in lower:
             badges.append("injects default persona")
-        elif "reasoning strength:" in lower or "reasoning effort:" in lower:
+        elif (
+            "reasoning strength:" in lower
+            or "reasoning effort:" in lower
+            or "reasoning effort is set to " in lower
+        ):
             badges.append("no persona (adds strength)")
         else:
             badges.append("no default persona")
@@ -1226,6 +1243,7 @@ def preview_template(
             off_text=off_text,
             on_text=on_text,
             bare_on_text=bare_on_text,
+            preserve_thinking=preserve_thinking,
         ),
         "preserve_thinking_supported": bool(pt_info),
         "preserve_thinking_default": pt_info.get("default") if pt_info else None,

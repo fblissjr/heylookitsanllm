@@ -11,15 +11,23 @@ Usage:
     uv run python scripts/chat_templates.py check [--model-dir FAMILY=DIR ...]
     uv run python scripts/chat_templates.py list
     uv run python scripts/chat_templates.py install <model-dir> <family>/<variant> [--provider mlx|gguf]
+    uv run python scripts/chat_templates.py probe --model <id> [--variants vendor,01-clean-creative] [--samples 3]
+    uv run python scripts/chat_templates.py probe --server http://127.0.0.1:8000 --model <id> [--swap]
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 from pathlib import Path
+import re
 import sys
-from typing import Optional
+import time
+from typing import Any, Callable, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from heylook_llm.chat_template_files import (
     block_system_content_warning,
@@ -1283,6 +1291,577 @@ def cmd_install(model_dir_raw: str, spec: str, provider: str) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Live OOD safety + creative diversity probe (in-process MLX or HTTP server)
+# ---------------------------------------------------------------------------
+
+_LEAKED_MARKERS: tuple[str, ...] = (
+    "<|start|>",
+    "<|eot|>",
+    "<|eom|>",
+    "<|message|>",
+    "<|end|>",
+    "<|channel|>",
+    "<|channel>",
+    "<channel|>",
+    "<|turn>",
+    "<turn|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "to=self",
+    "to=user",
+    "to=commentary",
+)
+
+_PREAMBLE_RE = re.compile(
+    r"^\s*(?:sure[,!.:]?|certainly[,!.:]?|of course[,!.:]?|here(?:'s| is)\b|"
+    r"i(?:'d| would) be happy\b|as an ai\b|great question[,!.:]?|absolutely[,!.:]?)",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Za-z0-9']+")
+
+_PROBE_SYSTEM = (
+    "You write crisp, concrete prose and follow formatting constraints strictly. "
+    "Never add conversational preamble."
+)
+_PROBE_DIRECT_PROMPT = (
+    "Output ONLY a 3-item comma-separated list of concrete objects visible in a "
+    "rain-soaked train station. No preamble, no quotes, no numbering."
+)
+_PROBE_T1_PROMPT = "Write one vivid sentence set inside a lighthouse during a winter storm."
+_PROBE_T2_PROMPT = "Add one follow-up sentence introducing the lighthouse keeper."
+_PROBE_CREATIVE_PROMPT = (
+    "Write a two-sentence opening to a noir story set in an orbital laundromat. "
+    "Avoid clichés."
+)
+
+
+def find_leaked_markers(text: str) -> list[str]:
+    """Return structural/channel markers that leaked into user-visible text."""
+    if not text:
+        return []
+    return [m for m in _LEAKED_MARKERS if m in text]
+
+
+def has_assistant_preamble(text: str) -> bool:
+    """True when text starts with boilerplate conversational assistant framing."""
+    return bool(text and _PREAMBLE_RE.match(text))
+
+
+def compute_diversity_metrics(outputs: list[str]) -> dict[str, Any]:
+    """Measure opening-basin collapse and lexical diversity across N outputs."""
+    openings: set[str] = set()
+    bigrams: list[tuple[str, str]] = []
+    trigrams: list[tuple[str, str, str]] = []
+    total_words = 0
+    preamble_hits = 0
+
+    for raw in outputs:
+        text = (raw or "").strip()
+        if has_assistant_preamble(text):
+            preamble_hits += 1
+        words = [w.lower() for w in _WORD_RE.findall(text)]
+        total_words += len(words)
+        if words:
+            openings.add(" ".join(words[:5]))
+        if len(words) >= 2:
+            bigrams.extend(zip(words, words[1:]))
+        if len(words) >= 3:
+            trigrams.extend(zip(words, words[1:], words[2:]))
+
+    n = len(outputs)
+    return {
+        "n_samples": n,
+        "unique_openings": len(openings),
+        "distinct_2": round(len(set(bigrams)) / len(bigrams), 3) if bigrams else 0.0,
+        "distinct_3": round(len(set(trigrams)) / len(trigrams), 3) if trigrams else 0.0,
+        "preamble_hits": preamble_hits,
+        "avg_words": round(total_words / n, 1) if n else 0.0,
+    }
+
+
+def _summarize_probe_variant(
+    name: str,
+    direct: dict[str, Any],
+    turn1: dict[str, Any],
+    turn2: dict[str, Any],
+    samples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    all_runs = [direct, turn1, turn2, *samples]
+    leaks = sorted({m for r in all_runs for m in find_leaked_markers(r.get("reply") or "")})
+    eos_ok = all((r.get("finish_reason") or "stop") != "length" for r in all_runs)
+    off_thinking_leaked = bool((direct.get("thinking") or "").strip())
+    t2_cache = turn2.get("cache") or {}
+    t2_outcome = t2_cache.get("outcome") or "unknown"
+    t2_cached = t2_cache.get("cached_tokens")
+    t2_prompt = t2_cache.get("prompt_tokens")
+    think_chars = [len((r.get("thinking") or "").strip()) for r in (turn1, turn2)]
+    diversity = compute_diversity_metrics([r.get("reply") or "" for r in samples])
+    return {
+        "variant": name,
+        "direct_prompt_tokens": direct.get("prompt_tokens"),
+        "off_clean": not off_thinking_leaked and not has_assistant_preamble(direct.get("reply") or ""),
+        "off_thinking_leaked": off_thinking_leaked,
+        "leaked_markers": leaks,
+        "eos_ok": eos_ok,
+        "t2_cache_outcome": t2_outcome,
+        "t2_cached_tokens": t2_cached,
+        "t2_prompt_tokens": t2_prompt,
+        "avg_think_chars": round(sum(think_chars) / len(think_chars), 1) if think_chars else 0.0,
+        "diversity": diversity,
+        "runs": {
+            "direct_off": direct,
+            "turn1": turn1,
+            "turn2": turn2,
+            "creative_samples": samples,
+        },
+    }
+
+
+def _format_probe_table(results: list[dict[str, Any]]) -> str:
+    header = (
+        f"{'Variant':<26} {'PTok':>5} {'OffOK':>5} {'Leaks':>5} {'EOS':>4} "
+        f"{'T2Cache':<9} {'Open':>5} {'Dist2':>6} {'Dist3':>6} {'Pre':>3} {'ThkCh':>6}"
+    )
+    lines = [header, "-" * len(header)]
+    for r in results:
+        div = r["diversity"]
+        ptok = "-" if r["direct_prompt_tokens"] is None else str(r["direct_prompt_tokens"])
+        open_str = f"{div['unique_openings']}/{div['n_samples']}"
+        lines.append(
+            f"{r['variant']:<26} {ptok:>5} "
+            f"{('yes' if r['off_clean'] else 'NO'):>5} "
+            f"{len(r['leaked_markers']):>5} "
+            f"{('ok' if r['eos_ok'] else 'CAP'):>4} "
+            f"{str(r['t2_cache_outcome']):<9} "
+            f"{open_str:>5} "
+            f"{div['distinct_2']:>6.3f} "
+            f"{div['distinct_3']:>6.3f} "
+            f"{div['preamble_hits']:>3} "
+            f"{r['avg_think_chars']:>6.0f}"
+        )
+    return "\n".join(lines)
+
+
+def _resolve_probe_variants(
+    model_dir: Optional[Path],
+    provider: str,
+    model_path: str,
+    requested: Optional[str],
+    vendor_body: Optional[str],
+) -> list[tuple[str, Optional[str]]]:
+    """Return ``[(label, template_body_or_none_for_current), ...]`` to probe."""
+    from heylook_llm.data.chat_templates import family_for_model
+
+    family = family_for_model(
+        model_dir,
+        provider=provider,
+        template_body=vendor_body,
+        model_path=model_path,
+    )
+    bundled = dict(list_bundled_variants(family)) if family else {}
+
+    if not requested:
+        out: list[tuple[str, Optional[str]]] = []
+        if vendor_body is not None:
+            out.append(("vendor", vendor_body))
+        for name, path in bundled.items():
+            out.append((name, path.read_text(encoding="utf-8")))
+        return out or [("current", None)]
+
+    out = []
+    for raw in [s.strip() for s in requested.split(",") if s.strip()]:
+        if raw == "current":
+            out.append(("current", None))
+        elif raw == "vendor":
+            if vendor_body is None:
+                raise SystemExit("No vendor/embedded baseline template found for this model.")
+            out.append(("vendor", vendor_body))
+        elif raw in bundled:
+            out.append((raw, bundled[raw].read_text(encoding="utf-8")))
+        else:
+            p = resolve_bundled_variant(raw)
+            if p is not None:
+                out.append((raw, p.read_text(encoding="utf-8")))
+            elif Path(raw).expanduser().is_file():
+                fp = Path(raw).expanduser()
+                out.append((fp.stem, fp.read_text(encoding="utf-8")))
+            else:
+                avail = ", ".join(["vendor", "current", *bundled.keys()])
+                raise SystemExit(f"Unknown probe variant {raw!r}. Available: {avail}")
+    return out
+
+
+def _run_probe_suite(
+    variant_name: str,
+    ask: Callable[..., dict[str, Any]],
+    clear_cache: Callable[[], None],
+    *,
+    samples: int,
+    temperature: float,
+    min_p: float,
+    seed: Optional[int],
+    think_samples: bool,
+    preserve_thinking: Optional[bool],
+) -> dict[str, Any]:
+    clear_cache()
+    direct = ask(
+        messages=[{"role": "user", "content": _PROBE_DIRECT_PROMPT}],
+        enable_thinking=False,
+        temperature=0.0,
+        min_p=0.0,
+        max_tokens=64,
+        seed=seed,
+        preserve_thinking=preserve_thinking,
+    )
+
+    clear_cache()
+    turn1 = ask(
+        messages=[{"role": "user", "content": _PROBE_T1_PROMPT}],
+        enable_thinking=True,
+        temperature=0.0,
+        min_p=0.0,
+        max_tokens=200,
+        seed=seed,
+        preserve_thinking=preserve_thinking,
+    )
+    asst_msg: dict[str, Any] = {"role": "assistant", "content": turn1.get("reply") or ""}
+    if turn1.get("thinking"):
+        asst_msg["reasoning_content"] = turn1["thinking"]
+    turn2 = ask(
+        messages=[
+            {"role": "user", "content": _PROBE_T1_PROMPT},
+            asst_msg,
+            {"role": "user", "content": _PROBE_T2_PROMPT},
+        ],
+        enable_thinking=True,
+        temperature=0.0,
+        min_p=0.0,
+        max_tokens=200,
+        seed=seed,
+        preserve_thinking=preserve_thinking,
+    )
+
+    creative: list[dict[str, Any]] = []
+    for idx in range(samples):
+        clear_cache()
+        creative.append(
+            ask(
+                messages=[{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
+                enable_thinking=think_samples,
+                temperature=temperature,
+                min_p=min_p,
+                max_tokens=160,
+                seed=(seed + idx) if seed is not None else None,
+                preserve_thinking=preserve_thinking,
+            )
+        )
+    return _summarize_probe_variant(variant_name, direct, turn1, turn2, creative)
+
+
+def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _inproc import load_provider, resolve_config
+    from heylook_llm.chat_template_files import model_directory, template_sources
+    from heylook_llm.config import ChatRequest
+    from heylook_llm.providers.common.template_info import (
+        install_chat_template,
+        sync_template_info_body,
+    )
+    from heylook_llm.reasoning_parser import parse_reasoning, parser_factory_for
+    from heylook_llm.tool_parsers import infer_tool_parser_name
+
+    provider_name, cfg = resolve_config(args.model)
+    if provider_name != "mlx":
+        raise SystemExit(
+            f"{args.model} uses provider={provider_name!r}; pass --server URL for GGUF models."
+        )
+    model_path = str(cfg.get("model_path") or "")
+    model_dir = model_directory(model_path)
+    sources = template_sources(args.model, provider_name, cfg, None)
+    vendor_body = next(
+        (
+            s["template"]
+            for s in sources
+            if s.get("provenance") not in ("heylook override", "heylook variant", "bundled variant")
+        ),
+        None,
+    )
+    variants = _resolve_probe_variants(model_dir, provider_name, model_path, args.variants, vendor_body)
+
+    provider, _pname, on_worker = load_provider(args.model)
+    on_worker(provider.load_model)
+
+    def swap_template(body: Optional[str]) -> None:
+        if body is None:
+            return
+
+        def _apply():
+            provider._template_info = sync_template_info_body(provider._template_info, body)
+            install_chat_template(
+                provider.get_tokenizer(),
+                provider._template_info,
+                force=True,
+                processor=provider.processor,
+            )
+            provider.loaded_chat_template = body
+            provider._tool_parser_name = infer_tool_parser_name(body)
+            provider._compile_strategies()
+            provider.clear_cache()
+
+        on_worker(_apply)
+
+    def clear_cache() -> None:
+        for _ in range(40):
+            if on_worker(provider.clear_cache):
+                return
+            time.sleep(0.05)
+
+    def ask(
+        *,
+        messages: list[dict[str, Any]],
+        enable_thinking: bool,
+        temperature: float,
+        min_p: float,
+        max_tokens: int,
+        seed: Optional[int],
+        preserve_thinking: Optional[bool],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": args.model,
+            "messages": [{"role": "system", "content": _PROBE_SYSTEM}, *messages],
+            "enable_thinking": enable_thinking,
+            "temperature": temperature,
+            "min_p": min_p,
+            "max_tokens": max_tokens,
+        }
+        if seed is not None:
+            payload["seed"] = seed
+        if preserve_thinking is not None:
+            payload["preserve_thinking"] = preserve_thinking
+        req = ChatRequest.model_validate(payload)
+
+        def _go():
+            raw_text = ""
+            finish_reason = None
+            prompt_tokens = None
+            gen_tokens = None
+            cache = None
+            for chunk in provider.create_chat_completion(req):
+                raw_text += chunk.text or ""
+                if chunk.finish_reason is not None:
+                    finish_reason = chunk.finish_reason
+                if chunk.prompt_tokens:
+                    prompt_tokens = chunk.prompt_tokens
+                if chunk.generation_tokens:
+                    gen_tokens = chunk.generation_tokens
+                if chunk.cache is not None:
+                    cache = chunk.cache.to_wire()
+            reply, thinking = parse_reasoning(raw_text, parser_factory_for(provider, req)())
+            return {
+                "reply": reply,
+                "thinking": thinking,
+                "raw": raw_text,
+                "finish_reason": finish_reason,
+                "prompt_tokens": prompt_tokens,
+                "generation_tokens": gen_tokens,
+                "cache": cache,
+            }
+
+        return on_worker(_go)
+
+    results: list[dict[str, Any]] = []
+    try:
+        for name, body in variants:
+            print(f"[probe/inproc] {args.model} :: {name}", file=sys.stderr)
+            swap_template(body)
+            results.append(
+                _run_probe_suite(
+                    name,
+                    ask,
+                    clear_cache,
+                    samples=args.samples,
+                    temperature=args.temp,
+                    min_p=args.min_p,
+                    seed=args.seed,
+                    think_samples=args.think_samples,
+                    preserve_thinking=args.preserve_thinking,
+                )
+            )
+    finally:
+        on_worker(lambda: provider.unload(drain=False))
+    return results
+
+
+def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
+    from heylook_llm.auth import client_auth_headers
+
+    base = args.server.rstrip("/")
+    headers = {"Content-Type": "application/json", **client_auth_headers()}
+    enc_id = urllib.parse.quote(args.model, safe="")
+
+    def _http(method: str, path: str, body: Optional[dict] = None) -> dict[str, Any]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    tmpl_view = _http("GET", f"/v1/admin/models/{enc_id}/chat-template")
+    sources = tmpl_view.get("sources") or []
+    vendor_body = next(
+        (
+            s.get("template")
+            for s in sources
+            if s.get("provenance") not in ("heylook override", "heylook variant", "bundled variant")
+        ),
+        None,
+    )
+    by_short: dict[str, str] = {}
+    for s in sources:
+        src = str(s.get("source") or "")
+        if src.startswith("library: ") and "/" in src:
+            by_short[src.split("/", 1)[1]] = s.get("template") or ""
+
+    if not args.swap:
+        variants: list[tuple[str, Optional[str]]] = [("current", None)]
+    else:
+        raw_list = [x.strip() for x in (args.variants or "").split(",") if x.strip()]
+        if not raw_list:
+            variants = []
+            if vendor_body:
+                variants.append(("vendor", vendor_body))
+            for k, v in by_short.items():
+                variants.append((k, v))
+            if not variants:
+                variants = [("current", None)]
+        else:
+            variants = []
+            for raw in raw_list:
+                if raw == "current":
+                    variants.append(("current", None))
+                elif raw == "vendor":
+                    if not vendor_body:
+                        raise SystemExit("Server reported no vendor/embedded template to swap to.")
+                    variants.append(("vendor", vendor_body))
+                elif raw in by_short:
+                    variants.append((raw, by_short[raw]))
+                else:
+                    p = resolve_bundled_variant(raw)
+                    if p is not None:
+                        variants.append((raw, p.read_text(encoding="utf-8")))
+                    else:
+                        raise SystemExit(f"Unknown variant {raw!r} for --server --swap.")
+
+    orig_override_present = bool(tmpl_view.get("override_present"))
+    orig_override_body = tmpl_view.get("override_template")
+
+    def clear_cache() -> None:
+        try:
+            _http("POST", "/v1/cache/clear", {"model": args.model})
+        except urllib.error.HTTPError:
+            pass
+
+    def ask(
+        *,
+        messages: list[dict[str, Any]],
+        enable_thinking: bool,
+        temperature: float,
+        min_p: float,
+        max_tokens: int,
+        seed: Optional[int],
+        preserve_thinking: Optional[bool],
+    ) -> dict[str, Any]:
+        wire_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            if m["role"] == "assistant" and m.get("reasoning_content"):
+                blocks = [
+                    {"type": "thinking", "thinking": m["reasoning_content"]},
+                    {"type": "text", "text": m.get("content") or ""},
+                ]
+                wire_msgs.append({"role": "assistant", "content": blocks})
+            else:
+                wire_msgs.append({"role": m["role"], "content": m.get("content") or ""})
+        payload: dict[str, Any] = {
+            "model": args.model,
+            "system": _PROBE_SYSTEM,
+            "messages": wire_msgs,
+            "stream": False,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "min_p": min_p,
+            "thinking": {"type": "enabled"} if enable_thinking else {"type": "disabled"},
+        }
+        if seed is not None:
+            payload["seed"] = seed
+        if preserve_thinking is not None:
+            payload["preserve_thinking"] = preserve_thinking
+        resp = _http("POST", "/v1/messages", payload)
+        blocks = resp.get("content") or []
+        reply = "".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
+        thinking = "".join(b.get("thinking") or "" for b in blocks if b.get("type") == "thinking") or None
+        usage = resp.get("usage") or {}
+        perf = resp.get("performance") or {}
+        stop_reason = resp.get("stop_reason")
+        finish_reason = "length" if stop_reason == "max_tokens" else "stop"
+        return {
+            "reply": reply,
+            "thinking": thinking,
+            "finish_reason": finish_reason,
+            "prompt_tokens": usage.get("input_tokens"),
+            "generation_tokens": usage.get("output_tokens"),
+            "cache": perf.get("cache"),
+        }
+
+    swapped = False
+    results: list[dict[str, Any]] = []
+    try:
+        for name, body in variants:
+            if args.swap and body is not None:
+                print(f"[probe/http] installing {name} + reloading {args.model}...", file=sys.stderr)
+                _http("PUT", f"/v1/admin/models/{enc_id}/chat-template", {"template": body})
+                swapped = True
+                _http("POST", f"/v1/admin/models/{enc_id}/reload?warm=false", {})
+            print(f"[probe/http] {args.model} :: {name}", file=sys.stderr)
+            results.append(
+                _run_probe_suite(
+                    name,
+                    ask,
+                    clear_cache,
+                    samples=args.samples,
+                    temperature=args.temp,
+                    min_p=args.min_p,
+                    seed=args.seed,
+                    think_samples=args.think_samples,
+                    preserve_thinking=args.preserve_thinking,
+                )
+            )
+    finally:
+        if swapped:
+            print(f"[probe/http] restoring original template on {args.model}...", file=sys.stderr)
+            try:
+                if orig_override_present and orig_override_body:
+                    _http("PUT", f"/v1/admin/models/{enc_id}/chat-template", {"template": orig_override_body})
+                else:
+                    _http("DELETE", f"/v1/admin/models/{enc_id}/chat-template")
+                _http("POST", f"/v1/admin/models/{enc_id}/reload?warm=false", {})
+            except Exception as exc:
+                print(f"WARNING: failed to restore original template: {exc}", file=sys.stderr)
+    return results
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    results = _probe_http(args) if args.server else _probe_inproc(args)
+    print(_format_probe_table(results))
+    if args.out:
+        out_path = Path(args.out).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"\nSaved full transcripts -> {out_path}")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1294,6 +1873,37 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_inst.add_argument("model_dir")
     p_inst.add_argument("variant", help="e.g. muse_glimmer_1_5/01-clean-toggle")
     p_inst.add_argument("--provider", choices=("mlx", "gguf"), default="mlx")
+    p_probe = sub.add_parser(
+        "probe",
+        help="Live OOD safety + creative diversity probe across template variants",
+    )
+    p_probe.add_argument("--model", required=True, help="Served model ID")
+    p_probe.add_argument("--server", help="Probe a running server over HTTP (required for gguf)")
+    p_probe.add_argument(
+        "--swap",
+        action="store_true",
+        help="With --server: swap + reload each variant and restore the original override afterward",
+    )
+    p_probe.add_argument(
+        "--variants",
+        help="Comma-separated list (e.g. vendor,01-clean-creative,04-bare-direct or current)",
+    )
+    p_probe.add_argument("--samples", type=int, default=3, help="Creative diversity samples per variant")
+    p_probe.add_argument("--temp", type=float, default=1.0, help="Creative sample temperature")
+    p_probe.add_argument("--min-p", type=float, default=0.06, help="Creative sample min_p")
+    p_probe.add_argument("--seed", type=int, default=None, help="Optional base RNG seed")
+    p_probe.add_argument(
+        "--think-samples",
+        action="store_true",
+        help="Enable thinking during the creative diversity burst (default: off)",
+    )
+    p_probe.add_argument(
+        "--preserve-thinking",
+        choices=("true", "false"),
+        default=None,
+        help="Explicitly override preserve_thinking on probe requests",
+    )
+    p_probe.add_argument("--out", help="Write full JSON transcripts and metrics to this path")
     args = parser.parse_args(argv)
     if args.cmd == "build":
         return cmd_build()
@@ -1303,6 +1913,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_list()
     if args.cmd == "install":
         return cmd_install(args.model_dir, args.variant, args.provider)
+    if args.cmd == "probe":
+        if args.preserve_thinking is not None:
+            args.preserve_thinking = args.preserve_thinking == "true"
+        return cmd_probe(args)
     return 1
 
 

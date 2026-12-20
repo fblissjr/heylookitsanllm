@@ -369,11 +369,7 @@ class UnifiedTextStrategy:
         shared = _system_prefixes(
             self._system_prefixes,
             eff_req,
-            (
-                _resolve_enable_thinking(effective_request),
-                effective_request.get("reasoning_effort"),
-                effective_request.get("preserve_thinking"),
-            ),
+            (_resolve_enable_thinking(effective_request), effective_request.get("reasoning_effort")),
             lambda msgs: self._render_template(msgs, tokenizer, processor, model, effective_request),
             processor,
             protected_spans=protected_spans,
@@ -649,11 +645,10 @@ class VLMVisionStrategy:
         shared = _system_prefixes(
             self._system_prefixes,
             eff_prefix_req,
-            (enable_thinking, reasoning_effort, preserve_thinking),
+            (enable_thinking, reasoning_effort),
             lambda msgs: vlm_apply_chat_template(
                 processor, model.config, msgs, num_images=n_sys_images,
                 enable_thinking=enable_thinking, depth=depth,
-                preserve_thinking=preserve_thinking,
                 model_id=self.model_id,
             ),
             processor,
@@ -666,11 +661,10 @@ class VLMVisionStrategy:
             shared = shared + _leading_user_image_prefixes(
                 self._system_prefixes,
                 eff_prefix_req,
-                (enable_thinking, reasoning_effort, preserve_thinking),
+                (enable_thinking, reasoning_effort),
                 lambda msgs, n_img: vlm_apply_chat_template(
                     processor, model.config, msgs, num_images=n_img,
                     enable_thinking=enable_thinking, depth=depth,
-                    preserve_thinking=preserve_thinking,
                     model_id=self.model_id,
                 ),
                 processor,
