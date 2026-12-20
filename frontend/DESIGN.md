@@ -1,6 +1,6 @@
 # heylook Frontend Design Language & Applet Architecture (v4)
 
-Last updated: 2026-12-14
+Last updated: 2026-12-20
 
 Design system, platform architecture, and mobile-first UX invariants for `frontend/`. Product context and anti-references live in repo-root [PRODUCT.md](../PRODUCT.md) and [VISION.md](../VISION.md).
 
@@ -33,8 +33,8 @@ Core styles declare an explicit layer order upfront in `frontend/css/tokens.css`
 ```
 
 - **`tokens`**: `:root` OKLCH color pairs, typography, spacing, radii, motion. Nothing else.
-- **`primitives`**: Shared controls (`.btn`, `.input`, `.chip`, `.data-chip`), native overlays (`<dialog>`, `[popover]`), `@container` layout helpers.
-- **`shell`**: The unified top bar, swipeable Applet Switcher `<dialog>`, Settings `<dialog>` drawer, View Transition animations, safe-area padding.
+- **`primitives`**: Shared controls (`.btn`, `.input`, `.chip`, `.data-chip`), native overlays (`<dialog>`, `[popover]`), `@container` layout helpers, plus shared cross-applet widget styles in `frontend/css/app.css` (`settings-panel`, `knob-help`, `preset-bar`, `carried-bar`, `sysprompt-card`, `engine-panel`, `cfg-section`).
+- **`shell`**: The unified top bar, swipeable Applet Switcher `<dialog>`, Settings `<dialog>` drawer, View Transition animations, safe-area padding, plus body-mounted dialog/sheet styles and `@scope (.auth-page)` `/login` rules in `frontend/css/app.css`. (Keeping `/login` rules inside `app.css` preserves the single Access Gate exempt stylesheet in `auth.py` while isolating them from app surfaces.)
 - **`applet`**: Per-applet stylesheets (`frontend/applets/<id>/<id>.css`), loaded lazily on mount and wrapped in `@scope (.applet[data-applet="<id>"])` so applets cannot leak styles across boundaries and require no BEM namespace boilerplate.
 - **`overrides`**: `[hidden] { display: none !important; }`, `@media (pointer: coarse)` touch-target and `max(16px, 1rem)` zoom-floor guarantees, and `@media (prefers-reduced-motion: reduce)` motion kill-switch.
 
@@ -161,9 +161,14 @@ Every applet lives in its own directory `frontend/applets/<id>/` containing `man
 
 Shared capabilities live in small, focused, non-singleton ES modules:
 
-1. **`core/applet.js` (`createApplet`):** Single applet lifecycle contract with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `registerDrawer`, `openDrawer`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
+1. **`core/applet.js` (`createApplet`):** Single applet lifecycle contract with `el`, `state`, `signal`, `alive`, `guard`, `throttle`, `throttleTime`, `linkedController`, `listen`, `onKey`, `onHide`, `onResume`, `onSuspend`, `onActivate`, `onTeardown`, `shell` (`setHeader`, `setBusy`, `setSettingsBadge`, `registerDrawer`, `openDrawer`, plus the viewport/input oracle `isCompact`, `isPhoneLandscape`, `isTouch`, `isFinePointer`, `prefersReducedMotion`, `onLayoutChange`), and `bus` (typed cross-applet navigation/handoff intents such as `bus.open('loom', { fromConversation, messageId })`).
 2. **`core/server.js`:** Single `EventTarget`-backed reactive cache for `/v1/models`, `/v1/admin/models` residency, auth session state, and active GPU generation ownership across applets. Invalidates cleanly on `onResume` without polling.
-3. **`core/ui/settings-panel.js`:** **Pure controlled view over a caller-owned `SettingsBag`** (no module-global singleton cache). Accepts `{ bag, caps, scope, modelDefaults, samplerDefaults, samplerSources, thinking, requestFields, disabled, idPrefix }` so `Chat` and `Loom` can mount identical capability-gated sampler and thinking controls simultaneously without colliding (`Presets` builds its own model-agnostic inline knob editor directly from `PARAM_META`).
+3. **`core/ui/` shared DOM primitives:**
+   - `settings-panel.js` (`createSettingsPanel`): **Pure controlled view over a caller-owned `SettingsBag`** (no module-global singleton cache) accepting `{ bag, caps, scope, modelDefaults, samplerDefaults, samplerSources, thinking, requestFields, disabled, idPrefix, presets, onApplyPreset }` so `Chat` and `Loom` mount identical capability-gated controls without colliding.
+   - `dialog.js` (`createSheetDialog`, `openModalDialog`): Canonical `<dialog>` factories splitting `closedby="closerequest"` dirty editor sheets from `closedby="any"` + `wireDialogLightDismiss` read-only/picker modals, with safe `showModal()`, `--vvh` height caps, `hashchange` / `signal` auto-close, and fine-pointer focus restoration.
+   - `model-picker.js` (`createModelPicker`, `drawerModelProps`): Reactive `<select>` factory backed by `ctx.server` plus single-callback drawer model-row projection.
+   - `document-settings.js` (`createDocumentSettings`): Orchestration-only wrapper assembling `SettingsBag`, `createPresetBar`, `createPromptSection`, `createCarriedBar` + `carrySamplerParamsForNewDoc`, `reconcile(model)`, `setSettingsBadge`, and `registerDrawer` while keeping persistence and wire compilation in each applet's adapter.
+   - `knob-help.js` (`createKnobHelpTrigger`, `buildKnobHelpBody`, `hasKnobHelp`): Schema-driven `?` contextual sampler help (`popover="auto"` anchored desktop popover + compact `--vvh` bottom-sheet via `openModalDialog`).
 4. **`js/storage.js`:** Single sanctioned module for `localStorage` and `indexedDB` (enforced by `tests/unit/test_frontend_storage_guard.py`), backed by `STORAGE_REGISTRY` with startup retirement sweeps.
 5. **Native UI & plain ES modules:** Use native `<button>`, `<dialog>`, `[popover]`, `<details>`, and CSS Anchor Positioning directly from plain ES module factories under `frontend/core/` and `frontend/js/`—no custom-element or shadow-DOM boilerplate required.
 
@@ -185,7 +190,7 @@ Shared capabilities live in small, focused, non-singleton ES modules:
 - **Ephemeral-by-default persistence & trust contract:**
   - External inference API calls never persist data.
   - Chat conversations and Presets persist in `data/conversations.db`; Chat TTS playback and STT mic recordings are strictly ephemeral and never persisted.
-  - Saved Audio voices (`POST /v1/audio/voices`) and Anatomy captures persist only on explicit user action. Loom weaves and Embeddings scratchpads stay ephemeral in memory today; opt-in `data/loom.db` persistence with explicit `Scratchpad` vs. `Saved` badges is planned for Track 2.
+  - Saved Audio voices (`POST /v1/audio/voices`) and Anatomy captures persist only on explicit user action. Loom weaves start ephemeral in memory (zero autosave) and support opt-in `data/loom.db` persistence with explicit `Scratchpad` vs. `Saved` state; Embeddings scratchpads stay ephemeral in memory.
 
 ---
 

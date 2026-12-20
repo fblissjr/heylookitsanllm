@@ -170,9 +170,10 @@ def test_the_frontend_routes_do_not_shadow_the_api(client):
     # FastAPI's APIRoute does not add it implicitly the way starlette's does.
     assert client.head("/").status_code == 200
 
-    # Only the app's own asset directories are the web root. DESIGN.md sits in
-    # frontend/ and a catch-all served it at /DESIGN.md.
+    # Only the app's own asset directories are the web root. DESIGN.md and
+    # PRIMITIVES.md sit in frontend/ and a catch-all served them at root.
     assert client.get("/DESIGN.md").status_code == 404
+    assert client.get("/PRIMITIVES.md").status_code == 404
     assert client.get("/js/app.js").status_code == 200
     assert client.get("/css/app.css").status_code == 200
 

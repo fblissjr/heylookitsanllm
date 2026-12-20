@@ -1,6 +1,6 @@
 # Embeddings applet (`#/embeddings`)
 
-last updated: 2026-12-15
+last updated: 2026-12-20
 
 Concise v4 ownership and invariant map for `#/embeddings` (`frontend/applets/embeddings/index.js` + `frontend/js/embed-kit.js`). Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); wire contract in [api_contract.md](../../api_contract.md) ("Embeddings").
 
@@ -8,7 +8,7 @@ Concise v4 ownership and invariant map for `#/embeddings` (`frontend/applets/emb
 
 | File | Owns |
 |---|---|
-| `frontend/applets/embeddings/index.js` | `createApplet` for `#/embeddings` (registers `{ samplers: 'hidden' }`): two-mode multimodal studio (**Compare** and **Embedding Lab**), model/task/dimension controls, inline thumbnails, cosine matrix & query/video-window ranking, interactive video-window preview `<dialog>` (`wireDialogLightDismiss`), **Send to Embedding Lab** bridge, **Send to Chat** handoff (`ctx.bus`), and on-demand JSON vector export. |
+| `frontend/applets/embeddings/index.js` | `createApplet` for `#/embeddings` (registers `{ samplers: 'hidden' }`): two-mode multimodal studio (**Compare** and **Embedding Lab**), reactive model picker (`createModelPicker` in `core/ui/model-picker.js`), task/dimension controls, inline thumbnails, cosine matrix & query/video-window ranking, interactive video-window preview `<dialog>` (`openModalDialog` in `core/ui/dialog.js`), **Send to Embedding Lab** bridge, **Send to Chat** handoff (`ctx.bus`), and on-demand JSON vector export. |
 | `frontend/js/embed-kit.js` | Pure client-side helpers: `buildPlan`, `planBatches`, `embedWithRetry` (abort-aware backoff + `X-Request-ID` cancellation), `buildSampleDataset`, `evaluateCase`, `summarize` (`Recall@1`, `Recall@3`, `MRR`, cosine margins), `fileToBase64`, `kindOf`, `mimeOf`, `mediaBlock`, `textBlock`, `thumbnail`, `maxBytesFor`, `maxTextCharsFor`. |
 
 ## Key State (`applets/embeddings/index.js`)

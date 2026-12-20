@@ -1742,16 +1742,11 @@
       .loom-trow { touch-action: manipulation; }
     }
 
-    /* Last in file on purpose (mirrors app.css): keep every input/select/editable
-       at >= 16px on coarse pointers so iOS Safari never auto-zooms on focus. */
+    /* Last in file on purpose: native inputs/selects/textareas already inherit
+       font-size: max(16px, 1rem) from primitives.css @layer overrides; keep the
+       non-input prose editor/tail >= 16px and pin custom height controls to the
+       44px touch floor on coarse pointers. */
     @media (pointer: coarse) {
-      .loom-title-input,
-      .loom-model-select,
-      .loom-slot__input,
-      .loom-voice-input,
-      .loom-lens-row select,
-      .loom-lens-row input,
-      .loom-anc-editor textarea,
       .loom-prose,
       .loom-right--mono .loom-prose,
       .loom-tail {

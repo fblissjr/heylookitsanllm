@@ -1,6 +1,6 @@
 # Presets (`#/presets`) & Perf (`#/perf`) applets
 
-last updated: 2026-12-15
+last updated: 2026-12-20
 
 Concise v4 ownership and invariant map for `#/presets` (`frontend/applets/presets/index.js`) and `#/perf` (`frontend/applets/perf/index.js`). Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); drawer-side preset application is in [chat.md](chat.md), wire payloads in [api_contract.md](../../api_contract.md).
 
@@ -8,7 +8,7 @@ Concise v4 ownership and invariant map for `#/presets` (`frontend/applets/preset
 
 | File | Owns |
 |---|---|
-| `frontend/applets/presets/index.js` | `createApplet` for `#/presets`: preset catalog with `kind`/`namespace`/`tag` filters, inline editor (name, `prompt_mode`, `system_prompt`, `system_media` via shared `createSystemMediaStrip`, `tags`, `composition` recipes, isolated `PARAM_META` knob bag), rename/duplicate/delete, model-optional **Test resolve** trace, server-first Export/Import dialog, and **Assist with AI** launch. |
+| `frontend/applets/presets/{index,editor,io-dialogs,assist-dialog}.js` | `createApplet` for `#/presets` split over a `ctx.presetsApi` facade: `index.js` (catalog with `kind`/`namespace`/`tag` filters, `preset.description` and derived `Fast draft`/`Drafting off` pills, rename/duplicate/delete, model-optional **Test resolve** trace), `editor.js` (inline prompt, optional description, `prompt_mode`, `system_media` via `createSystemMediaStrip`, `tags`, `composition` recipes, isolated `PARAM_META` knob bag with `?` contextual help triggers via `core/ui/knob-help.js`), `io-dialogs.js` (server-first Export/Import diff dialogs via `core/ui/dialog.js`), and `assist-dialog.js` (streaming **Assist with AI** modal via `core/ui/dialog.js` and `core/ui/model-picker.js`). |
 | `frontend/js/preset-io.js` | Pure UI-side preset helpers with zero DOM at import time (`PRESET_KIND_LABELS`, `derivePresetKind`, `normalizePrompt`, `normalizePromptMode`, `normalizeParams`, `paramValuesEqual`, `unifiedLineDiff`, `diffPreset`, `planImport`). Canonical JSON/Markdown/ZIP serialization & parsing live on the server in `src/heylook_llm/preset_io.py` (`v2.0.460`). |
 | `frontend/js/preset-assist.js` | Streaming **Assist with AI** `<dialog>` over `/v1/messages` using shared `streamTypedSSE` (`frontend/js/streaming.js`) and Anthropic tool-calling to propose new/updated presets directly into the shared before/after diff review dialog (preserving `prompt_mode`, `composition`, `tags`, `system_media`, `external_key`). |
 | `frontend/applets/perf/index.js` | `createApplet` for `#/perf` (zero polling; updates only on mount or explicit Refresh/range click): **System** (RAM/CPU/loaded models), **Profile** (timing breakdown, per-model Cache table, hourly Trends), **Storage** (`conversations.db`, `loom.db`, voices, prefix snapshots, research artifacts, logs + armed Prune), **Access gate** + Sign out, **Observability** (`observability_level`, retention, JSONL log viewer), and `ctx.server` boot warnings banner. |

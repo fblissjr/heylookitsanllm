@@ -1,6 +1,6 @@
 # Chat applet (`#/chat`)
 
-last updated: 2026-12-15
+last updated: 2026-12-20
 
 Concise v4 ownership and invariant map for the `keepAlive` Chat applet (`frontend/applets/chat/`). Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); behavioral rules live in [docs/rules/frontend.md](../../rules/frontend.md), wire payloads in [api_contract.md](../../api_contract.md), and incident history in [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md).
 
@@ -8,12 +8,13 @@ Concise v4 ownership and invariant map for the `keepAlive` Chat applet (`fronten
 
 | File | Owns |
 |---|---|
-| `frontend/applets/chat/index.js` | `createApplet` (`keepAlive`), conversation list/select/new/clone/rename/delete, model select + `createLoadPanel`, isolated `createSettingsBag()` + `settingsBag.bindDocument(...)`, 4-tab Settings Drawer (`Prompt` / `Model` / `Params` / `Voice`), `createPresetBar`, `createPromptSection`, `createDocumentWriter`, `buildPrefixSnapshotPanel`, prompt preview, resume sync (`ctx.onResume`), cross-applet `ctx.bus` handoffs (`Chat -> Loom`, `Chat -> Anatomy`, `Embeddings/Anatomy -> Chat`). |
+| `frontend/applets/chat/index.js` | `createApplet` (`keepAlive`), conversation list/select/new/clone/rename/delete, isolated `createSettingsBag()` orchestrated via `createDocumentSettings` (`settingsBag.bindDocument(...)`), 4-tab Settings Drawer (`Prompt` / `Model` / `Params` / `Voice`), `createDocumentWriter`, prompt preview, resume sync (`ctx.onResume`), cross-applet `ctx.bus` handoffs (`Chat -> Loom`, `Chat -> Anatomy`, `Embeddings/Anatomy -> Chat`), and `ctx.chat` facade. |
+| `frontend/applets/chat/model-bar.js` | Header bar controls, reactive `createModelPicker` selector, `createLoadPanel`, decoding/model readout, and shared `buildPrefixSnapshotPanel` / `renderEngineCompact` orchestration over `ctx.chat`. |
 | `frontend/applets/chat/stream.js` | `send`, `startStream`, `paintStream`, `stopStream`, `abortStream`, `finishGenerate`, `handleStreamError`, `isCold`, `ABANDON` ranking (`teardown < switch-conversation < delete`), pre-launch flush of pending prompt/params writes, `heylook_saved` adoption, and unsubscribed background-run recovery (`watchRemoteRun`). |
 | `frontend/applets/chat/thread.js` | Keyed row reconciliation (`msgKey`/`msgSignature`), `MarkdownStream` incremental painter, thinking disclosure + mid-stream **End thinking**, collapsed 1-tap `performance.sampling` receipt `<details>` (`PARAM_META` key order), inline message editor (`Save`, `Save & Regenerate`, `Save & Continue`), Branch-in-Loom action, and input-intent scroll detachment (`bindScrollIntent`, `followingTail`, `scrollMessages`, `pinToTail`). |
 | `frontend/applets/chat/attachments.js` | Picker/paste/drop staging (`wirePasteAttach`, `wireDropAttach`, `addFiles`, `buildContentBlocks`), iOS Safari `navigator.clipboard.read()` paste support, client-side resize + token-budget picker (`POST /v1/models/{id}/image-plan`), video `media_blobs` HTTP Range playback, and editor media round-tripping. |
 | `frontend/applets/chat/voice.js` | Capability-gated Chat Voice Mode: composer STT dictation (`POST /v1/audio/transcriptions`), per-reply streaming PCM16 TTS (`POST /v1/audio/speech` via `createPcmStreamPlayer`), auto-speak, and Voice drawer controls. |
-| `frontend/js/settings.js` & `frontend/core/ui/settings-panel.js` | Hydrated `PARAM_META` from `GET /v1/presets/schema`, isolated `createSettingsBag()`, `inapplicable()`/`reconcile()`, `toMessagesParams()`, and bag-bound `createSettingsPanel({ bag, ... })`. |
+| `frontend/js/settings.js` & `frontend/core/ui/{settings-panel,document-settings,knob-help}.js` | Hydrated `PARAM_META` (incl. `spec.help`/`spec.description`) from `GET /v1/presets/schema`, isolated `createSettingsBag()`, `inapplicable()`/`reconcile()`, `toMessagesParams()`, `createDocumentSettings` orchestration, bag-bound `createSettingsPanel({ bag, ... })`, and `?` contextual knob help popovers/sheets. |
 | `frontend/js/preset-bar.js` & `frontend/js/prompt-section.js` | 4-row Recipe Card (`Base`, `Add-ons`, `Media`, `Knobs`) compiled via `POST /v1/presets/resolve` (`inline_media: false`, works with no model selected), `provenance()`, safe Save sheet (`Save as a new preset` / `Save stack as recipe` / armed single-stamp `Overwrite X`), `createPromptSection`, and shared `createSystemMediaStrip`. |
 
 ## Key State

@@ -1,6 +1,6 @@
 # Models applet & per-model config (`#/models`)
 
-last updated: 2026-12-15
+last updated: 2026-12-20
 
 Concise v4 ownership and invariant map for the Models admin applet (`frontend/applets/models/index.js`) and shared model-config / engine UI components. Sits below [frontend_core.md](../frontend_core.md) and [shell-and-lifecycle.md](shell-and-lifecycle.md); wire contract in [api_contract.md](../../api_contract.md), history in [sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md) ("Model switching and the config editor").
 
@@ -9,7 +9,8 @@ Concise v4 ownership and invariant map for the Models admin applet (`frontend/ap
 | File | Owns |
 |---|---|
 | `frontend/applets/models/index.js` | `createApplet` for `#/models`: served model list, per-row Load / Warm / Reload / Unload, watch-folder management (`[scan].folders` + reload), expandable per-model **Configure** and **Engine** panels, and danger zone (`POST /v1/data/clear`). |
-| `frontend/js/model-config.js` | Schema-driven config editor (`createModelConfigEditor`, `configSummary`, `hasUnsavedTemplate`), live RAM fit meter (`POST /v1/admin/models/fit`), chat-template override editor (`chat_template.heylook.jinja`), and shared `buildPrefixSnapshotPanel` (mounted in both `#/models` and Chat drawer). |
+| `frontend/js/model-config.js` | Schema-driven config editor (`createModelConfigEditor`, `configSummary`, re-exports `hasUnsavedTemplate`), live RAM fit meter (`POST /v1/admin/models/fit`), and shared `buildPrefixSnapshotPanel` (mounted in both `#/models` and Chat drawer). |
+| `frontend/js/model-template-editor.js` | Extracted chat-template override editor (`buildChatTemplatePanel`, `hasUnsavedTemplate`, pure formatting helpers): mobile template tab, variant picker, live preview + DOM-safe unified diff renderer, and `createSheetDialog`-backed `cfg-tmpl-sheet` editor (`chat_template.heylook.jinja`). |
 | `frontend/js/engine.js` | Engine contract renderers: `renderEngine` (full provenance + effect-grouped panel in `#/models`), `renderEngineCompact` (Chat drawer summary), `engineSummary`, `contextCeiling`, `contextRunning`, `readFact`, `activeDecodingSummary`, `formatDecodingStats`. |
 | `frontend/js/load-panel.js` | Compact load-setting overrides used in Chat's bar (`createLoadPanel`, derived from `/v1/admin/model-options` `load_setting` fields). |
 | `frontend/js/context-select.js` | Context-length selector helper honoring `contextCeiling` and checkpoint limits. |

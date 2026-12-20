@@ -656,4 +656,5 @@
     flex-direction: column;
     gap: var(--space-3);
   }
+  .drawer__logout { margin-top: var(--space-2); }
 }
