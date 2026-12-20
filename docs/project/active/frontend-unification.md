@@ -2,7 +2,7 @@
 
 - **Status:** Active (Design & Plan)
 - **Started:** 2026-12-20
-- **Baseline:** `v2.0.547` (`fdbaadab`), `main` (following `v2.0.533`–`v2.0.546` mobile/Safari hardening, unified new-document sampler carry, mobile Chat template sheet, and `PARAM_META` parity).
+- **Baseline:** `v2.0.550` (`5bb276ed`), `main` (`v2.0.549` `1fb58f87` fixed body-mounted `cfg-tmpl-sheet` `@scope`, missing `carriedBar.clear()` paths, and added `test_body_mounted_dialogs_not_trapped_in_applet_scope()`; `v2.0.550` `5bb276ed` retired `.claude/` scaffolding and moved rules to `docs/rules/`).
 
 ## Goal & Done Criteria
 
@@ -19,7 +19,7 @@ Unify cross-applet UI, state, and lifecycle wiring across all 8 vanilla-JS apple
 
 - **Owned files (across Waves 0–4):**
   - `frontend/PRIMITIVES.md` (new developer doc — like `frontend/DESIGN.md`, must NOT be mounted at web root)
-  - `frontend/core/**` (`applet.js`, `shell.js`, `drawer.js`, `switcher.js`, new `types.js`, new `ui/{dialog,model-picker,document-settings}.js`)
+  - `frontend/core/**` (`applet.js`, `shell.js`, `drawer.js`, `switcher.js`, new `ui/{dialog,model-picker,document-settings}.js`)
   - `frontend/js/**` (`model-config.js`, new `model-template-editor.js`, `preset-bar.js`, `prompt-section.js`, `hotkeys.js`)
   - `frontend/css/**` (`app.css`, `primitives.css`, `shell.css`, optional `login.css` split)
   - `frontend/applets/**` (migrations and Wave 3 submodule splits)
@@ -29,14 +29,15 @@ Unify cross-applet UI, state, and lifecycle wiring across all 8 vanilla-JS apple
 - **Coordinate with parallel tracks:**
   - `docs/project/active/shared-prefix-batch-decode.md` owns `frontend/applets/loom/{runner,index}.js` (`canBatchArms` auto-routing). Complete `presets/` and `anatomy/` splits first and coordinate before extracting fork-dispatch code out of `loom/index.js` in Wave 3.
   - [./template-sampling-diversity.md](./template-sampling-diversity.md) may add/retire sampler fields on backend `ChatRequest` / `PARAM_META` and add `presets.description` / `spec.help`. Backend (`main`) makes only minimal data-table syncs in `frontend/js/settings.js` (`PARAM_META`), `frontend/js/preset-io.js` (`description`), and `frontend/applets/loom/substrates.js` to satisfy `test_arch_invariants.py` / `test_request_schema_parity.py`; all DOM/popover/sheet UI work runs in an isolated git worktree (`internal/worktrees/fe-unification`). Wave 2's `createDocumentSettings` plus the existing `PARAM_META` parity test in `tests/e2e/settings-bag.test.mjs` propagate keys cleanly across applets.
-  - **Strict-routing invariant:** Zero backend route changes unless a new top-level web asset is added. Keep developer markdown (`frontend/PRIMITIVES.md`) unserved and verify via `tests/contract/test_frontend_mounts.py`.
+  - [./substrate-and-vision-hardening.md](./substrate-and-vision-hardening.md) Wave 2 updates `engine.vision.supported_soft_tokens` (Gemma 4 discrete tiers `[70..1120]`) and `image_max_tokens` parity: leave `frontend/js/image-prep.js` and `frontend/applets/chat/attachments.js` (`imageBudget`) untouched until that backend contract settles.
+  - **Worktree & strict-routing invariants:** Wave 0 lands on `main` (new files only, zero overlap with in-flight sessions). Run Waves 1–4 in an isolated git worktree (`internal/worktrees/fe-unification`) branched after Session 2's `loop_contrast` commit lands. Zero backend route changes unless a new top-level web asset is added; keep developer markdown (`frontend/PRIMITIVES.md`) unserved and verify via `tests/contract/test_frontend_mounts.py`.
 
 ## Open Decisions
 
 1. **Shared widget home (`frontend/core/ui/` vs `frontend/js/`):**
    - *Recommendation:* Establish a clear 3-layer boundary — `frontend/core/` (shell, `createApplet`, `server.js`, `drawer.js`, `switcher.js`, and reusable DOM widgets in `frontend/core/ui/`), `frontend/js/` (pure headless logic and API/SSE/audio/embed clients runnable in Node without DOM), and `frontend/applets/<id>/` (vertical slices). Place new widgets (`dialog.js`, `model-picker.js`, `document-settings.js`) in `frontend/core/ui/`, and relocate legacy UI widgets (`preset-bar.js`, `prompt-section.js`, `load-panel.js`, `model-config.js`) only opportunistically to avoid gratuitous import churn.
-2. **Zero-build JSDoc contract types (`frontend/core/types.js`):**
-   - *Recommendation:* Because nothing runs `tsc` in pre-commit, hand-maintained `@typedef` mirrors of backend wire shapes (`ModelRow`, `Preset`) drift quickly and mislead future agents. Either restrict `frontend/core/types.js` strictly to the 3–4 stable frontend-internal interfaces (`AppletCtx`, `ShellFacade`, `DocumentSettingsAdapter`) or skip it entirely in favor of `frontend/PRIMITIVES.md` + `node --test` contract tests. Never duplicate backend DTO shapes that already live canonically in Python/OpenAPI.
+2. **Zero-build JSDoc contract types (`frontend/core/types.js`) — Decided: Dropped:**
+   - Because nothing runs `tsc` in pre-commit, hand-maintained `@typedef` mirrors drift quickly and mislead future agents. Rely on `frontend/PRIMITIVES.md` plus `node --test` contract tests instead; never duplicate backend DTO shapes that already live canonically in Python/OpenAPI.
 3. **Wave 3 monolith split ordering:**
    - *Recommendation:* Decompose `model-config.js`, `presets/index.js` (0 submodules today), and `anatomy/index.js` (0 submodules today) before `loom/index.js` so Wave 3 delivers early read/edit wins without colliding with `shared-prefix-batch-decode.md`.
 
@@ -95,14 +96,15 @@ See [../../architecture/sharp_edges/frontend.md](../../architecture/sharp_edges/
 
 ### Wave 0 — Agent Golden Path & Static JS Invariants (Zero Runtime Risk)
 
-- [ ] Add `frontend/PRIMITIVES.md`: compact 1-page capability map (*"Need X -> Import Y"*), explicit 3-layer directory contract (`core/` + `core/ui/`, pure `js/`, vertical-slice `applets/<id>/`), minimal `createApplet` golden-path skeleton, and iOS/Safari checklist. Keep it unserved at web root (like `frontend/DESIGN.md`).
-- [ ] Add `tests/unit/test_frontend_js_invariants.py` (sibling to `tests/unit/test_frontend_css_invariants.py`, browser-free):
+- [x] Add `frontend/PRIMITIVES.md`: compact 1-page capability map (*"Need X -> Import Y"*), explicit 3-layer directory contract (`core/` + `core/ui/`, pure `js/`, vertical-slice `applets/<id>/`), minimal `createApplet` golden-path skeleton, and iOS/Safari checklist. Unserved at web root (like `frontend/DESIGN.md`).
+- [x] Add `test_body_mounted_dialogs_not_trapped_in_applet_scope()` in `tests/unit/test_frontend_css_invariants.py` (landed in `v2.0.549` / `1fb58f87` alongside the `cfg-tmpl-sheet` `@scope` fix).
+- [x] Add `tests/unit/test_frontend_js_invariants.py` (sibling to `tests/unit/test_frontend_css_invariants.py`, browser-free):
   - Forbid raw `visibilitychange`, `pagehide`, and `pageshow` listeners outside `frontend/core/applet.js` and `frontend/core/server.js`.
-  - Forbid hardcoded breakpoint `matchMedia('(max-width: ...)')` / `(min-width: ...)` inside `frontend/applets/` (temporary allowlist entry for `frontend/applets/loom/index.js:327`, removed in Wave 1).
+  - Forbid hardcoded breakpoint `matchMedia('(max-width: ...)')` / `(min-width: ...)` inside `frontend/applets/` (temporary allowlist entry for `frontend/applets/loom/index.js`, removed in Wave 1).
   - Require every `frontend/applets/<id>/` folder to have a `manifest.json` whose `id` matches `<id>`, an `index.js`, and `@scope (.applet[data-applet="<id>"])` in `<id>.css`.
-  - Require `document.addEventListener` / `window.addEventListener` inside `frontend/applets/` to pass `{ signal: ... }` (temporary allowlist for `loom/index.js`, `presets/index.js`, `chat/attachments.js`, and `loom/canvas.js` entries pending Wave 1 migration).
-  - **Sampler/widget anti-drift:** Forbid local sampler key lists or hand-switched `PARAM_META` widget types inside `frontend/applets/` outside the shared settings kit (pairing with `tests/e2e/settings-bag.test.mjs` so new sampler fields from [./template-sampling-diversity.md](./template-sampling-diversity.md) propagate automatically).
-- [ ] Optional `frontend/core/types.js`: if adopted per Open Decision #2, define only the stable frontend-internal interfaces (`AppletCtx`, `ShellFacade`, `DocumentSettingsAdapter`) — explicitly forbidding hand-mirrored backend wire DTOs (`ModelRow`, `Preset`).
+  - Require `document.addEventListener` / `window.addEventListener` inside `frontend/applets/` to pass `{ signal: ... }` (temporary allowlist for `chat/attachments.js`, `loom/canvas.js`, `loom/index.js`, and `presets/index.js` entries pending Wave 1 migration).
+  - **Sampler anti-drift:** Forbid local hardcoded sampler key arrays/Sets (`>= 3` canonical keys) inside `frontend/applets/` outside `frontend/js/settings.js` (temporary allowlist for `loom/substrates.js` until Wave 2A; pairing with `tests/e2e/settings-bag.test.mjs` so new sampler fields from [./template-sampling-diversity.md](./template-sampling-diversity.md) propagate automatically).
+  - Assert `frontend/PRIMITIVES.md` exists and is not referenced in `src/heylook_llm/frontend_static.py`.
 - **Gate:** `.venv/bin/pytest tests/unit/test_frontend_js_invariants.py tests/unit/test_frontend_css_invariants.py tests/unit/test_frontend_storage_guard.py tests/unit/test_docs_hygiene.py tests/contract/test_frontend_mounts.py -v`.
 
 ### Wave 1 — Shell Viewport Oracle & Lifecycle-Scoped `ctx.onKey` / `ctx.listen`
@@ -121,10 +123,11 @@ See [../../architecture/sharp_edges/frontend.md](../../architecture/sharp_edges/
 - [ ] Remove the temporary Wave 0 allowlist entries from `tests/unit/test_frontend_js_invariants.py`.
 - **Gate:** `node --test tests/e2e/*.test.mjs`, `pytest tests/unit/test_frontend_*.py`, and live `E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`.
 
-### Wave 2 — Unified Middle-Layer Primitives (`frontend/core/ui/`)
+### Wave 2A — Core Unification Primitives (`frontend/core/ui/`, Unblocked)
 
 - [ ] **`frontend/core/ui/dialog.js` (`createSheetDialog` / `openModalDialog`):**
-  - Standardize `<dialog>`, `closedby="any"`, `wireDialogLightDismiss`, `aria-labelledby`, safe `showModal()` guard, `--vvh` mobile sheet max-height, Escape/`cancel` handling, focus restoration (respecting `ctx.shell.isFinePointer()`), and optional `signal` auto-close on teardown/`hashchange`.
+  - Split dismiss semantics explicitly: **`createSheetDialog` defaults to `closedby="closerequest"`** for dirty/editor sheets (`cfg-tmpl-sheet`, `sysprompt-sheet`, `capture-dialog`) so accidental iPhone edge taps never lose edits; **`openModalDialog` defaults to `closedby="any"`** with `wireDialogLightDismiss` for read-only/picker modals (`preset-picker-dialog`, `raw-json-dialog`, video preview, `hotkeys-dialog`).
+  - Standardize `aria-labelledby`, safe `showModal()` guard, `--vvh` mobile sheet max-height, Escape/`cancel` handling, focus restoration (respecting `ctx.shell.isFinePointer()`), and optional `signal` auto-close on teardown/`hashchange`.
   - Migrate `anatomy/index.js` (Raw JSON + Capture dialogs), `presets/index.js` (Import/Diff + Assist dialogs), `embeddings/index.js` (Video Window Preview dialog), `model-config.js` (`cfg-tmpl-sheet`), `prompt-section.js` (`sysprompt-sheet`), and `preset-bar.js` (`preset-picker-dialog`).
 - [ ] **`frontend/core/ui/model-picker.js` (`createModelPicker` + `drawerModelProps(row)`):**
   - Single reactive `<select>` factory bound to `ctx.server` (`models` + `admin` residency events), supporting `filter(row)`, `showLoadedDot`, `emptyLabel`, `onChange(id, row)`, and value preservation across background refreshes.
@@ -134,12 +137,15 @@ See [../../architecture/sharp_edges/frontend.md](../../architecture/sharp_edges/
   - **Strict boundary (orchestration only):** Own only the shared orchestration — `createSettingsBag`, `createPresetBar`, `createPromptSection`, `createCarriedBar` + `carrySamplerParamsForNewDoc`, `ctx.shell.registerDrawer` (via `drawerModelProps`), `reconcile(model)` + `droppedNote`, and `ctx.shell.setSettingsBadge` — behind one adapter object. Keep **persistence** (`settingsBag.bindDocument` + `PUT /v1/conversations/{id}` + `keepalive` hide flush in Chat vs opt-in SQLite weave save in Loom) and **wire compilation** (e.g., Loom's `sanitizeParamsForModel(..., { forceNoThinking })` per-arm `/v1/messages` payloads) strictly behind the applet's `adapter` so Chat's persistence model is never forced onto Loom.
   - Preserve every `v2.0.546` carry invariant: carry reconciled sampler overrides only, never carry unsaved ad-hoc system prompts or media, render the 1-tap `Carried: … [Reset]` bar whenever carried keys differ from the preset base, auto-clear on send/fork/switch/manual edit, and clear panel + stamp + carried bar on entering the no-document state.
   - Migrate `chat/index.js` and `loom/index.js` to consume `createDocumentSettings(ctx, adapter)`.
-  - Add headless contract tests in `tests/e2e/document-settings.test.mjs` covering carry-on-new-doc, reset-to-base, auto-clear triggers, inapplicable-key reconciliation, and no-doc clearing.
-- [ ] **Schema-driven `?` Contextual Help & Preset Description UI (`frontend/js/settings.js`, `frontend/core/ui/settings-panel.js`, `frontend/applets/presets/`, `frontend/js/preset-bar.js`):**
   - Preserve `spec.help` from `GET /v1/presets/schema` inside `hydratePresetSchema()` (with unit assertion in `tests/e2e/settings-bag.test.mjs` when `help` is absent or present).
-  - Render an inline `?` knob popover on desktop (accessible `aria-expanded`, `Escape` / light-dismiss) and a `--vvh` bottom-sheet via `core/ui/dialog.js` on compact viewports showing `summary`, 3-column `Code · General · Creative` sweet-spot chips, `watch_out`, and drafting/phase/cache impact pills, plus a 3-row quick-picker shortcut.
-  - Render `preset.description` and derived `Fast draft` / `Drafting off` pills in `#/presets` and `preset-bar.js` once `presets.description` lands from [./template-sampling-diversity.md](./template-sampling-diversity.md).
+  - Add headless contract tests in `tests/e2e/document-settings.test.mjs` covering carry-on-new-doc, reset-to-base, auto-clear triggers, inapplicable-key reconciliation, and no-doc clearing.
 - **Gate:** `node --test tests/e2e/*.test.mjs`, full `pytest tests/unit/ tests/contract/`, and live Chrome `E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`.
+
+### Wave 2B — Schema-Driven `?` Contextual Help & Preset Descriptions (After Session 2 Backend Fields Land)
+
+- [ ] Render an inline `?` knob popover on desktop (accessible `aria-expanded`, `Escape` / light-dismiss) and a `--vvh` bottom-sheet via `core/ui/dialog.js` on compact viewports showing `summary`, 3-column `Code · General · Creative` sweet-spot chips, `watch_out`, and drafting/phase/cache impact pills, plus a 3-row quick-picker shortcut.
+- [ ] Render `preset.description` and derived `Fast draft` / `Drafting off` pills in `#/presets` and `preset-bar.js` once `presets.description` lands from [./template-sampling-diversity.md](./template-sampling-diversity.md).
+- **Gate:** `node --test tests/e2e/*.test.mjs`, `pytest tests/unit/test_frontend_*.py tests/unit/test_css_token_contrast.py`, and live Chrome `E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`.
 
 ### Wave 3 — Monolith Decomposition (High-Value Splits vs Opportunistic)
 
