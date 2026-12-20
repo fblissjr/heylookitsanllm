@@ -120,6 +120,7 @@ const { createLoadPanel } = await import('../../frontend/js/load-panel.js');
 const { buildPrefixSnapshotPanel } = await import('../../frontend/js/model-config.js');
 const { renderEngine, renderEngineCompact } = await import('../../frontend/js/engine.js');
 const { createServerStore } = await import('../../frontend/core/server.js');
+const { createApplet } = await import('../../frontend/core/applet.js');
 const { ATTACH_KINDS, buildContentBlocks, editedContentBlocks } = await import('../../frontend/applets/chat/attachments.js');
 const { formatStats, formatStatsCompact, buildTelemetryDetailsEl } = await import('../../frontend/applets/chat/thread.js');
 const { formatModelCacheOccupancy, formatCacheVision, summarizeRecord } = await import('../../frontend/applets/perf/index.js');
@@ -571,4 +572,57 @@ test('formatStatsCompact keeps mobile summary 1-line while preserving backend an
   assert.match(anomalies, /loop cut/);
   assert.match(anomalies, /cache miss/);
   assert.match(anomalies, /no draft/);
+});
+
+test('Wave 1: createApplet provides NOOP_SHELL viewport oracle and auto-cleaned ctx.listen / ctx.onKey', async () => {
+  const target = new EventTarget();
+  const seen = [];
+  let shellOracleOk = false;
+  let unsub = null;
+
+  const applet = createApplet({
+    setup(ctx) {
+      shellOracleOk = (
+        ctx.shell.isCompact() === false
+        && ctx.shell.isPhoneLandscape() === false
+        && ctx.shell.isTouch() === false
+        && ctx.shell.isFinePointer() === false
+        && ctx.shell.prefersReducedMotion() === false
+        && typeof ctx.shell.onLayoutChange(() => {}) === 'function'
+      );
+      unsub = ctx.listen(target, 'ping', () => seen.push('ping'));
+      ctx.onKey((e) => seen.push(`key:${e.key}`), { target });
+      ctx.onKey((e) => seen.push(`input:${e.key}`), { target, allowInInputs: true });
+      ctx.onKey((e) => seen.push(`susp:${e.key}`), { target, whenSuspended: true });
+    },
+  });
+
+  await applet.mount({});
+  assert.equal(shellOracleOk, true);
+
+  const keyEvt = (key, tagName) => {
+    const ev = new Event('keydown');
+    Object.defineProperty(ev, 'key', { value: key });
+    Object.defineProperty(ev, 'target', { value: { tagName } });
+    return ev;
+  };
+  target.dispatchEvent(new Event('ping'));
+  target.dispatchEvent(keyEvt('x', 'DIV'));
+  target.dispatchEvent(keyEvt('y', 'INPUT'));
+  assert.deepEqual(seen, ['ping', 'key:x', 'input:x', 'susp:x', 'input:y']);
+
+  seen.length = 0;
+  applet.suspend();
+  target.dispatchEvent(keyEvt('z', 'DIV'));
+  assert.deepEqual(seen, ['susp:z']);
+
+  unsub();
+  target.dispatchEvent(new Event('ping'));
+  assert.deepEqual(seen, ['susp:z']);
+
+  await applet.activate();
+  await applet.unmount();
+  seen.length = 0;
+  target.dispatchEvent(keyEvt('w', 'DIV'));
+  assert.deepEqual(seen, []);
 });

@@ -95,6 +95,14 @@ export function registerPageHotkeys(ctx, { onSubmit, onEscape } = {}) {
       }
     }
   };
-  document.addEventListener('keydown', onKeyDown);
-  ctx.onTeardown(() => document.removeEventListener('keydown', onKeyDown));
+  if (typeof ctx.onKey === 'function') {
+    ctx.onKey(onKeyDown, { allowInInputs: true });
+    return;
+  }
+  if (typeof ctx.listen === 'function') {
+    ctx.listen(document, 'keydown', onKeyDown);
+    return;
+  }
+  document.addEventListener('keydown', onKeyDown, ctx.signal ? { signal: ctx.signal } : undefined);
+  if (!ctx.signal) ctx.onTeardown?.(() => document.removeEventListener('keydown', onKeyDown));
 }

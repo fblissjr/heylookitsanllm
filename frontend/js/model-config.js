@@ -22,6 +22,7 @@
 import { createEl, armedConfirm, debounce, formatBytes } from './utils.js';
 import { api } from './api.js';
 import { readFact } from './engine.js';
+import { prefersReducedMotion } from '../core/shell.js';
 
 const LIVE_EFFECTS = new Set(['per_request', 'applies_live', 'descriptive']);
 
@@ -788,8 +789,7 @@ function buildChatTemplatePanel({ model, draft, onDraftChange, onChanged, onRelo
             btn.setAttribute('aria-pressed', srcName === src.source ? 'true' : 'false');
           }
           refreshPreview();
-          const reduced = typeof window !== 'undefined'
-            && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+          const reduced = prefersReducedMotion();
           previewBox.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
         });
       }

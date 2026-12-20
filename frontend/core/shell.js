@@ -15,6 +15,60 @@ import { server } from './server.js';
 
 export const COMPACT_LAYOUT_QUERY = '(max-width: 767px), ((max-height: 500px) and (pointer: coarse))';
 export const PHONE_LANDSCAPE_QUERY = '(max-height: 500px) and (pointer: coarse)';
+export const TOUCH_QUERY = '(hover: none)';
+export const FINE_POINTER_QUERY = '(pointer: fine)';
+export const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
+const NOOP_MQ = Object.freeze({
+  matches: false,
+  addEventListener() {},
+  removeEventListener() {},
+});
+
+const mqCache = new Map();
+
+function getMediaQuery(query) {
+  if (typeof matchMedia !== 'function') return NOOP_MQ;
+  let mq = mqCache.get(query);
+  if (!mq) {
+    mq = matchMedia(query);
+    mqCache.set(query, mq);
+  }
+  return mq;
+}
+
+export function isCompact() {
+  return Boolean(getMediaQuery(COMPACT_LAYOUT_QUERY).matches);
+}
+
+export function isPhoneLandscape() {
+  return Boolean(getMediaQuery(PHONE_LANDSCAPE_QUERY).matches);
+}
+
+export function isTouch() {
+  return Boolean(getMediaQuery(TOUCH_QUERY).matches);
+}
+
+export function isFinePointer() {
+  return Boolean(getMediaQuery(FINE_POINTER_QUERY).matches);
+}
+
+export function prefersReducedMotion() {
+  return Boolean(getMediaQuery(REDUCED_MOTION_QUERY).matches);
+}
+
+export function onLayoutChange(fn, { signal } = {}) {
+  const compactMq = getMediaQuery(COMPACT_LAYOUT_QUERY);
+  const landscapeMq = getMediaQuery(PHONE_LANDSCAPE_QUERY);
+  const emit = () => fn({ compact: isCompact(), phoneLandscape: isPhoneLandscape() });
+  const opts = signal ? { signal } : undefined;
+  compactMq.addEventListener('change', emit, opts);
+  landscapeMq.addEventListener('change', emit, opts);
+  return () => {
+    compactMq.removeEventListener('change', emit);
+    landscapeMq.removeEventListener('change', emit);
+  };
+}
 
 const loadedStyles = new Set();
 const loadingStyles = new Map();
@@ -107,7 +161,7 @@ function buildHash(appletId, params = {}) {
 }
 
 async function runTransition(updateDom, { animate = true, stageEl = null } = {}) {
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reduced = prefersReducedMotion();
   if (!animate || reduced || document.visibilityState !== 'visible' || typeof document.startViewTransition !== 'function') {
     updateDom();
     return;
@@ -172,8 +226,8 @@ export async function mountShell() {
   // Publish compact / phone-landscape layout truth on #app and every
   // .applet-pane so @scope applet stylesheets match via :scope[data-compact]
   // without duplicating media/container queries.
-  const compactMq = typeof matchMedia === 'function' ? matchMedia(COMPACT_LAYOUT_QUERY) : { matches: false, addEventListener() {} };
-  const landscapeMq = typeof matchMedia === 'function' ? matchMedia(PHONE_LANDSCAPE_QUERY) : { matches: false, addEventListener() {} };
+  const compactMq = getMediaQuery(COMPACT_LAYOUT_QUERY);
+  const landscapeMq = getMediaQuery(PHONE_LANDSCAPE_QUERY);
   const applyLayoutFlags = (el) => {
     if (!el) return;
     if (compactMq.matches) el.dataset.compact = 'true';
@@ -188,8 +242,7 @@ export async function mountShell() {
     }
   };
   syncLayoutFlags();
-  compactMq.addEventListener('change', syncLayoutFlags);
-  landscapeMq.addEventListener('change', syncLayoutFlags);
+  onLayoutChange(syncLayoutFlags);
 
   drawer.mountDrawer({ triggerBtn: gearBtn });
   const hotkeysDialog = mountHotkeysModal();
@@ -208,6 +261,8 @@ export async function mountShell() {
   const switcher = createAppletSwitcher({
     triggerBtn: switcherBtn,
     server,
+    isFinePointer,
+    prefersReducedMotion,
     onSelect: (id) => {
       const nextHash = `#/${id}`;
       if (location.hash === nextHash) navigate();
@@ -331,6 +386,12 @@ export async function mountShell() {
         requestDrawerRebuild() {
           drawer.requestRebuild();
         },
+        isCompact,
+        isPhoneLandscape,
+        isTouch,
+        isFinePointer,
+        prefersReducedMotion,
+        onLayoutChange,
       },
       bus,
       server,

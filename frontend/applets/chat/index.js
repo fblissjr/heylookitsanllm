@@ -3,7 +3,6 @@
 // cross-applet handoffs (Chat -> Loom, Chat -> Anatomy, Embeddings/Anatomy -> Chat).
 
 import { createApplet } from '../../core/applet.js';
-import { COMPACT_LAYOUT_QUERY } from '../../core/shell.js';
 import * as drawer from '../../core/drawer.js';
 import { createEl, autoGrow, armedConfirm, createUnloadGuard, debounce, formatTokens, setStatus, dismissPaneOnOutsideClick } from '../../js/utils.js';
 import { STORAGE_KEYS, lsRead, lsWrite } from '../../js/storage.js';
@@ -513,7 +512,7 @@ function buildSkeleton(ctx) {
   s.statusEl = createEl('div', { class: 'chat__status', role: 'status' });
   s.switchWarnEl = createEl('div', { class: 'chat__status chat__switch-host', role: 'status', hidden: true });
 
-  const isTouch = matchMedia('(hover: none)').matches;
+  const isTouch = ctx.shell.isTouch();
   s.textarea = createEl('textarea', {
     rows: 1,
     enterkeyhint: isTouch ? 'enter' : 'send',
@@ -522,7 +521,7 @@ function buildSkeleton(ctx) {
   s.textarea.addEventListener('input', () => autoGrow(s.textarea));
   s.textarea.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
-    if (matchMedia('(hover: none)').matches) return;
+    if (ctx.shell.isTouch()) return;
     e.preventDefault();
     send(ctx);
   });
@@ -765,13 +764,9 @@ function buildSkeleton(ctx) {
   // Move Chats + Model + New into the 48px #shell-bar header slot on narrow /
   // coarse-landscape screens so mobile Chat collapses from 3 stacked bars to 2
   // (~50px reclaimed), while desktop keeps #shell-quick-nav and full .chat__bar.
-  const compactBarQuery = typeof matchMedia === 'function'
-    ? matchMedia(COMPACT_LAYOUT_QUERY)
-    : { matches: false, addEventListener() {}, removeEventListener() {} };
-  s.compactBarQuery = compactBarQuery;
   const syncHeaderPlacement = () => {
     if (!ctx.alive) return;
-    if (compactBarQuery.matches) {
+    if (ctx.shell.isCompact()) {
       ctx.shell.setHeader([s.convsToggleBtn, s.modelSelect, s.newChatBarBtn]);
     } else {
       ctx.shell.setHeader([]);
@@ -783,10 +778,9 @@ function buildSkeleton(ctx) {
     }
   };
   syncHeaderPlacement();
-  compactBarQuery.addEventListener('change', syncHeaderPlacement);
+  ctx.shell.onLayoutChange(syncHeaderPlacement, { signal: ctx.signal });
   ctx.onActivate(syncHeaderPlacement);
   ctx.onTeardown(() => {
-    compactBarQuery.removeEventListener('change', syncHeaderPlacement);
     ctx.shell.setHeader([]);
   });
 }

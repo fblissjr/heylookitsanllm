@@ -21,6 +21,7 @@ function makeSvgEl(tag, attrs = {}) {
 }
 
 export function createCanvasController({
+  signal = null,
   onSelect,
   onHover,
   onToggleStar,
@@ -195,18 +196,28 @@ export function createCanvasController({
     }
   }, true);
 
+  let dragAc = null;
+
   function attachWindowEndListeners() {
-    if (windowEndListeners) return;
-    window.addEventListener('pointerup', endPointer);
-    window.addEventListener('pointercancel', endPointer);
+    if (dragAc) return;
+    dragAc = new AbortController();
+    if (signal?.aborted) {
+      dragAc.abort();
+      dragAc = null;
+      return;
+    }
+    signal?.addEventListener('abort', detachWindowEndListeners, { once: true, signal: dragAc.signal });
+    window.addEventListener('pointerup', endPointer, { signal: dragAc.signal });
+    window.addEventListener('pointercancel', endPointer, { signal: dragAc.signal });
     windowEndListeners = true;
   }
 
   function detachWindowEndListeners() {
-    if (!windowEndListeners) return;
-    window.removeEventListener('pointerup', endPointer);
-    window.removeEventListener('pointercancel', endPointer);
+    if (!dragAc) return;
+    const ac = dragAc;
+    dragAc = null;
     windowEndListeners = false;
+    ac.abort();
   }
 
   wrap.addEventListener('pointerdown', (e) => {

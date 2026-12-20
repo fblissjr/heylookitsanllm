@@ -15,7 +15,21 @@ const NOOP_SHELL = Object.freeze({
   registerDrawer() { return () => {}; },
   openDrawer() {},
   requestDrawerRebuild() {},
+  isCompact() { return false; },
+  isPhoneLandscape() { return false; },
+  isTouch() { return false; },
+  isFinePointer() { return false; },
+  prefersReducedMotion() { return false; },
+  onLayoutChange() { return () => {}; },
 });
+
+function isEditableEventTarget(target) {
+  const el = target ?? (typeof document !== 'undefined' ? document.activeElement : null);
+  if (!el || typeof el !== 'object') return false;
+  if (el.isContentEditable) return true;
+  const tag = String(el.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
 
 const NOOP_BUS = Object.freeze({
   open(appletId) { location.hash = `#/${appletId}`; },
@@ -106,6 +120,23 @@ export function createApplet(spec) {
           ctx.signal.addEventListener('abort', () => ac.abort(),
             { once: true, signal: ac.signal });
           return ac;
+        },
+        listen(target, type, handler, opts) {
+          if (!target || typeof target.addEventListener !== 'function') return () => {};
+          const normalized = typeof opts === 'boolean'
+            ? { capture: opts }
+            : { ...(opts || {}) };
+          if (!normalized.signal) normalized.signal = ctx.signal;
+          target.addEventListener(type, handler, normalized);
+          return () => target.removeEventListener?.(type, handler, normalized);
+        },
+        onKey(handler, { allowInInputs = false, whenSuspended = false, target = typeof document !== 'undefined' ? document : null, capture = false } = {}) {
+          const wrapped = (e) => {
+            if (!ctx.alive || (!whenSuspended && !ctx.active)) return;
+            if (!allowInInputs && isEditableEventTarget(e?.target)) return;
+            handler(e);
+          };
+          return ctx.listen(target, 'keydown', wrapped, { capture });
         },
         onHide(fn) {
           const ac = ctx.linkedController();

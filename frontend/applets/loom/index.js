@@ -156,13 +156,8 @@ export default createApplet({
       s.syncEditMirrors?.cancel?.();
     });
 
-    const onKeyDown = (e) => { if (ctx.alive && ctx.active) handleGlobalKey(ctx, e); };
-    document.addEventListener('keydown', onKeyDown);
-    ctx.onTeardown(() => document.removeEventListener('keydown', onKeyDown));
-
-    const onPaste = (e) => { if (ctx.alive && ctx.active) handleDocumentPaste(ctx, e); };
-    document.addEventListener('paste', onPaste);
-    ctx.onTeardown(() => document.removeEventListener('paste', onPaste));
+    ctx.onKey((e) => handleGlobalKey(ctx, e), { allowInInputs: true });
+    ctx.listen(document, 'paste', (e) => { if (ctx.alive && ctx.active) handleDocumentPaste(ctx, e); });
 
     const [modelsList, presetsList] = await Promise.all([
       ctx.server.getModels({ signal: ctx.signal }).catch((err) => {
@@ -324,7 +319,7 @@ function renderSaveState(ctx) {
 function isPhoneViewport(ctx = null) {
   const w = ctx?.el?.clientWidth ?? 0;
   if (w > 0) return w <= 768;
-  return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 768px)').matches;
+  return Boolean(ctx?.shell?.isCompact?.());
 }
 
 function showStatus(ctx, text, isError = false) {
@@ -703,6 +698,7 @@ function buildShell(ctx) {
   s.treeViewEl = createEl('div', { class: 'loom-tree-view' });
   s.compareViewEl = createEl('div', { class: 'loom-compare-view', hidden: true });
   s.canvasCtrl = createCanvasController({
+    signal: ctx.signal,
     onSelect: (id) => selectNode(ctx, id, { switchToWriteOnPhone: true }),
     onHover: (id) => setHoverSibling(ctx, id),
     onToggleStar: (id) => {

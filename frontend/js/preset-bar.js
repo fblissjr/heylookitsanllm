@@ -22,6 +22,7 @@ import { readFact } from './engine.js';
 import { createSettingsBag, withoutInapplicable, PARAM_META } from './settings.js';
 import { paramValuesEqual, PRESET_KIND_LABELS, derivePresetKind } from './preset-io.js';
 import * as drawer from '../core/drawer.js';
+import { isFinePointer } from '../core/shell.js';
 
 const KIND_LABELS = PRESET_KIND_LABELS;
 const presetKind = derivePresetKind;
@@ -990,7 +991,7 @@ export function createPresetBar(ctx, {
     if (!dlg.open && typeof dlg.showModal === 'function') {
       dlg.showModal();
     }
-    if (window.matchMedia?.('(pointer: fine)')?.matches) {
+    if (isFinePointer()) {
       queueMicrotask(() => pickerSearchEl?.focus());
     }
     refresh({ force: false }).then((changed) => {

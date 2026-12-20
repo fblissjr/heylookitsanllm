@@ -201,18 +201,16 @@ export default createApplet({
         if (!menu.contains(event.target)) menu.open = false;
       }
     };
-    document.addEventListener('click', closeExportMenus);
-    ctx.onTeardown(() => document.removeEventListener('click', closeExportMenus));
+    ctx.listen(document, 'click', closeExportMenus);
 
     const closeDialogsOnHash = () => {
       if (s.importDialog?.open) s.importDialog.close();
       if (s.assistDialog?.open) s.assistDialog.close();
     };
-    window.addEventListener('hashchange', closeDialogsOnHash);
+    ctx.listen(window, 'hashchange', closeDialogsOnHash);
     ctx.onTeardown(() => {
       s.assistAbort?.abort();
       s.assistAbort = null;
-      window.removeEventListener('hashchange', closeDialogsOnHash);
     });
 
     // Another tab or device may have written while this one was away. Cards
@@ -1854,7 +1852,7 @@ async function openAssistDialog(ctx) {
   dialog.replaceChildren(box);
   if (typeof dialog.showModal === 'function') dialog.showModal();
   else dialog.setAttribute('open', '');
-  if (window.matchMedia?.('(pointer: fine)')?.matches) {
+  if (ctx.shell.isFinePointer()) {
     queueMicrotask(() => instructionEl.focus());
   }
 }

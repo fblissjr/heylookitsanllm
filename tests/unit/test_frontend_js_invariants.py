@@ -29,16 +29,9 @@ LIFECYCLE_LISTENER_ALLOWLIST = frozenset({
     "frontend/core/server.js",
 })
 
-# Temporary allowlists drained in frontend-unification.md Waves 1 and 2A.
-BREAKPOINT_MATCHMEDIA_ALLOWLIST = frozenset({
-    "frontend/applets/loom/index.js",  # Wave 1 -> ctx.shell.isCompact()
-})
-GLOBAL_LISTENER_NO_SIGNAL_ALLOWLIST = frozenset({
-    "frontend/applets/chat/attachments.js",  # Wave 1 -> ctx.listen
-    "frontend/applets/loom/canvas.js",  # Wave 1 -> ctx.listen
-    "frontend/applets/loom/index.js",  # Wave 1 -> ctx.onKey / ctx.listen
-    "frontend/applets/presets/index.js",  # Wave 1 -> ctx.listen
-})
+# Temporary allowlists drained in frontend-unification.md Wave 2A.
+BREAKPOINT_MATCHMEDIA_ALLOWLIST = frozenset()
+GLOBAL_LISTENER_NO_SIGNAL_ALLOWLIST = frozenset()
 SAMPLER_KEY_LIST_ALLOWLIST = frozenset({
     "frontend/applets/loom/substrates.js",  # Wave 2A -> PARAM_META / settings.js
 })

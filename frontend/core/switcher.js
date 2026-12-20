@@ -18,7 +18,14 @@ const GROUP_LABELS = [
   ['system', 'System'],
 ];
 
-export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys, server = null }) {
+export function createAppletSwitcher({
+  triggerBtn,
+  onSelect,
+  onOpenHotkeys,
+  server = null,
+  isFinePointer = () => Boolean(typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches),
+  prefersReducedMotion = () => Boolean(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches),
+}) {
   let applets = [];
   let activeId = null;
   const busyMap = new Map(); // appletId -> label string
@@ -79,8 +86,8 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys, serv
 
   document.body.append(dialogEl);
 
-  const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const isFinePointer = () => window.matchMedia('(pointer: fine)').matches;
+  const reducedMotion = () => Boolean(prefersReducedMotion());
+  const finePointer = () => Boolean(isFinePointer());
 
   // Settle swipe-dismissal across both Chrome and iOS Safari WebKit.
   const io = new IntersectionObserver((entries) => {
@@ -178,7 +185,7 @@ export function createAppletSwitcher({ triggerBtn, onSelect, onOpenHotkeys, serv
 
     // Never pop the iOS software keyboard on a simple touch tap; focus the
     // filter input automatically on Cmd-K or fine-pointer desktop clicks.
-    if (focusSearch || isFinePointer()) {
+    if (focusSearch || finePointer()) {
       searchInput.focus({ preventScroll: true });
     } else {
       closeBtn.focus({ preventScroll: true });
