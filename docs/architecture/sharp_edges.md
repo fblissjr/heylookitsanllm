@@ -1646,6 +1646,19 @@ also what lets `promptState` trust a draft stamp. The prompt box's Clear
 writes null (armed, since it is typed work); the override-box rule for
 presets is unchanged.
 
+Owner follow-up (`v2.0.546`): starting a new document from an open document now
+carries **reconciled sampler overrides only** via the shared primitive
+`carrySamplerParamsForNewDoc()` in `frontend/js/settings.js` (scoped to
+`bag.samplerParams(model)` through `withoutInapplicable`, unified across Chat
+`newConversation`, Loom `onNewWeave`, and future applets). Because silent
+carryover was the 2026-09-26 failure mode, whenever any carried key differs
+from the stamped preset's base `params` (or `{}` when un-stamped),
+`createCarriedBar()` renders a compact 1-line `Carried: … [Reset]` bar that
+resets to the base in one tap and auto-clears on send/fork, document switch, or
+manual sampler edit. Unsaved ad-hoc system prompts and system media still never
+carry across from an open document, and entering the no-document state still
+clears the panel, stamp, and carried bar.
+
 The thinking control offered "Model default", "On" and the default level as
 three choices that render one prompt, and the budget row, a bare number beside
 it, was read as a level (a cap of 3 tokens, typed as "level 3"). "On" now

@@ -39,7 +39,7 @@ Subsystem map: [docs/wiki/frontend_core.md](../../docs/wiki/frontend_core.md), [
 - **Override-box rule:** A preset with empty `system_prompt` leaves the document prompt untouched.
 - **Drawer Recipe Card & Save sheet:** 4-row composable card (`Base`, `Add-ons`, `Media`, `Knobs`) resolving via `POST /v1/presets/resolve`. "Overwrite X" targets only a single stamped preset in `applied_preset_ids`, sits below "Save as a new preset", refuses stale `updated_at`, and arms via `armedConfirm` (which checks `target()` inside the primitive). `provenance()` in `preset-bar.js` is stamp-only.
 - **One storage module (`frontend/js/storage.js`):** All `localStorage`/`indexedDB` access goes through `storage.js` + `STORAGE_REGISTRY` + `sweepRetiredStorage()` (enforced by `tests/unit/test_frontend_storage_guard.py`).
-- New documents start from `presetForNewDoc()` or blank, never from the open document's panel; entering no-document state clears the panel and stamp.
+- New documents start from `presetForNewDoc()` (or blank) for system prompt and system media (never carrying unsaved ad-hoc prompts/media from the open document), while carrying reconciled sampler overrides via `carrySamplerParamsForNewDoc()` + `createCarriedBar()` in `frontend/js/settings.js` (unified across Chat, Loom, and future applets; surfaces a 1-tap `Carried: … [Reset]` bar whenever any carried key differs from the preset base and auto-clears on send/fork, switch, or manual edit). Entering the no-document state still clears the panel, stamp, and carried bar.
 - Thinking control offers `on` only when the template has no default level; `thinking_budget_tokens` and `thinking_loop_guard` hide while thinking is off.
 
 Why and history: [sharp_edges.md](../../docs/architecture/sharp_edges.md) "Frontend".
