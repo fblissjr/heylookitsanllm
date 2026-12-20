@@ -49,6 +49,52 @@ _HIGH_EFFORT_RE = re.compile(
 )
 
 
+_VIS_PREFIXES = ("vision_tower.", "model.vision_tower.", "visual.", "model.visual.")
+
+
+def _vision_tower_unquantized_on_disk(path: Path) -> bool:
+    """Return True when shard metadata shows vision tower weights with zero ``.scales``."""
+    import json
+    import struct
+
+    keys: list[str] = []
+    idx_file = path / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+            wmap = idx_data.get("weight_map")
+            if isinstance(wmap, dict):
+                keys = list(wmap.keys())
+        except (OSError, ValueError, TypeError):
+            return False
+    else:
+        single = path / "model.safetensors"
+        if single.is_file():
+            try:
+                with single.open("rb") as f:
+                    raw_len = f.read(8)
+                    if len(raw_len) != 8:
+                        return False
+                    hdr_len = struct.unpack("<Q", raw_len)[0]
+                    if hdr_len <= 0 or hdr_len > 32 * 1024 * 1024:
+                        return False
+                    hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+                    if isinstance(hdr, dict):
+                        keys = [k for k in hdr.keys() if k != "__metadata__"]
+            except (OSError, ValueError, TypeError, struct.error):
+                return False
+    if not keys:
+        return False
+    has_weight = False
+    for k in keys:
+        if any(k.startswith(p) for p in _VIS_PREFIXES):
+            if k.endswith(".scales"):
+                return False
+            if k.endswith(".weight"):
+                has_weight = True
+    return has_weight
+
+
 def checkpoint_health_warnings(
     model_path: str | Path,
     config_data: Optional[dict] = None,
@@ -147,6 +193,8 @@ def checkpoint_health_warnings(
                 if "vision_tower" in k and v is False:
                     vision_override = 16
                     break
+            if vision_override is None and _vision_tower_unquantized_on_disk(path):
+                vision_override = 16
             if vision_override is None or vision_override <= 4:
                 warnings_out.append(
                     {

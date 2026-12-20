@@ -1603,6 +1603,15 @@ def convert_checkpoint(
             module_quant_specs,
             default_spec=default_quant_spec,
         )
+        for vis_root in ("vision_tower", "visual"):
+            if any(
+                k.startswith(f"{vis_root}.") and k.endswith(".weight")
+                for k in weight_map
+            ) and not any(
+                k == vis_root or k.startswith(f"{vis_root}.")
+                for k in module_quant_specs
+            ):
+                q_block[vis_root] = False
         out_cfg["quantization"] = q_block
         out_cfg["quantization_config"] = copy.deepcopy(q_block)
     (dst_dir / "config.json").write_text(

@@ -344,7 +344,12 @@ def test_convert_gemma4_qat_end_to_end_isolated_vision_and_guards(tmp_path: Path
     )
     # Clean config.json quantization block.
     out_cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
-    assert out_cfg["quantization"] == {"group_size": 32, "bits": 4, "mode": "affine"}
+    assert out_cfg["quantization"] == {
+        "group_size": 32,
+        "bits": 4,
+        "mode": "affine",
+        "vision_tower": False,
+    }
 
     # Fail-closed when an expected QAT decoder projection sits off-grid.
     bad_src = tmp_path / "gemma4_bad_decoder"
@@ -512,7 +517,12 @@ def test_convert_gemma4_compressed_tensors_auto_mode(tmp_path: Path):
     assert summary["counts"]["repacked"] > 0
     assert summary["verify"]["max_bias_ratio_err"] == 0.0
     out_cfg = json.loads((dst / "config.json").read_text(encoding="utf-8"))
-    assert out_cfg["quantization"] == {"group_size": 32, "bits": 4, "mode": "affine"}
+    assert out_cfg["quantization"] == {
+        "group_size": 32,
+        "bits": 4,
+        "mode": "affine",
+        "vision_tower": False,
+    }
 
     # Legacy alias mode="ct_int4" resolves cleanly to "ct".
     alias_sum = _CONV.convert_checkpoint(

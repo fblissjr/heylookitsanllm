@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.559] - 2026-12-20
+
+Silence false-positive `quantized_vision_tower` health warnings on unquantized BF16/FP16 vision towers and emit explicit `vision_tower` / `visual` `false` markers from `convert_mlx.py` (`src/heylook_llm/model_importer.py`, `scripts/convert_mlx.py`, `tests/unit/test_stage2_gemma4_accuracy_and_importer.py`, `docs/project/CURRENT.md`).
+- **Shard-aware vision tower health check (`model_importer.py`):** Added `_vision_tower_unquantized_on_disk()` reading tensor key names from `model.safetensors.index.json` (or bounded single-file safetensors JSON headers) so `checkpoint_health_warnings()` skips `quantized_vision_tower` when vision weights exist on disk with zero `.scales` tensors.
+- **Explicit conversion metadata (`scripts/convert_mlx.py`):** Recorded `"vision_tower": false` / `"visual": false` inside `config.json`'s `quantization` and `quantization_config` blocks whenever those weight roots remain unquantized in a quantized build.
+- **Checks:** `syntax_check.py`, `check_version_sync.py`, `pytest tests/unit/test_stage2_gemma4_accuracy_and_importer.py tests/unit/test_convert_mlx.py tests/unit/test_docs_hygiene.py tests/unit/test_status_doc_size.py`, and live `model_registry.scan` + `contract.describe` audit across local checkpoints.
+
 ## [2.0.558] - 2026-12-20
 
 Close `frontend-unification.md`: merge Waves 1–4 (`ctx.shell` + `ctx.onKey`/`ctx.listen`, `core/ui/{dialog,model-picker,document-settings,knob-help}.js`, CSS layer/scope cleanup, and static JS export/facade invariants), complete all 3 opportunistic Wave 3 splits (`chat/sidebar.js`, `js/preset-bar-logic.js`, `audio/{tts,stt,voices}.js`), sync `frontend/index.html` `?v=3.5.2` + modulepreloads with contract verification, and harden Loom `canBatchArms`, `BranchArmParams` schema parity, and `ForkedPrefixKVCache` SWA suffix compaction (removed `docs/project/active/frontend-unification.md`).

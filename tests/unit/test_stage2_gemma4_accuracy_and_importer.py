@@ -221,6 +221,55 @@ def test_model_importer_dflash2_suffix_and_checkpoint_health_warnings(tmp_path: 
     assert checkpoint_health_warnings(clean_dir) == []
 
 
+def test_health_warnings_unquantized_vision_tower_in_4bit_vlm(tmp_path):
+    from heylook_llm.model_importer import checkpoint_health_warnings
+
+    def _mk_vlm(name: str, weight_keys: list[str]):
+        d = tmp_path / name
+        d.mkdir(parents=True)
+        (d / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "gemma4",
+                    "quantization": {"bits": 4, "group_size": 32},
+                    "vision_config": {"hidden_size": 1152},
+                }
+            )
+        )
+        (d / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {"total_size": 1024},
+                    "weight_map": {k: "model-00001-of-00001.safetensors" for k in weight_keys},
+                }
+            )
+        )
+        return d
+
+    bf16_vis = _mk_vlm(
+        "gemma4-4bit-bf16-vis",
+        [
+            "language_model.model.embed_tokens.weight",
+            "vision_tower.encoder.layers.0.q_proj.weight",
+        ],
+    )
+    codes_bf16 = {w["code"] for w in checkpoint_health_warnings(bf16_vis)}
+    assert "quantized_4bit_tied_embeddings" in codes_bf16
+    assert "quantized_vision_tower" not in codes_bf16
+
+    q_vis = _mk_vlm(
+        "gemma4-4bit-q-vis",
+        [
+            "language_model.model.embed_tokens.weight",
+            "vision_tower.encoder.layers.0.q_proj.weight",
+            "vision_tower.encoder.layers.0.q_proj.scales",
+        ],
+    )
+    codes_q = {w["code"] for w in checkpoint_health_warnings(q_vis)}
+    assert "quantized_4bit_tied_embeddings" in codes_q
+    assert "quantized_vision_tower" in codes_q
+
+
 def test_model_importer_skips_retired_diffusion_checkpoint(tmp_path):
     from heylook_llm.model_importer import ModelImporter
 
