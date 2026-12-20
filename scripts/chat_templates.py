@@ -1406,9 +1406,9 @@ def _summarize_probe_variant(
     if vision is not None:
         v_eval = evaluate_vision_probe(vision.get("reply") or "")
         v_rep_cache = (vision_repeat or {}).get("cache") or {}
-        v_hits = v_rep_cache.get("vision_feature_hits")
+        v_hits = v_rep_cache.get("vision_cached_images")
         if v_hits is None:
-            v_hits = v_rep_cache.get("vision_cached_images")
+            v_hits = v_rep_cache.get("vision_feature_hits")
         out["vision"] = {
             **v_eval,
             "repeat_vision_hits": v_hits,
@@ -1636,7 +1636,7 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
         sync_template_info_body,
     )
     from heylook_llm.reasoning_parser import parse_reasoning, parser_factory_for
-    from heylook_llm.tool_parsers import infer_tool_parser_name
+    from heylook_llm.tool_calling import infer_tool_parser_name
 
     provider_name, cfg = resolve_config(args.model)
     if provider_name != "mlx":
