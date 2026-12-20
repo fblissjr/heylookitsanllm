@@ -13,7 +13,7 @@ Unify cross-applet UI, state, and lifecycle wiring across all 8 vanilla-JS apple
 - `ctx.shell` exposes the single viewport/input oracle (`isCompact()`, `isPhoneLandscape()`, `isTouch()`, `isFinePointer()`, `prefersReducedMotion()`, `onLayoutChange(fn, opts)`) and `createApplet` exposes `ctx.onKey(handler, opts)` and `ctx.listen(target, type, handler, opts)` (auto-gated on `ctx.alive && ctx.active`, auto-cleaned via `ctx.signal`).
 - Shared `frontend/core/ui/` primitives (`dialog.js`, `model-picker.js`, `document-settings.js`) replace duplicated per-applet wiring across Chat, Loom, Audio, Embeddings, Anatomy, Presets, and shared drawers/pickers with zero behavioral regression.
 - The 4 high-value monoliths (`model-config.js`, `presets/index.js`, `anatomy/index.js`, `loom/index.js`) are decomposed into cohesive submodules with pure state/formatting helpers covered by browser-free `node --test tests/e2e/*.test.mjs`; lower-churn files (`chat/index.js`, `preset-bar.js`, `audio/index.js`) are tracked as opportunistic splits rather than exit blockers.
-- `node --test tests/e2e/*.test.mjs`, `pytest tests/unit/test_frontend_*.py tests/unit/test_css_token_contrast.py tests/unit/test_docs_hygiene.py tests/unit/test_rule_paths.py tests/contract/test_frontend_mounts.py`, `scripts/vendor_frontend.py --verify`, and live Chrome E2E (`E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`) are all green.
+- `node --test tests/e2e/*.test.mjs`, `pytest tests/unit/test_frontend_*.py tests/unit/test_css_token_contrast.py tests/unit/test_docs_hygiene.py tests/contract/test_frontend_mounts.py`, `scripts/vendor_frontend.py --verify`, and live Chrome E2E (`E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`) are all green.
 
 ## Owned Scope & Coordination
 
@@ -25,10 +25,10 @@ Unify cross-applet UI, state, and lifecycle wiring across all 8 vanilla-JS apple
   - `frontend/applets/**` (migrations and Wave 3 submodule splits)
   - `tests/unit/test_frontend_js_invariants.py` (new)
   - `tests/e2e/document-settings.test.mjs` (new) and targeted updates to `tests/e2e/*.test.mjs` / `tests/e2e/run.mjs`
-  - [../../wiki/frontend_core.md](../../wiki/frontend_core.md), [../../../.claude/rules/frontend.md](../../../.claude/rules/frontend.md), and [../../../frontend/DESIGN.md](../../../frontend/DESIGN.md) (synced in Wave 4)
+  - [../../wiki/frontend_core.md](../../wiki/frontend_core.md), [../../rules/frontend.md](../../rules/frontend.md), and [../../../frontend/DESIGN.md](../../../frontend/DESIGN.md) (synced in Wave 4)
 - **Coordinate with parallel tracks:**
   - `docs/project/active/shared-prefix-batch-decode.md` owns `frontend/applets/loom/{runner,index}.js` (`canBatchArms` auto-routing). Complete `presets/` and `anatomy/` splits first and coordinate before extracting fork-dispatch code out of `loom/index.js` in Wave 3.
-  - [./template-sampling-diversity.md](./template-sampling-diversity.md) may add sampler fields to backend `ChatRequest` / `PARAM_META`. Wave 2's `createDocumentSettings` plus the existing `PARAM_META` parity test in `tests/e2e/settings-bag.test.mjs` ensure new keys propagate across all applets automatically.
+  - [./template-sampling-diversity.md](./template-sampling-diversity.md) may add/retire sampler fields on backend `ChatRequest` / `PARAM_META` and add `presets.description` / `spec.help`. Backend (`main`) makes only minimal data-table syncs in `frontend/js/settings.js` (`PARAM_META`), `frontend/js/preset-io.js` (`description`), and `frontend/applets/loom/substrates.js` to satisfy `test_arch_invariants.py` / `test_request_schema_parity.py`; all DOM/popover/sheet UI work runs in an isolated git worktree (`internal/worktrees/fe-unification`). Wave 2's `createDocumentSettings` plus the existing `PARAM_META` parity test in `tests/e2e/settings-bag.test.mjs` propagate keys cleanly across applets.
   - **Strict-routing invariant:** Zero backend route changes unless a new top-level web asset is added. Keep developer markdown (`frontend/PRIMITIVES.md`) unserved and verify via `tests/contract/test_frontend_mounts.py`.
 
 ## Open Decisions
@@ -89,7 +89,7 @@ Four applet entry files exceed 2,000 lines, forcing multi-page reads per agent t
 | **Manual global `document` / `window` listeners** | `loom/index.js` (160 `keydown`, 164 `paste`), `presets/index.js` (204 `click`, 211 `hashchange`), `chat/attachments.js` (104 `paste`, 147–148 `dragover`/`drop`), `loom/canvas.js` (200–201 `pointerup`/`pointercancel`), `js/hotkeys.js` (64, 75, 98) | Inconsistent use of `{ signal: ctx.signal }` vs manual `onTeardown`, and inconsistent `ctx.alive && ctx.active` gating in `keepAlive` applets. Add `ctx.onKey` and `ctx.listen` to `createApplet`. |
 | **Blurred `core/ui/` vs `js/` vs `css/app.css` boundaries** | `core/ui/` holds only `settings-panel.js` while DOM widgets sit in `js/`; `css/app.css` (796 lines) mixes shared widget CSS and `/login` CSS inside `@layer applet` | Makes it ambiguous for agents where new UI components and styles belong. |
 
-See [../../architecture/sharp_edges.md](../../architecture/sharp_edges.md) ("Frontend") for the incident rationales behind the existing lifecycle, override-box, carried-override, and WebKit rules that every refactor wave must preserve.
+See [../../architecture/sharp_edges/frontend.md](../../architecture/sharp_edges/frontend.md) for the incident rationales behind the existing lifecycle, override-box, carried-override, and WebKit rules that every refactor wave must preserve.
 
 ## Waves
 
@@ -135,6 +135,10 @@ See [../../architecture/sharp_edges.md](../../architecture/sharp_edges.md) ("Fro
   - Preserve every `v2.0.546` carry invariant: carry reconciled sampler overrides only, never carry unsaved ad-hoc system prompts or media, render the 1-tap `Carried: … [Reset]` bar whenever carried keys differ from the preset base, auto-clear on send/fork/switch/manual edit, and clear panel + stamp + carried bar on entering the no-document state.
   - Migrate `chat/index.js` and `loom/index.js` to consume `createDocumentSettings(ctx, adapter)`.
   - Add headless contract tests in `tests/e2e/document-settings.test.mjs` covering carry-on-new-doc, reset-to-base, auto-clear triggers, inapplicable-key reconciliation, and no-doc clearing.
+- [ ] **Schema-driven `?` Contextual Help & Preset Description UI (`frontend/js/settings.js`, `frontend/core/ui/settings-panel.js`, `frontend/applets/presets/`, `frontend/js/preset-bar.js`):**
+  - Preserve `spec.help` from `GET /v1/presets/schema` inside `hydratePresetSchema()` (with unit assertion in `tests/e2e/settings-bag.test.mjs` when `help` is absent or present).
+  - Render an inline `?` knob popover on desktop (accessible `aria-expanded`, `Escape` / light-dismiss) and a `--vvh` bottom-sheet via `core/ui/dialog.js` on compact viewports showing `summary`, 3-column `Code · General · Creative` sweet-spot chips, `watch_out`, and drafting/phase/cache impact pills, plus a 3-row quick-picker shortcut.
+  - Render `preset.description` and derived `Fast draft` / `Drafting off` pills in `#/presets` and `preset-bar.js` once `presets.description` lands from [./template-sampling-diversity.md](./template-sampling-diversity.md).
 - **Gate:** `node --test tests/e2e/*.test.mjs`, full `pytest tests/unit/ tests/contract/`, and live Chrome `E2E_MODEL=gemma-4-26B-A4B-it-qat-4bit-g32 node tests/e2e/run.mjs`.
 
 ### Wave 3 — Monolith Decomposition (High-Value Splits vs Opportunistic)
@@ -157,7 +161,7 @@ Split one module per commit with zero behavior change, following `chat/`'s circu
 
 - [ ] Split `frontend/css/app.css` (796 lines): extract `/login` styles into `frontend/css/login.css` (served under `/css/{rest:path}`, link it from `frontend/login.html`, and verify `tests/contract/test_frontend_mounts.py` if any top-level route changes — or isolate `/login` rules in a small `@scope` block to leave `app.css` consumers untouched) and relocate shared cross-applet widget styles (`settings-panel`, `carried-bar`, `preset-bar`, `sysprompt`, `sheet-dialog`) into `@layer primitives` / `@layer shell` so `@layer applet` holds only per-applet `@scope` stylesheets.
 - [ ] Audit `frontend/applets/loom/loom.css` (1,771 lines) and `frontend/applets/chat/chat.css` (1,076 lines) for duplicated button/badge/dialog/empty-state rules that belong in `frontend/css/primitives.css`.
-- [ ] Sync [../../wiki/frontend_core.md](../../wiki/frontend_core.md), [../../../frontend/DESIGN.md](../../../frontend/DESIGN.md), and [../../../.claude/rules/frontend.md](../../../.claude/rules/frontend.md) with the finalized `core/ui/*` primitives, `frontend/PRIMITIVES.md`, and `test_frontend_js_invariants.py`.
+- [ ] Sync [../../wiki/frontend_core.md](../../wiki/frontend_core.md), [../../../frontend/DESIGN.md](../../../frontend/DESIGN.md), and [../../rules/frontend.md](../../rules/frontend.md) with the finalized `core/ui/*` primitives, `frontend/PRIMITIVES.md`, and `test_frontend_js_invariants.py`.
 - **Gate:** `pytest tests/unit/test_css_token_contrast.py tests/unit/test_frontend_css_invariants.py tests/unit/test_frontend_js_invariants.py tests/unit/test_docs_hygiene.py tests/contract/test_frontend_mounts.py`, `scripts/vendor_frontend.py --verify`, and live `tests/e2e/run.mjs` (desktop + mobile checks).
 
 ## Exit Rule

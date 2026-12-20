@@ -9,11 +9,11 @@
       "sha256": "04084ba8bdd3c68a4aa98b15159f931efa5177cfc2347e9924eda880c174fe8f"
     },
     "dompurify": {
-      "version": "3.5.1",
+      "version": "3.5.2",
       "source": "dist/purify.es.mjs",
       "dest": "purify.es.mjs",
       "banner_re": "DOMPurify (\\d+\\.\\d+\\.\\d+)",
-      "sha256": "28fc777156fb3fcd565e6cd6521743b8928191517ea795c8a86913bfd1c8b8d7"
+      "sha256": "aa3b20de26dbda544430da8270bb0dae20ca999d5d0fd8217631f0aeaef476c4"
     },
     "swagger-ui-dist": {
       "version": "5.36.0",

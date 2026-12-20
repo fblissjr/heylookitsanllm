@@ -14,7 +14,7 @@
 // everything marked's other renderers emit (link hrefs, image srcs).
 
 import { marked } from './vendor/marked.esm.js?v=18.4.2';
-import DOMPurify from './vendor/purify.es.mjs?v=3.5.1';
+import DOMPurify from './vendor/purify.es.mjs?v=3.5.2';
 
 marked.use({ gfm: true, breaks: true });
 
