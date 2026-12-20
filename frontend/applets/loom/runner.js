@@ -2,7 +2,7 @@
 // Reuses /js/streaming.js, /js/api.js, and /js/image-prep.js directly.
 
 import { request, requestId } from '../../js/api.js';
-import { streamMessages } from '../../js/streaming.js';
+import { streamMessageBranches, streamMessages } from '../../js/streaming.js';
 import { prepareImage, createThumbnailBlob, blobToBase64 } from '../../js/image-prep.js';
 import { releaseCanvas } from '../../js/utils.js';
 
@@ -209,4 +209,162 @@ export async function runSequentialForks({
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     if ((failed && (stopOnError || transportFailure || hidden)) || signal?.aborted) break;
   }
+}
+
+const _BRANCH_PREFIX_KEYS = Object.freeze([
+  'model',
+  'system',
+  'messages',
+  'tools',
+  'tool_choice',
+  'thinking',
+  'reasoning_effort',
+  'preserve_thinking',
+  'thinking_loop_guard',
+]);
+
+const _BRANCH_ARM_KEYS = Object.freeze([
+  'max_tokens',
+  'temperature',
+  'top_p',
+  'top_k',
+  'min_p',
+  'top_n_sigma',
+  'xtc_probability',
+  'xtc_threshold',
+  'repetition_penalty',
+  'repetition_context_size',
+  'presence_penalty',
+  'seed',
+  'stop_sequences',
+]);
+
+function _stableJson(val) {
+  return JSON.stringify(val ?? null);
+}
+
+export function canBatchArms(specs, modelRow) {
+  if (!Array.isArray(specs) || specs.length < 2 || specs.length > 8) return false;
+  if (!modelRow?.capabilities?.includes('shared_prefix_batch')) return false;
+  const minBatch = Number(modelRow?.engine?.decoding?.min_branch_batch_size?.value ?? 2);
+  if (specs.length < Math.max(2, minBatch)) return false;
+
+  const baseBody = specs[0]?.body;
+  if (!baseBody || typeof baseBody !== 'object') return false;
+  if (Number(baseBody.layer_contrast || 0) > 0) return false;
+  const basePrefix = Object.fromEntries(
+    _BRANCH_PREFIX_KEYS.map((k) => [k, _stableJson(baseBody[k])]),
+  );
+
+  for (let i = 1; i < specs.length; i += 1) {
+    const body = specs[i]?.body;
+    if (!body || typeof body !== 'object') return false;
+    if (Number(body.layer_contrast || 0) > 0) return false;
+    for (const k of _BRANCH_PREFIX_KEYS) {
+      if (_stableJson(body[k]) !== basePrefix[k]) return false;
+    }
+  }
+  return true;
+}
+
+export async function runBatchedForks({
+  specs,
+  signal,
+  onStartArm,
+  onToken,
+  onThinking,
+  onRetryWait,
+  onCompleteArm,
+  onErrorArm,
+}) {
+  const reqId = requestId();
+  const onAbort = () => { cancelServerRequest(reqId); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  specs.forEach((spec, i) => onStartArm?.(i, spec, reqId));
+
+  const base = { ...specs[0].body };
+  const branches = specs.map((spec) => {
+    const arm = {};
+    for (const k of _BRANCH_ARM_KEYS) {
+      if (spec.body[k] !== undefined && spec.body[k] !== null) arm[k] = spec.body[k];
+    }
+    return arm;
+  });
+  for (const k of _BRANCH_ARM_KEYS) delete base[k];
+
+  const completed = new Set();
+  try {
+    await new Promise((resolve) => {
+      streamMessageBranches({ ...base, branches }, {
+        signal,
+        requestId: reqId,
+        onRetryWait: (wait, attempt) => onRetryWait?.(0, wait, attempt, specs[0]),
+        onBranchToken: (i, delta, full) => onToken?.(i, delta, full, specs[i]),
+        onBranchThinking: (i, delta, full) => onThinking?.(i, delta, full, specs[i]),
+        onBranchComplete: (i, { content, thinking, usage, performance, aborted }) => {
+          if (completed.has(i)) return;
+          completed.add(i);
+          onCompleteArm?.(i, {
+            content,
+            thinking,
+            usage: normalizeUsage(usage, performance),
+            aborted,
+          }, specs[i]);
+        },
+        onComplete: () => resolve(),
+        onError: (err) => {
+          specs.forEach((spec, i) => {
+            if (!completed.has(i)) onErrorArm?.(i, err, spec);
+          });
+          resolve();
+        },
+      });
+    });
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function runForks({
+  modelRow = null,
+  specs = null,
+  count = specs?.length ?? 0,
+  buildSpec = null,
+  ...rest
+}) {
+  const total = specs ? specs.length : count;
+  const mayBatch = (
+    total >= 2
+    && total <= 8
+    && Boolean(modelRow?.capabilities?.includes('shared_prefix_batch'))
+  );
+  if (!mayBatch) {
+    return runSequentialForks({ specs, count, buildSpec, ...rest });
+  }
+  let resolvedSpecs = specs;
+  if (!resolvedSpecs && buildSpec) {
+    resolvedSpecs = [];
+    for (let i = 0; i < total; i += 1) {
+      if (rest.signal?.aborted) break;
+      try {
+        const sp = await buildSpec(i);
+        if (!sp) break;
+        resolvedSpecs.push(sp);
+      } catch (err) {
+        rest.onErrorArm?.(i, err);
+        if (rest.stopOnError ?? true) return;
+        break;
+      }
+    }
+  }
+  if (resolvedSpecs && canBatchArms(resolvedSpecs, modelRow)) {
+    return runBatchedForks({ specs: resolvedSpecs, ...rest });
+  }
+  return runSequentialForks({
+    specs: resolvedSpecs,
+    count: resolvedSpecs?.length ?? 0,
+    buildSpec: null,
+    ...rest,
+  });
 }

@@ -343,6 +343,160 @@ class MLXProvider(BaseProvider):
 
                 get_process_metal_keep_alive().touch(self._gen_gate)
 
+    def create_branch_completion(
+        self,
+        request: ChatRequest,
+        branch_overrides: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        abort_event: Optional[AbortEvent] = None,
+    ) -> Generator:
+        with self.acquire_lease(op="generation"):
+            yield from self._create_branch_completion_inner(
+                request, branch_overrides, abort_event
+            )
+
+    def _create_branch_completion_inner(
+        self,
+        request: ChatRequest,
+        branch_overrides: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        abort_event: Optional[AbortEvent] = None,
+    ) -> Generator:
+        from .common.branch_runner import BranchArmConfig
+        from ..samplers import GLOBAL_SAMPLER_FLOOR
+
+        if self.embedding:
+            raise InvalidGenerationRequest(
+                "Embedding models accept /v1/embeddings, not generation"
+            )
+        if abort_event is None:
+            abort_event = AbortEvent()
+
+        queue_wait_start = time.perf_counter()
+        try:
+            self._gen_gate.acquire(cancel_check=abort_event.is_set)
+        except GenerationCancelled:
+            return
+        queue_wait_ms = (time.perf_counter() - queue_wait_start) * 1000.0
+
+        try:
+            with self.generation_active():
+                try:
+                    effective_request, sampling_report = (
+                        self._apply_model_defaults_with_sampling(request)
+                    )
+                    if self.processor is None:
+                        raise GenerationFailed(
+                            f"Model processor not loaded for '{self.model_id}'"
+                        )
+                    has_images, has_videos, sampling_report = (
+                        validate_mlx_request_capabilities(
+                            self, request, effective_request, sampling_report
+                        )
+                    )
+                    lc = float(effective_request.get("layer_contrast") or 0.0)
+                    if lc > 0.0:
+                        raise InvalidGenerationRequest(
+                            "Shared-prefix branch generation does not support layer_contrast > 0."
+                        )
+                    arms: list[BranchArmConfig] = []
+                    base_enable_think = bool(effective_request.get("enable_thinking"))
+                    base_budget = effective_request.get("thinking_budget_tokens")
+                    base_loop_guard = effective_request.get("thinking_loop_guard")
+                    for idx, raw_ov in enumerate(branch_overrides):
+                        ov = {k: v for k, v in (raw_ov or {}).items() if v is not None}
+                        merged = {**effective_request, **ov}
+                        raw_stops = merged.get("stop_sequences") or ()
+                        arms.append(
+                            BranchArmConfig(
+                                branch_index=idx,
+                                max_tokens=int(
+                                    merged.get("max_tokens", GLOBAL_SAMPLER_FLOOR["max_tokens"])
+                                ),
+                                temperature=float(
+                                    merged.get("temperature", GLOBAL_SAMPLER_FLOOR["temperature"])
+                                ),
+                                top_p=float(merged.get("top_p", GLOBAL_SAMPLER_FLOOR["top_p"])),
+                                top_k=int(merged.get("top_k", GLOBAL_SAMPLER_FLOOR["top_k"])),
+                                min_p=float(merged.get("min_p", GLOBAL_SAMPLER_FLOOR["min_p"])),
+                                top_n_sigma=float(
+                                    merged.get("top_n_sigma", GLOBAL_SAMPLER_FLOOR["top_n_sigma"])
+                                ),
+                                xtc_probability=float(
+                                    merged.get(
+                                        "xtc_probability", GLOBAL_SAMPLER_FLOOR["xtc_probability"]
+                                    )
+                                ),
+                                xtc_threshold=float(
+                                    merged.get(
+                                        "xtc_threshold", GLOBAL_SAMPLER_FLOOR["xtc_threshold"]
+                                    )
+                                ),
+                                repetition_penalty=float(
+                                    merged.get(
+                                        "repetition_penalty",
+                                        GLOBAL_SAMPLER_FLOOR["repetition_penalty"],
+                                    )
+                                ),
+                                repetition_context_size=int(
+                                    merged.get("repetition_context_size") or 20
+                                ),
+                                presence_penalty=float(
+                                    merged.get(
+                                        "presence_penalty",
+                                        GLOBAL_SAMPLER_FLOOR["presence_penalty"],
+                                    )
+                                ),
+                                seed=int(ov["seed"])
+                                if "seed" in ov
+                                else (
+                                    int(merged["seed"])
+                                    if merged.get("seed") is not None
+                                    else None
+                                ),
+                                stop_sequences=tuple(str(s) for s in raw_stops),
+                                thinking_budget_tokens=int(base_budget)
+                                if base_budget is not None
+                                else None,
+                                thinking_loop_guard=base_loop_guard,
+                                enable_thinking=base_enable_think,
+                            )
+                        )
+                    strategy = (
+                        self._strategies["vision"]
+                        if (self.is_vlm and (has_images or has_videos))
+                        else self._strategies["text"]
+                    )
+                    inner = strategy.generate_branches(
+                        request,
+                        effective_request,
+                        arms,
+                        self.model,
+                        self.processor,
+                        abort_event=abort_event,
+                    )
+                    tagged = False
+                    try:
+                        for chunk in inner:
+                            if not tagged:
+                                chunk.queue_wait_ms = queue_wait_ms
+                                chunk.sampling = sampling_report
+                                tagged = True
+                            yield chunk
+                    finally:
+                        inner.close()
+                except (GenerationFailed, InvalidGenerationRequest):
+                    raise
+                except Exception as exc:
+                    logging.error("MLX branch call failed: %s", exc, exc_info=True)
+                    raise GenerationFailed(f"MLX branch generation failed: {exc}") from exc
+                finally:
+                    mx.clear_cache()
+        finally:
+            self._gen_gate.release()
+            if getattr(self, "_keep_alive_registered", False):
+                from .common.metal_keep_alive import get_process_metal_keep_alive
+
+                get_process_metal_keep_alive().touch(self._gen_gate)
+
     def _get_context_capacity(self) -> int:
         if self.context_length:
             return self.context_length

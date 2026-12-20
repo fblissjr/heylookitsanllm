@@ -27,7 +27,7 @@ import {
   compileMessagesRequest, parseTupleRoll, extractSpeakers,
 } from './substrates.js';
 import {
-  prepareMediaFile, buildReticleCrop, runSequentialForks,
+  prepareMediaFile, buildReticleCrop, runForks,
 } from './runner.js';
 import { createCanvasController } from './canvas.js';
 import { collectPathImages, renderVisualStage } from './stage.js';
@@ -2362,7 +2362,8 @@ async function startFork(ctx, {
   let okCount = 0;
   let errCount = 0;
   try {
-    await runSequentialForks({
+    await runForks({
+      modelRow: ctx.store.modelById?.(s.modelId) ?? null,
       count,
       buildSpec: buildArmSpec,
       signal: controller.signal,

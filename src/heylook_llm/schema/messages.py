@@ -6,7 +6,7 @@
 
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from heylook_llm.config import SEED_MAX, ThinkingDepth, ThinkingLoopGuard
 from heylook_llm.stop_sequences import MAX_STOP_SEQUENCE_CHARS, MAX_STOP_SEQUENCES
@@ -424,3 +424,47 @@ class CacheWarmResponse(BaseModel):
     open_final_user_turn: bool = Field(
         default=False, description="Whether the final user turn was left open."
     )
+
+
+class BranchArmParams(BaseModel):
+    """Per-branch post-prefill sampler overrides for ``POST /v1/messages/branches``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens: Optional[int] = Field(default=None, gt=0)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    min_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    top_n_sigma: Optional[float] = Field(default=None, ge=-1.0, le=10.0)
+    xtc_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    xtc_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    repetition_penalty: Optional[float] = Field(default=None, ge=0.1, le=2.0)
+    repetition_context_size: Optional[int] = Field(default=None, ge=1)
+    presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX)
+    stop_sequences: Optional[
+        List[Annotated[str, StringConstraints(min_length=1, max_length=MAX_STOP_SEQUENCE_CHARS)]]
+    ] = Field(default=None, max_length=MAX_STOP_SEQUENCES)
+
+
+class MessageBranchesCreateRequest(MessageCreateRequest):
+    """Request body for ``POST /v1/messages/branches`` (2..8 shared-prefix arms)."""
+
+    branches: List[BranchArmParams] = Field(
+        ...,
+        min_length=2,
+        max_length=8,
+        description="Per-arm post-prefill sampler overrides sharing one prefill.",
+    )
+
+
+class MessageBranchesResponse(BaseModel):
+    """Non-streaming response body for ``POST /v1/messages/branches``."""
+
+    id: str
+    type: Literal["message_branches"] = "message_branches"
+    model: str
+    branches: List[Dict[str, Any]]
+    usage: Dict[str, Any]
+    performance: Dict[str, Any]

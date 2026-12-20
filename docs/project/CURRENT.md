@@ -1,6 +1,6 @@
 # Current Work
 
-Last updated: 2026-12-20, v2.0.555, `main`.
+Last updated: 2026-12-20, v2.0.556, `main`.
 
 Session-start dashboard: active multi-day mini-projects, live caveats, and recent verification. Rules live in `AGENTS.md` and `docs/rules/`, small items in [TODO.md](./TODO.md), parked ideas in [BACKLOG.md](./BACKLOG.md), release history in `CHANGELOG.md`, and today's research/plans index in [2026-12-20_research_and_plans_index.md](./2026-12-20_research_and_plans_index.md).
 
@@ -25,6 +25,7 @@ Keep only the latest 3 releases; older history lives in `CHANGELOG.md` and git.
 
 | Release | Result |
 |---|---|
+| v2.0.556 | `syntax_check.py` (232/232); `node --test` **`108/108`**; Metal `test_shared_prefix_batch.py` + `tests/contract/` (incl. `test_branch_routes.py`) + `test_docs_hygiene.py` + `test_status_doc_size.py` green; live MTP `B=1` vs `branch_runner` crossover confirmed win at `B >= 2` on both 26B-A4B MoE and 31B Dense (`data/perf/branch_crossover_20261220.json`). |
 | v2.0.555 | `syntax_check.py` (231/231); `node --test` **`106/106`**; targeted Metal `pytest` **`140/140`** (`test_xtc_and_top_n_sigma`, `test_sampler_cascade`, `test_preset_sync`, `test_request_schema_parity`, `test_preset_store`, `test_preset_api`, `test_docs_hygiene`, `test_status_doc_size`); live DB `v8 -> v9` preserved **78 presets & 4 voices**; live `chat_templates.py probe` (`gemma-4-26B-A4B-it-qat-4bit-g32`) verified `SS_XTC` + `Top-NSigma` raised diversity with zero leaks. |
 | v2.0.554 | Full 102-file markdown link/anchor audit (`0` broken); `test_docs_hygiene.py` + `test_status_doc_size.py` **`62/62`**. |
 | v2.0.552 | Metal `unit` + `contract` **`2,795 passed, 2 failed`** (both fixed, re-ran **`33/33`** green); `node --test` **`106/106`**; `vendor_frontend.py --check`, `guard_stable_channel.sh`, `syntax_check.py`, `check_version_sync.py` clean; live `gemma-4-26B-A4B-it-qat-4bit-g32` passed `vlm_parity_probe.py` (**4/4** `NATIVE_OK`, `feature_cache_hit`) and `chain_probe.py --vision` (**5/5** exact). |

@@ -187,6 +187,96 @@ export async function streamMessages(body, {
   }
 }
 
+// Multiplexed shared-prefix branch generation (POST /v1/messages/branches).
+// Dispatches per-branch Anthropic events tagged with `branch_index` and
+// finishes on `branches_stop`.
+export async function streamMessageBranches(body, {
+  signal,
+  requestId: reqId,
+  onBranchToken,
+  onBranchThinking,
+  onBranchComplete,
+  onRetryWait,
+  onComplete,
+  onError,
+} = {}) {
+  const count = Array.isArray(body?.branches) ? body.branches.length : 0;
+  const states = Array.from({ length: count }, () => ({
+    content: '',
+    thinking: '',
+    usage: null,
+    performance: null,
+    done: false,
+  }));
+  let aggregate = null;
+
+  try {
+    const { aborted } = await streamTypedSSE(
+      '/v1/messages/branches',
+      { ...body, stream: true },
+      {
+        signal,
+        requestId: reqId,
+        onRetryWait,
+        onEvent: (eventType, data) => {
+          if (eventType === 'branches_stop') {
+            aggregate = data;
+            return;
+          }
+          if (eventType === 'error') {
+            const err = new Error(data.error?.message || 'Branch generation failed');
+            err.code = data.error?.type ?? null;
+            err.inBand = true;
+            throw err;
+          }
+          const bi = Number(data?.branch_index);
+          if (!Number.isInteger(bi) || bi < 0 || bi >= states.length) return;
+          const st = states[bi];
+          if (eventType === 'content_block_delta') {
+            const d = data.delta ?? {};
+            if (d.type === 'thinking_delta' && d.text) {
+              st.thinking += d.text;
+              onBranchThinking?.(bi, d.text, st.thinking);
+            } else if (d.type === 'text_delta' && d.text) {
+              st.content += d.text;
+              onBranchToken?.(bi, d.text, st.content);
+            }
+          } else if (eventType === 'message_delta') {
+            st.usage = data.usage ?? st.usage;
+          } else if (eventType === 'message_stop') {
+            st.performance = data.performance ?? null;
+            st.done = true;
+            onBranchComplete?.(bi, {
+              content: st.content,
+              thinking: st.thinking,
+              usage: st.usage,
+              performance: st.performance,
+              aborted: false,
+            });
+          }
+        },
+      },
+    );
+    if (aborted) {
+      states.forEach((st, bi) => {
+        if (!st.done) {
+          st.done = true;
+          onBranchComplete?.(bi, {
+            content: st.content,
+            thinking: st.thinking,
+            usage: st.usage,
+            performance: st.performance,
+            aborted: true,
+          });
+        }
+      });
+    }
+    onComplete?.({ branches: states, aggregate, aborted });
+  } catch (err) {
+    onError?.(err);
+  }
+}
+
 // Conversation-scoped generation (POST /v1/conversations/{id}/generate --
 // the server-side saga, spec §4). The server persists everything; the
 // client renders deltas and, at the end, ASSIGNS state from the saved rows.

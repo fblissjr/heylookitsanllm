@@ -496,3 +496,29 @@ test('Wave F3: ensureMedia keeps thumbDataUrl in memory while serializeWeave omi
   assert.equal('thumbDataUrl' in serialized.media[ref], false);
   assert.equal(serialized.media[ref].dataUrl, SAMPLE_IMG.dataUrl);
 });
+
+test('canBatchArms gates on shared_prefix_batch, min_branch_batch_size, identical prefix, and layer_contrast', async () => {
+  const { canBatchArms } = await import('../../frontend/applets/loom/runner.js');
+  const mlxRow = {
+    id: 'm1',
+    capabilities: ['chat', 'shared_prefix_batch'],
+    engine: { decoding: { min_branch_batch_size: { value: 2 } } },
+  };
+  const armA = { body: { model: 'm1', system: 's', messages: [{ role: 'user', content: 'hi' }], temperature: 0.9, seed: 1 } };
+  const armB = { body: { model: 'm1', system: 's', messages: [{ role: 'user', content: 'hi' }], temperature: 1.2, seed: 2 } };
+  assert.equal(canBatchArms([armA, armB], mlxRow), true);
+  assert.equal(canBatchArms([armA], mlxRow), false);
+  assert.equal(canBatchArms([armA, armB], { id: 'g', capabilities: ['chat'] }), false);
+  assert.equal(
+    canBatchArms([armA, armB], { ...mlxRow, engine: { decoding: { min_branch_batch_size: { value: 3 } } } }),
+    false,
+  );
+  assert.equal(
+    canBatchArms([armA, { body: { ...armB.body, system: 'different' } }], mlxRow),
+    false,
+  );
+  assert.equal(
+    canBatchArms([armA, { body: { ...armB.body, layer_contrast: 0.8 } }], mlxRow),
+    false,
+  );
+});

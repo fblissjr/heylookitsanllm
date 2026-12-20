@@ -229,3 +229,5 @@ field but `loaded` is null when not loaded or not known. The perf page reads
 `requests_waiting` (v2.0.140) is now `requests_queued`, the metrics name.) (Backend also exposes status/validate — `/discovered` retired v2.0.118; the sampler roster and
 bulk-default-sampler routes were removed in v2.0.30; out of scope unless a
 trimmed feature needs them.)
+
+- **Shared-prefix branch batching (`v2.0.556`):** MLX chat models advertise `"shared_prefix_batch"` in `capabilities` and expose `engine.decoding.min_branch_batch_size` (`2` on native MLX, empirically measured against sequential `B=1` with MTP enabled; `not_applicable` on GGUF). Clients with `2..8` same-prefix arms should route to `POST /v1/messages/branches`.

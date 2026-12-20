@@ -260,6 +260,11 @@ def describe_static(model_id: str, cfg: dict, config_obj: Any, *,
                 provenance="derived",
                 source="llama-server continues only a trailing assistant turn (non-assistant continuations and continue_final_message=false on trailing assistant return 400)",
             ),
+            "min_branch_batch_size": Fact(
+                value=None,
+                provenance="not_applicable",
+                source="shared-prefix branch batching is MLX-only",
+            ),
         },
     )
 

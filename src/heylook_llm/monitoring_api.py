@@ -179,6 +179,16 @@ async def get_capabilities(request: Request):
             "supports_open_final_user_turn": True,
             "supports_system_only": True,
         },
+        "messages_branches": {
+            "endpoint": "/v1/messages/branches",
+            "description": "Single-prefill shared-prefix multi-branch generation "
+                           "(2..8 arms) on MLX models carrying `shared_prefix_batch`. "
+                           "Supports non-streaming JSON and multiplexed SSE (`branch_index` "
+                           "+ terminal `branches_stop`).",
+            "min_branches": 2,
+            "max_branches": 8,
+            "supports_streaming": True,
+        },
     }
     has_mlx_audio = audio_runtime_available()
     has_coreai = coreai_runtime_available()

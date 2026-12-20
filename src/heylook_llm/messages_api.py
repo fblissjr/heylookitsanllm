@@ -10,6 +10,7 @@
 # instead of the flat OpenAI chat.completion.chunk format.
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -35,6 +36,8 @@ from heylook_llm.schema.converters import (
 from heylook_llm.schema.messages import (
     CacheWarmRequest,
     CacheWarmResponse,
+    MessageBranchesCreateRequest,
+    MessageBranchesResponse,
     MessageCreateRequest,
 )
 from heylook_llm.schema.responses import MessageResponse
@@ -1150,3 +1153,358 @@ async def _stream_messages(
             prompt_tps=telemetry.prompt_tps,
             **RequestEvent.report_fields(telemetry),
         ))
+
+
+def _tag_branch_sse_event(sse_frame: str, branch_index: int) -> str:
+    """Inject ``branch_index`` into an Anthropic SSE frame's JSON ``data:`` payload."""
+    lines = sse_frame.split("\n")
+    out_lines: list[str] = []
+    for line in lines:
+        if line.startswith("data: "):
+            try:
+                payload = json.loads(line[6:])
+                if isinstance(payload, dict):
+                    payload["branch_index"] = branch_index
+                    out_lines.append(f"data: {json_codec.dumps(payload)}")
+                    continue
+            except (ValueError, TypeError):
+                pass
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+@messages_router.post(
+    "/messages/branches",
+    summary="Create Shared-Prefix Message Branches",
+    description=(
+        "Generate 2..8 sibling branches sharing one prompt prefill on MLX models "
+        "carrying `shared_prefix_batch`. Supports non-streaming JSON and "
+        "multiplexed SSE (each Anthropic event carries `branch_index`, ending "
+        "with `event: branches_stop`). Cancel all arms with `DELETE /v1/requests/{id}`."
+    ),
+    response_model=MessageBranchesResponse,
+)
+async def create_message_branches(
+    request: Request, msg_request: MessageBranchesCreateRequest
+):
+    request_id = resolve_request_id(request.headers.get("x-request-id"), prefix="br")
+    abort_event = AbortEvent()
+    with track_request(request_id, abort_event):
+        return await _create_message_branches(request, msg_request, request_id, abort_event)
+
+
+async def _create_message_branches(
+    request: Request,
+    msg_request: MessageBranchesCreateRequest,
+    request_id: str,
+    abort_event: AbortEvent,
+):
+    router = request.app.state.router_instance
+    request_start_time = time.time()
+
+    chat_request = to_chat_request(msg_request)
+    _refuse_unoffered_depth(router, chat_request)
+    if msg_request.layer_contrast is not None and float(msg_request.layer_contrast) > 0.0:
+        raise HTTPException(
+            status_code=400,
+            detail="POST /v1/messages/branches does not support layer_contrast > 0.",
+        )
+
+    provider = None
+    try:
+        provider = await asyncio.to_thread(router.get_provider, chat_request.model)
+        if not callable(getattr(provider, "create_branch_completion", None)):
+            raise InvalidGenerationRequest(
+                f"Model '{chat_request.model}' does not support shared_prefix_batch "
+                "(POST /v1/messages/branches is MLX-only)."
+            )
+        provider.check_capacity()
+        branch_overrides = [
+            arm.model_dump(exclude_none=True) for arm in msg_request.branches
+        ]
+        # Inherit base stop_sequences when an arm omits them.
+        for ov in branch_overrides:
+            if "stop_sequences" not in ov and msg_request.stop_sequences:
+                ov["stop_sequences"] = list(msg_request.stop_sequences)
+        generator = await asyncio.to_thread(
+            provider.create_branch_completion, chat_request, branch_overrides, abort_event
+        )
+    except ModelBusyError as e:
+        return model_busy_response(e, provider)
+    except Exception as e:
+        return map_provider_error(e, provider=provider, log_prefix="[BRANCHES]")
+
+    make_parser = parser_factory_for(provider, chat_request)
+    model_name = msg_request.model or "unknown"
+    n_branches = len(msg_request.branches)
+    arm_stops = [
+        (arm.stop_sequences if arm.stop_sequences is not None else msg_request.stop_sequences)
+        for arm in msg_request.branches
+    ]
+
+    if msg_request.stream:
+        return StreamingResponse(
+            tracked_stream(
+                _stream_message_branches(
+                    generator,
+                    model=model_name,
+                    n_branches=n_branches,
+                    arm_stops=arm_stops,
+                    request_id=request_id,
+                    http_request=request,
+                    abort_event=abort_event,
+                    request_start_time=request_start_time,
+                    make_parser=make_parser,
+                ),
+                request_id,
+                abort_event,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-Request-ID": request_id,
+            },
+        )
+
+    return await _non_stream_message_branches(
+        generator,
+        model=model_name,
+        n_branches=n_branches,
+        arm_stops=arm_stops,
+        request_id=request_id,
+        abort_event=abort_event,
+        request_start_time=request_start_time,
+        make_parser=make_parser,
+    )
+
+
+async def _non_stream_message_branches(
+    generator,
+    *,
+    model: str,
+    n_branches: int,
+    arm_stops: list,
+    request_id: str,
+    abort_event: AbortEvent,
+    request_start_time: float,
+    make_parser,
+) -> Response:
+    from heylook_llm.reasoning_parser import parse_reasoning
+    from heylook_llm.stop_sequences import truncate as truncate_stop
+
+    raw_texts = [""] * n_branches
+    finish_reasons: list[str | None] = [None] * n_branches
+    gen_counts = [0] * n_branches
+    telemetry = ChunkTelemetry()
+    prompt_tokens = 0
+
+    def consume() -> None:
+        nonlocal prompt_tokens
+        with closing(generator):
+            for chunk in generator:
+                telemetry.absorb(chunk)
+                bi = int(chunk.branch_index)
+                raw_texts[bi] += chunk.text or ""
+                if chunk.prompt_tokens:
+                    prompt_tokens = int(chunk.prompt_tokens)
+                if chunk.generation_tokens:
+                    gen_counts[bi] = int(chunk.generation_tokens)
+                if chunk.finish_reason is not None:
+                    finish_reasons[bi] = chunk.finish_reason
+
+    try:
+        await asyncio.to_thread(consume)
+    except Exception as e:
+        return map_provider_error(e, log_prefix="[BRANCHES]")
+
+    branches_out: list[dict] = []
+    total_out = 0
+    for bi in range(n_branches):
+        reply, thinking = parse_reasoning(raw_texts[bi], make_parser())
+        matched_stop = None
+        if arm_stops[bi]:
+            reply, matched_stop = truncate_stop(reply, arm_stops[bi])
+        fin = finish_reasons[bi]
+        if matched_stop is not None:
+            stop_reason = "stop_sequence"
+        elif fin == "abort" or abort_event.is_set():
+            stop_reason = "max_tokens"
+        else:
+            stop_reason = to_stop_reason(fin or "stop")
+        blocks = []
+        if thinking:
+            blocks.append({"type": "thinking", "thinking": thinking, "text": thinking})
+        blocks.append({"type": "text", "text": reply})
+        total_out += gen_counts[bi]
+        branches_out.append(
+            {
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "branch_index": bi,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": matched_stop,
+                "usage": {
+                    "input_tokens": prompt_tokens,
+                    "output_tokens": gen_counts[bi],
+                },
+            }
+        )
+
+    cache_rep = telemetry.cache
+    cached_toks = cache_rep.cached_tokens if cache_rep is not None else 0
+    perf = build_performance(
+        telemetry,
+        request_duration_ms=int((time.time() - request_start_time) * 1000),
+    )
+    resp = MessageBranchesResponse(
+        id=request_id,
+        model=model,
+        branches=branches_out,
+        usage={
+            "input_tokens": max(0, prompt_tokens - (cached_toks or 0)),
+            "cache_read_input_tokens": cached_toks,
+            "output_tokens": total_out,
+        },
+        performance=perf,
+    )
+    return Response(
+        content=json_codec.dumps(resp.model_dump()),
+        media_type="application/json",
+        headers={"X-Request-ID": request_id},
+    )
+
+
+async def _stream_message_branches(
+    generator,
+    *,
+    model: str,
+    n_branches: int,
+    arm_stops: list,
+    request_id: str,
+    http_request,
+    abort_event: AbortEvent,
+    request_start_time: float,
+    make_parser,
+) -> AsyncGenerator[str, None]:
+    translators = [
+        StreamingEventTranslator(
+            f"msg_{uuid.uuid4().hex[:16]}",
+            model,
+            thinking_parser=make_parser(),
+            stop_sequences=arm_stops[i],
+        )
+        for i in range(n_branches)
+    ]
+    closed = [False] * n_branches
+    telemetry = ChunkTelemetry()
+    prompt_tokens = 0
+
+    for bi, tr in enumerate(translators):
+        yield _tag_branch_sse_event(tr.message_start_event(), bi)
+
+    def _next_chunk(it):
+        try:
+            return (True, next(it))
+        except StopIteration:
+            return (False, None)
+
+    it = iter(generator)
+    try:
+        while True:
+            if http_request is not None and await http_request.is_disconnected():
+                abort_event.set()
+                break
+            has_item, chunk = await asyncio.to_thread(_next_chunk, it)
+            if not has_item:
+                break
+            telemetry.absorb(chunk)
+            bi = int(chunk.branch_index)
+            tr = translators[bi]
+            if chunk.prompt_tokens:
+                prompt_tokens = int(chunk.prompt_tokens)
+                tr.prompt_tokens = prompt_tokens
+            if chunk.generation_tokens:
+                tr.completion_tokens = int(chunk.generation_tokens)
+            if closed[bi]:
+                continue
+            if chunk.text:
+                for ev in tr.process_chunk(chunk.text, token_id=chunk.token):
+                    yield _tag_branch_sse_event(ev, bi)
+            if tr.stop_sequence is not None:
+                tr.stop_reason = "stop_sequence"
+                for ev in tr.flush():
+                    yield _tag_branch_sse_event(ev, bi)
+                yield _tag_branch_sse_event(tr.message_delta_event(), bi)
+                yield _tag_branch_sse_event(
+                    tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
+                )
+                closed[bi] = True
+            elif chunk.finish_reason is not None:
+                tr.stop_reason = (
+                    "max_tokens"
+                    if (chunk.finish_reason == "abort" or abort_event.is_set())
+                    else to_stop_reason(chunk.finish_reason)
+                )
+                for ev in tr.flush():
+                    yield _tag_branch_sse_event(ev, bi)
+                yield _tag_branch_sse_event(tr.message_delta_event(), bi)
+                yield _tag_branch_sse_event(
+                    tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
+                )
+                closed[bi] = True
+    except Exception as exc:
+        logging.error("[BRANCHES %s] stream error: %s", request_id[:12], exc, exc_info=True)
+        yield StreamingEventTranslator._sse(
+            "error",
+            {"type": "error", "error": {"type": "server_error", "code": "generation_failed", "message": str(exc)}},
+        )
+        return
+    finally:
+        close_fn = getattr(generator, "close", None)
+        if callable(close_fn):
+            try:
+                await asyncio.to_thread(close_fn)
+            except Exception:
+                pass
+
+    for bi, tr in enumerate(translators):
+        if not closed[bi]:
+            if abort_event.is_set() and tr.stop_reason == "end_turn":
+                tr.stop_reason = "max_tokens"
+            for ev in tr.flush():
+                yield _tag_branch_sse_event(ev, bi)
+            yield _tag_branch_sse_event(tr.message_delta_event(), bi)
+            yield _tag_branch_sse_event(
+                tr.message_stop_event(telemetry, request_start_time=request_start_time), bi
+            )
+
+    total_out = sum(
+        tr.completion_tokens or (tr.thinking_tokens + tr.content_tokens)
+        for tr in translators
+    )
+    cache_rep = telemetry.cache
+    cached_toks = cache_rep.cached_tokens if cache_rep is not None else 0
+    perf = build_performance(
+        telemetry,
+        request_duration_ms=int((time.time() - request_start_time) * 1000),
+    )
+    yield StreamingEventTranslator._sse(
+        "branches_stop",
+        {
+            "type": "branches_stop",
+            "id": request_id,
+            "model": model,
+            "branch_count": n_branches,
+            "usage": {
+                "input_tokens": max(0, prompt_tokens - (cached_toks or 0)),
+                "cache_read_input_tokens": cached_toks,
+                "output_tokens": total_out,
+            },
+            "performance": perf,
+        },
+    )

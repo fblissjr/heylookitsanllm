@@ -294,3 +294,42 @@ test('streamTypedSSE cursor scanner parses mixed CRLF/LF multi-frame chunk and s
     globalThis.fetch = origFetch;
   }
 });
+
+test('streamMessageBranches routes multiplexed branch_index events and branches_stop', async () => {
+  const { streamMessageBranches } = await import('../../frontend/js/streaming.js');
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, '/v1/messages/branches');
+      const sent = JSON.parse(init.body);
+      assert.equal(sent.stream, true);
+      assert.equal(sent.branches.length, 2);
+      return makeStreamResponse([
+        'event: content_block_delta\ndata: {"branch_index":0,"delta":{"type":"text_delta","text":"A1"}}\n\n',
+        'event: content_block_delta\ndata: {"branch_index":1,"delta":{"type":"text_delta","text":"B1"}}\n\n',
+        'event: message_delta\ndata: {"branch_index":0,"usage":{"output_tokens":2}}\n\n',
+        'event: message_stop\ndata: {"branch_index":0,"performance":{"generation_tps":50}}\n\n',
+        'event: message_delta\ndata: {"branch_index":1,"usage":{"output_tokens":3}}\n\n',
+        'event: message_stop\ndata: {"branch_index":1,"performance":{"generation_tps":55}}\n\n',
+        'event: branches_stop\ndata: {"type":"branches_stop","branch_count":2,"usage":{"output_tokens":5}}\n\n',
+      ]);
+    };
+    const tokens = [];
+    const doneArms = [];
+    let agg = null;
+    await streamMessageBranches(
+      { model: 'm', messages: [{ role: 'user', content: 'hi' }], branches: [{}, {}] },
+      {
+        onBranchToken: (bi, delta) => tokens.push([bi, delta]),
+        onBranchComplete: (bi, res) => doneArms.push([bi, res.content, res.usage.output_tokens]),
+        onComplete: ({ aggregate }) => { agg = aggregate; },
+      },
+    );
+    assert.deepEqual(tokens, [[0, 'A1'], [1, 'B1']]);
+    assert.deepEqual(doneArms, [[0, 'A1', 2], [1, 'B1', 3]]);
+    assert.equal(agg.branch_count, 2);
+    assert.equal(agg.usage.output_tokens, 5);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

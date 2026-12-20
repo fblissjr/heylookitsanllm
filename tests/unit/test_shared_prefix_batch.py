@@ -366,3 +366,189 @@ def test_shared_prefix_b4_matches_b1_all_five_families(family: str):
     mx.eval(model.parameters())
     model.eval()
     _assert_shared_prefix_parity(model, prefix, branch_steps, atol=atol)
+
+
+@pytest.mark.unit
+def test_select_cache_rows_compacts_all_native_cache_types():
+    mx = require_metal("Metal required")
+    from heylook_llm.models._primitives.caches import (
+        ArraysCache,
+        BufferedRotatingKVCache,
+        CacheList,
+        KVCache,
+        QSAKVCache,
+        QuantizedKVCache,
+        RotatingKVCache,
+        fork_cache,
+        select_cache_rows,
+    )
+
+    kv = KVCache()
+    kv.update_and_fetch(
+        mx.arange(16, dtype=mx.float32).reshape(1, 2, 4, 2),
+        mx.arange(16, 32, dtype=mx.float32).reshape(1, 2, 4, 2),
+    )
+    rot = RotatingKVCache(max_size=8, keep=1)
+    rot.update_and_fetch(mx.ones((1, 2, 4, 2)), mx.ones((1, 2, 4, 2)))
+    brot = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=4)
+    brot.update_and_fetch(mx.ones((1, 2, 3, 2)), mx.ones((1, 2, 3, 2)))
+    qkv = QuantizedKVCache(group_size=32, bits=8)
+    qkv.update_and_fetch(mx.random.normal((1, 1, 2, 32)), mx.random.normal((1, 1, 2, 32)))
+    qsa = QSAKVCache()
+    qsa.update_and_fetch(mx.ones((1, 1, 3, 4)), mx.ones((1, 1, 3, 4)))
+    qsa.update_indexer(
+        mx.ones((1, 3, 4)),
+        mx.broadcast_to(mx.arange(3, dtype=mx.int32).reshape(1, 1, 3), (3, 1, 3)),
+    )
+    qsa.index_block_keys = mx.ones((1, 1, 4))
+    arr = ArraysCache(1, left_padding=[0])
+    arr.lengths = [3]
+    arr[0] = mx.ones((1, 2, 4))
+    clist = CacheList(KVCache(), ArraysCache(1))
+    clist[0].update_and_fetch(mx.ones((1, 1, 2, 2)), mx.ones((1, 1, 2, 2)))
+    clist[1][0] = mx.ones((1, 2, 2))
+
+    forked = fork_cache([None, kv, rot, brot, qkv, qsa, arr, clist], 4)
+    # Mutate row 2 so we verify exact row identity survives compaction.
+    forked[1].keys[2, 0, 0, 0] = 777.0
+    forked[6][0][2, 0, 0] = 555.0
+    mx.eval(forked[1].keys, forked[6][0])
+
+    compacted = select_cache_rows(forked, [0, 2])
+    assert compacted[0] is None
+    assert tuple(compacted[1].keys.shape[:1]) == (2,)
+    assert float(compacted[1].keys[1, 0, 0, 0].item()) == 777.0
+    assert tuple(compacted[2].keys.shape[:1]) == (2,)
+    assert tuple(compacted[3].keys.shape[:1]) == (2,)
+    assert tuple(compacted[4].keys[0].shape[:1]) == (2,)
+    assert tuple(compacted[5].keys.shape[:1]) == (2,)
+    assert tuple(compacted[5].index_position_ids.shape) == (3, 2, 3)
+    assert tuple(compacted[5].index_block_keys.shape) == (2, 1, 4)
+    assert tuple(compacted[6][0].shape[:1]) == (2,)
+    assert float(compacted[6][0][1, 0, 0].item()) == 555.0
+    assert len(compacted[6].left_padding) == 2
+    assert len(compacted[6].lengths) == 2
+    assert tuple(compacted[7][0].keys.shape[:1]) == (2,)
+    assert tuple(compacted[7][1][0].shape[:1]) == (2,)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        select_cache_rows(compacted, [])
+
+
+@pytest.mark.unit
+def test_branch_runner_seeded_parity_early_eos_compaction_and_warm_cache():
+    mx = require_metal("Metal required")
+    from types import SimpleNamespace
+    from heylook_llm.models._primitives.caches import KVCache
+    from heylook_llm.providers.common import branch_runner
+    from heylook_llm.providers.common.branch_runner import BranchArmConfig, generate_branches
+    from heylook_llm.providers.common.prefix_cache import PrefixCacheStore
+
+    class _FakeDetok:
+        def __init__(self):
+            self.tokens: list[int] = []
+            self.last_segment = ""
+
+        def add_token(self, tok: int):
+            self.tokens.append(int(tok))
+            self.last_segment = f"<{int(tok)}>"
+
+        def finalize(self):
+            self.last_segment = ""
+
+    class _ToyLM:
+        def __init__(self, vocab: int = 32):
+            self.config = SimpleNamespace(vocab_size=vocab, eos_token_id=31)
+            self.vocab = vocab
+            self.seen_batches: list[int] = []
+
+        def make_cache(self):
+            return [KVCache()]
+
+        def __call__(self, input_ids, cache=None, logits_to_keep=1, **kwargs):
+            b, t = int(input_ids.shape[0]), int(input_ids.shape[1])
+            if t == 1:
+                self.seen_batches.append(b)
+            # Update dummy cache so offset advances and select_cache_rows runs cleanly.
+            if cache:
+                c = cache[0]
+                k = mx.zeros((b, 1, t, 4), dtype=mx.float32)
+                c.update_and_fetch(k, k)
+            # Deterministic logits biased by last token id so arms diverge naturally.
+            base = mx.arange(self.vocab, dtype=mx.float32).reshape(1, 1, self.vocab)
+            bias = (input_ids[:, -1:].astype(mx.float32) * 0.25).reshape(b, 1, 1)
+            logits = mx.sin(base + bias) * 3.0
+            return SimpleNamespace(logits=logits)
+
+    model = SimpleNamespace(language_model=_ToyLM(32), config=SimpleNamespace(vocab_size=32, eos_token_id=31))
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=31))
+    apc = PrefixCacheStore(memory_max_bytes=1 << 24, max_entries=8)
+    prompt = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+
+    arms = [
+        BranchArmConfig(branch_index=0, max_tokens=2, temperature=0.8, seed=11, top_p=1.0, top_k=0),
+        BranchArmConfig(branch_index=1, max_tokens=5, temperature=1.1, seed=22, top_p=1.0, top_k=0, xtc_probability=0.5, xtc_threshold=0.1, top_n_sigma=2.0),
+        BranchArmConfig(branch_index=2, max_tokens=4, temperature=0.0, presence_penalty=0.3),
+    ]
+    out1 = list(
+        generate_branches(
+            model=model,
+            processor=processor,
+            apc_manager=apc,
+            input_ids=prompt,
+            raw_inputs={"input_ids": prompt},
+            arms=arms,
+            detokenizer_factory=_FakeDetok,
+            stop_tokens=(31,),
+        )
+    )
+    toks1 = {i: [] for i in range(3)}
+    fins1 = {}
+    for ch in out1:
+        if ch.token is not None and ch.finish_reason != "stop":
+            toks1[ch.branch_index].append(ch.token)
+        if ch.finish_reason is not None:
+            fins1[ch.branch_index] = ch.finish_reason
+    # Arm 0 finishes at 2 -> batch shrinks from 3 to 2, arm 2 finishes at 4 -> shrinks to 1.
+    assert 3 in model.language_model.seen_batches
+    assert 2 in model.language_model.seen_batches
+    assert 1 in model.language_model.seen_batches
+    assert len(toks1[0]) == 2
+    assert len(toks1[1]) == 5
+    assert len(toks1[2]) == 4
+    assert fins1 == {0: "length", 1: "length", 2: "length"}
+
+    # Second run hits PrefixCacheStore AND reproduces exact seeded sequences.
+    out2 = list(
+        generate_branches(
+            model=model,
+            processor=processor,
+            apc_manager=apc,
+            input_ids=prompt,
+            raw_inputs={"input_ids": prompt},
+            arms=arms,
+            detokenizer_factory=_FakeDetok,
+            stop_tokens=(31,),
+        )
+    )
+    toks2 = {i: [] for i in range(3)}
+    for ch in out2:
+        if ch.token is not None and ch.finish_reason != "stop":
+            toks2[ch.branch_index].append(ch.token)
+    assert toks1 == toks2
+    assert out2[0].cache is not None
+    assert out2[0].cache.cached_tokens > 0
+
+    with pytest.raises(Exception):
+        list(
+            generate_branches(
+                model=model,
+                processor=processor,
+                apc_manager=None,
+                input_ids=prompt,
+                raw_inputs={"input_ids": prompt},
+                arms=[BranchArmConfig(branch_index=0)],
+                detokenizer_factory=_FakeDetok,
+            )
+        )
+    assert branch_runner.MAX_BRANCH_BATCH == 8

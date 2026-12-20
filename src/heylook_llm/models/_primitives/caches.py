@@ -10,7 +10,7 @@ transaction helpers that duck-type cleanly across both native and upstream
 from __future__ import annotations
 
 from collections.abc import MutableSequence
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -2273,7 +2273,7 @@ def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> 
             cloned.left_padding = (
                 _tile_batch_array(lp, batch_size, axis=0)
                 if isinstance(lp, mx.array)
-                else [lp[0]] * batch_size
+                else ([lp[0]] * batch_size if len(lp) > 0 else [])
             )
             if isinstance(cloned.left_padding, mx.array):
                 eval_buf.append(cloned.left_padding)
@@ -2282,12 +2282,118 @@ def _fork_cache_entry(entry: Any, batch_size: int, eval_buf: list[mx.array]) -> 
             cloned.lengths = (
                 _tile_batch_array(ln, batch_size, axis=0)
                 if isinstance(ln, mx.array)
-                else [ln[0]] * batch_size
+                else ([ln[0]] * batch_size if len(ln) > 0 else [])
             )
             if isinstance(cloned.lengths, mx.array):
                 eval_buf.append(cloned.lengths)
         return cloned
     raise TypeError(f"fork_cache does not support cache type {type(entry).__name__}.")
+
+
+def _take_batch_array(arr: mx.array, idx_arr: mx.array, *, axis: int = 0) -> mx.array:
+    return mx.contiguous(mx.take(arr, idx_arr, axis=axis))
+
+
+def _select_cache_entry_rows(
+    entry: Any,
+    indices: list[int],
+    idx_arr: mx.array,
+    eval_buf: list[mx.array],
+) -> Any:
+    if entry is None:
+        return None
+    if type(entry) is CacheList:
+        entry.caches = [
+            _select_cache_entry_rows(sub, indices, idx_arr, eval_buf)
+            for sub in entry.caches
+        ]
+        return entry
+    if type(entry) is QSAKVCache:
+        if entry.keys is not None:
+            entry.keys = _take_batch_array(entry.keys, idx_arr, axis=0)
+            eval_buf.append(entry.keys)
+        if entry.values is not None:
+            entry.values = _take_batch_array(entry.values, idx_arr, axis=0)
+            eval_buf.append(entry.values)
+        if entry.index_keys is not None:
+            entry.index_keys = _take_batch_array(entry.index_keys, idx_arr, axis=0)
+            eval_buf.append(entry.index_keys)
+        if entry.index_position_ids is not None:
+            pos_axis = 1 if entry.index_position_ids.ndim == 3 else 0
+            entry.index_position_ids = _take_batch_array(
+                entry.index_position_ids, idx_arr, axis=pos_axis
+            )
+            eval_buf.append(entry.index_position_ids)
+        if entry.index_block_keys is not None:
+            entry.index_block_keys = _take_batch_array(
+                entry.index_block_keys, idx_arr, axis=0
+            )
+            eval_buf.append(entry.index_block_keys)
+        return entry
+    if type(entry) in (BufferedRotatingKVCache, RotatingKVCache, KVCache):
+        if entry.keys is not None:
+            entry.keys = _take_batch_array(entry.keys, idx_arr, axis=0)
+            eval_buf.append(entry.keys)
+        if entry.values is not None:
+            entry.values = _take_batch_array(entry.values, idx_arr, axis=0)
+            eval_buf.append(entry.values)
+        return entry
+    if type(entry) is QuantizedKVCache:
+        if entry.keys is not None:
+            entry.keys = tree_map(
+                lambda x: _take_batch_array(x, idx_arr, axis=0), entry.keys
+            )
+            _collect_mx_arrays(entry.keys, eval_buf)
+        if entry.values is not None:
+            entry.values = tree_map(
+                lambda x: _take_batch_array(x, idx_arr, axis=0), entry.values
+            )
+            _collect_mx_arrays(entry.values, eval_buf)
+        return entry
+    if type(entry) is ArraysCache:
+        entry.cache = [
+            _take_batch_array(x, idx_arr, axis=0) if x is not None else None
+            for x in entry.cache
+        ]
+        for x in entry.cache:
+            if x is not None:
+                eval_buf.append(x)
+        if getattr(entry, "left_padding", None) is not None:
+            lp = entry.left_padding
+            if isinstance(lp, mx.array):
+                entry.left_padding = _take_batch_array(lp, idx_arr, axis=0)
+                eval_buf.append(entry.left_padding)
+            elif len(lp) > 0:
+                entry.left_padding = [lp[i] for i in indices]
+        if getattr(entry, "lengths", None) is not None:
+            ln = entry.lengths
+            if isinstance(ln, mx.array):
+                entry.lengths = _take_batch_array(ln, idx_arr, axis=0)
+                eval_buf.append(entry.lengths)
+            elif len(ln) > 0:
+                entry.lengths = [ln[i] for i in indices]
+        return entry
+    raise TypeError(
+        f"select_cache_rows does not support cache type {type(entry).__name__}."
+    )
+
+
+def select_cache_rows(
+    prompt_cache: Iterable[Any],
+    active_indices: Sequence[int],
+) -> list[Any]:
+    """Compact a batched prompt cache in-place to ``active_indices``."""
+    indices = [int(i) for i in active_indices]
+    if not indices:
+        raise ValueError("select_cache_rows requires non-empty active_indices.")
+    out = list(prompt_cache)
+    idx_arr = mx.array(indices, dtype=mx.int32)
+    for entry in out:
+        eval_buf: list[mx.array] = []
+        _select_cache_entry_rows(entry, indices, idx_arr, eval_buf)
+        if eval_buf:
+            mx.eval(*eval_buf)
+    return out
 
 
 def fork_cache(
@@ -2349,6 +2455,7 @@ __all__ = [
     "make_rotating_kv_cache",
     "min_rotating_window",
     "rollback_speculative_cache",
+    "select_cache_rows",
     "should_quantize_kv_layer",
     "start_speculative_cache",
     "uniform_cache_offset",

@@ -1516,6 +1516,7 @@ def _run_probe_suite(
     vision: bool = False,
     thinking_prefix: Optional[str] = None,
     extra_params: Optional[dict[str, Any]] = None,
+    ask_batch: Optional[Callable[..., list[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     clear_cache()
     direct = ask(
@@ -1559,21 +1560,35 @@ def _run_probe_suite(
     )
 
     creative: list[dict[str, Any]] = []
-    for idx in range(samples):
+    if ask_batch is not None and 2 <= samples <= 8 and not think_samples:
         clear_cache()
-        creative_kwargs: dict[str, Any] = {
-            "messages": [{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
-            "enable_thinking": think_samples,
-            "temperature": temperature,
-            "min_p": min_p,
-            "max_tokens": 160,
-            "seed": (seed + idx) if seed is not None else None,
-            "preserve_thinking": preserve_thinking,
-            "thinking_prefix": thinking_prefix if think_samples else None,
-        }
-        if extra_params:
-            creative_kwargs["extra_params"] = dict(extra_params)
-        creative.append(ask(**creative_kwargs))
+        creative = ask_batch(
+            messages=[{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
+            samples=samples,
+            enable_thinking=False,
+            temperature=temperature,
+            min_p=min_p,
+            max_tokens=160,
+            seed=seed,
+            preserve_thinking=preserve_thinking,
+            extra_params=extra_params,
+        )
+    else:
+        for idx in range(samples):
+            clear_cache()
+            creative_kwargs: dict[str, Any] = {
+                "messages": [{"role": "user", "content": _PROBE_CREATIVE_PROMPT}],
+                "enable_thinking": think_samples,
+                "temperature": temperature,
+                "min_p": min_p,
+                "max_tokens": 160,
+                "seed": (seed + idx) if seed is not None else None,
+                "preserve_thinking": preserve_thinking,
+                "thinking_prefix": thinking_prefix if think_samples else None,
+            }
+            if extra_params:
+                creative_kwargs["extra_params"] = dict(extra_params)
+            creative.append(ask(**creative_kwargs))
 
     vision_direct: Optional[dict[str, Any]] = None
     vision_repeat: Optional[dict[str, Any]] = None
@@ -1759,6 +1774,70 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
 
         return on_worker(_go)
 
+    def ask_batch(
+        *,
+        messages: list[dict[str, Any]],
+        samples: int,
+        enable_thinking: bool,
+        temperature: float,
+        min_p: float,
+        max_tokens: int,
+        seed: Optional[int],
+        preserve_thinking: Optional[bool],
+        extra_params: Optional[dict[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "model": args.model,
+            "messages": [{"role": "system", "content": _PROBE_SYSTEM}, *messages],
+            "enable_thinking": enable_thinking,
+            "temperature": temperature,
+            "min_p": min_p,
+            "max_tokens": max_tokens,
+        }
+        if preserve_thinking is not None:
+            payload["preserve_thinking"] = preserve_thinking
+        if extra_params:
+            payload.update(extra_params)
+        req = ChatRequest.model_validate(payload)
+        overrides: list[dict[str, Any]] = [
+            {"seed": seed + idx} if seed is not None else {} for idx in range(samples)
+        ]
+
+        def _go():
+            texts = [""] * samples
+            finishes: list[Optional[str]] = [None] * samples
+            prompt_tokens = None
+            gen_tokens: list[Optional[int]] = [None] * samples
+            cache = None
+            for chunk in provider.create_branch_completion(req, overrides):
+                bi = chunk.branch_index
+                texts[bi] += chunk.text or ""
+                if chunk.finish_reason is not None:
+                    finishes[bi] = chunk.finish_reason
+                if chunk.prompt_tokens:
+                    prompt_tokens = chunk.prompt_tokens
+                if chunk.generation_tokens:
+                    gen_tokens[bi] = chunk.generation_tokens
+                if chunk.cache is not None:
+                    cache = chunk.cache.to_wire()
+            out = []
+            for bi in range(samples):
+                reply, thinking = parse_reasoning(texts[bi], parser_factory_for(provider, req)())
+                out.append(
+                    {
+                        "reply": reply,
+                        "thinking": thinking,
+                        "raw": texts[bi],
+                        "finish_reason": finishes[bi],
+                        "prompt_tokens": prompt_tokens,
+                        "generation_tokens": gen_tokens[bi],
+                        "cache": cache,
+                    }
+                )
+            return out
+
+        return on_worker(_go)
+
     results: list[dict[str, Any]] = []
     try:
         for name, body in variants:
@@ -1778,6 +1857,11 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
                     vision=bool(args.vision),
                     thinking_prefix=args.thinking_prefix,
                     extra_params=args.params,
+                    ask_batch=(
+                        ask_batch
+                        if hasattr(provider, "create_branch_completion")
+                        else None
+                    ),
                 )
             )
     finally:
