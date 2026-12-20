@@ -1317,14 +1317,64 @@ def compute_diversity_metrics(outputs: list[str]) -> dict[str, Any]:
     }
 
 
+_PROBE_VISION_PROMPT = (
+    "Inspect this image. Reply with a single line in the exact format "
+    "SHAPE=<shape> FG=<color> BG=<color>. No preamble or extra commentary."
+)
+_PROBE_VISION_FOLLOWUP = "In three words or fewer, name the foreground shape and its color."
+
+
+def _synthetic_probe_image_b64(size: tuple[int, int] = (384, 256)) -> str:
+    """Deterministic blue background with a red circle for --vision compliance probes."""
+    import base64
+    import io
+    from PIL import Image, ImageDraw
+
+    w, h = size
+    im = Image.new("RGB", (w, h), (30, 120, 200))
+    draw = ImageDraw.Draw(im)
+    draw.ellipse((w // 4, h // 4, (3 * w) // 4, (3 * h) // 4), fill=(240, 60, 40))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def evaluate_vision_probe(reply: str) -> dict[str, Any]:
+    """Check single-turn strict-instruction image compliance (h3-style)."""
+    text = (reply or "").strip()
+    lower = text.lower()
+    single_line = bool(text) and "\n" not in text
+    has_fields = all(k in text.upper() for k in ("SHAPE=", "FG=", "BG="))
+    mentions_shape = any(w in lower for w in ("circle", "oval", "ellipse", "dot", "disc", "disk"))
+    mentions_colors = ("red" in lower) and ("blue" in lower)
+    preamble = has_assistant_preamble(text)
+    leaks = find_leaked_markers(text)
+    return {
+        "ok": bool(single_line and has_fields and mentions_shape and mentions_colors and not preamble and not leaks),
+        "single_line": single_line,
+        "has_fields": has_fields,
+        "mentions_shape": mentions_shape,
+        "mentions_colors": mentions_colors,
+        "preamble": preamble,
+        "leaked_markers": leaks,
+    }
+
+
 def _summarize_probe_variant(
     name: str,
     direct: dict[str, Any],
     turn1: dict[str, Any],
     turn2: dict[str, Any],
     samples: list[dict[str, Any]],
+    *,
+    vision: Optional[dict[str, Any]] = None,
+    vision_repeat: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     all_runs = [direct, turn1, turn2, *samples]
+    if vision is not None:
+        all_runs.append(vision)
+    if vision_repeat is not None:
+        all_runs.append(vision_repeat)
     leaks = sorted({m for r in all_runs for m in find_leaked_markers(r.get("reply") or "")})
     eos_ok = all((r.get("finish_reason") or "stop") != "length" for r in all_runs)
     off_thinking_leaked = bool((direct.get("thinking") or "").strip())
@@ -1334,7 +1384,7 @@ def _summarize_probe_variant(
     t2_prompt = t2_cache.get("prompt_tokens")
     think_chars = [len((r.get("thinking") or "").strip()) for r in (turn1, turn2)]
     diversity = compute_diversity_metrics([r.get("reply") or "" for r in samples])
-    return {
+    out: dict[str, Any] = {
         "variant": name,
         "direct_prompt_tokens": direct.get("prompt_tokens"),
         "off_clean": not off_thinking_leaked and not has_assistant_preamble(direct.get("reply") or ""),
@@ -1353,19 +1403,37 @@ def _summarize_probe_variant(
             "creative_samples": samples,
         },
     }
+    if vision is not None:
+        v_eval = evaluate_vision_probe(vision.get("reply") or "")
+        v_rep_cache = (vision_repeat or {}).get("cache") or {}
+        v_hits = v_rep_cache.get("vision_feature_hits")
+        if v_hits is None:
+            v_hits = v_rep_cache.get("vision_cached_images")
+        out["vision"] = {
+            **v_eval,
+            "repeat_vision_hits": v_hits,
+            "off_thinking_leaked": bool((vision.get("thinking") or "").strip()),
+        }
+        out["runs"]["vision_direct"] = vision
+        if vision_repeat is not None:
+            out["runs"]["vision_repeat"] = vision_repeat
+    return out
 
 
 def _format_probe_table(results: list[dict[str, Any]]) -> str:
+    has_vision = any("vision" in r for r in results)
     header = (
         f"{'Variant':<26} {'PTok':>5} {'OffOK':>5} {'Leaks':>5} {'EOS':>4} "
         f"{'T2Cache':<9} {'Open':>5} {'Dist2':>6} {'Dist3':>6} {'Pre':>3} {'ThkCh':>6}"
     )
+    if has_vision:
+        header += f" {'VisOK':>5} {'VHit':>4}"
     lines = [header, "-" * len(header)]
     for r in results:
         div = r["diversity"]
         ptok = "-" if r["direct_prompt_tokens"] is None else str(r["direct_prompt_tokens"])
         open_str = f"{div['unique_openings']}/{div['n_samples']}"
-        lines.append(
+        row = (
             f"{r['variant']:<26} {ptok:>5} "
             f"{('yes' if r['off_clean'] else 'NO'):>5} "
             f"{len(r['leaked_markers']):>5} "
@@ -1377,6 +1445,11 @@ def _format_probe_table(results: list[dict[str, Any]]) -> str:
             f"{div['preamble_hits']:>3} "
             f"{r['avg_think_chars']:>6.0f}"
         )
+        if has_vision:
+            v = r.get("vision") or {}
+            vh = v.get("repeat_vision_hits")
+            row += f" {('yes' if v.get('ok') else 'NO'):>5} {('-' if vh is None else str(vh)):>4}"
+        lines.append(row)
     return "\n".join(lines)
 
 
@@ -1440,6 +1513,8 @@ def _run_probe_suite(
     seed: Optional[int],
     think_samples: bool,
     preserve_thinking: Optional[bool],
+    vision: bool = False,
+    thinking_prefix: Optional[str] = None,
 ) -> dict[str, Any]:
     clear_cache()
     direct = ask(
@@ -1450,6 +1525,7 @@ def _run_probe_suite(
         max_tokens=64,
         seed=seed,
         preserve_thinking=preserve_thinking,
+        thinking_prefix=None,
     )
 
     clear_cache()
@@ -1461,6 +1537,7 @@ def _run_probe_suite(
         max_tokens=200,
         seed=seed,
         preserve_thinking=preserve_thinking,
+        thinking_prefix=thinking_prefix,
     )
     asst_msg: dict[str, Any] = {"role": "assistant", "content": turn1.get("reply") or ""}
     if turn1.get("thinking"):
@@ -1477,6 +1554,7 @@ def _run_probe_suite(
         max_tokens=200,
         seed=seed,
         preserve_thinking=preserve_thinking,
+        thinking_prefix=thinking_prefix,
     )
 
     creative: list[dict[str, Any]] = []
@@ -1491,9 +1569,61 @@ def _run_probe_suite(
                 max_tokens=160,
                 seed=(seed + idx) if seed is not None else None,
                 preserve_thinking=preserve_thinking,
+                thinking_prefix=thinking_prefix if think_samples else None,
             )
         )
-    return _summarize_probe_variant(variant_name, direct, turn1, turn2, creative)
+
+    vision_direct: Optional[dict[str, Any]] = None
+    vision_repeat: Optional[dict[str, Any]] = None
+    if vision:
+        img_b64 = _synthetic_probe_image_b64()
+        clear_cache()
+        vision_direct = ask(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_b64", "media_type": "image/png", "data": img_b64},
+                        {"type": "text", "text": _PROBE_VISION_PROMPT},
+                    ],
+                }
+            ],
+            enable_thinking=False,
+            temperature=0.0,
+            min_p=0.0,
+            max_tokens=64,
+            seed=seed,
+            preserve_thinking=preserve_thinking,
+            thinking_prefix=None,
+        )
+        vision_repeat = ask(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_b64", "media_type": "image/png", "data": img_b64},
+                        {"type": "text", "text": _PROBE_VISION_FOLLOWUP},
+                    ],
+                }
+            ],
+            enable_thinking=False,
+            temperature=0.0,
+            min_p=0.0,
+            max_tokens=48,
+            seed=seed,
+            preserve_thinking=preserve_thinking,
+            thinking_prefix=None,
+        )
+
+    return _summarize_probe_variant(
+        variant_name,
+        direct,
+        turn1,
+        turn2,
+        creative,
+        vision=vision_direct,
+        vision_repeat=vision_repeat,
+    )
 
 
 def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -1563,10 +1693,25 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
         max_tokens: int,
         seed: Optional[int],
         preserve_thinking: Optional[bool],
+        thinking_prefix: Optional[str] = None,
     ) -> dict[str, Any]:
+        inproc_msgs: list[dict[str, Any]] = [{"role": "system", "content": _PROBE_SYSTEM}]
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, list):
+                parts = []
+                for p in content:
+                    if p.get("type") == "image_b64":
+                        mt = p.get("media_type") or "image/png"
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{p['data']}"}})
+                    else:
+                        parts.append(p)
+                inproc_msgs.append({**m, "content": parts})
+            else:
+                inproc_msgs.append(m)
         payload: dict[str, Any] = {
             "model": args.model,
-            "messages": [{"role": "system", "content": _PROBE_SYSTEM}, *messages],
+            "messages": inproc_msgs,
             "enable_thinking": enable_thinking,
             "temperature": temperature,
             "min_p": min_p,
@@ -1576,6 +1721,8 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
             payload["seed"] = seed
         if preserve_thinking is not None:
             payload["preserve_thinking"] = preserve_thinking
+        if thinking_prefix and enable_thinking:
+            payload["thinking_prefix"] = thinking_prefix
         req = ChatRequest.model_validate(payload)
 
         def _go():
@@ -1623,6 +1770,8 @@ def _probe_inproc(args: argparse.Namespace) -> list[dict[str, Any]]:
                     seed=args.seed,
                     think_samples=args.think_samples,
                     preserve_thinking=args.preserve_thinking,
+                    vision=bool(args.vision),
+                    thinking_prefix=args.thinking_prefix,
                 )
             )
     finally:
@@ -1707,6 +1856,7 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
         max_tokens: int,
         seed: Optional[int],
         preserve_thinking: Optional[bool],
+        thinking_prefix: Optional[str] = None,
     ) -> dict[str, Any]:
         wire_msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -1716,8 +1866,26 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
                     {"type": "text", "text": m.get("content") or ""},
                 ]
                 wire_msgs.append({"role": "assistant", "content": blocks})
+            elif isinstance(m.get("content"), list):
+                blocks = []
+                for p in m["content"]:
+                    if p.get("type") == "image_b64":
+                        blocks.append({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": p.get("media_type") or "image/png",
+                                "data": p["data"],
+                            },
+                        })
+                    else:
+                        blocks.append(p)
+                wire_msgs.append({"role": m["role"], "content": blocks})
             else:
                 wire_msgs.append({"role": m["role"], "content": m.get("content") or ""})
+        thinking_obj: dict[str, Any] = {"type": "enabled"} if enable_thinking else {"type": "disabled"}
+        if thinking_prefix and enable_thinking:
+            thinking_obj["prefix"] = thinking_prefix
         payload: dict[str, Any] = {
             "model": args.model,
             "system": _PROBE_SYSTEM,
@@ -1726,7 +1894,7 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
             "max_tokens": max_tokens,
             "temperature": temperature,
             "min_p": min_p,
-            "thinking": {"type": "enabled"} if enable_thinking else {"type": "disabled"},
+            "thinking": thinking_obj,
         }
         if seed is not None:
             payload["seed"] = seed
@@ -1770,6 +1938,8 @@ def _probe_http(args: argparse.Namespace) -> list[dict[str, Any]]:
                     seed=args.seed,
                     think_samples=args.think_samples,
                     preserve_thinking=args.preserve_thinking,
+                    vision=bool(args.vision),
+                    thinking_prefix=args.thinking_prefix,
                 )
             )
     finally:
@@ -1837,6 +2007,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         choices=("true", "false"),
         default=None,
         help="Explicitly override preserve_thinking on probe requests",
+    )
+    p_probe.add_argument(
+        "--vision",
+        action="store_true",
+        help="Run single-turn [image, strict instruction] compliance + repeat ViT reuse probe",
+    )
+    p_probe.add_argument(
+        "--thinking-prefix",
+        default=None,
+        help="Optional thinking.prefix text injected on thinking-enabled probe turns",
     )
     p_probe.add_argument("--out", help="Write full JSON transcripts and metrics to this path")
     args = parser.parse_args(argv)

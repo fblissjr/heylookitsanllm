@@ -142,7 +142,6 @@ class DecodingReport:
 
     layer_contrast: Optional[float] = None
     layer_contrast_ref_layer: Optional[int] = None
-    loop_contrast: Optional[float] = None
     draft_blocked: Optional[str] = None
     thinking_loop_guard: Optional[str] = None
     thinking_loop_broken_at: Optional[int] = None
@@ -153,7 +152,6 @@ class DecodingReport:
             v is not None
             for v in (
                 self.layer_contrast,
-                self.loop_contrast,
                 self.draft_blocked,
                 self.thinking_loop_guard,
                 self.thinking_loop_broken_at,
@@ -166,8 +164,6 @@ class DecodingReport:
             out["layer_contrast"] = self.layer_contrast
         if self.layer_contrast_ref_layer is not None:
             out["layer_contrast_ref_layer"] = self.layer_contrast_ref_layer
-        if self.loop_contrast is not None:
-            out["loop_contrast"] = self.loop_contrast
         if self.draft_blocked is not None:
             out["draft_blocked"] = self.draft_blocked
         if self.thinking_loop_guard is not None:

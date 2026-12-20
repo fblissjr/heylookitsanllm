@@ -535,7 +535,6 @@ def generate_b1(
     draft=None,
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
-    loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     template_info: Any = None,
     thinking_enabled: Optional[bool] = None,
@@ -545,7 +544,7 @@ def generate_b1(
 ) -> Generator[GenerationChunk, None, None]:
     """Single-row MLX generation path using zero-copy CoW prefix reuse."""
     from . import layer_cd as _layer_cd
-    from . import loop_cd as _loop_cd
+    from . import thinking_phase as _thinking_phase
     from . import vlm_engine as _ve
     from .generation_core import generated_only
 
@@ -560,11 +559,8 @@ def generate_b1(
 
     lm = model.language_model
     phase_session: Any = None
-    decode_lm = _loop_cd.wrap_language_model(
-        lm, strength=loop_contrast, processor=processor
-    )
     decode_lm = _layer_cd.wrap_language_model(
-        decode_lm,
+        lm,
         strength=layer_contrast,
         processor=processor,
         in_thinking_fn=lambda: bool(
@@ -595,7 +591,6 @@ def generate_b1(
             draft_kind=draft[1],
             prompt_tokens=n,
             draft_max_context=draft_max_context,
-            loop_contrast=loop_contrast,
             layer_contrast=layer_contrast,
             b1_dflash_penalties=True,
             pipeline_parallel=bool(
@@ -683,10 +678,10 @@ def generate_b1(
     )
     if layer_contrast is not None and float(layer_contrast) > 0.0:
         if usable_phase_criteria is not None:
-            phase_session = _layer_cd.make_phase_session(usable_phase_criteria)
+            phase_session = _thinking_phase.make_phase_session(usable_phase_criteria)
         elif template_info is not None:
             tok = getattr(processor, "tokenizer", processor)
-            phase_session = _layer_cd.make_phase_session_from_template(
+            phase_session = _thinking_phase.make_phase_session_from_template(
                 template_info,
                 tok,
                 thinking_enabled=bool(thinking_enabled or resumes_thinking),
@@ -697,7 +692,6 @@ def generate_b1(
     decoding_rep = _ve.build_decoding_report(
         model=model,
         layer_contrast=layer_contrast,
-        loop_contrast=loop_contrast,
         draft_blocked=draft_blocked,
         thinking_loop_guard=getattr(thinking_budget, "loop_guard", None),
     )

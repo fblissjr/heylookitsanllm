@@ -715,14 +715,14 @@ def _spec_in_force(provider: Any) -> Fact:
         )
         if kind in ("mtp", "dflash"):
             skipped_note = (
-                "structured output, logit bias, loop_contrast/layer_contrast > 0 or prompts "
+                "structured output, logit bias, layer_contrast > 0 or prompts "
                 "past draft_max_context run without it (penalties and thinking "
                 "budgets draft)"
             )
         else:
             skipped_note = (
                 "a request with a penalty, logit bias, structured output, "
-                "loop_contrast/layer_contrast > 0 or a prompt past draft_max_context runs "
+                "layer_contrast > 0 or a prompt past draft_max_context runs "
                 "without it"
             )
         return Fact(value=True, provenance="observed", source=f"{where} loaded; {skipped_note}")

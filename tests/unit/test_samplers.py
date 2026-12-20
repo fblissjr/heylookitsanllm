@@ -398,14 +398,14 @@ class TestResolveEffectiveSamplingTrace:
             "messages": [{"role": "user", "content": "hi"}],
             "temperature": 0.42,
             "max_tokens": 32,
-            "loop_contrast": 0.0,
+            "layer_contrast": 0.0,
         })
         payload, report = p._build_payload_with_sampling(req)
         assert payload["temperature"] == 0.42
         assert report.values["temperature"] == 0.42
         assert report.sources["temperature"] == "request"
-        assert "loop_contrast" not in report.values
-        assert "loop_contrast" not in report.sources
+        assert "layer_contrast" not in report.values
+        assert "layer_contrast" not in report.sources
 
     def test_pass1_short_enum_drop_reasons_and_provider_receipt_truthfulness(self):
         from types import SimpleNamespace

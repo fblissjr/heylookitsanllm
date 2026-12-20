@@ -28,13 +28,6 @@ export const FORK_LENSES = Object.freeze([
     params: Object.freeze({ layer_contrast: 0.75 }),
   }),
   Object.freeze({
-    id: 'loop',
-    label: 'Loop CD',
-    description: 'Adaptive loop contrastive decoding',
-    capability: 'loop_contrast',
-    params: Object.freeze({ loop_contrast: 0.6 }),
-  }),
-  Object.freeze({
     id: 'sharp',
     label: 'Sharp',
     description: 'Tighter, focused continuation',
@@ -77,9 +70,6 @@ export function resolveArmOverride(
   if (spec.layer_contrast !== undefined && spec.layer_contrast !== '' && spec.layer_contrast !== null) {
     params.layer_contrast = Number(spec.layer_contrast);
   }
-  if (spec.loop_contrast !== undefined && spec.loop_contrast !== '' && spec.loop_contrast !== null) {
-    params.loop_contrast = Number(spec.loop_contrast);
-  }
 
   const labelParts = [];
   if (spec.model && spec.model !== defaultModelId) {
@@ -95,9 +85,6 @@ export function resolveArmOverride(
   }
   if (spec.layer_contrast !== undefined && spec.layer_contrast !== '' && spec.layer_contrast !== null) {
     labelParts.push(`DoLa ${spec.layer_contrast}`);
-  }
-  if (spec.loop_contrast !== undefined && spec.loop_contrast !== '' && spec.loop_contrast !== null) {
-    labelParts.push(`loop ${spec.loop_contrast}`);
   }
 
   const resolvedPrompt = resolvedPreset
@@ -301,7 +288,7 @@ export function sanitizeParamsForModel(rawParams = {}, modelRow = null, { forceN
     out[key] = clamp(parsed, lo, hi);
   }
 
-  for (const contrastKey of ['layer_contrast', 'loop_contrast']) {
+  for (const contrastKey of ['layer_contrast']) {
     const raw = src[contrastKey];
     if (raw === null || raw === undefined || raw === '') continue;
     const meta = PARAM_META[contrastKey];

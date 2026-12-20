@@ -311,11 +311,8 @@ def infer_model_capabilities(model_config, serves_vision: bool | None = None) ->
         raw_mp = getattr(config, "model_path", None) or config_dict(config).get("model_path")
         if raw_mp:
             mp = str(raw_mp)
-            from heylook_llm.providers.common.loop_cd import checkpoint_supports_loop_contrast
             from heylook_llm.providers.common.layer_cd import checkpoint_supports_layer_contrast
-            if checkpoint_supports_loop_contrast(mp):
-                capabilities.append("loop_contrast")
-            elif checkpoint_supports_layer_contrast(mp):
+            if checkpoint_supports_layer_contrast(mp):
                 capabilities.append("layer_contrast")
 
     # GGUF via llama-server subprocess. Thinking and depth come from the

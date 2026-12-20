@@ -660,17 +660,6 @@ class TestPayload:
                 payload["min_p"], payload["repeat_penalty"]) == (0.3, 0.8, 12, 0.05, 1.1)
         assert p._build_payload(req(temperature=0.9))["temperature"] == 0.9
 
-    def test_loop_contrast_refused_on_gguf(self):
-        """GGUF (llama-server) cannot run MLX loop contrast: non-zero raises 400, 0 passes."""
-        from heylook_llm.providers.base import InvalidGenerationRequest
-
-        p = make_provider()
-        with pytest.raises(InvalidGenerationRequest, match="loop_contrast"):
-            p._build_payload(req(loop_contrast=0.5))
-        # Explicit 0 (off) is accepted without error.
-        payload = p._build_payload(req(loop_contrast=0.0))
-        assert "loop_contrast" not in payload
-
     def test_layer_contrast_refused_on_gguf(self):
         """GGUF (llama-server) cannot run MLX layer contrast: non-zero raises 400, 0 passes."""
         from heylook_llm.providers.base import InvalidGenerationRequest

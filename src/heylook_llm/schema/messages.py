@@ -37,13 +37,33 @@ class Message(BaseModel):
 
 
 class ThinkingConfig(BaseModel):
-    """Anthropic's ``thinking`` object, with two heylook relaxations: both
-    fields are optional. An absent ``type`` keeps the model's own thinking
-    default (as an absent bool does), so a budget can be set without also
-    deciding the switch; an absent ``budget_tokens`` inherits any model
-    default (else uncapped), and ``budget_tokens: 0`` explicitly uncaps."""
+    """Anthropic's ``thinking`` object, with heylook extensions: all fields are
+    optional. An absent ``type`` keeps the model's own thinking default (or
+    implicitly enables thinking when ``prefix`` is provided); an absent
+    ``budget_tokens`` inherits any model default (else uncapped), and
+    ``budget_tokens: 0`` explicitly uncaps; ``prefix`` pre-injects text inside
+    the opening thinking/thought block so generation begins mid-thought."""
     type: Optional[Literal["enabled", "disabled"]] = None
     budget_tokens: Optional[int] = Field(default=None, ge=0)
+    prefix: Optional[str] = Field(
+        default=None,
+        max_length=4096,
+        description=(
+            "Optional text pre-injected inside the model's opening thinking/"
+            "thought block so generation starts mid-thought (e.g. steering "
+            "concise formatting or suppressing safety/meta preamble). "
+            "Incompatible with `type='disabled'` or trailing assistant "
+            "continuations."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_prefix(self):
+        if self.prefix is not None and not self.prefix.strip():
+            self.prefix = None
+        if self.prefix is not None and self.type == "disabled":
+            raise ValueError("`thinking.prefix` cannot be combined with `thinking.type='disabled'`")
+        return self
 
 
 class ToolDefinition(BaseModel):
@@ -114,13 +134,6 @@ class MessageCreateRequest(BaseModel):
     repetition_penalty: Optional[float] = Field(default=None, ge=0.1, le=2.0)
     repetition_context_size: Optional[int] = Field(default=None, ge=1)
     presence_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    loop_contrast: Optional[float] = Field(
-        default=None, ge=0.0, le=2.0,
-        description="Loop Contrastive Decoding strength (0 = off) for looped-transformer MLX "
-                    "models carrying the `loop_contrast` capability. Contrasts the final loop "
-                    "pass against the prior pass; disables speculative drafting while active. "
-                    "A non-zero value on an unsupported model returns 400.",
-    )
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
@@ -307,6 +320,12 @@ def _reject_retired_fields_payload(data: Any) -> Any:
             "(temperature, min_p, presence_penalty), `layer_contrast`, or "
             "`thinking.budget_tokens` instead. TTS `prosody` steering on "
             "/v1/audio/speech is unaffected."
+        )
+    if "loop_contrast" in data:
+        raise ValueError(
+            "`loop_contrast` (LoopCD for looped transformers) was retired in "
+            "v2.0.551 because no native MLX model family uses looped passes: "
+            "use `layer_contrast` (DoLa) on supported MLX models instead."
         )
     if "response_format" in data:
         raise ValueError(

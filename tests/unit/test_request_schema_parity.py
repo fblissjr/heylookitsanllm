@@ -43,6 +43,7 @@ WIRE_ALIASES = {"enable_thinking": "thinking", "thinking_budget_tokens": "thinki
 INTERNAL_ONLY = {
     "enable_thinking": "spelled `thinking` on Messages (see WIRE_ALIASES)",
     "thinking_budget_tokens": "`thinking.budget_tokens` on Messages (see WIRE_ALIASES)",
+    "thinking_prefix": "`thinking.prefix` on Messages (and /v1/cache/warm)",
     "continue_final_message": (
         "explicit override of the continuation CONVENTION. Messages can still "
         "continue -- ChatRequest.is_continuation() falls back to 'final message "
@@ -181,7 +182,7 @@ class TestRequestSchemaParity:
             "temperature", "top_p", "top_k", "min_p", "max_tokens",
             "repetition_penalty", "repetition_context_size", "presence_penalty",
             "enable_thinking", "preserve_thinking", "reasoning_effort", "thinking_budget_tokens",
-            "thinking_loop_guard", "loop_contrast", "layer_contrast",
+            "thinking_loop_guard", "layer_contrast",
         }
         assert set(EFFECTIVE_SAMPLER_KEYS) == expected_effective
         assert set(REQUEST_SAMPLER_FIELDS) == expected_effective | {"seed"}

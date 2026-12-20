@@ -459,6 +459,18 @@ async def _warm_cache(
             status_code=400,
             detail="`open_final_user_turn=true` requires `messages` to end with a `user` message.",
         )
+    warm_prefix = getattr(warm_request.thinking, "prefix", None)
+    if warm_prefix:
+        if warm_request.open_final_user_turn:
+            raise HTTPException(
+                status_code=400,
+                detail="`thinking.prefix` cannot be combined with `open_final_user_turn=true`.",
+            )
+        if not warm_request.messages or warm_request.messages[-1].role != "user":
+            raise HTTPException(
+                status_code=400,
+                detail="`thinking.prefix` on /v1/cache/warm requires `messages` to end with a `user` message.",
+            )
 
     try:
         chat_request = warm_to_chat_request(warm_request)

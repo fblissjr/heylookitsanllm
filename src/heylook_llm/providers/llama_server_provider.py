@@ -2083,14 +2083,6 @@ class LlamaServerProvider(BaseProvider):
             thinking_budget_capable=self.thinking_capable)
         merged = trace.values
 
-        loop_contrast = merged.get("loop_contrast")
-        if loop_contrast is not None and float(loop_contrast) > 0.0:
-            raise InvalidGenerationRequest(
-                f"Model '{self.model_id}' is served by gguf (llama-server), which "
-                "does not support loop_contrast decoding. Omit loop_contrast or "
-                "set it to 0."
-            )
-
         layer_contrast = merged.get("layer_contrast")
         if layer_contrast is not None and float(layer_contrast) > 0.0:
             raise InvalidGenerationRequest(
@@ -2149,9 +2141,38 @@ class LlamaServerProvider(BaseProvider):
                 "trailing messages is currently supported on MLX models only."
             )
 
+        thinking_prefix = (
+            request.thinking_prefix
+            if isinstance(request.thinking_prefix, str) and request.thinking_prefix.strip()
+            else None
+        )
+        if thinking_prefix is not None:
+            if request.enable_thinking is False:
+                raise InvalidGenerationRequest(
+                    "`thinking.prefix` cannot be combined with `thinking: false` / `thinking.type='disabled'`."
+                )
+            if request.is_continuation():
+                raise InvalidGenerationRequest(
+                    "`thinking.prefix` cannot be combined with a trailing assistant continuation."
+                )
+            has_thinking_ctrl = self.thinking_capable or bool((self.thinking_controls or {}).get("depth"))
+            if not has_thinking_ctrl:
+                raise InvalidGenerationRequest(
+                    f"Model '{self.model_id}' does not support `thinking.prefix` "
+                    "(model is not thinking-capable)."
+                )
+
+        wire_messages = [self._wire_message(m) for m in request.messages]
+        if thinking_prefix is not None:
+            wire_messages.append({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": thinking_prefix,
+            })
+
         payload = {
             "model": self.model_id,
-            "messages": [self._wire_message(m) for m in request.messages],
+            "messages": wire_messages,
             "stream": True,
             "stream_options": {"include_usage": True},
             # Prefill progress frames (`prompt_progress` on the stream), the
@@ -2173,10 +2194,12 @@ class LlamaServerProvider(BaseProvider):
                 payload[dst] = value
         template_kwargs: dict = {}
         enable_thinking = merged.get("enable_thinking")
+        if thinking_prefix is not None:
+            enable_thinking = True
         if enable_thinking is not None:
             # must be a JSON bool -- llama-server rejects string values
             template_kwargs["enable_thinking"] = bool(enable_thinking)
-        if bool(enable_thinking) or request.resumes_thinking():
+        if bool(enable_thinking) or request.starts_with_thinking_injection():
             payload["reasoning_control"] = True
         # Sent whenever set, NOT gated on enable_thinking. The gate this
         # replaces assumed every template reads reasoning_effort inside a
@@ -2234,7 +2257,7 @@ class LlamaServerProvider(BaseProvider):
             budget_inactive_reason = None
             if not self.thinking_capable:
                 budget_inactive_reason = "unsupported_capability"
-            elif not bool(enable_thinking) and not request.resumes_thinking():
+            elif not bool(enable_thinking) and not request.starts_with_thinking_injection():
                 budget_inactive_reason = "thinking_disabled"
             if budget_inactive_reason is not None:
                 payload.pop("reasoning_budget_tokens", None)

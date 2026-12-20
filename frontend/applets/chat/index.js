@@ -932,7 +932,6 @@ function currentDecodingSummary(ctx) {
     caps: currentCaps(ctx),
     params: {
       layer_contrast: s.settingsBag.get('layer_contrast'),
-      loop_contrast: s.settingsBag.get('loop_contrast'),
     },
     adminRow: id ? s.adminRows?.get(id) ?? null : null,
     thinkingActive: effectiveThinking(ctx),

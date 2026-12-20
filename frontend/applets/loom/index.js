@@ -2035,7 +2035,6 @@ function renderArmPopovers(ctx) {
         ov.presetId = '';
         delete ov.temperature;
         delete ov.layer_contrast;
-        delete ov.loop_contrast;
         renderArmPopovers(ctx);
         syncPillLabel();
       });
@@ -2109,26 +2108,6 @@ function renderArmPopovers(ctx) {
       fieldRows.push(createEl('div', { class: 'loom-lens-row' }, [
         createEl('label', {}, ['DoLa contrast']),
         dolaInput,
-      ]));
-    }
-
-    if (caps.has('loop_contrast')) {
-      const loopInput = createEl('input', {
-        class: 'input',
-        type: 'number',
-        step: '0.1',
-        min: '0',
-        max: '2',
-        placeholder: '0.0 – 2.0',
-        value: ov.loop_contrast ?? '',
-      });
-      loopInput.addEventListener('input', () => {
-        ov.loop_contrast = loopInput.value;
-        syncPillLabel();
-      });
-      fieldRows.push(createEl('div', { class: 'loom-lens-row' }, [
-        createEl('label', {}, ['Loop contrast']),
-        loopInput,
       ]));
     }
 

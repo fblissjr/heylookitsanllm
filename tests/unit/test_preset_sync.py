@@ -168,7 +168,7 @@ class TestPresetSyncCLI:
         assert "app_alpha" in out.getvalue()
         assert "app_beta" in out.getvalue()
 
-        # Seed remote store with app_alpha carrying MLX-only loop_contrast/layer_contrast params
+        # Seed remote store with app_alpha carrying MLX-only layer_contrast params
         # plus an orphan app_stale preset.
         store = _SpyPresetStore(
             initial=[
@@ -176,7 +176,7 @@ class TestPresetSyncCLI:
                     "id": "id-alpha",
                     "name": "app_alpha",
                     "system_prompt": "Old alpha prompt.",
-                    "params": {"temperature": 0.7, "loop_contrast": 0.4, "layer_contrast": 0.75},
+                    "params": {"temperature": 0.7, "layer_contrast": 0.75},
                 },
                 {
                     "id": "id-stale",
@@ -211,7 +211,7 @@ class TestPresetSyncCLI:
         assert store.by_name()["app_alpha"]["system_prompt"] == "Old alpha prompt."
 
         # 3. --apply --overwrite with --insert-md + --insert-after updates ONLY system_prompt
-        # and preserves remote loop_contrast / layer_contrast / temperature untouched!
+        # and preserves remote layer_contrast / temperature untouched!
         out = io.StringIO()
         rc = cli.main(
             [
@@ -238,7 +238,7 @@ class TestPresetSyncCLI:
         assert len(store.prompt_only_updates) == 1
         updated_alpha = store.by_name()["app_alpha"]
         assert updated_alpha["system_prompt"] == "You are Alpha.\n\n## Rules\nBe brief.\n\nSpeak warmly and naturally."
-        assert updated_alpha["params"] == {"temperature": 0.7, "loop_contrast": 0.4, "layer_contrast": 0.75}
+        assert updated_alpha["params"] == {"temperature": 0.7, "layer_contrast": 0.75}
         assert store.warmed == [("id-alpha", "Qwen4-35B")]
 
         # 4. Subsequent --check with the same flags is unchanged -> exit 0!
@@ -350,7 +350,7 @@ class TestPresetSyncCLI:
     def test_sqlite_store_prompt_only_overwrite_preserves_params_e2e(self, tmp_path: Path):
         db_path = tmp_path / "presets.db"
         p1 = tmp_path / "hello.md"
-        p1.write_text("---\nname: Hello\nparams:\n  temperature: 0.65\n  loop_contrast: 0.3\n---\n\nV1 prompt.\n", encoding="utf-8")
+        p1.write_text("---\nname: Hello\nparams:\n  temperature: 0.65\n  layer_contrast: 0.3\n---\n\nV1 prompt.\n", encoding="utf-8")
 
         # Initial insert creates preset with params
         rc = cli.main(
@@ -376,7 +376,7 @@ class TestPresetSyncCLI:
         rows = sql_store.list_presets()
         assert len(rows) == 1
         assert rows[0]["system_prompt"] == "V2 prompt."
-        assert rows[0]["params"] == {"temperature": 0.65, "loop_contrast": 0.3}
+        assert rows[0]["params"] == {"temperature": 0.65, "layer_contrast": 0.3}
 
     def test_load_sync_entries_rejects_unknown_only_and_duplicate_targets(self, tmp_path: Path):
         (tmp_path / "a.md").write_text("Prompt A", encoding="utf-8")

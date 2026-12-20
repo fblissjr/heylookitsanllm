@@ -131,30 +131,33 @@ class TestLayerContrastDetection:
         )
         assert _resolve_default_ref_layer(gemma4_plain, 30) == 21
 
-    def test_checkpoint_supports_known_non_looped_families(self, tmp_path):
+    def test_checkpoint_supports_known_native_families(self, tmp_path):
         for name, cfg in (
             ("qwen4", _qwen4_config(40)),
             ("gemma4", _gemma4_config(30)),
             ("qwen3_5", {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 24}}),
-            ("llama", {"model_type": "llama", "num_hidden_layers": 32}),
-            ("deepseek_v4", {"model_type": "deepseek_v4", "num_hidden_layers": 61}),
+            ("muse_glimmer", {"model_type": "muse_glimmer", "text_config": {"model_type": "muse_glimmer_text", "num_hidden_layers": 40}}),
         ):
             d = tmp_path / name
             d.mkdir()
             assert checkpoint_supports_layer_contrast(_write_config(d, cfg)) is True, name
 
-    def test_checkpoint_rejects_looped_tiny_unknown_or_missing(self, tmp_path):
+    def test_checkpoint_rejects_unsupported_tiny_unknown_or_missing(self, tmp_path):
         d1 = tmp_path / "inkling"
         d1.mkdir()
         assert checkpoint_supports_layer_contrast(_write_config(d1, _inkling_loop_config(3))) is False
 
         d2 = tmp_path / "tiny"
         d2.mkdir()
-        assert checkpoint_supports_layer_contrast(_write_config(d2, {"model_type": "llama", "num_hidden_layers": 2})) is False
+        assert checkpoint_supports_layer_contrast(_write_config(d2, {"model_type": "gemma4", "num_hidden_layers": 2})) is False
 
         d3 = tmp_path / "unknown"
         d3.mkdir()
         assert checkpoint_supports_layer_contrast(_write_config(d3, {"model_type": "mystery_arch", "num_hidden_layers": 32})) is False
+
+        d4 = tmp_path / "mistral5"
+        d4.mkdir()
+        assert checkpoint_supports_layer_contrast(_write_config(d4, {"model_type": "mistral5", "num_hidden_layers": 32})) is False
 
         assert checkpoint_supports_layer_contrast(str(tmp_path / "missing")) is False
         assert checkpoint_supports_layer_contrast(None) is False
@@ -173,24 +176,6 @@ class TestLayerContrastDetection:
         assert model_supports_layer_contrast(SimpleNamespace(language_model=_FakeLM(has_lm_head=False, tied=False))) is False
         assert model_supports_layer_contrast(None) is False
 
-        # Rejects looped model (mutually exclusive with loop_contrast)
-        looped = SimpleNamespace(
-            language_model=SimpleNamespace(
-                config=SimpleNamespace(num_hidden_layers=24),
-                model=SimpleNamespace(
-                    loop=SimpleNamespace(core_start=6, core_end=18, num_passes=3),
-                    embed=lambda x: x,
-                    layers=[object()] * 24,
-                    layer_indices=tuple(range(24)),
-                    message_queries=object(),
-                    final_input=lambda b, x: x,
-                    norm=lambda x: x,
-                ),
-                _logits_from_norm=lambda h: h,
-            )
-        )
-        assert model_supports_layer_contrast(looped) is False
-
 
 @pytest.mark.unit
 class TestLayerContrastCapabilitiesAndGuards:
@@ -203,22 +188,76 @@ class TestLayerContrastCapabilitiesAndGuards:
         )
         caps_qwen = infer_model_capabilities(mc_qwen, serves_vision=False)
         assert "layer_contrast" in caps_qwen
-        assert "loop_contrast" not in caps_qwen
-
-        d_ink = tmp_path / "inkling"
-        d_ink.mkdir()
-        _write_config(d_ink, _inkling_loop_config(3))
-        mc_ink = ModelConfig(
-            id="inkling", provider="mlx", config=MLXModelConfig(model_path=str(d_ink))
-        )
-        caps_ink = infer_model_capabilities(mc_ink, serves_vision=False)
-        assert "loop_contrast" in caps_ink
-        assert "layer_contrast" not in caps_ink
 
         gguf_mc = ModelConfig(
             id="qwen4-gguf", provider="gguf", config=GGUFModelConfig(model_path=str(tmp_path / "m.gguf"))
         )
         assert "layer_contrast" not in infer_model_capabilities(gguf_mc)
+
+    def test_retired_loop_contrast_is_rejected_with_422(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="loop_contrast"):
+            MessageCreateRequest(
+                model="qwen4",
+                max_tokens=32,
+                messages=[{"role": "user", "content": "hi"}],
+                loop_contrast=0.5,
+            )
+
+    def test_thinking_phase_clone_and_reply_mask_for_draft(self):
+        from heylook_llm.providers.common.thinking_phase import ThinkingPhaseSession
+
+        sess = ThinkingPhaseSession(
+            enabled=True,
+            starts_inside_thinking=True,
+            think_open_id=10,
+            think_close_id=11,
+        )
+        # Draft crosses think_close_id (11) at index 1:
+        # row 0 (before draft[0]=5): in_thinking=True -> False
+        # row 1 (after draft[0]=5): in_thinking=True -> False
+        # row 2 (after draft[1]=11): in_thinking=False -> True
+        # row 3 (after draft[2]=7): in_thinking=False -> True
+        mask = sess.reply_mask_for_draft([5, 11, 7])
+        assert mask == [False, False, True, True]
+        # Original session must remain untouched
+        assert sess.in_thinking is True
+
+        cloned = sess.clone()
+        cloned.observe_token(11)
+        assert cloned.in_thinking is False
+        assert sess.in_thinking is True
+
+    def test_project_captured_hidden_prefers_logits_from_hidden_for_muse_output_multiplier(self):
+        from heylook_llm.providers.common.layer_cd import _project_captured_hidden
+
+        class FakeArray:
+            ndim = 3
+
+            def __init__(self, val):
+                self.val = val
+
+            def __getitem__(self, _idx):
+                return self
+
+        calls = []
+
+        class MuseLikeLM:
+            output_multiplier = 0.196116
+            final_logit_softcapping = 30.0
+            model = SimpleNamespace(norm=lambda h: FakeArray(h.val * 2.0))
+
+            def lm_head(self, _h):
+                raise AssertionError("should prefer logits_from_hidden over raw lm_head")
+
+            def logits_from_hidden(self, h):
+                calls.append(h.val)
+                return FakeArray(h.val * self.output_multiplier)
+
+        out = _project_captured_hidden(None, MuseLikeLM(), FakeArray(5.0))
+        assert calls == [10.0]
+        assert abs(out.val - (10.0 * 0.196116)) < 1e-6
 
     def test_drafting_blocker_disables_drafting_when_layer_contrast_active(self):
         from heylook_llm.providers.common.vlm_engine import (
@@ -231,7 +270,6 @@ class TestLayerContrastCapabilitiesAndGuards:
         assert drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.0) is None
         info = drafting_blocker_info([], draft_kind="mtp", layer_contrast=0.75)
         assert info is not None and info[0] == "layer_contrast" and "layer_contrast" in info[1]
-        assert drafting_blocker_info([], draft_kind="mtp", loop_contrast=0.5)[0] == "loop_contrast"
         assert drafting_blocker_info([object()], draft_kind="mtp")[0] == "logits_processor"
         assert drafting_blocker_info([], draft_kind="mtp", prompt_tokens=200, draft_max_context=100)[0] == "max_context"
         assert drafting_blocker_info([], draft_kind="mtp") is None

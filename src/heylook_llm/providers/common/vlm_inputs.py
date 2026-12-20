@@ -966,7 +966,9 @@ def _thinking_budget_criteria(request: Any, effective_request: dict, template_in
     markers = validate_thinking_budget_support(
         template_info, budget=budget, loop_guard=active_guard
     )
-    thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
+    inject_fn = getattr(request, "starts_with_thinking_injection", None)
+    starts_in_thinking = bool(inject_fn()) if callable(inject_fn) else request.resumes_thinking()
+    thinking = _resolve_enable_thinking(effective_request) or starts_in_thinking
     if markers is None or not thinking:
         return None
     opener, closer = markers
@@ -981,7 +983,7 @@ def _thinking_budget_criteria(request: Any, effective_request: dict, template_in
             template_info,
             thinking_enabled=True,
             continuing=request.is_continuation(),
-            resumes_thinking=request.resumes_thinking(),
+            resumes_thinking=starts_in_thinking,
             post_tool_response=post_tool,
         ),
         loop_guard=active_guard,
@@ -1000,7 +1002,9 @@ def _end_thinking_criteria(request: Any, effective_request: dict, template_info:
     ):
         return None
     markers = thinking_budget_markers(template_info)
-    thinking = _resolve_enable_thinking(effective_request) or request.resumes_thinking()
+    inject_fn = getattr(request, "starts_with_thinking_injection", None)
+    starts_in_thinking = bool(inject_fn()) if callable(inject_fn) else request.resumes_thinking()
+    thinking = _resolve_enable_thinking(effective_request) or starts_in_thinking
     if markers is None or not thinking:
         return None
     opener, closer = markers
@@ -1015,7 +1019,7 @@ def _end_thinking_criteria(request: Any, effective_request: dict, template_info:
             template_info,
             thinking_enabled=True,
             continuing=request.is_continuation(),
-            resumes_thinking=request.resumes_thinking(),
+            resumes_thinking=starts_in_thinking,
             post_tool_response=post_tool,
         ),
     )
@@ -1024,6 +1028,12 @@ def _end_thinking_criteria(request: Any, effective_request: dict, template_info:
 def _thinking_resume(request: Any) -> str | None:
     """The partial thinking to RESUME, or None for every other request."""
     return request.messages[-1].thinking if request.resumes_thinking() else None
+
+
+def _thinking_prefix(request: Any) -> str | None:
+    """Caller-supplied opening thinking prefix, or None when unset/blank."""
+    raw = getattr(request, "thinking_prefix", None)
+    return raw if isinstance(raw, str) and raw.strip() else None
 
 
 def _thinking_resume_opener(template_info: Any) -> str | None:

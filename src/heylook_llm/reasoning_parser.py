@@ -937,7 +937,8 @@ def parser_factory_for(provider: Any, chat_request: Any):
     thinking_enabled = (
         provider.effective_thinking(chat_request) if provider is not None else False)
     continuing = chat_request.is_continuation()
-    resumes_thinking = chat_request.resumes_thinking()
+    resumes_fn = getattr(chat_request, "starts_with_thinking_injection", None)
+    resumes_thinking = bool(resumes_fn()) if callable(resumes_fn) else chat_request.resumes_thinking()
     msgs = getattr(chat_request, "messages", None) or ()
     post_tool_response = bool(msgs and getattr(msgs[-1], "role", None) == "tool")
     preserve_tokens: frozenset[str] = frozenset()

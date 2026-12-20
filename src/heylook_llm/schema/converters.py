@@ -43,10 +43,13 @@ from heylook_llm.tool_calling import (
 
 def thinking_switch(thinking) -> Optional[bool]:
     """The thinking switch from either wire form: a bool as given, the
-    object form's ``type`` as a bool, absent as None (the model's default)."""
+    object form's ``type`` as a bool (or ``True`` when ``prefix`` is set with
+    ``type`` absent), absent as None (the model's default)."""
     if thinking is None or isinstance(thinking, bool):
         return thinking
-    return None if thinking.type is None else thinking.type == "enabled"
+    if thinking.type is None:
+        return True if getattr(thinking, "prefix", None) else None
+    return thinking.type == "enabled"
 
 
 def _image_block_to_part(block: ImageBlock) -> Optional[Dict]:
@@ -242,13 +245,13 @@ def to_chat_request(request: MessageCreateRequest) -> ChatRequest:
         repetition_penalty=request.repetition_penalty,
         repetition_context_size=request.repetition_context_size,
         presence_penalty=request.presence_penalty,
-        loop_contrast=request.loop_contrast,
         layer_contrast=request.layer_contrast,
         max_tokens=request.max_tokens,
         stream=request.stream,
         seed=request.seed,
         enable_thinking=thinking_switch(request.thinking),
         thinking_budget_tokens=getattr(request.thinking, "budget_tokens", None),
+        thinking_prefix=getattr(request.thinking, "prefix", None),
         thinking_loop_guard=request.thinking_loop_guard,
         reasoning_effort=request.reasoning_effort,
         preserve_thinking=request.preserve_thinking,
@@ -271,6 +274,7 @@ def warm_to_chat_request(request: CacheWarmRequest) -> ChatRequest:
         stream=False,
         enable_thinking=thinking_switch(request.thinking),
         thinking_budget_tokens=getattr(request.thinking, "budget_tokens", None),
+        thinking_prefix=getattr(request.thinking, "prefix", None),
         reasoning_effort=request.reasoning_effort,
         preserve_thinking=request.preserve_thinking,
         tools=anthropic_tools_to_openai(request.tools),

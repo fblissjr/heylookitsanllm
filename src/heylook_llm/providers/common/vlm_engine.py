@@ -1188,7 +1188,6 @@ def drafting_blocker_info(
     draft_kind: Optional[str] = None,
     prompt_tokens: int = 0,
     draft_max_context: Optional[int] = None,
-    loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     b1_dflash_penalties: bool = True,
     pipeline_parallel: bool = False,
@@ -1200,18 +1199,12 @@ def drafting_blocker_info(
     both ``mtp`` and ``dflash``, executing per verification position inside
     ``speculative_verify.verify_speculative_round``. Stateful/untagged
     processors (structured output, custom logit bias), ``draft_max_context``
-    overruns, and ``loop_contrast > 0`` / ``layer_contrast > 0`` disable
-    drafting for the request.
+    overruns, and ``layer_contrast > 0`` disable drafting for the request.
     """
     if pipeline_parallel:
         return (
             "pipeline_parallel",
             "distributed pipeline mode runs undrafted (B=1)",
-        )
-    if loop_contrast is not None and float(loop_contrast) > 0.0:
-        return (
-            "loop_contrast",
-            f"loop_contrast decoding is active (loop_contrast={float(loop_contrast):g})",
         )
     if layer_contrast is not None and float(layer_contrast) > 0.0:
         return (
@@ -1240,7 +1233,6 @@ def build_decoding_report(
     *,
     model: Any = None,
     layer_contrast: Optional[float] = None,
-    loop_contrast: Optional[float] = None,
     draft_blocked: Optional[str] = None,
     thinking_loop_guard: Optional[str] = None,
 ) -> Optional[DecodingReport]:
@@ -1257,11 +1249,6 @@ def build_decoding_report(
         if lc is not None and model is not None
         else None
     )
-    loop_c = (
-        float(loop_contrast)
-        if loop_contrast is not None and float(loop_contrast) > 0.0
-        else None
-    )
     loop_g = (
         thinking_loop_guard
         if thinking_loop_guard in ("standard", "strict")
@@ -1271,7 +1258,6 @@ def build_decoding_report(
     rep = DecodingReport(
         layer_contrast=lc,
         layer_contrast_ref_layer=ref_layer,
-        loop_contrast=loop_c,
         draft_blocked=draft_blocked,
         thinking_loop_guard=loop_g,
     )
@@ -1297,7 +1283,6 @@ def finalize_decoding_report(
     return DecodingReport(
         layer_contrast=base.layer_contrast,
         layer_contrast_ref_layer=base.layer_contrast_ref_layer,
-        loop_contrast=base.loop_contrast,
         draft_blocked=base.draft_blocked,
         thinking_loop_guard=base.thinking_loop_guard or guard_mode,
         thinking_loop_broken_at=broken_at,
@@ -1330,7 +1315,6 @@ def generate(
     draft=None,
     draft_block_size: Optional[int] = None,
     draft_max_context: Optional[int] = None,
-    loop_contrast: Optional[float] = None,
     layer_contrast: Optional[float] = None,
     template_info: Any = None,
     thinking_enabled: Optional[bool] = None,
@@ -1366,7 +1350,6 @@ def generate(
         draft=draft,
         draft_block_size=draft_block_size,
         draft_max_context=draft_max_context,
-        loop_contrast=loop_contrast,
         layer_contrast=layer_contrast,
         template_info=template_info,
         thinking_enabled=thinking_enabled,

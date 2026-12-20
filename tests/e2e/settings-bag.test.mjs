@@ -422,7 +422,6 @@ test('PARAM_META contract: Settings panel, Presets knobControl, and Loom sanitiz
     repetition_penalty: 1.1,
     repetition_context_size: 64,
     presence_penalty: 0.2,
-    loop_contrast: 0.5,
     layer_contrast: 0.6,
     seed: 42,
   };

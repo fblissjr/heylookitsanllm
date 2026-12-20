@@ -263,7 +263,7 @@ not the run's KV; `performance.cache` says what a request reused.
   fused-MoE MTP as default while supporting `DFlash2` opt-in). Unsupported
   drafters fail closed at load (`engine.speculative.in_force.value == false`,
   reason in `source`; model serves undrafted).
-- `decoding` (when active): optional `{thinking_loop_guard, thinking_loop_broken_at, layer_contrast, layer_contrast_ref_layer, loop_contrast, draft_blocked}`. `thinking_loop_broken_at` (v2.0.472) is the 1-based thinking token count where `thinking_loop_guard` closed a repeating `<think>` loop cleanly.
+- `decoding` (when active): optional `{thinking_loop_guard, thinking_loop_broken_at, layer_contrast, layer_contrast_ref_layer, draft_blocked}`. `thinking_loop_broken_at` (v2.0.472) is the 1-based thinking token count where `thinking_loop_guard` closed a repeating `<think>` loop cleanly.
 - `sampling` (v2.0.458): `{values, sources, dropped?}` — the effective
   sampling receipt produced directly by the shared sampler cascade
   (`resolve_effective_sampling_trace`) on both MLX and gguf. `values` holds
@@ -523,7 +523,7 @@ On models advertising `"system_media"` (`engine.vision.supports_system_media == 
 ### Knobs
 
 `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`,
-`repetition_context_size`, `presence_penalty`, `loop_contrast` (disables
+`repetition_context_size`, `presence_penalty`, `layer_contrast` (DoLa, MLX-only, disables
 speculative drafting while active), `layer_contrast` (DoLa; passthrough inside
 `<think>` spans, disables speculative drafting while active), `seed`
 (an integer `0..4294967294`, the same on both engines: llama-server reserves
@@ -688,7 +688,7 @@ a `thinking` block, closes it, then opens a `text` block. Key on
 Besides `heylook_progress`, one heylook extension rides the same stream: extra
 telemetry merged into `message_stop.performance` — `prompt_tps`,
 `generation_tps` (both since v1.79.54), `peak_memory_gb`,
-`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast`, `loop_contrast`, or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
+`queue_wait_ms`, `cache`, `speculative`, `decoding` (active `layer_contrast` or `draft_blocked` reason when applicable). Absent telemetry is **omitted, never
 null** here at the top level of `performance` (a nested `cache` or
 `speculative` object can still carry `null` fields); the non-streaming response spells the same absence as an
 explicit `null`, because its fields are declared on a model. Treat missing
@@ -1433,9 +1433,8 @@ rather than a guarantee, for reasons the closing note gives:
   omits `stop_reason` and `stop_sequence`.
 - **Extensions**: some request fields have no Anthropic equivalent —
   the sampling and decoding knobs (`min_p`, `repetition_penalty`,
-  `repetition_context_size`, `presence_penalty`, `loop_contrast`,
-  `layer_contrast`, `seed`), plus
-  `reasoning_effort`. All are listed
+  `repetition_context_size`, `presence_penalty`, `layer_contrast`,
+  `seed`), plus `thinking.prefix` and `reasoning_effort`. All are listed
   under [Knobs](#knobs) and enumerated authoritatively in `/openapi.json`,
   which is the only list that cannot go stale — this bullet carried a COUNT
   and was wrong twice (v1.79.41, then v1.79.49 dropping

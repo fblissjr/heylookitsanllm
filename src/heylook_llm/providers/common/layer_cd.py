@@ -1,11 +1,10 @@
-"""Layer Contrastive Decoding (DoLa) for non-looped MLX transformer models.
+"""Layer Contrastive Decoding (DoLa) for native MLX transformer models.
 
-Owned MLX runtime specialization (VISION.md principle 6, sibling to
-``loop_cd.py``): captures one premature upper-middle layer's hidden state
-during the normal forward pass via ``capture_layer_ids``, projects only the
-final token through the model's readout head, and contrasts final-layer vs
-premature-layer logits using the shared top-2 margin adaptive-alpha formula
-from :mod:`loop_cd`.
+Owned MLX runtime specialization (VISION.md principle 6): captures one premature
+upper-middle layer's hidden state during the normal forward pass via
+``capture_layer_ids``, projects only the final token through the model's readout
+head, and contrasts final-layer vs premature-layer logits using top-2 margin
+adaptive-alpha contrast with an ``alpha`` plausibility floor.
 
 Zero extra transformer layers are executed and all KV / recurrent caches
 remain bit-identical to native decode, so cross-request prefix caching
@@ -22,61 +21,128 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .loop_cd import (
-    DEFAULT_LOOP_CONTRAST_ALPHA,
-    _build_exempt_mask,
-    apply_adaptive_alpha_contrast,
-    checkpoint_supports_loop_contrast,
-    collect_control_token_ids,
-    model_supports_loop_contrast,
+from .thinking_phase import (
+    ThinkingPhaseSession,
+    make_phase_session,
+    make_phase_session_from_template,
 )
 
-DEFAULT_LAYER_CONTRAST_ALPHA: float = DEFAULT_LOOP_CONTRAST_ALPHA
+DEFAULT_LAYER_CONTRAST_ALPHA: float = 0.05
 DEFAULT_LAYER_CONTRAST_DEPTH: float = 0.75
 MIN_LAYER_CONTRAST_LAYERS: int = 4
 
-# Verified capture_layer_ids-capable mlx-vlm model_type families.
-# Looped checkpoints (e.g. inkling2_loop) are excluded in favor of loop_contrast.
+# Native MLX model_type families whose forward pass supports ``capture_layer_ids``.
 SUPPORTED_LAYER_CONTRAST_MODEL_TYPES: frozenset[str] = frozenset({
     "qwen4",
     "qwen4_text",
     "qwen4_exp",
+    "qwen4_exp_text",
     "qwen4_moe",
     "qwen4_moe_text",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_5_moe",
     "qwen3_5_moe_text",
-    "qwen3",
-    "qwen3_moe",
     "gemma4",
     "gemma4_text",
-    "gemma4_unified",
-    "llama",
-    "deepseek_v4",
-    "deepseek_v41",
-    "glm_moe_dsa",
-    "mistral3",
-    "mistral4",
-    "mistral_large4",
-    "mistral_large4_text",
-    "lfm2",
-    "lfm2_vl",
-    "lfm2-vl",
-    "nemotron_h",
-    "nemotron_h_nano_omni",
-    "kimi_k3",
-    "kimi_linear",
-    "minimax_m3",
-    "minimax_m3_vl",
     "muse_glimmer",
     "muse_glimmer_text",
-    "laguna",
-    "minicpm5_moe",
-    "ricursive",
-    "inkling2",
-    "inkling2_text",
 })
+
+
+def collect_control_token_ids(processor: Any = None, lm: Any = None) -> frozenset[int]:
+    """Derive special/control token IDs that contrastive decoding must not alter.
+
+    Contrasting structural control tokens (such as channel markers or EOS)
+    distorts turn-ending probabilities when final and premature layers disagree
+    on stopping.
+    """
+    ids: set[int] = set()
+    tok = getattr(processor, "tokenizer", processor) if processor is not None else None
+    if tok is not None:
+        all_special = getattr(tok, "all_special_ids", None)
+        if isinstance(all_special, (list, tuple, set, frozenset)):
+            for tid in all_special:
+                if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                    ids.add(tid)
+        added = getattr(tok, "added_tokens_decoder", None)
+        if isinstance(added, dict):
+            for tid_key, entry in added.items():
+                is_special = (
+                    getattr(entry, "special", False)
+                    if not isinstance(entry, dict)
+                    else bool(entry.get("special", False))
+                )
+                if not is_special:
+                    continue
+                try:
+                    tid = int(tid_key)
+                except (TypeError, ValueError):
+                    continue
+                if tid >= 0:
+                    ids.add(tid)
+    if lm is not None:
+        for cfg in (getattr(lm, "args", None), getattr(lm, "config", None)):
+            eos = getattr(cfg, "eos_token_id", None) if cfg is not None else None
+            if isinstance(eos, int) and not isinstance(eos, bool) and eos >= 0:
+                ids.add(eos)
+            elif isinstance(eos, (list, tuple, set, frozenset)):
+                for tid in eos:
+                    if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                        ids.add(tid)
+    return frozenset(ids)
+
+
+def _build_exempt_mask(mx: Any, vocab: int, exempt_token_ids: Iterable[int] | None) -> Any | None:
+    """Return a 1-D bool mask over ``[0, vocab)`` for control tokens, or None."""
+    if not exempt_token_ids or vocab <= 0:
+        return None
+    valid = sorted({int(t) for t in exempt_token_ids if 0 <= int(t) < vocab})
+    if not valid:
+        return None
+    lo, hi = valid[0], valid[-1]
+    if hi - lo + 1 == len(valid):
+        idx = mx.arange(vocab)
+        return (idx >= lo) & (idx <= hi)
+    flags = [False] * vocab
+    for tid in valid:
+        flags[tid] = True
+    return mx.array(flags, dtype=mx.bool_)
+
+
+def apply_adaptive_alpha_contrast(
+    mx: Any,
+    z_final: Any,
+    z_ref: Any,
+    *,
+    strength: float,
+    alpha: float = DEFAULT_LAYER_CONTRAST_ALPHA,
+    exempt_token_ids: Iterable[int] | None = None,
+    exempt_mask: Any = None,
+) -> Any:
+    """Apply top-2 margin adaptive contrastive decoding with plausibility floor.
+
+    Preserves native ``z_final`` logits on exempt control tokens while still
+    applying the ``alpha`` plausibility floor.
+    """
+    z_final = z_final.astype(mx.float32)
+    z_ref = z_ref.astype(mx.float32)
+    probs = mx.softmax(z_final, axis=-1)
+    top2 = mx.topk(probs, k=2, axis=-1)
+    margin = mx.max(top2, axis=-1, keepdims=True) - mx.min(top2, axis=-1, keepdims=True)
+    w_eff = float(strength) * (1.0 - margin)
+    z_cd = z_final + w_eff * (z_final - z_ref)
+    vocab_dim = int(z_final.shape[-1])
+    if (
+        (exempt_mask is None or int(exempt_mask.shape[-1]) != vocab_dim)
+        and exempt_token_ids
+    ):
+        exempt_mask = _build_exempt_mask(mx, vocab_dim, exempt_token_ids)
+    if exempt_mask is not None and int(exempt_mask.shape[-1]) == vocab_dim:
+        z_cd = mx.where(exempt_mask, z_final, z_cd)
+    max_p = mx.max(probs, axis=-1, keepdims=True)
+    mask = probs >= (float(alpha) * max_p)
+    return mx.where(mask, z_cd, mx.array(-1e9, dtype=mx.float32))
 
 
 def _never() -> bool:
@@ -148,8 +214,6 @@ def _config_file_stamp(model_path: str) -> tuple[int | None, int | None]:
 def _checkpoint_supports_layer_contrast_cached(
     model_path: str, _stamp: tuple[int | None, int | None]
 ) -> bool:
-    if checkpoint_supports_loop_contrast(model_path):
-        return False
     cfg_path = Path(model_path) / "config.json"
     if not cfg_path.is_file():
         return False
@@ -233,6 +297,8 @@ def _supports_capture_layer_ids(lm: Any) -> bool:
 
 
 def _has_logits_projector(lm: Any) -> bool:
+    if callable(getattr(lm, "logits_from_hidden", None)):
+        return True
     if callable(getattr(lm, "lm_head", None)):
         return True
     text_model = getattr(lm, "model", None)
@@ -246,7 +312,7 @@ def _has_logits_projector(lm: Any) -> bool:
 
 def model_supports_layer_contrast(model: Any) -> bool:
     """Runtime surface guard for DoLa ``layer_contrast`` on a loaded MLX model."""
-    if model is None or model_supports_loop_contrast(model):
+    if model is None:
         return False
     lm = getattr(model, "language_model", model)
     if lm is None or getattr(lm, "model", None) is None:
@@ -262,7 +328,13 @@ def model_supports_layer_contrast(model: Any) -> bool:
 
 
 def _project_captured_hidden(mx: Any, lm: Any, h_ref: Any) -> Any:
-    """Project the last token of a captured premature layer hidden state to logits."""
+    """Project the last token of a captured premature layer hidden state to logits.
+
+    Prefers ``lm.logits_from_hidden(normed_h)`` when the model exposes it so
+    architecture-specific readout scaling (e.g. Muse Glimmer's
+    ``output_multiplier`` and Gemma 4 / Muse softcapping) stays bit-identical to
+    the final-layer readout.
+    """
     h_last = h_ref[:, -1:, :] if getattr(h_ref, "ndim", 0) >= 3 else h_ref[-1:]
     text_model = lm.model
     norm_fn = (
@@ -272,6 +344,10 @@ def _project_captured_hidden(mx: Any, lm: Any, h_ref: Any) -> Any:
     )
     if callable(norm_fn):
         h_last = norm_fn(h_last)
+
+    logits_from_hidden = getattr(lm, "logits_from_hidden", None)
+    if callable(logits_from_hidden):
+        return logits_from_hidden(h_last)
 
     lm_head = getattr(lm, "lm_head", None)
     if callable(lm_head):
@@ -283,6 +359,14 @@ def _project_captured_hidden(mx: Any, lm: Any, h_ref: Any) -> Any:
             z_ref = as_linear(h_last)
         else:
             z_ref = lm._logits_from_norm(h_last)
+
+    out_mult = (
+        getattr(lm, "output_multiplier", None)
+        or getattr(getattr(lm, "args", None), "output_multiplier", None)
+        or getattr(getattr(lm, "config", None), "output_multiplier", None)
+    )
+    if isinstance(out_mult, (int, float)) and not isinstance(out_mult, bool) and float(out_mult) != 1.0:
+        z_ref = z_ref * float(out_mult)
 
     softcap = (
         getattr(lm, "final_logit_softcapping", None)
@@ -534,156 +618,24 @@ def wrap_language_model(
     )
 
 
-class ThinkingPhaseSession:
-    """Per-request thinking phase tracker for reasoning-bypass decoding controls."""
-
-    def __init__(
-        self,
-        *,
-        enabled: bool,
-        starts_inside_thinking: bool,
-        think_open_id: int | None,
-        think_close_id: int | None,
-        parser: Any = None,
-        decode_fn: Callable[[list[int]], str] | None = None,
-        requires_thought_channel: bool = False,
-    ) -> None:
-        self.enabled: bool = bool(enabled)
-        self.starts_inside_thinking: bool = bool(starts_inside_thinking)
-        self._parser: Any = parser
-        self._decode_fn: Callable[[list[int]], str] | None = decode_fn
-        self._requires_thought_channel: bool = bool(requires_thought_channel)
-        self._awaiting_channel: bool = False
-        if parser is not None and decode_fn is not None:
-            self.in_thinking: bool = bool(
-                enabled and getattr(parser, "in_thinking", starts_inside_thinking)
-            )
-        else:
-            self.in_thinking = bool(enabled and starts_inside_thinking)
-        self.phase: str = "prefill"
-        self.think_open_id: int | None = (
-            int(think_open_id) if isinstance(think_open_id, int) else None
-        )
-        self.think_close_id: int | None = (
-            int(think_close_id) if isinstance(think_close_id, int) else None
-        )
-
-    def finish_prefill(self, first_tok: int | None = None) -> None:
-        """Transition from prompt prefill into decode and observe ``first_tok``."""
-        self.phase = "decode"
-        if first_tok is not None:
-            self.observe_token(first_tok)
-
-    def observe_token(self, tok: int) -> None:
-        """Update ``in_thinking`` after a generated token is committed."""
-        if not self.enabled:
-            return
-        tok_i = int(tok)
-        if self._parser is not None and self._decode_fn is not None:
-            try:
-                piece = self._decode_fn([tok_i])
-            except Exception:
-                piece = ""
-            if isinstance(piece, str) and piece:
-                self._parser.process_chunk(piece, token_id=tok_i)
-            self.in_thinking = bool(getattr(self._parser, "in_thinking", self.in_thinking))
-            return
-        if self._awaiting_channel:
-            self._awaiting_channel = False
-            piece = ""
-            if self._decode_fn is not None:
-                try:
-                    raw = self._decode_fn([tok_i])
-                    piece = raw.strip().lower() if isinstance(raw, str) else ""
-                except Exception:
-                    piece = ""
-            if piece == "thought" or piece.startswith("thought"):
-                self.in_thinking = True
-            elif self.think_open_id is not None and tok_i == self.think_open_id:
-                self._awaiting_channel = True
-            return
-        if self.in_thinking:
-            if self.think_close_id is not None and tok_i == self.think_close_id:
-                self.in_thinking = False
-        elif self.think_open_id is not None and tok_i == self.think_open_id:
-            if self._requires_thought_channel:
-                self._awaiting_channel = True
-            else:
-                self.in_thinking = True
-
-    def observe_tokens(self, toks: Iterable[int]) -> None:
-        """Observe a sequence of committed tokens in emission order."""
-        if not self.enabled:
-            return
-        for tok in toks:
-            self.observe_token(tok)
-
-
-def make_phase_session(criteria: Any) -> ThinkingPhaseSession:
-    """Build a standalone per-request thinking phase tracker from ``criteria``."""
-    if criteria is None:
-        return ThinkingPhaseSession(
-            enabled=False,
-            starts_inside_thinking=False,
-            think_open_id=None,
-            think_close_id=None,
-        )
-    decode_fn = getattr(criteria, "_decode_fn", None)
-    return ThinkingPhaseSession(
-        enabled=bool(getattr(criteria, "enable_thinking", True)),
-        starts_inside_thinking=bool(getattr(criteria, "in_thinking", False)),
-        think_open_id=getattr(criteria, "thinking_start_token_id", None),
-        think_close_id=getattr(criteria, "thinking_end_token_id", None),
-        decode_fn=decode_fn if callable(decode_fn) else None,
-        requires_thought_channel=bool(getattr(criteria, "_requires_thought_channel", False)),
-    )
-
-
-def make_phase_session_from_template(
-    template_info: Any,
-    tokenizer: Any,
-    *,
-    thinking_enabled: bool,
-    continuing: bool = False,
-    resumes_thinking: bool = False,
-    post_tool_response: bool = False,
-) -> ThinkingPhaseSession | None:
-    """Build a parser-driven ``ThinkingPhaseSession`` for channel-hop models (Muse, Inkling 2, Harmony)."""
-    if template_info is None or tokenizer is None:
-        return None
-    always_channel_reasoning = bool(
-        getattr(template_info, "has_recipient_channel_structure", False)
-        or getattr(template_info, "has_harmony_structure", False)
-    )
-    if not thinking_enabled and not always_channel_reasoning:
-        return None
-    decode_fn = getattr(tokenizer, "decode", None)
-    if not callable(decode_fn):
-        return None
-    from heylook_llm.reasoning_parser import select_reasoning_parser as build_reasoning_parser, starts_inside_thinking
-
-    parser = build_reasoning_parser(
-        template_info,
-        thinking_enabled=thinking_enabled,
-        continuing=continuing,
-        resumes_thinking=resumes_thinking,
-        post_tool_response=post_tool_response,
-        strip_specials=False,
-    )
-    if not hasattr(parser, "in_thinking"):
-        return None
-    initial = starts_inside_thinking(
-        template_info,
-        thinking_enabled=thinking_enabled,
-        continuing=continuing,
-        resumes_thinking=resumes_thinking,
-        post_tool_response=post_tool_response,
-    )
-    return ThinkingPhaseSession(
-        enabled=True,
-        starts_inside_thinking=initial,
-        think_open_id=None,
-        think_close_id=None,
-        parser=parser,
-        decode_fn=decode_fn,
-    )
+__all__ = [
+    "DEFAULT_LAYER_CONTRAST_ALPHA",
+    "DEFAULT_LAYER_CONTRAST_DEPTH",
+    "MIN_LAYER_CONTRAST_LAYERS",
+    "SUPPORTED_LAYER_CONTRAST_MODEL_TYPES",
+    "ThinkingPhaseSession",
+    "_LayerContrastProxy",
+    "_build_exempt_mask",
+    "_project_captured_hidden",
+    "_resolve_default_ref_layer",
+    "apply_adaptive_alpha_contrast",
+    "checkpoint_supports_layer_contrast",
+    "collect_control_token_ids",
+    "default_ref_layer_index",
+    "forward_layer_contrast",
+    "make_phase_session",
+    "make_phase_session_from_template",
+    "model_supports_layer_contrast",
+    "resolve_ref_layer",
+    "wrap_language_model",
+]

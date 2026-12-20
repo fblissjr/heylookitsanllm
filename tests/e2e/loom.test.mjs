@@ -114,7 +114,6 @@ test('substrates: v2.0.316 guard strips reasoning_effort/thinking_budget when th
       reasoning_effort: 'high',
       thinking_budget_tokens: 1024,
       layer_contrast: 0.6,
-      loop_contrast: 0.5, // unsupported -> dropped with warning
     },
     qwen4,
     { forceNoThinking: true },
@@ -125,14 +124,15 @@ test('substrates: v2.0.316 guard strips reasoning_effort/thinking_budget when th
   assert.equal('reasoning_effort' in params, false);
   assert.equal('thinking_budget_tokens' in params, false);
   assert.equal(params.layer_contrast, 0.6);
-  assert.equal('loop_contrast' in params, false);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /loop_contrast/);
+  assert.equal(warnings.length, 0);
 
-  // Model without 'thinking' capability must NOT receive thinking: false
+  // Model without 'layer_contrast' capability drops layer_contrast with warning
   const plain = { id: 'Plain-Model', provider: 'mlx', capabilities: ['chat'] };
-  const res2 = sanitizeParamsForModel({ reasoning_effort: 'high' }, plain, { forceNoThinking: true });
+  const res2 = sanitizeParamsForModel({ reasoning_effort: 'high', layer_contrast: 0.5 }, plain, { forceNoThinking: true });
   assert.equal('thinking' in res2.params, false);
+  assert.equal('layer_contrast' in res2.params, false);
+  assert.equal(res2.warnings.length, 1);
+  assert.match(res2.warnings[0], /layer_contrast/);
   assert.equal('reasoning_effort' in res2.params, false);
 });
 
@@ -403,7 +403,7 @@ test('substrates: Fork lenses, resolveArmOverride, reticleFocus, and voiceCastFr
   const fullModel = {
     id: 'org/Qwen4-35B-MLX',
     provider: 'mlx',
-    capabilities: ['chat', 'vision', 'layer_contrast', 'loop_contrast'],
+    capabilities: ['chat', 'vision', 'layer_contrast'],
   };
   const basicModel = {
     id: 'org/Plain-8B',
@@ -414,7 +414,6 @@ test('substrates: Fork lenses, resolveArmOverride, reticleFocus, and voiceCastFr
   assert.equal(availableForkLenses(fullModel).length, FORK_LENSES.length);
   const basicIds = availableForkLenses(basicModel).map((l) => l.id);
   assert.equal(basicIds.includes('dola'), false);
-  assert.equal(basicIds.includes('loop'), false);
   assert.equal(basicIds.includes('wild'), true);
 
   const wildRes = resolveArmOverride(

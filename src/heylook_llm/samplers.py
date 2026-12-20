@@ -268,8 +268,11 @@ def resolve_effective_sampling_trace(
     # Inherited model-level thinking_budget_tokens is silently dropped when
     # thinking is off or the model lacks thinking_budget capability; an
     # explicit positive request value stays so provider 400 guards still fire.
+    inject_fn = getattr(request, "starts_with_thinking_injection", None)
     resumes_fn = getattr(request, "resumes_thinking", None)
-    thinking_effective = bool(thinking_active) or (callable(resumes_fn) and bool(resumes_fn()))
+    thinking_effective = bool(thinking_active) or (
+        callable(inject_fn) and bool(inject_fn())
+    ) or (callable(resumes_fn) and bool(resumes_fn()))
 
     def _probe_budget_capable() -> bool | None:
         if thinking_budget_capable is not None:

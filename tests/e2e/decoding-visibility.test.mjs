@@ -38,7 +38,7 @@ const {
   activeDecodingSummary,
 } = await import('../../frontend/js/engine.js');
 
-test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () => {
+test('formatDecodingStats renders DoLa and draft-blocked stamps', () => {
   assert.deepEqual(formatDecodingStats(null), []);
   assert.deepEqual(formatDecodingStats({}), []);
 
@@ -49,14 +49,6 @@ test('formatDecodingStats renders DoLa, LoopCD, and draft-blocked stamps', () =>
       draft_blocked: 'layer_contrast',
     }),
     ['DoLa x1 (L27, draft off)'],
-  );
-
-  assert.deepEqual(
-    formatDecodingStats({
-      loop_contrast: 0.75,
-      draft_blocked: 'loop_contrast',
-    }),
-    ['LoopCD x0.75 (draft off)'],
   );
 
   assert.deepEqual(

@@ -307,6 +307,24 @@ def test_chat_template_probe_analyzers_flag_leaks_preambles_and_diversity():
     table = mod._format_probe_table([summary])
     assert "01-clean-creative" in table and "reused" in table
 
+    # Vision compliance evaluator + summary/table extension
+    assert mod.evaluate_vision_probe("SHAPE=circle FG=red BG=blue")["ok"] is True
+    assert mod.evaluate_vision_probe("Sure! SHAPE=circle FG=red BG=blue")["ok"] is False
+    assert mod.evaluate_vision_probe("SHAPE=square FG=green BG=yellow")["ok"] is False
+    v_summary = mod._summarize_probe_variant(
+        "01-clean-creative",
+        direct={"reply": "umbrella, puddle, ticket", "thinking": None, "finish_reason": "stop", "prompt_tokens": 42},
+        turn1={"reply": "Storm hit.", "thinking": "keep sharp", "finish_reason": "stop", "cache": {"outcome": "miss"}},
+        turn2={"reply": "Keeper woke.", "thinking": "add face", "finish_reason": "stop", "cache": {"outcome": "reused", "cached_tokens": 50, "prompt_tokens": 60}},
+        samples=[{"reply": "Coins spun in zero-g.", "thinking": None, "finish_reason": "stop"}],
+        vision={"reply": "SHAPE=circle FG=red BG=blue", "thinking": None, "finish_reason": "stop"},
+        vision_repeat={"reply": "Red circle.", "thinking": None, "finish_reason": "stop", "cache": {"vision_feature_hits": 1}},
+    )
+    assert v_summary["vision"]["ok"] is True
+    assert v_summary["vision"]["repeat_vision_hits"] == 1
+    v_table = mod._format_probe_table([v_summary])
+    assert "VisOK" in v_table and "VHit" in v_table
+
 
 def test_template_summary_and_preview_reasoning_effort(tmp_path):
     """`template_sources` populates `summary` from leading Jinja comments and

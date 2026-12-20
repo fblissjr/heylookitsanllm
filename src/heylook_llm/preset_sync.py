@@ -11,7 +11,7 @@ Design guarantees:
    and skips existing ones (``skip_existing``) unless ``--overwrite`` is passed.
 2. **Never strips remote sampler keys**: ``PUT`` sends only ``system_prompt``
    unless ``--sync-params`` or ``--reset-params`` is explicitly passed, so
-   remote sampler overrides (including ``loop_contrast`` / ``layer_contrast``)
+   remote sampler overrides (including ``layer_contrast``)
    and ``heylook``'s sparse-preset cascade stay intact.
 3. **Composable Markdown block insertion**: inject one or more reusable ``.md``
    snippets between paragraphs/sections using explicit markers

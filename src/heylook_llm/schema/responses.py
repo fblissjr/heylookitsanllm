@@ -106,7 +106,6 @@ class SpeculativeInfo(BaseModel):
 
 DraftBlockedReason = Literal[
     "layer_contrast",
-    "loop_contrast",
     "logits_processor",
     "max_context",
     "pipeline_parallel",
@@ -121,9 +120,6 @@ class DecodingInfo(BaseModel):
     )
     layer_contrast_ref_layer: Optional[int] = Field(
         default=None, description="0-based premature layer index contrasted by DoLa"
-    )
-    loop_contrast: Optional[float] = Field(
-        default=None, description="Active LoopCD loop-contrast strength for this request"
     )
     draft_blocked: Optional[DraftBlockedReason] = Field(
         default=None,

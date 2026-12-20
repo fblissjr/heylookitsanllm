@@ -189,15 +189,6 @@ class ChatRequest(BaseModel):
         description="Reduce repetition (0-2). Off unless a request or the model's own file sets it (the thinking overlay that applied 1.5 was removed in v2.0.32).",
         json_schema_extra={"sampler": {"capability": None, "providers": None, "wire_target": "presence_penalty", "depends_on": None}},
     )
-    loop_contrast: Optional[float] = Field(
-        default=None, ge=0.0, le=2.0,
-        description="Loop Contrastive Decoding strength (0 = off) for looped-transformer MLX "
-                    "models (requires the `loop_contrast` capability). Contrasts the final loop "
-                    "pass against the prior pass to sharpen voice and reasoning; disables "
-                    "speculative drafting while active. Refused with 400 on models that do not "
-                    "support it.",
-        json_schema_extra={"sampler": {"capability": "loop_contrast", "providers": ["mlx"], "wire_target": "loop_contrast", "depends_on": None}},
-    )
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description="Layer Contrastive Decoding (DoLa) strength (0 = off) for non-looped MLX "
@@ -258,6 +249,14 @@ class ChatRequest(BaseModel):
                     "trailing user turn so recurrent caches checkpoint right "
                     "after the user's media or prefix text.",
     )
+    thinking_prefix: Optional[str] = Field(
+        default=None,
+        max_length=4096,
+        description="Optional text pre-injected inside the model's opening "
+                    "thinking/thought block so generation starts mid-thought "
+                    "(sourced from `thinking.prefix` on /v1/messages and "
+                    "/v1/cache/warm).",
+    )
 
     @field_validator('messages', mode='before')
     @classmethod
@@ -293,6 +292,12 @@ class ChatRequest(BaseModel):
         if isinstance(content, list):
             content = "".join(getattr(p, "text", None) or "" for p in content)
         return not (content and content.strip())
+
+    def starts_with_thinking_injection(self) -> bool:
+        """True when the prompt ends inside an open thinking block via either
+        an assistant thinking continuation (``resumes_thinking``) or a fresh
+        ``thinking.prefix`` injection."""
+        return self.resumes_thinking() or bool(self.thinking_prefix and self.thinking_prefix.strip())
 
 # ChatRequest is the INTERNAL request every provider takes; the wire that
 # produces it is /v1/messages (schema/converters.to_chat_request). The
@@ -582,16 +587,6 @@ class MLXModelConfig(BaseModel):
             "uncached suffix, an image request only the reply. gguf differs by "
             "engine design: llama.cpp also counts the tail of the prompt."),
         json_schema_extra={"effect": EFFECT_PER_REQUEST})
-    loop_contrast: Optional[float] = Field(
-        default=None, ge=0.0, le=2.0,
-        description=(
-            "Per-model default Loop Contrastive Decoding strength (0 or unset = off) "
-            "for looped-transformer MLX models (e.g. Inkling-2-Mini). Contrasts the "
-            "final loop pass against the prior pass to sharpen voice and reasoning; "
-            "disables speculative drafting while active. Ignored with a warning on "
-            "non-looped models; a request field overrides this (send 0 to disable "
-            "and keep speculative drafting active)."),
-        json_schema_extra={"effect": EFFECT_PER_REQUEST, "ui": "advanced"})
     layer_contrast: Optional[float] = Field(
         default=None, ge=0.0, le=2.0,
         description=(
@@ -1063,7 +1058,7 @@ class GGUFModelConfig(BaseModel):
     )
     # llama-server --spec-type (e.g. "draft-mtp"). NB coupled to LoRA: a loaded
     # adapter erases spec decode's win, because the draft context never
-    # receives the adapter (see .claude/rules/gguf.md). Leave it ON anyway.
+    # receives the adapter (see docs/rules/gguf.md). Leave it ON anyway.
     spec_type: Optional[str] = Field(
         default=None,
         description=(

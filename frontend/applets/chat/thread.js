@@ -265,7 +265,7 @@ export function formatStatsCompact(stats, { isFollowUp = false } = {}) {
   const decodingLabels = formatDecodingStats(stats.decoding);
   if (decodingLabels.length) {
     for (const label of decodingLabels) {
-      if (/^DoLa|^LoopCD/i.test(label)) parts.push(label.split(' ')[0]);
+      if (/^DoLa/i.test(label)) parts.push(label.split(' ')[0]);
     }
   }
   // Surface backend anomalies even in the collapsed 1-line mobile summary.

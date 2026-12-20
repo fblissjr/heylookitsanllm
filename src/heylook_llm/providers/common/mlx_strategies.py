@@ -26,6 +26,7 @@ from .vlm_inputs import (
     _end_thinking_criteria,
     _resolve_enable_thinking,
     _thinking_budget_criteria,
+    _thinking_prefix,
     _thinking_resume,
     continue_from_generation_prompt,
     thinking_for_template,
@@ -256,11 +257,10 @@ def _common_vlm_engine_kwargs(
         "draft": getattr(owner, "_draft", None),
         "draft_block_size": effective_request.get("draft_block_size"),
         "draft_max_context": effective_request.get("draft_max_context"),
-        "loop_contrast": effective_request.get("loop_contrast"),
         "layer_contrast": effective_request.get("layer_contrast"),
         "template_info": template_info,
         "thinking_enabled": _resolve_enable_thinking(effective_request),
-        "resumes_thinking": request.resumes_thinking(),
+        "resumes_thinking": request.starts_with_thinking_injection(),
         "post_tool_response": bool(request.messages and request.messages[-1].role == "tool"),
         "cache_prompt": request.cache_prompt,
     }
@@ -295,6 +295,12 @@ class UnifiedTextStrategy:
 
         tokenizer = getattr(processor, "tokenizer", processor)
         resume = _thinking_resume(request)
+        prefix = _thinking_prefix(request)
+        if resume is not None and prefix is not None:
+            raise InvalidGenerationRequest(
+                "`thinking.prefix` cannot be combined with a trailing assistant continuation."
+            )
+        thinking_inject = resume if resume is not None else prefix
         source = request.messages[:-1] if resume is not None else request.messages
         messages_for_template = self._prepare_messages(source)
         messages_for_template, active_tools = prepare_tool_choice_policy(
@@ -303,6 +309,21 @@ class UnifiedTextStrategy:
         if request.warm_only:
             from .vlm_inputs import render_warm_prompt
 
+            if prefix is not None:
+                if request.open_final_user_turn:
+                    raise InvalidGenerationRequest(
+                        "`thinking.prefix` cannot be combined with `open_final_user_turn=true`."
+                    )
+                if not messages_for_template or messages_for_template[-1].get("role") != "user":
+                    raise InvalidGenerationRequest(
+                        "`thinking.prefix` on /v1/cache/warm requires `messages` to end with a `user` message."
+                    )
+                return self._render_template(
+                    messages_for_template, tokenizer, processor, model, effective_request,
+                    continuing=False,
+                    resume_thinking=prefix,
+                    tools=active_tools,
+                )
             return render_warm_prompt(
                 messages_for_template,
                 lambda msgs: self._render_template(
@@ -316,7 +337,7 @@ class UnifiedTextStrategy:
         return self._render_template(
             messages_for_template, tokenizer, processor, model, effective_request,
             continuing=request.is_continuation() and resume is None,
-            resume_thinking=resume,
+            resume_thinking=thinking_inject,
             tools=active_tools,
         )
 
@@ -525,6 +546,21 @@ class VLMVisionStrategy:
             self._batch_vision_processor = BatchVisionProcessor(max_workers=4)
 
         resume = _thinking_resume(request)
+        prefix = _thinking_prefix(request)
+        if resume is not None and prefix is not None:
+            raise InvalidGenerationRequest(
+                "`thinking.prefix` cannot be combined with a trailing assistant continuation."
+            )
+        if request.warm_only and prefix is not None:
+            if request.open_final_user_turn:
+                raise InvalidGenerationRequest(
+                    "`thinking.prefix` cannot be combined with `open_final_user_turn=true`."
+                )
+            if not request.messages or request.messages[-1].role != "user":
+                raise InvalidGenerationRequest(
+                    "`thinking.prefix` on /v1/cache/warm requires `messages` to end with a `user` message."
+                )
+        thinking_inject = resume if resume is not None else prefix
         depth = _depth_kwargs(effective_request, self.template_info)
         tokenizer = getattr(processor, "tokenizer", processor)
         from .vlm_inputs import (
@@ -544,17 +580,17 @@ class VLMVisionStrategy:
             source_messages,
             processor,
             model.config,
-            enable_thinking=True if resume is not None else _resolve_enable_thinking(effective_request),
+            enable_thinking=True if thinking_inject is not None else _resolve_enable_thinking(effective_request),
             depth=depth,
             preserve_thinking=preserve_thinking,
             continue_final_message=request.is_continuation() and resume is None,
             tools=request.tools,
             tool_choice=request.tool_choice,
-            warm_only=request.warm_only,
+            warm_only=request.warm_only and prefix is None,
             open_final_user_turn=request.open_final_user_turn,
         )
-        if resume is not None:
-            formatted_prompt = _append_thinking_resume(formatted_prompt, resume, self.template_info)
+        if thinking_inject is not None:
+            formatted_prompt = _append_thinking_resume(formatted_prompt, thinking_inject, self.template_info)
 
         video_parts = extract_video_parts(source_messages)
         num_images = len(images) if images else 0
@@ -826,7 +862,7 @@ def apply_mlx_model_defaults_with_sampling(
         sampling_values["max_tokens"] = 0
         sampling_sources["max_tokens"] = "request"
 
-    thinking_on = bool(merged_config.get("enable_thinking")) or request.resumes_thinking()
+    thinking_on = bool(merged_config.get("enable_thinking")) or request.starts_with_thinking_injection()
     if "thinking_budget_tokens" in sampling_values:
         reason = (
             "unsupported_capability"
@@ -867,8 +903,7 @@ def validate_mlx_request_capabilities(
     from ...tool_calling import validate_tool_choice, validate_tools_request
     from ..base import InvalidGenerationRequest, SamplingReport
     from .layer_cd import model_supports_layer_contrast
-    from .loop_cd import model_supports_loop_contrast
-    from .template_info import thinking_budget_markers
+    from .template_info import thinking_budget_markers, thinking_resume_opener
     from .vlm_inputs import (
         _has_audio_parts,
         _has_video_parts,
@@ -937,14 +972,9 @@ def validate_mlx_request_capabilities(
 
     for key, supported, err_detail in (
         (
-            "loop_contrast",
-            model_supports_loop_contrast(provider.model),
-            "loop_contrast decoding (requires a looped-transformer MLX model)",
-        ),
-        (
             "layer_contrast",
             model_supports_layer_contrast(provider.model),
-            "layer_contrast decoding (requires a non-looped MLX transformer supporting layer capture)",
+            "layer_contrast decoding (requires a supported MLX transformer with layer capture)",
         ),
     ):
         val = effective_request.get(key)
@@ -977,6 +1007,26 @@ def validate_mlx_request_capabilities(
             effective_request.pop("thinking_loop_guard", None)
             drop_sampling_key(
                 s_vals, s_srcs, s_drop, "thinking_loop_guard", "unsupported_capability"
+            )
+
+    prefix = _thinking_prefix(request)
+    if prefix is not None:
+        if request.enable_thinking is False:
+            raise InvalidGenerationRequest(
+                "`thinking.prefix` cannot be combined with `thinking: false` / `thinking.type='disabled'`."
+            )
+        if request.is_continuation():
+            raise InvalidGenerationRequest(
+                "`thinking.prefix` cannot be combined with a trailing assistant continuation."
+            )
+        if request.warm_only and request.open_final_user_turn:
+            raise InvalidGenerationRequest(
+                "`thinking.prefix` cannot be combined with `open_final_user_turn=true`."
+            )
+        if thinking_resume_opener(provider._template_info) is None:
+            raise InvalidGenerationRequest(
+                f"Model '{provider.model_id}' does not support `thinking.prefix` "
+                "(no resumable thinking block marker in its chat template)."
             )
 
     return (

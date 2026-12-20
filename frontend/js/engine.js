@@ -374,19 +374,12 @@ export function formatDecodingStats(decoding) {
   const parts = [];
   const lc = Number(decoding.layer_contrast);
   const lcActive = Number.isFinite(lc) && lc > 0;
-  const loopC = Number(decoding.loop_contrast);
-  const loopActive = Number.isFinite(loopC) && loopC > 0;
 
   if (lcActive) {
     const bits = [];
     if (decoding.layer_contrast_ref_layer != null) bits.push(`L${decoding.layer_contrast_ref_layer}`);
     if (decoding.draft_blocked === 'layer_contrast') bits.push('draft off');
     parts.push(`DoLa x${fmtScale(lc)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
-  }
-  if (loopActive) {
-    const bits = [];
-    if (decoding.draft_blocked === 'loop_contrast') bits.push('draft off');
-    parts.push(`LoopCD x${fmtScale(loopC)}${bits.length ? ` (${bits.join(', ')})` : ''}`);
   }
   if (decoding.draft_blocked) {
     if (decoding.draft_blocked === 'max_context') {
@@ -397,8 +390,6 @@ export function formatDecodingStats(decoding) {
       parts.push('draft off (pipeline)');
     } else if (decoding.draft_blocked === 'layer_contrast' && !lcActive) {
       parts.push('draft off (DoLa)');
-    } else if (decoding.draft_blocked === 'loop_contrast' && !loopActive) {
-      parts.push('draft off (LoopCD)');
     }
   }
   if (decoding.thinking_loop_broken_at != null) {
@@ -428,12 +419,6 @@ export function activeDecodingSummary({
         : `Layer contrast (DoLa) x${fmtScale(lc)} — contrasts final vs premature layer logits (disables speculative drafting).`,
     );
     if (!focusSelector) focusSelector = '#set-layer_contrast';
-  }
-  const loopC = Number(params?.loop_contrast);
-  if (capSet.has('loop_contrast') && Number.isFinite(loopC) && loopC > 0) {
-    labels.push(`LoopCD x${fmtScale(loopC)}`);
-    details.push(`Loop contrast (LoopCD) x${fmtScale(loopC)} — contrasts final vs early loop logits (disables speculative drafting).`);
-    if (!focusSelector) focusSelector = '#set-loop_contrast';
   }
 
   return { labels, details, focusSelector };
