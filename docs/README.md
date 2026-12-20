@@ -60,6 +60,10 @@ on, and both of these found checks that could not.
 *(Shipped historical plans and 2025 archive docs were retired from the working tree on 2026-12-13 and remain in git history.)*
 
 ## Research / design
+- [research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](./research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) --
+  existing Advanced sampler audit (`loop_cd.py` dead code, `layer_cd.py` Muse `output_multiplier` bug, `ThinkingPhaseSession` salvage),
+  2025–2026 cross-engine sampler matrix (`mlx-lm`, `llama.cpp`, `vLLM`, `SGLang`, `ExLlamaV3`, `KoboldCPP`),
+  native pure-MLX + Metal blueprint for reply-scoped `SS_XTC`, `Top-NSigma`, `DRY`, `Adaptive-P`, and Muse multi-token channel-hop budgets, plus Top 10 / Bottom 10 priorities
 - [research/2026-11-23_qwen38_svd_erasure_and_steering.md](./research/2026-11-23_qwen38_svd_erasure_and_steering.md) --
   Qwen 3.8 27B weight-delta SVD, teacher-forced `<think>` activation/logit X-ray,
   3-regime steering shootouts (`NoWait`, `L63` ray-gated erasure, `Swift 1.5`),

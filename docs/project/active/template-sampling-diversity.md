@@ -4,6 +4,7 @@
 - **Started:** 2026-12-20
 - **Baseline:** `v2.0.543` (`cc3bc404`, rebased alongside `v2.0.544`)
 - **Research Scope:** 2025–2026 inference-engine sampling (`mlx-lm`, `heylook` pure-MLX, `llama.cpp`, `vLLM v1`, `SGLang`, `ExLlamaV3`, `ExLlamaV2/TabbyAPI`, `KoboldCPP`), boundary/template steering literature, and Dec 2026 community findings for **Gemma 4**, **Muse Glimmer 1.0/1.5**, and **Qwen 3.5/3.8/4**.
+- **Permanent Technical Blueprint:** [../../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md](../../research/2026-12-20_native_mlx_samplers_and_template_boundary_design.md) (exact MLX/Metal math, `llama.cpp` / `ExLlamaV3` code-level audit, speculative-decode compatibility matrix, `loop_cd`/`layer_cd` audit, and Top 10 / Bottom 10 rankings).
 
 ## Goal & Done Criteria
 
