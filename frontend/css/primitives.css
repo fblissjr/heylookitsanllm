@@ -200,9 +200,9 @@
       min-height: var(--ctrl-h-touch);
     }
     .btn--icon { min-width: var(--ctrl-h-touch); min-height: var(--ctrl-h-touch); }
-    :where(.message__actions, .chat__convs-head,
-           .drawer__head, .switcher__head, .switcher__foot,
-           .prompt-preview, .code-block__head) :where(.btn--sm) {
+    :is(.message__actions, .chat__convs-head,
+        .drawer__head, .switcher__head, .switcher__foot,
+        .prompt-preview, .code-block__head) .btn--sm {
       position: relative;
       min-height: 26px;
     }

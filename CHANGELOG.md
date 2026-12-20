@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.540] - 2026-12-20
+
+Fix three live-browser e2e regressions from `v2.0.534` (`frontend/{js/{markdown-stream,tail-follow}.js,css/primitives.css}`, `tests/e2e/frontend-fixes.test.mjs`, `src/heylook_llm/__init__.py`, `CHANGELOG.md`).
+- **Open-fence fast path (`frontend/js/markdown-stream.js`):** Added `openFenceDisplayText` to mirror `marked`'s lexer trimming of a single trailing newline on open fenced code blocks, preventing `codeEl.textContent === expected` from rejecting the fast path on trailing-newline renders and preserving `<pre>` / `<code>` node identity across streaming chunks.
+- **Compact touch action buttons (`frontend/css/primitives.css`):** Changed `:where(...) :where(.btn--sm)` to `:is(...) .btn--sm` inside `@media (pointer: coarse), (hover: none)` so compact inline rows (`.message__actions`, `.code-block__head`, headers/footers) keep their 26 px visual height with `::after` 44 px tap expansion instead of losing specificity to `.btn { min-height: var(--ctrl-h-touch); }`.
+- **Post-mutation tail pin (`frontend/js/tail-follow.js`):** Checked only `touchActive`, `userDetached`, and upward momentum in `pin()` instead of re-checking `following()` after callers have already replaced DOM nodes, preventing `scrollHeight` jumps > `stickSlackPx` or temporary `scrollTop` clamps from stranding tail-followers.
+- **Tests:** Added regression assertions for `createTailFollower.pin()` and `primitives.css` selector specificity in `tests/e2e/frontend-fixes.test.mjs`.
+
 ## [2.0.539] - 2026-12-20
 
 Native pure-MLX checkpoint converter (`scripts/convert_mlx.py`), teacher-forced logit parity probe (`scripts/logit_parity_probe.py`), and Wave 2 Gemma 4 31B QAT + assistant lossless packing (`tests/unit/test_convert_mlx.py`, `docs/mlx_conversion_guide.md`, `scripts/README.md`, `docs/project/active/gemma4-31b-optimization.md`, `docs/project/CURRENT.md`).

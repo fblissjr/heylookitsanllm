@@ -127,7 +127,7 @@ export function createTailFollower(el, {
   };
 
   const pin = () => {
-    if (!following()) {
+    if (touchActive || userDetached || (inMomentum() && pinnedTop != null && el.scrollTop < pinnedTop - 1)) {
       onDistanceChange?.(distFromBottom());
       return;
     }

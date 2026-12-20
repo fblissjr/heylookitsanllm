@@ -74,6 +74,16 @@ function parseNodes(html) {
   return Array.from(parser.content.childNodes);
 }
 
+// marked's fence lexer trims one trailing newline when preceded by a non-newline
+// character, leaving multi-newline tails intact. This projection is strictly
+// prefix-monotonic as characters arrive, so open-fence fast appends stay exact.
+function openFenceDisplayText(rawBody) {
+  if (rawBody.length >= 2 && rawBody.endsWith('\n') && !rawBody.endsWith('\n\n')) {
+    return rawBody.slice(0, -1);
+  }
+  return rawBody;
+}
+
 export class MarkdownStream {
   // `el` is the container the message's rendered content lives in. This class
   // owns every child of it for as long as the stream runs.
@@ -136,21 +146,26 @@ export class MarkdownStream {
       && text.startsWith(prevText.slice(0, this.fenceBodyStart))
       && !/^ {0,3}[`~]/.test(text.slice(this.scanPos));
 
-    if (canFastAppendFence && this.fenceCodeEl && this.fenceCodeEl.isConnected
+    if (canFastAppendFence && this.fenceCodeEl && this.el.contains(this.fenceCodeEl)
         && this.boundary === prevBoundary) {
-      const start = this.fenceBodyStart + this.fenceRenderedLen;
-      const delta = text.slice(start);
-      if (!delta.includes('\r')) {
-        if (delta.length > 0) {
-          const node = this.fenceCodeEl.firstChild;
-          if (node && node.nodeType === 3 && node.length === this.fenceRenderedLen) {
-            node.appendData(delta);
-          } else {
-            this.fenceCodeEl.textContent = text.slice(this.fenceBodyStart);
+      const rawLen = text.length - this.fenceBodyStart;
+      const displayLen = (rawLen >= 2 && text.endsWith('\n') && !text.endsWith('\n\n'))
+        ? rawLen - 1
+        : rawLen;
+      if (displayLen >= this.fenceRenderedLen) {
+        const delta = text.slice(this.fenceBodyStart + this.fenceRenderedLen, this.fenceBodyStart + displayLen);
+        if (!delta.includes('\r')) {
+          if (delta.length > 0) {
+            const node = this.fenceCodeEl.firstChild;
+            if (node && node.nodeType === 3 && node.length === this.fenceRenderedLen) {
+              node.appendData(delta);
+            } else {
+              this.fenceCodeEl.textContent = openFenceDisplayText(text.slice(this.fenceBodyStart));
+            }
+            this.fenceRenderedLen += delta.length;
           }
-          this.fenceRenderedLen += delta.length;
+          return;
         }
-        return;
       }
     }
 
@@ -169,7 +184,7 @@ export class MarkdownStream {
 
     if (canFastAppendFence && !text.slice(this.fenceBodyStart).includes('\r')) {
       const codeEl = this.el.lastElementChild?.querySelector?.('pre > code') ?? null;
-      const expected = text.slice(this.fenceBodyStart);
+      const expected = openFenceDisplayText(text.slice(this.fenceBodyStart));
       if (codeEl && codeEl.textContent === expected) {
         this.fenceCodeEl = codeEl;
         this.fenceRenderedLen = expected.length;

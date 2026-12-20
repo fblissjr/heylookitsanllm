@@ -496,3 +496,34 @@ test('v2.0.535: orphan cursor, static Loom streaming edge, and --vvh full-height
   assert.ok(sheetBlock && /height:\s*var\(--vvh,\s*100dvh\)/.test(sheetBlock[0]), '.sysprompt-sheet must use var(--vvh, 100dvh)');
   assert.ok(sheetBlock && !/--sheet-vh/.test(sheetBlock[0]), '.sysprompt-sheet must not depend on --sheet-vh');
 });
+
+test('v2.0.540: tail-follower pin ignores post-mutation drift and compact .btn--sm beats touch floor', () => {
+  const listeners = new Map();
+  const el = {
+    scrollHeight: 1000,
+    clientHeight: 400,
+    scrollTop: 600,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+  };
+  const emit = (type, evt = {}) => listeners.get(type)?.(evt);
+  const follower = createTailFollower(el);
+  follower.pin();
+  // Simulate DOM replacement growing scrollHeight > stickSlackPx and clamping scrollTop down.
+  el.scrollHeight = 1400;
+  el.scrollTop = 520;
+  follower.pin();
+  assert.equal(el.scrollTop, 1400, 'pin() must still scroll to bottom after post-mutation growth/clamp when not detached');
+
+  // Once user detaches via upward wheel, pin() must refuse to yank scrollTop.
+  el.scrollTop = 1000;
+  emit('wheel', { deltaY: -120 });
+  el.scrollHeight = 1600;
+  follower.pin();
+  assert.equal(el.scrollTop, 1000, 'pin() must never yank scrollTop while userDetached');
+  follower.dispose();
+
+  const primitivesCss = readFileSync(new URL('../../frontend/css/primitives.css', import.meta.url), 'utf8');
+  assert.match(primitivesCss, /:is\(\.message__actions[\s\S]*?\.code-block__head\)\s+\.btn--sm\s*\{[^}]*min-height:\s*26px;/);
+  assert.doesNotMatch(primitivesCss, /:where\(\.message__actions[\s\S]*?:where\(\.btn--sm\)/);
+});
